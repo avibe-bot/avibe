@@ -103,14 +103,14 @@ def test_scope_migration_0163_defaults_existing_rows_and_round_trips(tmp_path):
         )
     migrations.run_migrations(path, revision="20261231_0163")
     with sqlite3.connect(path) as conn:
-        row = conn.execute("SELECT scope, quiet_since FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone()
-        assert row == ("turn", None)
+        row = conn.execute("SELECT scope FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone()
+        assert row == ("turn",)
     command.downgrade(migrations.alembic_config(path), "20261230_0162")
     with sqlite3.connect(path) as conn:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(live_activity_trackings)")}
-        assert "scope" not in cols and "quiet_since" not in cols
+        assert "scope" not in cols
         assert conn.execute("SELECT activity_id FROM live_activity_trackings").fetchall() == [("act-1",)]
     migrations.run_migrations(path, revision="20261231_0163")
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT scope, quiet_since FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone() == ("turn", None)
+        assert conn.execute("SELECT scope FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone() == ("turn",)
 

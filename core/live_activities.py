@@ -181,7 +181,6 @@ class LiveActivityService:
                     "ended_at": ended,
                     "confirmed_at": ended,
                     "partner": True,
-                    "quiet_since": None,
                 }
             else:
                 state = store.snapshot(
@@ -192,17 +191,11 @@ class LiveActivityService:
                     row["turn_id"],
                     scope=row["scope"],
                     started_at=row["started_at"],
-                    quiet_since=row["quiet_since"],
-                    existing_row=True,
-                    mutate_stretch=(row["scope"] == "partner"),
                 )
             queued = json.loads(row["pending_state"]) if row["pending_state"] else None
             if state is None:
                 store.stop(conn, activity_id, "turn_unavailable", now)
                 return None
-            if row["scope"] == "partner" and state.get("quiet_since") != row["quiet_since"]:
-                store.update(conn, activity_id, quiet_since=state.get("quiet_since"), updated_at=now)
-                row["quiet_since"] = state.get("quiet_since")
             replace = (
                 (queued is not None and queued["ended_at"] is None and queued["phase"] != state["phase"])
                 or (queued is None and row["last_phase"] != state["phase"])
@@ -223,23 +216,25 @@ class LiveActivityService:
                 return None
             terminal = queued["ended_at"] is not None
             stamp = max(now, row["last_timestamp"] + 1)
-            confirmed_at = max(now, queued["started_at"])
+            started_at = queued["started_at"]
+            confirmed_at = max(now, started_at)
             body = {
                 "activity_token": row["activity_token"],
                 "event": "end" if terminal else "update",
                 "timestamp": stamp,
                 "priority": queued["priority"],
                 "phase": queued["phase"],
-                "started_at": queued["started_at"],
+                "started_at": started_at,
                 "confirmed_at": confirmed_at,
             }
             if terminal:
+                ended_at = max(started_at, queued["ended_at"])
                 dismiss_at = (
-                    queued["ended_at"]
+                    ended_at
                     if row["scope"] == "partner" and queued["phase"] == "done"
-                    else queued["ended_at"] + 3600
+                    else ended_at + 3600
                 )
-                body.update(ended_at=queued["ended_at"], dismiss_at=dismiss_at)
+                body.update(ended_at=ended_at, dismiss_at=dismiss_at)
             else:
                 body["stale_at"] = confirmed_at + 2400
                 if queued["priority"] == 10 and queued["phase"] == "needsYou":

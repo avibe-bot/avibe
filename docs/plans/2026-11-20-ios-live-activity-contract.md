@@ -288,16 +288,25 @@ push-to-start, frequent updates (`NSSupportsLiveActivitiesFrequentUpdates`), sev
 
 ## 7. Amendment 2 — Partner conversation cards (2026-12-31)
 
-A partner (Bot) conversation — both its main chat (`ses_<handle>`) and any of its topics (`top...`) — follows the partner's ongoing stretch of work rather than a single Turn:
+A partner (Bot) conversation — both its main chat (`ses_<handle>`) and any of its topics (`top...`) — follows the partner's ongoing stretch of work rather than a single Turn. A stretch is computed as a **pure function** of durable `session_turns` and `message_deliveries` rows (`storage/live_activity_stretches.py`), with zero stored stretch state and zero writes on the message/Turn path:
 
 - **Authorization:** Viewing a partner topic through Project history alone never grants Live Activity reads, registration, or pushes. Partner Live Activity access requires partner management authority (`project_access_service.can_read_partner_topic`), enforced on HTTP reads/writes and before every publish (including pending retries).
-- **Discovery & stretch identity:**
-  - `GET /api/web-push/live-activities/turn?session_id=<room>&scope=partner` resolves `<room>` to the partner's visible `person` Session (`storage.rooms`), accepts `starting`/`active` Turns and runnable queued deliveries (excluding explicit-Retry holds), and returns a stable `turn_id` (`stretch:<id>`, persisted in `live_activity_partner_stretches`) with `partner: true`.
-  - The same `stretch:<id>` persists across queued input, Turn 1, and consecutive Turns until the partner really stops, so a card the user swiped away stays away for the whole stretch and returns only after a fresh stretch starts.
+- **Interval union & Stop cuts:**
+  - Busy is the union of all eligible Turn and Delivery intervals (including the queued wait interval of every batch member after claim/acceptance, outage-route carries, and queued inputs behind steer fences; excluding explicit-Retry holds, ordinary parked carries, and pre-queue composer rejections).
+  - An open interval keeps the union open regardless of shorter ended intervals inside it.
+  - A user-pressed Stop (`person_stop`) cuts the timeline at its moment: any later Turn, Stop-carried input, or unowned delivery crossing that Stop belongs strictly after the cut, while the stopped stretch ends immediately (`phase: "stopped"`, `dismiss_at = ended_at + 3600`).
+  - Outcome is the newest Turn's outcome in the stretch, kept separate from the union end time.
+  - A Retry of the same delivery after 20 s produces a distinct stretch ID (`stretch:d:<delivery_id>:<attempt>`).
+- **Identity & bounded reads (one SQLite read snapshot):**
+  - `GET /api/web-push/live-activities/turn?session_id=<room>&scope=partner` checks live work first (O(1)), then walks backward in pages up to 2,000 eligible rows (excluded rows do not count against the budget; runs once per leave, never on tick) until a 20 s gap or Stop boundary is proven; if none is found within 2,000 eligible rows, offers no card (`409 no_active_turn`) rather than a sliding ID.
+  - Standing cards (`PUT`, `GET /<id>`, `tick`) look up their anchor row by ID and walk **forward** only — so neither 200 rows nor 8 hours can shift a standing card's identity. A stale `PUT` for an ended stretch returns `409 turn_not_active` without displacing a newer active tracking row on that registration.
   - Legacy callers omitting `scope=partner` receive only `active` real Turn IDs; temporary Agents keep `active`-only admission and single-Turn semantics unchanged.
-- **Registration & lifecycle (`scope: "partner"`):**
-  - `PUT /api/web-push/live-activities/<activity_id>` accepts optional `"scope": "partner"` (only for visible partners; omitted defaults to `"turn"` for legacy Apps and temporary Agents).
-  - **20-second quiet window:** Once a partner has neither a live Turn nor a runnable queued delivery, tracking records a durable `quiet_since` timestamp and stays `working` (zero extra pushes) for 20 full seconds across restarts; if work resumes within 20 s, `quiet_since` clears. After 20 s of quiet, tracking ends with the newest Turn's outcome (`done` -> `dismiss_at = ended_at`, immediate dismissal with no last card; `failed` / `stopped` -> `dismiss_at = ended_at + 3600`, 1-hour card). Exception: when the user explicitly pressed Stop (`person_stop`), tracking ends immediately (`phase: "stopped"`, `dismiss_at = ended_at + 3600`) and retires the stretch.
-  - **8-hour ceiling:** Within 60 s of `expires_at`, partner tracking sends a final `event: "end"`, `phase: "done"`, `dismiss_at = ended_at` push so an overnight card clears instead of sitting outdated for up to 4 more hours.
-- **Relay & client:** `avibe-bot-backend` requires no wire change (`dismiss_at == ended_at` already satisfies `started_at <= ended_at <= dismiss_at`, and partner faces stay phone-local inside `TurnActivityAttributes` within 3,400 B). The iOS device setting defaults on once (`avibe.liveActivities.enabled.v2`) for devices with active push notifications (`no_push_registration` still skips start because a card without a push registration cannot be ended remotely); any subsequent user toggle is final.
+- **Quiet window & 8-hour ceiling:**
+  - Outside `person_stop`, a stretch ends once `now - stretch.end >= 20` s (`done` -> `dismiss_at = ended_at` immediate dismissal; `failed` / `stopped` -> `dismiss_at = ended_at + 3600`).
+  - Within 60 s of `expires_at`, partner tracking sends a final `event: "end"`, `phase: "done"`, `dismiss_at = ended_at` push; on iOS, only user swipe/dismissal or turning off the setting suppresses restarting a partner card under the same stretch ID, so replacement by another partner, token timeout, refused PUT, or 8-hour end allows restarting on the next leave.
+- **Stated limits:**
+  - Backward wall-clock steps: grouping around a backward step is best-effort; relay timestamps are always clamped (`started_at <= ended_at <= dismiss_at`, `started_at <= confirmed_at`), no card stands past 8 hours, and every card ends at most once.
+  - Retired delivery drop time uses `retired_at or updated_at` without modifying `cas_delivery`; a later `updated_at` bump on an older row without `retired_at` can delay dismissal by a few seconds.
+  - Device setting defaults on once (`avibe.liveActivities.enabled.v2`) for devices with active push notifications (`no_push_registration` still skips start because a card without a push registration cannot be ended remotely).
+
 

@@ -5,31 +5,32 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import re
-import uuid
 
-from sqlalchemy import case, func, literal_column, or_, select, text
+from sqlalchemy import case, func, or_, select
 
 from core.web_push import NATIVE_PUSH_RELAY_ORIGIN
-from storage import message_deliveries, project_access_service, rooms, web_push_service
+from storage import (
+    live_activity_stretches as stretches,
+    message_deliveries,
+    project_access_service,
+    rooms,
+    web_push_service,
+)
 from storage.agent_session_rows import (
     is_bot_session,
     is_partner_topic,
     visible_bot_session_agent_id,
 )
 from storage.models import (
-    DELIVERY_SESSION_ORDER_PREDICATE,
-    live_activity_partner_stretches as partner_stretches,
     live_activity_trackings as tracks,
-    message_deliveries as deliveries_table,
     session_turns,
     vault_requests,
 )
 
-PHASE_MAP = {"completed": "done", "failed": "failed", "not_written": "failed", "canceled": "stopped"}
+PHASE_MAP = stretches.PHASE_MAP
 SCOPES = {"turn", "partner"}
-PARTNER_QUIET_SECONDS = 20
+PARTNER_QUIET_SECONDS = stretches.PARTNER_QUIET_SECONDS
 EXPIRY_END_LEAD_SECONDS = 60
-STRETCH_PREFIX = "stretch:"
 STOP_REASONS = {
     "user_stopped", "dismissed", "system_ended", "logout", "account_switch", "instance_switch", "disabled", "replaced"
 }
@@ -140,307 +141,6 @@ def _has_pending_vault(conn, session_ids: tuple[str, ...]) -> bool:
     )
 
 
-_PARTNER_DELIVERY_SQL = text(
-    "SELECT id, session_id, state, turn_id, submitted_at, delivery_history_json "
-    "FROM message_deliveries "
-    f"WHERE session_id = :session_id AND ({DELIVERY_SESSION_ORDER_PREDICATE}) "
-    "ORDER BY submitted_at, id"
-)
-
-
-def _next_partner_delivery(conn, person: str):
-    """First live or queued delivery owned by ``person``, excluding explicit-Retry holds.
-
-    Streams lazily over ``ix_message_deliveries_session_order`` (partial index on
-    live states only), touching one row in the common case while including queued
-    outage carries and inputs behind a steer fence.
-    """
-    result = conn.execute(_PARTNER_DELIVERY_SQL, {"session_id": person})
-    try:
-        for row in result.mappings():
-            state = row["state"]
-            if state == "claimed":
-                if row["turn_id"] is None:
-                    return dict(row)
-                continue
-            if state in ("reserved", "pending_steer", "steering", "reconciling_steer"):
-                return dict(row)
-            if state == "queued":
-                row_dict = dict(row)
-                if message_deliveries.requires_explicit_start_retry(row_dict):
-                    continue
-                return row_dict
-        return None
-    finally:
-        result.close()
-
-
-def _latest_partner_turn(conn, person: str):
-    """Most recent Turn of ``person``, reverse-scanned on ``ix_session_turns_session_created``."""
-    row = (
-        conn.execute(
-            select(session_turns, literal_column("session_turns.rowid").label("_rowid"))
-            .where(session_turns.c.session_id == person)
-            .order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc())
-            .limit(1)
-        )
-        .mappings()
-        .first()
-    )
-    return dict(row) if row else None
-
-
-def _turn_by_id(conn, person: str, turn_id: str):
-    row = (
-        conn.execute(
-            select(session_turns, literal_column("session_turns.rowid").label("_rowid"))
-            .where(session_turns.c.session_id == person, session_turns.c.id == turn_id)
-            .limit(1)
-        )
-        .mappings()
-        .first()
-    )
-    return dict(row) if row else None
-
-
-def _is_person_stop(turn: dict) -> bool:
-    """Whether ``turn`` ended because the user pressed Stop themselves."""
-    if turn.get("terminal_outcome") != "canceled":
-        return False
-    try:
-        evidence = json.loads(turn.get("terminal_evidence_json") or "{}")
-    except (TypeError, ValueError):
-        evidence = {}
-    if isinstance(evidence, dict):
-        ending = evidence.get("ending")
-        if isinstance(ending, dict) and ending.get("cause") == "person_stop":
-            return True
-    return bool(message_deliveries.person_stop_origin(turn))
-
-
-def _get_stretch(conn, person: str):
-    row = conn.execute(
-        select(partner_stretches).where(partner_stretches.c.session_id == person).limit(1)
-    ).mappings().first()
-    return dict(row) if row else None
-
-
-def _active_partner_stretch_id(conn, person: str, now: int, *, work_started_at: int | None = None) -> str:
-    """Return the stable stretch ID for ``person``'s ongoing work, minting a new
-    one only if no stretch exists or the previous stretch stayed quiet for at
-    least ``PARTNER_QUIET_SECONDS`` before this work began (or ended via person Stop)."""
-    existing = _get_stretch(conn, person)
-    if existing is not None:
-        quiet = existing["quiet_since"]
-        ref_time = min(now, work_started_at) if work_started_at is not None else now
-        if quiet is None or (ref_time - min(quiet, ref_time)) < PARTNER_QUIET_SECONDS:
-            if quiet is not None:
-                conn.execute(
-                    partner_stretches.update()
-                    .where(partner_stretches.c.session_id == person)
-                    .values(quiet_since=None, updated_at=now)
-                )
-            return existing["stretch_id"]
-    stretch_id = f"{STRETCH_PREFIX}{uuid.uuid4().hex}"
-    if existing is None:
-        conn.execute(
-            partner_stretches.insert().values(
-                session_id=person,
-                stretch_id=stretch_id,
-                quiet_since=None,
-                updated_at=now,
-            )
-        )
-    else:
-        conn.execute(
-            partner_stretches.update()
-            .where(partner_stretches.c.session_id == person)
-            .values(stretch_id=stretch_id, quiet_since=None, updated_at=now)
-        )
-    return stretch_id
-
-
-def _sync_stretch_quiet(conn, person: str, quiet_since: int | None, now: int) -> None:
-    existing = _get_stretch(conn, person)
-    if existing is None or existing["quiet_since"] == quiet_since:
-        return
-    conn.execute(
-        partner_stretches.update()
-        .where(partner_stretches.c.session_id == person)
-        .values(quiet_since=quiet_since, updated_at=now)
-    )
-
-
-def _retire_stretch(conn, person: str) -> None:
-    conn.execute(partner_stretches.delete().where(partner_stretches.c.session_id == person))
-
-
-def _partner_snapshot(
-    conn,
-    session_id: str,
-    person: str,
-    now: int,
-    pending_question: bool,
-    turn_id: str | None,
-    *,
-    started_at: int | None,
-    quiet_since: int | None,
-    allow_quiet: bool,
-    existing_row: bool,
-    mutate_stretch: bool = False,
-):
-    pending_vault = _has_pending_vault(conn, (session_id, person))
-    live = message_deliveries.active_turn(conn, person)
-    if live is not None:
-        live_started = unix(live["started_at"] or live["created_at"])
-        started = started_at if started_at is not None else live_started
-        stretch_id = (
-            _active_partner_stretch_id(conn, person, now, work_started_at=live_started)
-            if mutate_stretch
-            else (turn_id or live["id"])
-        )
-        return {
-            "turn_id": stretch_id,
-            "phase": "needsYou" if pending_question or pending_vault else "working",
-            "started_at": started,
-            "ended_at": None,
-            "confirmed_at": max(started, now),
-            "partner": True,
-            "quiet_since": None,
-        }
-
-    queued = _next_partner_delivery(conn, person)
-    if queued is not None:
-        queued_started = unix(queued["submitted_at"])
-        started = started_at if started_at is not None else queued_started
-        stretch_id = (
-            _active_partner_stretch_id(conn, person, now, work_started_at=queued_started)
-            if mutate_stretch
-            else (turn_id or f"{STRETCH_PREFIX}{queued['id']}")
-        )
-        return {
-            "turn_id": stretch_id,
-            "phase": "needsYou" if pending_question or pending_vault else "working",
-            "started_at": started,
-            "ended_at": None,
-            "confirmed_at": max(started, now),
-            "partner": True,
-            "quiet_since": None,
-        }
-
-    if not allow_quiet:
-        return None
-
-    # Consistent handoff read: if another worker claimed the queue into a live
-    # Turn between active_turn() and _next_partner_delivery(), treat that Turn
-    # directly as live work rather than returning None and dropping tracking.
-    latest = _latest_partner_turn(conn, person)
-    if latest is not None and latest["state"] in ("starting", "active"):
-        started = started_at if started_at is not None else unix(latest["started_at"] or latest["created_at"])
-        if mutate_stretch:
-            _sync_stretch_quiet(conn, person, None, now)
-        return {
-            "turn_id": turn_id or latest["id"],
-            "phase": "needsYou" if pending_question or pending_vault else "working",
-            "started_at": started,
-            "ended_at": None,
-            "confirmed_at": max(started, now),
-            "partner": True,
-            "quiet_since": None,
-        }
-
-    # Resolve the anchor Turn (if the caller passed a concrete turn_id rather than
-    # a stretch_id) without letting an older Turn mask a newer Turn B.
-    anchor_turn = None
-    if isinstance(turn_id, str) and turn_id and not turn_id.startswith(STRETCH_PREFIX):
-        anchor_turn = _turn_by_id(conn, person, turn_id)
-
-    stretch_row = _get_stretch(conn, person)
-    stretch_matches = bool(
-        isinstance(turn_id, str)
-        and turn_id.startswith(STRETCH_PREFIX)
-        and stretch_row is not None
-        and stretch_row["stretch_id"] == turn_id
-    )
-
-    chosen = None
-    if latest is not None and latest["state"] == "terminal":
-        if anchor_turn is not None:
-            if latest["_rowid"] >= anchor_turn["_rowid"]:
-                chosen = latest
-            else:
-                chosen = anchor_turn if anchor_turn["state"] == "terminal" else None
-        else:
-            ref_start = started_at if started_at is not None else (stretch_row["updated_at"] if stretch_matches else None)
-            latest_end_ts = unix(latest["terminal_at"] or latest["created_at"])
-            if ref_start is None or latest_end_ts >= ref_start:
-                chosen = latest
-    elif anchor_turn is not None and anchor_turn["state"] == "terminal":
-        chosen = anchor_turn
-
-    if not existing_row and chosen is None and not stretch_matches:
-        return None
-
-    if started_at is not None:
-        started = started_at
-    elif anchor_turn is not None:
-        started = unix(anchor_turn["started_at"] or anchor_turn["created_at"])
-    elif chosen is not None:
-        started = unix(chosen["started_at"] or chosen["created_at"])
-    else:
-        started = stretch_row["updated_at"] if stretch_matches else now
-
-    chosen_end = max(started, unix(chosen["terminal_at"] or chosen["created_at"])) if chosen is not None else max(started, now)
-
-    # User-pressed Stop: end immediately with no 20 s quiet wait, and retire the
-    # stretch so subsequent work mints a new stretch ID.
-    if chosen is not None and _is_person_stop(chosen):
-        if mutate_stretch:
-            _retire_stretch(conn, person)
-        return {
-            "turn_id": turn_id or chosen["id"],
-            "phase": "stopped",
-            "started_at": started,
-            "ended_at": chosen_end,
-            "confirmed_at": max(started, now),
-            "partner": True,
-            "quiet_since": None,
-        }
-
-    # Durable 20-second quiet window with neither Turn nor runnable queue, uniform
-    # across completed, failed, not_written, non-person canceled, and queue drain.
-    if existing_row:
-        effective_quiet_since = min(quiet_since, now) if quiet_since is not None else now
-    else:
-        effective_quiet_since = min(chosen_end, now)
-
-    if mutate_stretch:
-        _sync_stretch_quiet(conn, person, effective_quiet_since, now)
-
-    if now - effective_quiet_since < PARTNER_QUIET_SECONDS:
-        return {
-            "turn_id": turn_id or (chosen["id"] if chosen is not None else ""),
-            "phase": "working",
-            "started_at": started,
-            "ended_at": None,
-            "confirmed_at": max(started, now),
-            "partner": True,
-            "quiet_since": effective_quiet_since,
-        }
-
-    final_phase = PHASE_MAP[chosen["terminal_outcome"]] if chosen is not None else "done"
-    final_ended = chosen_end if chosen is not None else max(started, effective_quiet_since)
-    return {
-        "turn_id": turn_id or (chosen["id"] if chosen is not None else ""),
-        "phase": final_phase,
-        "started_at": started,
-        "ended_at": final_ended,
-        "confirmed_at": max(started, now),
-        "partner": True,
-        "quiet_since": effective_quiet_since,
-    }
-
-
 def snapshot(
     conn,
     session_id: str,
@@ -450,30 +150,32 @@ def snapshot(
     *,
     scope: str = "turn",
     started_at: int | None = None,
-    quiet_since: int | None = None,
-    allow_quiet: bool = True,
-    existing_row: bool = True,
-    mutate_stretch: bool = False,
 ):
     person, is_partner = resolve_person(conn, session_id)
     if person is None:
         return None
+    pending_vault = _has_pending_vault(conn, (session_id, person))
+    needs_you = bool(pending_question or pending_vault)
+
     if scope == "partner":
         if not is_partner:
             return None
-        return _partner_snapshot(
-            conn,
-            session_id,
-            person,
-            now,
-            pending_question,
-            turn_id,
-            started_at=started_at,
-            quiet_since=quiet_since,
-            allow_quiet=allow_quiet,
-            existing_row=existing_row,
-            mutate_stretch=mutate_stretch,
-        )
+        if turn_id is None:
+            evaluated = stretches.offer_current_stretch(conn, person, now, needs_you)
+        else:
+            evaluated = stretches.follow_stretch(
+                conn, person, turn_id, now, needs_you, started_at_override=started_at
+            )
+        if evaluated is None:
+            return None
+        return {
+            "turn_id": evaluated.stretch_id,
+            "phase": evaluated.phase,
+            "started_at": evaluated.started_at,
+            "ended_at": evaluated.ended_at,
+            "confirmed_at": evaluated.confirmed_at,
+            "partner": True,
+        }
 
     if turn_id:
         turn_row = (
@@ -494,18 +196,16 @@ def snapshot(
     # Temporary Agents and legacy turn-scoped callers keep active-only admission.
     if not terminal and turn["state"] != "active":
         return None
-    pending_vault = _has_pending_vault(conn, (session_id, person))
     started = started_at if started_at is not None else unix(turn["started_at"] or turn["created_at"])
     return {
         "turn_id": turn["id"],
         "phase": PHASE_MAP[turn["terminal_outcome"]]
         if terminal
-        else ("needsYou" if pending_question or pending_vault else "working"),
+        else ("needsYou" if needs_you else "working"),
         "started_at": started,
         "ended_at": max(started, unix(turn["terminal_at"])) if terminal else None,
         "confirmed_at": max(started, now),
         "partner": is_partner,
-        "quiet_since": None,
     }
 
 
@@ -521,7 +221,7 @@ def stop(conn, activity_id: str, reason: str, now: int):
             tracks.c.status == "tracking",
         )
         .values(
-            status="stopped", stop_reason=reason, confirmed_at=now, quiet_since=None,
+            status="stopped", stop_reason=reason, confirmed_at=now,
             pending_state=tracks.c.pending_state if reason == "token_gone" else None, updated_at=now,
         )
     )
@@ -547,13 +247,10 @@ def handle(conn, operation: str, owner: str, activity_id: str, payload: dict, no
             now,
             pending_question,
             scope=effective_scope,
-            allow_quiet=False,
-            existing_row=False,
-            mutate_stretch=(effective_scope == "partner"),
         )
         if state is None:
             return response(409, error="no_active_turn")
-        turn_body = {k: v for k, v in state.items() if k not in ("ended_at", "quiet_since")}
+        turn_body = {k: v for k, v in state.items() if k != "ended_at"}
         return response(session_id=payload["session_id"], turn=turn_body)
     if not isinstance(activity_id, str) or not ID_RE.fullmatch(activity_id):
         return response(400, error="invalid_request")
@@ -584,13 +281,8 @@ def handle(conn, operation: str, owner: str, activity_id: str, payload: dict, no
                     row["turn_id"],
                     scope=row["scope"],
                     started_at=row["started_at"],
-                    quiet_since=row["quiet_since"],
-                    existing_row=True,
-                    mutate_stretch=(row["scope"] == "partner"),
                 )
                 if state:
-                    if row["scope"] == "partner" and state.get("quiet_since") != row["quiet_since"]:
-                        update(conn, activity_id, quiet_since=state.get("quiet_since"), updated_at=now)
                     result.update({key: state[key] for key in ("phase", "started_at", "ended_at", "confirmed_at")})
 
         result["confirmed_at"] = max(result["confirmed_at"], now)
@@ -650,42 +342,35 @@ def handle(conn, operation: str, owner: str, activity_id: str, payload: dict, no
         payload["turn_id"],
         scope=requested_scope,
         started_at=row["started_at"] if row else None,
-        quiet_since=row["quiet_since"] if row else None,
-        existing_row=row is not None,
-        mutate_stretch=(requested_scope == "partner"),
     )
     if state is None:
         return response(409, error="turn_not_active")
     terminal = state["ended_at"] is not None
     if can_revive and terminal:
         return response(activity=activity(row))
-    next_quiet_since = state.get("quiet_since") if requested_scope == "partner" and not terminal else None
     if row:
         # Rotation never acknowledges an unsent phase, consumes a heartbeat, or extends the lifetime.
-        update(
-            conn,
-            activity_id,
-            activity_token=payload["activity_token"],
-            quiet_since=next_quiet_since,
-            updated_at=now,
-        )
+        update(conn, activity_id, activity_token=payload["activity_token"], updated_at=now)
         if terminal:
             update(
                 conn, activity_id, status="ended", last_phase=state["phase"],
                 confirmed_at=state["confirmed_at"], ended_at=state["ended_at"],
-                quiet_since=None, pending_state=None, retry_count=0, retry_at=0,
+                pending_state=None, retry_count=0, retry_at=0,
             )
         elif can_revive:
             update(conn, activity_id, status="tracking", stop_reason=None, retry_count=0, retry_at=0)
     else:
-        conn.execute(
-            tracks.update()
-            .where(
-                tracks.c.push_registration_id == payload["push_registration_id"],
-                tracks.c.status == "tracking",
+        # A brand-new PUT for an already-ended stretch must NEVER displace another
+        # active tracking row on this push registration.
+        if not terminal:
+            conn.execute(
+                tracks.update()
+                .where(
+                    tracks.c.push_registration_id == payload["push_registration_id"],
+                    tracks.c.status == "tracking",
+                )
+                .values(status="stopped", stop_reason="replaced", confirmed_at=now, pending_state=None, updated_at=now)
             )
-            .values(status="stopped", stop_reason="replaced", confirmed_at=now, quiet_since=None, pending_state=None, updated_at=now)
-        )
         conn.execute(
             tracks.insert().values(
                 activity_id=activity_id,
@@ -696,7 +381,6 @@ def handle(conn, operation: str, owner: str, activity_id: str, payload: dict, no
                 activity_token=payload["activity_token"],
                 requested_at=payload["requested_at"],
                 scope=requested_scope,
-                quiet_since=next_quiet_since,
                 status="ended" if terminal else "tracking",
                 last_phase=state["phase"],
                 started_at=state["started_at"],

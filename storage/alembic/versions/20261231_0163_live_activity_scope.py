@@ -1,4 +1,4 @@
-"""Add partner tracking scope, quiet_since, and stable partner stretch IDs."""
+"""Add tracking scope (turn vs partner) to native Live Activity rows."""
 
 from alembic import op
 import sqlalchemy as sa
@@ -17,26 +17,9 @@ def upgrade() -> None:
             "live_activity_trackings",
             sa.Column("scope", sa.String(), nullable=False, server_default="turn"),
         )
-    if "quiet_since" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("live_activity_trackings")}:
-        op.add_column(
-            "live_activity_trackings",
-            sa.Column("quiet_since", sa.Integer(), nullable=True),
-        )
-    op.create_table(
-        "live_activity_partner_stretches",
-        sa.Column("session_id", sa.String(), primary_key=True),
-        sa.Column("stretch_id", sa.String(), nullable=False),
-        sa.Column("quiet_since", sa.Integer(), nullable=True),
-        sa.Column("updated_at", sa.Integer(), nullable=False),
-        if_not_exists=True,
-    )
 
 
 def downgrade() -> None:
-    op.drop_table("live_activity_partner_stretches", if_exists=True)
-    existing = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("live_activity_trackings")}
-    drop = [name for name in ("quiet_since", "scope") if name in existing]
-    if drop:
+    if "scope" in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("live_activity_trackings")}:
         with op.batch_alter_table("live_activity_trackings") as batch_op:
-            for name in drop:
-                batch_op.drop_column(name)
+            batch_op.drop_column("scope")

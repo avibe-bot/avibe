@@ -1062,8 +1062,8 @@ async def test_partner_card_follows_conversation_across_turns_and_quiet_window(s
     await service.tick()
     assert sent[-1]["phase"] == "working"
 
-    # Turn 1 completes cleanly: quiet_since starts on first quiet tick, persists across restart,
-    # stays working for 20 full seconds with zero extra pushes, and resets when Turn 2 starts.
+    # Turn 1 completes cleanly: pure interval evaluator holds 20 s quiet across restart
+    # with zero extra pushes, and resets when Turn 2 starts within 20 s.
     now[0] = t0 + 10
     with state.begin() as conn:
         message_deliveries.terminalize_turn(
@@ -1075,9 +1075,8 @@ async def test_partner_card_follows_conversation_across_turns_and_quiet_window(s
             .values(terminal_at=iso(now[0]), updated_at=iso(now[0]))
         )
     before_quiet = len(sent)
-    await service.tick()  # quiet_since recorded at t0 + 10
-    with state.connect() as conn:
-        assert tracking_store.get(conn, "activity-partner")["quiet_since"] == t0 + 10
+    await service.tick()
+    assert len(sent) == before_quiet
     restarted, _, _ = service_for(state)
     restarted.clock = service.clock
     restarted.sender = service.sender
@@ -1085,7 +1084,7 @@ async def test_partner_card_follows_conversation_across_turns_and_quiet_window(s
     await restarted.tick()
     assert len(sent) == before_quiet
 
-    # Turn 2 starts within the quiet window: quiet_since resets to None, SAME stretch_id persists, and card continues.
+    # Turn 2 starts within the quiet window: SAME stretch_id persists and card continues.
     with state.begin() as conn:
         _seed_partner_turn(conn, person="ses_main", turn_id="pturn-2", delivery_id="pdel-2", created_at=iso(now[0]), active=True)
     now[0] = t0 + 40
@@ -1093,8 +1092,6 @@ async def test_partner_card_follows_conversation_across_turns_and_quiet_window(s
     assert turn2_resp["body"]["turn"]["turn_id"] == stretch_id
     await restarted.tick()
     assert len(sent) == before_quiet
-    with state.connect() as conn:
-        assert tracking_store.get(conn, "activity-partner")["quiet_since"] is None
 
     # Turn 2 completes cleanly, then a queued delivery keeps it busy past 20 s.
     turn2_end = now[0]
@@ -1115,8 +1112,12 @@ async def test_partner_card_follows_conversation_across_turns_and_quiet_window(s
     # Once the queued delivery is dropped at turn2_end + 30, quiet begins THEN — must wait 20 full seconds.
     from storage.models import message_deliveries as deliveries
     with state.begin() as conn:
-        conn.execute(deliveries.update().where(deliveries.c.id == "pdel-queued").values(state="retired"))
-    await restarted.tick()  # quiet_since = turn2_end + 30
+        conn.execute(
+            deliveries.update()
+            .where(deliveries.c.id == "pdel-queued")
+            .values(state="retired", retired_at=iso(turn2_end + 30), updated_at=iso(turn2_end + 30))
+        )
+    await restarted.tick()
     assert len(sent) == before_quiet
     now[0] = turn2_end + 49  # 19 s quiet since queue cleared
     await restarted.tick()
@@ -1127,7 +1128,7 @@ async def test_partner_card_follows_conversation_across_turns_and_quiet_window(s
     end_push = sent[-1]
     assert end_push["event"] == "end"
     assert end_push["phase"] == "done"
-    assert end_push["ended_at"] == turn2_end
+    assert end_push["ended_at"] == turn2_end + 30
     assert end_push["dismiss_at"] == end_push["ended_at"]
     assert validate_relay_request(end_push)
     with state.connect() as conn:
@@ -1318,7 +1319,11 @@ async def test_queue_started_partner_activity_checks_subsequent_turn_and_exclude
     import json
     now[0] = t0 + 5
     with state.begin() as conn:
-        conn.execute(deliveries.update().where(deliveries.c.id == "pdel-a").values(state="retired"))
+        conn.execute(
+            deliveries.update()
+            .where(deliveries.c.id == "pdel-a")
+            .values(state="retired", retired_at=iso(now[0]), updated_at=iso(now[0]))
+        )
         _seed_partner_turn(conn, person="ses_main", turn_id="pturn-b", delivery_id="pdel-b", created_at=iso(now[0]), active=False)
     assert (await service.handle("turn", "local", "", {"session_id": "ses_main", "scope": "partner"}))["body"]["turn"]["turn_id"] == stretch_id
     with state.begin() as conn:
@@ -1478,9 +1483,10 @@ async def test_delayed_partner_put_prefers_newest_turn_and_removed_partner_stops
         )
         conn.execute(session_turns.update().where(session_turns.c.id == "pturn-b").values(terminal_at=iso(t0 - 25)))
 
-    # Delayed PUT anchored to Turn A sees newest Turn B (`done`, past 20 s quiet) rather than stale failed A.
+    # Delayed PUT anchored to Turn A sees newest Turn B (`done`, past 20 s quiet) rather than stale failed A,
+    # and a stale PUT for an ended stretch NEVER displaces another active tracking row on the same registration.
     resp = await service.handle("put", "local", "act-delayed", {
-        "session_id": person, "turn_id": "pturn-a", "push_registration_id": REGISTRATION,
+        "session_id": person, "turn_id": "stretch:d:pdel-a:0", "push_registration_id": REGISTRATION,
         "activity_token": TOKEN, "requested_at": t0 - 55, "scope": "partner",
     })
     assert resp["status_code"] == 409
@@ -1489,10 +1495,19 @@ async def test_delayed_partner_put_prefers_newest_turn_and_removed_partner_stops
     # Active main-chat partner tracking stops consistently once the partner is removed.
     with state.begin() as conn:
         _seed_partner_turn(conn, person=person, turn_id="pturn-live", delivery_id="pdel-live", created_at=iso(t0 - 2), active=True)
+    live_stretch = (await service.handle("turn", "local", "", {"session_id": person, "scope": "partner"}))["body"]["turn"]["turn_id"]
     assert (await service.handle("put", "local", "act-remove", {
-        "session_id": person, "turn_id": "pturn-live", "push_registration_id": REGISTRATION,
+        "session_id": person, "turn_id": live_stretch, "push_registration_id": REGISTRATION,
         "activity_token": TOKEN, "requested_at": t0, "scope": "partner",
     }))["status_code"] == 200
+    # Stale PUT for ended stretch:d:pdel-a:0 returns 409 and MUST NOT displace act-remove!
+    stale_resp = await service.handle("put", "local", "act-stale-retry", {
+        "session_id": person, "turn_id": "stretch:d:pdel-a:0", "push_registration_id": REGISTRATION,
+        "activity_token": TOKEN, "requested_at": t0 - 55, "scope": "partner",
+    })
+    assert stale_resp["status_code"] == 409
+    with state.connect() as conn:
+        assert tracking_store.get(conn, "act-remove")["status"] == "tracking"
     with BotService() as bots:
         bots.remove_bot("helper")
     await service.tick()
@@ -1503,6 +1518,88 @@ async def test_delayed_partner_put_prefers_newest_turn_and_removed_partner_stops
         assert row["stop_reason"] == "turn_unavailable"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how_ended", ["dismissed", "replaced", "eight_hours"])
+async def test_partner_gets_new_stretch_id_after_swipe_replace_or_eight_hour_end(state, how_ended):
+    from core.bots import BotService
+
+    service, now, sent = service_for(state)
+    t0 = now[0]
+    iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _ensure_main_partner()
+    with BotService() as bots:
+        other_bot = bots.create_bot(handle="other", display_name="Other", role="other")
+    with state.begin() as conn:
+        _seed_partner_turn(conn, person="ses_main", turn_id="pturn-s1", delivery_id="pdel-s1", created_at=iso(t0 - 5), active=True)
+    s1 = (await service.handle("turn", "local", "", {"session_id": "ses_main", "scope": "partner"}))["body"]["turn"]["turn_id"]
+    assert (await service.handle("put", "local", "act-s1", {
+        "session_id": "ses_main", "turn_id": s1, "push_registration_id": REGISTRATION,
+        "activity_token": TOKEN, "requested_at": t0, "scope": "partner",
+    }))["status_code"] == 200
+
+    if how_ended == "dismissed":
+        assert (await service.handle("delete", "local", "act-s1", {"reason": "dismissed"}))["status_code"] == 200
+    elif how_ended == "replaced":
+        with state.begin() as conn:
+            _seed_partner_turn(conn, person=other_bot.session_id, turn_id="oturn-1", delivery_id="odel-1", created_at=iso(t0), active=True)
+        other_s = (await service.handle("turn", "local", "", {"session_id": other_bot.session_id, "scope": "partner"}))["body"]["turn"]["turn_id"]
+        assert (await service.handle("put", "local", "act-other", {
+            "session_id": other_bot.session_id, "turn_id": other_s, "push_registration_id": REGISTRATION,
+            "activity_token": TOKEN, "requested_at": t0, "scope": "partner",
+        }))["status_code"] == 200
+    else:
+        now[0] = t0 + 28800 - 30
+        await service.tick()
+        assert sent[-1]["event"] == "end" and sent[-1]["phase"] == "done"
+
+    # Partner A finishes and goes quiet; next day new work MUST receive a brand-new stretch ID!
+    finish_at = now[0] + 10
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pturn-s1", outcome="completed", settled_by="terminal_result", evidence_kind="test"
+        )
+        conn.execute(session_turns.update().where(session_turns.c.id == "pturn-s1").values(terminal_at=iso(finish_at)))
+    now[0] = finish_at + 3600
+    with state.begin() as conn:
+        _seed_partner_turn(conn, person="ses_main", turn_id="pturn-s2", delivery_id="pdel-s2", created_at=iso(now[0]), active=True)
+    s2 = (await service.handle("turn", "local", "", {"session_id": "ses_main", "scope": "partner"}))["body"]["turn"]["turn_id"]
+    assert s2 != s1
+
+
+def test_partner_stretch_paging_300_turns_and_walk_cap_refusal(state):
+    from storage import live_activity_stretches as stretches
+
+    _ensure_main_partner()
+    t0 = 1_798_700_000
+    iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with state.begin() as conn:
+        for i in range(60):
+            ts = t0 + i * 10
+            active = i == 59
+            _seed_partner_turn(conn, person="ses_main", turn_id=f"pt-chain-{i}", delivery_id=f"pd-chain-{i}", created_at=iso(ts), active=True)
+            if not active:
+                message_deliveries.terminalize_turn(
+                    conn, f"pt-chain-{i}", outcome="completed", settled_by="terminal_result", evidence_kind="test"
+                )
+                conn.execute(
+                    session_turns.update()
+                    .where(session_turns.c.id == f"pt-chain-{i}")
+                    .values(terminal_at=iso(ts + 5), updated_at=iso(ts + 5))
+                )
+    with state.connect() as conn:
+        # Paging across page_size=15 finds the exact anchor pd-chain-0 without sliding!
+        offered = stretches.offer_current_stretch(conn, "ses_main", t0 + 600, False, max_eligible=500, page_size=15)
+        assert offered is not None
+        assert offered.stretch_id == "stretch:d:pd-chain-0:0"
+        assert offered.phase == "working"
+        # Forward follow from anchor also resolves the active stretch cleanly.
+        followed = stretches.follow_stretch(conn, "ses_main", offered.stretch_id, t0 + 600, False, max_eligible=500, page_size=15)
+        assert followed is not None and followed.stretch_id == offered.stretch_id and followed.ended_at is None
+        # When cap is too small to prove a boundary, offer refuses (None) instead of issuing a sliding ID.
+        capped = stretches.offer_current_stretch(conn, "ses_main", t0 + 600, False, max_eligible=10, page_size=5)
+        assert capped is None
+
+
 def test_partner_snapshot_queries_use_bounded_indexes(state):
     from storage.models import DELIVERY_SESSION_ORDER_PREDICATE
 
@@ -1511,7 +1608,7 @@ def test_partner_snapshot_queries_use_bounded_indexes(state):
             row[3]
             for row in conn.exec_driver_sql(
                 "EXPLAIN QUERY PLAN SELECT id, rowid FROM session_turns "
-                "WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                "WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT 200",
                 ("ses_main",),
             ).fetchall()
         ]
@@ -1530,4 +1627,16 @@ def test_partner_snapshot_queries_use_bounded_indexes(state):
         assert any("ix_message_deliveries_session_order" in line for line in delivery_plan), delivery_plan
         assert not any("TEMP B-TREE" in line for line in delivery_plan), delivery_plan
         assert not any("SCAN message_deliveries" in line for line in delivery_plan), delivery_plan
+
+        retired_plan = [
+            row[3]
+            for row in conn.exec_driver_sql(
+                "EXPLAIN QUERY PLAN SELECT id, submitted_at FROM message_deliveries "
+                "WHERE session_id = ? AND state = 'retired' ORDER BY submitted_at DESC, id DESC LIMIT 200",
+                ("ses_main",),
+            ).fetchall()
+        ]
+        assert any("ix_message_deliveries_session_state" in line for line in retired_plan), retired_plan
+        assert not any("TEMP B-TREE" in line for line in retired_plan), retired_plan
+        assert not any("SCAN message_deliveries" in line for line in retired_plan), retired_plan
 
