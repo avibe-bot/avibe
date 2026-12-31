@@ -309,6 +309,42 @@ jobs:
           path: shots-disk
           if-no-files-found: ignore
           retention-days: 3
+  compaction:
+    if: contains(github.event.head_commit.message, '[compact]')
+    name: A GPT turn is compacted in its middle, rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 5ba03aa97efe879c9e1f6d1af0957931277a5917
+          path: tree
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tree/ui/dist; echo '<!doctype html><html><body></body></html>' > tree/ui/dist/index.html
+          (cd tree && uv sync -q --frozen --python 3.12)
+          export VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH="$(tree/.venv/bin/python row17/compact/engine_manifest.py tree "$RUNNER_TEMP/engine")"
+          tree/.venv/bin/python row17/compact/run_compaction.py tree out --rehearse --runs 2 || bad=1
+          for f in out/run*.log; do echo "== $f"; tail -60 "$f" | cut -c1-600; done
+          exit ${bad:-0}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: compaction
+          path: out
+          if-no-files-found: ignore
+          retention-days: 3
   way-back:
     if: contains(github.event.head_commit.message, '[wayback]')
     name: An engine is taken back, Avibe ${{ matrix.avibe }}, an answer of ${{ matrix.long }} s
