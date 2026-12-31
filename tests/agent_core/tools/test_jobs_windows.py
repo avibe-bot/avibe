@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+import venv
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -422,6 +423,29 @@ async def test_a_job_outlives_the_host_process_that_started_it(tmp_path):
     await restarted.kill(job_id)
     assert _wait_until(lambda: _gone(shell) and _gone(grandchild))
     assert restarted.stop_reason(job_id) == "killed"
+
+
+async def test_a_command_starts_where_avibe_stands_in_a_virtual_environment(tmp_path):
+    """As ``install.ps1`` puts it. Its ``python.exe`` only starts the real one, and that is another process: no command ever began."""
+    venv.create(tmp_path / "venv", system_site_packages=True, with_pip=False)
+    script = (
+        "import asyncio, os, sys\n"
+        "from core.agent_core.tools.base import CallInstance\n"
+        "from core.agent_core.tools.jobs import LocalJobHost\n"
+        "from core.agent_core.tools.shell import Shell\n"
+        "assert sys.prefix != sys.base_prefix\n"
+        "async def main():\n"
+        f"    host = LocalJobHost(r'{tmp_path / 'jobs'}', shell=Shell(sys.executable))\n"
+        f"    job_id = await host.start('print(42)', cwd=r'{tmp_path}', env=dict(os.environ),"
+        " timeout_s=None, call=CallInstance('ses_test', 'msg_1', 1, 'toolu_1'))\n"
+        "    print(await host.wait(job_id, deadline_s=30))\n"
+        "asyncio.run(main())\n"
+    )
+    done = await asyncio.to_thread(
+        subprocess.run, [str(tmp_path / "venv/Scripts/python.exe"), "-c", script], cwd=REPO, capture_output=True, text=True, timeout=90,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "42" in Path(next((tmp_path / "jobs").glob("job_*/output.log"))).read_text()
 
 
 async def test_a_reader_holding_the_logs_open_never_stops_the_command(tmp_path, monkeypatch):

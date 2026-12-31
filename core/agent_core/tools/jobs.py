@@ -135,13 +135,6 @@ STOP_KILLED = "killed"
 STOP_WRAPPER_ERROR = "wrapper_error"
 
 _WINDOWS = os.name == "nt"
-
-
-def _interpreter() -> str:
-    """The Python the wrapper runs in. In a virtual environment on Windows, where ``install.ps1`` puts Avibe, ``python.exe`` only
-    starts the real one and waits for it: the wrapper was another process than the one started here, and no command ever began
-    (hosted Windows, 2026-12-31). The wrapper needs nothing of the environment (``-I -S``)."""
-    return (_WINDOWS and getattr(sys, "_base_executable", None)) or sys.executable
 #: The wrapper, with the helpers it loads beside itself on Windows, as this module was imported.
 _WRAPPER = FrozenScript(
     *(
@@ -650,7 +643,7 @@ class LocalJobHost:
             # its standard streams: UTF-8 mode would also change the encoding of every file it opens.
             child_env.setdefault("PYTHONIOENCODING", "utf-8")
         argv = [
-            _interpreter(),
+            sys.executable,
             "-I",
             "-S",
             "-B",  # on Windows the wrapper loads its helpers by path: no bytecode written beside them
@@ -675,6 +668,13 @@ class LocalJobHost:
             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if _WINDOWS else {}
         )
         try:
+            if _WINDOWS:
+                from vibe.runtime import _owned_python_options
+
+                # In a virtual environment, where ``install.ps1`` puts Avibe, ``python.exe`` only starts the real one: the
+                # wrapper was another process than the one started here, and no command ever began (2026-12-31). It needs nothing
+                # of the environment (``-I -S``), and the command must not hear of it: a Python it starts would take itself for Avibe's.
+                windows["executable"] = _owned_python_options(argv, child_env).get("executable")
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
