@@ -2857,7 +2857,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             confirmed_remove_hops=confirmed_remove_hops,
             confirmed_interruptions=confirmed_interruptions,
         )
-        seeded_vibey = updated.vibey_supply_pending and self._seed_vibey(updated)
+        seeded_vibey = (
+            discovered is not None
+            and updated.vibey_supply_pending
+            and self._seed_vibey(updated)
+        )
         await self._commit_synced(previous, updated)
         if seeded_vibey:
             await self._announce_vibey_seed()

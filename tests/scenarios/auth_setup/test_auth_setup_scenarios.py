@@ -9637,7 +9637,7 @@ def test_standard_to_protected_signing_key_two_passkey_conversion_and_cancel_clo
 
 
 def test_hub_api_key_onboarding_while_engine_download_is_blocked(monkeypatch, tmp_path):
-    """Scenario: AUTH-SETUP-960, closed-loop API key setup during a blocked engine download."""
+    """Scenario: AUTH-SETUP-967, closed-loop API key setup during a blocked engine download."""
     from datetime import datetime, timezone
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import socket
