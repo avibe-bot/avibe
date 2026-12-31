@@ -76,6 +76,12 @@ go to the partner normally. An explicit command with nothing pending receives
 a short “no result waiting” response; silence with nothing pending ends the
 audio connection.
 
+On the managed idle connection, a recent result can be spoken proactively
+during the day if it fits in one complete sentence of up to 12 spoken
+characters in Chinese or mixed Chinese and English, or 55 in English,
+counting spaces and punctuation. A completion notice leaves the result
+pending so you can still ask to hear it.
+
 Only the device's matching final `drained` receipt confirms the whole
 envelope. A disconnect or lost receipt can cause the whole answer to repeat
 after reconnecting. Playback finishes before another capture starts; spoken
@@ -143,7 +149,6 @@ Unpairing, changing the target or switching voice hardware off fences new
 input and pending playback. Accepted work still belongs to its original
 conversation. Only attributable committed replies can be spoken: an
 unaddressed reply to a Turn containing unrelated Web input is withheld.
-There are no idle announcements.
 
 Read conversation history through ordinary Avibe Web with its existing
 access controls. The managed voice mode does not expose a separate hardware
