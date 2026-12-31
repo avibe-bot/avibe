@@ -290,6 +290,20 @@ def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  
         assert _seen(engine, session, said, **quiet) == ('' if nothing_else else seen)
 
 
+def test_a_session_that_answers_in_its_last_message_keeps_it_whole(engine, session):  # noqa: F811
+    """The slip is on for everybody, and yet not every Session is asked for one: a chat app, Windows, a program without our shell."""
+    from storage import turn_speech
+
+    with engine.begin() as conn:
+        speaks = turn_speech.speaks(conn, session)
+        turn_speech.set_every_session(conn, False)
+        assert speaks and turn_speech.slip_enabled(conn) and not turn_speech.speaks(conn, session)
+    assert _seen(engine, session, SLIP) == SLIP
+    with engine.begin() as conn:
+        turn_speech.set_every_session(conn, True)
+    assert _seen(engine, session, SLIP) == 'read the letter'
+
+
 @pytest.mark.parametrize('said', [
     # Somebody's answer: another key beside ours, or ours in another shape.
     '{"next": {"cursor": "abc"}, "items": [1, 2]}', '{"doing": "build", "status": "green", "eta": 5}', '{"did": "did:plc:abc", "handle": "alice.example"}',
