@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
@@ -23,3 +25,17 @@ def prepend_managed_tools_to_path(
     git_changed = git_runtime.prepend_vendored_git_to_path(env, base_env=base_env, working_dir=working_dir)
     rg_changed = ripgrep_runtime.prepend_managed_ripgrep_to_path(env, base_env=base_env)
     return git_changed or rg_changed
+
+
+async def with_managed_tools(env: dict[str, str]) -> dict[str, str]:
+    """The same tools for a Watch or a command Task: the Agent that wrote its command was told that they are there.
+
+    The command's directory is not asked, it may not answer. Without the tools the command runs as it always did.
+    """
+    changed = dict(env)
+    try:
+        await asyncio.to_thread(prepend_managed_tools_to_path, changed, base_env=env, working_dir=None)
+    except Exception:
+        logging.getLogger(__name__).warning("Managed tools could not be put on a background command's PATH", exc_info=True)
+        return env
+    return changed

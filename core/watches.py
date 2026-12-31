@@ -37,6 +37,7 @@ from core.watch_protocol import (
 )
 from core import device_channel_release, watch_worker
 from core.folder_health import FolderTimeout, read_folder
+from core.agent_path import with_managed_tools
 from core.caller_context import background_command_env
 from core.command_runner import SupervisedCommandStartupError, run_supervised_command
 from core.process_isolation import (
@@ -3231,11 +3232,11 @@ class ManagedWatchService:
                 label=f"watch {watch.id}",
                 on_spawn=_register_spawn,
                 max_output_bytes=None,
-                env=background_command_env(
+                env=await with_managed_tools(background_command_env(
                     session_id=watch.session_id,
                     source="watch",
                     metadata=watch.metadata,
-                ),
+                )),
                 # Which watch this waiter belongs to. A waiter that keeps persistent
                 # state per watch -- cursor files, locks -- cannot otherwise tell
                 # itself apart from an identically configured sibling watch, and two

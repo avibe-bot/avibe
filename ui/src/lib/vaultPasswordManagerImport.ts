@@ -22,6 +22,9 @@
  *   labels; `empty` is said only of what is empty.
  * - An SSH key is an ordinary item with the fields `private_key`, `public_key` and `fingerprint`; a
  *   payment card is one with `number`, `expiry`, `cvv` and `holder`.
+ * - Every kind of item that has fields comes in as an ordinary item (a wireless router, an email account,
+ *   a bank account, an identity, a kind not known yet). Only a crypto wallet stays out for its own road,
+ *   and what has nothing but an attached file, which `fields_unread` says.
  * - A secret's name is not sealed. It comes from the item's title; only when the title has no Latin
  *   letter or digit does it come from the main part of the site's domain (`aliyun` of
  *   `signin.aliyun.com`), never from a subdomain, a path or a query.
@@ -63,7 +66,9 @@ export type ImportCategory =
   | 'server'
   | 'api_credential'
   | 'ssh_key'
-  | 'payment_card';
+  | 'payment_card'
+  /** Any other kind: its fields come in as they are. */
+  | 'other';
 
 export type ImportFieldType = 'secret' | 'totp';
 
@@ -194,6 +199,7 @@ type RawFieldCandidate = {
 const CATEGORY_FALLBACK_NAMES: Record<ImportCategory, string> = {
   ssh_key: 'IMPORTED_SSH_KEY',
   payment_card: 'IMPORTED_CARD',
+  other: 'IMPORTED_ITEM',
   login: 'IMPORTED_LOGIN',
   secure_note: 'IMPORTED_NOTE',
   password: 'IMPORTED_PASSWORD',
@@ -473,7 +479,7 @@ function evaluateFieldType(
 function chooseDefaultField(category: ImportCategory, fields: readonly ParsedImportField[]): string {
   const hasField = (name: string) => fields.some((field) => field.fieldName === name);
   if (
-    (category === 'login' || category === 'password' || category === 'database' || category === 'server') &&
+    (category === 'login' || category === 'password' || category === 'database' || category === 'server' || category === 'other') &&
     hasField('password')
   ) {
     return 'password';
@@ -715,20 +721,35 @@ function resolveOnePasswordCategory(rawCategory: string): CategoryResolution {
     case 'card':
       return { kind: 'import', category: 'payment_card', sourceCategory: trimmed || 'Credit Card' };
 
-    case '004':
-    case 'identity':
-      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Identity' };
-    case '006':
-    case 'document':
-      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Document' };
-    case '008':
-    case 'bank account':
-    case 'bankaccount':
-      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Bank Account' };
-
+    // Every other kind, known by name or not (identity 004, document 006, software licence 100, bank
+    // account 101, wireless router 109, email account 111, ...): an ordinary item with the fields it has.
     default:
-      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Unknown' };
+      return { kind: 'import', category: 'other', sourceCategory: trimmed || 'Unknown' };
   }
+}
+
+/** `firstName` gives `first Name`: the words of a camel-case key, for a field's name. */
+function wordsOfKey(key: string): string {
+  return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+}
+
+/**
+ * The plain values of an object known only by its keys (a Bitwarden identity, a kind of item not known
+ * yet), each as a field named after its key. What is no plain value and holds something is named in
+ * `unreadFields`.
+ */
+function plainEntryCandidates(source: Record<string, unknown>, unreadFields: string[]): RawFieldCandidate[] {
+  const candidates: RawFieldCandidate[] = [];
+  for (const [key, raw] of Object.entries(source)) {
+    const label = wordsOfKey(key);
+    if (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') {
+      const value = String(raw);
+      if (value) candidates.push({ rawKey: label, sourceLabel: label, value });
+    } else if (holdsContent(raw)) {
+      unreadFields.push(label);
+    }
+  }
+  return candidates;
 }
 
 type OnePasswordFieldValue =
@@ -995,6 +1016,11 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
           }
         }
 
+        // A document item's file lies in the archive's `files` folder, which is never opened.
+        if (isRecord(details.documentAttributes) && holdsContent(details.documentAttributes)) {
+          unreadFields.push(asTrimmedString(details.documentAttributes.fileName) || 'document');
+        }
+
         const rawTags = Array.isArray(overview.tags)
           ? overview.tags.filter((tag): tag is string => typeof tag === 'string')
           : [];
@@ -1112,19 +1138,18 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
     } else if (typeNum === 5) {
       category = 'ssh_key';
     } else {
-      skipped.push({
-        title,
-        sourceCategory,
-        reason: 'unsupported_category',
-      });
-      continue;
+      // An identity (4), or a kind that came later: an ordinary item with the plain values it has.
+      category = 'other';
     }
 
     const rawFields: RawFieldCandidate[] = [];
     const unreadFields: string[] = [];
+    // The item's own objects that are read by their known shape; every other one is read by its keys below.
+    const readByShape = new Set<string>(['secureNote']);
     let hasSkippedPasskey = false;
 
     if (typeNum === 1 && isRecord(rawItem.login)) {
+      readByShape.add('login');
       const login = rawItem.login;
       const username = asNonEmptyString(login.username);
       if (username) {
@@ -1161,6 +1186,7 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
     }
 
     if (typeNum === 3 && isRecord(rawItem.card)) {
+      readByShape.add('card');
       const card = rawItem.card;
       const cardFields: Array<[string, string]> = [
         ['number', asTrimmedString(card.number)],
@@ -1175,12 +1201,28 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
     }
 
     if (typeNum === 5 && isRecord(rawItem.sshKey)) {
+      readByShape.add('sshKey');
       const sshKey = rawItem.sshKey;
       rawFields.push(...sshKeyFieldCandidates({
         privateKeys: [sshKey.privateKey],
         publicKey: sshKey.publicKey,
         fingerprint: sshKey.keyFingerprint ?? sshKey.fingerprint,
       }));
+    }
+
+    // What this reader has no closer knowledge of (an identity, the object of a kind that came later):
+    // its plain values come in under their own keys, so that none is lost.
+    for (const [key, value] of Object.entries(rawItem)) {
+      if (readByShape.has(key) || !isRecord(value)) continue;
+      rawFields.push(...plainEntryCandidates(value, unreadFields));
+    }
+
+    // An attachment is no part of a JSON export; where one is listed, the item says that it did not come in.
+    if (Array.isArray(rawItem.attachments)) {
+      for (const attachment of rawItem.attachments) {
+        if (!holdsContent(attachment)) continue;
+        unreadFields.push((isRecord(attachment) ? asTrimmedString(attachment.fileName) : '') || 'attachment');
+      }
     }
 
     const notes = asNonEmptyString(rawItem.notes);
