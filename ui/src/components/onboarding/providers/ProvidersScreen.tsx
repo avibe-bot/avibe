@@ -825,6 +825,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // boundary is about installing one, and this is the only button behind which an
     // install is still waiting to happen.
     const migrationAdmitted = writeAdmitted
+      && !scanSilent
       && setupCanAttemptInstall(capability, gatewayEnabled, effectiveRuntimeRead);
 
     const openAdd = React.useCallback((more: boolean, vendor: string | null) => {

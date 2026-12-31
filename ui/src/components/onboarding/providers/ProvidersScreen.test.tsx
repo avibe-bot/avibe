@@ -3062,7 +3062,7 @@ describe('ProvidersScreen — the engine', () => {
         .mockRejectedValueOnce(conflict409)
         .mockResolvedValueOnce({ items: [CODEX_KEY] });
 
-      const { show } = renderScreen({ runtimeRead: readyRegion(runtimeOf('ok')) });
+      const { show, handle } = renderScreen({ runtimeRead: readyRegion(runtimeOf('ok')) });
       await act(async () => {
         await Promise.resolve();
         await Promise.resolve();
@@ -3178,6 +3178,37 @@ describe('ProvidersScreen — the engine', () => {
         labelArgs: { count: 1 },
         disabled: false,
       });
+
+      // 5. Open migration review on a whole scan, then a silent rescan arrives while open:
+      //    the open MigrationDialog disables submission while silent and re-enables on recovery.
+      vi.mocked(modelsApi.scanMigration)
+        .mockReset()
+        .mockResolvedValueOnce({ items: [CODEX_KEY, ...silentRows] })
+        .mockResolvedValueOnce({ items: [CODEX_KEY] });
+
+      await activate(handle);
+      const importDialog = screen.getByRole('dialog');
+      const confirmBtn = within(importDialog).getByRole('button', { name: 'Start migration' }) as HTMLButtonElement;
+      expect(confirmBtn.disabled).toBe(false);
+
+      await show({
+        runtimeRead: readyRegion(runtimeOf('ok', {
+          status: { verified: true, health: 'ok', installed_version: '2.2.0' },
+        })),
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(confirmBtn.disabled).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(confirmBtn.disabled).toBe(false);
     } finally {
       vi.useRealTimers();
     }
