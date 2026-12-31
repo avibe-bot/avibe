@@ -1098,6 +1098,12 @@ scenarios:
     kind: recovery
     layer: unit
     test: tests/test_model_hub_person_asks.py::test_an_engine_that_goes_away_leaves_the_wait_and_a_free_slot
+  - id: MH-PERSON-ASKS-010
+    name: A call admitted after the wait ended is not sent again when the engine loses it
+    status: covered
+    kind: guard
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_an_ordinary_call_that_is_lost_is_not_sent_again
   - id: MH-RETRY-EVIDENCE-001
     name: Unknown buffered success passes through without proving recovery
     status: covered

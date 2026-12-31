@@ -10617,13 +10617,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         raise _pin_unavailable()
                 except ModelHubError as exc:
                     asking, pending.asking = pending.asking, None
-                    if asking is not None and exc.code in {"engine_down", "upstream_protocol_error"}:
-                        # Without the question this request would have met only the wait. So it still does.
-                        if pending.claim is not None:
-                            self.recovery.release(*pending.claim)
-                            pending.claim = None
-                        pending.question_lost = True
-                        continue
+                    if (
+                        asking is not None and exc.code in {"engine_down", "upstream_protocol_error"}
+                        and self.recovery.resting(asking.source_id, asking.model_id)
+                    ):
+                        # Without the question this request would have met only the wait, so it still does. Nothing
+                        # is sent again: the call may have run. Once the wait is over the fault is shown as it is.
+                        raise self._question_lost(asking, pending, **kwargs) from exc
                     projection = exc.turn_outcome
                     if (
                         projection is None or projection.outcome not in {"no_candidate", "exhausted"}
@@ -10681,7 +10681,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         # Another admitted owner can still wake this request early.
                         if not any(hop.recovery == "in_flight" for hop in waitable):
                             # Asked in the walk that just ended: that was the one question.
-                            if asking is None and not pending.question_lost and (question := await self._person_may_ask(request, waitable)):
+                            if asking is None and (question := await self._person_may_ask(request, waitable)):
                                 pending.asking, pending.asked = question, True
                                 if (stream_wait := getattr(request, "vibey_stream", None)) is not None:
                                     stream_wait.patient = True  # One question, never cut short and sent again.
@@ -10722,6 +10722,24 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if pending.claim is not None:
                 self.recovery.release(*pending.claim)
             pending.clear()
+
+    def _question_lost(
+        self, asking: PersonQuestion, pending: RecoveryRequest, *, backend: BackendName, model_id: str,
+        request: Mapping[str, Any], **_kwargs: object,
+    ) -> ModelHubError:
+        if pending.claim is not None:
+            self.recovery.release(*pending.claim)
+            pending.claim = None
+        config, resolution = self._inspect_terminal_chain(
+            backend=backend, model_id=model_id, reasoning_effort=_routing_effort(request),
+        )
+        pending.reason = "quota_exhausted"
+        pending.quota = self.recovery.waiting_quota(self._source(config, asking.source_id), asking.model_id)
+        outcome = self._produce_no_candidate_terminal_outcome(config=config, resolution=resolution)
+        return self._recovery_exhausted(ModelHubError(
+            "mapping_target_unavailable", status=409, turn_outcome=outcome, blockers=exact_hop_blockers(resolution),
+            supply_state=outcome.supply_facts.supply_state if outcome.supply_facts is not None else None,
+        ), pending)
 
     def _recovery_exhausted(self, error: ModelHubError, pending: RecoveryRequest) -> ModelHubError:
         # The walk's own failure is the most recent one; otherwise the reason the request was waiting out.

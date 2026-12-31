@@ -312,6 +312,21 @@ async def test_an_engine_that_goes_away_leaves_the_wait_and_a_free_slot(hub, mon
     assert (await hub.say("person-2"))[0] == 200
 
 
+async def test_an_ordinary_call_that_is_lost_is_not_sent_again(hub):
+    """MH-PERSON-ASKS-010: another chat ended the wait while this one looked up who wrote. Its call may have run."""
+    await hub.use_up()
+    known = threading.Event()
+    hub.gateway.person_began_turn = lambda turn_id: known.wait(5) if turn_id == "person-1" else True
+    hub.moment += 1
+    slow = asyncio.create_task(hub.say("person-1", tick=0))
+    await asyncio.sleep(0.2)
+    assert (await hub.say("person-2", tick=0))[0] == 200
+    hub.script.append((None, {}))
+    known.set()
+    status, cut = await slow
+    assert status != 200 and cut is None and len(hub.asked) == 2
+
+
 async def test_leave_to_ask_is_checked_again_at_the_door(hub):
     """Another chat was refused while this one still looked up who wrote: that is its answer, too."""
     await hub.use_up()
