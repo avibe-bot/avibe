@@ -439,8 +439,13 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
             return Boolean(info.engine_request_seen && info.engine_hold_active);
           }, { timeout: 30_000, intervals: [300], message: 'EngineHoldProxy must observe active engine download request in flight' })
           .toBe(true);
+        // Wait for the visible downloading banner ("正在下载模型要用的组件…" / "Downloading") before clicking Add more!
+        await expect(
+          page.getByText(lang === 'zh' ? /正在下载模型要用的组件|正在下载/ : /Downloading|downloading/i).first(),
+          '#7239 hold-engine cell MUST visibly show downloading progress before API key is typed',
+        ).toBeVisible({ timeout: 25_000 });
         const preDialogText = await page.evaluate(() => document.body.innerText);
-        const engineStillDownloadingBeforeKey = /加载中|正在安装|正在启动|下载|Loading|Installing|Starting|downloading/i.test(preDialogText);
+        const engineStillDownloadingBeforeKey = /正在下载|下载|正在安装|Downloading|downloading|Installing/i.test(preDialogText);
         expect(engineStillDownloadingBeforeKey, '#7239 hold-engine cell MUST prove engine is still downloading before API key is typed').toBe(true);
         notes['keyBeforeEngine7239'] = { engineStillDownloadingBeforeKey, holdEngine: true, proxyHeldDuringKeySave: true };
         await captureScreen(page, outWithProvider, '06-providers-before-add-7239');
@@ -448,6 +453,10 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         const addMoreCard = page.locator('button').filter({ hasText: lang === 'zh' ? /添加更多/ : /Add more/i }).first();
         await expect(addMoreCard, '#7239: Add more (订阅 / API Key) card must be enabled while engine is still downloading').toBeEnabled({ timeout: 15_000 });
         await addMoreCard.click();
+        await page.waitForTimeout(400);
+        if ((await page.locator('[role="dialog"]').count()) === 0) {
+          await addMoreCard.click();
+        }
         const holdOutcome = await fillCustomApiKeyInDialog(
           page,
           ready.standin_url,

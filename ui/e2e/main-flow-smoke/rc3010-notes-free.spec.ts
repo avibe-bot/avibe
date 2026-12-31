@@ -145,11 +145,19 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
     await dlg.getByRole('tab', { name: /API Key/i }).or(dlg.locator('button').filter({ hasText: /^API Key$/i })).first().click();
     await dlg.locator('input[autocomplete="url"], input[placeholder*="http"]').first().fill(ready.standin_url);
     await dlg.locator('input[type="password"], input[autocomplete="off"]').last().fill(ready.standin_key);
-    await page.waitForTimeout(1200);
+    await expect
+      .poll(async () => {
+        const note = await dlg.locator('[data-detection]').first().getAttribute('data-detection').catch(() => null);
+        return note === 'detected' || note === 'unrecognised';
+      }, { timeout: 15_000, intervals: [200] })
+      .toBe(true)
+      .catch(() => {});
     const anthBtn = dlg.locator('button').filter({ hasText: /Anthropic/i }).first();
-    if ((await anthBtn.count()) > 0 && (await anthBtn.isVisible()) && (await anthBtn.getAttribute('aria-pressed')) !== 'true') {
+    await expect(anthBtn, 'Anthropic Messages format button must be visible after detection').toBeVisible({ timeout: 10_000 });
+    if ((await anthBtn.getAttribute('aria-pressed')) !== 'true') {
       await anthBtn.click();
     }
+    await expect(anthBtn, 'Anthropic Messages format button must be pressed').toHaveAttribute('aria-pressed', 'true', { timeout: 5_000 });
     await dlg.locator('button[type="submit"], button').filter({ hasText: /^添加$/ }).last().click();
     await expect(dlg).toHaveCount(0, { timeout: 60_000 });
     await page.getByRole('button', { name: /继续，选择 AI 助手/ }).first().click();
