@@ -839,9 +839,19 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     return Unsaid(words, address, number, app, place=place) if words else None
 
 
-#: What one command of a shell says, and to whom: a here-document, or what a PowerShell pipes. In quotes, so that nothing in it is a variable.
-_SAYS = re.compile(r"""vibe\ send\ (?P<to>[^\n|;&<>]*?)<<'(?P<end>\w+)'[ \t]*\r?\n(?P<words>.*?)\n(?P=end)(?=\s|$)
-    | @'[ \t]*\r?\n(?P<piped>.*?)\r?\n'@[ \t]*\|[ \t]*vibe\ send\ (?P<heard>[^\n|;&<>]*)""", re.DOTALL | re.VERBOSE)
+#: What one command of a shell says, and to whom: a here-document, or what a PowerShell pipes or puts behind the address. Only what no
+#: shell would change: in single quotes, or in double ones without any of its signs, and a whole statement, not a piece of a longer one
+#: (a line that ends in a comma or a sign goes on below).
+_SAYS = re.compile(r"""vibe\ send\ (?P<to>[^\n|;&<>]*?)(?:<<'(?P<end>\w+)'[ \t]*\r?\n(?P<words>.*?)\n(?P=end)(?=\s|$) | @'[ \t]*\r?\n(?P<behind>.*?)\r?\n'@)
+    | (?:@'[ \t]*\r?\n(?P<piped>.*?)\r?\n'@
+        | (?:^|[;&]|(?<![\s,+|(=&`-])[ \t]*\r?\n)\s*(?:(?:echo|Write-Output)[ \t]+)?(?:'(?P<single>(?:[^']|'')*)'|"(?P<double>[^"$`\\]*)"))
+      [ \t]*\|[ \t]*vibe\ send\ (?P<heard>[^\n|;&<>]*)""", re.DOTALL | re.VERBOSE)
+
+
+def _says(command: str) -> list[tuple[str, str]]:
+    """What the command says, each with the arguments that name its reader."""
+    return [(found["to"] or found["heard"] or "", found["words"] or found["behind"] or found["piped"] or found["double"] or (found["single"] or "").replace("''", "'"))
+            for found in _SAYS.finditer(command)]
 
 
 def _never_ran(conn: Connection, session_id: str, turn_id: str, place: int | None) -> Unsaid | None:
@@ -869,7 +879,7 @@ def _never_ran(conn: Connection, session_id: str, turn_id: str, place: int | Non
             "AND context_seq IS NOT NULL AND instr(content_json, 'vibe send') ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars().all():
         for call in message_from_dict(json.loads(row)["model"]["message"]).tool_calls:
             command = str(call.arguments.get("command") or "")
-            said = [(found["to"] or found["heard"] or "", found["words"] or found["piped"] or "") for found in _SAYS.finditer(command)]
+            said = _says(command)
             if call.id not in dead:
                 if any(_is_told(to, address) for to, _ in said) or command.count("vibe send ") > len(said):
                     return None

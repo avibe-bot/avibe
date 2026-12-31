@@ -124,13 +124,32 @@ HELLO = "@'\n你好！我是 Vibey。\n\n---\n[🚀 我有个任务] | [💡 你
 AGAIN = "@'\n你好！刚才我这边的命令一时启动不了，所以回复晚了。\n'@ | vibe send main/{n}"
 LOOKS = 'Get-Command vibe -ErrorAction SilentlyContinue'
 QUOTED = '"你好呀！`n[随便聊聊]" | vibe send main/{n}'
+SHORT = "'《店规》写的是：下午 6 点（18:00）关门，周日休息。' | vibe send main/{n}"
+BEHIND = "vibe send main/{n} @'\n店规里写的是 18:00 关门，周日休息。\n'@"
 UNIX = "vibe send --todo 'pick one' main/{n} <<'MSG_END'\nIt is $42.\nMSG_END"
+
+
+@pytest.mark.parametrize('command, words', [
+    ("'It''s 6.' | vibe send main/1", "It's 6."), ("cd C:/shop; 'Six.' | vibe send main/1", 'Six.'), ("echo 'Six.' | vibe send main/1", 'Six.'),
+    ('"D 盘还剩 40 GB。" | vibe send main/1', 'D 盘还剩 40 GB。'), ("$x = 6\n'Six.' | vibe send main/1", 'Six.'), ("'One.\nTwo.' | vibe send main/1", 'One.\nTwo.'),
+    ("cd shop\r\n\r\n  'Six.' | vibe send main/1", 'Six.'),
+    # What the shell would have put there nobody knows.
+    ('"It is $x." | vibe send main/1', None), ('"One`nTwo" | vibe send main/1', None), ('"C:\\shop" | vibe send main/1', None),
+    # A piece of something longer.
+    ("$x + 'b' | vibe send main/1", None), ("$x -replace 'a','b' | vibe send main/1", None), ("Get-Content 'a.txt' | vibe send main/1", None),
+    ("'One.',\n'Two.' | vibe send main/1", None), ("'One.', \r\n'Two.' | vibe send main/1", None), ("$x +\n\n'b' | vibe send main/1", None), ("Out-File `\n'b' | vibe send main/1", None),
+    ("('a' + 'b') | vibe send main/1", None), ("'a'.ToUpper() | vibe send main/1", None), ("'a' | Out-String | vibe send main/1", None), ("vibe send main/1 'Six.'", None),
+    ("vibe send main/1 --todo 'a or b'", None),
+])
+def test_only_words_that_no_shell_changes_are_read_out_of_a_command(command, words):
+    assert closing_slip._says(command) == ([(command.rpartition('vibe send ')[2], words)] if words else [])
 
 
 @pytest.mark.parametrize('commands, ran, seen', [
     ([HELLO, LOOKS, None, AGAIN], [], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']), ([HELLO, None, LOOKS], [], ['你好！我是 Vibey。']),
     # The last one that can be read: in double quotes a shell may put something else in its place.
     ([HELLO, None, QUOTED], [], ['你好！我是 Vibey。']), ([QUOTED, None, QUOTED], [], []), ([UNIX, None], [], ['It is $42.']),
+    ([SHORT, None], [], ['《店规》写的是：下午 6 点（18:00）关门，周日休息。']), ([BEHIND, None], [], ['店规里写的是 18:00 关门，周日休息。']),
     # For somebody else, or no words at all.
     ([HELLO.replace('main/{n}', 'product'), None], [], []), (['vibe send --react 👍 main/{n}', None], [], []), ([HELLO.replace('vibe send', 'vibe send --edit'), None], [], []),
     # One ran and was refused: Avibe has said why, and the end is what it chose. Whether one that nobody can read did so, neither.
