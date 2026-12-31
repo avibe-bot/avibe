@@ -398,7 +398,7 @@ class _ModelHubUsageAndProbeMixin:
             await _service().recover_native_migration(self)
         except MigrationPausedError:
             # Its assistants stay closed, the journal holds them. Everything else starts without it.
-            logger.warning("Model Hub import waits for a folder that does not answer; its assistants stay closed until then")
+            logger.warning("Model Hub import waits for a folder that cannot be read; its assistants stay closed until then")
             self._finish_takeover_later()
             return
         except (TakeoverStateError, OSError):
@@ -406,8 +406,10 @@ class _ModelHubUsageAndProbeMixin:
             # writer or native launch. Controller recovery preserves this gate.
             self.migration_blocked_backends.update(MODEL_HUB_NATIVE_BACKENDS)
             raise ModelHubError("migration_item_conflict", status=409) from None
-        if self._runtime_resume_stopped:
-            return
+        if not self._runtime_resume_stopped:
+            self._resume_runtime_later()
+
+    def _resume_runtime_later(self) -> None:
         self._runtime_resume_authorized = True
         task = self._runtime_resume_task
         if task is None or task.done():
@@ -421,10 +423,11 @@ class _ModelHubUsageAndProbeMixin:
             self._takeover_task = asyncio.create_task(self._finish_takeover(), name="model-hub-takeover-later")
 
     async def _finish_takeover(self) -> None:
-        """Nobody has to press anything or start Avibe again once the folder answers."""
+        """Nobody has to press anything or start Avibe again once the folder is back."""
 
-        from core.backend_restart import NativeMigrationBlockedError
+        from vibe.native_oauth_store import NativeOAuthError
 
+        said = None
         while True:
             try:
                 await asyncio.wait_for(self._takeover_stopped.wait(), timeout=_TAKEOVER_RETRY_S)
@@ -433,16 +436,29 @@ class _ModelHubUsageAndProbeMixin:
                 pass
             try:
                 await _service().recover_native_migration(self)
-            except (MigrationPausedError, NativeMigrationBlockedError):
-                continue  # The folder is still silent, or its assistant runs outside of Avibe just now.
-            except Exception:
-                if self.migration_journal.load() is not None:
-                    logger.exception("Model Hub import could not be finished; its assistants stay closed")
+                break
+            except MigrationPausedError:
+                continue
+            except Exception as exc:
+                if not self._takeover_is_open():
+                    break  # It has been brought back, and says so once.
+                # Somebody changed what the journal holds, or a login: no later look mends that, and one at the
+                # keychain may ask the person each time.
+                if isinstance(exc, (TakeoverStateError, MigrationConflictError, NativeOAuthError)):
+                    logger.exception("Model Hub import cannot be finished; its assistants stay closed")
                     return
-                # It has been brought back, and says so once.
-            logger.info("Model Hub import that waited for a folder is settled")
-            await self.recover_runtime_intent()
-            return
+                # All else passes: an engine that is down, an assistant that runs outside of Avibe just now.
+                if (error := (type(exc), str(exc))) != said:
+                    logger.warning("Model Hub import is not finished yet and is tried again", exc_info=True)
+                said = error
+        logger.info("Model Hub import that waited for a folder is settled")
+        self._resume_runtime_later()
+
+    def _takeover_is_open(self) -> bool:
+        try:
+            return self.migration_journal.load() is not None
+        except (TakeoverStateError, OSError):
+            return True  # Unknown is not settled.
 
     async def _resume_runtime_intent(self) -> bool | None:
         waits = iter(_INSTALL_WAITS_S)

@@ -106,7 +106,8 @@ class MigrationConflictError(ValueError):
 
 
 class MigrationPausedError(MigrationConflictError):
-    """A confirmed takeover stands before a folder that does not answer. Its journal stays, and it goes on from there."""
+    """A confirmed takeover stands before a folder that does not answer or is away with its drive. Its journal stays,
+    and it goes on from there."""
 
 
 class MigrationCredentialsInvalidError(RuntimeError):
@@ -2209,6 +2210,9 @@ def _read_files(
         folders.setdefault(edit.path.parent, []).append(edit)
 
     def look(folder: Path) -> None:
+        # A drive that is unplugged takes the folder along. A file somebody changed or removed leaves it behind.
+        if any(edit.before is not None for edit in folders[folder]) and not folder.exists():
+            raise silent
         for edit in folders[folder]:
             read(edit)
 
@@ -2350,9 +2354,9 @@ async def _resume_takeover(
             # the dependency here cannot publish them. An unavailable runtime
             # must leave a working native login intact.
             await host._ensure_runtime_dependency()
+            await run_owned_in_thread(_compare_files, record)  # Can take seconds, so before the look at who is running.
             await verify_idle()
             await _verify_clean_native_stores(host, record)
-            await run_owned_in_thread(_compare_files, record)
             for edit in record.get("keychain", []):
                 await asyncio.to_thread(apply_keychain_edit, edit)
             await run_owned_in_thread(_apply_files, record)
@@ -2778,12 +2782,13 @@ async def apply_native_migration(
 
 
 async def recover_native_migration(host: MigrationHost) -> None:
-    """Recover confirmed work before CPA runtime recovery or native admission."""
-    record = host.migration_journal.load()
-    if record is None or record["phase"] == "complete":
-        return
-    host.migration_blocked_backends.update(record["backends"])
+    """Recover confirmed work before CPA runtime recovery or native admission, or later than that when it had to wait."""
     async with host._migration_lock:
+        # Read under the lock: a person's own Retry may have settled this very record meanwhile.
+        record = host.migration_journal.load()
+        if record is None or record["phase"] == "complete":
+            return
+        host.migration_blocked_backends.update(record["backends"])
         async with host.migration_guard(tuple(record["backends"])) as verify_idle:
             async with host._mutation_lock:
                 try:
