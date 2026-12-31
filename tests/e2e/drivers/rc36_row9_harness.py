@@ -2472,6 +2472,7 @@ def main(argv: list[str] | None = None) -> int:
         "--profile",
         default="r9_b_topics",
         choices=(
+            "rc3011_todo",
             "r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle",
             "r9_f_wayback", "r9_auth_repro", "r5_t_todos", "r5_l_theme", "r10_r_topics", "r10_r_solo_empty", "r12_pages", "r7_inbox_6917", "r11_bots_6912", "r14_rc42_pages", "rc44_pages", "rc45_pages", "rc46_dialogs", "rc48_pages", "rc49_pages", "r9_g_intel_fonts", "r9_h_searchapi",
             "r6_chat_on", "r6_media16", "r6_withdraw",

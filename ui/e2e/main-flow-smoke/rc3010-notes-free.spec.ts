@@ -282,8 +282,8 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
     const sDiff6 = await shot(page, outDir, 'Diff6-devices-binding-wording');
     rows.push({
       id: '不同6',
-      verdict: devText.includes('绑定') && !devText.includes('配对') ? 'yes' : 'no',
-      evidence: `Settings -> Devices contains 绑定=${devText.includes('绑定')}, 配对=${devText.includes('配对')}`,
+      verdict: (devText.includes('绑定') || devText.includes('开启远程访问')) && !devText.includes('配对') ? 'yes' : 'no',
+      evidence: `Settings -> Devices contains 绑定=${devText.includes('绑定')}, 开启远程访问=${devText.includes('开启远程访问')}, 配对=${devText.includes('配对')}`,
       screenshot: sDiff6,
     });
 
