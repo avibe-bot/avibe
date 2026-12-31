@@ -67,6 +67,10 @@ class NotConfirmed(RuntimeError):
     """Something of this word may be there already, so nothing more of it is sent."""
 
 
+class NoId(NotConfirmed):
+    """The app has taken it without an error, and only named no message."""
+
+
 #: A file is read whole before any app hears of it. The first one: larger than the app takes (``attachment_io``).
 _NEVER_LEFT = (errno.EFBIG, errno.ENOENT, errno.EACCES, errno.EPERM, errno.EISDIR)
 #: Slack: "some aspect of the operation succeeded" is possible behind either.
@@ -129,7 +133,7 @@ class Once:
                 raise
             if not sent:  # Without an id it has said nothing.
                 self._word.silent = True
-                raise NotConfirmed("the app named no message")
+                raise NoId("the app named no message")
             self._word.sent.append(str(sent))
             return sent
 

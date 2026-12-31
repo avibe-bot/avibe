@@ -115,6 +115,17 @@ def test_what_became_of_the_line_is_not_what_became_of_the_word(files, platform,
     assert (word.sent, word.silent, word.stopped) == (["F1"], False, None)
 
 
+def test_a_file_the_app_took_without_an_id_is_not_called_lost_but_those_behind_it_are(files):
+    """Of such an answer nothing more is sent, since nobody knows what is there."""
+    app, word = App(result=""), OneTry(heard=False)
+    token = ONE_TRY.set(word)
+    try:
+        _send(Once(app, word), *((name, files[name]) for name in ("报告.pdf", "gut.txt")))
+    finally:
+        ONE_TRY.reset(token)
+    assert app.there == [("file", "报告.pdf"), ("T", "文件没发出来：gut.txt")]
+
+
 def test_avibes_own_page_gets_no_line(tmp_path):
     app = App()
     _send(app, ("weg.pdf", tmp_path / "weg.pdf"), platform="avibe")

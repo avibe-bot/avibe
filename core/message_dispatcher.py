@@ -29,7 +29,7 @@ from modules.agents.catalog import AGENT_BACKENDS
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
-from modules.im.one_try import NOT_CONFIRMED, ONE_TRY, LostFile, Once, OneTry, beside, refusal
+from modules.im.one_try import NOT_CONFIRMED, ONE_TRY, LostFile, NoId, Once, OneTry, beside, refusal
 from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
@@ -5145,7 +5145,7 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         file_name=upload_title,
                     )
-                else:
+                elif not isinstance(err, NoId):  # The app has not refused that one.
                     unsaid.append(_file_name_said(fl, item))
 
         # Avibe's own page opens a file where it lies: nothing is sent there.
