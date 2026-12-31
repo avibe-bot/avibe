@@ -40,6 +40,10 @@ SILENCE_MAX_AGE_SECONDS = 7 * 24 * 3600
 # Start replacing the supervised process a minute before the 24h key limit.
 # Its ephemeral QUIC identity is unrelated to the instance TLS certificate.
 ENDPOINT_TURNOVER_SECONDS = 24 * 3600 - 60
+# The key is replaced only on a yes this young: one report's interval and a
+# minute. A report that is overdue may be the beginning of a silence, and a new
+# key reaches clients only through the public origin.
+TURNOVER_YES_MAX_AGE_SECONDS = 6 * 60
 TURNOVER_SHUTDOWN_WAIT_SECONDS = 15.0
 CONFIG_POLL_INTERVAL_SECONDS = 0.5
 BINARY_REFRESH_INTERVAL_SECONDS = 5.0
@@ -327,6 +331,9 @@ class DirectAccessLifecycle:
         # The last yes is older than PERMISSION_MAX_AGE_SECONDS and the open
         # endpoint is kept (``_observe_silence``).
         self._silent = False
+        # The last yes is older than TURNOVER_YES_MAX_AGE_SECONDS: the key's
+        # daily replacement waits for the next one (``_observe_silence``).
+        self._turnover_waits = False
         # From the last yes: the backend may shorten the limit, or end it with 0.
         self._silence_limit = float(SILENCE_MAX_AGE_SECONDS)
         self._resume_required = False
@@ -518,12 +525,19 @@ class DirectAccessLifecycle:
         if silent and not self._permission_held():
             self._deny("permission_expired")
             return
+        # The key's daily replacement waits for the next answer: a new key
+        # reaches clients only through the public origin. It waits from the
+        # first report that is overdue, before the silence has a name.
+        waits = self._permission_allowed is True and not (
+            self._permission_received_at is not None
+            and 0 <= suspend_elapsed() - self._permission_received_at < TURNOVER_YES_MAX_AGE_SECONDS
+        )
+        if waits != self._turnover_waits:
+            self._turnover_waits = waits
+            self._rendezvous.set_retirement(self._retire_at(), publisher=self._publisher)
         if silent == self._silent:
             return
         self._silent = silent
-        # The key's daily replacement waits for the next answer: a new key
-        # reaches clients only through the public origin.
-        self._rendezvous.set_retirement(self._retire_at(), publisher=self._publisher)
         if not silent:
             if self._permission_fresh():
                 logger.info("Direct access: avibe.bot answered again")
@@ -540,6 +554,7 @@ class DirectAccessLifecycle:
     def _deny(self, reason: str) -> None:
         self._invalidate()
         self._silent = False
+        self._turnover_waits = False
         self._permission_allowed = False
         self._public_traversal_allowed = False
         self._permission_received_at = None
@@ -566,7 +581,7 @@ class DirectAccessLifecycle:
                 and bool(self._supervisor.status.endpoint_id))
 
     def _retire_at(self) -> float | None:
-        return None if self._silent else self._endpoint_retire_at
+        return None if self._turnover_waits else self._endpoint_retire_at
 
     async def prepare_pairing_change(self) -> str:
         """Fence starts, then let the one resource owner stop before key discard.
