@@ -14876,7 +14876,7 @@ def _run_remote_pair(args) -> int:
 
     from vibe import remote_login_agent
 
-    if False:  # As for `vibe remote login`, and before anything is read or resumed.
+    if remote_login_agent._inside_avibe():  # As for `vibe remote login`, and before anything is read or resumed.
         if getattr(args, "json", False):
             _print_cli_payload("remote_pair", ok=False, error="inside_avibe", hint=remote_login_agent.TEXT["inside"])
         else:
