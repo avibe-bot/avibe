@@ -291,6 +291,17 @@ def test_strangers_cannot_fill_the_list(install, monkeypatch, his):  # noqa: F81
     assert sign_in(monkeypatch, install, browser).headers["Location"].startswith("/new-device/wait")
 
 
+def test_waiting_uses_up_no_sign_in(install, monkeypatch, his):  # noqa: F811
+    """Two devices that wait behind one address ask more often in a minute than anybody may sign in."""
+    stranger = knock(install, monkeypatch)
+    for _ in range(ui_server._AUTH_RATELIMIT_MAX_PER_WINDOW + 1):
+        assert stands(stranger)["state"] == "waiting"
+    assert stranger.get("/auth/login", base_url=ORIGIN).status_code == 302
+    for _ in range(ui_server._WAIT_RATELIMIT_MAX_PER_WINDOW):
+        last = stranger.get("/auth/new-device/wait", base_url=ORIGIN).status_code
+    assert last == 429
+
+
 def test_the_mail_that_asks_goes_only_while_somebody_waits(install, monkeypatch, his):  # noqa: F811
     calls, rung = [], []
     monkeypatch.setattr("vibe.account_session_revoke.post_once", lambda _c, _s, body, _r: calls.append(body["kind"]) or (204, None))

@@ -2903,6 +2903,8 @@ def _oauth_callback_error_response(
 # its own guard. (The per-store cap and per-log throttles remain as cheap backstops.)
 _AUTH_RATELIMIT_WINDOW_SECONDS = 60.0
 _AUTH_RATELIMIT_MAX_PER_WINDOW = 60  # a real login spends a handful; this only stops floods
+# The page of a device that waits asks every three seconds. Several at one address must not use up the sign-ins from there.
+_WAIT_RATELIMIT_MAX_PER_WINDOW = 240
 _AUTH_RATELIMIT_MAX_TRACKED_CLIENTS = 4096
 _auth_ratelimit_lock = threading.Lock()
 # Bounded LRU of client -> [window_start_monotonic, count]; the least-recently-seen
@@ -2935,9 +2937,10 @@ def _auth_client_id() -> str:
     return f"peer:{(request.remote_addr or 'unknown').strip()}"
 
 
-def _auth_rate_limited() -> bool:
-    """True when the caller has exceeded the unauthenticated /auth request budget."""
-    client = _auth_client_id()
+def _auth_rate_limited(*, waits: bool = False) -> bool:
+    """True when the caller has exceeded the unauthenticated /auth request budget, or the waiting page's own (``waits``)."""
+    client = f"waits:{_auth_client_id()}" if waits else _auth_client_id()
+    allowed = _WAIT_RATELIMIT_MAX_PER_WINDOW if waits else _AUTH_RATELIMIT_MAX_PER_WINDOW
     now = time.monotonic()
     with _auth_ratelimit_lock:
         bucket = _auth_ratelimit.get(client)
@@ -2950,7 +2953,7 @@ def _auth_rate_limited() -> bool:
             _auth_ratelimit[client] = [now, 1]
             _auth_ratelimit.move_to_end(client)
             return False
-        if bucket[1] >= _AUTH_RATELIMIT_MAX_PER_WINDOW:
+        if bucket[1] >= allowed:
             return True
         bucket[1] += 1
         _auth_ratelimit.move_to_end(client)
@@ -11967,7 +11970,7 @@ def new_device_waits():
     from storage.importer import ensure_sqlite_state
     from vibe import remote_access
 
-    if _auth_rate_limited():
+    if _auth_rate_limited(waits=True):
         return _auth_rate_limit_response()
     config = _load_remote_access_config()
     if config is None or not _is_remote_access_request(config) or not (token := _oauth_device_id()):
