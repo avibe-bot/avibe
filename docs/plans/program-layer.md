@@ -233,7 +233,8 @@ out. So when the public address led to the sign-in page right before the change,
 it has to do so within two minutes after it, whatever the layer touches, and a
 one-time challenge proves that the answer is the new program's. Else the program
 that ran before returns by itself. An address that was down before judges no
-layer. A layer that touches remote access, sign-in or unlocking has to pass in
+layer. A line that fails in just those two minutes sends a good layer back as
+well, and that one is not offered again; the next is soon there. A layer that touches remote access, sign-in or unlocking has to pass in
 any case, and the new program must also be able to read the sign-in registry and
 the Vault's state. No session is used or kept.
 
@@ -243,8 +244,9 @@ kept. They are file-system clones beside the database. Measured with a copy of
 27 GB: 8 ms to 0.8 s for one copy, under a second of waiting for a writer, no
 space at first, and about 3.5 GB a day for what changes afterwards. Below 20 GB
 of free space the oldest go; below 10 GB all go, none is made, and a
-change is refused at the press, with that reason. They lead back from a bad program; a broken disk
-needs a backup on another one.
+change is refused at the press, with that reason. Time Machine does not back them up, since it would
+take each for a new file of 27 GB. They lead back from a bad program; a broken
+disk needs a backup on another one.
 
 ## Pieces
 
