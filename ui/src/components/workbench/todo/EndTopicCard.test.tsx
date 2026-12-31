@@ -404,7 +404,7 @@ describe('EndTopicCard and endTopic helpers', () => {
         <button
           type="button"
           data-trigger-put=""
-          onClick={() => addTodo({ sessionId: 'top_1', messageId: 'm_end_1', partner: 'main', topic: 'T', line: 'L' })}
+          onClick={() => addTodo({ sessionId: 'top_1', messageId: 'm_end_1', partner: 'main', topic: 'T', title: 'Chat', line: 'L' })}
         >
           Put
         </button>
