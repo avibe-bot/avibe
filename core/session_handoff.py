@@ -144,15 +144,22 @@ def render_backend_handoff(
     from_backend = str(handoff.get("from_backend") or "")
     from_label = display_name_for_backend(from_backend) if from_backend else "another"
     to_label = display_name_for_backend(to_backend) if to_backend else "a new"
+    if from_backend and from_backend == to_backend:  # ``leave_lost_native``: the program is the same, its record is gone.
+        why, before = "Your own record of this conversation is gone. This is its end from Avibe's record.", "from before"
+    else:
+        why = (
+            f"It ran on the {from_label} backend until the user"
+            f" switched it to {to_label}, so you start without that backend's context."
+        )
+        before = "from before the switch"
     head = [
         "[Avibe handoff]",
         (
-            f"This continues Avibe session `{session_id}`. It ran on the {from_label} backend until the user"
-            f" switched it to {to_label}, so you start without that backend's context. The working directory,"
+            f"This continues Avibe session `{session_id}`. {why} The working directory,"
             " its files, and everything Avibe holds for this session (Watches, Tasks, delegated runs) are unchanged."
         ),
         (
-            "Continue the work from the record below. Tool calls and their outputs from before the switch are not"
+            f"Continue the work from the record below. Tool calls and their outputs {before} are not"
             " in it; read files or re-run commands when you need them."
         ),
     ]

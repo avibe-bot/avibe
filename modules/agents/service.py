@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Iterable, Optional
 
+from core.agent_output import Notice, emit_output
 from core.inbox_events import publish_runtime_activity
 from core.run_settlement import SETTLED_BY_BACKEND_REFRESH
 from core.session_activities import SessionActivityRegistry
@@ -27,7 +28,10 @@ from .base import (
     AGENT_TURN_TOKEN,
     AgentRequest,
     BaseAgent,
+    NativeHistoryLost,
 )
+from .catalog import display_name_for_backend
+from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
 
@@ -413,6 +417,21 @@ class AgentService:
             return self.agents[target]
         raise KeyError(target)
 
+    async def _go_on_from_record(self, agent: BaseAgent, request: AgentRequest) -> None:
+        """Start the Turn once more, in a new conversation of the same program that begins with Avibe's record.
+
+        The Session owes the record now (``leave_lost_native``), so a Turn that a cut keeps from it here gets it at
+        its next start. The chat says so once, before anything the new conversation answers.
+        """
+        await self.controller.message_handler._attach_backend_handoff(request.context, agent.name, request)
+        language = str(getattr(getattr(self.controller, "config", None), "language", "en") or "en")
+        try:
+            await emit_output(self.controller, request.context, Notice(
+                i18n_t("info.goingOnFromRecord", language, backend=display_name_for_backend(agent.name))))
+        except Exception:
+            logger.warning("Could not say that the chat goes on from Avibe's record", exc_info=True)
+        await agent.handle_message(request)
+
     async def handle_message(self, agent_name: str, request: AgentRequest):
         from storage.configured_assistants import configured_id
 
@@ -585,7 +604,10 @@ class AgentService:
                     request.vibe_agent_model = selected_model
             if admitted_adapter is not None:
                 await self.controller.backend_restart_coordinator.admit_configured(agent)
-            await agent.handle_message(request)
+            try:
+                await agent.handle_message(request)
+            except NativeHistoryLost:
+                await self._go_on_from_record(agent, request)
             await self._flush_pending_session_bind(request.context)
         except asyncio.CancelledError:
             # Shutdown / SIGTERM / supersede cancels the turn mid-flight. Without a

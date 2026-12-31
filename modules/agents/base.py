@@ -18,6 +18,7 @@ from core.agent_session_context import resolve_context_agent_session_target
 from core.agent_output import DeliveryReceipt, Reply, TurnEnd, TurnOutcome, emit_output
 from core.citations import CitationBundle
 from core.message_output import MessageOutput, terminal_turn_output
+from core.native_dispatch_phase import backend_dispatch_attempted
 from core.reply_enhancer import strip_silent_blocks
 from core.runtime_activation import RuntimeActivationIdentity
 
@@ -43,6 +44,10 @@ def message_with_files(message: str, files: Sequence[FileAttachment] | None) -> 
             lines.append(f"- {label}: {file.local_path} ({file.mimetype}{size})")
     file_info = "\n".join(lines)
     return f"{message}{file_info}" if message.strip() else file_info.lstrip()
+
+
+class NativeHistoryLost(Exception):
+    """Nothing was sent, and the Session is free of the conversation its program has lost: start the Turn once more."""
 
 
 @dataclass
@@ -147,6 +152,33 @@ class BaseAgent(ABC):
         if callable(getter):
             return getter(context)
         return self.im_client
+
+    async def leave_lost_native(self, request: AgentRequest, native_session_id: str) -> bool:
+        """Whether the chat can go on from Avibe's record, now that the program is known to have lost its own.
+
+        The adapter then settles what it holds of this attempt and raises ``NativeHistoryLost``;
+        else it reports the loss as before. Only for a chat's own conversation, never a subagent's.
+        """
+        payload = getattr(request.context, "platform_specific", None) or {}
+        session_id = self._reserved_agent_session_id(request.context) or payload.get("agent_session_id")
+        if not session_id or payload.get("backend_base_session_id") or backend_dispatch_attempted(request.context) or self._uses_namespaced_backend_session(
+            request.context, subagent_name=getattr(request, "subagent_name", None),
+        ):
+            return False
+
+        def leave() -> bool:
+            from storage.agent_session_rows import leave_lost_native
+            from storage.db import get_cached_sqlite_engine
+
+            with get_cached_sqlite_engine().begin() as conn:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                return leave_lost_native(conn, str(session_id), backend=self.name, native_session_id=native_session_id)
+
+        try:
+            return await asyncio.to_thread(leave)
+        except Exception:
+            logger.warning("Session %s could not leave its lost %s conversation", session_id, self.name, exc_info=True)
+            return False
 
     def render_input(self, text: str, metadata: AgentInputMetadata | None) -> str:
         """Build a native request copy at the last write boundary."""

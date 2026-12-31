@@ -6,6 +6,7 @@ import logging
 import os
 import secrets
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -1447,6 +1448,47 @@ def insert_superseded_native_snapshot(
 #: While it stays, a bind of the replaced native or from another backend is refused.
 BACKEND_HANDOFF_METADATA_KEY = "backend_handoff"
 _BACKEND_HANDOFF_FIELDS = ("id", "from_backend", "from_native", "to_backend", "switched_at")
+
+
+def leave_lost_native(conn: Connection, session_id: str, *, backend: str, native_session_id: str) -> bool:
+    """Free a session of a native conversation its backend has lost, and owe the next turn Avibe's own record.
+
+    As a switch of the backend does, only that the backend stays. The lost binding is
+    kept in an archived row. Refused, and nothing is changed, where the row holds
+    another native by now, or a partner's: a partner has its own memory and its own
+    way back. The caller holds the write lock.
+    """
+
+    row = conn.execute(select(agent_sessions).where(agent_sessions.c.id == str(session_id))).mappings().first()
+    if (
+        row is None
+        or row["status"] == "archived"
+        or str(row["agent_backend"] or "") != backend
+        or not native_session_id
+        or str(decode_session_value(row["native_session_id"]) or "") != native_session_id
+        or is_bot_session(conn, session_id)
+    ):
+        return False
+    now = utc_now_iso()
+    insert_superseded_native_snapshot(
+        conn, row, now=now,
+        binding={"active_session_id": str(session_id), "replaced_at": now, "reason": "native_history_gone", "to_backend": backend},
+    )
+    metadata = decode_metadata_object(row["metadata_json"])
+    # Spent when the lost native was bound; on a row without one they would fork again.
+    metadata.pop("fork_source_native_session_id", None)
+    metadata.pop("fork_source_backend", None)
+    metadata[BACKEND_HANDOFF_METADATA_KEY] = {
+        "id": uuid.uuid4().hex, "from_backend": backend, "from_native": native_session_id, "to_backend": backend,
+        "switched_at": now,
+    }
+    conn.execute(
+        update(agent_sessions)
+        .where(agent_sessions.c.id == str(session_id))
+        .values(native_session_id="", updated_at=now,
+                metadata_json=json.dumps(metadata, separators=(",", ":"), ensure_ascii=False))
+    )
+    return True
 
 
 def pending_backend_handoff(metadata: Any) -> dict[str, Any] | None:

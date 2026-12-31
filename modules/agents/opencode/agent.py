@@ -76,7 +76,7 @@ from core.system_prompt_injection import (
     native_prompt_folder,
     get_enabled_agents_for_prompt,
 )
-from modules.agents.base import AgentRequest, BaseAgent, message_with_files
+from modules.agents.base import AgentRequest, BaseAgent, NativeHistoryLost, message_with_files
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
 from modules.agents.model_hub import (
     ModelHubLaunch,
@@ -1882,6 +1882,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._finish_prestart_cancellation(request)
             raise
         except OpenCodeResumeUnavailableError as e:
+            if await self.leave_lost_native(request, e.session_id):
+                raise NativeHistoryLost from e
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             # The previous session is gone server-side — surface it as a terminal
             # ERROR result (outbound chokepoint turns the dot red), don't silently

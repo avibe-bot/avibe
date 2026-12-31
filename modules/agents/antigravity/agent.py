@@ -100,6 +100,7 @@ from modules.agents.antigravity.models import (
 from modules.agents.antigravity.rules import render_session_rules
 from modules.agents.base import (
     AgentRequest,
+    NativeHistoryLost,
 )
 from storage import agent_session_rows
 from vibe.desktop_backends import desktop_backend_subprocess_environment
@@ -1387,6 +1388,8 @@ class AntigravityAgent(AcpRuntimeBase):
                 )
             await self._persist_session_selection_state(session)
         except AntigravityResumeUnavailableError as exc:
+            if exc.copy_key == "vibeyAgent.error.historyUnreadable" and await self.leave_lost_native(request, exc.native_session_id):
+                raise NativeHistoryLost from exc
             logger.warning("Antigravity session %s was not resumed: %s", exc.native_session_id, exc.__cause__ or exc)
             mark_prewrite_input_retired(request.context, "native_session_not_found", unsent=True)
             await self._settle_turn_failure(session, None, request, exc)

@@ -70,7 +70,7 @@ from core.runtime_ownership import (
     RuntimeSessionBinding,
     wake_runtime_ownership,
 )
-from modules.agents.base import AgentRequest, BaseAgent
+from modules.agents.base import AgentRequest, BaseAgent, NativeHistoryLost
 from modules.im.base import FileAttachment
 from modules.agents.subagent_router import SubagentDefinition, load_codex_subagent
 from modules.agents.codex.event_handler import CodexEventHandler
@@ -906,6 +906,9 @@ class CodexAgent(BaseAgent):
                     except Exception as retry_err:
                         e = retry_err  # fall through to normal error handling
 
+            if isinstance(e, CodexResumeUnavailableError) and e.history_unreadable and await self.leave_lost_native(request, e.thread_id):
+                self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
+                raise NativeHistoryLost from e
             if isinstance(e, CodexRPCError) and (
                 # Still so after the new app-server that a deleted directory gets.
                 _CONFIGURATION_NOT_LOADED in e.message.lower() or await self._configuration_unreadable(transport, request, e)
