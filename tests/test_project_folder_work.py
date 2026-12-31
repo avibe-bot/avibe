@@ -36,9 +36,10 @@ def _create(client, directory, headers):
     return client.post('/api/projects', json={'folder_path': str(directory)}, headers=headers)
 
 
-def test_silent_project_never_admits_a_mutation_or_loses_a_neighbour(tmp_path, monkeypatch):
+def test_silent_project_never_admits_a_mutation_or_loses_a_neighbour(tmp_path, monkeypatch, guard_loop_folders):
     client, headers = _client()
     project, other = tmp_path / 'project', tmp_path / 'other'
+    guard_loop_folders(project, other)
     for directory in (project, other):
         directory.mkdir()
     first, second = (_create(client, d, headers).get_json()['id'] for d in (project, other))

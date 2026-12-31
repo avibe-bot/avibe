@@ -1529,11 +1529,6 @@ export const RunDetail: React.FC<RunDetailProps> = memo(function RunDetail({ run
           </Link>
         </DetailField>
       )}
-      {run.metadata?.no_reply === true && (
-        <DetailField label={t('harness.detail.replyPolicy')}>
-          <span className="text-[12px] text-foreground">{t('harness.detail.noReply')}</span>
-        </DetailField>
-      )}
       {run.callback_session_id && (
         <DetailField label={t(notifyOnFailure ? 'harness.detail.notifyOnFailure' : 'harness.detail.callback')}>
           <div className="flex min-w-0 flex-col gap-1">

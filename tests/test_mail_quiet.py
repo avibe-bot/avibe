@@ -157,7 +157,10 @@ def test_quiet_is_history_but_absent_at_every_unread_boundary(homes, monkeypatch
     changes, wakes = [], []
     monkeypatch.setattr(inbox_events, "publish_mail_friends_updated", lambda: changes.append(True))
     monkeypatch.setattr(mail_notice, "notify_arrival", lambda *args: wakes.append(args))
-    first = _letter(homes)
+    assert homes.send("bob").outcome == Outcome.ACCEPTED
+    changes.clear()  # Only the receiving side's quiet-letter arrival is asserted below.
+    assert _next(homes, "Two") == State.READY
+    first = store.log(bot="bob", full=True)[0]
     assert first.quiet == "blocked" and first.read_at is None
     assert changes == [True] and not wakes
     assert store.log(bot="bob", full=True) == [first]

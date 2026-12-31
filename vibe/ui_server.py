@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
@@ -53,11 +54,13 @@ from vibe.ui_compat import (
     jsonify,
     redirect,
     request,
-    send_file,
+    send_file as send_file,  # Re-exported for ui_agents_bots_routes.
 )
 
 from config import paths
 from config.atomic_io import read_snapshot
+from core.blocking import run_blocking
+from core.folder_health import FolderTimeout, read_folder
 from core.json_response import JSONResponse, event_chunk
 from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import V2Config
@@ -4515,7 +4518,7 @@ class _ShowOpeningLog:
         if not _is_show_page_entry_asset(name) and accept != 'html' and mode != 'navigate' and dest not in ('document', 'iframe'):
             session = state.get('show_session') if status != 'no_response' else None
             if Path(name).suffix or (session and len(name) <= 512 and not Path(name).anchor and decoded_path(name) == name
-                                    and await is_page_file(paths.get_show_page_dir(session), name)):
+                                    and await is_page_file(await _show_page_root(session), name)):
                 return
         key = surface + ':' + hashlib.sha256(page.encode()).hexdigest()[:12]
         with self.lock:
@@ -5081,6 +5084,45 @@ async def websocket_echo(websocket: WebSocket):
         return
 
 
+async def _show_page_root(session_id: str) -> Path:
+    # The service pins its home. Without a pin even finding the root can
+    # resolve a symlink, before we have a directory to key the read by.
+    if paths.pinned_service_home() is not None:
+        return paths.get_show_page_dir(session_id)
+    return await read_folder(
+        None, functools.partial(paths.get_show_page_dir, session_id),
+        opaque_key=(paths.get_show_page_dir, session_id),
+    )
+
+
+async def _read_show_page(session_id, operation, /, *args, on_timeout=None, **kwargs):
+    """Only workspace reads. Never detach workspace creation, tokens or store work."""
+    try:
+        root = await _show_page_root(session_id)
+        return await read_folder(root, functools.partial(operation, *args, **kwargs))
+    except FolderTimeout:
+        return on_timeout
+
+
+_show_page_seed_locks = weakref.WeakValueDictionary()
+
+
+async def _prepare_show_page(session_id: str) -> Path | None:
+    from core.show_pages import ensure_show_page_dir, show_page_runtime_ready
+
+    # Before offloading, one request always finished seeding before another
+    # could observe a partially written shell. Keep that ordering per page.
+    key = (asyncio.get_running_loop(), session_id)
+    async with _show_page_seed_locks.setdefault(key, asyncio.Lock()):
+        try:
+            root = await _show_page_root(session_id)
+            if await read_folder(root, functools.partial(show_page_runtime_ready, session_id)):
+                return root
+        except FolderTimeout:
+            return None  # Silence is not evidence that a file needs creating.
+        return await run_blocking(ensure_show_page_dir, session_id)
+
+
 async def _show_page_store_call(operation):
     """Keep even cold SQLite bootstrap, the lookup and close on one worker."""
     def run():
@@ -5140,7 +5182,7 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
         await websocket.close(code=1008)
         return
 
-    if not await asyncio.to_thread(paths.get_show_page_dir(session_id).is_dir):
+    if not await _read_show_page(session_id, lambda: paths.get_show_page_dir(session_id).is_dir()):
         await websocket.close(code=1008)
         return
 
@@ -5209,7 +5251,7 @@ async def public_show_runtime_hmr_websocket(websocket: WebSocket, share_id: str)
         return
     session_id = page.session_id
 
-    if not await asyncio.to_thread(paths.get_show_page_dir(session_id).is_dir):
+    if not await _read_show_page(session_id, lambda: paths.get_show_page_dir(session_id).is_dir()):
         await websocket.close(code=1008)
         return
 
@@ -6048,7 +6090,7 @@ async def _proxy_show_runtime_websocket(
             async def client_to_upstream():
                 from core.show_runtime_address import hmr_message
 
-                editor_root = paths.get_show_page_dir(session_id) if context is ShowRuntimeContext.PRIVATE else None
+                editor_root = await _show_page_root(session_id) if context is ShowRuntimeContext.PRIVATE else None
                 try:
                     while True:
                         message = await websocket.receive()
@@ -9958,6 +10000,7 @@ def direct_rendezvous():
     rendezvous_state.log_path_guard(payload.get("path_guard"))
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
+    rendezvous_state.log_dial_faults(payload.get("dial_faults"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
@@ -11778,6 +11821,7 @@ def api_session():
                 "instance_role": "owner",
                 **_session_experiments(context),
                 "capabilities": context.capability_projection(),
+                "owns_instance": context.owns_instance,
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
                 # UI can recognise them as its own. Only a direct loopback
@@ -11842,6 +11886,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
+                        "owns_instance": context.owns_instance,
                         **_session_experiments(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
@@ -12164,7 +12209,8 @@ async def thread_settings_post(starlette_request: FastAPIRequest):
         body = await starlette_request.body()
         payload = await starlette_request.json() if body else {}
         try:
-            return api.save_thread_settings(
+            return await asyncio.to_thread(
+                api.save_thread_settings,
                 payload if isinstance(payload, dict) else {},
                 user_context=_request_authorization_context(),
             )
@@ -13631,12 +13677,12 @@ def _session_runtime_projection(
         projection["backend"] = backend
     waits = payload.get("model_recovery")
     if foreground == "running" and isinstance(waits, list) and not shared_bot:
-        from core.handlers.model_hub.retry import ENGINE_MISSING
+        from core.handlers.model_hub.retry import ENGINE_HAS_NO_ROOM, ENGINE_MISSING
 
         # The page draws neither the provider nor the reason, so neither leaves this computer. That the engine
-        # is still being fetched is no provider's matter, and has words of its own on the page.
+        # is still being fetched, or finds no room, is no provider's matter, and has words of its own on the page.
         projection["model_recovery"] = [
-            {**wait, "source_id": None, "reason": ENGINE_MISSING if wait.get("reason") == ENGINE_MISSING else None}
+            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in {ENGINE_MISSING, ENGINE_HAS_NO_ROOM} else None}
             for wait in waits if isinstance(wait, dict)
         ]
     return projection
@@ -16719,7 +16765,7 @@ async def sessions_messages_create(session_id: str):
                                             authorization_context=getattr(g, "authorization_context", None))
 
     def _current_delivery_response() -> tuple[dict, dict | None]:
-        from storage import message_deliveries
+        from storage import message_deliveries, unanswered
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
         with engine.connect() as conn:
@@ -16770,6 +16816,11 @@ async def sessions_messages_create(session_id: str):
             # An upsert of an existing notice is not new user communication.
             try:
                 broker.publish("message.updated", retry_notice)
+                with engine.connect() as conn:  # The topic he had asked in: it is being tried again.
+                    source = (message_deliveries.failure_retry_binding(current) or {}).get("source_turn_id")
+                    asked = [messages_service.get_message(conn, mid) for mid in unanswered.about(conn, source)]
+                for row in filter(None, asked):
+                    broker.publish("message.updated", row)
             except Exception:
                 logger.warning("Could not publish retry notice", exc_info=True)
         return payload, accepted
@@ -17318,7 +17369,7 @@ def sessions_queue_list(session_id: str):
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>", methods=["DELETE"])
 def sessions_queue_remove(session_id: str, message_id: str):
-    """Drop a queued message or dismiss an unconfirmed input."""
+    """Drop a queued message or dismiss an unconfirmed input. ``recall=1``: only one that nobody has got, its words are used again."""
     from storage import message_deliveries, seen_messages
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
@@ -17333,7 +17384,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         if not _queue_item_for_context(conn, session_id, row, context):
             return jsonify({"removed": False})
         if row["state"] == "retired":
-            removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
+            removed = request.args.get("recall") != "1" and message_deliveries.dismiss_unconfirmed_steer(conn, row)
         elif row["state"] == "reserved" and message_deliveries.is_web_composer_input(row):
             removed = message_deliveries.retire_reserved(conn, row["session_id"], message_id, reason="queue_remove")
         else:
@@ -17346,7 +17397,10 @@ def sessions_queue_remove(session_id: str, message_id: str):
         # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
         _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
-    return jsonify({"removed": bool(removed)})
+    # ``taken``: it is on its way to the Agent or there already. Of a steer without a receipt nobody knows.
+    taken = not removed and (row["state"] in ("claimed", "pending_steer", "steering", "interrupt_waiting", "accepted")
+                             or row["state"] == "reserved" and bool(row.get("current_attempt_id")))
+    return jsonify({"removed": bool(removed), **({"taken": True} if taken else {})})
 
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
@@ -17728,6 +17782,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         if data.pop('quote', None) is not None:
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
+            changed = True
+        if data.pop('unanswered', None) is not None:
+            # It leads to another chat; not everybody who reads this one may open that.
+            from storage import unanswered
+
+            with _projects_engine().connect() as conn:
+                unanswered.attach(conn, [data], context)
             changed = True
         if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.
@@ -19340,20 +19401,28 @@ def _show_page_file_response(root: Path, asset_path: str):
     root_resolved = root.resolve()
     if candidate != root_resolved and root_resolved not in candidate.parents:
         return _show_page_file_not_found_response()
-    if not candidate.exists() or not candidate.is_file():
-        return _show_page_file_not_found_response()
-    mime_type, _ = mimetypes.guess_type(str(candidate))
     try:
+        file_stat = candidate.stat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            return _show_page_file_not_found_response()
         require_non_database_file(candidate)
     except OSError:
         return _show_page_file_not_found_response()
-    response = send_file(candidate, mimetype=mime_type or "application/octet-stream")
+    mime_type, _ = mimetypes.guess_type(str(candidate))
+    response = MediaFileResponse(candidate, media_type=mime_type or "application/octet-stream", stat_result=file_stat)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
-def _show_page_runtime_failure_response(
+async def _show_page_static_response(root: Path, asset_path: str):
+    try:
+        return await read_folder(root, functools.partial(_show_page_file_response, root, asset_path))
+    except FolderTimeout:
+        return _show_page_file_not_found_response()
+
+
+async def _show_page_runtime_failure_response(
     page_dir: Path,
     session_id: str,
     asset_path: str,
@@ -19367,7 +19436,7 @@ def _show_page_runtime_failure_response(
     if not _is_show_page_spa_route_request(asset_path, starlette_request):
         return None
     if not _is_show_page_entry_asset(asset_path):
-        static_response = _show_page_file_response(page_dir, asset_path)
+        static_response = await _show_page_static_response(page_dir, asset_path)
         if static_response.status_code != 404:
             return static_response
     return _show_page_recovery_response(
@@ -20655,9 +20724,13 @@ async def _show_page_runtime_response(
     # Files retain their own cache policy. Only history fallback depends on document negotiation.
     history_path = (starlette_request.method in {'GET', 'HEAD'} and not _is_show_page_entry_asset(asset_path)
                     and not _is_show_page_non_document_path(asset_path))
-    if history_path and await asyncio.to_thread(_show_page_runtime_asset_exists, session_id, asset_path):
-        history_path = False
-        starlette_request.state.varies_page = False
+    if history_path:
+        exists = await _read_show_page(session_id, _show_page_runtime_asset_exists, session_id, asset_path)
+        if exists is None:
+            return _show_page_not_found_response()
+        if exists:
+            history_path = False
+            starlette_request.state.varies_page = False
     served_entry_fallback = history_path and _is_show_page_spa_route_request(asset_path, starlette_request)
     runtime_path = runtime_app_path("" if served_entry_fallback else asset_path)
     context = ShowRuntimeContext.SHARED if external_prefix else ShowRuntimeContext.PRIVATE
@@ -20726,20 +20799,23 @@ async def _show_page_runtime_response(
     write_cookie_path = None
     if inject_document:
         base_path = f"{external_prefix.rstrip('/')}/" if external_prefix else f"/show/{quote(session_id, safe='')}/"
+        content_stamp = None
         if external_prefix is None and show_authenticated:
             write_cookie_path = base_path
+            content_stamp = await _read_show_page(session_id, _show_page_content_stamp, session_id)
         content = _inject_show_runtime_config(
             content,
             show_config_session_id or session_id,
             base_path=base_path,
             authenticated=show_authenticated,
             include_write_token=write_cookie_path is not None,
+            content_stamp=content_stamp,
             include_annotation_bootstrap=include_annotation_bootstrap,
         )
         content = _inject_show_system_entry(
             content,
             title=_show_page_title(session_id, _request_ui_language()),
-            icon_url=_show_system_entry_icon_url(
+            icon_url=await _show_system_entry_icon_url(
                 base_path=base_path,
                 session_id=session_id,
             ),
@@ -21064,6 +21140,7 @@ def _show_runtime_config_payload(
     base_path: str,
     authenticated: bool,
     include_write_token: bool,
+    content_stamp: str | None = None,
 ) -> dict[str, Any]:
     events_path = f"{base_path}__show/events"
     payload: dict[str, Any] = {
@@ -21079,7 +21156,6 @@ def _show_runtime_config_payload(
     }
     if include_write_token:
         payload["writeToken"] = show_event_write_token(session_id)
-        content_stamp = _show_page_content_stamp(session_id)
         if content_stamp:
             payload["contentStamp"] = content_stamp
     return payload
@@ -21253,6 +21329,7 @@ def _show_runtime_config_script(
     base_path: str,
     authenticated: bool,
     include_write_token: bool,
+    content_stamp: str | None = None,
 ) -> str:
     payload = json.dumps(
         _show_runtime_config_payload(
@@ -21260,6 +21337,7 @@ def _show_runtime_config_script(
             base_path=base_path,
             authenticated=authenticated,
             include_write_token=include_write_token,
+            content_stamp=content_stamp,
         ),
         ensure_ascii=False,
         separators=(",", ":"),
@@ -21309,6 +21387,7 @@ def _inject_show_runtime_config(
     base_path: str,
     authenticated: bool,
     include_write_token: bool,
+    content_stamp: str | None = None,
     include_annotation_bootstrap: bool = True,
 ) -> bytes:
     try:
@@ -21320,6 +21399,7 @@ def _inject_show_runtime_config(
         base_path=base_path,
         authenticated=authenticated,
         include_write_token=include_write_token,
+        content_stamp=content_stamp,
     )
     bootstrap = (
         f'<script type="module" src="{base_path}__show/annotation.js"></script>'
@@ -21422,20 +21502,20 @@ def _inject_show_system_entry(
     return document.encode("utf-8")
 
 
-def _show_system_entry_icon_url(
+async def _show_system_entry_icon_url(
     *,
     base_path: str,
     session_id: str,
 ) -> str:
     from core.show_pages import show_page_icon_version
 
-    version = show_page_icon_version(session_id)
+    version = await _read_show_page(session_id, show_page_icon_version, session_id)
     if not version:
         return "/apple-touch-icon.png"
     return f"{base_path.rstrip('/')}/{_SHOW_SYSTEM_ENTRY_ICON}?v={quote(version, safe='')}"
 
 
-def _show_system_entry_response(
+async def _show_system_entry_response(
     page: ShowPage,
     asset_path: str,
     *,
@@ -21443,7 +21523,6 @@ def _show_system_entry_response(
     language: str,
 ):
     relative = (asset_path or "").strip("/")
-    icon_url = _show_system_entry_icon_url(base_path=base_path, session_id=page.session_id)
     if relative == _SHOW_SYSTEM_ENTRY_MANIFEST:
         from core.show_pages import show_page_web_app_manifest
 
@@ -21451,7 +21530,7 @@ def _show_system_entry_response(
             title=_show_page_title(page.session_id, language),
             start_url=base_path,
             scope=base_path,
-            icon_url=icon_url,
+            icon_url=await _show_system_entry_icon_url(base_path=base_path, session_id=page.session_id),
         )
         response = Response(
             json.dumps(manifest, ensure_ascii=False, separators=(",", ":")),
@@ -21466,7 +21545,9 @@ def _show_system_entry_response(
         from core.show_pages import ShowPageError, read_show_page_icon
 
         try:
-            result = read_show_page_icon(page.session_id, request.args.get("v", ""))
+            result = await _read_show_page(
+                page.session_id, read_show_page_icon, page.session_id, request.args.get("v", "")
+            )
         except (ShowPageError, OSError, ValueError):
             result = None
         if result is None:
@@ -21620,7 +21701,7 @@ def redirect_private_show_page_to_canonical_path(session_id):
     methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 )
 async def serve_private_show_page(session_id, asset_path):
-    from core.show_pages import ShowPageError, ensure_show_page_dir
+    from core.show_pages import ShowPageError
 
     authorization_context = _request_authorization_context()
     runtime_retry_authorized = bool(authorization_context and authorization_context.can_manage_instance)
@@ -21650,7 +21731,7 @@ async def serve_private_show_page(session_id, asset_path):
             return _show_page_markdown_error_response("session_unknown", 404)
         return _show_page_not_found_response()
     if _is_show_system_entry_asset(asset_path):
-        return _show_system_entry_response(
+        return await _show_system_entry_response(
             page,
             asset_path,
             base_path=f"/show/{quote(page.session_id, safe='')}/",
@@ -21659,8 +21740,8 @@ async def serve_private_show_page(session_id, asset_path):
     # A remote viewer is an untrusted viewer even on the private surface: keep
     # its asset reads inside the page workspace so an authored symlink cannot
     # serve out-of-Project disk files across the tunnel.
-    if _is_show_page_runtime_denied_path(
-        asset_path,
+    if await _read_show_page(
+        page.session_id, _is_show_page_runtime_denied_path, asset_path, on_timeout=True,
         session_id=page.session_id,
         confine_to_workspace=_is_remote_show_page_request(),
     ):
@@ -21679,10 +21760,11 @@ async def serve_private_show_page(session_id, asset_path):
         authorization_context
     ):
         return _show_page_access_forbidden_response()
-    markdown_requested = markdown_requested and _show_page_markdown_target_is_document(
-        page.session_id,
-        asset_path,
+    markdown_requested = markdown_requested and await _read_show_page(
+        page.session_id, _show_page_markdown_target_is_document, page.session_id, asset_path,
     )
+    if markdown_requested is None:
+        return _show_page_markdown_error_response("session_unknown", 404)
     if markdown_requested:
         return await _show_page_markdown_runtime_response(
             page.session_id,
@@ -21700,7 +21782,9 @@ async def serve_private_show_page(session_id, asset_path):
         )
     if asset_path.strip("/") in {"__show/events", "__events"}:
         return await _show_events_response(page.session_id)
-    page_dir = ensure_show_page_dir(page.session_id)
+    page_dir = await _prepare_show_page(page.session_id)
+    if page_dir is None:
+        return _show_page_not_found_response()
     response = None
     if request.method in {"GET", "HEAD"} or _is_show_api_asset(asset_path):
         from core.show_runtime import (
@@ -21724,8 +21808,8 @@ async def serve_private_show_page(session_id, asset_path):
             reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
             if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
                 return _show_page_runtime_error_response(asset_path, exc)
-            response = await asyncio.to_thread(
-                _show_page_runtime_failure_response, page_dir,
+            response = await _show_page_runtime_failure_response(
+                page_dir,
                 page.session_id,
                 asset_path,
                 request._request,
@@ -21736,7 +21820,7 @@ async def serve_private_show_page(session_id, asset_path):
             )
             _log_show_runtime_unavailable(reason, public=False, fallback=response is not None)
     if response is None:
-        response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
+        response = await _show_page_static_response(page_dir, asset_path)
     if request.method in {"GET", "HEAD"}:
         if _is_show_runtime_immutable_asset_path(asset_path):
             return response
@@ -22098,7 +22182,7 @@ async def public_show_post(starlette_request: FastAPIRequest, share_id: str, ass
     methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 )
 async def serve_public_show_page(share_id, asset_path):
-    from core.show_pages import ShowPageError, ensure_show_page_dir
+    from core.show_pages import ShowPageError
     from vibe import show_identity
 
     representation_candidate = _is_public_show_page_document_candidate(
@@ -22143,16 +22227,19 @@ async def serve_public_show_page(share_id, asset_path):
         if markdown_requested:
             return _show_page_markdown_error_response("page_offline", 404)
         return _show_page_offline_response()
-    runtime_path_denied = _is_show_page_runtime_denied_path(
-        asset_path,
+    runtime_path_denied = await _read_show_page(
+        page.session_id, _is_show_page_runtime_denied_path, asset_path, on_timeout=True,
         session_id=page.session_id,
         confine_to_workspace=True,
     )
     if not runtime_path_denied:
-        representation_candidate = (
-            representation_candidate
-            and _show_page_markdown_target_is_document(page.session_id, asset_path)
+        representation_candidate = representation_candidate and await _read_show_page(
+            page.session_id, _show_page_markdown_target_is_document, page.session_id, asset_path,
         )
+        if representation_candidate is None:
+            if markdown_requested:
+                return _show_page_markdown_error_response("session_unknown", 404)
+            return _show_page_not_found_response()
         request._request.state.public_show_representation_varies = (
             representation_candidate
         )
@@ -22284,7 +22371,7 @@ async def serve_public_show_page(share_id, asset_path):
             return _show_page_markdown_error_response("session_unknown", 404)
         return _show_page_not_found_response()
     if system_entry_asset:
-        response = _show_system_entry_response(
+        response = await _show_system_entry_response(
             page,
             asset_path,
             base_path=f"/p/{quote(share_id, safe='')}/",
@@ -22382,7 +22469,9 @@ async def serve_public_show_page(share_id, asset_path):
             return shim_response
         if limited_guest and _is_show_annotation_asset(asset_path):
             return _show_page_file_not_found_response()
-    page_dir = ensure_show_page_dir(page.session_id)
+    page_dir = await _prepare_show_page(page.session_id)
+    if page_dir is None:
+        return _show_page_not_found_response()
     response = None
     if request.method in {"GET", "HEAD"} or _is_show_api_asset(asset_path):
         from core.show_runtime import (
@@ -22412,8 +22501,8 @@ async def serve_public_show_page(share_id, asset_path):
             reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
             if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
                 return _show_page_runtime_error_response(asset_path, exc)
-            response = await asyncio.to_thread(
-                _show_page_runtime_failure_response, page_dir,
+            response = await _show_page_runtime_failure_response(
+                page_dir,
                 page.session_id,
                 asset_path,
                 request._request,
@@ -22424,7 +22513,7 @@ async def serve_public_show_page(share_id, asset_path):
             )
             _log_show_runtime_unavailable(reason, public=True, fallback=response is not None)
     if response is None:
-        response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
+        response = await _show_page_static_response(page_dir, asset_path)
     if limited_guest:
         return _with_limited_show_policy(response)
     if request.method in {"GET", "HEAD"}:

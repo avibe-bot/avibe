@@ -109,11 +109,11 @@ def refused(channel, reason):
 
 
 def test_an_offered_layer_is_installed_beside_the_running_program_and_waits(channel):
-    name = channel.publish(7301, touched={"database": 7280, "vault": 7250})
+    name = channel.publish(7301, touched={"sign-in": 7280, "vault": 7250})
     channel.layers.refresh()
     assert channel.layers.ready() is None  # Offered, and not here yet.
     assert channel.layers.install_offered() == name
-    assert channel.layers.ready() == {"name": name, "version": "3.3.0rc11.post7301", "touches": ["database"], "changes": 51}
+    assert channel.layers.ready() == {"name": name, "version": "3.3.0rc11.post7301", "touches": ["sign-in"], "changes": 51}
     assert channel.layers.install_offered() is None
     # Nothing runs it until somebody changes the program.
     assert not (channel.home / "current.json").exists()
@@ -165,6 +165,20 @@ def test_an_older_or_different_document_never_replaces_a_newer_one(channel):
     channel.say_keys(channel.key, Key("old"), version=2)
     with pytest.raises(LayerError, match="keys_replayed"):
         channel.layers.refresh()
+
+
+@pytest.mark.parametrize("damaged", ["keys.json", "index.json"])
+def test_a_damaged_document_is_mended_by_the_same_one_so_a_withdrawal_still_arrives(channel, damaged):
+    name = channel.publish(7301, sequence=20)
+    channel.layers.refresh()
+    channel.layers.install_offered()
+    channel.running(name)
+    (channel.home / damaged).write_bytes(b'{"half')
+    channel.layers.refresh()
+    assert (channel.home / damaged).read_bytes() == channel.net[damaged]
+    channel.publish(7302, sequence=21, withdrawn=[name])
+    channel.layers.refresh()
+    assert channel.layers.must_leave() == "withdrawn"
 
 
 def test_a_number_signed_by_a_key_that_was_thrown_out_holds_nothing_back(channel):
@@ -242,12 +256,12 @@ def test_a_layer_for_another_app_or_an_older_one_is_not_offered(channel):
 
 
 def test_a_layer_says_what_it_touches_since_the_program_that_runs(channel):
-    first = install(channel, 7301, touched={"database": 7290})
-    assert channel.layers.ready()["touches"] == ["database"]
+    first = install(channel, 7301, touched={"vault": 7290})
+    assert channel.layers.ready()["touches"] == ["vault"]
     channel.layers.commit(first, came_from=SEALED, why="update")
     channel.running(first)
-    # The same old database step is in every later layer; it is not news any more.
-    install(channel, 7305, touched={"database": 7290, "sign-in": 7304})
+    # The same old change to the Vault is in every later layer; it is not news any more.
+    install(channel, 7305, touched={"vault": 7290, "sign-in": 7304})
     assert channel.layers.ready()["touches"] == ["sign-in"]
 
 
@@ -530,9 +544,9 @@ class Changes(list):
         return {"ok": self.ok}
 
 
-def service(channel, *, wanted=True):
+def service(channel, *, wanted=True, under_way=lambda: False):
     changes = Changes()
-    return ProgramLayerService(channel.layers, wanted=lambda: wanted, change=changes), changes
+    return ProgramLayerService(channel.layers, wanted=lambda: wanted, change=changes, under_way=under_way), changes
 
 
 @pytest.fixture
@@ -640,6 +654,41 @@ def test_a_withdrawn_layer_is_left_by_itself_and_once(channel, copies):
     layers.look()
     layers.look()
     assert changes == [(first, "withdrawn")]
+
+
+@pytest.mark.parametrize("on_trial", ["a layer", SEALED])
+def test_a_program_on_trial_whose_restart_job_is_gone_gives_way_to_the_accepted_one(channel, copies, monkeypatch, on_trial):
+    name = install(channel, 7301)
+    if on_trial == SEALED:
+        channel.layers.commit(name, came_from=SEALED, why="update")
+    trial = SEALED if on_trial == SEALED else name
+    channel.running(trial)
+    monkeypatch.setattr(channel.loader, "tried", trial)
+    job = [True]
+    layers, changes = service(channel, wanted=False, under_way=lambda: job[0])
+    layers.look()
+    layers.look()
+    assert changes == []  # Its job still looks at it.
+    job[0] = False
+    layers.look()
+    assert changes == []  # A job that goes back says for a moment that it is over.
+    layers.look()
+    layers.look()
+    assert changes == [(None, "program-layer-cut-off")]
+
+
+def test_a_program_that_was_accepted_or_whose_pointer_cannot_be_read_stays(channel, copies, monkeypatch):
+    name = install(channel, 7301)
+    channel.layers.commit(name, came_from=SEALED, why="update")
+    channel.running(name)
+    monkeypatch.setattr(channel.loader, "tried", name)
+    layers, changes = service(channel)
+    layers.look()
+    layers.look()
+    (channel.home / "current.json").write_bytes(b'{"half')
+    layers.look()
+    layers.look()
+    assert changes == []
 
 
 def test_an_unreachable_channel_keeps_what_runs(channel, copies):

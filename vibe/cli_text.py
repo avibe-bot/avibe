@@ -1,6 +1,7 @@
 """Human text only, after parsing. Never walk argv, opaque payloads or command tails."""
 import codecs
 from contextvars import ContextVar
+import os
 import re
 import sys
 
@@ -38,6 +39,18 @@ def text(value: str, argument: str) -> str:
     return utf8(value).decode()
 
 
+def lost_on_the_way(data: str | bytes) -> str | None:
+    """Why a text on standard input cannot be taken: Windows PowerShell 5.1 pipes ASCII to a program, and a Chinese answer comes as
+    "?????" (Codex and OpenCode on a real Windows, 2026-12-31)."""
+    if os.name != "nt" or not isinstance(data, bytes) or not data.isascii() or b"?" not in data:
+        return None
+    if b"???" not in data and 5 * data.count(b"?") < 2 * len(b"".join(data.split())):
+        return None
+    return ("PowerShell turned your words into question marks on the way. Send them again with "
+            "`$OutputEncoding = [Text.UTF8Encoding]::new();` in front, in the same command. "
+            "If you did write question marks, give the text in a file.")
+
+
 #: What ends a text on standard input in every example an Agent reads.
 _END = "MSG_END"
 #: The word with a piece of a command or of a program behind it, however long: ``MSG_END' 2>/dev/null``, ``MSG_END'.replace(``.
@@ -72,7 +85,7 @@ def prepare(args) -> None:
     fields = {"description", "title", "message", "role", "reason", "say", "anchor_text", "system_prompt",
               "prompt", "device_name"}
     if args.command == "who":
-        fields.update(("line", "when"))
+        fields.update(("line", "when", "label", "unlabel"))
     if args.command in {"task", "watch", "bot"}:
         fields.add("name")
     if args.command in {"agent", "project"} and getattr(args, args.command + "_command", None) == "create":

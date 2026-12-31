@@ -45,7 +45,7 @@ BASE_URL = "https://dl.avibe.bot/program"
 #: accepted is decided by signatures alone, so a wrong place can only withhold.
 BASE_URL_ENV = "AVIBE_PROGRAM_LAYER_URL"
 #: What a layer can touch that a person has to agree to: it never installs itself.
-TOUCHES = ("database", "vault", "sign-in")
+TOUCHES = ("vault", "sign-in")
 SEALED = "sealed"
 
 _USER_AGENT = "avibe-program-layer"
@@ -285,9 +285,10 @@ class ProgramLayers:
                 raise LayerError(f"{kind}_replayed", f"{new} after {seen}")
             if new == seen and digest != state.get(f"{kind}_sha256"):
                 raise LayerError(f"{kind}_equivocation", str(new))
-            if (self.home / name).is_file() and new == seen:
-                return
-            write_atomic(self.home / name, raw.decode("utf-8"))
+            kept = self.home / name
+            if new == seen and kept.is_file() and kept.read_bytes() == raw:
+                return  # A damaged one is written again: with it no later word could be proved, a withdrawal neither.
+            write_atomic(kept, raw.decode("utf-8"))
             write_atomic(
                 self.home / "state.json",
                 json.dumps({
@@ -556,6 +557,23 @@ class ProgramLayers:
         except (OSError, LayerError):
             pointer = self._pointer()  # A layer whose key was thrown out can no longer be opened.
             return pointer.get("version") if pointer.get("layer") == name else None
+
+    def unaccepted(self) -> bool:
+        """Whether this process was started on trial and the pointer names another program.
+
+        So it is while its restart job looks at it, and for good once that job
+        was cut off. A pointer that cannot be read now has said nothing.
+        """
+
+        if self.loader is None or self.loader.tried is None:
+            return False
+        try:
+            accepted = json.loads((self.home / "current.json").read_bytes())["layer"]
+        except FileNotFoundError:
+            accepted = SEALED
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        return accepted != (self.active or SEALED)
 
     def stay(self, seconds: float) -> None:
         """Leaving the running layer failed: do not restart again and again for it."""

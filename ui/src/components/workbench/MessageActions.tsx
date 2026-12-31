@@ -3,7 +3,7 @@
 // bar of their own (SelectionQuoteToolbar).
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, SmilePlus, Square, TextQuote, Volume2 } from 'lucide-react';
+import { Check, Copy, SmilePlus, Square, TextQuote, Undo2, Volume2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '../ui/button';
@@ -36,7 +36,9 @@ const SLIVER = 40;
 const SAME_TAP_MS = 600;
 const COPIED_MS = 800;
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
-/** The two small buttons beside a bubble, or three beside words that can be read aloud, and the gap to them. */
+/** The two small buttons beside a bubble, three beside words that can be read aloud, one beside what can only be taken
+ *  back, and the gap to them. */
+const BESIDE_ONE = 28;
 const BESIDE = 58;
 const BESIDE_THREE = 88;
 const GAP = 6;
@@ -60,6 +62,8 @@ export type MessageDeeds = {
   /** Put this emoji there, or on these words of it; the same once more takes it back. */
   onReact?: (message: WorkbenchMessage, emoji: string, words?: Passage | null) => void;
 };
+/** His own messages that the instance still holds, and what takes one back into the input. */
+export type TakeBack = { ids: ReadonlySet<string>; run: (message: WorkbenchMessage) => void };
 export type EmojiTarget = { id: string; words?: Passage | null };
 /** Where the finger or the mouse came down: across the window, and down from the top of the bubble, which may move.
  *  A press by the keyboard or a screen reader may name no point: `null`, the nearest of the bubble in view. */
@@ -68,7 +72,8 @@ const pointOn = (bubble: HTMLElement, x: number, y: number): Point => ({ x, y: x
 
 /** `pickFor`: the message he looks for another emoji for, in the whole set. `aloud`: he may write here, and so may have a
  *  partner's message read aloud, where this Avibe offers it. */
-export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQuote, onReact, todoPlace, aloud = false }: MessageDeeds & {
+export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQuote, onReact, onTakeBack, todoPlace, aloud = false }: MessageDeeds & {
+  onTakeBack?: TakeBack;
   scrollRef: RefObject<HTMLElement | null>;
   messageById: ReadonlyMap<string, WorkbenchMessage>;
   pickFor: EmojiTarget | null;
@@ -76,14 +81,16 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
   todoPlace?: TodoChatPlace | null;
   aloud?: boolean;
 }) {
-  const [open, setOpen] = useState<EmojiTarget & { bubble: HTMLElement; at: Point; emojisOnly?: boolean } | null>(null);
+  const [open, setOpen] = useState<EmojiTarget & { bubble: HTMLElement; at: Point; emojisOnly?: boolean; held?: boolean } | null>(null);
   const [near, setNear] = useState<{ id: string; bubble: HTMLElement; row: HTMLElement } | null>(null);
   const closed = useRef<{ id: string; at: number } | null>(null);
   const messages = useRef(messageById);
   const canReactRef = useRef(Boolean(onReact));
+  const heldIds = useRef(onTakeBack?.ids);
   useLayoutEffect(() => {
     messages.current = messageById;
     canReactRef.current = Boolean(onReact);
+    heldIds.current = onTakeBack?.ids;
   });
 
   useEffect(() => {
@@ -96,20 +103,23 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
       const id = rowOf(event.target)?.dataset.messageId;
       const bubble = event.target.closest<HTMLElement>(BUBBLE);
       const message = id && messages.current.get(id);
-      if (!message || !bubble || !canBeQuoted(message)) return;
+      const held = Boolean(id && heldIds.current?.has(id));
+      if (!message || !bubble || !(held || canBeQuoted(message))) return;
       const key = mark ?? passageAt(bubble, event.clientX, event.clientY);
       const words = key === null ? null : message.marks?.find((each) => keyOf(each) === key) ?? null;
       if (words && !canReactRef.current) return;
       if (closed.current?.id === nameOf({ id, words }) && performance.now() - closed.current.at < SAME_TAP_MS) return;
       if (words) lightLines(bubble, passageBoxes(bubble, keyOf(words)).map((box) => within(bubble, box)));
-      setOpen({ id, bubble, at: pointOn(bubble, event.clientX, event.clientY), words: words && { text: words.text, nth: words.nth }, emojisOnly: Boolean(words) });
+      setOpen({ id, bubble, at: pointOn(bubble, event.clientX, event.clientY), words: words && { text: words.text, nth: words.nth }, emojisOnly: Boolean(words), held });
     };
     const mouse = window.matchMedia?.('(hover: hover) and (pointer: fine)').matches;
     const over = (event: MouseEvent) => {
       const row = rowOf(event.target);
       const id = row?.dataset.messageId;
       const bubble = row?.querySelector<HTMLElement>(BUBBLE);
-      if (row && id && bubble && canBeQuoted(messages.current.get(id))) setNear((held) => (held?.bubble === bubble ? held : { id, bubble, row }));
+      if (row && id && bubble && (heldIds.current?.has(id) || canBeQuoted(messages.current.get(id)))) setNear((held) => (held?.bubble === bubble ? held : { id, bubble, row }));
+      // Standing by itself, the arrow would be a sign of a message that waits: it goes with the pointer.
+      else setNear((before) => (before && heldIds.current?.has(before.id) ? null : before));
     };
     const away = () => setNear(null);
     scroller.addEventListener('click', tapped);
@@ -139,9 +149,28 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
   const message = open ? messageById.get(open.id) : undefined;
   const beside = near ? messageById.get(near.id) : undefined;
   const hasBarActions = Boolean(onReact || onQuote || todoPlace || message?.text?.trim());
+  // Once it has gone out, what the bar offered is over, and no other bar takes its place under his finger.
+  const held = open?.held && message && onTakeBack?.ids.has(open.id) ? message : null;
+  if (open?.held && !held) setOpen(null);
+  const besideHeld = beside && onTakeBack?.ids.has(beside.id) ? beside : null;
   return (
     <>
-      {open && canBeQuoted(message) && hasBarActions && (
+      {open && held && (
+        <MessageBar
+          key={nameOf(open)}
+          message={held}
+          bubble={open.bubble}
+          at={open.at}
+          scrollRef={scrollRef}
+          onTakeBack={onTakeBack!.run}
+          onClose={close}
+          onPressedAway={pressedAway}
+        />
+      )}
+      {near && besideHeld && near.bubble.isConnected && (
+        <BesideBubble bubble={near.bubble} row={near.row} onTakeBack={() => onTakeBack!.run(besideHeld)} reading={false} />
+      )}
+      {open && !open.held && canBeQuoted(message) && hasBarActions && (
         <MessageBar
           key={nameOf(open)}
           message={message}
@@ -225,7 +254,7 @@ function EmojiPicker({ message, words, onReact, onClose }: { message?: Workbench
   );
 }
 
-function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly = false, onQuote, onReact, onRead, todoPlace, onMore, onClose, onPressedAway }: MessageDeeds & {
+function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly = false, onQuote, onReact, onRead, onTakeBack, todoPlace, onMore, onClose, onPressedAway }: MessageDeeds & {
   message: WorkbenchMessage;
   bubble: HTMLElement;
   at: Point;
@@ -233,8 +262,9 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
   words?: Passage | null;
   emojisOnly?: boolean;
   onRead?: (message: WorkbenchMessage) => void;
+  onTakeBack?: (message: WorkbenchMessage) => void;
   todoPlace?: TodoChatPlace | null;
-  onMore: () => void;
+  onMore?: () => void;
   onClose: () => void;
   onPressedAway: (id: string) => void;
 }) {
@@ -338,7 +368,7 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
   // With the fifth word in the row they stand a little closer on a phone narrower than 390; without it, as they always did.
   const item = cn('h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium', onRead && 'max-[389px]:px-2.5 max-[374px]:px-2');
   const hasCopy = Boolean(message.text?.trim());
-  const hasActionRow = !emojisOnly && Boolean(onQuote || hasCopy || todoPlace || onRead);
+  const hasActionRow = !emojisOnly && Boolean(onQuote || hasCopy || todoPlace || onRead || onTakeBack);
   return createPortal(
     <div
       ref={bar}
@@ -355,7 +385,7 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
             onClose();
           }}
           onMore={() => {
-            onMore();
+            onMore?.();
             onClose();
           }}
         />
@@ -410,6 +440,23 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
             </Button>
           </>
         ) : null}
+        {onTakeBack ? (
+          <>
+            {hasCopy ? <span className="h-5 w-px shrink-0 bg-border" /> : null}
+            <Button
+              variant="ghost"
+              className={item}
+              data-bar-take-back=""
+              onClick={() => {
+                onTakeBack(message);
+                onClose();
+              }}
+            >
+              <Undo2 className="size-3.5 text-muted" />
+              {t('chat.queue.recall')}
+            </Button>
+          </>
+        ) : null}
       </div>}
     </div>,
     document.body,
@@ -417,11 +464,13 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
 }
 
 /** With a mouse: beside the bubble under the pointer, on the side where the column is empty. */
-function BesideBubble({ bubble, row, onQuote, onEmojis, onRead, reading }: {
+function BesideBubble({ bubble, row, onQuote, onEmojis, onRead, onTakeBack, reading }: {
   bubble: HTMLElement;
   row: HTMLElement;
-  onQuote: () => void;
-  onEmojis: (x: number, y: number) => void;
+  onQuote?: () => void;
+  onEmojis?: (x: number, y: number) => void;
+  /** The only one there, beside his own message that has not gone out. */
+  onTakeBack?: () => void;
   /** Reads it aloud, or stops reading it. */
   onRead?: () => void;
   reading: boolean;
@@ -430,6 +479,7 @@ function BesideBubble({ bubble, row, onQuote, onEmojis, onRead, reading }: {
   const buttons = useRef<HTMLDivElement>(null);
   const third = useRef<HTMLButtonElement>(null);
   const hasThird = Boolean(onRead);
+  const width = onTakeBack ? BESIDE_ONE : BESIDE;
   const column = bubble.parentElement!;
   useLayoutEffect(() => {
     const el = buttons.current;
@@ -437,17 +487,30 @@ function BesideBubble({ bubble, row, onQuote, onEmojis, onRead, reading }: {
     const home = column.getBoundingClientRect();
     const box = bubble.getBoundingClientRect();
     const edges = row.getBoundingClientRect();
-    const left = bubble.matches('[data-own-bubble]') ? box.left - GAP - BESIDE : box.right + GAP;
+    const left = bubble.matches('[data-own-bubble]') ? box.left - GAP - width : box.right + GAP;
     // Never over the words. Where the bubble leaves no room, a tap on it brings the same.
-    el.hidden = left < edges.left || left + BESIDE > edges.right;
+    el.hidden = left < edges.left || left + width > edges.right;
     // The third is the outermost and gives way first: the two before it keep their place at every width.
     if (third.current) third.current.hidden = left + BESIDE_THREE > edges.right;
     el.style.left = `${left - home.left}px`;
     el.style.top = `${box.top - home.top + GAP}px`;
-  }, [bubble, column, row, hasThird]);
+  }, [bubble, column, row, hasThird, width]);
   return createPortal(
     <div ref={buttons} data-message-beside="" className="absolute z-10 flex items-center gap-0.5 [&[hidden]]:hidden">
-      <Button
+      {onTakeBack ? (
+        <Button
+          variant="ghost"
+          size="icon"
+          data-beside-take-back=""
+          aria-label={t('chat.queue.recall')}
+          title={t('chat.queue.recall')}
+          className="size-7 rounded-full text-muted hover:bg-surface hover:text-foreground"
+          onClick={onTakeBack}
+        >
+          <Undo2 className="size-3.5" />
+        </Button>
+      ) : null}
+      {onEmojis ? <Button
         variant="ghost"
         size="icon"
         aria-label={t('chat.react.more')}
@@ -458,8 +521,8 @@ function BesideBubble({ bubble, row, onQuote, onEmojis, onRead, reading }: {
         }}
       >
         <SmilePlus className="size-3.5" />
-      </Button>
-      <Button
+      </Button> : null}
+      {onQuote ? <Button
         variant="ghost"
         size="icon"
         aria-label={t('chat.selection.quote')}
@@ -467,7 +530,7 @@ function BesideBubble({ bubble, row, onQuote, onEmojis, onRead, reading }: {
         onClick={onQuote}
       >
         <TextQuote className="size-3.5" />
-      </Button>
+      </Button> : null}
       {onRead ? (
         <Button
           ref={third}

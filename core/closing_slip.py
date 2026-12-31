@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 KEYS = ("doing", "did", "next")
 #: ``author_name`` of the line that comes back. Its row stands in the memory of the Session, not in a chat.
 NET = "closing_net"
+#: Of the line for an answer that its provider broke off (``broken_off``). The work was not done by then, so it is not ``NET``.
+BROKEN_OFF = "broken_off"
 #: Something in brackets that may be JSON. It is a slip if it is an object that opens with one of the keys, or a line that is
 #: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
 _OPENS = re.compile(r'\{(?=\s*["\[{}])|\[(?=\s*(?:["\[\]{}\d-]|true\b|false\b|null\b))')
@@ -269,14 +271,15 @@ def for_people(engine: Engine, session_id: str, said: str, *, final: bool, silen
 
 
 def _writes_slips(conn: Connection, session_id: str) -> bool:
-    """Whether this Session is asked for slips, or has one in its memory, its own or from before it was forked."""
+    """Whether a Turn of this Session was asked for a slip, or one is in its memory, its own or from before it was forked."""
     from storage.agent_transcript import _ancestry
-    from storage.turn_speech import slip_enabled, speaks
 
     # Before 3.2.15rc47 the mark stood on the text. ``+``: by the Turn, not through all the Session ever wrote.
-    return slip_enabled(conn) and speaks(conn, session_id) or any(conn.execute(sql(
-        f"SELECT 1 FROM session_turns t WHERE t.session_id = :sid AND json_type(t.terminal_evidence_json, '$.{TAKEN}') IS NOT NULL AND (:until IS NULL OR "
-        f" (SELECT max(m.context_seq) FROM messages m WHERE +m.session_id = :sid AND {MESSAGE_TURN_ID_SQL.replace('metadata_json', 'm.metadata_json')} = t.id) <= :until) UNION ALL "
+    return any(conn.execute(sql(
+        # The newest first: every Turn of today was asked for one, and a long chat has 17,000 of them.
+        f"SELECT 1 FROM (SELECT 1 FROM session_turns t WHERE t.session_id = :sid AND (json_type(t.terminal_evidence_json, '$.{TAKEN}') IS NOT NULL "
+        "OR json_extract(t.terminal_evidence_json, '$.slip') = 1) AND (:until IS NULL OR "
+        f" (SELECT max(m.context_seq) FROM messages m WHERE +m.session_id = :sid AND {MESSAGE_TURN_ID_SQL.replace('metadata_json', 'm.metadata_json')} = t.id) <= :until) ORDER BY t.created_at DESC LIMIT 1) UNION ALL "
         f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL "
         "AND (:until IS NULL OR context_seq <= :until) LIMIT 1"), {"sid": member, "until": until}).first()
         for member, until in _ancestry(conn, session_id))
@@ -463,8 +466,6 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
 
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
-    from storage import messages_service
-
     gone, heard = lost(conn, turn_id, length) if length is not None else (False, None)
     if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
         return None
@@ -475,10 +476,33 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
             conn.execute(sql("UPDATE messages SET content_text = :line WHERE id = :id AND context_seq IS NULL"),
                          {"line": line, "id": left[0]})
         return left[0], line
+    return _keep_line(conn, session_id, turn_id, NET, line)
+
+
+def _keep_line(conn: Connection, session_id: str, turn_id: str, name: str, line: str) -> tuple[str, str]:
+    from storage import messages_service
+
     row = messages_service.append(
-        conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
+        conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=name, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
     return row["id"], line
+
+
+def broken_off(conn: Connection, session_id: str, turn_id: str, *, shows_texts: bool = False) -> tuple[str, str] | None:
+    """The line for an answer the provider of the model broke off for safety, kept as ``bring_back`` keeps its own. Once in a Turn,
+    whatever became of it, also across a restart. None where a person wrote: he is told, and decides. None too where the Turn has
+    said something, with ``shows_texts`` also in a text: then it is not true that nobody has seen anything."""
+    from core.speaking_texts import BROKEN_OFF_LINE
+    from core.speech import spoken
+    from storage.message_revisions import a_person_wrote
+
+    asked = conn.execute(sql(f"SELECT 1 FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :name LIMIT 1"),
+                         {"turn": turn_id, "name": BROKEN_OFF}).first()
+    text = shows_texts and conn.execute(sql(f"SELECT 1 FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author = 'agent' AND trim(content_text) <> '' LIMIT 1"),
+                                        {"turn": turn_id}).first()
+    if asked or text or spoken(conn, turn_id) or a_person_wrote(conn, turn_id) or _open_question(conn, turn_id)[0]:
+        return None
+    return _keep_line(conn, session_id, turn_id, BROKEN_OFF, BROKEN_OFF_LINE)
 
 
 def waits_of(conn: Connection, session_id: str, turn_id: str, said: str) -> tuple[dict[str, Any], bool]:
@@ -818,7 +842,7 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
         return None
     again, first, place, origin = _before_and_after_the_line(conn, session_id, turn_id, said, slip=now.get("slip") is True)
     if again == "" or not (first or again) or not first and origin == turn_id and not _SENDS.fullmatch(again):
-        return None
+        return _never_ran(conn, session_id, turn_id, place) if origin == turn_id else None
     if origin == turn_id:
         gone, heard = lost(conn, turn_id, len(first))
         about = [turn_id]
@@ -835,6 +859,50 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     turns = {turn: None for one in about for turn in work_of(conn, one)}
     address, number, app = _among_fewest(conn, session_id, turns, heard)
     words = _in_its_command(first, address) or _in_its_command(again or "", address)
+    return Unsaid(words, address, number, app, place=place) if words else None
+
+
+def _never_ran(conn: Connection, session_id: str, turn_id: str, place: int | None) -> Unsaid | None:
+    """All of speaking hangs on one command. On a machine where none can start (a broken installation, a folder that is gone) a careful
+    model writes nothing beside its slip, for nobody reads it: he was left without a word, 3 times of 3 (Opus 5.6, 2026-12-31). So he
+    is shown what the last of its commands to this room would have said, once the line has come. The same where they ran and Avibe was not
+    there, as in a restart: nothing was taken in, and the line hung on the model's saying it again. Not where one was heard: what
+    Avibe has refused was, and its reason too. One of these that cannot be read (``core.words_of_a_command``) counts as well."""
+    from core.agent_core.messages import message_from_dict
+    from core.words_of_a_command import NOBODY_THERE, said_in
+    from storage.message_revisions import work_of
+    from storage.rooms import address_of
+
+    if place is None:
+        return None
+    results = conn.execute(sql(  # By the Turn: most have none that never ran, and that is one short look.
+        "SELECT context_seq, json_extract(content_json, '$.message.tool_call_id') AS call, "
+        "json_extract(content_json, '$.details.never_ran') AS never, instr(content_json, :away) > 0 AS away FROM agent_events "
+        "WHERE turn_id = :turn AND +session_id = :sid AND +event_type = 'tool_result' AND context_seq IS NOT NULL ORDER BY context_seq"),
+        {"turn": turn_id, "sid": session_id, "away": NOBODY_THERE}).all()
+    if not any(row.never or row.away for row in results):
+        return None
+    gone, heard = lost(conn, turn_id, 0)
+    if not gone:
+        return None
+    address, number, app = _among_fewest(conn, session_id, {turn: None for turn in work_of(conn, turn_id)}, heard)
+    # Its own name stands in every command's environment, and a partner writes it when it means the chat with its user.
+    here = {address, session_id} if address == address_of(session_id, conn=conn) else {address}
+    words = ""
+    for row in conn.execute(sql(
+            f"SELECT context_seq, content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND +session_id = :sid AND +author = 'agent' "
+            "AND context_seq IS NOT NULL AND instr(content_json, 'vibe') ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).all():
+        for call in message_from_dict(json.loads(row.content_json)["model"]["message"]).tool_calls:
+            command = str(call.arguments.get("command") or "")
+            said = said_in(command)
+            to_him = [words for reader, words in said or () if reader and not here.isdisjoint((reader, reader.rpartition("/")[0])) and strip_silent_blocks(words).strip()]
+            # Another response of the same Turn may give its call the same id: the first result behind this one is its own.
+            # Where a command says several things, that line can be about one of them, and the next was heard and refused.
+            if not next((result.never or result.away and len(said or ()) == 1 for result in results if result.call == call.id and result.context_seq > row.context_seq), None):
+                if said is None or to_him:
+                    return None
+            elif to_him:
+                words = to_him[-1]
     return Unsaid(words, address, number, app, place=place) if words else None
 
 

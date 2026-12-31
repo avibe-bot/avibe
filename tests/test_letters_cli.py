@@ -322,10 +322,10 @@ def test_an_outcome_of_a_later_version_is_an_error_for_both(send_invoke):
 def test_send_letter_flags_refused_locally_and_never_retries_on_loss(send_invoke, monkeypatch, tmp_path):
     run, submit, _ = send_invoke
     monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda: True)
-    for flags in (("--when", "next"), ("--when", "later"), ("--no-reply",)):
+    for flags in (("--when", "next"), ("--when", "later"), ("--ask",), ("--no-reply",)):
         assert run("qa@harbor", *flags) == (
             1,
-            "Not sent: --when and --no-reply are for Bots and Sessions of this Avibe, not for letters.\n",
+            "Not sent: --when and --ask are for Bots and Sessions of this Avibe, not for letters.\n",
         )
     submit.assert_not_called()
 
@@ -532,6 +532,7 @@ def test_outbox_letters_states_and_indented_reasons(box_invoke):
         "ok": True,
         "items": [
             {"number": 50431, "address": "qa@harbor", "at": t1, "state": "waiting", "text": "Hi", "letter": True},
+            {"number": 50430, "address": "qa@harbor", "at": t1, "state": "on_its_way", "text": "Hi", "letter": True},
             {"number": 50432, "address": "qa@harbor", "at": t1, "state": "delivered", "text": "Hi", "letter": True},
             {"number": 50433, "address": "qa@harbor", "at": t1, "state": "answered", "text": "Hi", "letter": True},
             {"number": 50434, "address": "qa@harbor", "at": t1, "state": "withdrawn", "letter": True},
@@ -545,6 +546,7 @@ def test_outbox_letters_states_and_indented_reasons(box_invoke):
     assert run("outbox", "--all") == (
         0,
         f'50431  {at}  qa@harbor  waiting        "Hi"\n'
+        f'50430  {at}  qa@harbor  on its way     "Hi"\n'
         f'50432  {at}  qa@harbor  delivered      "Hi"\n'
         f'50433  {at}  qa@harbor  answered       "Hi"\n'
         f"50434  {at}  qa@harbor  withdrawn\n"
@@ -1067,7 +1069,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
 
     expected_helps = {
         ("send", "--help"): (
-            "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n"
+            "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--ask] [--when {now,next,later}] [--reopen] [--json]\n"
             "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
             "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), or product/50414 to answer that message\n"
             "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
@@ -1079,7 +1081,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "  --done            strikes to-do N off that list, or N-1, one the user put there. The text says why, and they can read it\n"
             "  --edit --todo LINE   gives to-do N-1 a clearer line; takes no text and changes no message\n"
             "  --text-file FILE  read the text from a UTF-8 file instead\n"
-            "  --no-reply        no answer wanted\n"
+            "  --ask             you need an answer, and are told if the other sits idle without one\n"
             "  --when now        joins the running Turn, or starts one (default)\n"
             "  --when next       waits until the running Turn has ended\n"
             "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
@@ -1116,7 +1118,8 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
         ),
         ("outbox", "withdraw", "--help"): "This is now `vibe send --withdraw ADDRESS/NUMBER`.\n",
         ("who", "--help"): (
-            "usage: vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]\n\n"
+            "usage: vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]\n"
+            "       vibe who ADDRESS [--label WORD] [--unlabel WORD] [--json]\n\n"
             "ADDRESS: one Bot (product) or one Session (sesr3l8q5w2n7); ADDRESS/NUMBER\n"
             "drops the number.\n\n"
             "positional arguments:\n"
@@ -1129,6 +1132,11 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "                   matters and 24 hours of peers\n"
             "  --q WORDS        Search visible Bots and Sessions active in the last 24\n"
             "                   hours matching any of the words\n"
+            "  --label WORD     Give a Bot (product) or a contact (qa@harbor) one of your\n"
+            "                   user's labels, or a new one of at most 16 characters; may\n"
+            "                   be repeated. Your user and the Bots here see it, the other\n"
+            "                   side does not.\n"
+            "  --unlabel WORD   Take a label off again; may be repeated\n"
             "  --bot HANDLE     Show one Bot and the Sessions it dispatched\n"
             "  --session-id ID  Show one Session with every field\n"
             "  --json           Print the result as the JSON envelope.\n"
@@ -1150,7 +1158,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
     assert out == "" and err == 'Not sent: vibe send reaches Bots and Sessions of this Avibe. "qa@harbor" is neither.\n'
 
     submit.reset_mock()
-    for flags in (("--when", "next"), ("--when", "later"), ("--no-reply",)):
+    for flags in (("--when", "next"), ("--when", "later"), ("--ask",), ("--no-reply",)):
         monkeypatch.setattr(sys, "stdin", io.StringIO("hello\n"))
         assert cmd_send(parser.parse_args(["send", "qa@harbor", *flags])) == 1
         out, err = capsys.readouterr()
@@ -1297,7 +1305,7 @@ def test_real_server_join_outbox(homes, monkeypatch, capsys):  # noqa: F811
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_box(homes, "One", "ses_alice"))
     assert cmd_box(parser.parse_args(["outbox"])) == 0
     out, err = capsys.readouterr()
-    assert err == "" and "bob@two" in out and "waiting" in out and '"Hello from Alice"' in out
+    assert err == "" and "bob@two" in out and "on its way" in out and '"Hello from Alice"' in out
 
     assert cmd_send(parser.parse_args(["send", "--withdraw", "bob@two/1"])) == 1
     assert capsys.readouterr() == ("", "Not withdrawn: 1 has left this Avibe already.\n")
@@ -1481,6 +1489,8 @@ def test_letter_helps_and_who_mutations_stay_off_fast_cli():
         ["who", "set", "busy"],
         ["who", "add", "qa@harbor", "--say", "why"],
         ["who", "remove", "qa@harbor"],
+        ["who", "qa@harbor", "--label", "Client"],
+        ["who", "--unlabel=Client", "product"],
         ["send", "--help"],
         ["inbox", "--help"],
         ["outbox", "--help"],

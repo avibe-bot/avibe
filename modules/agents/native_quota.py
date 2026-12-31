@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -39,7 +38,7 @@ def _digest(identity, salt: str) -> str:
 
 async def claude_account(client):
     from core.handlers.direct_inventory_identity import (
-        claude_auth_overridden, claude_picker_environment, claude_subscription,
+        claude_auth_overridden, read_claude_picker_environment, claude_subscription,
     )
 
     try:
@@ -47,7 +46,7 @@ async def claude_account(client):
             launch = getattr(getattr(client, "options", None), "env", None) or {}
             if launch.get("ANTHROPIC_API_KEY") or claude_auth_overridden({}, launch):
                 return None
-            file, env = await asyncio.to_thread(claude_picker_environment, None, launch_env=launch)
+            file, env = await read_claude_picker_environment(None, launch_env=launch)
             if not claude_auth_overridden(file, env) and not env.get("ANTHROPIC_API_KEY"):
                 return subscription
     except Exception:

@@ -76,7 +76,7 @@ time in it is the half hour a maker rests before he is asked.
   not kept: by habit it would wake its own Session without end. New words for that end mean the next one of its name, so they
   come back in the same Turn: it is not in hand yet. A circle is told once.
 - **`done` and nobody waits** is told to the Session whose letter began the Turn in which the name first stood, if the maker
-  read `write back when done` above that letter and has not written to it since. News and answers asked for nothing.
+  read `write back when done` above that letter and has not written to it since. News asked for nothing.
 - **The maker** reads `[8 are waiting for your rc36]` above an input when the number has grown. He is asked once for each
   matter that somebody waits for: when he has done nothing for half an hour and waits for nothing himself, or after ten Turns
   in which the words stayed the same. A lead always has a Watch, so he is never idle.

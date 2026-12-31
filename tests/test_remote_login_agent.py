@@ -101,7 +101,7 @@ def test_the_link_comes_at_once_and_the_named_account_binds_without_a_question(h
     assert json.loads(capsys.readouterr().out)["login"]["state"] == "waiting"
 
     assert halves.finish() == 0
-    assert _instance() == "inst_A" and halves.peer.decisions == ["owner-id"] and service.starts == [{"open_browser": False}]
+    assert _instance() == "inst_A" and halves.peer.decisions == ["owner-id"] and [how["open_browser"] for how in service.starts] == [False]
     # Nobody at this computer was asked, so its owner is told, with the account that is bound.
     assert [(debt["host"], debt["email"]) for debt in service.posted] == [("fixture.avibe.bot", OWNER)]
 

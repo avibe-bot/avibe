@@ -146,8 +146,8 @@ def test_a_full_disk_refuses_at_the_press_and_is_not_held_against_the_layer(swit
     assert change.go_back() is False and records.records == []
 
 
-@pytest.mark.parametrize("touches", [(), ("database",)])
-def test_a_layer_that_touches_the_database_does_not_start_without_the_copy_right_before_it(switch, monkeypatch, touches):
+@pytest.mark.parametrize("touches", [(), ("vault",)])
+def test_a_layer_that_touches_the_vault_does_not_start_without_the_copy_right_before_it(switch, monkeypatch, touches):
     from storage import daily_backup
 
     change, layers = switch(touches=touches)

@@ -41,8 +41,11 @@ _PROBE_LIMIT_SECONDS = 60.0
 _STAY_SECONDS = 60 * 60.0
 
 
-def request_change(program: str, *, why: str) -> dict:
-    """Schedule the restart that changes to `program`, a layer's name or `sealed`."""
+def request_change(program: str | None, *, why: str) -> dict:
+    """Schedule the restart that changes to `program`, a layer's name or `sealed`.
+
+    None is a plain restart, into the program the pointer names.
+    """
 
     from vibe.desktop_runtime import DESKTOP_RUNTIME_ROOT_ENV
     from vibe.restart_supervisor import schedule_restart
@@ -106,7 +109,7 @@ class ProgramSwitch:
         self._stopping = True
 
     def stopped(self) -> str | None:
-        """Copy the database while nothing writes to it. A layer that changes it does not start without the copy."""
+        """Copy the database while nothing writes to it. A layer that touches the Vault or sign-in does not start without the copy."""
 
         if not self._forward:
             return None

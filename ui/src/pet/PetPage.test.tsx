@@ -4509,4 +4509,45 @@ describe('composer height reservation above open history', () => {
       vi.stubGlobal('ResizeObserver', OriginalResizeObserver);
     }
   });
+
+  it('keeps the speech slot mounted across binding changes while clearing former chat downloads', async () => {
+    const previousFetch = globalThis.fetch;
+    let downloadSignal: AbortSignal | null = null;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/media/pet-old/meta')) {
+        return Promise.resolve(Response.json({ name: 'old-report.zip', size: 1024 }));
+      }
+      if (url.includes('/api/media/pet-old')) {
+        downloadSignal = init?.signal ?? null;
+        return new Promise<Response>(() => {});
+      }
+      return previousFetch(input, init);
+    });
+    try {
+      tails.A = [
+        message('u-a', 'A', { author: 'user', type: 'user', text: 'send file' }),
+        message('r-a', 'A', { text: '[old-report.zip](/api/media/pet-old)' }),
+      ];
+      tails.B = [
+        message('u-b', 'B', { author: 'user', type: 'user', text: 'new chat' }),
+        message('r-b', 'B', { text: 'Hello from B' }),
+      ];
+      mainSession('A');
+      render(<PetPage />);
+      await userEvent.click(await screen.findByLabelText('pet.recentTurns'));
+      const slotBefore = document.querySelector('.pet-mini-slot');
+      expect(slotBefore).not.toBeNull();
+      const downloadLink = await screen.findByRole('link', { name: 'chat.media.download' });
+      fireEvent.click(downloadLink);
+      await waitFor(() => expect(screen.getByText('chat.media.progress.downloading')).toBeTruthy());
+
+      await resolveMainAs('B');
+      await waitFor(() => expect(screen.queryByText('chat.media.progress.downloading')).toBeNull());
+      expect(document.querySelector('.pet-mini-slot')).toBe(slotBefore);
+      if (downloadSignal) expect((downloadSignal as AbortSignal).aborted).toBe(true);
+    } finally {
+      vi.stubGlobal('fetch', previousFetch);
+    }
+  });
 });

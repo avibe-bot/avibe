@@ -18,7 +18,7 @@ from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.resource_governance import AgentResourceFailure
 from core.runtime_activation import RuntimeActivationRegistry
 from core.runtime_ownership import RuntimeTargetOwnershipSnapshot, SessionRuntimeDisposition
-from modules.agents.base import BaseAgent as RealBaseAgent
+from modules.agents.base import BaseAgent as RealBaseAgent, NativeHistoryLost as RealNativeHistoryLost
 from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError, codex_words
 from modules.agents.codex.session import CodexSessionManager as RealCodexSessionManager
 from modules.agents.codex.turn_state import CodexTurnRegistry
@@ -68,6 +68,7 @@ _codex_pkg = types.ModuleType("modules.agents.codex")
 
 _base_module = types.ModuleType("modules.agents.base")
 setattr(_base_module, "AgentRequest", object)
+setattr(_base_module, "NativeHistoryLost", RealNativeHistoryLost)
 
 
 class _BaseAgent:
@@ -101,6 +102,9 @@ class _BaseAgent:
                 setter(request.session_key, self.name, anchor, native_session_id)
             session_id = None
         return session_id or self.ensure_agent_session_id(request, session_anchor=anchor)
+
+    async def leave_lost_native(self, request, native_session_id):
+        return False  # As the real one for a chat whose folder is not known: the loss is reported.
 
     @staticmethod
     def _uses_namespaced_backend_session(context, *, subagent_name=None):

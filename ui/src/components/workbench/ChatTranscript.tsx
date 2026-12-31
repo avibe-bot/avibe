@@ -29,7 +29,7 @@ import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
 import type { ActiveFindMatch } from '../../lib/chatFind';
-import { MessageActions, type EmojiTarget, type MessageDeeds } from './MessageActions';
+import { MessageActions, type EmojiTarget, type MessageDeeds, type TakeBack } from './MessageActions';
 import { SelectionQuoteToolbar, type SelectedWords } from './SelectionQuoteToolbar';
 import type { TodoChatPlace } from './todo/TodoMarks';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
@@ -56,6 +56,7 @@ import { shouldShowRunningCard, type ActivityGroup, type ActivityRow } from '../
 import { messageAuthorAgent } from './sessionAgentName';
 import { revisionOf, type VisitRevisionTracker } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
+import { hasFace } from '../../lib/seenChats';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
@@ -245,6 +246,7 @@ interface TranscriptProps {
   /** Answer a whole message, or put an emoji on it. */
   onQuoteMessage?: (message: WorkbenchMessage) => void;
   onReact?: MessageDeeds['onReact'];
+  onTakeBack?: TakeBack;
   onAskInNewSession?: (text: string) => void;
   // Archived session: the transcript stays fully readable, but every control
   // that would write to THIS session is withdrawn — an old quick reply would
@@ -378,6 +380,7 @@ export const Transcript = memo(function Transcript({
   onQuoteSelection,
   onQuoteMessage,
   onReact,
+  onTakeBack,
   onAskInNewSession,
   readOnly,
   showHarnessMessages = true,
@@ -1004,6 +1007,8 @@ export const Transcript = memo(function Transcript({
     }
     return -1;
   }, [messages]);
+  // What came after his words answers them, also before the instance has said so.
+  const lastAnswerIndex = useMemo(() => messages.reduce((last, each, index) => (hasFace(each) ? index : last), -1), [messages]);
   // Which messages show what they point at: a chosen quote always, an answer when something the reader sees stands
   // between the two. Above the first loaded row nobody knows what stands. It shows its quote, and keeps it for this
   // visit when the page above lands: a line too many moves nothing under the reader's eyes, a line that goes would.
@@ -1099,6 +1104,7 @@ export const Transcript = memo(function Transcript({
           onReact={react}
           seen={message.id !== seenSign.id ? undefined : seenSign.live ? 'live' : 'still'}
           seenAtWork={message.id === seenSign.id && atWork}
+          unanswered={index > lastAnswerIndex ? message.unanswered : undefined}
           enterClassName={rowHandover}
           onDepart={motion.depart}
           offloadedHeight={rowOffloadedHeight}
@@ -2252,6 +2258,7 @@ export const Transcript = memo(function Transcript({
         onPickFor={setPickEmojiFor}
         onQuote={!readOnly ? onQuoteMessage : undefined}
         onReact={react}
+        onTakeBack={readOnly ? undefined : onTakeBack}
         aloud={!readOnly}
         todoPlace={todoPlace}
       />

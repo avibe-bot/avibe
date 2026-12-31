@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -123,8 +124,9 @@ def write_index(desired, envelope, *, bucket, roots, verifier, public, assert_cu
         raise Error('origin/public readback pending; retry the current manifest')
 
 
-def sign_index(desired, roots, avault, bundle):
-    """Import the channel's wrapped key into a disposable, signer-only avault home."""
+@contextlib.contextmanager
+def disposable_avault(avault, bundle):
+    """Import a wrapped signing key into a throwaway avault home; yields the verified avault and a caller of it."""
     from core.avault_verification import (
         AvaultVerificationError,
         build_avault_subprocess_env,
@@ -153,8 +155,13 @@ def sign_index(desired, roots, avault, bundle):
                 raise Error('channel avault operation failed')
             return process.stdout
         call(['key', 'import'], json.dumps(bundle['import']).encode())
+        yield launch.exec_path, call
+
+
+def sign_index(desired, roots, avault, bundle):
+    with disposable_avault(avault, bundle) as (verified, call):
         return producer.sign_payload(desired.raw, key_id=roots.roots[0].key_id, key_name='MODEL_HUB_ENGINE_CHANNEL',
-            key_envelope=bundle['envelope'], roots=roots, verifier=producer.avault_verifier(launch.exec_path),
+            key_envelope=bundle['envelope'], roots=roots, verifier=producer.avault_verifier(verified),
             sign=lambda data: json.loads(call(['sign'], data))['signature'])
 
 

@@ -44,12 +44,17 @@ import {
   type HeldMarkAll,
   type PendingUnreadProjection,
 } from '../lib/inboxMarkAllHold';
+import { isBotSessionId } from '../lib/bots';
 import {
   getLocalSnapshotPrincipal,
   readLocalSnapshot,
   subscribeLocalSnapshotPrincipal,
   writeLocalSnapshot,
 } from '../lib/localSnapshots';
+import {
+  listLocalStoreSessions,
+  type LocalStoreStoredSession,
+} from '../lib/localStore';
 
 const PAGE_SIZE = 30;
 // Pages one "Load more" reads, at most, looking for a row the reader's view shows.
@@ -62,6 +67,41 @@ const INBOX_SNAPSHOT_SCHEMA = 1;
 const INBOX_SNAPSHOT_WRITE_DELAY_MS = 1000;
 const MARK_ALL_HOLD_MS = 6000;
 const MARK_ALL_TOAST_KEY = 'inbox-mark-all-read';
+/** Internal sentinel indicating more stored sessions exist in `localStore` for
+ *  offline paging. Never sent to `/api/inbox` and cleared on live reads. */
+const OFFLINE_LOCAL_STORE_CURSOR = '__avibe_local_store_offline__';
+
+function inboxSessionFromLocalStore(
+  stored: LocalStoreStoredSession,
+  unreadCount: number,
+): InboxSession | null {
+  const { session, lastActiveAt, latestPreviewMessage, latestSummaryMessage, summary } = stored;
+  // Server `list_inbox_sessions` lists only conversations with an `inboxPreview` reply.
+  if (!latestPreviewMessage) return null;
+  const summarySource = latestSummaryMessage ?? latestPreviewMessage;
+  const activity = summarySource.delivered_at || summarySource.created_at
+    || lastActiveAt || session.last_active_at || session.updated_at || session.created_at;
+  const previewAt = latestPreviewMessage.delivered_at || latestPreviewMessage.created_at || null;
+  const category: InboxCategory = isBotSessionId(session.id) || session.visibility === 'topic' ? 'bot' : 'session';
+  return {
+    session_id: session.id,
+    scope_id: session.scope_id ?? null,
+    project_id: session.project_id ?? null,
+    project_name: null,
+    title: session.title ?? null,
+    last_activity_at: activity,
+    last_message_author: summarySource.author ?? null,
+    partner: session.partner ?? null,
+    agent_backend: session.agent_backend ?? null,
+    summary: summary ?? null,
+    preview_message_id: latestPreviewMessage.id,
+    preview_text: latestPreviewMessage.text ?? '',
+    preview_at: previewAt,
+    unread_count: unreadCount,
+    unread: unreadCount > 0,
+    category,
+  };
+}
 
 type InboxSnapshot = {
   sessions: InboxSession[];
@@ -334,21 +374,33 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // "still reading" from "the read failed" by this, not by a read having ended.
   // The ref is what a read checks when it settles, before React renders.
   const [feedStatus, setFeedStatus] = useState<InboxFeedStatus>('pending');
+  const feedStatusRef = useRef<InboxFeedStatus>('pending');
   const feedLoadedRef = useRef(false);
+  const setFeedStatusTracked = useCallback((next: InboxFeedStatus) => {
+    feedStatusRef.current = next;
+    setFeedStatus(next);
+  }, []);
   const feedReadStarted = useCallback(() => {
-    if (!feedLoadedRef.current) setFeedStatus('pending');
-  }, []);
+    if (!feedLoadedRef.current) setFeedStatusTracked('pending');
+  }, [setFeedStatusTracked]);
   const feedReadFailed = useCallback(() => {
-    if (!feedLoadedRef.current) setFeedStatus('failed');
-  }, []);
+    if (!feedLoadedRef.current) setFeedStatusTracked('failed');
+  }, [setFeedStatusTracked]);
   // Mirror the cursor into a ref so ``loadMore`` can read the latest value
   // without re-creating its identity (and the context value) on every page.
   const cursorRef = useRef<string | null>(null);
   cursorRef.current = nextCursor;
+  // Last real server cursor received for the current live window, preserved
+  // across transient Load-more failures so the next tap retries the server
+  // first instead of terminating server pagination early.
+  const serverCursorRef = useRef<string | null>(null);
   const applyNextCursor = useCallback((cursor: string | null) => {
     // A queued feed intent may start from the completing request's finally
     // block, before React renders the state update. Commit both owners together
     // so that intent always reads the logically latest cursor.
+    if (cursor !== OFFLINE_LOCAL_STORE_CURSOR) {
+      serverCursorRef.current = cursor;
+    }
     cursorRef.current = cursor;
     setNextCursor(cursor);
   }, []);
@@ -362,16 +414,24 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // commit after it was last cleared (a change of reader clears it). Once the
   // feed has committed, the snapshot is never applied again in this document.
   const seededIdsRef = useRef<Set<string>>(new Set());
+  const seededPrincipalRef = useRef<string | null>(null);
+  const offlineFallbackEpochRef = useRef(0);
+  // True after a 401/403 refusal for the current reader: never refill the feed
+  // from `localStore` on a later network error until a live read succeeds or
+  // the reader changes.
+  const refusedByServerRef = useRef(false);
   const authoritativePrincipalRef = useRef<string | null>(null);
   const feedCommittedRef = useRef(false);
   const wholeUnreadAppliedRef = useRef(false);
   const markFeedAuthoritative = useCallback(() => {
+    refusedByServerRef.current = false;
     feedCommittedRef.current = true;
     feedLoadedRef.current = true;
-    setFeedStatus('loaded');
+    setFeedStatusTracked('loaded');
     seededIdsRef.current.clear();
+    seededPrincipalRef.current = null;
     authoritativePrincipalRef.current ??= getLocalSnapshotPrincipal();
-  }, []);
+  }, [setFeedStatusTracked]);
   // Only the very first mount does the destructive first-page refresh; every
   // later effect rerun — such as an ``api`` identity change after a locale switch
   // — reconciles the loaded window instead, so a non-resume
@@ -840,6 +900,47 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     return Array.from(omitted);
   }, []);
 
+  const hydrateOfflineFromLocalStore = useCallback(async (
+    read: WorkbenchSessionReadStamp,
+    principal: string | null,
+    epoch: number,
+  ) => {
+    if (!principal || refusedByServerRef.current) return;
+    const stored = await listLocalStoreSessions();
+    if (
+      stored.length === 0
+      || refusedByServerRef.current
+      || getLocalSnapshotPrincipal() !== principal
+      || offlineFallbackEpochRef.current !== epoch
+      || feedLoadedRef.current
+      || !readOwnershipRef.current.isCurrent(read, 'inbox-feed')
+    ) {
+      return;
+    }
+    const candidates = stored
+      .map((entry) => inboxSessionFromLocalStore(entry, unreadBySessionRef.current[entry.session.id] ?? 0))
+      .filter((row): row is InboxSession => row !== null)
+      .sort(byActivityDesc);
+    if (candidates.length === 0) return;
+    const existingIds = new Set(inboxSessionsRef.current.map((s) => s.session_id));
+    if (existingIds.size === 0) {
+      const firstPage = candidates.slice(0, PAGE_SIZE);
+      for (const row of firstPage) {
+        seededIdsRef.current.add(row.session_id);
+        existingIds.add(row.session_id);
+      }
+      seededPrincipalRef.current = principal;
+      inboxSessionsRef.current = firstPage;
+      setInboxSessions(firstPage);
+      mergeRowCategories(firstPage);
+    }
+    const hasMoreStored = candidates.some((row) => !existingIds.has(row.session_id));
+    if (hasMoreStored && !serverCursorRef.current) {
+      seededPrincipalRef.current ??= principal;
+      applyNextCursor(OFFLINE_LOCAL_STORE_CURSOR);
+    }
+  }, [applyNextCursor, mergeRowCategories]);
+
   const refresh = useCallback(async function refresh() {
     if (broadReadInFlightRef.current || cursorReadsInFlightRef.current > 0) {
       queueRefreshIntent();
@@ -908,6 +1009,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           discardRevokedInboxRef.current();
         } else {
           feedReadFailed();
+          void hydrateOfflineFromLocalStore(read, getLocalSnapshotPrincipal(), offlineFallbackEpochRef.current);
         }
       }
     } finally {
@@ -916,7 +1018,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       broadReadInFlightRef.current = false;
       flushFeedReadIntent();
     }
-  }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, markFeedAuthoritative, mergeRowCategories, mergeTargetedSnapshots, queueRefreshIntent]);
+  }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, hydrateOfflineFromLocalStore, markFeedAuthoritative, mergeRowCategories, mergeTargetedSnapshots, queueRefreshIntent]);
 
   // One page of a "Load more" pursuit. Serialized with the broad reads like every
   // feed read, so a page waits for a refresh or reconcile to settle and then reads
@@ -941,9 +1043,56 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       return;
     }
     const read = readOwnershipRef.current.beginRead(['inbox-feed', 'inbox-feed-cursor']);
+    const principalAtStart = getLocalSnapshotPrincipal();
+    const epochAtStart = offlineFallbackEpochRef.current;
     cursorReadsInFlightRef.current += 1;
     let readAgain = false;
+    const appendOfflinePage = async (preserveServerCursor: string | null): Promise<InboxSession[]> => {
+      if (!principalAtStart || refusedByServerRef.current) return [];
+      const stored = await listLocalStoreSessions();
+      if (
+        refusedByServerRef.current
+        || getLocalSnapshotPrincipal() !== principalAtStart
+        || offlineFallbackEpochRef.current !== epochAtStart
+        || !readOwnershipRef.current.isCurrent(read, 'inbox-feed')
+      ) {
+        return [];
+      }
+      const loaded = new Set(inboxSessionsRef.current.map((row) => row.session_id));
+      const remaining = stored
+        .filter((entry) => !loaded.has(entry.session.id))
+        .map((entry) => inboxSessionFromLocalStore(entry, unreadBySessionRef.current[entry.session.id] ?? 0))
+        .filter((row): row is InboxSession => row !== null)
+        .sort(byActivityDesc);
+      if (remaining.length === 0) {
+        if (!preserveServerCursor && cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR) {
+          applyNextCursor(null);
+        }
+        return [];
+      }
+      const nextSlice = remaining.slice(0, PAGE_SIZE);
+      for (const row of nextSlice) seededIdsRef.current.add(row.session_id);
+      seededPrincipalRef.current = principalAtStart;
+      setInboxSessions((prev) => mergeTargetedSnapshots(appendPage(prev, nextSlice)));
+      mergeRowCategories(nextSlice);
+      if (preserveServerCursor) {
+        // Keep the live server cursor so the next Load-more retries the server first.
+        applyNextCursor(preserveServerCursor);
+      } else {
+        applyNextCursor(remaining.length > PAGE_SIZE ? OFFLINE_LOCAL_STORE_CURSOR : null);
+      }
+      return nextSlice;
+    };
     try {
+      if (cursor === OFFLINE_LOCAL_STORE_CURSOR) {
+        const added = await appendOfflinePage(null);
+        pursuit.pages += 1;
+        const shown = pursuit.goal === 'unread'
+          ? added.some((row) => (unreadBySessionRef.current[row.session_id] ?? 0) > 0)
+          : added.length > 0;
+        readAgain = !shown && cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR && pursuit.pages < LOAD_MORE_MAX_PAGES;
+        return;
+      }
       const asOf = Date.now() - INBOX_READ_CACHE_TTL_MS;
       const result = await api.listInbox({ platform: 'avibe', limit: PAGE_SIZE, before: cursor });
       if (!result || !Array.isArray(result.sessions)) {
@@ -978,6 +1127,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         console.error('[inbox] load more failed', err);
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           discardRevokedInboxRef.current();
+        } else {
+          await appendOfflinePage(serverCursorRef.current ?? cursor);
         }
       }
     } finally {
@@ -1508,7 +1659,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         // between this read and the old feed — adopt result.next_cursor so "Load
         // more" can page through them (loadMore dedupes the overlap).
         const overlap = result.sessions.some((s) => loadedIds.has(s.session_id));
-        if (!overlap || !hadLiveWindow) applyNextCursor(result.next_cursor);
+        if (!overlap || !hadLiveWindow || seededIds.size > 0 || cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR) {
+          applyNextCursor(result.next_cursor);
+        }
       }
       if (readOwnershipRef.current.isCurrent(read, 'inbox-unread')) {
         applyWholeUnreadRead(read, result.unread_by_session ?? {}, {
@@ -1524,6 +1677,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           discardRevokedInboxRef.current();
         } else {
           feedReadFailed();
+          void hydrateOfflineFromLocalStore(read, getLocalSnapshotPrincipal(), offlineFallbackEpochRef.current);
         }
       }
     } finally {
@@ -1531,7 +1685,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       broadReadInFlightRef.current = false;
       flushFeedReadIntent();
     }
-  }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, markFeedAuthoritative, mergeRowCategories, mergeTargetedSnapshots, queueReconcileIntent]);
+  }, [acceptFeedRows, api, applyNextCursor, applyWholeUnreadRead, feedReadFailed, feedReadStarted, flushFeedReadIntent, hydrateOfflineFromLocalStore, markFeedAuthoritative, mergeRowCategories, mergeTargetedSnapshots, queueReconcileIntent]);
 
   // Counts-only read for routes that render no feed. Same endpoint and the same
   // pagination-independent unread map as refresh()/reconcile(), with the row
@@ -1640,18 +1794,21 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     initialFetched.current = false;
     inboxSessionsRef.current = [];
     // The snapshot was taken under the old scope: never paint it after this.
+    offlineFallbackEpochRef.current += 1;
     seededIdsRef.current.clear();
+    seededPrincipalRef.current = null;
     feedCommittedRef.current = true;
     // The next reader's feed is unread: its consumers wait for its first answer.
     feedLoadedRef.current = false;
-    setFeedStatus('pending');
+    setFeedStatusTracked('pending');
     targetedSnapshotsRef.current.clear();
     targetedReadPendingRef.current.clear();
     setInboxSessions([]);
     applyNextCursor(null);
-  }, [applyNextCursor]);
+  }, [applyNextCursor, setFeedStatusTracked]);
 
   const discardRevokedInbox = useCallback(() => {
+    refusedByServerRef.current = true;
     heldAllRef.current = null;
     dismissHoldToast();
     pendingReadsRef.current.clear();
@@ -1663,8 +1820,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     syncProjectedUnread();
     setUnreadLoaded(false);
     discardAuthorizedFeed();
-    setFeedStatus('failed');
-  }, [commitCategories, discardAuthorizedFeed, dismissHoldToast, syncProjectedUnread]);
+    setFeedStatusTracked('failed');
+  }, [commitCategories, discardAuthorizedFeed, dismissHoldToast, setFeedStatusTracked, syncProjectedUnread]);
 
   // Targeted reconcile for one session (contract A6 foreground restore): fetch
   // that exact session by id and upsert its card, so a restored session
@@ -2026,16 +2183,18 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // moment a different reader is named, before any live read answers.
   useEffect(() => {
     let cancelled = false;
-    let seededPrincipal: string | null = null;
     let seededUnread = false;
     const dropSeed = () => {
       const seeded = seededIdsRef.current;
-      seededPrincipal = null;
+      seededPrincipalRef.current = null;
       if (seeded.size > 0) {
         seededIdsRef.current = new Set();
         const kept = inboxSessionsRef.current.filter((row) => !seeded.has(row.session_id));
         inboxSessionsRef.current = kept;
         setInboxSessions(kept);
+      }
+      if (cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR || authoritativePrincipalRef.current === null) {
+        applyNextCursor(null);
       }
       if (seededUnread && !wholeUnreadAppliedRef.current) {
         serverUnreadRef.current = {};
@@ -2053,35 +2212,82 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       seededUnread = false;
     };
     const seed = async (principal: string | null) => {
-      if (principal && seededPrincipal && principal !== seededPrincipal) dropSeed();
+      if (principal && seededPrincipalRef.current && principal !== seededPrincipalRef.current) dropSeed();
       if (!principal || feedCommittedRef.current) return;
+      const epoch = offlineFallbackEpochRef.current;
       const snapshot = await readLocalSnapshot(INBOX_SNAPSHOT_KEY, INBOX_SNAPSHOT_SCHEMA, parseInboxSnapshot);
-      if (cancelled || !snapshot || feedCommittedRef.current) return;
+      if (cancelled || feedCommittedRef.current || offlineFallbackEpochRef.current !== epoch) return;
       if (getLocalSnapshotPrincipal() !== principal) return;
-      if (inboxSessionsRef.current.length === 0 && snapshot.sessions.length > 0) {
-        seededIdsRef.current = new Set(snapshot.sessions.map((row) => row.session_id));
-        seededPrincipal = principal;
-        inboxSessionsRef.current = snapshot.sessions;
-        setInboxSessions(snapshot.sessions);
-        mergeRowCategories(snapshot.sessions);
-      }
-      if (!wholeUnreadAppliedRef.current) {
-        if (Object.keys(serverUnreadRef.current).length === 0 && serverFirstLettersRef.current.length === 0) {
-          serverUnreadRef.current = snapshot.unread;
-          serverFirstLettersRef.current = snapshot.firstLetters ?? [];
-          if (snapshot.categories) {
-            commitCategories({ ...serverCategoriesRef.current, ...snapshot.categories });
+      if (snapshot) {
+        if (inboxSessionsRef.current.length === 0 && snapshot.sessions.length > 0) {
+          seededIdsRef.current = new Set(snapshot.sessions.map((row) => row.session_id));
+          seededPrincipalRef.current = principal;
+          inboxSessionsRef.current = snapshot.sessions;
+          setInboxSessions(snapshot.sessions);
+          mergeRowCategories(snapshot.sessions);
+        }
+        if (!wholeUnreadAppliedRef.current) {
+          if (Object.keys(serverUnreadRef.current).length === 0 && serverFirstLettersRef.current.length === 0) {
+            serverUnreadRef.current = snapshot.unread;
+            serverFirstLettersRef.current = snapshot.firstLetters ?? [];
+            if (snapshot.categories) {
+              commitCategories({ ...serverCategoriesRef.current, ...snapshot.categories });
+            }
+            seededPrincipalRef.current = principal;
+            seededUnread = true;
+            setUnreadBySession(snapshot.unread);
+            setFirstLetters(serverFirstLettersRef.current);
+            setAppBadgeFirstLettersCount(serverFirstLettersRef.current.length);
+            setAppBadgeUnreadBySession(snapshot.unread);
           }
-          seededPrincipal = principal;
-          seededUnread = true;
-          setUnreadBySession(snapshot.unread);
-          setFirstLetters(serverFirstLettersRef.current);
-          setAppBadgeFirstLettersCount(serverFirstLettersRef.current.length);
-          setAppBadgeUnreadBySession(snapshot.unread);
+        }
+      }
+      // If the initial live read already failed before the reader was named,
+      // fall back to `localStore` sessions now (and enable offline paging past
+      // the snapshot's first page).
+      if (
+        !refusedByServerRef.current
+        && feedStatusRef.current === 'failed'
+        && !feedLoadedRef.current
+        && !broadReadInFlightRef.current
+      ) {
+        const stored = await listLocalStoreSessions();
+        if (
+          cancelled
+          || refusedByServerRef.current
+          || stored.length === 0
+          || feedCommittedRef.current
+          || feedLoadedRef.current
+          || offlineFallbackEpochRef.current !== epoch
+          || getLocalSnapshotPrincipal() !== principal
+        ) {
+          return;
+        }
+        const candidates = stored
+          .map((entry) => inboxSessionFromLocalStore(entry, unreadBySessionRef.current[entry.session.id] ?? 0))
+          .filter((row): row is InboxSession => row !== null)
+          .sort(byActivityDesc);
+        if (candidates.length === 0) return;
+        const existingIds = new Set(inboxSessionsRef.current.map((row) => row.session_id));
+        if (existingIds.size === 0) {
+          const firstPage = candidates.slice(0, PAGE_SIZE);
+          for (const row of firstPage) {
+            seededIdsRef.current.add(row.session_id);
+            existingIds.add(row.session_id);
+          }
+          seededPrincipalRef.current = principal;
+          inboxSessionsRef.current = firstPage;
+          setInboxSessions(firstPage);
+          mergeRowCategories(firstPage);
+        }
+        if (!serverCursorRef.current && candidates.some((row) => !existingIds.has(row.session_id))) {
+          seededPrincipalRef.current ??= principal;
+          applyNextCursor(OFFLINE_LOCAL_STORE_CURSOR);
         }
       }
     };
     void seed(getLocalSnapshotPrincipal());
+    let lastPrincipal: string | null = getLocalSnapshotPrincipal();
     const unsubscribe = subscribeLocalSnapshotPrincipal((principal) => {
       // A live read committed for one reader does not make the feed another's:
       // when a different reader is named (a replayed session confirmed as someone
@@ -2091,13 +2297,21 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       if (authoritativePrincipalRef.current !== null && authoritativePrincipalRef.current !== principal) {
         authoritativePrincipalRef.current = null;
       }
+      if (principal !== lastPrincipal) {
+        lastPrincipal = principal;
+        refusedByServerRef.current = false;
+        if (seededPrincipalRef.current && seededPrincipalRef.current !== principal) {
+          dropSeed();
+        }
+      }
+      offlineFallbackEpochRef.current += 1;
       void seed(principal);
     });
     return () => {
       cancelled = true;
       unsubscribe();
     };
-  }, [commitCategories, mergeRowCategories]);
+  }, [applyNextCursor, commitCategories, mergeRowCategories]);
 
   // Keep the snapshot current: write the first page and the whole unread map a
   // moment after they settle, and right away when the page is hidden (a mobile
@@ -2109,7 +2323,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       const principal = authoritativePrincipalRef.current;
       if (!principal || principal !== getLocalSnapshotPrincipal()) return;
       void writeLocalSnapshot(INBOX_SNAPSHOT_KEY, INBOX_SNAPSHOT_SCHEMA, {
-        sessions: inboxSessions.slice(0, PAGE_SIZE),
+        sessions: inboxSessions
+          .filter((row) => !seededIdsRef.current.has(row.session_id))
+          .slice(0, PAGE_SIZE),
         unread: unreadBySession,
         categories: categoryBySession,
         ...(firstLetters.length > 0 ? { firstLetters } : {}),

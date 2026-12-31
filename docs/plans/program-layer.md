@@ -14,28 +14,30 @@ changed only the program or its pages, and 17 touched `desktop/`.
 ## Decision
 
 The signed app stays what it is and keeps verifying its own files. A **program
-layer** is one Avibe wheel with its bytecode, built from one commit of
+layer** is one Avibe wheel with its bytecode, of one commit of
 `master`, that lies over the sealed one: its packages are imported first.
 Installing, using and leaving it never writes to the verified tree. It is what
 the pre-release channel brings between two release candidates; it is not a
 channel of its own, and stable installations never receive one.
 
 A layer cannot carry a change to the native shell, to Python, Node or a
-dependency, or a database migration an older program cannot open. Those wait
-for the next release candidate.
+dependency, or to the form of the database. Those wait for the next release
+candidate, and so does every layer after them.
 
 ## Who may publish
 
-Only the publishing workflow signs. It asks GitHub, for the exact commit:
-`master` contains it, every merge since the last release candidate came through
-a pull request with both required checks green, and the full master run of that
-commit is green. No person, Agent or Session signs or uploads a layer by hand.
+Only the publishing workflow signs (below). It asks GitHub, for the exact
+commit: `master` contains it, every merge since the last release candidate or
+layer came through a pull request, and the full master run of that commit is
+green. No person, Agent or Session signs or uploads a layer by hand.
 
-- **Database migrations, the Vault, and remote access, sign-in and unlocking.**
-  Every later layer carries such a merge too, so it cannot simply be left out.
-  A layer with one never installs itself. A person may install it when the
-  written consent the merge needed is on record, after a fresh database backup,
-  and the update panel says what it touches.
+- **A change to the form of the database never travels in a layer** (the owner's
+  question and Product's answer, 1 January 2027), neither by itself nor by a
+  press. Whoever goes back finds the database as he left it.
+- **The Vault, and remote access, sign-in and unlocking.** Every later layer
+  carries such a merge too, so it cannot simply be left out. A layer with one
+  never installs itself. A person may install it when the written consent the
+  merge needed is on record, and the update panel says what it touches.
 - **The layer key** signs lists of files and nothing else; it cannot sign an
   app. It lives in a GitHub Environment only `master` can use. The build has no
   secret, the signer runs nothing of what it signs, and uploading is a third
@@ -49,6 +51,98 @@ commit is green. No person, Agent or Session signs or uploads a layer by hand.
 - With no root key the channel is uncommissioned: nothing is fetched, and the
   loader accepts nothing.
 
+## How a commit becomes a layer
+
+`.github/workflows/program-layer.yml` starts when a full run of `master` ends
+green. `scripts/program_layer.py` holds its steps:
+
+| Job | What it does | Secret |
+| --- | --- | --- |
+| `admit` | decides whether this commit becomes a layer and over which released apps; fetches the two wheels | none |
+| `check` | lays the layer over the released app on Linux: old, new, a page, an Agent's answer, old again; then new once more, and withdrawn | none |
+| `sign` | admits again, compares again, packs and signs | the layer key |
+| `publish` | writes to the mirror and reads the index back as a Mac does | the mirror's |
+
+**A layer is withdrawn once before it is signed.** What finds a layer withdrawn
+and leaves it is that layer's own code. A merge that broke it could start,
+answer and go back at a press, and nothing could call it back.
+
+**Nothing is built.** A layer is the wheel that this very full run built and
+tested. The signer compares every file of it with Git at that commit and makes
+the bytecode itself; compiling reads a source and runs nothing. It signs only
+the very archive that `check` tried. Only the web
+pages have no place in Git: they are the ones that run tested. The version is
+`<newest released version>.post<place on master>`, and three stamps come from
+that release, whose packages and Show Runtime the layer runs with. Native code,
+a file outside Avibe's packages, or one that Git does not hold ends the run.
+
+**Which apps can carry it.** A released app is named in the signed list only if
+it knows the root key and has the same `uv.lock`, dependencies, Runtime sources
+and Show Runtime; if the database has the same form in both; and if no merge
+since then changed the native shell and the program together. When no released
+app is left, layers pause until the next release candidate.
+
+The form of the database is `storage/alembic`, the three files that run it,
+`storage/models.py`, and every statement elsewhere in the program that creates,
+alters or drops a table, index, trigger or view: some stores do that when they
+are opened. The statements are compared, not their files. Of 721 merges in five
+days 18 changed one. `admit` and `sign` each compare for themselves, and `check`
+looks at a real database before and after the change. What this does not see: a
+statement put together from pieces in another file, and rows rewritten without
+a change of form.
+
+**What needs a person's yes.** `KINDS` in the script names, by path, what counts
+as Vault and sign-in; the settings file is asked about too. For each
+such merge the signer looks for one comment on its pull request, written before
+the merge and never edited, with the gate deputy's letter, the steward's, or
+both:
+
+    program-layer consent <full head SHA> deputy <letter>
+
+One is enough: it is the yes such a merge needs anyway. The comment is an index,
+not proof: the letters' numbers are signed into the layer's list, and the
+steward compares each with the letter itself. Without it layers pause until the next release candidate brings that merge.
+`python3 scripts/program_layer.py touches` tells the merging script which
+merges these are.
+
+**Stop, withdraw, resume, rehearse** are the workflow's four buttons. Each signs a new
+index: `stop` offers nothing more, `withdraw` also takes one layer back from
+every computer, and both hold publishing until `resume`. After `rehearse` layers
+are signed as ever and none is published: they stay in the run's artifact, to be
+tried before anybody is offered one. Their signatures are real, and anybody can
+download the artifact; it holds what is green on `master`, under a lower number
+than whatever is published later. A person's word
+overtakes a layer that is being published; a layer never overtakes a person.
+Each index names the one it was made from, and no index that forgets a
+withdrawal is written. The first layer ever also waits for `resume`.
+
+**Commissioning.** With an empty `roots.json` every run ends at `admit`.
+
+1. The root key is made in the steward's Vault and never leaves it. Its public
+   half goes into `roots.json`, and an app with it is released.
+2. `scripts/model_hub_engine_signing_key.py --for program-layer` makes the layer
+   key into the `program-layer-signer` environment, which only `master` may use.
+3. `scripts/program_layer.py keys` prints a digest, the root key signs it, and
+   the same command with that signature writes `desktop/program-layer/keys.json`.
+4. After its merge, a person presses `rehearse`. The next green commit is signed.
+   Its files are put into the `program` directory of that released app on a
+   hosted Mac, as if downloaded, and tried there: change to it, back, stop, and
+   withdrawn by a signed index.
+5. When that holds, a person presses `resume`.
+
+To throw a layer key out: step 2 for its successor, step 3 with the successor
+alone and a higher version, a merge, and then `resume`. Every computer that
+reads the new statement refuses what the old key signed, leaves a layer it runs
+from it, and forgets the number of the last index by that key. The publisher
+does not accept that index either, so it stops until `resume`; the withdrawals
+it names are carried over.
+
+**Limits, stated.** Whoever can merge a change to this workflow can use the
+layer key; what stops them is the reading of CODEOWNERS files, the steward's
+comparison of every signature with its pull request, and the root key. The
+consent comments can be written by anyone who can merge. A file on the mirror
+can be deleted by whoever holds the mirror's key; then nothing new comes.
+
 ## The loader
 
 `desktop/program-layer/_avibe_program_layer.py` and one `.pth` line are part of
@@ -60,7 +154,7 @@ Everything it reads is in `<app data>/program/`:
 | --- | --- |
 | `current.json` | the pointer: which layer runs |
 | `keys.json` | the layer keys, signed by the root key |
-| `layers/<name>.json` | the layer's list of files with their SHA-256, the sealed versions it may lie over, and the last merge that touched each of the three kinds, signed by a layer key |
+| `layers/<name>.json` | the layer's list of files with their SHA-256, the sealed versions it may lie over, and the last merge that touched each of the two kinds, signed by a layer key |
 | `layers/<name>/` | its files |
 | `starts.json` | starts in a row that did not become ready |
 
@@ -134,19 +228,26 @@ program being left (`vibe/program_layer_switch.py`):
    the program it left, and that layer is not offered on this computer again.
 
 A layer that is withdrawn, or whose key the root no longer names, is left within
-a minute. A pointer to a layer that no longer may run is dropped when the
+a minute. A program on trial whose restart job was cut off before it could
+accept it gives way to the accepted one in one to two minutes. A pointer to a
+layer that no longer may run is dropped when the
 service starts, so every `vibe` command runs the program the service runs.
 `history.jsonl` keeps one line for every change, with its reason.
 
 ## Going back
 
-The previous layer stays installed, and the sealed program is always there.
-Going back selects a program only, never a database: migrations inside one
-compatibility epoch are additive, and an older program opens a newer database
-(`docs/maintenance/sqlite-compatibility.md`). A settings file in a new form does not travel by layer.
+Avibe goes back by itself when a new program does not start, cannot be reached
+from outside, was withdrawn, or was cut off in the middle. The update panel has
+no way back by hand (owner, 1 January 2027): whoever updates goes forward.
+`vibe desktop program --back` stays for us.
 
-Whoever pressed on his phone could not press "back" if the new program shut him
-out. So when the public address led to the sign-in page right before the change,
+The previous layer stays installed, and the sealed program is always there: a
+layer that is gone or damaged gives way to it. Going back selects a program
+only, never a database, whose form is the same in both. A settings file in a
+new form does not travel by layer.
+
+Whoever pressed on his phone could not get in any more if the new program shut
+him out. So when the public address led to the sign-in page right before the change,
 it has to do so within two minutes after it, whatever the layer touches, and a
 one-time challenge proves that the answer is the new program's. Else the program
 that ran before returns by itself. An address that was down before judges no
@@ -174,7 +275,7 @@ disk needs a backup on another one.
    app on a Mac before the first real layer.
 4. A shorter full run: a layer waits only for what a layer can break.
 5. Switching by itself, after ten switches by hand without a lost Turn: in a
-   quiet moment, at most every three hours, never with the three kinds above.
+   quiet moment, at most every three hours, never with the two kinds above.
    With it the list of what is new.
 
 ## Evidence before writing
