@@ -667,6 +667,9 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
                               or linked['device_id'].startswith(BROWSER_DEVICE_ID_PREFIX))
             if may_be_browser and channel._link_kind(conn, linked) == 'browser_extension':
                 kind, display_name = 'browser_extension', linked['display_name']
+                # One that waits, or was refused, is not in: it stands among those who wait.
+                if not device_guard.link_admits(conn, binding=binding, subject=linked['subject'], link_epoch=linked['epoch'], now=now):
+                    continue
             else:
                 kind, display_name = 'iphone_app', linked['display_name'] or 'iPhone'
             grouped.setdefault(linked['device_id'], dict(

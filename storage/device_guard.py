@@ -25,6 +25,7 @@ from storage.models import state_meta
 from storage.models import web_push_subscriptions as push
 
 KNOWN, WAITING, REFUSED = "known", "waiting", "refused"
+EXTENSION = "browser_extension"
 WAIT_SECONDS = 86400
 YES_SECONDS = 3600  # A yes that nobody used by then is none.
 RING_SECONDS = 600  # Between two notices about one account's devices. Later, never left out; the card and the list have each one at once.
@@ -100,8 +101,9 @@ def turn_on(conn, *, binding: str, owner: str | None, actor: str, actor_subject:
         conn.execute(known.insert().values(
             key=secrets.token_hex(16), binding=binding, recorded=0, first_at=row["signed_in_at"], last_seen=now, browser=None,
             **{name: row[name] for name in ("subject", "email", "session_id", "device_id", "kind", "display_name")}, **yes))
+    links = _confirm_links(conn, binding, now, yes)
     device_activity.record(conn, kind="guardOn", binding=binding, subject=None, device="host", now=now, actor=actor, actor_subject=actor_subject)
-    return len({row["device_id"] for row in live})
+    return len({row["device_id"] for row in live}) + links
 
 
 def turn_off(conn, *, binding: str, actor: str, actor_subject: str | None, now: int) -> None:
@@ -164,6 +166,60 @@ def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, devi
         known_devices.owe(conn, device_key=key, epoch=epoch, kind="asks", token=token, now=now)
     device_activity.record(conn, kind="asked", binding=binding, subject=subject, device=listed, now=now,
                            name=device["display_name"], origin=origin)
+
+
+# ── A browser extension: its link stands where another device has its cookie, and it never has a session ──
+
+
+def _of_link(link_epoch: str) -> str:
+    return hashlib.sha256(b"browser-link:v1:" + link_epoch.encode()).hexdigest()
+
+
+def link_admits(conn, *, binding: str, subject: str, link_epoch: str, now: int) -> bool:
+    """``holds`` for a link: the switch is off, or this extension is confirmed."""
+    return not is_on(conn) or admits(conn, binding=binding, subject=subject, browser=_of_link(link_epoch), replaces=None, now=now)
+
+
+def link_comes(conn, *, binding: str, identity: Mapping[str, Any], device_id: str, link_epoch: str, epoch: str, now: int) -> str:
+    """An extension whose account avibe.bot has just confirmed: ``in``, ``waits``, or ``over`` after a no, or a day without an answer.
+
+    With the switch off its first coming is written down and told, as for any other new device."""
+    browser, subject = _of_link(link_epoch), identity["sub"]
+    row = conn.execute(select(known).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser)).mappings().first()
+    came = dict(device_id=device_id, email=identity["email"], last_seen=now, waits_until=None)
+    device = {"kind": EXTENSION, "display_name": None}
+    if not is_on(conn):
+        if row is None:
+            known_devices.arrive_link(conn, binding=binding, identity=identity, browser=browser, device_id=device_id, kind=EXTENSION, epoch=epoch, now=now)
+        else:
+            conn.execute(known.update().where(known.c.key == row["key"]).values(
+                **came, standing=row["standing"] if row["standing"] == KNOWN else SEEN))
+        return "in"
+    if link_admits(conn, binding=binding, subject=subject, link_epoch=link_epoch, now=now):
+        conn.execute(known.update().where(known.c.key == row["key"]).values(**came))
+        return "in"
+    if row is not None and (row["standing"] == REFUSED or row["standing"] == WAITING and row["waits_until"] <= now):
+        return "over"  # It would ask again by itself, day after day. Linked again by a person, it may.
+    try:
+        knock(conn, binding=binding, identity=identity, browser=browser, device=device, origin=Origin(None, None, None), epoch=epoch, now=now)
+    except TooManyWaiting:
+        pass
+    return "waits"
+
+
+def _confirm_links(conn, binding: str, now: int, yes: Mapping[str, Any]) -> int:
+    """The switch goes on: an extension that is linked now is known from now on, like whoever is signed in."""
+    from storage import device_channel_registry as channel
+
+    linked = [link for link in channel.read_links(conn, (channel.links.c.binding == binding) & channel.links.c.credential_hash.is_not(None), now)
+              if channel._link_kind(conn, link) == EXTENSION]
+    for link in linked:
+        mine = (known.c.binding == binding, known.c.subject == link["subject"], known.c.browser == _of_link(link["epoch"]))
+        if not conn.execute(known.update().where(*mine).values(**yes)).rowcount:
+            conn.execute(known.insert().values(
+                key=secrets.token_hex(16), binding=binding, subject=link["subject"], email="", browser=_of_link(link["epoch"]), session_id=None,
+                device_id=link["device_id"], kind=EXTENSION, display_name=None, recorded=0, first_at=now, last_seen=now, **yes))
+    return len(linked)
 
 
 def waiting(conn, binding: str, subject: str | None, now: int) -> list[dict[str, Any]]:
