@@ -26,6 +26,7 @@ from config.v2_config import (
     enabled_agent_backends,
 )
 from modules.im import BaseIMClient, MessageContext, IMFactory
+from modules.im.base import INBOUND_ROOM
 from modules.im.multi import MultiIMClient
 from modules.agent_router import AgentRouter
 from modules.agents.service import AgentService
@@ -1276,24 +1277,54 @@ class Controller:
 
         return _wrapped
 
+    def _behind_stops(self):
+        """Keep a message behind a Stop said just before it in the same room by the same person: taken into the Turn that is
+        being stopped, it could be lost. The adapter hands both over in their order and returns, so the order is kept here,
+        where neither hangs on the app's connection."""
+        stopping: dict[tuple[str, str], set[asyncio.Future]] = {}
+
+        async def _in_order(room, is_stop, work):
+            from core.session_turns import SessionTurnManager
+
+            if not is_stop:
+                ahead = tuple(stopping.get(room, ()))  # Those that came before it: a later Stop is meant for this one too.
+                await self._await_runtime_owner_recovery()  # A Stop may be waiting for it as well: its time counts from there.
+                if ahead:
+                    await asyncio.wait(ahead, timeout=SessionTurnManager.END_ANSWER_SECONDS)
+                return await work()
+            stopped = asyncio.get_running_loop().create_future()
+            stopping.setdefault(room, set()).add(stopped)
+            try:
+                return await work()
+            finally:
+                stopped.set_result(None)
+                stopping[room].discard(stopped)
+                if not stopping[room]:
+                    del stopping[room]
+
+        return _in_order
+
     def _dispatch_im_message_to_controller_loop(
         self,
         callback,
         *,
         wait_for_owner_recovery: bool = False,
     ):
-        tracked_platforms = {"telegram", "wechat"}
+        tracked_platforms = {"telegram", "wechat"}  # Their adapters wait for each message, and so keep the order themselves.
+        in_order = self._behind_stops()
 
-        async def _wrapped(context, *args, **kwargs):
+        async def _wrapped(context, text, *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    return await self._invoke_inbound(callback, context, *args, **kwargs)
-                return await callback(context, *args, **kwargs)
+                    return await self._invoke_inbound(callback, context, text, *args, **kwargs)
+                return await callback(context, text, *args, **kwargs)
 
             platform = self._platform_for_im_callback_context(context)
             if platform in tracked_platforms:
                 return await self._run_on_controller_loop(_invoke)
-            self._schedule_controller_callback(_invoke)
+            room = INBOUND_ROOM.get() or f"{context.channel_id}:{context.thread_id or ''}:{context.user_id}"
+            # The Stop is noted at its first step, before it waits for a recovery that the next message may find done.
+            self._schedule_controller_callback(in_order, (platform, room), BaseIMClient.is_stop_word(context, text), _invoke)
             return None
 
         return _wrapped
@@ -2419,14 +2450,9 @@ class Controller:
 
         async def _run_bind() -> None:
             if previous is not None and not previous.done():
-                try:
-                    await asyncio.shield(previous)
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    if current_task is not None and current_task.cancelling() > 0:
-                        raise
-                except Exception:
-                    pass
+                # Wait for completion, not the result: a cancelled predecessor
+                # releases this bind, but cancelling this bind still propagates.
+                await asyncio.wait((previous,))
             try:
                 await self._run_off_loop(operation)
             except Exception:
@@ -2487,7 +2513,7 @@ class Controller:
         """Archive one Workbench session through its serialized lifecycle."""
 
         from core.services import sessions as workbench_sessions_service
-        from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_reserved_bot_session
+        from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_reserved_bot_session
 
         if (
             not isinstance(raw_session_id, str)
@@ -2497,15 +2523,14 @@ class Controller:
             raise ValueError("invalid Workbench session ID")
         if raw_session_id == WORKSPACE_NOTICE_SESSION_ID:
             raise workbench_sessions_service.ReservedSessionError(raw_session_id)
-        if is_bot_session_id(raw_session_id):
 
-            def owned_by_bot() -> bool:
-                with _sqlite_engine_scope() as engine:
-                    with engine.connect() as conn:
-                        return is_reserved_bot_session(conn, raw_session_id)
+        def owned_by_bot() -> bool:
+            with _sqlite_engine_scope() as engine:
+                with engine.connect() as conn:
+                    return is_reserved_bot_session(conn, raw_session_id)
 
-            if await asyncio.to_thread(owned_by_bot):
-                raise workbench_sessions_service.ReservedSessionError(raw_session_id)
+        if await asyncio.to_thread(owned_by_bot):
+            raise workbench_sessions_service.ReservedSessionError(raw_session_id)
 
         async def retire_session_resources() -> None:
             js_kernels = getattr(self, "computer_js_kernels", None)
@@ -3186,6 +3211,7 @@ class Controller:
             return None
         return {"days": policy.days}
 
+    @track_read_op("agent_events_retention")
     def _run_agent_events_retention_pass(
         self, cancel_event: Optional[threading.Event] = None
     ) -> dict[str, Any]:

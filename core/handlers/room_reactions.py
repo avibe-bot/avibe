@@ -30,7 +30,7 @@ def _locked(conn, bot_sid: str, ref: str, emoji: str) -> dict:
         address = parse_address(ref)
     except AddressError:
         return _refused("invalid_request")
-    chat = spoken_in(bot_sid, as_called(conn, bot_sid, address.name))
+    chat = spoken_in(bot_sid, as_called(conn, bot_sid, address.name), conn=conn)
     if not address.answers or not chat or (chat != bot_sid and person_of(conn, chat) != bot_sid):
         return _refused("not_his")
     if chat != bot_sid and put_away(conn, [chat]):

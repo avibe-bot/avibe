@@ -6,7 +6,6 @@ import { useTranslation } from 'react-i18next';
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { startPendingTopicCreate } from '@/lib/pendingTopicCreate';
-import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { readNewTopicAddress } from './newTopicPath';
 
 /**
@@ -17,12 +16,11 @@ export const RedirectNewTopic: React.FC = () => {
   const { t } = useTranslation();
   const api = useApi();
   const navigate = useNavigate();
-  const topicListEnabled = useTopicListEnabled();
   const { capabilities } = useInstanceAuthorization();
   const [searchParams] = useSearchParams();
   const startedRef = useRef(false);
 
-  const allowed = topicListEnabled && capabilities.can_chat;
+  const allowed = capabilities.can_chat;
   const { partner, projectId } = readNewTopicAddress(searchParams);
 
   useEffect(() => {

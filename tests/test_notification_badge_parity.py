@@ -203,7 +203,7 @@ def test_partner_topic_category_by_session_parity(isolated_state, monkeypatch):
     """Partner topics carry server-declared ``category_by_session`` = 'bot' across API and SSE."""
     from core.bots import BotService
     from core.notification_preferences import set_notification_preferences
-    from storage import messages_service, topic_list_setting
+    from storage import messages_service
     from storage.db import create_sqlite_engine
     from storage.models import agent_sessions
     from storage.projects_service import create_project
@@ -218,7 +218,6 @@ def test_partner_topic_category_by_session_parity(isolated_state, monkeypatch):
 
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         project_dir = isolated_state / "project"
         project_dir.mkdir()
         project = create_project(conn, str(project_dir), display_name="Project")

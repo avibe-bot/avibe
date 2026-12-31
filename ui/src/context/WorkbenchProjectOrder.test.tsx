@@ -7,9 +7,15 @@ import { useWorkbenchProjectsTree } from './WorkbenchProjectsContext';
 import type { WorkbenchEventHandlers, WorkbenchProject } from './ApiContext';
 
 let handlers: WorkbenchEventHandlers;
+const topicListOf = (projects: WorkbenchProject[]) => ({
+  projects,
+  root: { rows: [], total: 0, next: null, unread: 0 },
+  open: {},
+  unread_projects: {},
+});
 const api = {
-  getWorkbenchProjectsBootstrap: vi.fn(),
-  listProjects: vi.fn(),
+  readTopicList: vi.fn(),
+  readTopicPage: vi.fn(async () => ({ rows: [], total: 0, next: null, unread: 0 })),
   reorderProjects: vi.fn(),
   updateProject: vi.fn(),
   connectWorkbenchEvents: (next: WorkbenchEventHandlers) => { handlers = next; return () => {}; },
@@ -31,8 +37,7 @@ function Probe() {
 }
 const ids = () => tree.projects?.map((p) => p.id);
 async function mount() {
-  api.getWorkbenchProjectsBootstrap.mockResolvedValue({ projects: rows, sessions: {} });
-  api.listProjects.mockResolvedValue({ projects: rows });
+  api.readTopicList.mockResolvedValue(topicListOf(rows));
   render(<WorkbenchProjectsProvider><Probe /></WorkbenchProjectsProvider>);
   await waitFor(() => expect(ids()).toEqual(['a', 'b', 'c']));
 }
@@ -51,8 +56,7 @@ it('holds the drag order across reads and commits only positions over a concurre
   api.updateProject.mockResolvedValue({ ...rows[0], display_name: 'renamed' });
   await act(async () => { await tree.renameProject('a', 'renamed'); });
   const refreshed = [rows[2], { ...rows[0], display_name: 'renamed' }, rows[1]];
-  api.listProjects.mockResolvedValue({ projects: refreshed });
-  api.getWorkbenchProjectsBootstrap.mockResolvedValue({ projects: refreshed, sessions: {} });
+  api.readTopicList.mockResolvedValue(topicListOf(refreshed));
   await act(async () => { finish({ projects: [rows[2], rows[0], rows[1]] }); await pending; });
   expect(ids()).toEqual(['c', 'a', 'b']);
   expect(tree.projects?.find((p) => p.id === 'a')?.display_name).toBe('renamed');
@@ -65,8 +69,7 @@ it('recovers the server order after a refused save and accepts another device up
   await act(async () => { await tree.reorderProjects(['c', 'a', 'b'], ['a', 'b', 'c']); });
   await waitFor(() => expect(ids()).toEqual(['a', 'b', 'c']));
   const elsewhere = [rows[1], rows[2], rows[0]];
-  api.listProjects.mockResolvedValue({ projects: elsewhere });
-  api.getWorkbenchProjectsBootstrap.mockResolvedValue({ projects: elsewhere, sessions: {} });
+  api.readTopicList.mockResolvedValue(topicListOf(elsewhere));
   await act(async () => { handlers.onProjectsChanged?.(); });
   await waitFor(() => expect(ids()).toEqual(['b', 'c', 'a']));
 });

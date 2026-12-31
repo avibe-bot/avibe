@@ -1,5 +1,6 @@
 """Workbench placement, authorization and the one Inbox count."""
 from contextlib import contextmanager
+from datetime import datetime
 import json
 from types import SimpleNamespace
 
@@ -25,8 +26,6 @@ def test_topic_list_toggle_route_is_retired_and_always_on(management_http):
         for verb in ("GET", "PUT"):
             assert client(verb, path, payload={"enabled": False}).status_code in allowed
         assert client("GET", "/api/session").get_json()["topic_list"] is True
-    with pytest.raises(topic_list_setting.InvalidSetting, match="retired"):
-        topic_list_setting.apply(get_cached_sqlite_engine(), {"enabled": False})
 
 
 def test_root_chat_requires_explicit_null_and_root_access(management_http, tmp_path):
@@ -66,7 +65,6 @@ def test_root_chat_create_and_dispatch_without_project(management_http, tmp_path
     finally:
         store.close()
     engine = get_cached_sqlite_engine()
-    topic_list_setting.apply(engine, {'enabled': True})
     client = management_http(role)
     from pathlib import Path
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
@@ -155,7 +153,6 @@ def test_first_frame_and_its_continuations(management_http, tmp_path):
 def test_everyone_who_can_move_a_topic_to_root_can_still_read_it(management_http, tmp_path, role):
     client = management_http(role)
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         sid = _chat(conn, _create(conn, tmp_path / "placed"))
     path = f"/api/topic-list/row/{sid}"
     before = client("GET", path).get_json()["row"]
@@ -175,7 +172,6 @@ def test_everyone_who_can_move_a_topic_to_root_can_still_read_it(management_http
 def test_viewer_has_no_root_rows_pages_or_unread_map_entries(management_http):
     viewer = management_http("viewer")
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         sid = _chat(conn)
         _answer(conn, sid, "private")
     frame = viewer("GET", "/api/topic-list?open=root:30").get_json()
@@ -209,7 +205,6 @@ def test_omitted_chats_are_not_addressable_or_movable(isolated_state):
 
     db, owner = get_cached_sqlite_engine(), instance_owner_context()
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         project = _create(conn, isolated_state / "p")
         room = upsert_scope(conn, platform="slack", scope_type="channel", native_id="C1", now="2026-01-01")
         im, hidden, archived, closed = _chat(conn), _chat(conn, visibility="background"), _chat(conn), _chat(conn, project)
@@ -257,7 +252,6 @@ def _event(kind, data, context=None):
 def test_visible_clock_across_turn_styles_and_live_reads(isolated_state):
     db, owner = get_cached_sqlite_engine(), instance_owner_context()
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         sid, empty = _chat(conn), _chat(conn)
         conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_([sid, empty])).values(
             created_at='2026-01-01', last_active_at='2026-06-30'))
@@ -278,10 +272,28 @@ def test_visible_clock_across_turn_styles_and_live_reads(isolated_state):
     assert _event('session.activity', {'session_id': sid, 'event': 'updated'})['sorted_at'] == '2026-03-01'
 
 
+def test_an_empty_chat_ranks_by_time_among_messages_of_its_second(isolated_state):
+    """The page reads the keys as times. In the server's order an empty chat must not stand before a later message."""
+    db, owner = get_cached_sqlite_engine(), instance_owner_context()
+    with db.begin() as conn:
+        project = _create(conn, isolated_state / 'p')
+        empty, exact, *spoken = [_chat(conn, project) for _ in range(11)]
+        conn.execute(agent_sessions.update().values(created_at='2026-12-30T18:32:33Z'))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == exact).values(created_at='2026-12-30T18:32:33.500000Z'))
+        for n, sid in enumerate(spoken):
+            mid = _answer(conn, sid, 'line')
+            conn.execute(messages.update().where(messages.c.id == mid).values(created_at=f'2026-12-30T18:32:33.8{n}5286Z'))
+        first = topic_list.snapshot(conn, owner, opened=[f"{project['id']}:8"])['open'][project['id']]
+        assert [row['id'] for row in first['rows']] == list(reversed(spoken))[:8]
+        rest = topic_list.snapshot(conn, owner, place=project['id'], cursor=first['next'])
+        assert [row['id'] for row in rest['rows']] == [spoken[0], exact, empty]
+        keys = [row['sorted_at'] for row in first['rows'] + rest['rows']]
+        assert keys == sorted(keys, key=datetime.fromisoformat, reverse=True)
+
+
 def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unread(isolated_state):
     db, owner = get_cached_sqlite_engine(), instance_owner_context()
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         a, b = [_create(conn, isolated_state / name) for name in ("a", "b")]
         conn.execute(scopes.update().values(first_seen_at="2026-01-01"))
         projects_service._save_project_order(conn, [])  # A legacy home with no manual order.
@@ -316,15 +328,16 @@ def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unre
 
 
 def test_subscribe_primes_empty_topic_and_events_stay_enabled(isolated_state):
+    from storage import empty_topic
+
     db = get_cached_sqlite_engine()
     with db.begin() as conn:
         sid = _chat(conn)
-    assert topic_list_setting.events_enabled(db) is True
-    topic_list_setting.subscribe(db)
+    empty_topic.subscribe(db)
     data = _event("session.activity", {"session_id": sid, "event": "user_message"})
     assert data["project_id"] is None and data["sorted_at"]
     with event_counter(db) as queries:
-        topic_list_setting.subscribe(db)
+        empty_topic.subscribe(db)
     assert not queries
 
 
@@ -333,7 +346,6 @@ def test_real_inbox_rows_outside_the_list_keep_only_their_inbox_placement(isolat
     from storage.agent_session_rows import resolve_workspace_notice_session
 
     db = get_cached_sqlite_engine()
-    topic_list_setting.apply(db, {"enabled": True})
     with BotService() as service:
         bot = service.ensure_main_bot().session_id
     with db.begin() as conn:
@@ -354,7 +366,6 @@ def test_real_inbox_rows_outside_the_list_keep_only_their_inbox_placement(isolat
 
 def test_sentences_never_repeat_mention_tokens_or_stored_private_labels(isolated_state):
     db = get_cached_sqlite_engine()
-    topic_list_setting.apply(db, {"enabled": True})
     with db.begin() as conn:
         sid = _chat(conn)
         _answer(conn, sid, "@<bot:product> `#<sesprivate>` #sesabc\nReady @<agent:worker>\nnext",
@@ -375,7 +386,6 @@ def test_only_current_result_and_only_list_chats_gain_live_fields(isolated_state
         _answer(conn, hidden, "secret")
         conn.execute(messages.update().where(messages.c.id == withdrawn).values(delivered_at="2099-01-01"))
     data = {"session_id": chat, "preview_text": "old", "summary": {"text": "old"}}
-    topic_list_setting.subscribe(db)
     with db.connect() as conn:
         row = topic_list.read_row(conn, owner, chat)["row"]
         for sid in (hidden, "absent"):
@@ -412,7 +422,6 @@ def _restrict(conn, project, names):
 
 def test_moved_discloses_only_the_recipients_side(isolated_state):
     db = get_cached_sqlite_engine()
-    topic_list_setting.apply(db, {"enabled": True})
     with db.begin() as conn:
         old, new = [_create(conn, isolated_state / name) for name in ("old", "new")]
         _restrict(conn, old, ["loses", "both"])
@@ -695,7 +704,6 @@ def event_counter(db):
 def test_page_cost_does_not_follow_history_or_open_rows(isolated_state):
     db = get_cached_sqlite_engine()
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         project = _create(conn, isolated_state / "primary")
         conn.exec_driver_sql("""WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<12400)
             INSERT INTO agent_sessions(id,scope_id,session_anchor,agent_backend,agent_variant,native_session_id,
@@ -775,7 +783,6 @@ def test_list_read_and_live_event_return_same_summarized_sentence(isolated_state
     """Both ways a sentence reaches the page — list snapshot/row read and live activity_fields event —
     run the exact same summary rule, including standalone pictures and private mention omission."""
     db, owner = get_cached_sqlite_engine(), instance_owner_context()
-    topic_list_setting.apply(db, {"enabled": True})
     cases = [
         ("好，记下了。三版明早给你，都用真实的套餐数据。", {"text": "好，记下了"}),
         ("按周汇总好了，一共十三周、五个渠道；退款最多的是应用商店，占了四成。", {"text": "按周汇总好了，一共十三周…"}),

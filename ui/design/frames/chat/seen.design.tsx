@@ -1,8 +1,9 @@
 // Seen: the eyes on the inner top corner of the last message of his that the instance has, and on no other (owner,
-// 2026-12-30: as soon as it is in the system). They come at rest. When the partner reads the message the pupils go once
-// round, and when it answers they become the answer's face (motion, not drawn here). What the partner says before it has
-// read the message leaves them where they are. When its Turn ends and nothing came of the message, they blink once and are
-// gone. Only a message that has not arrived is pale, has none, and says so after a while. Every sentence is made up.
+// 2026-12-30: as soon as it is in the system). They come at rest. When the partner takes the message in the pupils go
+// round, and again and again after 3 to 10 seconds while it is at it; when it answers they become the answer's face
+// (motion, not drawn here). What the partner says before it has taken the message in leaves them where they are. When its
+// Turn ends and nothing came of the message, they blink once and are gone. Only a message that has not arrived is pale, has
+// none, and says so after a while. Every sentence is made up.
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
 import { frames } from '../../frame';

@@ -63,7 +63,6 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     native_prompt_folder,
     get_enabled_agents_for_prompt,
-    topics_have_names,
 )
 from modules.agents.acp import (
     ACP_AUTH_REQUIRED,
@@ -527,7 +526,6 @@ class AntigravityAgent(AcpRuntimeBase):
         managed_skills_env, launch_env = await read_folder(request.working_path, environment)
 
         enabled_agents = await asyncio.to_thread(get_enabled_agents_for_prompt, self.controller)
-        names_topics = await asyncio.to_thread(topics_have_names)
         platform = (
             request.context.platform
             or (request.context.platform_specific or {}).get("platform")
@@ -542,7 +540,6 @@ class AntigravityAgent(AcpRuntimeBase):
             context=request.context,
             fallback_platform=getattr(self.controller, "primary_platform", None),
             enabled_agents=enabled_agents,
-            names_topics=names_topics,
             **await native_prompt_folder(request.working_path, skills_project_base),
             skill_catalog_sink=skill_catalog_sink,
             model=resolved_model,

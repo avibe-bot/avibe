@@ -88,20 +88,32 @@ const refuse = (code: keyof typeof REFUSALS) => {
 
 async function paint(...projects: WorkbenchProject[]) {
   setLocalSnapshotPrincipal('local');
-  await writeLocalSnapshot('projects:bootstrap', 1, { projects });
+  await writeLocalSnapshot('topics:list', 1, {
+    projects,
+    pages: {
+      root: { rows: [], more: false, total: 0 },
+    },
+    unreadPlaces: {},
+  });
   setLocalSnapshotPrincipal(null);
 }
 
-// Each projects bootstrap waits for the test to answer it; every create answers `create`.
+// Each topic-list read waits for the test to answer it; every create answers `create`.
 function serve(create: () => Response) {
   const bootstraps: ((projects: WorkbenchProject[]) => void)[] = [];
   apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
     const url = String(path);
-    if (url.startsWith('/api/workbench/projects-bootstrap')) {
+    if (url.startsWith('/api/topic-list?')) {
       return new Promise<Response>((resolve) => {
-        bootstraps.push((projects) => resolve(json({ projects, sessions: {} })));
+        bootstraps.push((projects) => resolve(json({
+          projects,
+          root: { rows: [], total: 0, next: null, unread: 0 },
+          open: {},
+          unread_projects: {},
+        })));
       });
     }
+    if (url.startsWith('/api/topic-list/page')) return json({ rows: [], total: 0, next: null, unread: 0 });
     if (url === '/api/sessions' && init?.method === 'POST') return create();
     if (url.startsWith('/api/sessions?')) return json({ sessions: [], next_before_id: null });
     return json({ ok: true });

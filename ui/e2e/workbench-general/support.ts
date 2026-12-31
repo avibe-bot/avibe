@@ -102,6 +102,18 @@ export async function serveProduct(page: Page, lang: Lang = 'en') {
   await page.route('**/api/csrf-token', (route) => route.fulfill({ json: { csrf_token: 'fixture' } }));
   await page.route('**/api/projects**', (route) => route.fulfill({ json: PROJECTS }));
   await page.route('**/api/workbench/projects-bootstrap**', (route) => route.fulfill({ json: PROJECTS }));
+  await page.route('**/api/topic-list/search**', (route) => route.fulfill({ json: { rows: [] } }));
+  await page.route('**/api/topic-list/page**', (route) => route.fulfill({
+    json: { rows: [], total: 0, next: null, unread: 0 },
+  }));
+  await page.route('**/api/topic-list**', (route) => route.fulfill({
+    json: {
+      projects: PROJECTS.projects,
+      root: { rows: [], total: 0, next: null, unread: 0 },
+      open: {},
+      unread_projects: {},
+    },
+  }));
   await page.route('**/api/sessions**', (route) => route.fulfill({ json: { sessions: [] } }));
   await page.route('**/api/agents**', (route) => route.fulfill({ json: AGENTS }));
   await page.route('**/api/bots', (route) => route.fulfill({ json: BOTS }));

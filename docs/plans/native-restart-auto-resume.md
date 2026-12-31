@@ -24,10 +24,47 @@ send with no local acknowledgement cannot be distinguished from a lost send.
 Never ask the model to recover an answer. No new schema or state file is needed;
 an older service retains its existing interruption policy.
 
-This step does not infer a Claude Code final from assistant JSONL text, an
-Antigravity final from ACP session metadata, or an OpenCode final from an idle
-server. Those lack a proven independent association with the exact interrupted
-Turn here. OpenCode's existing live poll owner remains responsible.
+## Claude Code: bind the original input before accepting its answer
+
+In two cuts after a successful SDK result but before Avibe consumed it, Claude
+Code left a primary `end_turn` answer and Avibe recorded failure. In three
+other cuts an assistant tail was an API error. The runtime receiver id does
+not identify a JSONL user message. Assign a fresh UUID on the existing human
+input frame and keep it in the accepted route. Never match by prompt text,
+wall time, or the most recent assistant alone. Read a bounded project tail
+off the loop. Require that exact user entry in the original session and
+folder, a single primary chain, paired tools and a clean final. No matching
+UUID, later input, accepted or unresolved steer, ambiguous fork, incomplete file,
+synthetic error or ambiguous response: retain the existing interruption
+path. Claude cannot reconcile a missing steer receipt on restart. End the
+Turn so the unconfirmed input can leave the queue after its usual grace
+period, without replaying it. Use the same terminal dispatcher and Run
+handling as Codex, with no model call.
+
+A tool that reported an error still closes its own call. It is not an API
+failure and does not invalidate the answer Claude wrote next. Require one
+matching result per call, including parallel calls. Accept results together
+or on separate links of the same chain. Claude Code 2.1.358 also writes a
+single response as consecutive calls with one result hanging from each.
+Require the same request and assistant message, each result's parent and
+source pointing to its own call, and the whole batch closed before following
+the last result. Do not choose between competing answers. Check a successful
+read, a missing file and two simultaneous reads against real finished files.
+
+Check both service shutdown and loss, the exact outgoing frame, old receipts,
+repeated prompts, a held final and a real error tail. Synthetic fixtures cannot
+prove that an installed CLI preserves the supplied UUID: verify that on the
+changed build before shipping. Older builds ignore this extra route field.
+
+A recovered final uses the Turn's original speech snapshot, not today's
+switches. A private closing slip must not become a chat answer. A person
+who received nothing is asked about once, not once per startup. Exercise
+that boundary through restart recovery as well as the live dispatcher:
+the latter alone cannot catch a lost mark when rebuilding the context.
+Keep the normal script-readable result and the existing Stop boundary.
+
+Do not infer an Antigravity final from ACP session metadata or an OpenCode
+final from an idle server. OpenCode's existing live poll owner remains responsible.
 
 ## Remaining seams
 

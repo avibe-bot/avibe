@@ -8,7 +8,8 @@ from time import monotonic
 from sqlalchemy import case, func, literal, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from core.bots import bot_from_agent, bot_handle_for_session_id, is_valid_handle
+from core.bots import bot_from_agent, is_valid_handle
+from storage.agent_session_rows import _bot_session_id_column, bot_handle_for_session
 from core.inbox_events import publish_bots_changed
 from core.vibe_agents import VibeAgentStore, _clean_optional, is_builtin_default_agent
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, decode_metadata_object
@@ -32,8 +33,8 @@ def _candidates(conn, after):
     handle = func.json_extract(metadata, "$.bot.handle")
     main = agent_sessions.c.id == MAIN_SESSION_ID
     query = (select(agents.c.id, agent_sessions.c.id)
-             .join_from(agents, agent_sessions, agent_sessions.c.id == literal("ses_").concat(handle))
-             .where(agents.c.backend == "vibey", agents.c.enabled == 1, agents.c.archived_at.is_(None))
+             .join_from(agents, agent_sessions, agent_sessions.c.id == _bot_session_id_column())
+             .where(handle.is_not(None), agents.c.backend == "vibey", agents.c.enabled == 1, agents.c.archived_at.is_(None))
              .order_by(main.desc(), agents.c.id).limit(PAGE_SIZE))
     if after:
         agent_id, session_id = after
@@ -59,7 +60,7 @@ def _repairs(conn, agent_id, session_id, location):
         return {}
     old = catalog.get(row["agent_id"])
     repairs = _bot_session_repairs(row, session_id=session_id, agent={"id": agent.id, "name": agent.name},
-                                   workdir=location.workdir, location=location,
+                                   workdir=bot.session_workdir if bot.from_chat else location.workdir, location=location,
                                    legacy_builtin=bool(old and old.backend == "vibey" and is_builtin_default_agent(old)))
     pins = explicit_override_names(decode_metadata_object(row["metadata_json"]))
     if ((row["model"], row["reasoning_effort"]) != (agent.model, agent.reasoning_effort)
@@ -90,7 +91,7 @@ def _screen_page(engine, home, after, cancel, deadline):
             for agent_id, session_id in candidates:
                 if _stop(cancel, deadline):
                     break
-                handle = bot_handle_for_session_id(session_id)
+                handle = bot_handle_for_session(conn, session_id)
                 if not is_valid_handle(handle) or handle in SYSTEM_BOT_HANDLES:
                     continue
                 try:

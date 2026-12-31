@@ -90,10 +90,7 @@ def set_every_session(conn: Connection, enabled: bool) -> None:
 
 
 def every_session(conn: Connection) -> bool:
-    from storage import topic_list_setting
-
-    # Its own key first: while it is off, every message of an ordinary chat pays for this one read and no more.
-    return _EVERY_SESSION in enabled_switches(conn, {_EVERY_SESSION}) and topic_list_setting.enabled(conn)
+    return _EVERY_SESSION in enabled_switches(conn, {_EVERY_SESSION})
 
 
 def held_back(conn: Connection, session_id: str) -> bool:
@@ -265,9 +262,10 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     """
     if backend != 'vibey' and _runs_on(conn, session_id):
         return _as_before(conn, session_id)
-    if (not _speaks(conn, session_id, backend, topic=topic)
-            or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
-        return '{}'
+    from_topic = topic or _said_in_a_topic(conn, list(delivery_ids))
+    if (not _speaks(conn, session_id, backend)
+            or not (all_reachable(conn, list(delivery_ids)) or from_topic)):
+        return json.dumps({'partner_private': True}, separators=(',', ':')) if from_topic else '{}'
     facts = {'speaks_by_send': True}
     if way := _learnt_the_old_way(conn, session_id):
         facts['pending'] = way
@@ -276,10 +274,8 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     return json.dumps(facts, separators=(',', ':'))
 
 
-def _speaks(conn: Connection, session_id: str, backend: str, *, topic: bool = False) -> bool:
-    from storage import topic_list_setting
-
-    return bool(backend_speaks(conn, backend) and (topic or topic_list_setting.enabled(conn)) and not held_back(conn, session_id)
+def _speaks(conn: Connection, session_id: str, backend: str) -> bool:
+    return bool(backend_speaks(conn, backend) and not held_back(conn, session_id)
                 and _has_a_chat(conn, session_id) and _ready())
 
 
@@ -312,12 +308,23 @@ def _as_before(conn: Connection, session_id: str) -> str:
 
 def as_it_goes_on(before: dict) -> str:
     """Of the facts of a Turn those that hold for one its program goes on in: how it speaks, and what its last message is."""
-    return json.dumps({key: True for key in ('speaks_by_send', 'slip') if before.get('speaks_by_send') is True and before.get(key) is True}, separators=(',', ':'))
+    kept = {key: True for key in ('speaks_by_send', 'slip') if before.get('speaks_by_send') is True and before.get(key) is True}
+    if before.get('partner_private') is True:
+        kept['partner_private'] = True
+    return json.dumps(kept, separators=(',', ':'))
+
+
+def speaks_in_snapshot(raw: str) -> bool:
+    """Whether a ``snapshot()`` payload actually enables ``speaks_by_send`` (not privacy-only ``partner_private``)."""
+    try:
+        return json.loads(raw).get('speaks_by_send') is True
+    except (TypeError, ValueError):
+        return False
 
 
 def speaks(conn: Connection, session_id: str) -> bool:
     """What the next Turn will do. A live Turn keeps the policy it started with (``marked``)."""
-    return snapshot(conn, session_id, _backend(conn, session_id)) != '{}'
+    return speaks_in_snapshot(snapshot(conn, session_id, _backend(conn, session_id)))
 
 
 def speaks_otherwise(conn: Connection, session_id: str) -> bool:

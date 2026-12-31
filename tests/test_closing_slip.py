@@ -65,6 +65,18 @@ def test_a_text_is_parted_into_its_slip_and_its_words(said, facts, prose):
     assert closing_slip.read(said) == closing_slip.Slip(facts, prose)
 
 
+def test_what_is_copied_from_the_example_is_nobodys_matter():
+    """Grok 4.6 wrote the slip of the prompt as its own."""
+    shown = speaking_texts.speaking_section('main', topics=True, slip=True)
+    example = shown[shown.index('{"doing"'):shown.index('\ndoing: each')]
+    assert json.loads(example)['doing']['rc36'] == 'signing the Mac build' and closing_slip.read(example) == closing_slip.Slip({'matters': {}}, '')
+    assert closing_slip.read(example.replace('"doing": {', '"doing": {"roof": "at it", ')).facts == {'matters': {'roof': 'at it'}}
+    # Who really had the test machine ends it with these very words, and somebody waits for that.
+    mine = {'test machine': {'done': 'free again'}, 'roof': 'at it'}
+    waits = {'dark cards': {'after': 'sesabc1234567/x', 'message': 'go'}}
+    assert closing_slip.read(json.dumps({'doing': mine, 'next': waits})).facts == {'matters': mine, 'next': waits}
+
+
 @pytest.mark.parametrize('said,prose', [
     # Cut off, also inside its first key: nobody is shown a half, and none is taken.
     ('{"doing": ', ''), ('Sent.\n{"doing": "the quo', 'Sent.'), ('Sent.\n```json\n{"next": {"a": {"at":', 'Sent.'), ('Sent.\n{"doi', 'Sent.'), ('Sent.\n```json\n{', 'Sent.'),
@@ -81,7 +93,9 @@ def test_a_slip_nobody_can_read_eats_no_answer_and_is_told(said, prose):
     '```json' + '\n' * 100_000 + 'x', '```json\n{"did":\n```\n' * 40_000, '{"a":\n' * 100_000, '[[' * 200_000, '{"a": {"did": 1}}\n' * 50_000, '{"did": 1}\n' * 50_000, '{"next": {"a": null}}' * 50_000, '{"did": "' + '\\"' * 300_000, '{"did": ' * 50_000 + '}' * 50_000,
     ('{"did":' + ' ' * 50) * 10_000, '{ ' * 100_000, '```\n' * 100_000, '{"did": x}' * 50_000, '\n'.join(f'{{"next": {{"p{n}": null}}}}' for n in range(30_000)),
     '{"next": "/a"}\n' * 50_000, '{"next": 1}\nx\n' * 50_000, '{}\n' * 50_000, '\n'.join(f'{{"next": {{"p{n}": {{"at": "1"}}}}}}' for n in range(30_000)), '{"next": ' * 20_000 + '{}' + '}' * 20_000, '.{"did": "x"}' * 50_000, '{"did": "x"}\n---\n[Go] ' * 20_000, '{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000,
-    '{"next": {' + ' '.join(f'"p{n}": null' for n in range(20_000)) + ' x}}', '{"next": {' + ' '.join(f'"p{n}": null' for n in range(26)) + ' x}}'])
+    '{"next": {' + ' '.join(f'"p{n}": null' for n in range(20_000)) + ' x}}', '{"next": {' + ' '.join(f'"p{n}": null' for n in range(26)) + ' x}}',
+    *(f"vibe send main <<'M'\nIt is 42.\n{end}" for end in ('M' + ' ' * 200_000 + 'x', 'M' + ' ' * 100_000 + '\n' + ' ' * 100_000 + 'x', 'M' + '\n' * 200_000 + 'x', 'M  \n' * 50_000 + 'x', '\n' * 200_000)),
+    '```sh' + ' \n' * 100_000 + 'vibe send', 'vibe send ' + 'a' * 200_000, 'vibe send main <<' + 'M' * 200_000])
 def test_no_final_message_can_harm_the_end_of_a_turn(final):
     """Its own processor time: less than a second for the worst of these. A real slip takes 12 µs."""
     import time
@@ -91,6 +105,7 @@ def test_no_final_message_can_harm_the_end_of_a_turn(final):
     closing_slip.by_habit(final)
     closing_slip.by_habit(f'Words.\n{final}')
     closing_slip.last_words(final, slip=False)
+    closing_slip._in_its_command(final, 'main')
     assert time.thread_time() - begun < 8  # A walk that goes back over it takes minutes; a slow runner needed 2.
 
 
@@ -163,7 +178,8 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
 ])
 async def test_who_asked_and_was_told_nothing_is_asked_about_once(engine, slip, tmp_path, published, how, said, final, comes_back, switched_on):  # noqa: F811
     """With the switch of the slip and without it. Then what looks like one is an answer: this Session never wrote any, and an
-    end without words says that there is nothing to say. Here it answers the line with words again, so he is shown the first ones."""
+    end without words says that there is nothing to say. Here it answers the line with words again, so he is shown the first ones; and
+    none where the first end had none: that was silence, and the later words are its reasons (Product, 2026-12-31)."""
     comes_back = comes_back is True or comes_back == 'slip' and switched_on
     with engine.begin() as conn:
         turn_speech.set_slip(conn, switched_on)
@@ -185,7 +201,7 @@ async def test_who_asked_and_was_told_nothing_is_asked_about_once(engine, slip, 
     [terminal] = harness.controller.terminals
     assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('error')
     words = closing_slip.last_words(final, slip=True) if switched_on else final
-    assert [row['content_text'] for row in harness.rows('result')] == ([words or 'I said it is 42.'] if comes_back else [])
+    assert [row['content_text'] for row in harness.rows('result')] == ([words] if comes_back and words else [])
     # Neither a slip nor the line stands in the chat, on the page or in any event.
     assert not (switched_on and '"doing"' in repr(published)) and 'nobody reads' not in repr(published)
 

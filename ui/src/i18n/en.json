@@ -33,7 +33,7 @@
   "desktopTakeover": {
     "dialog": {
       "title": "Let Avibe Desktop manage Avibe?",
-      "bodyFirst": "Avibe on this computer was installed from the command line. After the switch, Avibe Desktop starts, stops and updates it; your data, your Sessions and the vibe command in your terminal all stay.",
+      "bodyFirst": "Avibe on this computer was installed from the command line. After the switch, Avibe Desktop starts, stops and updates it; your data, your conversations and the vibe command in your terminal all stay.",
       "bodySecond": "The service restarts once during the switch, and work in progress is interrupted. You can switch later in Settings › General.",
       "declineNote": "If you do not switch, Avibe Desktop only connects to the service you already run; it does not start, stop or update it.",
       "accept": "Switch to Desktop",
@@ -42,12 +42,12 @@
       "checking": "Checking version and environment…",
       "failedRestored": "The switch did not finish, and your command-line Avibe is running again as before (its start-at-login setting too). You can keep using it and try again later in Settings › General.",
       "failedRestoredWindows": "The switch did not finish, and your command-line Avibe is running again as before. You can keep using it and try again later in Settings › General.",
-      "unrecoveredCli": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Run vibe start in a terminal, then quit Avibe Desktop and open it again.",
-      "unrecoveredCliWindows": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Run vibe start in a terminal, then quit Avibe from its icon in the system tray and open it again.",
-      "unrecoveredDesktop": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Quit Avibe Desktop, then open it again.",
-      "unrecoveredDesktopWindows": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Quit Avibe from its icon in the system tray, then open it again.",
-      "unrecoveredReinstall": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe Desktop and open it again.",
-      "unrecoveredReinstallWindows": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In PowerShell, run the Avibe install script again, then run vibe start, then quit Avibe from its icon in the system tray and open it again.",
+      "unrecoveredCli": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. Run vibe start in a terminal, then quit Avibe Desktop and open it again.",
+      "unrecoveredCliWindows": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. Run vibe start in a terminal, then quit Avibe from its icon in the system tray and open it again.",
+      "unrecoveredDesktop": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. Quit Avibe Desktop, then open it again.",
+      "unrecoveredDesktopWindows": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. Quit Avibe from its icon in the system tray and open it again.",
+      "unrecoveredReinstall": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe Desktop and open it again.",
+      "unrecoveredReinstallWindows": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. In PowerShell, run the Avibe install script again, then run vibe start, then quit Avibe from its icon in the system tray and open it again.",
       "refused": {
         "databaseAhead": "Your Avibe data uses a newer format than this desktop app supports. Nothing was changed; update Avibe Desktop first, then switch.",
         "newerRuntime": "Your command-line Avibe (v{{runtimeVersion}}) is newer than this desktop app (v{{appVersion}}). Nothing was changed; update Avibe Desktop first, then switch.",
@@ -764,28 +764,28 @@
     "reorderCancelled": "Project move cancelled.",
     "empty": "No projects yet",
     "newProject": "New project",
-    "newSessionIn": "New session in {{name}}",
-    "noSessions": "No sessions",
-    "sessions": "{{count}} sessions",
+    "newSessionIn": "New topic in {{name}}",
+    "noSessions": "No topics",
+    "sessions": "{{count}} topics",
     "loadMore": "Load more",
     "loadFailed": "Couldn't load — tap to retry"
   },
   "newSession": {
     "sendUncertain": "The send result is unknown. Your draft is kept here. Open the conversation to check before sending again.",
     "inspectSession": "Open conversation",
-    "title": "New session",
+    "title": "New topic",
     "project": "Project",
     "newProject": "New",
     "placeholder": "Describe what you want the agent to do…",
     "loadError": "Couldn't load projects — close and reopen to retry.",
-    "createFailed": "Couldn't start the session. Please try again.",
+    "createFailed": "Couldn't start the topic. Please try again.",
     "defaultAgent": "Default agent",
     "defaultAgentNamed": "Default · {{name}}"
   },
   "showPages": {
     "title": "Show Pages",
     "subtitle": "Manage Show Page access and availability.",
-    "searchPlaceholder": "Search by title or session…",
+    "searchPlaceholder": "Search by title or conversation…",
     "allPages": "All pages",
     "sortedRecent": "Sorted by most recent",
     "filterAria": "Filter by visibility",
@@ -804,12 +804,12 @@
       "offline": "Offline"
     },
     "col": {
-      "session": "Session",
+      "session": "Conversation",
       "visibility": "Visibility",
       "link": "Live link",
       "updated": "Updated"
     },
-    "empty": "No Show Pages yet. They appear here once an agent session creates one.",
+    "empty": "No Show Pages yet. They appear here once an Agent creates one in a conversation.",
     "emptyFiltered": "No Show Pages match this filter.",
     "nameLabel": "Name",
     "rename": "Rename",
@@ -961,7 +961,7 @@
         "switchBotDescription": "Follows the sidebar order. Hold Command on Mac or Ctrl on Windows to show numbers.",
         "usedByMini": "{{shortcut}} is already used by a Desktop Mini shortcut.",
         "switchDock": "Switch Dock app",
-        "archiveConversation": "Archive conversation",
+        "archiveConversation": "End topic, or archive session",
         "botMac": "⌘1–⌘9",
         "botWindows": "Ctrl+1–9",
         "dockMac": "⌥1–⌥9",
@@ -1377,6 +1377,8 @@
       "hubDisabledNotice": "Model Hub is disabled on this instance, so {{name}} has no model to run on.",
       "noModelSource": "No provider",
       "noModelSourceNotice": "{{name}} gets its models from Model Hub. Add a provider in Models.",
+      "providerSetAside": "Provider not usable",
+      "providerSetAsideNotice": "{{name}}'s providers aren't usable in this version.",
       "builtinBadge": "Built-in",
       "openProviderPage": "Configure provider",
       "providerOauth": "OAuth (default)",
@@ -1466,7 +1468,7 @@
       "openModelHub": "Open Model Hub",
       "oauthFlowLockedToast": "OAuth login is in progress — finish or cancel it before switching auth mode.",
       "testConnectionTitle": "Test connection",
-      "testConnectionSubtitle": "Send a one-token \"Hi\" prompt to verify the session, the model, and any custom Base URL.",
+      "testConnectionSubtitle": "Send a one-token \"Hi\" prompt to verify the account, the model, and any custom Base URL.",
       "testConnectionRun": "Run test",
       "testConnectionLastOk": "Last run: ok · {{ms}} ms",
       "testConnectionLastFail": "Last run failed: {{detail}}",
@@ -1536,7 +1538,7 @@
         "statusDisabled": "Disabled",
         "rowTestAction": "Test",
         "removeButton": "Remove assistant",
-        "removeConfirm": "After removing it, you can't start or continue sessions with it. Existing history stays.",
+        "removeConfirm": "After removing it, you can't start or continue conversations with it. Existing history stays.",
         "notFoundTitle": "Command {{command}} was not found on this computer",
         "notFoundBody": "Install {{name}} in your terminal first, or replace the command above with its full path (for example /usr/local/bin/{{command}}), then try again.",
         "errors": {
@@ -1727,7 +1729,7 @@
       "title": "Local database storage",
       "descriptionLegacy": "Legacy SQLite state stores accumulate unreturned pages and historical overhead over time. Slimming never deletes chats, search, or audit data.",
       "descriptionIncrementalReclaimable": "Unused internal pages and historical overhead can be reclaimed. Slimming never deletes chats, search, or audit data.",
-      "descriptionRunningOnline": "Releasing internal database pages in batches in the background while the service and sessions keep running.",
+      "descriptionRunningOnline": "Releasing internal database pages in batches in the background while the service and conversations keep running.",
       "descriptionCompacting": "Avibe is compacting the local database and switching to automatic online reclamation. The service will restart automatically once finished.",
       "descriptionCompactingIncremental": "Avibe is compacting the local database to return space to disk. The service will restart automatically once finished.",
       "descriptionHealthy": "Incremental reclamation is active. Avibe tidies internal pages automatically during daily idle periods.",
@@ -1802,7 +1804,7 @@
           "default": "Slimming database online in batches…"
         },
         "progressLabel": "Online slimming progress",
-        "serviceRunning": "Avibe service running normally; Agent sessions uninterrupted",
+        "serviceRunning": "Avibe service running normally; Agent conversations uninterrupted",
         "percent": "{{percent}}%",
         "batchCounter": "Batch {{done}}/{{total}}",
         "cancelHint": "Safe to cancel anytime — freed internal pages are kept, and you can leave this page.",
@@ -1833,7 +1835,7 @@
         "autoEnabled": "Enabled",
         "autoDisabled": "Disabled",
         "manualTitle": "Manual check",
-        "manualDescription": "Nothing to reclaim right now. You can rescan anytime after heavy session activity.",
+        "manualDescription": "Nothing to reclaim right now. You can rescan anytime after heavy conversation activity.",
         "rescanButton": "Rescan",
         "rescanningButton": "Scanning…"
       },
@@ -1848,7 +1850,7 @@
         "compactNoteBodyIncremental": "Briefly auto-restarts Avibe for ~1–3 min and returns ~{{size}} to disk immediately.",
         "compactNoteBodyIncrementalNoReclaimable": "Briefly auto-restarts Avibe for ~1–3 min to rewrite and compact the database file.",
         "slimOnlineNoteLead": "Slim online: ",
-        "slimOnlineNoteBody": "Keeps active Agent sessions running and frees internal pages to stop the file from growing further."
+        "slimOnlineNoteBody": "Keeps active Agent conversations running and frees internal pages to stop the file from growing further."
       },
       "lowDisk": {
         "title": "Not enough free disk space — offline compaction needs at least {{required}}",
@@ -1870,8 +1872,8 @@
         "diskCheckDetail": "Creates a crash-safe temporary copy during compaction and removes it automatically afterward.",
         "restartTitle": "Service & running agents will briefly restart",
         "restartDuration": "~1–3 min",
-        "restartDetailWithAgents_one": "{{count}} Agent session is currently active. Avibe and the Web UI will pause for ~1–3 min, then restart automatically.",
-        "restartDetailWithAgents_other": "{{count}} Agent sessions are currently active. Avibe and the Web UI will pause for ~1–3 min, then restart automatically.",
+        "restartDetailWithAgents_one": "{{count}} Agent conversation is currently active. Avibe and the Web UI will pause for ~1–3 min, then restart automatically.",
+        "restartDetailWithAgents_other": "{{count}} Agent conversations are currently active. Avibe and the Web UI will pause for ~1–3 min, then restart automatically.",
         "restartDetailNoAgents": "Avibe and the Web UI will pause briefly for ~1–3 min, then restart automatically.",
         "switchTitle": "One-time switch to automatic online reclamation",
         "switchDetail": "Switches auto_vacuum from NONE to INCREMENTAL permanently so future reclamation runs automatically online.",
@@ -2000,6 +2002,7 @@
           "empty": "No models",
           "unknown": "Unknown",
           "unconfigured": "No supplier",
+          "set_aside": "Not usable in this version",
           "available": "Ready",
           "partial": "Partial",
           "unavailable": "Unavailable"
@@ -2009,6 +2012,7 @@
           "summary_other": "{{count}} Agents need attention",
           "modelMissing": "No model selected",
           "routeMissing": "No provider supplies {{model}}. Pick another model, or add a provider that supplies it.",
+          "routeSetAside": "Not usable in this version",
           "degraded": "Some providers are unavailable; requests fall back to the next one",
           "waiting": "Waiting for a provider to recover",
           "interrupted": "No provider is available for this model"
@@ -2040,6 +2044,7 @@
             "waiting": "Supply unavailable for now",
             "interrupted": "No provider is available",
             "unconfigured": "No provider supplies it",
+            "setAside": "Not usable in this version",
             "unused": "No Agent uses this backend"
           },
           "emptyModels": "This backend's model list is empty",
@@ -2133,7 +2138,7 @@
             "placeholder": "Enter a model ID",
             "required": "Enter a backend model ID.",
             "duplicate": "This list already has a model with this ID.",
-            "renameNote": "After saving, Agents and Sessions that use this model switch to the new ID. An old ID written in a command or script does not change.",
+            "renameNote": "After saving, Agents and conversations that use this model switch to the new ID. An old ID written in a command or script does not change.",
             "renameRunning": " A conversation in progress may be interrupted.",
             "renameNoRoute": "No provider lists this ID. After saving, set its route separately.",
             "reserved": "This ID can’t be used yet. Save the model list first, then use it."
@@ -2275,6 +2280,10 @@
           "standby": "Available · not currently supplying",
           "unavailableRetry": "Unavailable · retrying automatically after {{delay}}",
           "unavailableDue": "Unavailable · the retry is due"
+        },
+        "setAside": {
+          "unnamed": "Unnamed provider",
+          "note": "This version of Avibe can't use this provider. It may have been set up in a newer version. Its settings are kept as they are, and updating Avibe usually brings it back."
         }
       },
       "subscriptionPicker": {
@@ -2356,11 +2365,13 @@
         "preview": {
           "automatic": "After saving: follows default routing",
           "passthrough": "After saving: forwarded as is",
-          "unconfigured": "After saving: no provider supplies it"
+          "unconfigured": "After saving: no provider supplies it",
+          "set_aside": "After saving: not usable in this version"
         },
         "previewLoading": "Reading default routing…",
         "previewFailed": "Could not read default routing. Nothing has been saved. Retry, or undo this switch.",
         "draftEmpty": "No route entries in this draft.",
+        "setAside": "Not usable in this version",
         "noDefaults": "No provider in default routing lists this model. Add one that lists it or put an existing one in default routing; if your provider does serve it, choose it under Set separately.",
         "inventoryNotProvided": "Model list not provided",
         "configureDefaults": "Configure default routing",
@@ -2390,6 +2401,7 @@
         },
         "empty": {
           "noEligible": "No provider is available to this backend yet.",
+          "setAside": "The providers here aren't usable in this version.",
           "ordered": "This order is empty. Add a provider from below."
         },
         "cancel": "Cancel",
@@ -3188,6 +3200,7 @@
         "waiting": "On Model Hub · every provider is cooling down; turns fail until one recovers",
         "interrupted": "On Model Hub · supply interrupted, the next turn will fail",
         "noSources": "On Model Hub · no provider enabled yet, the next turn will fail",
+        "setAside": "On Model Hub · the providers in default routing aren't usable in this version",
         "nothingRunnable": "On Model Hub · no enabled provider can serve right now, the next turn will fail"
       },
       "supplyMode": {
@@ -3836,7 +3849,7 @@
       "subtitle": "Choose which messages are pushed to your devices and counted in app badges. Every message still arrives in the Inbox. These switches follow your account on every device.",
       "masterHint": "Turn off to stop every push; badges stop showing numbers.",
       "botsHint": "Replies from your Bots.",
-      "sessionsHint": "Replies and failure notices from project Sessions. Turn this off when you only follow your Bots: Sessions keep working and keep arriving in the Inbox, just quietly.",
+      "sessionsHint": "Replies and failure notices from topics. Turn this off when you only follow your Bots: topics keep running and keep arriving in the Inbox, just quietly.",
       "deviceTitle": "This device",
       "pushTitle": "Push (browser or Home Screen app)",
       "pushHint": "Whether this browser receives pushes at all.",
@@ -4543,6 +4556,8 @@
     "sandbox_request_timeout": "There was no answer in time. Please try again.",
     "setup_window_closed": "The setup window closed. Please try again.",
     "sandbox_ready_timeout": "The verified Vault sandbox did not start. Check your connection, update Avibe, and retry.",
+    "context_replay_state_unavailable": "This browser couldn't save a record of this confirmation, so nothing was approved, signed or shown. Check that site storage isn't blocked or full and your device clock is right, then try again.",
+    "context_replay_contention": "Another Avibe window was confirming a Vault step at the same time, so this step didn't finish. Close extra windows or wait a moment, then try again.",
     "vault_passkey_reset_protected_items_exist": "This vault still has Protected items, so the passkey can't be reset.",
     "vault_passkey_reset_conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
     "vault_passkey_not_configured": "No passkey is set up for this vault.",
@@ -4606,26 +4621,26 @@
     "model_hub_engine_manifest_url_unsupported": "The CPA manifest uses an unsupported URL.",
     "model_hub_engine_platform_unsupported": "CPA is not available for this platform.",
     "model_hub_engine_pointer_write_failed": "CPA was installed, but Avibe could not activate it.",
-    "task_owner_session_unavailable": "This Task's managing Session is no longer available. Create a replacement Task from an available Agent Session.",
+    "task_owner_session_unavailable": "This Task's managing conversation is no longer available. Create a replacement Task from an available conversation.",
     "share_id_taken": "That custom link is already taken. Pick another.",
     "invalid_share_id": "A custom link may use only 3–64 letters, numbers, dash, or underscore, starting and ending with a letter or number.",
     "missing_share_id": "Enter a custom link first.",
     "not_public": "Make the Show Page public first to change its link.",
-    "session_agent_unavailable": "The source session's Agent is no longer available. Choose an enabled Agent to fork this session.",
-    "session_send_forbidden": "You don't have permission to send in this session.",
+    "session_agent_unavailable": "The source topic's Agent is no longer available. Choose an enabled Agent to fork this topic.",
+    "session_send_forbidden": "You don't have permission to send in this conversation.",
     "session_archived": "This session is archived, so its Show Page can't be changed.",
-    "backend_locked": "This session can't change to that backend now. A running turn has to finish first.",
-    "backend_busy": "This session still has background work running on its current backend. Switch after it finishes.",
+    "backend_locked": "This conversation can't change to that backend now. A running turn has to finish first.",
+    "backend_busy": "This conversation still has background work running on its current backend. Switch after it finishes.",
     "controller_unavailable": "Avibe's service isn't reachable right now. Try again in a moment.",
-    "continue_agent_unavailable": "Vibey isn't available right now, so this session can't switch to it.",
-    "reserved_session": "Avibe owns this session — it only receives workspace notifications.",
+    "continue_agent_unavailable": "Vibey isn't available right now, so this conversation can't switch to it.",
+    "reserved_session": "Avibe owns this conversation — it only receives workspace notifications.",
     "invalid_icon_type": "The icon must be an SVG, PNG, ICO, JPEG, or WebP image.",
     "icon_too_large": "That icon is too large. Use an image up to 2 MiB.",
     "icon_required": "Choose an icon file to upload.",
     "icon_write_failed": "Couldn't save the icon. Please try again.",
     "project_no_folder": "This project has no local folder configured.",
     "project_not_found": "Project not found.",
-    "project_archived": "This project was archived, so no new session can start in it.",
+    "project_archived": "This project was archived, so no new topic can start in it.",
     "project_agent_conflict": "The project's Agent changed elsewhere. Reloading it — apply your change again.",
     "project_order_conflict": "Project order changed elsewhere. The list has been refreshed; move the project again.",
     "invalid_project_order": "Project order could not be saved. Refresh the list and try again.",
@@ -4683,7 +4698,11 @@
     "provider_error": "The provider rejected the request.",
     "endpoint_not_configured": "The provider endpoint is not configured.",
     "avault_upgrade_required": "This needs a newer avault. Update it under Settings → Dependencies first.",
-    "sandbox_curve_unsupported": "This Avibe's secure sandbox can't create Solana keys yet. Nothing was saved. Update Avibe, then try again."
+    "sandbox_curve_unsupported": "This Avibe's secure sandbox can't create Solana keys yet. Nothing was saved. Update Avibe, then try again.",
+    "not_in_list": "This conversation can't be moved.",
+    "move_project_archived": "This project is archived, so topics can't be moved into it.",
+    "move_failed": "Couldn't move this topic. Try again.",
+    "move_refused": "This topic can't be moved there."
   },
   "modelHub": {
     "errors": {
@@ -4798,7 +4817,7 @@
     "showPage": {
       "label": "Show Page",
       "missingTitle": "This app isn't available",
-      "missingBody": "The Show Page for this session is missing or was archived. It may come back if the session does.",
+      "missingBody": "The Show Page for this conversation is missing or was archived. It may come back if the conversation does.",
       "unpin": "Unpin from Dock"
     },
     "modelHub": {
@@ -4971,7 +4990,7 @@
     "moreSettings": "More Settings",
     "openControlPanel": "Settings",
     "backToWorkbench": "Workbench",
-    "newSession": "New chat",
+    "newSession": "New topic",
     "openMainBot": "{{name}}: tap to open, hold to speak",
     "navigationLabel": "Console",
     "statusLabel": "Service status",
@@ -5151,28 +5170,25 @@
     },
     "openControlPanel": "Open Control Panel",
     "projectsLabel": "Projects",
-    "unscopedSessions": {
-      "title": "Not in a Project"
-    },
     "addProject": "Open project",
-    "addSession": "New session in this project",
+    "addSession": "New topic in this project",
     "projectActions": "Project actions",
-    "sessionActions": "Session actions",
+    "sessionActions": "Conversation actions",
     "projectRename": "Rename",
     "projectSettings": "Project settings",
     "projectEditAgents": "Edit AGENTS.md",
     "projectOpenInEditor": "Open in Editor",
     "projectArchive": "Archive",
-    "projectArchiveConfirm": "Archive project \"{{name}}\"? Session history is preserved; it just stops showing in the sidebar.",
+    "projectArchiveConfirm": "Archive project \"{{name}}\"? Topic history is preserved; it just stops showing in the sidebar.",
     "projectRenamePlaceholder": "New name",
     "sessionRename": "Rename",
-    "sessionRenamePlaceholder": "Session name",
+    "sessionRenamePlaceholder": "Topic name",
     "sessionPin": "Pin to top",
     "sessionUnpin": "Unpin",
     "sessionPinned": "Pinned",
-    "sessionReference": "Reference this session",
-    "sessionFork": "Fork session",
-    "sessionForkUnavailable": "This session has no native agent session to fork yet.",
+    "sessionReference": "Reference this conversation",
+    "sessionFork": "Fork topic",
+    "sessionForkUnavailable": "This topic has no agent history to fork yet.",
     "sessionHideToBackground": "Hide to background",
     "sessionHiddenToast": "Hidden to background · Find it under Intelligence, Running",
     "sessionShowInForeground": "Show in foreground",
@@ -5210,10 +5226,10 @@
     "projectsEmpty": "Add a project to get started",
     "projectsLoading": "Loading projects…",
     "projectsLoadError": "Couldn't load projects.",
-    "sessionsLoading": "Loading sessions…",
-    "sessionsEmpty": "No sessions in this project.",
+    "sessionsLoading": "Loading topics…",
+    "sessionsEmpty": "No topics in this project.",
     "sessionsLoadMore": "Load more",
-    "untitledSession": "Untitled session",
+    "untitledSession": "Untitled topic",
     "sessionMentionName": "#{{title}}",
     "sessionStatus": {
       "idle": "Idle",
@@ -5233,7 +5249,7 @@
     },
     "nav": {
       "inbox": "Inbox",
-      "newChat": "New chat"
+      "newChat": "New topic"
     },
     "search": {
       "roleYou": "You",
@@ -5242,7 +5258,7 @@
       "roleAgent": "Agent",
       "title": "Search",
       "entry": "Search",
-      "entryAll": "Search all sessions",
+      "entryAll": "Search all conversations",
       "placeholder": "Search apps and messages",
       "hint": "Search apps and messages",
       "empty": "No apps or messages found",
@@ -5253,7 +5269,7 @@
       "kbdOpen": "Open",
       "kbdNewTab": "New Tab",
       "kbdClose": "Close",
-      "footerNote": "Apps and message content · all sessions"
+      "footerNote": "Apps and message content · all conversations"
     },
     "inbox": {
       "title": "Inbox",
@@ -5275,8 +5291,8 @@
       "backToCanvas": "Back to canvas",
       "you": "You",
       "loadMore": "Load more",
-      "moreUnreadBeyond": "More unread sessions may be further down — load more to see them.",
-      "moreUnreadInFull": "Some unread sessions aren't in this preview — open the full inbox.",
+      "moreUnreadBeyond": "More unread conversations may be further down — load more to see them.",
+      "moreUnreadInFull": "Some unread conversations aren't in this preview — open the full inbox.",
       "notifications": {
         "checking": "Checking notifications",
         "unsupported": "This browser can't receive push notifications",
@@ -5318,9 +5334,9 @@
       "description": "Pushed to devices with notifications on, and counted in app badges.",
       "bots": "Bot messages",
       "botsHint": "Replies from your Bots",
-      "sessions": "Session messages",
-      "sessionsHint": "Replies and failure notices from project Sessions",
-      "sessionsOff": "Session messages still arrive in the Inbox; they are not pushed or counted in badges.",
+      "sessions": "Topic messages",
+      "sessionsHint": "Replies and failure notices from topics",
+      "sessionsOff": "Topic messages still arrive in the Inbox; they are not pushed or counted in badges.",
       "device": "This device",
       "moreSettings": "More notification settings",
       "back": "Back to Inbox",
@@ -5328,7 +5344,7 @@
       "mode": {
         "all": "All",
         "bots": "Bots only",
-        "sessions": "Sessions only",
+        "sessions": "Topics only",
         "off": "Off"
       }
     }
@@ -5788,7 +5804,7 @@
     "topicEmptyDesc": "Send a message in a forum topic, then refresh the group list.",
     "topicGeneralName": "General",
     "topicFallbackName": "Topic {{id}}",
-    "topicIdLabel": "Topic ID: {{id}}",
+    "topicIdLabel": "Telegram topic ID: {{id}}",
     "topicCustomBadge": "Custom",
     "topicInheritedBadge": "Inherits group",
     "newSessionHint": "This conversation's current session keeps its previous Agent. Send /new there to start a new session with this route.",
@@ -5830,7 +5846,7 @@
     "settingsSaved": "Settings saved",
     "settingsSaveFailed": "Failed to save settings",
     "routeChangedElsewhere": "This group was changed elsewhere. Reloaded; choose again.",
-    "topicRouteChangedElsewhere": "This topic was changed elsewhere. Reloaded; choose again.",
+    "topicRouteChangedElsewhere": "This Telegram topic was changed elsewhere. Reloaded; choose again.",
     "bindTo": "Bind to",
     "bindTargetBot": "Bot",
     "bindTargetAgent": "Agent",
@@ -5846,7 +5862,7 @@
     "followsBot": "Follows the Bot",
     "requireBindEnabledByBot": "Turned on when you bind a Bot; you can turn it off",
     "placeGroup": "this group",
-    "placeTopic": "this topic",
+    "placeTopic": "this Telegram topic",
     "botSentenceBoundMention": "Messages from bound users who @mention {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
     "botSentenceBoundAll": "Messages from bound users in {{place}} go into the same conversation you have with {{bot}}; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
     "botSentenceAnyoneMention": "Messages from anyone who @mentions {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as the owner. For everyone else, it knows the speaker is not you and judges how far to help. Teach it how it should act.",
@@ -5862,7 +5878,7 @@
     "agentRouteHint": "Model and reasoning effort",
     "workingDirectoryHint": "Where the Agent reads and writes files",
     "showMessageTypesSublineGroup": "Progress shown in this group",
-    "showMessageTypesSublineTopic": "Progress shown in this topic",
+    "showMessageTypesSublineTopic": "Progress shown in this Telegram topic",
     "showMessageTypesSublineUser": "Progress shown in this DM",
     "requireMentionSubline": "Replies only to messages that @mention it",
     "requireBindSubline": "Only bound users can talk to it",
@@ -6263,15 +6279,15 @@
       "pidShared": "(shared)"
     },
     "graph": {
-      "subtitle": "Who started whom, who reports back — click a node for details, double-click to open the chat.",
+      "subtitle": "Who started whom, who reports back — click a node for details, double-click to open the conversation.",
       "livePill": "{{active}} running · {{queued}} queued",
-      "empty": "No sessions in this view yet.",
+      "empty": "No conversations in this view yet.",
       "error": "Couldn't load the run graph.",
       "unreachable": "Runtime unreachable — showing history only.",
-      "truncated": "Showing the most recent 300 sessions — narrow the filters to see the rest.",
+      "truncated": "Showing the most recent 300 conversations — narrow the filters to see the rest.",
       "orphans": {
         "title": "{{count}} unattributed process(es)",
-        "description": "Live runtimes with no session — not shown as graph nodes. End them here."
+        "description": "Live runtimes with no conversation — not shown as graph nodes. End them here."
       },
       "filters": {
         "modeLabel": "Time range",
@@ -6279,7 +6295,7 @@
         "withHistory": "With history",
         "project": "Project",
         "projectAll": "All",
-        "showBackground": "Show background sessions",
+        "showBackground": "Show background conversations",
         "fromPartner": "Started by {{name}}",
         "clearFrom": "Show all"
       },
@@ -6306,8 +6322,8 @@
         "running": "Running",
         "runningPid": "Running · pid {{pid}}",
         "notRunning": "Not running",
-        "firedSessions": "Triggered sessions",
-        "noFiredSessions": "No sessions triggered in this window.",
+        "firedSessions": "Triggered conversations",
+        "noFiredSessions": "No conversations triggered in this window.",
         "runsTitle": "Recent runs",
         "taskActiveLabel": "Enabled",
         "watchActiveLabel": "Watching",
@@ -6317,13 +6333,13 @@
         "toggleFailed": "Couldn't update — try again."
       },
       "search": {
-        "placeholder": "Find a session or trigger…",
+        "placeholder": "Find a conversation or trigger…",
         "loading": "Loading…",
         "empty": "No matches",
         "more": "+{{count}} more — refine your search",
         "triggerTag": "Trigger",
         "outsideFilters": "Outside current filters",
-        "noLongerInWindow": "That session is no longer in the current window."
+        "noLongerInWindow": "That conversation is no longer in the current window."
       },
       "legend": {
         "spawn": "Spawn",
@@ -6361,15 +6377,15 @@
           "failed": "callback failed",
           "skipped": "callback skipped"
         },
-        "runsTitle": "Runs · this session",
+        "runsTitle": "Runs · this conversation",
         "viewAllInHarness": "View the full run history",
-        "openChat": "Open chat · view transcript",
+        "openChat": "Open conversation · view transcript",
         "toForeground": "Move to foreground",
         "toBackground": "Hide",
         "movedForeground": "Moved to foreground",
         "movedBackground": "Moved to background",
         "visibilityChangeFailed": "That didn't change. Try again.",
-        "endGone": "This session is no longer live."
+        "endGone": "This conversation is no longer live."
       }
     },
     "statusDisabled": "disabled",
@@ -6386,7 +6402,7 @@
     "noSearchMatch": "No matching agents.",
     "noConfig": "No model or system prompt configured",
     "empty": "No agents yet. Create one to start a conversation.",
-    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from the Agent templates, while existing sessions and automations keep their saved configuration.",
+    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from the Agent templates, while existing conversations and automations keep their saved configuration.",
     "detail": {
       "enabled": "Enabled",
       "on": "On",
@@ -6407,13 +6423,13 @@
       "run": "Run"
     },
     "runDialog": {
-      "title": "Open a chat with this agent",
-      "description": "Pick a project. A new session is created under it and the chat opens immediately.",
+      "title": "Start a topic with this agent",
+      "description": "Pick a project. A new topic starts under it and opens right away.",
       "projectLabel": "Project",
       "noProject": "No projects yet — add one from the sidebar + button first.",
       "cancel": "Cancel",
-      "open": "Open chat",
-      "opening": "Creating session…"
+      "open": "Start topic",
+      "opening": "Creating topic…"
     },
     "create": {
       "title": "New Agent",
@@ -6472,7 +6488,9 @@
         "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
-      }
+      },
+      "bodyFromChat": "Its conversation and memory are kept. It goes back to “{{project}}” as the topic “{{title}}”, and you can go on there.",
+      "bodyFromChatNoProject": "Its conversation and memory are kept. It goes back to being the topic “{{title}}”, in no Project, and you can go on there."
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",
     "menu": {
@@ -6572,7 +6590,6 @@
       "hideDetailsFailed": "Couldn't save Hide details. Try again.",
       "editProfile": "Edit profile",
       "reset": "Reset conversation",
-      "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
       "resetConfirmBodyTopics": "Resetting clears what {{name}} currently has in mind, including what was said in all its topics. Long-term memory and the messages stay, and it can look them up when needed.",
       "resetConfirmAction": "Reset",
       "resetDivider": "Conversation reset",
@@ -6625,6 +6642,23 @@
       "failed": "The sample did not play. Tap again.",
       "speaking": "Speaking",
       "unsaved": "It was not saved. Tap again."
+    },
+    "fromChat": {
+      "menu": "Turn into a Bot",
+      "otherProgram": "Only a Vibey topic can become a Bot. This one runs on {{backend}}.",
+      "title": "Turn into a Bot",
+      "description": "Its conversation and memory are kept; this becomes its main chat. It moves from “{{project}}” to your Bots.",
+      "descriptionNoProject": "Its conversation and memory are kept; this becomes its main chat. It appears among your Bots.",
+      "viewersNotice": "Viewers of this Avibe will see this conversation, including what was said before.",
+      "later": "Face and role can be changed later.",
+      "confirm": "Turn into a Bot",
+      "done": "{{name}} is a Bot now",
+      "failed": "It did not work. Try again.",
+      "name": "Name",
+      "namePlaceholder": "e.g. Chief Security Officer",
+      "nameRequired": "Give the Bot a name.",
+      "full": "Up to {{max}} Bots, not counting {{main}}. Remove one to add another.",
+      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {
@@ -6647,7 +6681,7 @@
   },
   "projectSettings": {
     "title": "Project settings",
-    "description": "Configure where this project runs and which Agent its new sessions use.",
+    "description": "Configure where this project runs and which Agent its new topics use.",
     "descriptionField": {
       "label": "Project description",
       "placeholder": "What lasting work belongs here?",
@@ -6660,13 +6694,13 @@
     },
     "defaultAgent": {
       "label": "Default Agent",
-      "hint": "New sessions in this project start with this Agent, model, and reasoning effort. Leave it on \"Follow global default\" to use your global default Agent instead. Changing it never affects existing sessions.",
+      "hint": "New topics in this project start with this Agent, model, and reasoning effort. Leave it on \"Follow global default\" to use your global default Agent instead. Changing it never affects existing topics.",
       "followGlobal": "Follow global default"
     },
     "guidance": {
       "label": "Project guidance prompt",
       "button": "Edit project guidance prompt",
-      "hint": "Project-level instructions (AGENTS.md) handed to the Agent for every session in this project.",
+      "hint": "Project-level instructions (AGENTS.md) handed to the Agent for every topic in this project.",
       "noFolder": "Add a folder to this project to edit its guidance prompt."
     }
   },
@@ -6675,7 +6709,7 @@
     "title": "Global prompts",
     "description": "Edit each backend's global instructions file — applied ahead of every agent's system prompt on this machine.",
     "placeholder": "Write global instructions for this backend in Markdown…",
-    "tipEffect": "Prepended to the system prompt of every {{backend}} agent. New sessions pick it up.",
+    "tipEffect": "Prepended to the system prompt of every {{backend}} agent. New conversations pick it up.",
     "tipEffectVibey": "Loaded into the system prompt of every Vibey agent at the start of each Turn, ahead of the project's AGENTS.md files. An edit applies on the next Turn.",
     "missingHint": "this file doesn't exist yet — saving creates it",
     "readError": "Couldn't read this file (not valid UTF-8). Fix it on disk before editing it here.",
@@ -6807,7 +6841,7 @@
     "filtered": "{{shown}}/{{total}}",
     "bannerToggle": {
       "title": "Background task banner",
-      "description": "Show in-progress background tasks at the bottom of chats.",
+      "description": "Show in-progress background tasks at the bottom of conversations.",
       "readOnlyHint": "This banner is a shared instance setting; your role cannot change it."
     },
     "emptyRuns": "No runs yet. They appear here once a task or watch fires.",
@@ -6841,13 +6875,13 @@
       "error": "Error",
       "timing": "Timing",
       "nextRun": "Next run",
-      "session": "Session",
-      "sessionPolicy": "Session mode",
+      "session": "Conversation",
+      "sessionPolicy": "Conversation mode",
       "delivery": "Delivery",
       "openInAgents": "Open in Agent templates",
       "agentInherit": "Inherits default agent",
-      "sessionNone": "No bound session",
-      "sessionDeleted": "Session deleted",
+      "sessionNone": "No bound conversation",
+      "sessionDeleted": "Conversation deleted",
       "source": "Source",
       "parentRun": "Parent run",
       "callback": "Callback",
@@ -6868,14 +6902,14 @@
       "technicalDetails": "Technical details",
       "escalation": "On failure → escalation",
       "triagePrompt": "Triage prompt",
-      "cwdFromSession": "Bound session, else runtime default or Avibe state dir",
+      "cwdFromSession": "Bound conversation, else runtime default or Avibe state dir",
       "cwdRuntimeDefault": "Runtime default, else Avibe state dir"
     },
     "taskKind": {
       "command": "Command"
     },
     "taskPauseReason": {
-      "ownerSessionUnavailable": "The Session that managed this Task is no longer available. Create a replacement Task from an available Agent Session."
+      "ownerSessionUnavailable": "The conversation that managed this Task is no longer available. Create a replacement Task from an available conversation."
     },
     "onFailure": {
       "none": "Record only",
@@ -6884,14 +6918,14 @@
       "autoOneShot": "Report immediately"
     },
     "sessionPolicy": {
-      "createPerRun": "New session each run",
+      "createPerRun": "New conversation each run",
       "createOnce": "Create once, then reuse",
-      "existing": "Reuse the same session"
+      "existing": "Reuse the same conversation"
     },
     "delivery": {
       "channel": "Channel",
       "thread": "Thread",
-      "session": "Default · session location"
+      "session": "Default · conversation location"
     },
     "row": {
       "enable": "Enable",
@@ -6913,13 +6947,13 @@
     "createDialog": {
       "title": "Talk to an agent to set up background work",
       "subtitle": "Writing cron is the tool era; describing intent is the colleague era.",
-      "body": "Scheduled tasks and watches come from a chat with an agent. The agent turns your intent into vibe task add / vibe watch add arguments, so you never have to remember cron syntax.",
+      "body": "Scheduled tasks and watches come from a conversation with an agent. The agent turns your intent into vibe task add / vibe watch add arguments, so you never have to remember cron syntax.",
       "example": "Example: \"Every weekday at 9:30am, summarize yesterday's #ops activity and post to #ops.\" The agent picks the cron, builds the prompt, and binds it to this project.",
       "projectLabel": "Create in which project",
       "noProject": "No projects yet — add one from the sidebar + button first.",
       "cancel": "Cancel",
-      "open": "Open chat and walk me through",
-      "opening": "Creating session…",
+      "open": "Open a conversation and walk me through",
+      "opening": "Creating conversation…",
       "kindTask": "Scheduled task",
       "kindWatch": "Watch",
       "promptTask": "Help me create a scheduled task. What I want: [describe here, e.g. \"every weekday at 9:30am summarize yesterday's PR comments\"]. Once parameters look right, run vibe task add and bind it to this project.",
@@ -6985,7 +7019,7 @@
   },
   "waits": {
     "title": "Timers & waits",
-    "subtitle": "What Bots and sessions scheduled for themselves: wake on time, or wait for something to happen.",
+    "subtitle": "What Bots and topics scheduled for themselves: wake on time, or wait for something to happen.",
     "emptyAll": "Nothing scheduled yet. Tell a Bot what you want to schedule or wait for.",
     "kind": {
       "task": "Timer",
@@ -7059,13 +7093,13 @@
       "takeBackFailed": "Could not take back the browser handover. Try again."
     },
     "back": "Back",
-    "untitled": "Untitled session",
+    "untitled": "Untitled topic",
     "archived": {
       "label": "Archived",
       "restore": "Bring back",
       "archiveUnfinished": "It is still finishing up. Try again in a moment.",
-      "cannotRestore": "This Session can't be brought back.",
-      "notFound": "This Session is no longer here.",
+      "cannotRestore": "This conversation can't be brought back.",
+      "notFound": "This conversation is no longer here.",
       "projectArchived": "Its project \"{{name}}\" is archived too. Reopen that project first, then bring this back.",
       "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
       "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",
@@ -7074,11 +7108,11 @@
     },
     "selection": {
       "quote": "Quote",
-      "askInNew": "New session",
+      "askInNew": "New topic",
       "askInNewTopic": "New topic",
       "copy": "Copy",
       "selectAll": "Select all",
-      "askFailed": "Couldn't start a new session from the selection."
+      "askFailed": "Couldn't start a new topic from the selection."
     },
     "showPage": {
       "open": "Visualize",
@@ -7099,7 +7133,7 @@
         "unavailable": "Annotation not available yet"
       },
       "title": "Show Page",
-      "prompt": "Please visualize this session as a Show Page.",
+      "prompt": "Please visualize this conversation as a Show Page.",
       "share": "Share",
       "shareTitle": "Share this Show Page",
       "copyLink": "Copy link",
@@ -7182,13 +7216,13 @@
       "macAppOpenFailedBody": "Check that its instance is available and you still have access. Open the Show in Avibe to sign in or install its app entry again.",
       "openInBrowserBody": "Open this Show Page in your default browser. If it is not Safari, copy the link into Safari."
     },
-    "titlePlaceholder": "Session title",
+    "titlePlaceholder": "Topic title",
     "pickAgent": "Pick an agent",
     "noAgents": "No enabled agents. Create one under Intelligence, Agent templates.",
     "modelPlaceholder": "Model override",
     "changesPersist": "changes apply on the next reply",
-    "sessionOverrideHint": "New sessions inherit the project's defaults; changes here apply immediately and only to this session.",
-    "notFound": "Session not found.",
+    "sessionOverrideHint": "New topics inherit the project's defaults; changes here apply immediately and only to this topic.",
+    "notFound": "Conversation not found.",
     "missingSessionId": "Missing session id in the URL.",
     "contextEditedBadge": "Context edited",
     "contextEditedShortBadge": "Edited",
@@ -7204,13 +7238,13 @@
     "withdrawnStampNoTime": "Withdrawn",
     "rewrittenSinceLastLooked": "Rewritten since you last looked",
     "contextRewrite": {
-      "menuAction": "Rewrite session context"
+      "menuAction": "Rewrite conversation context"
     },
     "transcriptEmpty": "Type a message below to start the conversation",
     "loadingOlder": "Loading earlier messages",
     "find": {
-      "menuAction": "Find in chat",
-      "placeholder": "Find in chat",
+      "menuAction": "Find in conversation",
+      "placeholder": "Find in conversation",
       "previous": "Previous match",
       "next": "Next match",
       "close": "Close find",
@@ -7225,8 +7259,8 @@
       "botBadge": "Bot",
       "closePanel": "Close restore points panel",
       "scopeNote": "Restore points save conversation context only—not files, working directory, Show Pages, or anything commands did.",
-      "runningBanner": "This session is running. Wait for this turn to finish before returning to a restore point.",
-      "runningBannerManageOnly": "This session is running. Wait for this turn to finish before saving a restore point.",
+      "runningBanner": "This conversation is running. Wait for this turn to finish before returning to a restore point.",
+      "runningBannerManageOnly": "This conversation is running. Wait for this turn to finish before saving a restore point.",
       "saveNow": "Save one now",
       "saving": "Saving…",
       "empty": "No restore points yet. Save one above at any time.",
@@ -7247,7 +7281,7 @@
       "deleteConfirmTitle": "Delete \"{{name}}\"?",
       "deleteConfirmBody": "This can't be undone, and you won't be able to return to this point. Your current conversation is not affected.",
       "deleteConfirmAction": "Delete",
-      "footerLimit": "Up to 20 per session. When full, the oldest automatic restore point is deleted first. Manual ones are never deleted automatically, so delete one yourself if all 20 are manual.",
+      "footerLimit": "Up to 20 per conversation. When full, the oldest automatic restore point is deleted first. Manual ones are never deleted automatically, so delete one yourself if all 20 are manual.",
       "timeToday": "Today {{time}}",
       "timeYesterday": "Yesterday {{time}}",
       "rowLabelManual": "Manual",
@@ -7280,14 +7314,14 @@
       "returnToast": "Returned to \"{{target}}\".",
       "dismissToast": "Dismiss notice",
       "errors": {
-        "limit": "This session has 20 restore points and all are manual. Delete one you don't need, then save again.",
+        "limit": "This conversation has 20 restore points and all are manual. Delete one you don't need, then save again.",
         "feature_off": "Restore points are turned off; saved points are kept locally. Turn them back on in Settings › Experimental.",
-        "busy": "This session is busy. Wait for the current turn or operation to finish and try again.",
-        "stale_head": "This session just changed. Refresh the list and try again.",
+        "busy": "This conversation is busy. Wait for the current turn or operation to finish and try again.",
+        "stale_head": "This conversation just changed. Refresh the list and try again.",
         "unavailable": "Restore points are temporarily unavailable. Try again in a moment; if it keeps failing, restart Avibe.",
-        "archived": "Archived sessions are read-only and can't save, edit, or return to restore points. Start a new session.",
+        "archived": "Archived conversations are read-only and can't save, edit, or return to restore points. Start a new topic.",
         "not_found": "That restore point could not be found. Refresh the list.",
-        "not_vibey": "Restore points are available only for Vibey sessions. Switch to a Vibey session.",
+        "not_vibey": "Restore points are available only for Vibey conversations. Switch to Vibey first.",
         "not_owner": "You do not have permission to manage restore points.",
         "invalid_payload": "Enter a name up to 160 characters with no control characters."
       }
@@ -7298,13 +7332,13 @@
       "notice": "Can't reach Avibe. Showing what this device saved.",
       "historyGap": "Earlier messages aren't saved on this device — tap to retry"
     },
-    "organizationNotice": "This is an organization session — messages show who sent them.",
+    "organizationNotice": "This is an organization conversation — messages show who sent them.",
     "senderUnknown": "Unknown sender",
     "senderYou": "You",
-    "forkedEmptyTitle": "Forked session ready",
-    "forkedEmptyBody": "This session has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue the conversation here.",
+    "forkedEmptyTitle": "Forked topic ready",
+    "forkedEmptyBody": "This topic has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue here.",
     "forkedFromPrefix": "Forked from",
-    "forkedSource": "Open source session",
+    "forkedSource": "Open source topic",
     "seen": "Delivered",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
@@ -7348,7 +7382,7 @@
     "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",
     "workspaceNotice": {
-      "openSession": "Open session"
+      "openSession": "Open conversation"
     },
     "failureNextStep": {
       "openModels": "Open Models",
@@ -7368,8 +7402,8 @@
       "writeAgain": "{{line}} Your message has no answer yet. Send it again once it is back.",
       "plain": "{{source}} quota used up.",
       "plainReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}.",
-      "waiting": "{{source}} quota used up. This Session continues by itself when it is back.",
-      "waitingReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}; this Session continues by itself then."
+      "waiting": "{{source}} quota used up. This conversation continues by itself when it is back.",
+      "waitingReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}; this conversation continues by itself then."
     },
     "collapse": "Collapse",
     "harnessGroup": {
@@ -7393,6 +7427,8 @@
       "activityRecovery": "Recovered activity",
       "showIntent": "Page action",
       "harness": "From agent",
+      "ownPlan": "The agent's plan",
+      "reminder": "System reminder",
       "from": "From",
       "vault": "From Vault",
       "vaultProvided": "Secret provided",
@@ -7483,8 +7519,8 @@
       "placeholder": "Type a message…",
       "placeholderBusy": "Type to queue while the agent works…",
       "placeholderBusySteer": "Agent is working — your message goes straight to it…",
-      "placeholderArchived": "This session is archived — read-only",
-      "placeholderSystem": "Avibe posts workspace notifications here — this session does not accept messages",
+      "placeholderArchived": "This topic is archived — read-only",
+      "placeholderSystem": "Avibe posts workspace notifications here — this conversation does not accept messages",
       "hint": "Enter to send",
       "send": "Send",
       "queueSend": "Send to queue",
@@ -7512,7 +7548,7 @@
       "voiceDraftChanged": "The draft changed during voice input. The recovered transcript is available to copy.",
       "attachmentTooLarge": "This file exceeds the 100 MB attachment limit.",
       "attachmentEmpty": "Empty files cannot be attached.",
-      "attachmentSessionUnavailable": "This session is no longer available.",
+      "attachmentSessionUnavailable": "This conversation is no longer available.",
       "attachmentNetwork": "The upload connection failed. Try again.",
       "attachmentFailed": "The file could not be uploaded. Try again.",
       "retryAttachment": "Retry upload",
@@ -7905,12 +7941,23 @@
         "no_enabled_source": "No provider is enabled",
         "no_eligible_source": "No provider can serve this model",
         "route_unconfigured": "No route configured",
+        "set_aside": "Not usable in this version",
         "source_missing": "Provider no longer exists",
         "model_unsupported": "Model not offered by this provider"
       }
     },
     "pendingSend": {
       "sending": "Sending…"
+    },
+    "aloud": {
+      "read": "Read aloud",
+      "stop": "Stop",
+      "waiting": "About to read",
+      "speaking": "Reading aloud",
+      "usedUp": "Used up for this month. Back on {{date}}",
+      "failed": "It was not read. Tap again",
+      "recording": "You are recording. Tap again after",
+      "nothing": "Nothing here to read aloud"
     }
   },
   "vaults": {
@@ -8013,8 +8060,8 @@
       "secretCount": "{{count}} secrets",
       "moreLabel": "{{names}} +{{extra}}",
       "session": {
-        "bound": "Session-bound",
-        "any": "Any session"
+        "bound": "Conversation-bound",
+        "any": "Any conversation"
       }
     },
     "delete": "Delete",
@@ -8335,7 +8382,7 @@
     },
     "protectedUnlock": {
       "checking": "Checking your protected vault…",
-      "unlocked": "Protected vault unlocked for this session",
+      "unlocked": "Protected vault unlocked for this conversation",
       "lock": "Lock",
       "errorTitle": "Couldn't reach your protected vault",
       "retry": "Retry",
@@ -8539,7 +8586,7 @@
       "noReason": "The requester gave no reason",
       "tags": "Tags",
       "key": "Key",
-      "session": "Session",
+      "session": "Conversation",
       "command": "Command",
       "egress": "Connects to",
       "signingAs": "Signing as",
@@ -8567,8 +8614,8 @@
       "grantDurationHelp": "How long the agent may use the secret after you approve.",
       "grantOneTimeHelp": "The agent completes this one delivery, then access ends.",
       "grantOneShotHelp": "This request is for one use only, so there is no duration to choose.",
-      "thisSessionOnly": "This session only",
-      "sessionBound": "Bound to this session",
+      "thisSessionOnly": "This conversation only",
+      "sessionBound": "Bound to this conversation",
       "approve": "Approve",
       "sign": "Sign",
       "deny": "Deny",
@@ -8599,7 +8646,7 @@
     },
     "request": {
       "provide": "provide",
-      "expired": "This session is archived — this request has expired.",
+      "expired": "This conversation is archived — this request has expired.",
       "fulfilled": "provided",
       "title": "Agent needs a secret",
       "tempTitle": "An agent needs a temporary secret",
@@ -8670,8 +8717,8 @@
       "approvalSubtitleTimed": "Allows generating short-lived 2FA codes during the approved window; the seed is never exposed.",
       "approvalBadge": "One-time 2FA code",
       "approvalBadgeTimed": "Timed 2FA codes",
-      "approvalNotice": "Returns only one short-lived 2FA code to this session. The underlying seed stays inside Vault.",
-      "approvalNoticeTimed": "Allows this session to request short-lived 2FA codes until the grant expires. The underlying seed stays inside Vault.",
+      "approvalNotice": "Returns only one short-lived 2FA code to this conversation. The underlying seed stays inside Vault.",
+      "approvalNoticeTimed": "Allows this conversation to request short-lived 2FA codes until the grant expires. The underlying seed stays inside Vault.",
       "approvalDurationHint": "Defaults to one-time for 2FA; choosing a window won't change your default for other secrets.",
       "approvalFieldLabel": "Field",
       "approveButton": "Approve & issue code",
@@ -8977,7 +9024,7 @@
       "agentNote": "The Agent never saw this value; it can use it like any other Standard secret.",
       "badge": "{{who}} · {{detail}}",
       "line": "{{who}} · {{when}} · <recipe>{{recipe}}</recipe>",
-      "openSession": "Open session"
+      "openSession": "Open conversation"
     }
   },
   "permissions": {
@@ -9106,7 +9153,7 @@
       "emptyBody": "This Avibe has not published any Projects yet.",
       "dialogTitle": "Project access · {{name}}",
       "dialogBody": "Choose who can open and use this Project.",
-      "reads": "Anyone who can open this Project can read every chat in it, including earlier ones.",
+      "reads": "Anyone who can open this Project can read every topic in it, including earlier ones and yours with Bots.",
       "accessRule": "Access rule",
       "bindings": "Access bindings",
       "bindingsHelp": "Add groups, email addresses, or email domains. The owner and Members can always view it.",
@@ -9234,6 +9281,7 @@
       "noteGatewayOff": "Model Hub is off. {{name}} needs it to run.",
       "noteHubDisabled": "Model Hub is disabled on this instance. {{name}} needs it to run.",
       "noteNoSource": "No provider supplies {{name}} yet.",
+      "noteSetAside": "{{name}}'s providers aren't usable in this version.",
       "pickModelNamed": "Pick a model for {{name}}",
       "allModels": "All models…",
       "recommended": "Recommended",
@@ -9354,9 +9402,11 @@
       "stageLabel": "Providers connect to Model Hub, which routes to assistants",
       "gatewayName": "Model Hub",
       "gatewayTagline": "Connect once, share across assistants",
-      "gatewayInstalling": "Installing Model Hub…",
+      "gatewayInstalling": "Downloading what the models need…",
+      "gatewayInstallingProgress": "Downloading what the models need… {{downloaded}} of {{total}} MB",
       "gatewayStarting": "Starting Model Hub…",
       "gatewayNotReady": "Model Hub is not ready. Try again.",
+      "gatewayDownloadStopped": "The download did not finish. It continues by itself once you are online.",
       "cardKeyDetected": "API key detected {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "In Model Hub",
@@ -9412,6 +9462,7 @@
       "actionContinue": "Continue to assistants",
       "actionAdd": "Add subscription or API Key",
       "later": "Set up later",
+      "actionDownloading": "Downloading…",
       "actionConnecting": "Connecting…",
       "actionChecking": "Checking connection…",
       "addTitle": "Add subscription or API Key",
@@ -9487,7 +9538,7 @@
     "setupPending": "Finish setting up in Avibe to talk to your agent here.",
     "openAvibe": "Open Avibe",
     "panel": "Pet panel",
-    "untitled": "Untitled session",
+    "untitled": "Untitled conversation",
     "openInAvibe": "Open in Avibe",
     "inputPlaceholder": "Message Vibey…",
     "send": "Send",
@@ -9522,8 +9573,8 @@
     "stack": {
       "count_one": "{{displayCount}} item",
       "count_other": "{{displayCount}} items",
-      "expand_one": "Expand {{displayCount}} session card",
-      "expand_other": "Expand {{displayCount}} session cards"
+      "expand_one": "Expand {{displayCount}} conversation card",
+      "expand_other": "Expand {{displayCount}} conversation cards"
     },
     "activityKind": {
       "watch": "Monitor",
@@ -9557,7 +9608,7 @@
     "unknownProject": "Conversation",
     "unknownAgent": "Agent",
     "needsAuthorization": "Needs your approval",
-    "referenceSession": "Reference session: {{title}}",
+    "referenceSession": "Reference conversation: {{title}}",
     "authorize": "Review",
     "recentTurns": "Recent turns",
     "collapseHistory": "Hide history",
@@ -9653,7 +9704,7 @@
       "deniedBrowser": "Allow the microphone in the browser's site settings, or type instead.",
       "deniedSystem": "Allow the microphone in system settings, or type instead.",
       "toSession": "To “{{title}}”",
-      "toNewSession": "A new session in “{{project}}”",
+      "toNewSession": "A new topic in “{{project}}”",
       "toHere": "To this conversation"
     },
     "avatar": {
@@ -9682,7 +9733,14 @@
       "deny": "Don't allow",
       "saveFailed": "Couldn't save your choice. Try again.",
       "settingTitle": "Voice input",
-      "settingDescription": "A third-party AI speech service turns what you say into text; avibe.bot doesn't keep your recordings. Applies to your account on this Avibe."
+      "settingDescription": "A third-party AI speech service turns what you say into text; avibe.bot doesn't keep your recordings. Applies to your account on this Avibe.",
+      "both": {
+        "title": "Turn on voice?",
+        "body": "What you say goes to a third-party AI service to be turned into text, with a little of the current conversation. When you tap “Read aloud”, that message’s text goes to the same service to be turned into speech; it can contain personal content such as health data.",
+        "details": "Recordings and text go through avibe.bot to Alibaba Cloud Model Studio (Singapore), where they are turned into text and tidied, or turned into speech. avibe.bot keeps neither. The provider keeps them for a while; see the privacy policy. You can change this anytime in Settings › General.",
+        "settingTitle": "Voice",
+        "settingDescription": "A third-party AI service turns what you say into text and reads messages aloud; avibe.bot keeps neither. Applies to your account on this Avibe."
+      }
     }
   },
   "mcpHub": {
@@ -9851,7 +9909,7 @@
       "checking": "Checking for updates…",
       "current": "You're up to date",
       "available": "A new version is ready to install",
-      "availableDetail": "Avibe restarts to finish. Your sessions and settings are kept.",
+      "availableDetail": "Avibe restarts to finish. Your conversations and settings are kept.",
       "availableInstanceDetail": "{{name}} restarts to finish, usually within a minute or two. Running work may be interrupted.",
       "availableAppDetail": "Avibe on this computer restarts to finish. {{name}} is not affected.",
       "instanceUnauthorized": "Can't read {{name}}'s update status here.",
@@ -10140,7 +10198,7 @@
       "schedule": "Alarms and reminders",
       "computerUse": "Computer Use",
       "notificationsHost": "System notifications for Vault approvals and finished background work.",
-      "notificationsPush": "Messages from Bots and Sessions are pushed to this device.",
+      "notificationsPush": "Messages from Bots and topics are pushed to this device.",
       "healthSyncedToday": "{{data}} · synced today at {{time}}",
       "healthSyncedYesterday": "{{data}} · synced yesterday at {{time}}",
       "healthSyncedDated": "{{data}} · synced {{date}} at {{time}}",
@@ -11002,18 +11060,18 @@
     }
   },
   "archived": {
-    "title": "Archived",
-    "entry": "Archived · {{count}}",
-    "headerCount_one": "{{count}} archived",
-    "headerCount_other": "{{count}} archived",
-    "searchCount_one": "{{count}} matching",
-    "searchCount_other": "{{count}} matching",
-    "searchLabel": "Search archived sessions",
+    "title": "Ended",
+    "entry": "Ended · {{count}}",
+    "headerCount_one": "{{count}} ended",
+    "headerCount_other": "{{count}} ended",
+    "searchCount_one": "{{count}} ended matching",
+    "searchCount_other": "{{count}} ended matching",
+    "searchLabel": "Search ended topics",
     "searchPlaceholder": "Search by title, partner, or project…",
-    "searchEmpty": "No matching archived sessions.",
+    "searchEmpty": "No matching ended topics.",
     "searchClear": "Clear search",
     "refreshFailed": "Couldn't refresh the list.",
-    "empty": "No archived sessions.",
+    "empty": "No ended topics.",
     "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
@@ -11079,7 +11137,7 @@
         "notMine": "{{avibe}} is not mine",
         "notMineHint": "All partners of that Avibe leave, and their letters go to Junk.",
         "notMineFriendHint": "It stays in your contacts, among the others you added.",
-        "keyChanged": "This Avibe has another key, and letters with it have stopped. You may have reinstalled it, or somebody may be posing as it."
+        "keyChanged": "This Avibe has another key, and letters to it have stopped. You may have reinstalled it, or somebody may be posing as it."
       },
       "gone": {
         "subtitle": "You said that this one is not yours.",
@@ -11212,7 +11270,7 @@
       "inviteHint": "Give a friend or colleague one of your Bots' addresses, and they can write to it. You can also tap \"Add\" and enter their address.",
       "myOtherAvibe": "My other Avibe",
       "row": {
-        "stopped": "Its key changed; letters have stopped",
+        "stopped": "Its key changed; letters to it have stopped",
         "paused": "Paused",
         "dealingWithTime": "Writing with {{partner}} · {{time}}",
         "dealing": "Writing with {{partner}}",
@@ -11233,7 +11291,7 @@
         "addressLabel": "Address",
         "keyLabel": "Mail key",
         "keySince": "Unchanged since {{date}}",
-        "keyStoppedShort": "Its key changed; letters have stopped.",
+        "keyStoppedShort": "Its key changed; letters to it have stopped.",
         "addedByOwner": "{{date}}, added by you",
         "addedByBot": "{{date}}, added by {{bot}}",
         "addedByThem": "{{date}}, requested by them, approved by you",
@@ -11241,7 +11299,8 @@
         "addedByBotNoDate": "Added by {{bot}}",
         "addedByThemNoDate": "Requested by them, approved by you",
         "ownUnknown": "Only that Avibe knows what it is doing or waiting on.",
-        "stoppedNotice": "Its key changed, so letters have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"Remove from Contacts\" and add it again.",
+        "stoppedNotice": "It has a new key. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"Add again\". Until then, letters to it are stopped, and letters from it are kept under Strangers.",
+        "addAgain": "Add again",
         "edit": "Edit name and note",
         "remove": "Remove from Contacts",
         "removing": "Removing…",
@@ -11394,15 +11453,29 @@
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
           "avibe": "From another Avibe, not in Contacts",
-          "new_key": "A Bot wrote to it before, but its key has changed"
+          "new_key": "Its key has changed"
         },
         "facts": {
-          "new_key": "{{partner}} wrote to it before, but its key has changed, so somebody else may be writing now. So it lies here like a stranger’s letter, and {{partner}} was not woken."
+          "new_key": "The key of this address has changed, and somebody else may be writing. So for now it is kept here like a stranger’s letter, and {{partner}} was not woken."
         },
         "add": "Add to Contacts",
         "block": "Block",
         "addHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side gets no notice.",
         "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
+        "blocking": {
+          "title": "Block {{who}}?",
+          "titleWhole": "Block the Avibe {{avibe}}?",
+          "text": "Its letters go straight to Junk from now on. The other side is not told.",
+          "report": "Also report this letter",
+          "reportSends": "Sends this letter’s subject and text, the sender’s address and your Avibe’s name to the Avibe team. Attachments are not sent. The other side gets no notice.",
+          "andReport": "Block and report",
+          "unsent": "Blocked, but the report was not sent.",
+          "tryAgain": "Try again",
+          "usedUp": "Blocked.",
+          "usedUpWhy": "You have used up today’s reports, so this one was not sent.",
+          "done": "Blocked",
+          "doneReported": "Blocked and reported"
+        },
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {
           "reason": {

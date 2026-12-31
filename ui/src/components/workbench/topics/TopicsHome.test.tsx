@@ -9,9 +9,7 @@ import type { ApiContextType, WorkbenchProject } from '@/context/ApiContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import {
   WorkbenchProjectsActionsContext,
-  WorkbenchProjectsContext,
   type WorkbenchProjectsActions,
-  type WorkbenchProjectsTree,
 } from '@/context/WorkbenchProjectsContext';
 import {
   clearMobileProjectsListSnapshot,
@@ -115,24 +113,6 @@ function makeActions(): WorkbenchProjectsActions {
   };
 }
 
-function makeLegacyTree(actions: WorkbenchProjectsActions): WorkbenchProjectsTree {
-  return {
-    ...actions,
-    projects: [PROJ_A],
-    projectsLoaded: true,
-    projectsError: null,
-    refreshProjects: vi.fn().mockResolvedValue(undefined),
-    activate: vi.fn(() => () => {}),
-    sessionsOf: () => ({ sessions: [], loading: false, loadingMore: false, cursor: null, error: false }),
-    expanded: new Set(),
-    isExpanded: () => false,
-    toggleExpanded: vi.fn(),
-    loadMore: vi.fn(),
-    reloadSessions: vi.fn(),
-    creatingSession: () => false,
-  };
-}
-
 function makeUnread(counts: {
   byId?: Record<string, number>;
   byPlace?: Record<string, number>;
@@ -155,53 +135,6 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
   afterEach(() => {
     cleanup();
     clearMobileProjectsListSnapshot();
-  });
-
-  it('keeps ProjectsPage unchanged when topic_list switch is off (zero topic list activation)', () => {
-    const actions = makeActions();
-    const legacyTree = makeLegacyTree(actions);
-    const topicActivate = vi.fn(() => () => {});
-    const topicStore: TopicListStore = {
-      projects: [PROJ_A],
-      projectsLoaded: true,
-      projectsError: null,
-      group: () => ({ rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false }),
-      isOpen: () => false,
-      toggle: vi.fn(),
-      loadMore: vi.fn(),
-      reload: vi.fn(),
-      move: vi.fn().mockResolvedValue('moved'),
-      activate: topicActivate,
-    };
-
-    render(
-      <InstanceAuthorizationContext.Provider
-        value={{
-          remote: false,
-          instanceKind: null,
-          instanceRole: 'owner',
-          capabilities: OWNER_INSTANCE_CAPABILITIES,
-          topicList: false,
-        }}
-      >
-        <WorkbenchProjectsContext.Provider value={legacyTree}>
-          <WorkbenchProjectsActionsContext.Provider value={actions}>
-            <TopicListContext.Provider value={topicStore}>
-              <MemoryRouter initialEntries={['/projects']}>
-                <Routes>
-                  <Route path="/projects" element={<ProjectsPage />} />
-                </Routes>
-              </MemoryRouter>
-            </TopicListContext.Provider>
-          </WorkbenchProjectsActionsContext.Provider>
-        </WorkbenchProjectsContext.Provider>
-      </InstanceAuthorizationContext.Provider>,
-    );
-
-    expect(screen.getByText('projects.title')).toBeTruthy();
-    expect(document.querySelector('[data-topics-home]')).toBeNull();
-    expect(topicActivate).not.toHaveBeenCalled();
-    expect(legacyTree.activate).toHaveBeenCalledTimes(1);
   });
 
   it('enforces the unread rule across closed/open Projects, 8-row cap, root card, and All N page', () => {
@@ -361,53 +294,6 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'projects.loadFailed' }));
     expect(reload).toHaveBeenCalledWith(null);
-  });
-
-  it('redirects /topics/:place to /projects when the switch is off', () => {
-    const actions = makeActions();
-    const legacyTree = makeLegacyTree(actions);
-    const topicActivate = vi.fn(() => () => {});
-
-    render(
-      <InstanceAuthorizationContext.Provider
-        value={{
-          remote: false,
-          instanceKind: null,
-          instanceRole: 'owner',
-          capabilities: OWNER_INSTANCE_CAPABILITIES,
-          topicList: false,
-        }}
-      >
-        <WorkbenchProjectsContext.Provider value={legacyTree}>
-          <WorkbenchProjectsActionsContext.Provider value={actions}>
-            <TopicListContext.Provider
-              value={{
-                projects: [],
-                projectsLoaded: true,
-                projectsError: null,
-                group: () => ({ rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false }),
-                isOpen: () => false,
-                toggle: vi.fn(),
-                loadMore: vi.fn(),
-                reload: vi.fn(),
-                move: vi.fn().mockResolvedValue('moved'),
-                activate: topicActivate,
-              }}
-            >
-              <MemoryRouter initialEntries={['/topics/proj_cedar']}>
-                <Routes>
-                  <Route path="/projects" element={<div data-testid="projects-landing" />} />
-                  <Route path="/topics/:place" element={<TopicsPlacePage />} />
-                </Routes>
-              </MemoryRouter>
-            </TopicListContext.Provider>
-          </WorkbenchProjectsActionsContext.Provider>
-        </WorkbenchProjectsContext.Provider>
-      </InstanceAuthorizationContext.Provider>,
-    );
-
-    expect(screen.getByTestId('projects-landing')).toBeTruthy();
-    expect(topicActivate).not.toHaveBeenCalled();
   });
 
   it('registers the active Project place with useTopicList({ place }) on /topics/:projectId', () => {

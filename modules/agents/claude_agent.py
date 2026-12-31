@@ -6,6 +6,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional
 
+from core import async_timeouts
 from core.folder_health import FolderTimeout
 from core.agent_auth_service import classify_auth_error
 from core.agent_tool_policy import runs_in_background as tool_runs_in_background
@@ -533,12 +534,12 @@ class ClaudeAgent(BaseAgent):
                 )).scalar_one_or_none() == native
 
         try:
-            async with asyncio.timeout(CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS):
+            async with async_timeouts.timeout(CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS):
                 await self.controller.flush_session_bind(sid)  # Shields the bind itself.
                 if await asyncio.to_thread(matches):
                     client._vibe_claude_resumable = True
                     return {"native": native, "code": code}
-        except TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             logger.info(
                 "Claude resume binding verification timed out after %.2fs",
                 CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS,
@@ -619,7 +620,7 @@ class ClaudeAgent(BaseAgent):
         return f"❌ Claude error: {error}"
 
     @staticmethod
-    async def _human_query_messages(message: str, session_id: str):
+    async def _human_query_messages(message: str, session_id: str, input_id: str | None = None):
         """Yield an SDK streaming user message with explicit human provenance."""
 
         yield {
@@ -628,6 +629,7 @@ class ClaudeAgent(BaseAgent):
             "parent_tool_use_id": None,
             "session_id": session_id,
             "origin": {"kind": "human"},
+            **({"uuid": input_id} if input_id else {}),
         }
 
     def _assert_current_client_for_write(self, composite_key: str, client) -> None:
@@ -663,6 +665,8 @@ class ClaudeAgent(BaseAgent):
         composite_key: str,
         message: str,
         context: MessageContext,
+        *,
+        input_id: str | None = None,
     ) -> None:
         """Write one human query after the caller acquires the native-write fence.
 
@@ -678,7 +682,7 @@ class ClaudeAgent(BaseAgent):
         # ambiguous and must follow the normal recovery path.
         mark_backend_dispatch_attempted(context)
         await client.query(
-            self._human_query_messages(message, composite_key),
+            self._human_query_messages(message, composite_key, input_id),
             session_id=composite_key,
         )
 
@@ -792,12 +796,15 @@ class ClaudeAgent(BaseAgent):
                     )
                     writers = self._steering_writer_keys()
                     writers.add(runtime_session_key)
+                    # A receiver spans many Turns. Bind this write, not its prompt text.
+                    input_id = str(uuid.uuid4())
                     try:
                         await self._write_human_query(
                             client,
                             runtime_session_key,
                             message,
                             request.context,
+                            input_id=input_id,
                         )
                     finally:
                         writers.discard(runtime_session_key)
@@ -831,6 +838,9 @@ class ClaudeAgent(BaseAgent):
                 )
             self.record_run_route(context, getattr(client, "_vibe_current_model", None),
                                   getattr(client, "_vibe_reasoning_effort", None))
+            spec = context.platform_specific or {}
+            if spec.get("turn_token") and not request.subagent_name and not spec.get("routing_subagent"):
+                spec.setdefault("run_route", {}).update(claude_input=input_id, cwd=request.working_path)
             self.mark_runtime_turn_started(
                 context,
                 activation_identity=self._client_activation_identity(client),

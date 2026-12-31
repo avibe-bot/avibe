@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 from config import paths
 from config.atomic_io import read_snapshot
+from config.json_time import parse_iso_datetime
 from modules.agents.catalog import (
     AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
@@ -1574,7 +1575,7 @@ def _parse_cli_time_filter(value: str | None, *, field_name: str, help_command: 
         delta = timedelta(**{units[suffix]: int(amount)})
         return (datetime.now(timezone.utc) - delta).isoformat()
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = parse_iso_datetime(raw)
     except ValueError as exc:
         raise TaskCliError(
             f"{field_name} must be an ISO timestamp or a relative value like 30m, 6h, or 7d",
@@ -2873,7 +2874,7 @@ def _resolve_optional_message_input(
 
 
 def _normalize_run_at(value: str, timezone_name: str) -> str:
-    dt = datetime.fromisoformat(value)
+    dt = parse_iso_datetime(value)
     tz = ZoneInfo(timezone_name)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=tz)
@@ -4938,15 +4939,15 @@ def cmd_who(args) -> int:
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
-        from core.bots import bot_handle_for_session_id
         from core.inbox_events import publish_bots_changed
-        from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+        from storage.agent_session_rows import bot_handle_for_session, reserve_write_lock, visible_bot_session_agent_id
 
         engine = _open_session_engine(read_only=False)
         try:
-            handle = bot_handle_for_session_id(target)
+            handle = None
             changed = False
             with engine.begin() as conn:
+                handle = bot_handle_for_session(conn, target)
                 if handle:
                     reserve_write_lock(conn)
                     if visible_bot_session_agent_id(conn, target):
@@ -6434,14 +6435,17 @@ def _card_topic(conn, session_id: str | None, named: str, caller: dict[str, str]
 
 
 def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
-    from storage.agent_session_rows import is_bot_session_id
-
     named = (getattr(args, "topic", None) or "").strip()
-    if not named and not is_bot_session_id(session_id):
+    if not named and not session_id:
         return {}
     engine = _open_vault_engine(read_only=True)
     try:
         with engine.connect() as conn:
+            if not named:
+                from storage.agent_session_rows import is_bot_session
+
+                if not is_bot_session(conn, session_id):
+                    return {}
             return _card_topic(conn, session_id, named, _vault_caller_metadata())
     finally:
         engine.dispose()
@@ -16572,14 +16576,23 @@ def _ensure_model_hub_engine_during_prepare(
 ) -> dict:
     """Stage/repair required CPA files without making upgrade success depend on it."""
     from vibe import api
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
 
     try:
-        return api.ensure_model_hub_engine_installed(
+        result = api.ensure_model_hub_engine_installed(
             force=force,
             offline=True if offline else None,
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": str(exc)}
+    if result.get("ok"):
+        try:
+            # An older Avibe that still runs, or one that was stopped, has kept its own engine above. The
+            # installer calls this before it starts the new version, whose engine is to be here by then.
+            EngineRuntimeManager(offline=True if offline else None).fetch_packaged_archive()
+        except Exception:  # noqa: BLE001
+            logger.warning("The engine of this version could not be fetched beforehand", exc_info=True)
+    return result
 
 
 def cmd_restart():
@@ -19931,6 +19944,10 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
+    if args.value is not None and caller and caller.session_id:
+        with invocation.stores.session_engine.connect() as conn:
+            if sessions.is_bot_session(conn, caller.session_id):
+                return dict(ok=False, code='partner_caller')
     # For all at once: the final message is a slip for the system (``core.closing_slip``), and every Session speaks as the
     # partners do. Any other handle is a backend.
     backend = args.handle[1:]

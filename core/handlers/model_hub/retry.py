@@ -213,6 +213,9 @@ class RecoveryRequest:
     # Removed on admission, not when a candidate is merely inspected.
     owed_hops: set[tuple[str, str]] = field(default_factory=set)
     non_retryable_failure: bool = False
+    # Hops whose Source does not serve the model. Not asked again for this request, and no reason to
+    # give up on a hop that only stumbled.
+    unoffered_hops: set[tuple[str, str]] = field(default_factory=set)
     # Carried across walks so a later blocked walk still names what failed.
     last_upstream_failure: TurnUpstreamFailure | None = None
     quota: QuotaNotice | None = None

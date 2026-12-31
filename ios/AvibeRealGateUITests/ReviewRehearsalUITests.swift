@@ -13,13 +13,13 @@ enum RehearsalInstanceCopy {
     static let navWorkbench = ["Workbench", "工作台"] // i18n: nav.workbench
     static let navCapabilities = ["Capabilities", "能力"] // i18n: nav.capabilities
     static let navApps = ["Apps", "Apps"] // i18n: nav.apps
-    // Legacy Demo builds still render `appShell.newSession` as the first two values ("New", "新建").
-    static let newSessionCenter = ["New", "新建", "New chat", "新建会话"] // i18n: appShell.newSession
+    // Legacy Demo builds still render `appShell.newSession` as "New"/"新建" or "New chat"/"新建会话".
+    static let newSessionCenter = ["New", "新建", "New chat", "新建会话", "New topic", "新建话题"] // i18n: appShell.newSession
     // Legacy Demo builds shared "New"/"新建" (and rendered Chinese "新项目"); only the modern project-only suffix ("New project", "新建项目") is excluded by name.
     static let projectPickerNew = ["New", "新建", "New project", "新建项目"] // i18n: projects.newProject
-    static let newSessionTitle = ["New session", "新建会话"] // i18n: newSession.title
+    static let newSessionTitle = ["New topic", "新建话题"] // i18n: newSession.title
     static let newSessionLoadError = ["Couldn't load projects — close and reopen to retry.", "项目加载失败，关掉重开可重试。"] // i18n: newSession.loadError
-    static let newSessionCreateFailed = ["Couldn't start the session. Please try again.", "会话创建失败，请重试。"] // i18n: newSession.createFailed
+    static let newSessionCreateFailed = ["Couldn't start the topic. Please try again.", "话题创建失败，请重试。"] // i18n: newSession.createFailed
     static let noProjectForChat = ["No projects yet — add one before starting a chat", "还没有项目 — 先添加一个，再开始对话"] // i18n: workbench.home.noProjectForChat
     static let newSessionPlaceholder = ["Describe what you want the agent to do…", "描述你想让 agent 做什么…"] // i18n: newSession.placeholder
     static let composePlaceholder = ["Type a message…", "输入消息…"] // i18n: chat.compose.placeholder
@@ -38,13 +38,13 @@ enum RehearsalInstanceCopy {
     static let onboardingBackToProviders = ["Back to providers", "返回供应商"] // i18n: onboarding.flow.backToProviders
     static let modelBackToProviders = ["Back to providers", "返回模型供应商列表"] // i18n: settings.models.sourceDetail.back
     static let switchBot = ["{{name}}, switch Bot", "{{name}}，切换伙伴"] // i18n: bots.switchBot
-    static let sessionActions = ["Session actions", "会话操作"] // i18n: workbench.sessionActions
+    static let sessionActions = ["Conversation actions", "对话操作"] // i18n: workbench.sessionActions
     static let composeAttach = ["Attach files", "添加附件"] // i18n: chat.compose.attach
     static let composeVoice = ["Voice input", "语音输入"] // i18n: chat.compose.voice
     static let composeStopRecording = ["Finish recording", "完成录音"] // i18n: chat.compose.stopRecording
     static let composeCancelRecording = ["Cancel recording", "取消录音"] // i18n: chat.compose.cancelRecording
     static let openMainBot = ["{{name}}: tap to open, hold to speak", "{{name}}：点一下打开对话，按住说话"] // i18n: appShell.openMainBot
-    static let navNewChat = ["New chat", "新建会话"] // i18n: workbench.nav.newChat
+    static let navNewChat = ["New topic", "新建话题"] // i18n: workbench.nav.newChat
     static let projectsTitle = ["Projects", "项目"] // i18n: projects.title
     static let navSettings = ["Settings", "设置"] // i18n: nav.settings
     static let traySettings = ["Settings…", "设置…"] // i18n: desktopBootstrap.tray.settings

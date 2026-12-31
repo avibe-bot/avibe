@@ -114,11 +114,11 @@ _REFUSED = (
 )
 _KEY_CHANGED = (
     "Not sent: {avibe} has a new key. "
-    "Your user has to remove it from the contacts and add it again; then write again."
+    "If your user has not taken it yet, they add the address again in Contacts. Then write again."
 )
 _OWNER_KEY_CHANGED = (
     "Not sent: {avibe} has a new key. "
-    "Remove it from the contacts and add it again; then the letter can be written again."
+    "If you have not taken it yet, add the address again in Contacts. Then the letter can be written again."
 )
 _UNKNOWN = "It is not known whether the letter to {to_addr} was sent."
 # ``{avibe}`` is the part of the address after the @.

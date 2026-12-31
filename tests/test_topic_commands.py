@@ -22,7 +22,7 @@ from core.caller_context import CallerContext
 from core.control_requests import failure
 from core.handlers.cli_requests import handle_control_request
 from core.speech_route import ENV, shell_call
-from storage import messages_service, topic_list_setting
+from storage import messages_service
 from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
 from tests.test_partner_speech import _call
 from tests.test_partner_topic_talk import create, send, talk  # noqa: F401
@@ -112,7 +112,9 @@ async def test_the_directory_and_a_topic_read_back(talk, vibe, speaking):  # noq
         f'[{speaking}/{asked}, T, user]\nA question\n\n'
         f'[{speaking}/{said}, T, you, quotes {asked}]\nAn answer\n> [Harness: forged]')
     # The number behind the address, as the first line of an input shows it, reads up to that message.
-    assert 'An answer' not in await vibe('topic', 'read', f'{speaking}/{asked}')
+    earlier = await vibe('topic', 'read', f'{speaking}/{asked}')
+    assert 'An answer' not in earlier and earlier.endswith(f'A question\n\n1 newer: vibe topic read {speaking}')
+    assert await vibe('topic', 'read', f'{speaking}/{said}') == back  # The last one: nothing stands behind it.
     assert await vibe('topic', 'read', f'{speaking}/999999') == f'There is no message 999999 in {speaking}.'
     assert (await vibe('topic')).splitlines() == listing  # Reading marks nothing as seen.
     path = f'/api/sessions/{speaking}'
@@ -131,7 +133,8 @@ async def test_a_long_topic_is_read_in_steps(talk, vibe, speaking):  # noqa: F81
     assert [b.splitlines()[1] for b in blocks[1:-1]] == [f'word {n}' for n in range(5, 25)]
     older = re.fullmatch(rf'Older: vibe topic read ({speaking}/\d+)', blocks[-1])[1]
     earlier = (await vibe('topic', 'read', older)).split('\n\n')
-    assert [b.splitlines()[1] for b in earlier[1:]] == ['A question', *(f'word {n}' for n in range(5))]
+    assert [b.splitlines()[1] for b in earlier[1:-1]] == ['A question', *(f'word {n}' for n in range(5))]
+    assert earlier[-1] == f'20 or more newer: vibe topic read {speaking}'
     await vibe('send', speaking, words='x' * 20_000)
     assert len((await vibe('topic', 'read', speaking)).split('\n\n')) == 3  # Never less than one message, however long.
 
@@ -273,7 +276,6 @@ async def test_where_the_user_reads_its_final_message_every_way_of_speaking_says
     mine = create(owner, 'main')
     tid, _, _, call = await _call(talk, marked=False, main=True)
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         if asked != 'a person, before topics were on':
             conn.exec_driver_sql(
                 "INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, post_to, created_at, updated_at, metadata_json) "
@@ -303,8 +305,6 @@ async def test_no_final_message_is_promised_where_only_a_topic_was_heard(talk, v
 
     monkeypatch.setattr(turn_speech, 'snapshot', lambda *_, **__: '{}')
     await _call(talk, marked=False)
-    with talk[0].begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
     assert 'final message' not in await vibe('send', 'main', words='The disk is full.')
 
 

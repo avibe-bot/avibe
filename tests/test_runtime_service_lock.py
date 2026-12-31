@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -405,6 +405,36 @@ class RuntimeServiceLockTests(unittest.TestCase):
 
             self.assertEqual([call.args[0] for call in stop_pid.call_args_list], [11111, 22222])
             self.assertFalse(pid_path.exists())
+
+    def test_windows_stop_after_launcher_exits_needs_proof_the_owner_exited(self):
+        # After restart both the venv launcher and the service can match. Stopping
+        # the first can end the second between target validation and stop_pid.
+        launcher_pid, owner_pid = sorted((_RECORDED_PID, _SPAWNED_PID))
+        for validation, outcome, stopped in (
+            (Mock(), 1, True),
+            (Mock(), runtime.psutil.NoSuchProcess(owner_pid), True),
+            (Mock(), runtime.psutil.TimeoutExpired(0.5), False),
+            (runtime.psutil.AccessDenied(owner_pid), 1, True),
+            (runtime.psutil.AccessDenied(owner_pid), runtime.psutil.AccessDenied(owner_pid), False),
+        ):
+            with self.subTest(validation=validation, outcome=outcome), tempfile.TemporaryDirectory() as tmpdir:
+                pid_path = Path(tmpdir) / "service.pid"
+                pid_path.write_text(str(owner_pid), encoding="utf-8")
+                owner = Mock(pid=owner_pid)
+                owner.wait.side_effect = [outcome]
+                with (
+                    patch.object(runtime, "os", SimpleNamespace(**{**vars(os), "name": "nt"})),
+                    patch.object(runtime.paths, "get_runtime_pid_path", return_value=pid_path),
+                    patch.object(runtime, "resolve_service_owner_pid", return_value=owner_pid),
+                    patch.object(runtime, "extra_service_process_pids", return_value=[launcher_pid]),
+                    patch.object(runtime, "_runtime_stop_target", side_effect=[Mock(), validation]),
+                    patch.object(runtime.psutil, "Process", return_value=owner),
+                    patch.object(runtime, "pid_alive", side_effect=[True, False]),
+                    patch.object(runtime, "_terminate_process_windows", return_value=True) as terminate,
+                ):
+                    self.assertEqual(runtime.stop_service(), stopped)
+                terminate.assert_called_once_with(launcher_pid, timeout=5, process=ANY)
+                self.assertEqual(pid_path.exists(), not stopped)
 
     def test_stop_service_fails_if_extra_lockless_service_survives(self):
         with tempfile.TemporaryDirectory() as tmpdir:

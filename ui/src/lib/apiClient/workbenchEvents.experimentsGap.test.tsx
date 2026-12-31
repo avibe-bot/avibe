@@ -76,7 +76,6 @@ import { AuthGuard } from '@/App';
 import { ApiProvider, useApi } from '@/context/ApiContext';
 import { EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
-import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useReviseLatestEnabled } from '@/lib/useReviseLatestEnabled';
 
 const json = (body: unknown, statusCode = 200) =>
@@ -85,7 +84,7 @@ const json = (body: unknown, statusCode = 200) =>
     headers: { 'Content-Type': 'application/json' },
   });
 
-const localSession = (flags: { revise_latest?: boolean; topic_list?: boolean } = {}) => ({
+const localSession = (flags: { revise_latest?: boolean } = {}) => ({
   remote: false as const,
   instance_kind: 'personal' as const,
   instance_role: 'owner' as const,
@@ -94,7 +93,7 @@ const localSession = (flags: { revise_latest?: boolean; topic_list?: boolean } =
   ...flags,
 });
 
-const remoteSession = (flags: { revise_latest?: boolean; topic_list?: boolean } = {}) => ({
+const remoteSession = (flags: { revise_latest?: boolean } = {}) => ({
   remote: true as const,
   authenticated: true as const,
   email: 'owner@example.com',
@@ -122,7 +121,6 @@ function mountLiveApp(mountCounter: { count: number }) {
   const Shell = () => {
     const api = useApi();
     const reviseLatest = useReviseLatestEnabled();
-    const topicList = useTopicListEnabled();
     const [draft, setDraft] = useState('');
     useEffect(() => {
       mountCounter.count += 1;
@@ -131,7 +129,6 @@ function mountLiveApp(mountCounter: { count: number }) {
     return (
       <div>
         <div data-testid="revise">{reviseLatest ? 'on' : 'off'}</div>
-        <div data-testid="topics">{topicList ? 'on' : 'off'}</div>
         <input
           aria-label="Draft"
           value={draft}
@@ -171,22 +168,10 @@ describe('workbenchEvents stream-gap catch-up for experiments', () => {
       testId: 'revise',
     },
     {
-      name: 'remote reader catches topic_list after a stream gap',
-      makeSession: remoteSession,
-      changedFlags: { topic_list: true },
-      testId: 'topics',
-    },
-    {
       name: 'local reader catches revise_latest after a stream gap',
       makeSession: localSession,
       changedFlags: { revise_latest: true },
       testId: 'revise',
-    },
-    {
-      name: 'local reader catches topic_list after a stream gap',
-      makeSession: localSession,
-      changedFlags: { topic_list: true },
-      testId: 'topics',
     },
   ])('$name without remounting the shell or losing typed input', async ({
     makeSession, changedFlags, testId,
@@ -227,7 +212,7 @@ describe('workbenchEvents stream-gap catch-up for experiments', () => {
 
   it('announces nothing before any authoritative /api/session read, when flags are unchanged, or when the quiet read fails', async () => {
     apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/session') return json(localSession({ revise_latest: true, topic_list: true }));
+      if (path === '/api/session') return json(localSession({ revise_latest: true }));
       if (path === '/api/asr/status') return json({ consent: 'granted' });
       return json({ ok: true });
     });

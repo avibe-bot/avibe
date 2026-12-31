@@ -413,5 +413,73 @@ describe('voice realtime client protocol', () => {
     await started;
     await expect(session.finish()).resolves.toEqual({ text: '最终文本', cleanup: 'success' });
   });
+
+  it('records tokenMs, wsOpenMs, and readyMs handshake timings across success and partial failure', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', { OPEN: 1, CLOSED: 3 });
+    const socket = new FakeSocket();
+    socket.autoReady = false;
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        return { socket: socket as unknown as WebSocket, capabilities: [] };
+      },
+    });
+    const started = session.start();
+    await vi.advanceTimersByTimeAsync(120);
+    await vi.advanceTimersByTimeAsync(340);
+    socket.open();
+    await vi.advanceTimersByTimeAsync(210);
+    socket.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
+    await started;
+    expect(session.timings()).toEqual({ tokenMs: 120, wsOpenMs: 340, readyMs: 210 });
+
+    const failedSocket = new FakeSocket();
+    failedSocket.autoReady = false;
+    const failing = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return { socket: failedSocket as unknown as WebSocket, capabilities: [] };
+      },
+    });
+    const failedStart = failing.start();
+    const caught = failedStart.catch((error) => error);
+    await vi.advanceTimersByTimeAsync(50);
+    await vi.advanceTimersByTimeAsync(180);
+    failedSocket.open();
+    await vi.advanceTimersByTimeAsync(90);
+    failedSocket.close();
+    expect(await caught).toBeInstanceOf(Error);
+    expect(failing.timings()).toEqual({ tokenMs: 50, wsOpenMs: 180 });
+  });
+
+  it('invalidates the refused token synchronously before onError even when onError immediately aborts for a reconnect', async () => {
+    const order: string[] = [];
+    const refused = new FakeSocket();
+    const invalidate = vi.fn(() => {
+      order.push('invalidate');
+    });
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: async () => ({ socket: refused as unknown as WebSocket, capabilities: [], invalidate }),
+      onError: () => {
+        order.push('onError');
+        session.abort();
+      },
+    });
+    const started = session.start();
+    const caught = started.catch((error) => error);
+    await Promise.resolve();
+    refused.emit('error');
+    refused.close();
+    expect(await caught).toBeInstanceOf(Error);
+    expect(invalidate).toHaveBeenCalledOnce();
+    expect(order).toEqual(['invalidate', 'onError']);
+  });
 });
 

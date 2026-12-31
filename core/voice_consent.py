@@ -6,6 +6,9 @@ explicit permission before that, so each account answers once on this Avibe. The
 the same account key the home and notification preferences use: ``remote:<sub>`` for a
 signed-in avibe.bot user, ``local`` for this machine's own Workbench.
 
+Having a message read aloud sends its text there too. The same answer is about both ways, and whoever has
+given it is never asked again (the owner, 2026-12-30).
+
 The answer records the disclosure revision it was given against. When what is sent or
 where it goes changes, raise ``VOICE_DISCLOSURE_REVISION`` and every account is asked again.
 """

@@ -34,6 +34,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from config import paths
 from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, write_atomic
+from config.json_time import parse_iso_datetime
 from config.model_hub_archive import SetAsideSource, SourceArchive
 from config.model_hub_snapshot import ModelHubSnapshotNode
 from config.platform_registry import (
@@ -1507,6 +1508,12 @@ def config_recovery_refusal(config: object, *sections: str) -> Optional[str]:
     return guard.scope_refusal(sections)
 
 
+def own_config_copies(path: Path) -> list[Path]:
+    """The copies ``_backup_config_file`` wrote beside ``path``, and no file that somebody else named."""
+    name = re.compile(re.escape(path.name) + r"\.bak-[a-z]+(-[a-z]+)*-[0-9]{20}")
+    return sorted(copy for copy in path.parent.glob(f"{path.name}.bak-*") if name.fullmatch(copy.name))
+
+
 def _backup_config_file(
     path: Path,
     label: str,
@@ -1743,7 +1750,7 @@ def is_model_hub_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
     return source.get(MODEL_HUB_ENABLED_ENV, "1").strip().lower() in {"1", "true", "yes", "on"}
 
 
-HubSupplyBlock = Literal["hub_disabled", "gateway_off", "no_source"]
+HubSupplyBlock = Literal["hub_disabled", "gateway_off", "no_source", "set_aside"]
 
 
 def hub_supply_block(backend: str, hub: Optional["ModelHubConfig"]) -> Optional[HubSupplyBlock]:
@@ -1751,8 +1758,9 @@ def hub_supply_block(backend: str, hub: Optional["ModelHubConfig"]) -> Optional[
 
     A backend without its own CLI gets every model through the Hub, so the operator's
     Model Hub switch (``VIBE_MODEL_HUB_ENABLED``) leaves it none, and so does a Hub with no
-    source that may supply it. Any backend the Hub supplies has none while the user has
-    turned the gateway off in Models. Without a Hub config only the switch can be read.
+    source that may supply it (or only set-aside sources from another version). Any backend
+    the Hub supplies has none while the user has turned the gateway off in Models. Without
+    a Hub config only the switch can be read.
     """
 
     if backend not in MODEL_HUB_BACKENDS:
@@ -1766,7 +1774,7 @@ def hub_supply_block(backend: str, hub: Optional["ModelHubConfig"]) -> Optional[
     if backend not in NATIVE_CLI_BACKENDS and not any(
         hub.source_eligible_for_backend(source, backend) for source in hub.sources
     ):
-        return "no_source"
+        return "set_aside" if hub.set_aside_sources else "no_source"
     return None
 
 
@@ -2612,7 +2620,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
                 value = raw.get(key)
                 if isinstance(value, str):
                     try:
-                        instant = datetime.fromisoformat(value)
+                        instant = parse_iso_datetime(value)
                     except ValueError:
                         continue
                     if instant.tzinfo is not None:
@@ -4828,16 +4836,17 @@ class V2Config:
         return not self.has_saved_binding and (self.whole_config_recovery or any(
             section.partition(".")[0] == "remote_access" for section in self.recovered_sections))
 
-    def _with_saved_binding(self, path: Path) -> "V2Config":
-        """Remote Access of a file that could not be read, from the last good one."""
+    def _with_saved_binding(self, path: Path, *, of: str = "") -> "V2Config":
+        """Remote Access of a file that could not be read, from the last good one; ``of`` only this Avibe's."""
         target = _saved_binding_path(path)
         if target is None:
             return self
         try:
             saved = json.loads(read_snapshot(target))
             payload = {**type(self).default()._persisted_document(), "remote_access": saved["remote_access"]}
-            self.remote_access = type(self).from_payload(payload).remote_access
-            self.has_saved_binding = True
+            remote_access = type(self).from_payload(payload).remote_access
+            if of in ("", remote_access.vibe_cloud.instance_id):
+                self.remote_access, self.has_saved_binding = remote_access, True
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -5012,8 +5021,11 @@ class V2Config:
 
         migrated_payload, migrated, migration_warnings = _migrate_config_payload_on_load(payload)
         config = cls._recover_payload(migrated_payload)
-        if config.remote_binding_unreadable:
-            config = config._with_saved_binding(path)
+        cloud = config.remote_access.vibe_cloud
+        if config.remote_binding_unreadable or cloud.instance_id and not all(
+                cloud.has_credential(name) for name in ('tunnel_token', 'instance_secret', 'session_secret')):
+            # Or an older copy was put back whose credentials have been blanked: it still names the Avibe.
+            config = config._with_saved_binding(path, of=cloud.instance_id)
         hub = config.model_hub
         if hub._rejected_indices:
             hidden = {s.id for s in hub.set_aside_sources if s.id} - {s.id for s in hub.sources}

@@ -365,7 +365,9 @@ export const SourceOrderDrawer: React.FC<{
               <div className="model-hub-order-state model-hub-order-state--error">{t('settings.models.order.fail.read')}</div>
             )}
             {readState === 'ready' && available.length === 0 && (
-              <div className="model-hub-order-state">{t('settings.models.order.empty.noEligible')}</div>
+              <div className="model-hub-order-state">
+                {t((agent.sources?.set_aside_order?.length ?? 0) > 0 ? 'settings.models.order.empty.setAside' : 'settings.models.order.empty.noEligible')}
+              </div>
             )}
             {readState === 'ready' && available.length > 0 && (
               <>

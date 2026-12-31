@@ -7,8 +7,6 @@ import copyParts, { SURFACES, SURFACE_PARTS } from 'virtual:avibe-copy/loaders';
 import { forDevicePlatform } from './device';
 import { APP_LANGUAGES, I18N_OPTIONS, type AppLanguage } from './options';
 import { registerSurfaceParts } from './surfaceCopy';
-import { setTopicListCopyEnabled, TOPIC_LIST_BUNDLES, TOPIC_LIST_NS } from './topicList';
-import { readBootSession } from '../lib/bootSession';
 
 registerSurfaceParts(SURFACE_PARTS);
 
@@ -26,8 +24,8 @@ registerSurfaceParts(SURFACE_PARTS);
 // (./surfaceCopy.ts). Keys are the catalog's own in every part: a lookup that
 // misses `translation` reads the surfaces' namespaces.
 const BUNDLES: Record<AppLanguage, Record<string, () => Promise<{ default: object }>>> = {
-  en: { ...copyParts.en, [TOPIC_LIST_NS]: TOPIC_LIST_BUNDLES.en },
-  zh: { ...copyParts.zh, [TOPIC_LIST_NS]: TOPIC_LIST_BUNDLES.zh },
+  en: copyParts.en,
+  zh: copyParts.zh,
 };
 
 const isAppLanguage = (code: string): code is AppLanguage => (APP_LANGUAGES as readonly string[]).includes(code);
@@ -68,12 +66,6 @@ export const i18nReady: Promise<void> = i18n
     fallbackLng: { zh: [], default: ['en'] },
     // Start the download now rather than on the next tick.
     initAsync: false,
-  })
-  .then(async () => {
-    const boot = readBootSession();
-    if (boot && 'topic_list' in boot && boot.topic_list === true) {
-      await setTopicListCopyEnabled(true, i18n);
-    }
   })
   .then(
     () => undefined,

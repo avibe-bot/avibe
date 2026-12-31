@@ -224,4 +224,169 @@ describe('Model Hub runtime pill', () => {
       vi.useRealTimers();
     }
   });
+
+  it('pauses polling while hidden and resumes when visible again', async () => {
+    vi.useFakeTimers();
+    const hadDocument = 'document' in globalThis;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const listeners = new Set<() => void>();
+    let visibility: DocumentVisibilityState = 'hidden';
+    const fakeDocument = {
+      get visibilityState() { return visibility; },
+      addEventListener: (_type: string, fn: () => void) => { listeners.add(fn); },
+      removeEventListener: (_type: string, fn: () => void) => { listeners.delete(fn); },
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: fakeDocument });
+    try {
+      const api = {
+        getRuntimeStatus: vi.fn().mockResolvedValue(runtime('ok')),
+      };
+      const onRuntime = vi.fn();
+      const stop = pollRuntimeStatus(api, onRuntime, 100, { pauseWhenHidden: true });
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(api.getRuntimeStatus).not.toHaveBeenCalled();
+
+      visibility = 'visible';
+      for (const listener of listeners) listener();
+      await Promise.resolve();
+      expect(api.getRuntimeStatus).toHaveBeenCalledOnce();
+      stop();
+      expect(listeners.size).toBe(0);
+    } finally {
+      if (hadDocument) Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: originalDocument });
+      else delete (globalThis as { document?: unknown }).document;
+      vi.useRealTimers();
+    }
+  });
+
+  it('observes an active download_progress without calling installRuntime and does not start an unverified down runtime', async () => {
+    const downloading: RuntimeDependency = {
+      ...runtime('not_installed'),
+      status: {
+        installed_version: null,
+        verified: false,
+        listening: null,
+        health: 'not_installed',
+        last_check: null,
+        download_progress: { downloaded_bytes: 12_000_000, total_bytes: 54_000_000 },
+      },
+    };
+    const stopped: RuntimeDependency = {
+      ...runtime('down'),
+      status: {
+        installed_version: null,
+        verified: false,
+        listening: null,
+        health: 'down',
+        last_check: null,
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_progress: null,
+      },
+    };
+    const api = {
+      installRuntime: vi.fn(),
+      startRuntime: vi.fn(),
+      getRuntimeStatus: vi.fn().mockResolvedValue(stopped),
+    };
+    const observed: RuntimeDependency[] = [];
+
+    const result = await resumeInstallAndStartRuntime(api, downloading, (next) => observed.push(next), 0);
+
+    expect(api.installRuntime).not.toHaveBeenCalled();
+    expect(api.startRuntime).not.toHaveBeenCalled();
+    expect(result.failedStep).toBe('install');
+    expect(observed).toHaveLength(2);
+  });
+
+  it('pauses active download polling while the document is hidden and resumes when visible', async () => {
+    vi.useFakeTimers();
+    const hadDocument = 'document' in globalThis;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const listeners = new Set<() => void>();
+    let visibility: DocumentVisibilityState = 'hidden';
+    const fakeDocument = {
+      get visibilityState() { return visibility; },
+      addEventListener: (_type: string, fn: () => void) => { listeners.add(fn); },
+      removeEventListener: (_type: string, fn: () => void) => { listeners.delete(fn); },
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: fakeDocument });
+    try {
+      const downloading: RuntimeDependency = {
+        ...runtime('not_installed'),
+        status: {
+          installed_version: null,
+          verified: false,
+          listening: null,
+          health: 'not_installed',
+          last_check: null,
+          download_progress: { downloaded_bytes: 12_000_000, total_bytes: 54_000_000 },
+        },
+      };
+      const ready = runtime('ok');
+      const api = {
+        installRuntime: vi.fn(),
+        startRuntime: vi.fn(),
+        getRuntimeStatus: vi.fn().mockResolvedValue(ready),
+      };
+      const pending = resumeInstallAndStartRuntime(api, downloading, vi.fn(), 50);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(api.getRuntimeStatus).not.toHaveBeenCalled();
+
+      visibility = 'visible';
+      for (const listener of listeners) listener();
+      const result = await pending;
+      expect(api.getRuntimeStatus).toHaveBeenCalledOnce();
+      expect(result.failedStep).toBeNull();
+      expect(result.runtime).toEqual(ready);
+      expect(listeners.size).toBe(0);
+    } finally {
+      if (hadDocument) Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: originalDocument });
+      else delete (globalThis as { document?: unknown }).document;
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps advancing an explicit /install job to /start even while the document is hidden', async () => {
+    vi.useFakeTimers();
+    const hadDocument = 'document' in globalThis;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const fakeDocument = {
+      get visibilityState(): DocumentVisibilityState { return 'hidden'; },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: fakeDocument });
+    try {
+      const notInstalled: RuntimeDependency = {
+        ...runtime('not_installed'),
+        status: { installed_version: null, verified: false, listening: null, health: 'not_installed', last_check: null },
+      };
+      const installing: RuntimeDependency = {
+        ...runtime('installing'),
+        status: { installed_version: null, verified: false, listening: null, health: 'installing', last_check: null },
+      };
+      const notStarted = runtime('not_started');
+      const ready = runtime('ok');
+      const api = {
+        installRuntime: vi.fn().mockResolvedValue(installing),
+        startRuntime: vi.fn().mockResolvedValue(ready),
+        getRuntimeStatus: vi.fn().mockResolvedValue(notStarted),
+      };
+
+      const pending = resumeInstallAndStartRuntime(api, notInstalled, vi.fn(), 50);
+      await vi.advanceTimersByTimeAsync(100);
+      const result = await pending;
+
+      expect(api.installRuntime).toHaveBeenCalledOnce();
+      expect(api.startRuntime).toHaveBeenCalledOnce();
+      expect(result.failedStep).toBeNull();
+      expect(result.runtime).toEqual(ready);
+    } finally {
+      if (hadDocument) Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: originalDocument });
+      else delete (globalThis as { document?: unknown }).document;
+      vi.useRealTimers();
+    }
+  });
 });

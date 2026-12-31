@@ -14,8 +14,6 @@ from storage.context_boundary import latest
 
 from storage import topic_list_setting, turn_speech
 
-enabled = topic_list_setting.enabled
-
 
 def setting_column():
     """Piggyback the switch on the Web owner's locked Bot Session read."""

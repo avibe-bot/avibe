@@ -203,7 +203,7 @@ def test_a_partner_reads_of_topics_only_where_they_are_on():
                                             projects=[], speaks_by_send=True, **switches)
         return "\n".join(block.text for block in blocks)
 
-    off, on = read(), read(topics=True, names_topics=True)
+    off, on = read(names_topics=False), read(topics=True, names_topics=True)
     assert "## Speaking\n" in off and "vibe topic" not in off and "a topic" not in off
     assert "## Topics\n" in on and "## Speaking" not in on and "`#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;" in on
     # What a topic is called reads every Session, on every backend: it can name one to the user (Product, 2026-12-28).

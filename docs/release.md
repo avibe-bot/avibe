@@ -543,9 +543,17 @@ manifest from that same tag and checks its bytes inside the final `runtime.zip`;
 a missing or different manifest fails packaging rather than falling back to an
 older release. Untagged builds use the ordinary local wheel's latest stable
 manifest. Replaying a tag that predates this contract still runs its original
-builder with its original pin. Stage 2 reconciles the complete macOS set
-independently. Windows requires a fresh hosted `windows-uia` job on the signed
-installer, without signing credentials. Check its six named results, SHA-256
+builder with its original pin. For stable tags, `stage-macos` reconciles the
+complete macOS set independently. For RCs, the signed macOS build stays a
+workflow run artifact until the selected Windows finalizer
+(`finalize-inner-windows` for inner-signing tags, or `windows-updater-finalize`
+for legacy tags) clears the final `desktop-updater` approval and succeeds;
+`stage-rc-macos` then attaches it independently of `windows-uia`. On an earlier
+failure, keep the run artifact, fix the failure, and rerun failed jobs rather
+than bypassing the gate. A legacy RC with the updater disabled has no finalizer
+and cannot attach; current inner-signing RCs still run `finalize-inner-windows`
+with the updater off. Windows requires a fresh hosted `windows-uia` job on the
+signed installer, without signing credentials. Check its six named results, SHA-256
 and wall minutes. `stage-desktop` independently hashes the same artifact by ID,
 then reconciles the full release including the Windows updater. A skipped or
 failed pass, absent proof or digest mismatch cannot publish Windows assets,
@@ -635,8 +643,9 @@ transient: one full re-run is sufficient.
 
 **Stage 2 signing window:** Desktop signing and notarization can run 20–70
 minutes after `release-backstop` without an intermediate proof check. A signed
-or notarized artifact is not publication authorization. `stage-macos` and
-`stage-desktop` each recheck before attachment; a failure blocks that upload.
+or notarized artifact is not publication authorization. `stage-macos`,
+`stage-rc-macos`, and `stage-desktop` each recheck before attachment; a failure
+blocks that upload.
 `announce-stable` checks again before lifting the silent marker. A failure there
 leaves already attached assets in place but does not announce the release.
 

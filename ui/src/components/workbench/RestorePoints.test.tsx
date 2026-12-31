@@ -284,7 +284,7 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
     expect(screen.queryByRole('button', { name: '回到这里' })).toBeNull();
     // Scope note is visible and the 20-per-session rule lives behind the ⓘ InfoHint trigger.
     expect(screen.getByText(/只保存对话上下文/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: /每个会话最多 20 个/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /每个对话最多 20 个/ })).toBeTruthy();
     // Unnamed points show kind names without duplicating the 手动/自动 chip.
     expect(screen.queryByText('自动')).toBeNull();
 
@@ -447,7 +447,7 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
       </I18nextProvider>,
     );
 
-    await screen.findByText('这个会话正在运行。等这一轮结束再保存存档点。');
+    await screen.findByText('这个对话正在运行。等这一轮结束再保存存档点。');
     expect((screen.getByTestId('restore-points-create') as HTMLButtonElement).disabled).toBe(true);
     expect(fetchCount).toBe(1);
 
@@ -468,7 +468,7 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
     await waitFor(() => {
       expect((screen.getByTestId('restore-points-create') as HTMLButtonElement).disabled).toBe(false);
     });
-    expect(screen.queryByText('这个会话正在运行。等这一轮结束再保存存档点。')).toBeNull();
+    expect(screen.queryByText('这个对话正在运行。等这一轮结束再保存存档点。')).toBeNull();
   });
 
   it('on phone, selects a row to show dormant Return here and opens ⋯ sheet for Rename and Delete', async () => {

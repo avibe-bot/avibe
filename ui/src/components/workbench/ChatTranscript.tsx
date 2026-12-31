@@ -407,7 +407,8 @@ export const Transcript = memo(function Transcript({
   const reviseLatestEnabled = useReviseLatestEnabled();
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
-  const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
+  const botsState = useBots();
+  const { botForSession, botForHandle, displayName: botDisplayName } = botsState;
   // Who answers here: the Bot whose main chat this is, or whose topic.
   const conversationBot = session.visibility === 'topic' ? botForHandle(session.partner) : botForSession(session.id);
   const todoPlace = useMemo<TodoChatPlace>(() => ({
@@ -759,8 +760,11 @@ export const Transcript = memo(function Transcript({
   const quoteJump = useQuoteJump({ sessionId: session.id, goTo: onGoToMessage, jumpTarget, scrollRef });
   const { forget: forgetWayBack } = quoteJump;
   // The eyes on his last message that the instance has, and their way into the face that answers it.
+  // In a topic nothing here tells of the partner's work, for it stands in its main chat; the dot on its avatar does. Read in
+  // topics alone: every partner's start and end draws anew whoever reads it.
+  const atWork = working || (session.visibility === 'topic' && botsState.statusBySession[conversationBot?.session_id ?? ''] === 'running');
   const seenSign = useSeenSign({
-    sessionId: session.id, messages, toTheEnd: !needsLatestReload, known: Boolean(unreadHydrated), later: seenLater, working: showThinking, atWork: working, isLive: isLiveMessage, columnRef: contentRef,
+    sessionId: session.id, messages, toTheEnd: !needsLatestReload, known: Boolean(unreadHydrated), later: seenLater, working: showThinking, atWork, isLive: isLiveMessage, columnRef: contentRef,
   });
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next
@@ -1088,6 +1092,7 @@ export const Transcript = memo(function Transcript({
           onOpenQuote={quoteJump.open}
           onReact={react}
           seen={message.id !== seenSign.id ? undefined : seenSign.live ? 'live' : 'still'}
+          seenAtWork={message.id === seenSign.id && atWork}
           enterClassName={rowHandover}
           onDepart={motion.depart}
           offloadedHeight={rowOffloadedHeight}
@@ -2222,6 +2227,7 @@ export const Transcript = memo(function Transcript({
         onPickFor={setPickEmojiFor}
         onQuote={!readOnly ? onQuoteMessage : undefined}
         onReact={react}
+        aloud={!readOnly}
         todoPlace={todoPlace}
       />
       <div

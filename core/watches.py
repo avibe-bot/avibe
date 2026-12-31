@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from config import paths
 from config.atomic_io import write_atomic
+from config.json_time import parse_iso_datetime
 from core.watch_protocol import (
     DEFAULT_RETRY_EXIT_CODE,
     DONE_EXIT_CODE,
@@ -193,7 +194,7 @@ def _parse_utc_timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = parse_iso_datetime(value)
     except ValueError:
         return None
     if parsed.tzinfo is None:
@@ -256,7 +257,7 @@ def _entry_updated_timestamp(entry: dict[str, Any]) -> float | None:
     if not isinstance(updated_at, str) or not updated_at:
         return None
     try:
-        return datetime.fromisoformat(updated_at).timestamp()
+        return parse_iso_datetime(updated_at).timestamp()
     except ValueError:
         return None
 
@@ -3303,7 +3304,7 @@ class ManagedWatchService:
             "require_activation": activation,
         }
         try:
-            elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(since)).total_seconds()
+            elapsed = (datetime.now(timezone.utc) - parse_iso_datetime(since)).total_seconds()
         except ValueError:
             return extras
         notice_id = "wrn" + hashlib.sha256(f"{watch.id}\0{activation}".encode()).hexdigest()[:9]
@@ -3823,8 +3824,7 @@ def _job_elapsed_seconds(meta: Mapping[str, Any], state_dir: str) -> Optional[fl
     created_at = meta.get("created_at")
     if not isinstance(created_at, str):
         return None
-    # ``Z`` spelled out: ``fromisoformat`` accepts it only from Python 3.11.
-    started = _parse_utc_timestamp(created_at.replace("Z", "+00:00"))
+    started = _parse_utc_timestamp(created_at)
     if started is None:
         return None
     ended = time.time()
