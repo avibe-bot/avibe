@@ -14,7 +14,6 @@ from sqlalchemy import select
 from config import paths
 from config.v2_config import V2Config
 from storage.db import get_cached_sqlite_engine
-from core.show_pages import topic_page_shut
 from storage.models import show_pages
 from storage.remote_access_authorization_service import live_authority_rows
 from vibe import remote_access as remote
@@ -148,7 +147,7 @@ class ShowFence:
             )
         ).first()
         return bool(
-            row and row.offline_at is None and not topic_page_shut(conn, self.session_id) and row.access_mode in {"private", "limited", "public"}
+            row and row.offline_at is None and row.access_mode in {"private", "limited", "public"}
             and (self.share_id is None or (row.access_mode == "public" and row.share_id == self.share_id))
         )
 
@@ -197,9 +196,7 @@ class ShowFence:
 
         config_stamp = _stamp(self.config_path)
         config = V2Config.load()
-        if config.whole_config_recovery or any(
-            section.startswith("remote_access") for section in config.recovered_sections
-        ):
+        if config.remote_binding_unreadable:
             raise ValueError("unreadable remote configuration")
         if not config.remote_access.vibe_cloud.enabled or not _remote_access_host_allowed(config, self.host):
             raise ShowAccessEnded("invalid_identity")
@@ -234,7 +231,19 @@ class ShowFence:
                 and result.refreshed
                 and after.record["authorization_state"] == "current"
                 and after.record["id"] == result.payload.get("authorization_ref")
-                and {**identity, **after.record["claims"], "authorization_ref": after.record["id"]} == result.payload
+                and isinstance(after.record.get("email"), str)
+                and bool(after.record["email"].strip())
+                and {
+                    **{
+                        key: value
+                        for key, value in identity.items()
+                        if key not in remote._SESSION_AUTHORIZATION_CLAIM_KEYS
+                        and key not in {"vibe_instance_kind", "claims_issued_at"}
+                    },
+                    "email": after.record["email"].strip(),
+                    **after.record["claims"],
+                    "authorization_ref": after.record["id"],
+                } == result.payload
             ):
                 if before.files == after.files:
                     baseline = after

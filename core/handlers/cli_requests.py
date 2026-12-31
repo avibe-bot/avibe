@@ -153,10 +153,10 @@ def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[st
     if operation in ('letter.send', 'letter.retract', 'mail.propose'):
         required = {'letter.send': {'address', 'message'}, 'mail.propose': {'address', 'note'}, 'letter.retract': {'address'}}
         words, files = {k: v for k, v in arguments.items() if k != 'files'}, arguments.get('files')
-        more = {'subject', 'files', 'sends_as'} if operation == 'letter.send' else set()  # The first two are an ordinary mail's.
+        more = {'subject', 'files', 'sends_as', 'folder'} if operation == 'letter.send' else set()  # But for `sends_as` an ordinary mail's.
         if (not required[operation] <= arguments.keys() <= required[operation] | more or not all(isinstance(v, str) for v in words.values())
-                or files is not None and not _is_strings(files)):
-            raise ValueError('invalid_request')
+                or files is not None and not (_is_strings(files) or isinstance(files, list) and all(isinstance(each, dict) for each in files))):
+            raise ValueError('invalid_request')  # Of a letter to an Avibe each file comes with its sums: `mail_goes_up.pack` looks at them.
         return Namespace(mail_command=operation.split('.')[1] if operation != 'letter.send' else 'letter', **arguments)
     if path[0] in ('inbox', 'outbox'):
         return Namespace(**arguments)  # exact schema checked by execute_box

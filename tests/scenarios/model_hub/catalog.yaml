@@ -49,6 +49,7 @@ capability:
     - tests/test_model_hub_retry_lifecycle.py
     - tests/test_model_hub_streamed_overload.py
     - tests/test_model_hub_streamed_transport.py
+    - tests/test_model_hub_dropped_stream.py
     - tests/test_model_hub_streamed_overload_lifecycle.py
     - tests/test_model_hub_recovery_evidence.py
     - tests/test_model_hub_progress.py
@@ -440,6 +441,7 @@ scenarios:
     layer: contract
     test: tests/test_vibey_agent.py::test_a_native_search_is_kept_as_one_hosted_call_and_replayed_next_turn_as_a_synthetic_call
     related_tests:
+      - tests/agent_core/ai/test_hosted_transform.py::test_portable_search_passages_belong_only_to_the_answer_and_matching_sources
       - tests/agent_core/ai/test_hosted_transform.py::test_a_replayed_search_is_a_synthetic_same_named_call_and_result_on_every_protocol
       - tests/agent_core/ai/test_hosted_transform.py::test_every_hosted_call_is_its_own_synthetic_call_and_a_page_action_says_what_it_did
       - tests/agent_core/ai/test_hosted_transform.py::test_a_failed_or_cut_off_call_never_reads_as_a_successful_empty_result
@@ -491,6 +493,7 @@ scenarios:
       - tests/agent_core/ai/test_hosted_pause_turn.py::test_a_continued_response_is_verified_only_when_every_response_in_it_was_from_one_origin
       - tests/agent_core/ai/test_hosted_pause_turn.py::test_a_counter_past_the_bound_in_any_pause_stays_absent_and_the_response_completes
       - tests/agent_core/ai/test_anthropic_deferred.py::test_mixed_pause_preserves_exact_assistant_and_result_only_user_group
+      - tests/agent_core/ai/test_anthropic_deferred.py::test_chained_search_keeps_tools_until_real_handback_without_repeating_client_calls
       - tests/agent_core/ai/test_anthropic_deferred.py::test_orphan_result_finishes_prior_call_without_repeating_use_and_keeps_usage_here
       - tests/agent_core/ai/test_anthropic_deferred.py::test_later_replay_pairs_once_but_preserves_native_response_boundaries
       - tests/agent_core/ai/test_anthropic_deferred.py::test_a_result_from_another_source_cannot_complete_the_previous_sources_call
@@ -685,6 +688,7 @@ scenarios:
     test: tests/test_model_hub_hosted_pinning.py::test_only_items_outside_the_in_flight_response_need_replay_evidence
     related_tests:
       - tests/test_model_hub_hosted_pinning.py::test_declarations_are_recognized_by_every_vendors_type
+      - tests/test_model_hub_hosted_pinning.py::test_only_linked_deferred_searches_travel_with_the_pinned_tail
   - id: MH-LIMITS-001
     name: Provider rows written before any models.dev copy was cached take its limits once one arrives, keeping every limit already set
     status: covered
@@ -835,6 +839,21 @@ scenarios:
       - tests/test_model_hub_streamed_transport.py::test_replacement_streams_live_and_cannot_replay_again
       - tests/test_model_hub_streamed_transport.py::test_replacement_refusal_settles_source_without_another_send
       - tests/test_model_hub_streamed_transport.py::test_stop_before_replacement_admission
+  - id: MH-RETRY-DROP-001
+    name: A stream that closes without an ending rests its Source as a lost connection, not as an outage
+    status: covered
+    kind: recovery
+    layer: unit
+    test:
+      - tests/test_model_hub_dropped_stream.py::test_a_dropped_answer_never_rests_its_source
+      - tests/test_model_hub_dropped_stream.py::test_a_source_that_cuts_every_answer_gives_way_to_a_backup
+      - tests/test_model_hub_dropped_stream.py::test_a_backup_that_cannot_answer_brings_no_wait_back
+      - tests/test_model_hub_dropped_stream.py::test_a_dropped_answer_does_not_hold_the_other_chats
+      - tests/test_model_hub_dropped_stream.py::test_a_drop_before_output_waits_like_a_lost_connection
+      - tests/test_model_hub_dropped_stream.py::test_a_verdict_of_the_provider_keeps_its_rest
+      - tests/test_model_hub_dropped_stream.py::test_a_refusal_with_the_code_follows_its_status
+      - tests/test_model_hub_dropped_stream.py::test_only_the_engines_own_report_is_a_lost_connection
+      - tests/test_model_hub_dropped_stream.py::test_a_whole_answer_that_is_an_error_is_no_stream
   - id: MH-RETRY-OVERLOAD-001
     name: Exact Responses overload discards the first body and replays once with independent accounting
     status: covered

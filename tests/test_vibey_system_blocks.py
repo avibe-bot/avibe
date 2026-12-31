@@ -65,17 +65,17 @@ def _shape(monkeypatch, case):
 # Snapshot (including tool schemas and diagnostic components) and pending file
 # bytes measured on unmodified 03d3cce47d and verified on #5401's parent
 # 0c0c037758, with fixed inputs, route and clock; repinned in #5507, #5962, #5981,
-# #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, and for live disk-precedence wording in PRECEDENCE
-# and bot-memory.md.
+# #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, for live disk-precedence wording in PRECEDENCE
+# and bot-memory.md, and in #7099 after `names_topics` defaulted to True (matching always-on topics).
 @pytest.mark.parametrize("case,snapshot,pending", [
-    ("web", "027c995f52706ef451cb53401eb395e6d508587e70b227c46f4bad702c2e1a37",
-     "84b5e5c128657f71f396bfb7e7792aa8866aeab9b5032131fa70e3809aca8391"),
-    ("main", "2381162e5c5f8a0aa19929846270050629385555f94a10703adbdbe57a3806be",
-     "2e3f8661bf8ec2c2ad3b805d53525634c740ab170635d993549a6ed322f25ff7"),
-    ("gpt", "f803fb683b4d1aba0c40f8198b46d9fd9d2f42a670887baf289da26b2f21df96",
-     "bd4594e294699466379319699802f8c9bbdba9b80c03e78be4a23053382e931d"),
-    ("truncated", "513a60682181321f868a9e6341ff0227a930564be9b9b6267040af66e7891070",
-     "3c326a9bc926d80e342ea16f85854e5267007b5b0f65243df0601ebb3ebaf8d1"),
+    ("web", "9402ca22e4f01466115359e862525236a46d37695e37769a0c92d78a09d0c18c",
+     "54edbbeeaabe1c0ee46d1f35348bde2138b68cc4d2bbdfcbdc6088faf0b745bc"),
+    ("main", "2fcd8ce3f29063d17ec8d5a8b024d1a84b0a1e5a593b71a240f081986dd7e759",
+     "784fbfbb89d1d763a44e3f7d674538815eecb813487cf05a9ac3d8d4bb4bb904"),
+    ("gpt", "6d528a6d57689d57fbef964b4f42347fd478a61691e3de852f6e31c4f80018e3",
+     "d1bd35280279b3642c8fca4e20507e89834f568196b4680e21401572db8999df"),
+    ("truncated", "ed8f4269ac921fee3df3d4c902a3e5b43629d9c9fc072660bcd6621f87a75fd8",
+     "6e9e98a75775c93417e87dad70f7e3553a15192003a381124f0a35b7379697be"),
 ])
 def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatch, tmp_path):
     tools, files, sections = _shape(monkeypatch, case)
@@ -120,7 +120,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert snapshots.save("s", decision.state, snapshot=False)
         assert snapshots.load("s").snapshot == state.snapshot
         assert sha256((snapshots.directory("s") / "pending.json").read_bytes()).hexdigest() == (
-            "c49dbdcaa60df7a65b438c59d3a10dcf0626480a5c78f8fb6bab8c4c5fa1cdcf"
+            "aaf0ed44dc4e0687fc526fb949743cf6054c0e23a10506c3f81faf74b2ef1713"
         )
     elif case == "truncated":
         assert set(person) == {"file:/g/AGENTS.md", "file:/w/AGENTS.md"}
@@ -154,11 +154,12 @@ def test_the_blocks_follow_the_way_a_session_speaks(monkeypatch, speaks, app_roo
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507,
 # #5962, #5981, #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, for live disk-precedence
 # wording in PRECEDENCE and bot-memory.md, and since a partner speaks in a room of a chat app with ``vibe send``.
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("case,digest", [
-    ("web", "185b2c7e8e3840baea730b786c9c68fdd7e905c61a48b995986c0a35855c4e95"),
+    ("web", "feaa508614685f5cfbfbe32510748051faac727f49a131d35a8b0e42bfc3e1b2"),
     # The main Bot with a bound DM is told who writes there.
-    ("main", "6a54eb379cac632a25c88388a29d1ac74b7717c07fffd777ee2f3a147b20af01"),
-    ("truncated", "8273fa5c3d7bbd79a797f436e511930cdfcc2eb4ba8f6c889ce46923b5f9e390"),
+    ("main", "8d8fcf03087aef9e7381c43d26cda305c6624d878a7fbf618c72806e000328bd"),
+    ("truncated", "d4fbd621103396c5a6b94bc92ad9711acbf9572c3dcd4a40c17f9afa4c3ca145"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
     tools, files, sections = _shape(monkeypatch, case)
@@ -235,6 +236,7 @@ async def test_list_uses_detached_selection_and_tracks_sources(preview_host, ses
     assert not host.harness.provider.requests and not agent._runtimes
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_turn_and_preview_never_query_retired_table_even_after_restart(engine, session, published, tmp_path, monkeypatch):
     monkeypatch.setattr("modules.agents.vibey.agent.cache_cold", lambda *args, **kwargs: False)
     path = tmp_path / "AGENTS.md"

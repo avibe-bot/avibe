@@ -194,7 +194,7 @@ async def test_slack_text_slash_stop_and_inline_stop_keep_existing_copy(monkeypa
         message_id="1700000000.000300",
         platform_specific={"platform": "slack", "agent_session_id": "ses_1"},
     )
-    assert await msg_handler._handle_inline_stop(inline_ctx) is False
+    assert await msg_handler._handle_inline_stop(inline_ctx) is True
     assert [c.args[1] for c in inline_send.await_args_list] == [_EXPECTED_PLAIN[lang]]
 
 

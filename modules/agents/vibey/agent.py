@@ -140,7 +140,7 @@ from modules.agents.vibey.tools import ToolSuite, hosted_tools, local_tool_suite
 from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AgentRequest, BaseAgent
 from modules.agents.catalog import display_name_for_backend
 from modules.im.base import FileAttachment
-from storage import message_deliveries as delivery_store, topic_list_setting, turn_speech
+from storage import message_deliveries as delivery_store, turn_speech
 from storage.agent_session_rows import session_route_settings, session_speed
 from storage.agent_transcript import (
     INPUT_TYPES,
@@ -358,6 +358,11 @@ class _SessionRuntime:
 
 
 _CALL_JOB_SLOT = "call_job_slot_v1"
+_DEVICE_ANSWER = (
+    "For this device question only, check relevant records with tools, then give the complete verified answer "
+    "in one short spoken sentence when possible. Keep any necessary details."
+)
+_DEVICE_NO_REPLY = "If the user only says goodbye or thanks and asks for nothing,"
 
 
 class VibeyAgent(BaseAgent):
@@ -544,8 +549,10 @@ class VibeyAgent(BaseAgent):
             return await self._settle_stopped(turn)
         folder = inputs.result()
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
-        turn.app_rooms = await asyncio.to_thread(has_bound_room, self._engine, session_id)
-        self._start_agent(turn, cwd, folder.environment, speaks_by_send=speaks_by_send)
+        turn.app_rooms, speaks_in_apps = await asyncio.to_thread(self._session_app_flags, session_id)
+        self._start_agent(
+            turn, cwd, folder.environment, speaks_by_send=speaks_by_send, speaks_in_apps=speaks_in_apps,
+        )
         turn.agent.defer_command_path = folder.defer_command_path
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
@@ -889,28 +896,61 @@ class VibeyAgent(BaseAgent):
         self._startup_recovery_started = True
         explicit = session_id is not None
         candidates_started_at = time.monotonic()
-        candidates = [session_id] if session_id else await asyncio.to_thread(self._recovery_candidates)
+        candidates = [session_id] if session_id else await self._recovery_candidates_async()
         logger.info(
             "Startup phase=vibey_recovery_candidates duration_ms=%d candidates=%d",
             round((time.monotonic() - candidates_started_at) * 1000),
             len(candidates),
         )
         unsettled: list[str] = []
-        for candidate in candidates:
-            async with self._held(candidate, wait=False) as runtime:
-                if runtime is None:
-                    continue
-                try:
-                    if not await self._resume(runtime, defer_continued=not explicit):
+        if len(candidates) <= 1:
+            for candidate in candidates:
+                async with self._held(candidate, wait=False) as runtime:
+                    if runtime is None:
+                        continue
+                    try:
+                        if not await self._resume(runtime, defer_continued=not explicit):
+                            unsettled.append(candidate)
+                    except Exception:
+                        logger.exception("Vibey could not settle Session %s outside a Turn", candidate)
                         unsettled.append(candidate)
-                except Exception:
-                    logger.exception("Vibey could not settle Session %s outside a Turn", candidate)
-                    unsettled.append(candidate)
+        else:
+            limit = asyncio.Semaphore(4)
+
+            async def _recover_one(candidate: str) -> Optional[str]:
+                async with limit:
+                    async with self._held(candidate, wait=False) as runtime:
+                        if runtime is None:
+                            return None
+                        try:
+                            if not await self._resume(runtime, defer_continued=not explicit):
+                                return candidate
+                        except Exception:
+                            logger.exception("Vibey could not settle Session %s outside a Turn", candidate)
+                            return candidate
+                        return None
+
+            results = await asyncio.gather(*(_recover_one(candidate) for candidate in candidates))
+            unsettled = [candidate for candidate in results if candidate is not None]
         logger.info(
             "Startup phase=vibey_recovery_prune duration_ms=0 unsettled=%d deferred=true",
             len(unsettled),
         )
         return unsettled
+
+    async def _recovery_candidates_async(self) -> list[str]:
+        started = time.monotonic()
+        tails, inputs = await asyncio.gather(
+            asyncio.to_thread(self._sessions_with_open_tail),
+            asyncio.to_thread(self._sessions_with_unconsumed_inputs),
+        )
+        logger.info(
+            "Vibey recovery queries parallel_ms=%d open_tails=%d unconsumed_inputs=%d",
+            round((time.monotonic() - started) * 1000),
+            len(tails),
+            len(inputs),
+        )
+        return sorted({*tails, *inputs})
 
     def _recovery_candidates(self) -> list[str]:
         started = time.monotonic()
@@ -1483,6 +1523,16 @@ class VibeyAgent(BaseAgent):
         backoff = min(policy.max_delay_s, policy.initial_delay_s * 2**turn.continuations)
         return elapsed + backoff >= policy.max_elapsed_s
 
+    def _session_app_flags(self, session_id: str) -> tuple[bool, bool]:
+        app_rooms = has_bound_room(self._engine, session_id)
+        if bot_handle_for_session_id(session_id) is not None:
+            return app_rooms, True
+        try:
+            with self._engine.connect() as conn:
+                return app_rooms, is_bot_session(conn, session_id)
+        except Exception:
+            return app_rooms, False
+
     def _start_agent(
         self,
         turn: _Run,
@@ -1490,12 +1540,13 @@ class VibeyAgent(BaseAgent):
         environment: Mapping[str, str],
         *,
         speaks_by_send: bool = False,
+        speaks_in_apps: bool | None = None,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, environment,
-            source_filter_hooks=hooks, speaks_by_send=speaks_by_send,
+            source_filter_hooks=hooks, speaks_by_send=speaks_by_send, speaks_in_apps=speaks_in_apps,
         )
         turn.cwd = cwd
 
@@ -1504,26 +1555,6 @@ class VibeyAgent(BaseAgent):
 
         with self._engine.begin() as conn:
             return turn_speech.keep_slip(conn, turn_id, asks_for_a_slip(str(system)))
-
-    def _take_slip(self, run: _Run) -> None:
-        """The slip is for the system; whatever is wrong with it, the Turn ends as it would have."""
-        from core import closing_slip
-
-        try:
-            with self._engine.connect() as conn:
-                facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
-                if not (facts or broken) or closing_slip.taken(conn, run.final_row):
-                    return
-            told = [closing_slip.UNREAD] if broken else []
-            with self._engine.begin() as conn:
-                reserve_write_lock(conn)
-                closing_slip.take(conn, run.session_id, run.turn_id, run.final_row, facts, told, datetime.now(timezone.utc), authority=self._whose_turn(run))
-            self._wake_whoever_waits()
-        except Exception:
-            logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
-            with suppress(Exception), self._engine.begin() as conn:
-                reserve_write_lock(conn)
-                closing_slip.left_out(conn, run.session_id, run.final_row)
 
     def _whose_turn(self, run: _Run) -> Mapping[str, Any] | None:
         """The rights its commands have, for what it writes to be read later. None is the owner's. From the record alone: their
@@ -1562,8 +1593,10 @@ class VibeyAgent(BaseAgent):
     async def _for_people(self, session_id: str, body: str, message: AssistantMessage, *, final: bool) -> str:
         """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
         from core.closing_slip import for_people
+        from storage.agent_transcript import render_text
 
-        return await asyncio.to_thread(for_people, self._engine, session_id, body, message, final=final) if "{" in body else body
+        silent = "{" in body and "<silent" in render_text(message).lower()
+        return await asyncio.to_thread(for_people, self._engine, session_id, body, final=final, silent=silent) if "{" in body else body
 
     def _bring_back(self, run: _Run, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody, and for what it would wait for in vain. A fault here never costs the Turn its end."""
@@ -1572,16 +1605,17 @@ class VibeyAgent(BaseAgent):
 
         try:
             said = render_text(message)
-            session_id, turn_id, words = run.session_id, run.turn_id, closing_slip.last_words(said, slip=run.slip)
+            session_id, turn_id = run.session_id, run.turn_id
             with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
-                gone = bool(words) and closing_slip.lost(conn, turn_id, len(words))[0]
+                words = closing_slip.words_left(conn, session_id, said, slip=run.slip)
+                gone = (bool(words) or run.slip) and closing_slip.lost(conn, turn_id, len(words))[0]  # Also behind a bare slip: he waits.
                 plans, unread = closing_slip.waits_of(conn, session_id, turn_id, said) if run.slip else ({}, False)
             if not (gone or plans or unread):
                 return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
                 refused = closing_slip.refused(conn, session_id, turn_id, plans, unread, datetime.now(timezone.utc), authority=self._whose_turn(run)) if plans or unread else None
-                return closing_slip.bring_back(conn, session_id, turn_id, len(words) if gone else 0, refused=refused)
+                return closing_slip.bring_back(conn, session_id, turn_id, len(words) if gone else None, refused=refused)
         except Exception:
             logger.warning("The closing net of Turn=%s was left out", run.turn_id, exc_info=True)
             return None
@@ -1596,6 +1630,7 @@ class VibeyAgent(BaseAgent):
         *,
         source_filter_hooks: LocalFilter | None = None,
         speaks_by_send: bool = False,
+        speaks_in_apps: bool | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
 
@@ -1621,7 +1656,11 @@ class VibeyAgent(BaseAgent):
             discard_blank_final=None if speaks_by_send else discard_blank_final,
             closing=closing if speaks_by_send else None,
             speaks_by_send=speaks_by_send,
-            speaks_in_apps=bot_handle_for_session_id(session_id) is not None,
+            speaks_in_apps=(
+                speaks_in_apps
+                if speaks_in_apps is not None
+                else bot_handle_for_session_id(session_id) is not None
+            ),
             models=router,
             tools=(),
             hooks=(),
@@ -1779,20 +1818,25 @@ class VibeyAgent(BaseAgent):
         def preview_policy():
             tid = (request.context.platform_specific or {}).get('turn_token')
             with self._engine.connect() as conn:
-                return turn_speech.marked(conn, tid) if tid else turn_speech.snapshot(conn, session_id, BACKEND) != '{}'
+                return (
+                    turn_speech.marked(conn, tid)
+                    if tid
+                    else turn_speech.speaks_in_snapshot(turn_speech.snapshot(conn, session_id, BACKEND))
+                )
 
         speaks_by_send = await asyncio.to_thread(preview_policy)
         folder = await self._prompt_inputs(
             request, session_id, cwd, model=selected.endpoint.model_id, speaks_by_send=speaks_by_send, preview=True,
         )
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
+        app_rooms, speaks_in_apps = await asyncio.to_thread(self._session_app_flags, session_id)
         agent = self._build_agent(
             request, session_id, router, cwd, folder.environment,
-            speaks_by_send=speaks_by_send,
+            speaks_by_send=speaks_by_send, speaks_in_apps=speaks_in_apps,
         )
         prepared = await self._prepare_prompt(
             agent, request, router, folder, builtin_agent=builtin_agent, persist=False, speaks_by_send=speaks_by_send,
-            app_rooms=await asyncio.to_thread(has_bound_room, self._engine, session_id),
+            app_rooms=app_rooms,
         )
         return agent, router, prepared
 
@@ -1839,7 +1883,7 @@ class VibeyAgent(BaseAgent):
                 flags = run.request.context.platform_specific or {}
                 if (run.kept_prefix or flags.get("vibey_resume")) and not flags.get("speaks_by_send"):
                     await self._show_superseded_prefix(run, event.message_ids)
-                await inputs_went_out(self._engine, run.session_id, event.message_ids, event.at)
+                await inputs_went_out(self._engine, event.message_ids, event.at)
         elif isinstance(event, ToolStarted):
             started_iso = event.started_at or datetime.now(timezone.utc).isoformat()
             run.tool_started[event.tool_call_id] = (time.monotonic(), started_iso)
@@ -1959,10 +2003,18 @@ class VibeyAgent(BaseAgent):
                                         overflow_relieved=run.overflow_relieved)
             if quiet_refusal and run.final_row and getattr(final, "refusal_notice", None) is not None:
                 await self._emit_refusal_notice(run, run.final_row, final.refusal_notice)
-            if run.slip and run.final_row and not quiet_refusal:
-                await asyncio.to_thread(self._take_slip, run)
+            output = terminal_output_for(request)
+            if run.slip and run.final_row and not quiet_refusal:  # It is taken where the Turn of every program ends (``core.closing_slip``).
+                from core.closing_slip import SAID
+                from storage.agent_transcript import render_text
+
+                output = replace(output, metadata={**output.metadata, SAID: render_text(final) if final else ''})
+            if run.came_back or context.platform_specific.get('vibey_resume'):  # Only the record knows what came before a restart.
+                from core.closing_slip import CAME_BACK
+
+                output = replace(output, metadata={**output.metadata, CAME_BACK: True})
             return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
-                                                  request=request, output=terminal_output_for(request))
+                                                  request=request, output=output)
         if final is not None:
             if run.stop_requested and reason == "aborted":
                 reason = "completed"
@@ -2293,7 +2345,20 @@ class VibeyAgent(BaseAgent):
         is not yet settled is left to that Turn's owner.
         """
         session_id = runtime.session_id
-        open_calls = open_tool_calls((await self.store.load_for_run(session_id)).entries)
+        loaded_entries = None
+        open_calls = None
+        if defer_continued:
+            tail_loader = getattr(self.store, "load_tail_open_tool_calls", None)
+            if callable(tail_loader):
+                try:
+                    tail_calls = await tail_loader(session_id)
+                except Exception:
+                    tail_calls = None
+                if tail_calls is not None:
+                    open_calls = tail_calls
+        if open_calls is None:
+            loaded_entries = (await self.store.load_for_run(session_id)).entries
+            open_calls = open_tool_calls(loaded_entries)
         if not open_calls:
             return True
         suite = self._tools()
@@ -2353,6 +2418,45 @@ class VibeyAgent(BaseAgent):
             and any(suite.jobs.status(job_id).state == "running" for job_id in job_ids.values())
         ):
             return None
+        # We are going to commit settled tool_result rows now. If we arrived via
+        # the bounded tail probe, load the full runtime transcript once so
+        # settle_open_calls validates against canonical history (including any
+        # earlier open call) without loading the transcript twice.
+        if loaded_entries is None:
+            loaded_entries = (await self.store.load_for_run(session_id)).entries
+            full_open = open_tool_calls(loaded_entries)
+            if full_open != open_calls:
+                open_calls = full_open
+                if not open_calls:
+                    return True
+                owner_agent, owner_turn, filtered, uses_slot = await asyncio.to_thread(
+                    self._response_owner, open_calls[0][0].row_id,
+                )
+                job_ids, missing = await asyncio.to_thread(evidence)
+                if missing:
+                    if not uses_slot:
+                        for instance in missing:
+                            if instance not in self._legacy_jobs:
+                                self._legacy_jobs[instance] = asyncio.get_running_loop().create_future()
+                            legacy[instance] = self._legacy_jobs[instance]
+                        self._schedule_legacy_jobs()
+                        for instance, lookup in legacy.items():
+                            if not lookup.done() and not wait_for_legacy:
+                                return False
+                            job_id = await asyncio.shield(lookup)
+                            if job_id is not None:
+                                job_ids[instance] = job_id
+                    elif self._startup_recovery_started and not self._post_readiness.is_set():
+                        if not wait_for_legacy:
+                            return False
+                        await self._post_readiness.wait()
+                work = await asyncio.to_thread(self._work_state, owner_turn)
+                if (
+                    defer_continued
+                    and work == "open"
+                    and any(suite.jobs.status(job_id).state == "running" for job_id in job_ids.values())
+                ):
+                    return None
         if work == "stopped" and stop is None:
             # A Stop settled the Turn while its command outlived the run: it ends the command,
             # as it ends a live foreground command, rather than leaving it to a Watch.
@@ -2385,6 +2489,7 @@ class VibeyAgent(BaseAgent):
                 job_ids=job_ids,
                 render_result=render_recovered,
                 wait_running=wait_running,
+                entries=loaded_entries,
             )
         for instance in legacy:
             self._legacy_jobs.pop(instance, None)
@@ -2650,6 +2755,13 @@ class VibeyAgent(BaseAgent):
             metadata = replace(metadata, in_sight=await asyncio.to_thread(self._said_in_sight, session_id))
         composed = self.compose_input(body, metadata)
         rendered = composed.text
+        if metadata and metadata.original_hardware_input:
+            # Carry finds the handoff at the start of this block; context
+            # edits find the original words at its end, before attachments.
+            silence = ("send nothing and end without a word."
+                       if metadata.speaks_by_send else "use <silent>reason</silent>.")
+            guidance = f"{_DEVICE_ANSWER} {_DEVICE_NO_REPLY} {silence}"
+            rendered = composed.header + guidance + "\n" + composed.text[len(composed.header):]
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
         quotes_body = bool(metadata and metadata.quotes_body())
@@ -2795,7 +2907,6 @@ class VibeyAgent(BaseAgent):
             build_system_prompt_blocks,
             get_enabled_agents_for_prompt,
             get_enabled_projects_for_prompt,
-            topics_have_names,
         )
 
         context = request.context
@@ -2807,11 +2918,11 @@ class VibeyAgent(BaseAgent):
                 getattr(self.controller, "vibe_agent_store", None), agent_id=getattr(request, "vibe_agent_id", None),
                 cwd=cwd, resolved_cwd=resolved_cwd, lexical_only=folder_blocks is not None and resolved_cwd is None,
             )
-            topics = slip = False
+            topics = speaks_by_send
+            slip = False
             if speaks_by_send:
                 tid = (context.platform_specific or {}).get("turn_token")
                 with self._engine.connect() as conn:
-                    topics = topic_list_setting.enabled(conn)
                     slip = turn_speech.facts(conn, tid).get("slip") is True if tid else turn_speech.slip_enabled(conn)
             return build_system_prompt_blocks(
                 bot=bot,
@@ -2823,7 +2934,6 @@ class VibeyAgent(BaseAgent):
                 context=context,
                 fallback_platform=context.platform,
                 enabled_agents=get_enabled_agents_for_prompt(self.controller),
-                names_topics=topics_have_names(),
                 projects=get_enabled_projects_for_prompt() if bot is not None else None,
                 skills_cwd=cwd or None,
                 skills_project_base=managed_skill_project_base(context),

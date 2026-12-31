@@ -1,7 +1,7 @@
 """A Session that is no partner speaks with ``vibe send`` too, in its own chat, by its own id.
 
-Owner, 2026-12-24: every Session has one main topic and one way of speaking. Until their words are proven, an internal
-key holds these Sessions back; with it off nothing about them is different.
+Owner, 2026-12-24: every Session has one main topic and one way of speaking. It is the way for everybody
+since 3.3.0. An internal key holds these Sessions back for one version more; with it off nothing about them is different.
 """
 import json
 from pathlib import Path
@@ -45,6 +45,17 @@ def _react(engine, sid, ref):
 
     return room_reaction(SimpleNamespace(emoji='👍', ref=ref),
                          SimpleNamespace(caller_env={'AVIBE_SESSION_ID': sid}, stores=SimpleNamespace(session_engine=engine)))
+
+
+def test_on_windows_only_a_partner_speaks_until_it_is_switched_on(chat, monkeypatch):
+    """Nobody has seen yet what the PowerShell of each program makes of a Chinese answer that is piped to the command."""
+    engine, _, _, sid = chat[:4]
+    monkeypatch.setattr(turn_speech, '_ONLY_WHERE_ASKED', True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM state_meta WHERE key=?", (turn_speech._EVERY_SESSION,))
+        assert not turn_speech.speaks(conn, sid) and turn_speech.speaks(conn, 'ses_main')
+        turn_speech.set_every_session(conn, True)
+        assert turn_speech.speaks(conn, sid)
 
 
 @pytest.mark.asyncio
@@ -213,6 +224,51 @@ async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_cha
     said = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
     assert [(row['type'], row['text']) for row in said] == [
         ('annotation', 'Why this part?'), ('annotation', 'Because'), ('result', 'I changed two parts.')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('where', ['its chat', 'a partner'])
+async def test_who_may_read_an_ordinary_chat_reads_what_began_its_turns(chat, where):
+    """What a partner was woken with is between it and who manages it. A chat that is shared shows a Viewer all of it, as it did while
+    its answers were final messages: a comment on its page, and what a Task or another Session sent."""
+    from storage import messages_service
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+    from vibe.ui_server import _workbench_payload_for_delivery
+
+    engine, owner, wakes, sid = chat
+    sid = sid if where == 'its chat' else 'ses_main'
+    for kind in ('annotation', 'harness'):
+        with engine.begin() as conn:
+            wake = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=sid, state='queued', priority='p1', dispatch_text='Quagga', snapshot=store.message_snapshot(
+                scope_id=None, session_id=sid, platform='avibe', author='harness', source='harness', message_type=kind, text=f'Quagga {kind}'))
+        tid = await begin(engine, wake, f'turn_{kind}')
+        with engine.connect() as conn:
+            assert turn_speech.marked(conn, tid)
+        assert end(engine, tid, text='')
+    whole = ['Quagga annotation', 'Quagga harness']
+    for role in ('owner', 'member', 'viewer'):
+        reader = instance_owner_context() if role == 'owner' else AuthorizationContext(instance_role=role, is_remote=True, subject='v1')
+        sees = whole if role != 'viewer' or where == 'its chat' else ['', '']
+        with engine.connect() as conn:
+            page = messages_service.list_session_messages(conn, session_id=sid, authorization_context=reader)['messages']
+            found = messages_service.find_in_session(conn, session_id=sid, query='Quagga', authorization_context=reader)['total']
+        assert ([row['text'] for row in page], found) == (sees, len([each for each in sees if each])), role
+        for text, row in zip(whole, page, strict=True):
+            frame = json.dumps({'type': 'message.new', 'data': {**row, 'text': text}})
+            seen = _workbench_payload_for_delivery(reader, 'message.new', frame)
+            assert json.loads(seen)['data']['text'] == (text if sees == whole else ''), role
+
+
+@pytest.mark.parametrize('sid, sees', [('ses1234567890', True), ('ses_main', False), (None, False)])
+def test_who_may_read_an_ordinary_chat_sees_the_commands_it_left_running(sid, sees):
+    """The words of a partner can be for another room. What an ordinary Session runs and says stands in its own chat."""
+    from storage.job_watch_privacy import project
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    row = {'session_id': sid, 'shell_command': 'npm test', 'metadata': {'watch_target': {'kind': 'job', 'job_id': 'job_1', 'speaks_by_send': True}}}
+    assert project(row, instance_owner_context()) is row
+    seen = project(row, AuthorizationContext(instance_role='viewer', is_remote=True, subject='v1'))
+    assert (seen['shell_command'] == 'npm test') is sees
 
 
 @pytest.mark.asyncio
@@ -462,6 +518,8 @@ def test_what_holds_it_back_leaves_everything_as_it_was(chat, held):
     with engine.begin() as conn:
         if held == 'key':
             turn_speech.set_every_session(conn, False)
+        elif held == 'backend':
+            turn_speech.set_backend(conn, 'codex', False)
         elif held == 'chat app':
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
             conn.exec_driver_sql("UPDATE agent_sessions SET scope_id='slack::channel::C1' WHERE id=?", (sid,))
@@ -533,6 +591,9 @@ async def test_who_has_learnt_to_speak_is_told_when_its_final_message_is_shown_a
     await begin(engine, wakes[-1], 'turn_after')
     refused = dict(ok=False, code='room_final_is_read', handle=sid)
     assert send_room(None, _request(sid)) == send_room(None, _request(f'{sid}/1')) == (refused if before in ('spoke', 'its source spoke') else None)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (sid,))
+    assert send_room(None, _request(sid)) == ({**refused, 'background': True} if before in ('spoke', 'its source spoke') else None)
     # What it plainly means for itself stays a letter, and so does the word of its Watch.
     assert send_room(None, _request(sid, queue=True)) is send_room(None, _request(sid, later=True)) is None
     monkeypatch.setenv('AVIBE_CALLER_SOURCE', 'watch')
@@ -706,7 +767,7 @@ def test_the_internal_door(chat):
 
     assert door() == (True, False) and door('off') == (False, True) and door('off') == (False, False) and door('on') == (True, True)
     with engine.connect() as conn:
-        assert turn_speech.every_session(conn) and not turn_speech.slip_enabled(conn)
+        assert turn_speech.every_session(conn) and turn_speech.slip_enabled(conn)
 
 
 def test_its_prompt_says_how_to_speak_and_names_no_session():
@@ -785,6 +846,10 @@ def test_an_input_without_an_address_says_who_reads_the_final_message(chat, aske
         turn_speech.set_every_session(conn, every)  # Who never speaks with the command reads what it always has.
     with engine.connect() as conn:
         assert turn_speech.final_is_read(conn, sid, [spec]) == ({'run_1': told} if told and every else {})
+    with engine.begin() as conn:  # In the background the user has it not before his eyes: only who asked reads it.
+        conn.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (sid,))
+        waits = told and 'the answer' in told
+        assert turn_speech.final_is_read(conn, sid, [spec]) == ({'run_1': 'in this Turn your final message is the answer to this'} if waits and every else {})
 
 
 @pytest.mark.asyncio

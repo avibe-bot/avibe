@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 import json
 import secrets
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from sqlalchemy import and_, case, func, select
@@ -19,11 +20,13 @@ from core import mail, mail_holds, mail_key_notices, mail_lines, mail_names, mai
 from core.mail import MailError
 from core.mail_content import Content, _CONTROL, build_content
 from core.mail_pins import Binding, Peer
-from core.mail_relay import Mark
 from storage.models import (
     mail_addresses as addresses, mail_decisions as decisions, mail_friends as friends, mail_friend_work as work,
     mail_letters as letters, mail_names as names, mail_outbox as outbox,
 )
+
+if TYPE_CHECKING:
+    from core.mail_relay import Mark
 
 LIFETIME = timedelta(days=30)
 _ACTIVE = ("friend", "stopped")
@@ -120,15 +123,16 @@ def beside(conn, binding: Binding, label: str, name: str):
     return None
 
 
-def anew(conn, binding: Binding, label: str, name: str):
-    """The friendship that stopped because the key changed, where he adds an address of it that he has taken out: the way its card names. With his
-    second yes the pair that avibe.bot names now counts, for everybody of that Avibe, for it is the Avibe's."""
+def anew(conn, binding: Binding, label: str, name: str, *, standing=False):
+    """The friendship that stopped because the key changed, where he adds an address of it: one that he has taken out, the way its card names, or,
+    with ``standing``, one that stands there, as from a letter that came under the new key. With his second yes the pair that avibe.bot names now
+    counts, for everybody of that Avibe, for it is the Avibe's."""
     friend = resolve(conn, binding, label)
-    return friend if friend and _again(conn, asdict(binding), friend, name) else None
+    return friend if friend and _again(friend) and (standing or not stands(conn, asdict(binding), friend, name)) else None
 
 
-def _again(conn, scope, friend, name) -> bool:
-    return friend.state == "stopped" and not friend.blocked_at and friend.added_by != "@own" and not stands(conn, scope, friend, name)
+def _again(friend) -> bool:
+    return friend.state == "stopped" and not friend.blocked_at and friend.added_by != "@own"
 
 
 def _words(conn, scope, who: str, now) -> dict:
@@ -291,10 +295,10 @@ def _active(scope):
     return select(friends.c.instance_id, friends.c.key_id).filter_by(**scope).where(friends.c.state.in_(_ACTIVE))
 
 
-def _withdraw(conn, scope, instance):
+def _withdraw(conn, scope, instance, reason="withdrawn"):
     mail_key_notices.settle(conn, scope, instance)
     conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes"))))
-    _end(conn, scope, instance, "withdrawn")
+    _end(conn, scope, instance, reason)
 
 
 def _end(conn, scope, instance, reason, *of) -> None:
@@ -367,6 +371,8 @@ class Friends:
             return revision(conn, self.binding)
 
     def snapshot(self, expected: Revision) -> set[Mark] | None:
+        from core.mail_relay import Mark
+
         with self.store._connection() as conn:
             if expected != revision(conn, self.binding):
                 return None
@@ -379,7 +385,7 @@ class Friends:
             _put(conn, self.scope, "list", "", state, mail._now())
             return True
 
-    def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, same_owner=None, by=None, wrote=None) -> None:
+    def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, remark=None, same_owner=None, by=None, wrote=None) -> None:
         """The first address of an Avibe, or of one whose key changed the first that he adds again, with the pair of keys that avibe.bot has for it now.
         It counts at once. ``by``: the partner that proposed it. ``wrote``: the Avibe whose letter he adds it from,
         and with a stranger's its key (`stranger_scope`)."""
@@ -388,7 +394,7 @@ class Friends:
         mail_pins.validate_peer(peer, self.binding, self.label)
         mail_names.check_name(name)
         existing = _friend(conn, self.scope, peer.instance_id)
-        again = existing and _again(conn, self.scope, existing, name)
+        again = existing and _again(existing)
         if existing and existing.state in _ACTIVE and not again:
             raise MailError("already_friend")
         if conn.scalar(select(func.count()).select_from(_active(self.scope).subquery())) >= 5000:
@@ -398,25 +404,33 @@ class Friends:
             warnings = not_of(wrote, peer, now)
             if another(conn, self.scope, peer.label, peer.instance_id):
                 warnings["other_avibe"] = peer.label
-            if pin and pin.keys() != peer.keys():
+            if pin and pin.keys() != peer.keys() or again and _peer(existing).keys() != peer.keys():
                 warnings["key_changed_on"] = now.date().isoformat()
                 if again:  # For whom else the new pair will count.
-                    warnings["others"] = sorted(each.nickname or f"{each.name}@{peer.label}" for each in contacts(conn, self.scope, peer.instance_id).values() if each.name)
+                    warnings["others"] = sorted(each.nickname or f"{each.name}@{peer.label}" for each in contacts(conn, self.scope, peer.instance_id).values() if each.name and each.name != name)
             if warnings:
                 raise MailError("confirm", **warnings)
         if again:
-            _withdraw(conn, self.scope, peer.instance_id)  # What waits was written for the pair of before.
+            _withdraw(conn, self.scope, peer.instance_id, "key_changed")  # What waits was written for the pair of before.
         peer = follow(conn, self.binding, self.label, peer, now, claim=True)
         if again:
             conn.execute(friends.update().filter_by(**self.scope, instance_id=peer.instance_id).values(
                 **asdict(peer), state="friend", key_changed=None, request=number(conn, self.scope, peer, now)))
-            also(conn, self.scope, _friend(conn, self.scope, peer.instance_id), name, now, nickname=nickname, by=by)
+            friend = _friend(conn, self.scope, peer.instance_id)
+            if not stands(conn, self.scope, friend, name):
+                also(conn, self.scope, friend, name, now, nickname=nickname, remark=remark, by=by)
+            elif nickname or remark:
+                here = of(contacts(conn, self.scope, peer.instance_id), f"{name}@{peer.instance_id}")
+                annotate(conn, self.scope, here, nickname=nickname or here.nickname, remark=remark or here.remark)
+            for each in contacts(conn, self.scope, peer.instance_id).values():  # What any of them wrote under this pair lay with the strangers.
+                mail_quiet.befriended(conn, self.scope, peer, now, name=each.name or None)
+            mail_key_notices.welcomed(conn, self.scope, now)
             return _invalidate(conn, self.binding, now)
         conn.execute(work.delete().filter_by(**self.scope, kind="blocked").where(work.c.slot.in_((peer.instance_id, f"{name}@{peer.instance_id}"))))
         asked, words = _asked(conn, self.scope, peer, name, now), _words(conn, self.scope, f"{name}@{peer.instance_id}", now)
         values = dict(**asdict(peer), entry_id=str(uuid4()), request=number(conn, self.scope, peer, now), state="friend", since=now.isoformat(), added_by=by, name=name,
                       note=None, proposal_bot=None, nickname=nickname if nickname is not None else words.get("nickname"),
-                      remark=words.get("remark"), asked_us=False, display_name=(asked["subject"] or None) if asked else None,
+                      remark=remark if remark is not None else words.get("remark"), asked_us=False, display_name=(asked["subject"] or None) if asked else None,
                       same_owner=asked["same_owner"] if asked else same_owner, key_changed=None)
         conn.execute(insert(friends).values(**self.scope, **values).on_conflict_do_update(set_=values))
         mail_quiet.befriended(conn, self.scope, peer, now, name=name)

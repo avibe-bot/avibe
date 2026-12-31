@@ -8,7 +8,14 @@ system: one JSON object, every key optional, left out means unchanged.
 | `doing` | what the Session has in hand, by name: a line each, or `{"done": "..."}`, `{"dropped": "..."}` | `session_matters`; its line in `vibe who` is made of them |
 | `next` | what it waits for, by name: `{"after", "message"}`; named again = changed, `null` = dropped | `session_waits` |
 
-Internal and off by default: `vibe bot speaking +slip on`, for every partner at once. The setting is read when a Turn
+Every backend alike (owner, 2026-12-30): Vibey, Claude Code, Codex, OpenCode and Antigravity read the same words, and their slip
+is taken in one place, where the Turn of each of them ends (`core/message_dispatcher.py`, `closing_slip.end_of_turn`). They
+differ in two things. How the last text is got: the other four hand it over, Vibey names it beside its empty end (`SAID`),
+and of what stood before it Vibey has its memory, while the others' slips beside their work are kept with the Turn
+(`beside`). And in the way back: Vibey's Turn goes on for one step, that of the others is over with their last text, so the
+same line is the next input of the Session (`ask_again`), once.
+
+On for everybody since 3.3.0, with speaking by `vibe send` in every Session of the Web. For one version it can be switched off again, for all at once: `vibe bot speaking +slip off`. The setting is read when a Turn
 starts and kept with it (`slip` beside `speaks_by_send`). It holds for a Turn only if the prompt of that very Turn asks
 for the slip: a prompt still in the cache can be older than the setting, and then a partner's own JSON is its own.
 
@@ -20,17 +27,31 @@ opens with another key, or a list, is an answer with all that stands in it. A fe
 shown nor taken, and the next input says so. Behind a bracket that stays open it may be part of an answer: it stays in
 the words, and is not taken either. Words behind it are kept, where its end can be found. The time to read a text grows
 with its length and with nothing else. All slips of a Turn count in their order, a later key over an earlier one, and
-are taken when the Turn ends, with the mark that it was done, in one transaction. What a text beside a command says of
+are taken when the Turn ends, with the mark that it was done (`closing` in the facts of the Turn), in one transaction. Of a
+Turn that failed or was stopped nothing is taken but what it had said beside its work. What a text beside a command says of
 `doing` is taken at once as well: a Turn can go on for an hour, and somebody waits. Taken again at the end it changes nothing. `did` is asked for no
 more; a slip from an older memory that has it is still a slip.
 
+**Who ends a Turn as ever.** The habit of a long memory outweighs the prompt. The first time a Session that was asked for a
+slip ends with other words, `<silent>` ones too, its next input says so (`closing_slip.NEWS`), once in its life (`slip_news`
+of the Session, set when an input has taken the line; a fork hears it for itself). Nothing is counted, and it costs no
+step. The empty slip and an empty text are not told.
+
 ## Words that reached nobody
 
-If the last text still has words and they reached nobody, they come back to the Session once, as an input of the same
-Turn: `[Nobody reads the final message. To say this to the user: vibe send ADDRESS]`. "Reached": in a Turn that a
-person's input began or joined, something went to a person; in any other, something went out at all. What counts is what
-was accepted, not what was tried. A silent Turn, and one that ends with a slip alone, is left alone. ADDRESS is where
-the person of this Turn spoke last, also in a room of a chat app.
+Where a person asked and was told nothing, the Session is asked about it once, as an input of the same Turn: `[The user has
+been told nothing since their last message: nobody reads the final message. Say it with vibe send ADDRESS; that is no tool
+use. If there is nothing to say, end again without a word.]` What counts is what was accepted, not what was tried. ADDRESS is where the person of this Turn spoke last,
+also in a room of a chat app.
+
+It does not matter whether the last text has words. "Without running any tools" was obeyed by Codex with a bare slip, and
+he was told nothing (2026-12-30; before that only words came back). An end without words is left alone where he sees something
+since his last words: an emoji of the Session, a card of the Vault or with a mail that waits for him, a to-do struck with a
+reason. A notice is none of these: nearly all of them say that something failed. It is left alone in a group of a chat app
+too, where the Session may leave anybody without an answer. Without the slip an end without words says that there is nothing
+to say.
+
+For a program other than Vibey the line is its next input, and begins a Turn of its own at once.
 
 From that moment the work of the Turn is done, and it completes whatever becomes of the line: no notice, no Retry, no
 wait for a quota. The loop asks each request once that has only the line to answer (`Agent.closed`). The answer in which the
@@ -62,7 +83,11 @@ time in it is the half hour a maker rests before he is asked.
 - **The user's answer** to a message is a quote of it, a button on it, or a strike on his list. The Session's own words
   then stand before that very input. Preparing an input only reads; the transaction in which a Turn accepts it binds them
   to the message, which has them also when a restart reads it again. Anything else he says there ends no wait; but from then
-  on the wait no longer keeps others from being told that the Session rests.
+  on the wait no longer keeps others from being told that the Session rests. An hour after his words, when every Turn that took
+  such words in has done its work and the wait still stands, the Session is asked once whether the answer has come. After a
+  Stop or a failure it is not: there the last word may be one he called off. His words are those of the person the wait was
+  written for, in that very room. A wait written anew after
+  his words is a word of its own, and is not asked about.
 - **A circle** is told to everybody in it, and only where it is certain: a matter waits for another one if its Session wrote
   a wait of the same name. **A Session that is put away** takes its matters with it, and whoever waited is told.
 - What the system has to tell stands in `matter_news` from the transaction that found it until the one that queues the
@@ -86,7 +111,7 @@ time in it is the half hour a maker rests before he is asked.
 - Words that his next message overtook, before the Turn ended, do not come back: no text is held back for that check.
 - A process that dies between the line and its answer ends the Turn there: those words stay lost.
 - A matter that its Session never ends is asked about once. After that whoever waits for it goes on waiting.
-- Claude Code, Codex, OpenCode and Antigravity write no slip yet: nobody can wait for a matter of theirs by name.
+- A program connected over ACP writes no slip: nobody can wait for a matter of its by name.
 - A letter is answered by the first matter it began whose end its sender is told of, also when others are still in hand.
 - Switched off again, what stands stays as it is, and what has ended is still told. Nobody is asked any more, and an answer the
   user gives in that time ends no wait.

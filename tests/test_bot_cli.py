@@ -56,14 +56,34 @@ def test_bot_commands_print_json_envelopes(home, monkeypatch, capsys):
     assert [bot["handle"] for bot in listed["bots"]] == ["main", "cso"]
     code, updated = _run(monkeypatch, capsys, "bot", "update", "cso", "--emoji", "🛡️", "--hue", "210")
     assert updated["bot"]["avatar"] == {"kind": "emoji", "emoji": "🛡️", "hue": 210}
+    code, updated = _run(monkeypatch, capsys, "bot", "update", "cso", "--voice", "xunanchuan_v3.1")
+    assert (code, updated["bot"]["voice"]) == (0, "xunanchuan_v3.1")
+    code, updated = _run(monkeypatch, capsys, "bot", "update", "cso", "--voice", "default")
+    assert (code, updated["bot"]["voice"]) == (0, "longanlingxin_v3.1")
     code, shown = _run(monkeypatch, capsys, "bot", "show", "main")
-    assert (code, shown["bot"]["session_id"]) == (0, "ses_main")
+    assert (code, shown["bot"]["session_id"], shown["bot"]["voice"]) == (0, "ses_main", "longanlingxin_v3.1")
     code, removed = _run(monkeypatch, capsys, "bot", "remove", "cso")
     assert (code, removed["kind"], removed["session_id"]) == (0, "bot_removed", "ses_cso")
     code, refused = _run(monkeypatch, capsys, "bot", "remove", "main")
     assert (code, refused["code"]) == (1, "bot_main_not_removable")
     code, again = _run(monkeypatch, capsys, "bot", "set", "cso", "--name", "CSO")
     assert (code, again["bot"]["session_id"]) == (0, "ses_cso")
+
+
+def test_a_bots_voice_is_changed_by_its_user_or_itself_as_its_model_is(home, monkeypatch, capsys):
+    from core.bots import BotService
+
+    with BotService() as service:
+        service.ensure_main_bot()
+        service.create_bot(display_name="CSO", handle="cso")
+    argv = ("bot", "update", "cso", "--voice", "xunanchuan_v3.1")
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_main")
+    code, refused = _run(monkeypatch, capsys, *argv)
+    assert (code, refused["code"]) == (1, "bot_model_is_users")
+    assert _run(monkeypatch, capsys, "bot", "show", "cso")[1]["bot"]["voice"] == "longanlingxin_v3.1"
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_cso")
+    code, updated = _run(monkeypatch, capsys, *argv)
+    assert (code, updated["bot"]["voice"]) == (0, "xunanchuan_v3.1")
 
 
 def test_bot_create_and_set_say_the_limit_to_the_agent_that_runs_them(home, monkeypatch, capsys):
@@ -317,7 +337,7 @@ def test_a_send_masks_unknown_and_unreachable_destinations(home, monkeypatch):
 def test_topic_cannot_fall_through_to_a_bot_or_enqueue(home, suffix):
     from core.bots import BotService
     from core.control_requests import new_request
-    from storage import topic_list_setting, workbench_sessions_service
+    from storage import workbench_sessions_service
     from vibe.internal_client import control_request_sync
 
     store = scheduled_tasks.TaskExecutionStore()
@@ -325,7 +345,6 @@ def test_topic_cannot_fall_through_to_a_bot_or_enqueue(home, suffix):
         bots.ensure_main_bot()
         bot = bots.create_bot(display_name='Research', handle='research')
     with store.sqlite_backend.engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         topic = workbench_sessions_service.create_partner_topic(
             conn, agent_id=bot.agent.id, title='Research', project_id=None, opened_from=None,
         )
@@ -340,7 +359,7 @@ def test_topic_cannot_fall_through_to_a_bot_or_enqueue(home, suffix):
 def test_who_writes_to_a_bot_is_told_that_a_topic_it_names_was_put_away(home):
     from core.bots import BotService
     from core.control_requests import new_request
-    from storage import topic_list_setting, workbench_sessions_service
+    from storage import workbench_sessions_service
     from vibe.authorization import instance_owner_context
     from vibe.internal_client import control_request_sync
 
@@ -349,7 +368,6 @@ def test_who_writes_to_a_bot_is_told_that_a_topic_it_names_was_put_away(home):
         bots.ensure_main_bot()
         bot = bots.create_bot(display_name='Research', handle='research')
     with store.sqlite_backend.engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         gone, here = (workbench_sessions_service.create_partner_topic(
             conn, agent_id=bot.agent.id, title='Drawing', project_id=None, opened_from=None) for _ in range(2))
         workbench_sessions_service.set_partner_topic_archived(conn, gone, True, authorization_context=instance_owner_context())

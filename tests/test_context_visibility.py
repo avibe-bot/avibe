@@ -45,6 +45,7 @@ async def test_return_then_dormant_floor_rollback(engine, monkeypatch):
             changes(stage, before, ledger(db))
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_earlier_record_turn_dispatch_and_raw_ledger_share_membership(engine, session, transcript, tmp_path):
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(label))] for label in ('kept', 'abandoned', 'new')])
 
@@ -155,6 +156,7 @@ async def test_tool_results_hydrate_only_visible_context_events(engine, session,
                 sql(engine, statement, allowed)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_kept_internal_turn_is_an_anchor_not_a_chat_bubble(engine, session, transcript, tmp_path):
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('kept answer'))], [Done(assistant('lost answer'))]])
 
@@ -203,12 +205,11 @@ async def test_display_mask_before_windows_limits_index_fallback_and_fork(engine
     saved = context_return.switch(engine, session, first, save_present=True)['saved_point_id']
     # The stored clock/preview can still point outside the returned history.
     # Neither list nor a live card may quote the abandoned branch in its line.
-    from storage import topic_list, topic_list_setting
+    from storage import topic_list
     from tests.test_topic_list import _event
     from vibe.authorization import instance_owner_context
 
     owner = instance_owner_context()
-    topic_list_setting.apply(engine, {'enabled': True})
     with engine.connect() as conn:
         card = messages.get_inbox_session(conn, session)
         assert card['preview_message_id'] == late and card['summary'] is None

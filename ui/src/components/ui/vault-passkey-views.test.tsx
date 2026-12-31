@@ -8,8 +8,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
+import type { VaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import { Dialog } from './dialog';
-import { VaultPasskeySettingsView, type VaultPasskeyRowNote } from './vault-passkey-views';
+import {
+  VaultPasskeyChangeIntroView,
+  VaultPasskeyChangeVerifyView,
+  VaultPasskeySettingsView,
+  type VaultPasskeyRowNote,
+} from './vault-passkey-views';
+import { VaultKeyNotice } from './vault-key-notice';
 
 function makeI18n(lng: 'en' | 'zh' = 'zh') {
   const inst = createInstance();
@@ -38,10 +45,13 @@ function renderSettings(
   keys: VaultPasskeyKeySummary[],
   lng: 'en' | 'zh' = 'zh',
   opts: {
+    twoPasskeysEnabled?: boolean;
     rowNote?: VaultPasskeyRowNote;
     highlightedKeyId?: string | null;
     passkeyOverrides?: Partial<VaultPasskeyStatus>;
     needsBrowserForAdd?: boolean;
+    passkeyHandoff?: VaultPasskeyHandoff | null;
+    prfFallback?: boolean;
     entryIssue?: 'address' | 'browser' | null;
     actionBusy?: boolean;
     unlocking?: boolean;
@@ -72,8 +82,10 @@ function renderSettings(
           rowNote={opts.rowNote ?? null}
           highlightedKeyId={opts.highlightedKeyId ?? null}
           error={null}
-          twoPasskeysEnabled
+          twoPasskeysEnabled={opts.twoPasskeysEnabled ?? true}
           needsBrowserForAdd={opts.needsBrowserForAdd}
+          passkeyHandoff={opts.passkeyHandoff}
+          prfFallback={opts.prfFallback}
           entryIssue={opts.entryIssue}
           actionBusy={opts.actionBusy}
           unlocking={opts.unlocking}
@@ -355,15 +367,110 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
     expect(changeBtn.querySelector('.animate-spin')).toBeNull();
     expect(addBtn.disabled).toBe(true);
     expect(addBtn.querySelector('.animate-spin')).toBeNull();
+    expect(unlockingView.queryByText(zh.vaults.settings.passkey.noteRevokeRollbackPendingStage1)).toBeNull();
     unlockingView.unmount();
 
-    // Hidden when needsBrowserForAdd or entryIssue is set.
+    // Stage 1 (twoPasskeysEnabled=false): uses Stage-1 copy without add/change promise in both EN and ZH,
+    // and hides the inline Open it now action.
+    const twoKeys = [
+      makeKey({ id: 'k1', provider_id: 'apple_passwords', created_at: day1Morning }),
+      makeKey({ id: 'k2', provider_id: '1password', created_at: day1Afternoon }),
+    ];
+    for (const [lng, dict] of [
+      ['en', en],
+      ['zh', zh],
+    ] as const) {
+      const stage1Rollback = renderSettings(twoKeys, lng, {
+        twoPasskeysEnabled: false,
+        passkeyOverrides: { revoke_rollback_pending: true, can_add: false, can_change: false },
+        onUnlockNow,
+      });
+      expect(stage1Rollback.getByText(dict.vaults.settings.passkey.noteRevokeRollbackPendingStage1)).toBeTruthy();
+      expect(stage1Rollback.queryByText(dict.vaults.settings.passkey.noteRevokeRollbackPending)).toBeNull();
+      expect(stage1Rollback.queryByRole('button', { name: dict.vaults.settings.passkey.openNow })).toBeNull();
+      stage1Rollback.unmount();
+
+      const stage1Member = renderSettings([], lng, {
+        twoPasskeysEnabled: false,
+        passkeyOverrides: { is_owner: false, key_count: 2, can_add: false, can_change: false, can_reset: false },
+      });
+      expect(stage1Member.getByText(dict.vaults.settings.passkey.noteMemberStage1)).toBeTruthy();
+      expect(stage1Member.queryByText(dict.vaults.settings.passkey.noteMember)).toBeNull();
+      stage1Member.unmount();
+
+      const stage2Member = renderSettings([], lng, {
+        twoPasskeysEnabled: true,
+        passkeyOverrides: { is_owner: false, key_count: 2, can_add: false, can_change: false, can_reset: false },
+      });
+      expect(stage2Member.getByText(dict.vaults.settings.passkey.noteMember)).toBeTruthy();
+      expect(stage2Member.queryByText(dict.vaults.settings.passkey.noteMemberStage1)).toBeNull();
+      stage2Member.unmount();
+    }
+
+    // VaultKeyNotice drifted banner: Stage-1 (unset) omits change advice in EN & ZH; Stage-2 includes it.
+    try {
+      vi.unstubAllEnvs();
+      const enOff = render(
+        <I18nextProvider i18n={makeI18n('en')}>
+          <VaultKeyNotice state={{ kind: 'drifted', failed: twoKeys[0], other: twoKeys[1] }} onAction={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(
+        enOff.getByText(
+          '"Apple Passwords" gave a different key and may no longer open Protected. Try opening with 1Password.',
+        ),
+      ).toBeTruthy();
+      expect(enOff.queryByText(/and change it now/)).toBeNull();
+      enOff.unmount();
+
+      const zhOff = render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <VaultKeyNotice state={{ kind: 'drifted', failed: twoKeys[0], other: twoKeys[1] }} onAction={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(
+        zhOff.getByText(
+          '「苹果「密码」」给的钥匙变了，它可能已经打不开保护档。建议现在用 1Password 试开。',
+        ),
+      ).toBeTruthy();
+      expect(zhOff.queryByText(/并更换它/)).toBeNull();
+      zhOff.unmount();
+
+      vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+      const enOn = render(
+        <I18nextProvider i18n={makeI18n('en')}>
+          <VaultKeyNotice state={{ kind: 'drifted', failed: twoKeys[0], other: twoKeys[1] }} onAction={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(
+        enOn.getByText(
+          '"Apple Passwords" gave a different key and may no longer open Protected. Test with 1Password and change it now.',
+        ),
+      ).toBeTruthy();
+      enOn.unmount();
+
+      const zhOn = render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <VaultKeyNotice state={{ kind: 'drifted', failed: twoKeys[0], other: twoKeys[1] }} onAction={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(
+        zhOn.getByText(
+          '「苹果「密码」」给的钥匙变了，它可能已经打不开保护档。建议现在用 1Password 试开并更换它。',
+        ),
+      ).toBeTruthy();
+      zhOn.unmount();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    // Visible in browser-handoff mode (calls browser handoff via onUnlockNow), hidden only when blockedByEntry.
     const browserView = renderSettings(keys, 'zh', {
       passkeyOverrides: { revoke_rollback_pending: true },
       needsBrowserForAdd: true,
       onUnlockNow,
     });
-    expect(browserView.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+    expect(browserView.getByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeTruthy();
     browserView.unmount();
 
     const blockedView = renderSettings(keys, 'zh', {
@@ -372,5 +479,138 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
       onUnlockNow,
     });
     expect(blockedView.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+  });
+
+  it('always labels the Add button addSecond (never addInBrowser) and shows the fallback note when passkeyHandoff is fallback', () => {
+    const keys = [makeKey({ id: 'vaf_1', provider_id: 'apple_passwords' })];
+
+    // Even when needsBrowserForAdd is true (desktop handoff), the button label stays addSecond and no failure note shows.
+    const desktopView = renderSettings(keys, 'zh', {
+      needsBrowserForAdd: true,
+      passkeyHandoff: 'desktop',
+    });
+    expect(desktopView.getByRole('button', { name: zh.vaults.settings.passkey.addSecond })).toBeTruthy();
+    expect(desktopView.queryByText(zh.vaults.settings.passkey.changeDialog.browserNote)).toBeNull();
+    expect(desktopView.queryByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeNull();
+    desktopView.unmount();
+
+    // After an in-app failure (fallback), shows browserFallbackNote; with prfFallback, shows browserPrfFallbackNote.
+    const fallbackView = renderSettings(keys, 'zh', {
+      needsBrowserForAdd: true,
+      passkeyHandoff: 'fallback',
+      prfFallback: false,
+    });
+    expect(fallbackView.getByRole('button', { name: zh.vaults.settings.passkey.addSecond })).toBeTruthy();
+    expect(fallbackView.getByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeTruthy();
+    fallbackView.unmount();
+
+    const prfFallbackView = renderSettings(keys, 'zh', {
+      needsBrowserForAdd: true,
+      passkeyHandoff: 'fallback',
+      prfFallback: true,
+    });
+    expect(prfFallbackView.getByText(zh.vaults.protectedUnlock.browserPrfFallbackNote)).toBeTruthy();
+  });
+
+  it('VaultPasskeyChangeIntroView splits desktop (browserNote) vs fallback (browserFallbackNote / browserPrfFallbackNote) copy', () => {
+    const i18n = makeI18n('zh');
+    const desktopIntro = render(
+      <I18nextProvider i18n={i18n}>
+        <Dialog open onOpenChange={() => {}}>
+          <VaultPasskeyChangeIntroView
+            protectedCount={2}
+            busy={false}
+            error={null}
+            browserHandoff
+            passkeyHandoff="desktop"
+            onOpenInBrowser={() => {}}
+            onCancel={() => {}}
+            onStart={() => {}}
+          />
+        </Dialog>
+      </I18nextProvider>,
+    );
+    expect(desktopIntro.getByText(zh.vaults.settings.passkey.changeDialog.browserNote)).toBeTruthy();
+    expect(desktopIntro.queryByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeNull();
+    desktopIntro.unmount();
+
+    const fallbackIntro = render(
+      <I18nextProvider i18n={i18n}>
+        <Dialog open onOpenChange={() => {}}>
+          <VaultPasskeyChangeIntroView
+            protectedCount={2}
+            busy={false}
+            error={null}
+            browserHandoff
+            passkeyHandoff="fallback"
+            onOpenInBrowser={() => {}}
+            onCancel={() => {}}
+            onStart={() => {}}
+          />
+        </Dialog>
+      </I18nextProvider>,
+    );
+    expect(fallbackIntro.getByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeTruthy();
+    expect(fallbackIntro.queryByText(zh.vaults.settings.passkey.changeDialog.browserNote)).toBeNull();
+    fallbackIntro.unmount();
+
+    const prfIntro = render(
+      <I18nextProvider i18n={i18n}>
+        <Dialog open onOpenChange={() => {}}>
+          <VaultPasskeyChangeIntroView
+            protectedCount={2}
+            busy={false}
+            error={null}
+            browserHandoff
+            passkeyHandoff="fallback"
+            prfFallback
+            onOpenInBrowser={() => {}}
+            onCancel={() => {}}
+            onStart={() => {}}
+          />
+        </Dialog>
+      </I18nextProvider>,
+    );
+    expect(prfIntro.getByText(zh.vaults.protectedUnlock.browserPrfFallbackNote)).toBeTruthy();
+  });
+
+  it('VaultPasskeyChangeVerifyView adapts title to mode (add vs replace) and omits step when step={null}', () => {
+    const i18n = makeI18n('zh');
+    const addView = render(
+      <I18nextProvider i18n={i18n}>
+        <Dialog open onOpenChange={() => {}}>
+          <VaultPasskeyChangeVerifyView
+            mode="add"
+            step={null}
+            busy={false}
+            error={null}
+            onCancel={() => {}}
+            onVerify={() => {}}
+          />
+        </Dialog>
+      </I18nextProvider>,
+    );
+    expect(addView.getAllByText(zh.vaults.settings.passkey.addSecond).length).toBeGreaterThan(0);
+    expect(addView.queryByText(zh.vaults.settings.passkey.changeDialog.step2)).toBeNull();
+    expect(addView.getByText(zh.vaults.settings.passkey.changeDialog.verifyFactStillActiveAdd)).toBeTruthy();
+    expect(addView.queryByText(zh.vaults.settings.passkey.changeDialog.verifyFactStillActive)).toBeNull();
+    expect(addView.getByRole('button', { name: zh.vaults.settings.passkey.changeDialog.verifyAction })).toBeTruthy();
+    addView.unmount();
+
+    const legacyView = render(
+      <I18nextProvider i18n={i18n}>
+        <Dialog open onOpenChange={() => {}}>
+          <VaultPasskeyChangeVerifyView
+            busy={false}
+            error={null}
+            onCancel={() => {}}
+            onVerify={() => {}}
+          />
+        </Dialog>
+      </I18nextProvider>,
+    );
+    expect(legacyView.getAllByText(zh.vaults.settings.passkey.changeDialog.title).length).toBeGreaterThan(0);
+    expect(legacyView.getByText(zh.vaults.settings.passkey.changeDialog.step2)).toBeTruthy();
+    expect(legacyView.getByText(zh.vaults.settings.passkey.changeDialog.verifyFactStillActive)).toBeTruthy();
   });
 });

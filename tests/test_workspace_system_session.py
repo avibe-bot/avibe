@@ -355,14 +355,14 @@ def test_new_workspace_notice_burst_is_unread_and_one_open_clears_it(monkeypatch
         assert [(card["session_id"], card["unread_count"]) for card in feed] == list(expected.items())
         assert messages_service.get_inbox_session(conn, WORKSPACE_NOTICE_SESSION_ID)["unread_count"] == 3
         assert messages_service.total_unread(conn, platform="avibe") == 3
-        assert _badge_count_for_user_key(conn, user_key="local", contexts={}) == 3
+        assert _badge_count_for_user_key(conn, user_key="local", contexts={}, preferences={}) == 3
 
         # The read owner already clears every pending agent row, not just results.
         assert messages_service.mark_session_read(conn, WORKSPACE_NOTICE_SESSION_ID) == 4
         assert messages_service.unread_counts_by_session(conn, platform="avibe") == {}
         assert messages_service.list_inbox_sessions(conn, unread_only=True)["sessions"] == []
         assert messages_service.get_inbox_session(conn, WORKSPACE_NOTICE_SESSION_ID)["unread_count"] == 0
-        assert _badge_count_for_user_key(conn, user_key="local", contexts={}) == 0
+        assert _badge_count_for_user_key(conn, user_key="local", contexts={}, preferences={}) == 0
         assert messages_service.mark_session_read(conn, WORKSPACE_NOTICE_SESSION_ID) == 0
 
 

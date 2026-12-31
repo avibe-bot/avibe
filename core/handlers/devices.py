@@ -175,6 +175,8 @@ def require_ready_storage(ctx, command):
         if state.restart_helps:
             details = {'reason': 'low_space'} if state.wait_reason == 'low_space' else None
             raise MobileError('device_storage_waiting', 503, details=details)
+        if state.windows_unavailable():
+            raise MobileError('device_storage_waiting', 503, details={'reason': 'windows_unavailable'})
         raise MobileError('private_storage_unavailable', 503)
 
 

@@ -41,6 +41,7 @@ export type FakeFriendsAction =
   | 'answer'
   | 'remove'
   | 'block'
+  | 'report'
   | 'unblock'
   | 'letters'
   | 'quiet'
@@ -272,7 +273,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
   }
 
   /** As the server: there at once, whatever stood of that Avibe before, and nobody is asked. */
-  const takeIn = (address: string, confirmed: boolean, name: string | undefined, by: LetterFriend['added_by']): LetterFriend => {
+  const takeIn = (address: string, confirmed: boolean, name: string | undefined, by: LetterFriend['added_by'], remark?: string): LetterFriend => {
     const parsed = splitAddress(address);
     if (!parsed) throw makeError(422, { error: 'invalid_address' });
     const { avibe } = parsed;
@@ -295,7 +296,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     const called = name?.trim() || remembered?.name || null;
     const at = new Date(nowFn()).toISOString();
     const entry: LetterFriend = {
-      id: `fr_${seq++}`, avibe, address: whole, name: called, named: called !== null, remark: remembered?.remark ?? null, since: at, key_since: beside?.key_since ?? at,
+      id: `fr_${seq++}`, avibe, address: whole, name: called, named: called !== null, remark: remark?.trim() || remembered?.remark || null, since: at, key_since: beside?.key_since ?? at,
       added_by: by, state: 'friend', key_changed: null, same_owner: sameOwnerByAvibe.has(avibe) ? (sameOwnerByAvibe.get(avibe) ?? null) : false, same_owner_claim: false,
       with: [], last: null,
     };
@@ -322,7 +323,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       const normalized = `${parsed.name}@${parsed.avibe}`;
       if (parsed.avibe === selfAvibe) return { result: 'self' };
       const existingFriend = state.friends.find((f) => f.address === normalized);
-      if (existingFriend) {
+      if (existingFriend && existingFriend.state !== 'stopped') {
         return { result: 'known', kind: 'friend', id: existingFriend.id, name: existingFriend.name };
       }
       const existingBlocked = state.blocked.find((b) => b.address === normalized || b.avibe === parsed.avibe);
@@ -339,12 +340,15 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       const sameOwner = sameOwnerByAvibe.has(parsed.avibe) ? (sameOwnerByAvibe.get(parsed.avibe) ?? null) : false;
       return { result: 'found', avibe: parsed.avibe, same_owner: sameOwner };
     },
-    addFriend: async ({ address, name, confirmed = false }) => {
+    addFriend: async ({ address, name, remark, confirmed = false }) => {
       rt.checkRefusal('add', makeError);
       if (name !== undefined && (Array.from(name).length > FRIEND_NAME_MAX_LENGTH || hasControlChar(name))) {
         throw makeError(422, { error: 'invalid_request' });
       }
-      return takeIn(address, confirmed, name, { kind: 'owner', bot: null });
+      if (remark !== undefined && (Array.from(remark).length > FRIEND_REMARK_MAX_LENGTH || hasControlChar(remark))) {
+        throw makeError(422, { error: 'invalid_request' });
+      }
+      return takeIn(address, confirmed, name, { kind: 'owner', bot: null }, remark);
     },
     editFriend: async ({ id, name, remark, partner }): Promise<FriendsEditOutcome> => {
       rt.checkRefusal('edit', makeError);
@@ -486,6 +490,12 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       state.blocked = [blocked, ...state.blocked.filter((b) => b.id !== id)];
       rt.emitMutated();
     },
+    reportLetter: async (id) => {
+      rt.checkRefusal('report', makeError);
+      // A stranger's letter, also once its writer is blocked. He may report one twice.
+      const his = [...(state.strangerLetters ?? []), ...(state.quietLetters ?? []).filter((l) => l.senderId === `blocked-${l.address}`)];
+      if (!his.some((l) => l.id === id)) throw makeError(409, { error: 'changed' });
+    },
     unblockFriend: async (id) => {
       rt.checkRefusal('unblock', makeError);
       const entry = state.blocked.find((b) => b.id === id);
@@ -618,6 +628,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
         return rt.execute('add', () => client.addFriend({
           address: String(body.address ?? ''),
           ...(typeof body.name === 'string' ? { name: body.name } : {}),
+          ...(typeof body.remark === 'string' ? { remark: body.remark } : {}),
           ...(body.confirmed === true ? { confirmed: true } : {}),
         }));
       }
@@ -648,6 +659,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       }
       if (action === 'remove') return rt.execute('remove', async () => { await client.removeFriend(String(body.id ?? '')); return {}; });
       if (action === 'block') return rt.execute('block', async () => { await client.blockFriend(String(body.id ?? '')); return {}; });
+      if (action === 'report') return rt.execute('report', async () => { await client.reportLetter(String(body.id ?? '')); return { reported: true }; });
       if (action === 'unblock') return rt.execute('unblock', async () => { await client.unblockFriend(String(body.id ?? '')); return {}; });
     }
     return null;

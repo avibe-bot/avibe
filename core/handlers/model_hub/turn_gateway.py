@@ -1436,6 +1436,8 @@ class ModelHubTurnGateway:
                 # A pinned or single-use handback cannot retry normally. Keep
                 # its full patience instead of cutting a healthy slow answer.
                 execution.vibey_stream = VibeyStream(patient=bool(pin_source_id or execution.plain_thread_recovery))
+                origin = terminalizer.primary_origin
+                execution.vibey_stream.watch_first_byte(origin.source if origin else None)
                 if portable and execution.plain_thread_recovery and terminalizer.primary_origin:
                     execution.vibey_stream.last_source = terminalizer.primary_origin.source
             async with self._stream_kept_alive(request, execution, protocol=protocol, stream=stream):
@@ -1583,6 +1585,12 @@ class ModelHubTurnGateway:
         writes to the response.
         """
 
+        if execution.vibey_stream is not None:
+            try:
+                yield
+            finally:
+                execution.vibey_stream.stop_watching()
+            return
         if not stream or protocol != "anthropic" or request.match_info["backend"] == "vibey":
             yield
             return

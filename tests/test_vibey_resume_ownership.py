@@ -114,7 +114,7 @@ async def test_bot_thread_recovery_never_reexecutes_committed_tool(
 
     async def handle(wire):
         body = json.loads(wire.content)
-        if "[Nobody reads the final message." in str(body["messages"][-1]):  # Said to nobody, so it is asked once more: not counted.
+        if "nobody reads the final message." in str(body["messages"][-1]):  # Said to nobody, so it is asked once more: not counted.
             return httpx.Response(200, text=normal)
         sends.append(body)
         if len(sends) == 1:
@@ -184,6 +184,7 @@ async def test_bot_thread_recovery_never_reexecutes_committed_tool(
     assert len(context_replies) == (0 if replacement_status == 503 else 1)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_returned_steer_is_pinned_when_the_failed_request_auto_continues(
     engine, session, tmp_path, published, monkeypatch
 ):
@@ -213,6 +214,7 @@ async def test_returned_steer_is_pinned_when_the_failed_request_auto_continues(
     assert harness.controller.im_client.sent[-1] == "recovered"
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_repeated_retry_keeps_original_and_retry_steer_inputs_but_not_old_history(
     engine, session, tmp_path, published, monkeypatch
 ):

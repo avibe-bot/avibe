@@ -6,6 +6,9 @@ import json
 from .sentence import is_complete_sentence
 
 
+OPEN_SECONDS = 5  # Shared managed open/acquisition admission limit.
+
+
 TARGET_HINT = "Run vibe device voicebox target --bot <enabled-bot-handle>, then vibe device voicebox doctor. The Bot must use Vibey and have a model."
 TARGET_CODES = {"device_target_missing", "device_target_disabled", "device_target_not_bot",
                 "device_target_backend", "device_target_model", "device_target_invalid"}
@@ -19,8 +22,11 @@ class TargetUnavailable(ValueError):
 
 # Fixed failure codes the host may name; anything else stays host_voice_unavailable.
 HOST_CODES = {"device_voice_unavailable", "deadline_expired", "invalid_device_request", "local_device_only"}
-REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
-           "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed", "chat_interrupted"}
+VOICE_SERVICE_REASONS = {"voice_not_configured", "voice_quota_exhausted"}
+REASONS = VOICE_SERVICE_REASONS | {
+    "voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
+    "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed", "chat_interrupted",
+}
 
 
 def failure_detail(value: object) -> int | str | None:

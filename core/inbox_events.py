@@ -227,7 +227,12 @@ def publish_run_updated(**kwargs: Any) -> None:
     bus.publish(RUNS_UPDATED_EVENT, run_updated_payload(**kwargs))
 
 
-def publish_bots_changed(handle: str, *, order_only: bool = False) -> None:
+def publish_bots_changed(
+    handle: str,
+    *,
+    order_only: bool = False,
+    moved: dict[str, Any] | None = None,
+) -> None:
     """Refetch the Owner's Bot list after commit, regardless of the writer's process.
 
     Controller writes use its bus. Other writers reuse the internal events bridge,
@@ -235,10 +240,15 @@ def publish_bots_changed(handle: str, *, order_only: bool = False) -> None:
     echo suppression as Vault updates. No route or CLI command publishes again.
     ``order_only=True`` marks a recency or status-line update where the partner's
     route and profile did not change, so cached routes stay warm.
+    ``moved`` optionally carries a promoted/returned chat's topic-list move payload
+    so HTTP, CLI (``vibe bot remove``), and Controller callers update open topic lists
+    through the same single path.
     """
     payload: dict[str, Any] = {"handle": handle}
     if order_only:
         payload["order_only"] = True
+    if isinstance(moved, dict):
+        payload["moved"] = dict(moved)
     _publish_change(BOTS_CHANGED_EVENT, payload)
 
 
@@ -270,7 +280,11 @@ def _publish_change(topic: str, payload: dict) -> None:
             if is_valid_handle(handle):
                 broker.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
         else:
-            publish_bot_update(payload.get("handle"))
+            moved = payload.get("moved")
+            if isinstance(moved, dict):
+                publish_bot_update(payload.get("handle"), moved=moved)
+            else:
+                publish_bot_update(payload.get("handle"))
     else:
         broker.publish(topic, payload)
     try:
@@ -286,6 +300,23 @@ def _publish_change(topic: str, payload: dict) -> None:
 
 class WatchBookkeeping(dict):
     """Local-only hint. JSON bridges deliberately drop the subtype, not the event."""
+
+
+class RunUpdateHint(dict):
+    """Local-only run-event hint carrying exact wake needs without changing wire/SSE JSON."""
+
+    __slots__ = ("has_pending_callback", "has_owed_failure_notice")
+
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        *,
+        has_pending_callback: bool = True,
+        has_owed_failure_notice: bool = True,
+    ) -> None:
+        super().__init__(payload)
+        self.has_pending_callback = bool(has_pending_callback)
+        self.has_owed_failure_notice = bool(has_owed_failure_notice)
 
 
 def publish_definitions_updated(*, definition_type: str, bookkeeping: bool = False) -> None:

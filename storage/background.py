@@ -38,6 +38,7 @@ from config import paths
 from config.json_time import (
     json_dumps as _json_dumps,
     json_loads as _json_loads,
+    parse_iso_datetime,
     utc_now_iso as _utc_now_iso,
 )
 from config.platform_registry import PLATFORM_REGISTRY
@@ -373,7 +374,7 @@ def resolve_run_at(run_at: str, timezone_name: Optional[str]) -> datetime:
     """
 
     tz = ZoneInfo(timezone_name or "UTC")
-    instant = datetime.fromisoformat(run_at)
+    instant = parse_iso_datetime(run_at)
     return instant.replace(tzinfo=tz) if instant.tzinfo is None else instant.astimezone(tz)
 
 
@@ -2186,8 +2187,13 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         # Unknown or incomplete publications cannot prove equality.
         if baseline is None:
             return True
-        # An unknown writer may have changed just an unindexed field. Compare
-        # ordered resident rows exactly, stopping at the first difference.
+        # An unknown writer may have changed just an unindexed field. When the
+        # trigger-maintained ``definition_revisions`` counter is available and
+        # unchanged for ``kind``, no resident row changed and we skip the full
+        # scan in one 4 KiB page read; otherwise compare ordered resident rows
+        # exactly, stopping at the first difference.
+        from storage.background_definitions import ResidentRows, read_definition_revision
+
         stmt = self._definitions_query(kind, include_retired=False, columns=(run_definitions,)).order_by(
             run_definitions.c.created_at, run_definitions.c.id
         )
@@ -2196,14 +2202,33 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             # Even a receipt may belong to another mirror; compare the complete
             # ordered post-images, including disappearance and type changes.
             ident = run_definitions.c.keys().index("id")
-            baseline = [row for row in baseline if row[ident] in keys]
+            expected_rows = [row for row in baseline if row[ident] in keys]
             stmt = select(run_definitions).where(
                 run_definitions.c.id.in_(keys), literal_column("+run_definitions.definition_type") == kind,
                 run_definitions.c.deleted_at.is_(None), run_definitions.c.retired_at.is_(None),
             ).order_by(run_definitions.c.created_at, run_definitions.c.id)
+        else:
+            expected_rows = baseline
         try:
-            with track_read_op("definition_compare"), self.engine.connect() as conn, conn.execute(stmt) as result:
-                changed = any(result.fetchone() != row for row in baseline) or result.fetchone() is not None
+            with track_read_op("definition_compare"), self.engine.connect() as conn, _sqlite_read_snapshot(conn):
+                baseline_rev = baseline.revision if isinstance(baseline, ResidentRows) else None
+                current_rev: int | None = None
+                if keys is None and baseline_rev is not None:
+                    current_rev = read_definition_revision(conn, kind)
+                    if current_rev is not None and current_rev == baseline_rev:
+                        count_logical("definition_compare", compares=1, matches=1, mismatches=0)
+                        return False
+                with conn.execute(stmt) as result:
+                    changed = any(result.fetchone() != row for row in expected_rows) or result.fetchone() is not None
+                if not changed and keys is None and isinstance(baseline, ResidentRows):
+                    # Only a full resident comparison proves no sibling row changed
+                    # in this snapshot. Never advance the shared kind revision after
+                    # a partial key check, or an unseen external edit to another
+                    # key that entered before this snapshot would be masked (#7121).
+                    if current_rev is None:
+                        current_rev = read_definition_revision(conn, kind)
+                    if current_rev is not None:
+                        baseline.revision = current_rev
             count_logical("definition_compare", compares=1, matches=int(not changed), mismatches=int(changed))
             return changed
         except Exception:
@@ -2303,7 +2328,11 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
             raw_rows = list(conn.execute(stmt).mappings())
             if resident_rows is not None:
+                from storage.background_definitions import ResidentRows, read_definition_revision
+
                 resident_rows.extend(tuple(row.values()) for row in raw_rows)
+                if isinstance(resident_rows, ResidentRows):
+                    resident_rows.revision = read_definition_revision(conn, definition_type)
             if not raw_rows:
                 return []
             if not enrich:
@@ -5158,7 +5187,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         with run_update_event_transaction(self.engine) as conn:
             conn.execute(update(agent_runs).where(
                 agent_runs.c.status.in_(_status_query_values("queued") + _status_query_values("running")),
-                agent_runs.c.callback_session_id != "", agent_runs.c.callback_status.is_(None),
+                # ``+``: by the few that are live. Else SQLite takes the index of `callback_status` and reads every Run that never had one.
+                agent_runs.c.callback_session_id != "", literal_column("+agent_runs.callback_status").is_(None),
             ).values(callback_status="pending"))
 
     def mark_callback_pending(

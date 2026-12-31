@@ -1,6 +1,9 @@
 // 「邮件」 by threads (`GET /api/mail/threads`): one row is one matter, and an open one brings its letters whole. Code-only: zero copy.
 import {
+  FILES_END_KEYS,
   SEND_STATE_KEYS,
+  type FilesEnd,
+  type FilesUp,
   type MailBox,
   type MailLetter,
   type MailParty,
@@ -56,11 +59,22 @@ const ASKS_WHY = ['stranger', 'automatic', 'complained'] as const;
 /** A state of a version this one does not know is said to be unknown, never as gone out. */
 const sendState = (raw: unknown): SendState => (typeof raw === 'string' && Object.hasOwn(SEND_STATE_KEYS, raw) ? (raw as SendState) : 'uncertain');
 
+/** How far the files of a letter of ours are. Only one reason to rest is told by its name: every other one passes by itself. */
+function filesUp(raw: unknown): FilesUp | null {
+  if (!isRecord(raw)) return null;
+  const { why } = raw, ended = raw.ended === true;
+  const end = typeof why === 'string' && Object.hasOwn(FILES_END_KEYS, why) ? (why as FilesEnd) : null;
+  return {
+    gone: wholeNonNegInt(raw.gone) ?? 0, size: wholeNonNegInt(raw.size) ?? 0, why: ended ? end : !why ? null : why === 'no_such_file' ? why : 'passes',
+    name: nonEmptyStr(raw.name), until: nonEmptyStr(raw.until), ...(ended ? { ended } : {}),
+  };
+}
+
 /** How far a letter of ours is: to an ordinary address in words of its own, to an Avibe as on its card. */
-function sent(raw: Record<string, unknown>): Pick<MailLetter, 'state' | 'delivery'> {
+function sent(raw: Record<string, unknown>): Pick<MailLetter, 'state' | 'delivery' | 'up'> {
   if (raw.mine !== true) return {};
   const told = raw.delivery;
-  return isRecord(told) ? { delivery: exchangedLetterState(told.state, told.reason, told.uncertain === true) } : { state: sendState(raw.state) };
+  return isRecord(told) ? { delivery: exchangedLetterState(told.state, told.reason, told.uncertain === true), up: filesUp(raw.up) } : { state: sendState(raw.state) };
 }
 
 function parseParty(raw: unknown): MailParty | null {
@@ -101,7 +115,10 @@ function parseLetter(raw: unknown): MailLetter | null {
     ...(why ? { asksWhy: why, first: raw.first === true, digest: nullableStr(raw.digest) } : {}),
     ...(isRecord(raw.lookalike) && like ? { lookalike: { address: like, name: nonEmptyStr(raw.lookalike.name) ?? like } } : {}),
     ...(raw.mine ? { from: nonEmptyStr(raw.from), fromName: nonEmptyStr(raw.fromName), subject: nonEmptyStr(raw.subject), otherSubject: raw.otherSubject === true } : {}),
-    id, who, at: strOrEmpty(raw.at), mine: raw.mine, text: strOrEmpty(raw.text), files, later, laterUntil, left: missing, moreLeft: moreMissing, cut,
+    id, who, at: strOrEmpty(raw.at), mine: raw.mine, text: strOrEmpty(raw.text),
+    ...(typeof raw.preview === 'string' ? { preview: raw.preview } : {}),
+    ...(typeof raw.html === 'string' ? { html: raw.html } : {}),
+    files, later, laterUntil, left: missing, moreLeft: moreMissing, cut,
     replyTo: nullableStr(raw.replyTo), ...sent(raw),
   };
 }

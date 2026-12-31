@@ -123,6 +123,7 @@ def test_workspace_notice_realtime_api_and_push_badges_agree(isolated_state, mon
     old predicate publishes zero-unread cards and misses the notices in /inbox.
     """
     from core.message_mirror import persist_agent_message
+    from core.notification_preferences import get_notification_preferences
     from core.web_push_notifications import _badge_count_for_user_key
     from modules.im import MessageContext
     from storage import messages_service
@@ -165,8 +166,9 @@ def test_workspace_notice_realtime_api_and_push_badges_agree(isolated_state, mon
     payload = client.get("/api/inbox?platform=avibe&unread=true", base_url="http://127.0.0.1:5123").get_json()
     assert payload["unread_by_session"] == {"ordinary": 1, WORKSPACE_NOTICE_SESSION_ID: 3}
     assert payload["unread_total"] == payload["badge_total"] == 4
+    preferences = get_notification_preferences("local")
     with engine.connect() as conn:
-        assert _badge_count_for_user_key(conn, user_key="local", contexts={}) == 4
+        assert _badge_count_for_user_key(conn, user_key="local", contexts={}, preferences=preferences) == 4
     response = client.post(
         f"/api/sessions/{WORKSPACE_NOTICE_SESSION_ID}/mark-read", json={},
         base_url="http://127.0.0.1:5123", headers=csrf_headers(client, "http://127.0.0.1:5123"),
@@ -178,7 +180,7 @@ def test_workspace_notice_realtime_api_and_push_badges_agree(isolated_state, mon
     assert event["unread_by_session"] == {"ordinary": 1}
     assert event["badge_total"] == 1
     with engine.connect() as conn:
-        assert _badge_count_for_user_key(conn, user_key="local", contexts={}) == 1
+        assert _badge_count_for_user_key(conn, user_key="local", contexts={}, preferences=preferences) == 1
 
     # A stranger's first letter stands in the Inbox beside the conversations: one more in each of these numbers, by the switch of its push.
     from core.notification_preferences import set_notification_preferences
@@ -192,15 +194,16 @@ def test_workspace_notice_realtime_api_and_push_badges_agree(isolated_state, mon
         seen = client.post("/api/sessions/ordinary/mark-read", json=dict(mark_read=False), base_url="http://127.0.0.1:5123", headers=csrf_headers(client, "http://127.0.0.1:5123")).get_json()
         told = json.loads(ui_server._workbench_event_payload_for_context(None, "inbox.unread.changed", json.dumps(dict(type="inbox.unread.changed", data=dict(session_id="ordinary")))))
         assert (seen["badge_total"], told["data"]["badge_total"]) == (total, total)
+        preferences = get_notification_preferences("local")
         with engine.connect() as conn:
-            assert _badge_count_for_user_key(conn, user_key="local", contexts={}) == total
+            assert _badge_count_for_user_key(conn, user_key="local", contexts={}, preferences=preferences) == total
 
 
 def test_partner_topic_category_by_session_parity(isolated_state, monkeypatch):
     """Partner topics carry server-declared ``category_by_session`` = 'bot' across API and SSE."""
     from core.bots import BotService
     from core.notification_preferences import set_notification_preferences
-    from storage import messages_service, topic_list_setting
+    from storage import messages_service
     from storage.db import create_sqlite_engine
     from storage.models import agent_sessions
     from storage.projects_service import create_project
@@ -215,7 +218,6 @@ def test_partner_topic_category_by_session_parity(isolated_state, monkeypatch):
 
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         project_dir = isolated_state / "project"
         project_dir.mkdir()
         project = create_project(conn, str(project_dir), display_name="Project")

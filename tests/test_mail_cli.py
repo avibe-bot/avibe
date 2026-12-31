@@ -318,7 +318,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
         ),
         Outcome.UNVERIFIED_SENDER: (
             "Not delivered: the Avibe of bob@other could not confirm that the letter comes from this one. "
-            "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
+            "That happens when mail was switched off here, or this computer was bound again or got a new mail key, "
             "after the letter was sent."
         ),
         Outcome.KEY_REPLACED: (
@@ -329,6 +329,13 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
             "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same."
         ),
         Outcome.MAILBOX_FULL: "Not sent: too many letters already wait for other.",
+        Outcome.FILES: "Not sent yet: its files go to avibe.bot first. Then the letter goes by itself.",
+        Outcome.FILES_MISSING: "Not sent: avibe.bot did not have all of its files when it was to go. Send it again with its files.",
+        Outcome.FILES_FULL: "Not sent: too many files already wait for other. Send it again without its files, or later.",
+        Outcome.FILE_CHANGED: "Not sent: one of its files was changed before it had gone up. Send it again with its files.",
+        Outcome.TAKES_NO_FILES: "Not sent: its files could not go to other: it may not be updated yet, or files are switched off there or at avibe.bot. Send it again without them, or later.",
+        Outcome.NOT_UP: "Not sent: its files could not go up within seven days. Make sure that they are still where they were, then send it again with its files.",
+        Outcome.FILE_IS_OURS: "Not sent: one of its files is among Avibe's own data, which goes to nobody.",
         Outcome.RATE_LIMITED: (
             "Not sent: it would go as a stranger's letter, and avibe.bot takes no more of those for now from this Avibe to other. "
             "Write again later; each try counts."
@@ -339,7 +346,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
         ),
         Outcome.KEY_CHANGED: (
             "Not sent: other has a new key. "
-            "Your user has to remove it from the contacts and add it again; then write again."
+            "If your user has not taken it yet, they add the address again in Contacts. Then write again."
         ),
         Outcome.BLOCKED: "Not sent: your user has blocked other since its key changed.",
         Outcome.ASKS: "Not sent yet: your user sees it first and presses Send, or does not.",
@@ -349,7 +356,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
             "Not sent: the name it was written from is closed, or its receiver is no longer among your user's contacts. "
             "It is not sent again by itself."
         ),
-        Outcome.PAIRING_RESET: "Not sent: this Avibe was unpaired before the letter went out.",
+        Outcome.PAIRING_RESET: "Not sent: this computer was unbound, or bound again, before the letter went out.",
         Outcome.NOT_CONFIRMED: (
             "Not confirmed: the letter to bob@other may have been sent; avibe.bot's answer never came."
         ),
@@ -377,7 +384,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
     # Owner log addresses the owner directly; Bot sentences above stay in third person ("Your user...").
     owner_key = (
         "Not sent: other has a new key. "
-        "Remove it from the contacts and add it again; then the letter can be written again."
+        "If you have not taken it yet, add the address again in Contacts. Then the letter can be written again."
     )
     assert mail_cli.outcome_sentence("key_changed", "bob@other.avibe.email", owner=True) == owner_key
     assert mail_cli.outcome_sentence("held", "bob@other.avibe.email", owner=True) == owner_key
@@ -464,7 +471,7 @@ def test_unusual_characters_in_address_or_subject_cannot_break_a_line(capsys):
 
 def test_a_blocked_senders_letter_is_never_called_unread_in_owner_log(capsys):
     quiet = (
-        "You have blocked harbor; harbor is not told. "
+        "You have blocked mia@harbor, which is not told. "
         "This letter came without a notice and is deleted 30 days after it came."
     )
     letter = dict(
@@ -490,6 +497,14 @@ def test_a_blocked_senders_letter_is_never_called_unread_in_owner_log(capsys):
         out = capsys.readouterr().out
         assert (quiet in out) == bool(kept)
         assert out.split()[1] == state
+
+
+@pytest.mark.parametrize("quiet, says", [("virus", "a virus was found in it"), ("spam", "the mail service took it for spam"), ("advertising", "a model took it for advertising"), ("scam", "a model took it for a scam"), ("of tomorrow", "it was taken for junk")])
+def test_junk_is_never_called_blocked_in_owner_log(quiet, says):
+    payload = {"ok": True, "letters": [dict(route="incoming", from_addr="news@shop.example", quiet=quiet)]}
+    mail_cli.render_response(SimpleNamespace(mail_command="log", json=True), payload)
+    said = payload["letters"][0]["status"]
+    assert "blocked" not in said and f"in Junk and came without a notice: {says}" in said and said.endswith("deleted 30 days after it came.")
 
 
 def test_lost_connection_and_unknown_replies_for_owner_log_and_purge(monkeypatch, capsys):
@@ -627,7 +642,7 @@ def test_real_exchange_numbered_cli_reply_across_rename_key_change_and_reassigne
     rc, key_err = invoke("Two", "ses_bob", ["send", "alice@one/1"], stdin="after key rotation\n")
     assert rc == 1 and key_err == (
         "Not sent: one-renamed has a new key. "
-        "Your user has to remove it from the contacts and add it again; then write again.\n"
+        "If your user has not taken it yet, they add the address again in Contacts. Then write again.\n"
     )
     assert homes.relay.calls["send"] == calls_before
     assert invoke("Two", "ses_bob", ["outbox", "--all"]) == (0, before_outbox)

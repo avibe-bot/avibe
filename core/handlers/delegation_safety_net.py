@@ -22,6 +22,7 @@ from storage.models import session_delegations
 from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 from storage.session_delegations import (
     IDLE_NOTICE_ACTOR_PREFIX,
+    _ScanCache,
     candidate_query,
     dispatch_still_busy,
     eligible_pair,
@@ -49,10 +50,20 @@ class DelegationSafetyNet:
             return [], False
         with store.engine.connect() as conn:
             rows = list(conn.execute(candidate_query(limit=limit + 1, cursor=cursor, occupied=occupied)).mappings())
+            page = rows[:limit]
+            cache = _ScanCache()
+            sids_to_prefetch = [
+                sid
+                for row in page
+                if not dispatch_still_busy(row)
+                for sid in (row["sender_session_id"], row["recipient_session_id"])
+            ]
+            if sids_to_prefetch:
+                cache.prefetch_session_statuses(conn, sids_to_prefetch)
             items = []
-            for row in rows[:limit]:
+            for row in page:
                 observation = {column.name: row[column.name] for column in session_delegations.c}
-                pair = None if dispatch_still_busy(row) else eligible_pair(conn, observation)
+                pair = None if dispatch_still_busy(row) else eligible_pair(conn, observation, prefetched=row, cache=cache)
                 held = pair is None or not pair.get("unavailable") and self._may_still_answer(str(row["run_id"]))
                 items.append(RuntimeWorkItem(str(row["run_id"]), observation,
                                              rearm_after_process=False, cursor_only=held))

@@ -250,7 +250,7 @@ async def test_a_response_paused_past_the_bound_ends_interrupted_and_keeps_every
     assert sum(isinstance(event, (Done, ProviderError)) for event in events) == 1
 
 
-@pytest.mark.parametrize("refused", ["hosted", "signature"])
+@pytest.mark.parametrize("refused", ["hosted", "signature", "thinking_tail"])
 async def test_a_paused_response_the_session_cannot_send_back_as_served_ends_interrupted_without_a_continuation(
     refused,
 ):
@@ -261,13 +261,16 @@ async def test_a_paused_response_the_session_cannot_send_back_as_served_ends_int
 
     identity = "sha256:served"
     request = _request()
-    request = replace(
-        request,
-        endpoint=replace(request.endpoint, source_identity=identity, opaque_refused=frozenset({(identity, refused)})),
-    )
+    tail = refused == "thinking_tail"
+    if not tail:
+        request = replace(
+            request,
+            endpoint=replace(request.endpoint, source_identity=identity, opaque_refused=frozenset({(identity, refused)})),
+        )
 
     def answer(number: int) -> httpx.Response:
-        body = _response(_thinking(), _use(), stop_reason="pause_turn", input_tokens=100, output_tokens=10, searches=1)
+        blocks = (_use(), _thinking()) if tail else (_thinking(), _use())
+        body = _response(*blocks, stop_reason="pause_turn", input_tokens=100, output_tokens=10, searches=1)
         return httpx.Response(200, headers=_served(), text=body)
 
     sent, events = await _stream(answer, request)
@@ -275,7 +278,8 @@ async def test_a_paused_response_the_session_cannot_send_back_as_served_ends_int
     assert len(sent) == 1
     error = events[-1]
     assert isinstance(error, ProviderError) and error.kind == "interrupted" and error.message == PAUSE_ALTERED_MESSAGE
-    assert [type(block) for block in error.partial.content] == [ThinkingBlock, HostedToolBlock]
+    expected = [HostedToolBlock, ThinkingBlock] if tail else [ThinkingBlock, HostedToolBlock]
+    assert [type(block) for block in error.partial.content] == expected
     assert sum(isinstance(event, (Done, ProviderError)) for event in events) == 1
 
 

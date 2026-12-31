@@ -284,6 +284,23 @@ async def test_noncommand_reaches_partner_and_unbound_chat_stays_silent(room, te
 
 
 @pytest.mark.parametrize('platform', ['telegram'])
+async def test_bound_topic_stop_is_a_partner_control_even_when_idle(room):
+    idle = ["I'm not working on anything right now."]
+    assert await room.send('stop', thread=3) == idle
+    room.gate._run.assert_not_called()
+    room.interrupt.assert_not_awaited()
+    room.client.add_reaction.assert_not_awaited()
+
+    await start(room.gate)
+    assert await room.send('stop', thread=3) == idle  # Replay adds nothing and cannot stop the new Turn.
+    room.interrupt.assert_not_awaited()
+    assert await room.send('stop', thread=3, mid=43) == idle
+    room.interrupt.assert_awaited_once()
+    room.client.add_reaction.assert_awaited_once()
+    assert room.client.add_reaction.await_args.args[1:] == ('43', '⏹️')
+
+
+@pytest.mark.parametrize('platform', ['telegram'])
 async def test_bound_topic_stays_pinned_across_rebind(room, app, monkeypatch):
     topic = {**room.channel, 'scope': 'thread', 'thread_id': '3'}
     patch(topic, bot='main', enabled=True, routing={'bot_handle': 'main'})

@@ -64,8 +64,6 @@ _REFUSED = {
     "not_manager": "only the owner or a Member of this Avibe works with topics, and this Turn runs for somebody who is neither.",
     "not_partner": "only a Bot has topics.",
     "name_a_bot": "only a Bot has topics. Name one: vibe topic --bot HANDLE",
-    "topics_off": "topics are turned off in this Avibe.",
-    "topic_list_disabled": "topics are turned off in this Avibe.",
     "no_bot": "there is no Bot {handle} here.",
     "no_topic": "there is no topic {address}. `vibe topic` lists yours.",
     "app_room": "this is a room of a chat app, not a topic: {address}. `vibe topic` does not reach it.",
@@ -217,6 +215,8 @@ def _read(payload: dict, args: Any) -> str:
         blocks.append("Nothing was said here yet.")
     if payload["older"]:
         blocks.append(f"Older: vibe topic read {address}/{payload['older']}")
+    if payload.get("newer"):  # Who looks up to a number for his own answer takes the end for the end (2026-12-30).
+        blocks.append(f"{payload['newer']} newer: vibe topic read {address}")
     return "\n\n".join(blocks)
 
 

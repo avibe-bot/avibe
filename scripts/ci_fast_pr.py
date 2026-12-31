@@ -59,6 +59,7 @@ UI_PYTHON_CONTRACT_FILES = frozenset({
     'ui/src/lib/apiClient/domains/settingsApi.ts',
     'ui/src/lib/apiClient/types/botsAgents.ts',
     'ui/src/lib/bootSession.ts',
+    'ui/src/lib/botVoices.ts',
     'ui/src/lib/effortOptions.ts',
     'ui/src/lib/localStore/index.ts',
     'ui/src/lib/platforms.ts',
@@ -587,6 +588,9 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if not WINDOWS_MAIL_CUSTODY_PATHS.isdisjoint(paths):
         groups = groups | {'windows-mail-custody'}
         extra_jobs = extra_jobs | {'windows-control-ipc'}
+    if 'core/macos_desktop_wake.py' in paths or 'tests/test_macos_desktop_wake.py' in paths:
+        groups = groups | {'macos-desktop-wake'}
+        extra_jobs = extra_jobs | {'macos-native-checks', 'model-hub-lifecycle-native'}
     linux_jobs = linux_jobs_for_scope(scope, paths, extra_jobs)
     return groups, linux_jobs | extra_jobs
 

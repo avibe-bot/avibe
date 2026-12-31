@@ -28,6 +28,13 @@ def _use_avibe_references() -> list[Path]:
     return [directory / target for target in targets]
 
 
+def _agent_prompt_audit_references() -> list[Path]:
+    directory = ROOT / "skills/agent-prompt-audit"
+    targets = re.findall(r"\]\((references/[^)]+\.md)\)", (directory / "SKILL.md").read_text())
+    assert targets, "the agent-prompt-audit Skill entry must route to its references"
+    return [directory / target for target in targets]
+
+
 def _embedded_cli_examples(body: str) -> list[str]:
     """Every embedded `vibe task/watch` example that carries at least one flag.
 
@@ -284,11 +291,17 @@ def test_agent_prompt_audit_examples_parse_against_the_real_cli() -> None:
     fails here instead of in an audit run.
     """
 
-    body = _read("skills/agent-prompt-audit/SKILL.md")
+    paths = [ROOT / "skills/agent-prompt-audit/SKILL.md", *_agent_prompt_audit_references()]
+    body = "\n".join(path.read_text(encoding="utf-8") for path in paths)
     examples = sorted(
         {example for example in re.findall(r"`(vibe [^`]+)`", body) if "--" in example or "<" in example}
     )
     assert examples, "no embedded vibe examples found — did the regex drift?"
+    assert any("vibe task show" in ex for ex in examples), "reference CLI examples must remain parser-covered"
+    assert any("vibe watch show" in ex for ex in examples), "reference CLI examples must remain parser-covered"
+    assert any("vibe runs list --global --definition-id" in ex for ex in examples), (
+        "reference CLI examples must remain parser-covered"
+    )
 
     parser = cli.build_parser()
     for example in examples:
@@ -317,6 +330,7 @@ def test_guidance_teaches_letters_that_ask_and_not_results_carried_back() -> Non
         ROOT / "skills/use-avibe-harness/SKILL.md",
         ROOT / "skills/agent-prompt-audit/SKILL.md",
         *_use_avibe_references(),
+        *_agent_prompt_audit_references(),
         *(ROOT / "docs" / name for name in ("CLI.md", "CLI_ZH.md", "COMMANDS.md", "COMMANDS_ZH.md")),
     ]
     for path in paths:

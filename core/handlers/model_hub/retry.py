@@ -30,6 +30,10 @@ RECOVERY_WINDOW_SECONDS = 120.0
 # window's last second is one the window does not admit.
 RECOVERY_ADMISSION_MARGIN_SECONDS = 1.0
 RECOVERY_EXHAUSTED_CODE = "model_hub_recovery_exhausted"
+# What a request waits for on a new machine whose engine is still being fetched, and how often it tries itself.
+ENGINE_MISSING = "engine_missing"
+ENGINE_MISSING_RETRY_SECONDS = 30.0
+ENGINE_SOON_SECONDS = 3.0  # An engine that is here has started by then, and nothing needs saying.
 RECOVERY_EXHAUSTED_MESSAGE = "Automatic recovery has ended. Try again or choose another model."
 RETRY_DELAYS = {
     "network": (1, 2, 4, 8, 16, 30),
@@ -213,6 +217,9 @@ class RecoveryRequest:
     # Removed on admission, not when a candidate is merely inspected.
     owed_hops: set[tuple[str, str]] = field(default_factory=set)
     non_retryable_failure: bool = False
+    # Hops whose Source does not serve the model. Not asked again for this request, and no reason to
+    # give up on a hop that only stumbled.
+    unoffered_hops: set[tuple[str, str]] = field(default_factory=set)
     # Carried across walks so a later blocked walk still names what failed.
     last_upstream_failure: TurnUpstreamFailure | None = None
     quota: QuotaNotice | None = None

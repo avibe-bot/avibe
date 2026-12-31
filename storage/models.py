@@ -477,6 +477,8 @@ mail_letters = Table(
     Column("stranger", String),
     # Ordinary mail only: what is proven about its sender, his name for himself, and its files (JSON).
     Column("outside", Text),
+    # A letter from another Avibe that came with files (JSON): `core.mail_enclosed.facts`. Null: the end of its text is text.
+    Column("enclosed", Text),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
@@ -1406,6 +1408,14 @@ message_search_words_state = Table(
     Column("id", Integer, primary_key=True, nullable=False),
     Column("cursor", Text, nullable=True),
     Column("ready", Integer, nullable=False, server_default="0"),
+)
+
+# Per-type monotonic counter kept by SQLite triggers on ``run_definitions`` so
+# definition mirrors skip full resident scans on unrelated external commits.
+definition_revisions = Table(
+    "definition_revisions", metadata,
+    Column("definition_type", Text, primary_key=True, nullable=False),
+    Column("revision", Integer, nullable=False, server_default="0"),
 )
 
 messages = Table(

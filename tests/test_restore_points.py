@@ -285,6 +285,50 @@ async def test_refusal_recovery_survives_a_cold_same_turn_resume(engine, session
         assert "my question" not in repr(context_view(rows).messages)
 
 
+@pytest.mark.parametrize("tool", [False, True])
+async def test_cold_resume_of_signed_refusal_needs_no_new_input(engine, session, tmp_path, tool):
+    """The old persisted recovery decision alone must suffice; do not rerun a terminal Turn."""
+    from core.agent_core.ai.anthropic import AnthropicAdapter
+    from core.agent_core.ai.provider import Done, ProviderError
+    from tests.agent_core.ai.test_hosted_pause_turn import _response, _text
+    from tests.agent_core.fakes import input_row
+
+    def agent(provider):
+        return Agent(session_id=session, models=FakeModelRouter(provider), tools=(FakeTool(),), hooks=(),
+                     store=SQLiteTranscriptStore(engine), jobs=FakeJobHost(), cwd=str(tmp_path))
+
+    question = input_row(_input(engine, session, "original"), "original")
+    refused = [Done(replace(assistant("", stop_reason="refusal"), content=(ThinkingBlock("", "signed"),)))]
+    prefix = [[Done(assistant("", calls=[ToolCallBlock("a", "echo")]))]] if tool else []
+    old = ScriptedProvider([*prefix, refused, refused, [ProviderError("server", "shutdown", False)]])
+    before = [e async for e in agent(old).run(question, turn_id="pending")]
+    assert before[-1].reason == "error" and len(old.requests) == len(prefix) + 3
+    assert old.requests[-3].messages == old.requests[-2].messages
+    engine.dispose()
+    sent = []
+
+    def handle(request):
+        sent.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, text=_response(_text("back"), stop_reason="end_turn", input_tokens=10, output_tokens=1))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        cold = agent(AnthropicAdapter(client))
+        after = [e async for e in cold.resume(question, turn_id="pending")]
+    assert after[-1].reason == "completed"
+    (messages_sent,) = sent
+    assert messages_sent[-1]["role"] == "user" and "left out" in repr(messages_sent[-1])
+    if tool:
+        user, call, result = messages_sent
+        assert "original" in repr(user)
+        assert call["content"][0]["id"] == result["content"][0]["tool_use_id"] == "a"
+        assert "tool result" not in repr(result)
+    else:
+        assert len(messages_sent) == 1 and "original" not in repr(messages_sent)
+    original, *_, refusal, reply = (await SQLiteTranscriptStore(engine).load_for_run(session)).entries
+    assert original.message == question.message and refusal.message.content == (ThinkingBlock("", "signed"),)
+    assert reply.message.content == (text("back"),)
+
+
 async def test_legacy_hosted_omission_preserves_signed_successor_wire(engine, session):
     from core.agent_core.ai.preview import preview_wire_request
     from core.agent_core.ai.provider import ModelEndpoint, ModelRequest

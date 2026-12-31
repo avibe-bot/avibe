@@ -24,7 +24,7 @@ import { NoticeFoldBar } from './NoticeFoldBar';
 import { findFoldedNoticeId, groupNoticeRuns, stableNoticeGroupKeys } from '../../lib/noticeGroups';
 import { prefersReducedMotion } from '../../lib/motion';
 import { timestampOrderTimeMs, transcriptOrderTimeMs } from '../../lib/transcriptOrder';
-import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, type ScrollAnchor } from '../../lib/transcriptScrollAnchor';
+import { anchorForTouched, messageTop, pickScrollAnchor, resolveScrollAnchor, topInContent, type ScrollAnchor } from '../../lib/transcriptScrollAnchor';
 import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
@@ -95,6 +95,8 @@ const OLDER_AT_TOP_PX = 120;
 const SETTLE_QUIET_MS = 150;
 const SETTLE_QUIET_NO_SCROLLEND_MS = 400;
 const SETTLE_SCROLLEND_LOST_MS = 1500;
+// The longest a chat's first window waits for the reader to come to rest.
+const READER_REST_MAX_MS = 10_000;
 // A write that held the reader's place, put back by the platform within this
 // long (iOS finishing a scroll animation of its own: measured 80 ms after the
 // write), is made once more.
@@ -256,10 +258,17 @@ interface TranscriptProps {
   // tail. Lifted so the retained-window trim (ChatPage.appendMessage) can tell
   // when dropping the oldest rows is safe (reader pinned to the bottom).
   followingTailRef: React.MutableRefObject<boolean>;
-  // Rows the reader sent that the server has not answered yet (usePendingSends):
-  // drawn as sending. ``sentRowFollow`` changes on each send, and brings the
+  /** Set here while mounted: settles once the reader's finger, and the movement it gave the page, are at rest;
+   *  at once when they are not moving it. */
+  readerRestRef?: React.MutableRefObject<(() => Promise<void>) | null>;
+  // Rows the reader sent that are no Message yet (usePendingSends).
+  // ``sentRowFollow`` changes on each send, and brings the
   // bottom of the transcript, where the sent row is, into view.
   pendingIds?: ReadonlySet<string>;
+  /** Those of them the server has not answered yet, drawn as sending. */
+  sendingIds?: ReadonlySet<string>;
+  /** Since when a message of his that waits outside the transcript has the eyes. */
+  seenLater?: string | null;
   sentRowFollow?: number;
   // Whether a message came in live (the stream delivered it, or the reader sent
   // it here): only such rows enter with motion (lib/transcriptMotion). Without
@@ -373,7 +382,10 @@ export const Transcript = memo(function Transcript({
   readOnly,
   showHarnessMessages = true,
   followingTailRef,
+  readerRestRef,
   pendingIds = NO_PENDING_ROWS,
+  sendingIds = NO_PENDING_ROWS,
+  seenLater = null,
   sentRowFollow = 0,
   isLiveMessage = EVERY_ROW_LIVE,
   onGoToMessage,
@@ -401,7 +413,8 @@ export const Transcript = memo(function Transcript({
   const reviseLatestEnabled = useReviseLatestEnabled();
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
-  const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
+  const botsState = useBots();
+  const { botForSession, botForHandle, displayName: botDisplayName } = botsState;
   // Who answers here: the Bot whose main chat this is, or whose topic.
   const conversationBot = session.visibility === 'topic' ? botForHandle(session.partner) : botForSession(session.id);
   const todoPlace = useMemo<TodoChatPlace>(() => ({
@@ -752,9 +765,12 @@ export const Transcript = memo(function Transcript({
   const showThinking = working && (!lastIsAgentTerminal || recovery.active) && !liveActive;
   const quoteJump = useQuoteJump({ sessionId: session.id, goTo: onGoToMessage, jumpTarget, scrollRef });
   const { forget: forgetWayBack } = quoteJump;
-  // The eyes on the last message that went out to the model, and their way into the face that answers it.
+  // The eyes on his last message that the instance has, and their way into the face that answers it.
+  // In a topic nothing here tells of the partner's work, for it stands in its main chat; the dot on its avatar does. Read in
+  // topics alone: every partner's start and end draws anew whoever reads it.
+  const atWork = working || (session.visibility === 'topic' && botsState.statusBySession[conversationBot?.session_id ?? ''] === 'running');
   const seenSign = useSeenSign({
-    sessionId: session.id, messages, toTheEnd: !needsLatestReload, working: showThinking, isLive: isLiveMessage, columnRef: contentRef,
+    sessionId: session.id, messages, toTheEnd: !needsLatestReload, known: Boolean(unreadHydrated), later: seenLater, working: showThinking, atWork, isLive: isLiveMessage, columnRef: contentRef,
   });
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next
@@ -1077,11 +1093,12 @@ export const Transcript = memo(function Transcript({
           }
           harnessOpen={openRowIds.has(message.id)}
           onHarnessOpenChange={setHarnessRowOpen}
-          pending={pendingIds.has(message.id)}
+          pending={sendingIds.has(message.id)}
           quoteShown={quotesShown.has(message.id)}
           onOpenQuote={quoteJump.open}
           onReact={react}
           seen={message.id !== seenSign.id ? undefined : seenSign.live ? 'live' : 'still'}
+          seenAtWork={message.id === seenSign.id && atWork}
           enterClassName={rowHandover}
           onDepart={motion.depart}
           offloadedHeight={rowOffloadedHeight}
@@ -1168,6 +1185,18 @@ export const Transcript = memo(function Transcript({
     settleWaitersRef.current.add(finish);
     check();
   }), [isAtRest]);
+  // For what the page itself puts in above the reader (a chat's first window). It costs time only: a finger
+  // that never lifts, or whose lifting was never told, does not keep it away.
+  useLayoutEffect(() => {
+    if (!readerRestRef) return undefined;
+    const atRest = () => (personDriving()
+      ? Promise.race([whenSettled(), new Promise<void>((resolve) => { window.setTimeout(resolve, READER_REST_MAX_MS); })])
+      : Promise.resolve());
+    readerRestRef.current = atRest;
+    return () => {
+      if (readerRestRef.current === atRest) readerRestRef.current = null;
+    };
+  }, [personDriving, readerRestRef, whenSettled]);
   // The platform is carrying the reader: hold the chips as drawn until rest (see above).
   const carryReader = useCallback(() => {
     // Activity off: no chips will ever come, so nothing is tracked, held or re-rendered on the scroll path.
@@ -1273,6 +1302,8 @@ export const Transcript = memo(function Transcript({
       el.scrollTop += delta;
       noteOpenWrite('anchor-hold', el, before, el.scrollTop);
       const applied = el.scrollTop - before;
+      // An anchor inside a message can move while its message's top stands, so the message's place is read anew.
+      const rowTop = messageTop(target, content);
       takebackRef.current = { from: before, to: el.scrollTop, at: performance.now() };
       lastWriteAtRef.current = takebackRef.current.at;
       pendingWriteScrollEndRef.current = true;
@@ -1291,7 +1322,7 @@ export const Transcript = memo(function Transcript({
           anchorRef.current = {
             ...target,
             top: currentTop,
-            rowTop: target.rowTop === undefined ? undefined : target.rowTop + delta,
+            rowTop: rowTop ?? (target.rowTop === undefined ? undefined : target.rowTop + delta),
           };
         } else {
           captureAnchor();
@@ -1300,7 +1331,7 @@ export const Transcript = memo(function Transcript({
         anchorRef.current = {
           ...target,
           top: target.top + applied,
-          rowTop: target.rowTop === undefined ? undefined : target.rowTop + applied,
+          rowTop: rowTop ?? (target.rowTop === undefined ? undefined : target.rowTop + applied),
         };
       }
     }
@@ -1443,6 +1474,9 @@ export const Transcript = memo(function Transcript({
   // down on the transcript can still be on the screen after one lifted
   // elsewhere, and a touch that ends outside it never reaches its handlers.
   useEffect(() => {
+    const lifted = (event: Event) => {
+      touchesRef.current = (event as TouchEvent).touches.length;
+    };
     const count = (event: TouchEvent) => {
       touchesRef.current = event.touches.length;
       // A touch starting or ending on the transcript is the reader's: what scrolls after it is
@@ -1451,6 +1485,8 @@ export const Transcript = memo(function Transcript({
       // A finger on the screen takes over from any rubber band, and from the
       // glide to the latest message.
       if (event.type === 'touchstart') {
+        // Where the finger lies can leave the page meanwhile, and its lifting is then told to that element alone.
+        for (const type of ['touchend', 'touchcancel'] as const) event.target?.addEventListener(type, lifted, { once: true, passive: true });
         if (!pinnedRef.current) carryReader();
         bottomBounceRef.current = false;
         lastInputAtRef.current = performance.now();
@@ -2063,6 +2099,8 @@ export const Transcript = memo(function Transcript({
       footer,
       readOnly,
       pendingIds,
+      sendingIds,
+      seenLater,
       recovery.active,
       recovery.label,
       sentRowFollow,
@@ -2214,6 +2252,7 @@ export const Transcript = memo(function Transcript({
         onPickFor={setPickEmojiFor}
         onQuote={!readOnly ? onQuoteMessage : undefined}
         onReact={react}
+        aloud={!readOnly}
         todoPlace={todoPlace}
       />
       <div

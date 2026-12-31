@@ -363,8 +363,13 @@ export type WorkbenchMessage = {
   passages?: PlacedPassage[];
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
-  /** When it went out to the model: on the last message of its chat that did, on no other. */
+  /** The eyes stand on it, the last message of his in its chat: since the instance has it, and from the moment it was
+   *  taken in, since then. What the partner says after that answers it. */
   seen_at?: string;
+  /** It has not been taken in yet: whatever the partner says meanwhile is about something else. */
+  seen_waits?: boolean;
+  /** A request to the model is known to have left with it. */
+  seen_read?: boolean;
   /** The Turn that took it in has ended. */
   seen_over?: boolean;
   /** Emojis put on it, in the order they came. */
@@ -410,7 +415,8 @@ export type WorkbenchMessage = {
   native_message_id: string | null;
   parent_native_message_id: string | null;
   // Server-owned read projection. Durable Message rows never carry this field.
-  projection?: 'claimed_delivery' | null;
+  // ``inbox_card``: the page's own, a row drawn from an Inbox card (chatListSeed).
+  projection?: 'claimed_delivery' | 'inbox_card' | null;
   // Queue/bootstrap include unaccepted steers as well as editable queued rows.
   // Durable transcript Messages do not carry Delivery state.
   state?: string;
@@ -420,6 +426,8 @@ export type WorkbenchMessage = {
   // Queue read only: a typed message whose Turn ended with its delivery never confirmed. Kept (state
   // `retired`) until the person sends it again or removes it; it holds nothing back.
   unconfirmed?: boolean;
+  /** On a `queued` row: it met a Turn that was just ending, and the next one begins with it. */
+  next_turn?: boolean;
   /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. In a partner's topic,
    *  on his own message: he stopped before the partner had it, and it never goes by itself. */
   unsent?: boolean;
@@ -639,6 +647,8 @@ export type InboxFeedResult = {
   first_letters?: InboxFirstLetter[];
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
+  /** Those of them whose message has not been taken in yet. */
+  seen_waiting?: string[];
   /** The emojis in this person's menu (`lib/atHand`). */
   at_hand?: string[];
   unread_total: number;

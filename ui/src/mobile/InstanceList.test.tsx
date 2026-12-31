@@ -36,6 +36,34 @@ describe.each(['page', 'sheet'] as const)('instance dots in the real %s', (surfa
       : <InstanceSheetPage {...common} refreshing={false} stale={stale} onClose={noop} />
     }</I18nextProvider>);
   };
+  it('keeps reported versions beside every name, including offline and shared instances', () => {
+    const versioned = { ...session, instances: [
+      instance('current', { version: '3.2.15-rc.45' }),
+      instance('online', { version: 'v3.2.15rc44' }),
+      instance('offline', { available: false, version: '3.2.14' }),
+      instance('shared', { name: longName, available: false, relationship: 'shared', owner_email: 'owner@example.com', version: '3.2.13' }),
+      instance('old-shell'), instance('null', { version: null }), instance('blank', { version: '  ' }),
+      instance('unsafe', { version: '3.2.\u200b15' }), instance('oversized', { version: '3'.repeat(81) }),
+      instance('wrong-type', { version: 42 as unknown as string }), instance('source', { version: 'dev' }),
+    ] };
+    const common = { session: versioned, locked: false, onRefresh: noop, onAdd: noop, onAccount: noop,
+      rows: { openingId: null, expandedId: null, failure: null, onOpen: noop } };
+    render(<I18nextProvider i18n={i18n}>{surface === 'page'
+      ? <InstancesPage {...common} busy={null} errorKey={null} onReopen={noop} />
+      : <InstanceSheetPage {...common} refreshing={false} stale={false} onClose={noop} />
+    }</I18nextProvider>);
+    for (const [name, expected] of [['current', 'v3.2.15rc45'], ['online', 'v3.2.15rc44'], ['offline', 'v3.2.14'], [longName, 'v3.2.13'], ['source', 'dev']]) {
+      const label = row(name).querySelector('[data-instance-version]')!;
+      expect(label.textContent).toBe(expected);
+      expect(label.className).toContain('bg-field');
+      expect(label.previousElementSibling?.textContent).toBe(name);
+    }
+    expect(row(longName).textContent).toContain('Offline');
+    expect(row(longName).textContent).toContain('shared.example.com');
+    for (const name of ['old-shell', 'null', 'blank', 'unsafe', 'oversized', 'wrong-type']) {
+      expect(row(name).querySelector('[data-instance-version]')).toBeNull();
+    }
+  });
   it('keeps online/current/shared green and offline gray with meaningful accessible labels', () => {
     mount();
     for (const name of ['current', 'online', longName]) {

@@ -96,7 +96,7 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             terminal_output.metadata["turn_failure_notification"],
             {
-                "failure_id": "turn-1",
+                "failure_id": "turn:turn-1",
                 "ack_evidence": "receipt",
                 "delivered": True,
             },
@@ -409,7 +409,7 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             terminal_call.kwargs["output"].metadata["turn_failure_notification"],
             {
-                "failure_id": "turn-1",
+                "failure_id": "turn:turn-1",
                 "ack_evidence": None,
                 "delivered": False,
             },
@@ -455,14 +455,14 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(notify_call.kwargs["output"].settles_run)
         self.assertEqual(
             notify_call.kwargs["output"].idempotency_key,
-            "backend-failure:turn-1",
+            "backend-failure:turn:turn-1",
         )
         self.assertEqual(
             notify_call.kwargs["output"].metadata,
             {
                 "backend": "codex",
                 "event": "backend_failure",
-                "failure_id": "turn-1",
+                "failure_id": "turn:turn-1",
             },
         )
         self.assertEqual(
@@ -481,7 +481,7 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             terminal_call.kwargs["output"].metadata["turn_failure_notification"],
             {
-                "failure_id": "turn-1",
+                "failure_id": "turn:turn-1",
                 "ack_evidence": "delivery_only",
                 "delivered": False,
             },
@@ -506,7 +506,7 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(
             [output.idempotency_key for output in notify_outputs],
-            ["backend-failure:turn-1", "backend-failure:turn-1"],
+            ["backend-failure:turn:turn-1", "backend-failure:turn:turn-1"],
         )
 
     async def test_settles_lifecycle_when_notify_raises(self) -> None:
@@ -541,7 +541,7 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             terminal_calls[0]["output"].metadata["turn_failure_notification"],
             {
-                "failure_id": "turn-1",
+                "failure_id": "turn:turn-1",
                 "ack_evidence": None,
                 "delivered": False,
             },

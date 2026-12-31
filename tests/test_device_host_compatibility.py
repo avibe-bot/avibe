@@ -23,7 +23,8 @@ from sqlalchemy import select
 from core.agent_core.ai.provider import Done
 from core.bots import BotService
 from core.handlers.device_voice import cloud_audio
-from storage.models import message_deliveries, messages
+from storage import voice_hardware_setting
+from storage.models import message_deliveries, messages, state_meta
 from tests.agent_core.fakes import assistant
 from tests.test_device_chat import SyntheticHub
 from tests.test_device_pairing_v2 import Device, _pinned_context
@@ -168,7 +169,7 @@ async def test_detached_bundled_listener_renegotiates_old_new_old_hosts(device_r
     async def unavailable_realtime(*args, **kwargs):
         raise ValueError("voice_unavailable")
 
-    async def local_audio(config, action, value):
+    async def local_audio(config, action, value, **_):
         if action == "transcribe":
             return {"text": "你好，请用一句话回答。"}
         assert action == "speech"
@@ -239,8 +240,14 @@ async def test_detached_bundled_listener_renegotiates_old_new_old_hosts(device_r
         await asyncio.to_thread(detached.wait, timeout=5)
 
 
-async def test_released_retarget_round_trip_does_not_restore_prior_launch_playback(device_runtime, monkeypatch):
-    """Identical released Store bytes cannot resurrect output from a retired real launch."""
+def _pending_window(runtime):
+    with runtime.engine.connect() as conn:
+        raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == voice_hardware_setting.PENDING_KEY))
+    return json.loads(raw) if raw else {}
+
+
+async def test_retarget_round_trip_does_not_restore_prior_launch_playback(device_runtime, monkeypatch):
+    """The same final target cannot resurrect a retired durable window."""
     from avibe_device import v2_service
     from avibe_device.v2 import Store
 
@@ -268,17 +275,24 @@ async def test_released_retarget_round_trip_does_not_restore_prior_launch_playba
         await asyncio.wait_for(runtime.finished.wait(), 8)
         await _until(lambda: runtime.session_id not in runtime.controller.session_turns.in_flight,
                      "ordinary Session committed")
-        assert original in sessions.pending[old_conversation.binding]
+        window = _pending_window(runtime)
+        assert original in window["requests"] and not window["requests"][original]["settled"]
         rows, deliveries = _durable_rows(runtime)
         assert [row["content_text"] for row in rows if row["type"] == "result"] == [ANSWER]
         assert len(deliveries) == 1
         await asyncio.to_thread(v2_service.stop, root)
         await asyncio.to_thread(manager._launches[first.model][1].wait, timeout=5)
         store = Store(root)
-        before = store.path.read_bytes()
+        from avibe_device.continuity import verified_revision
+
+        before = store.status()
+        with store._locked():
+            first_revision = verified_revision(store.path, store._read())
         store.set_bot("other", running=False)
         store.set_bot("main", running=False)
-        assert store.path.read_bytes() == before
+        assert store.status() == before
+        with store._locked():
+            assert verified_revision(store.path, store._read()) not in {None, first_revision}
 
         second = await manager.ensure_async(voicebox_settings.DEFAULT_MODEL)
         assert second.launch_id != first.launch_id and second.pid != first.pid
@@ -295,8 +309,7 @@ async def test_released_retarget_round_trip_does_not_restore_prior_launch_playba
         [recovery] = [result for args, _, result in new_child if args["action"] == "chat_stream"]
         assert recovery["ok"] is True and recovery["outcome"] == "silent"
         assert not any(args["action"] in {"speech", "playback", "transcribe"} for args, _, _ in new_child)
-        assert sessions.pending and all(binding.launch == second and not pending
-                                        for binding, pending in sessions.pending.items())
+        assert _pending_window(runtime) == window  # Physical old rows are logically ineligible.
         assert _durable_rows(runtime) == (rows, deliveries)
         assert len(runtime.tool.calls) == 1 and runtime.calls == ["transcribe", "speech"]
 
@@ -309,7 +322,7 @@ async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_run
     original_audio = device_voice.cloud_audio
     spoken = []
 
-    async def audio_provider(config, action, value):
+    async def audio_provider(config, action, value, **_):
         if action == "transcribe":
             if spoken:
                 return {"text": "Read the previous result."}
@@ -331,13 +344,17 @@ async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_run
             sessions = runtime.controller.device_sessions
             [conversation] = sessions.conversations.values()
             assert conversation.envelope is None
-            assert rid in sessions.pending[conversation.binding]
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
             assert spoken == ["I'll ask Vibey to handle it."]
             await _until(lambda: runtime.finished.is_set() and runtime.session_id not in runtime.controller.session_turns.in_flight,
                          "Session result committed")
             recovery = await _capture(ws, start=following)
             await _drain(ws)
-            assert rid not in sessions.pending[conversation.binding]
+            import hashlib
+
+            [result_row] = [row for row in _durable_rows(runtime)[0] if row["type"] == "result"]
+            assert _pending_window(runtime)["requests"][rid]["settled"] == {
+                result_row["id"]: hashlib.sha256(ANSWER.encode()).hexdigest()}
             assert spoken[1:] == [ANSWER]
             assert len(_durable_rows(runtime)[1]) == 1
             receipts = [(args, result) for _, args, _, result in observed["calls"] if args["action"] == "playback"]
@@ -366,9 +383,16 @@ async def test_managed_stt_failure_reaches_plugin_without_changing_short_clip_po
         return web.Response(status=502, text="private provider failure body")
 
     async def speech(request):
-        spoken.append((await request.json())["text"])
+        spoken.append(await request.json())
         return web.Response(body=audio(), content_type="audio/wav")
 
+    # The cloud is asked for the voice of the partner the box talks with: the chosen one, else the default.
+    from core.bots import BotService
+
+    voice = "xunanchuan_v3.1" if status == 502 else "longanlingxin_v3.1"
+    if status == 502:
+        with BotService() as service:
+            service.update_bot("main", voice=voice)
     upstream = web.Application()
     upstream.router.add_post("/v1/audio/transcriptions", transcribe)
     upstream.router.add_post("/v1/audio/speech", speech)
@@ -401,7 +425,8 @@ async def test_managed_stt_failure_reaches_plugin_without_changing_short_clip_po
         turn = next(row for row in rows if row["action"] == "turn")
         if short:
             assert payload["ok"] and payload["outcome"] == "not_heard"
-            assert turn["outcome"] == "not_heard" and len(spoken) == 1
+            assert turn["outcome"] == "not_heard"
+            assert [(set(said), said["voice"]) for said in spoken] == [({"text", "voice"}, voice)]
         else:
             assert not payload["ok"] and payload["reason"] == "voice_upstream_unavailable"
             assert payload.get("failure_detail") == 502

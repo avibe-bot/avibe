@@ -795,3 +795,11 @@ def test_who_separates_private_notes_from_another_bots_writing_address(homes):  
         assert [row["note"] for row in own["letters"]["addresses"]] == ["private", "internal"]
         assert public["letters"]["addresses"] == [dict(address="alice@one", writes_from=True)]
         assert group == dict(friends=dict(can_write=True, items=[dict(address="bob@two", state="friend")]))
+    # Blocked: a letter of ours goes there all the same, but not where its key has changed too.
+    for values, item in ((dict(blocked_at=NOW.isoformat()), dict(state="blocked", goes=True)), (dict(state="stopped"), dict(state="blocked")), (dict(blocked_at=None), dict(state="stopped")),
+                         (dict(state="friend", nickname="Bob B.", remark="does the books"), dict(state="friend", called="Bob B.", note="does the books"))):
+        with db.begin() as conn:
+            conn.execute(models.mail_friends.update().values(**values))
+        with db.connect() as conn:
+            mail_box.describe(conn, {}, "alice", own=True, group=(group := {}))
+            assert group["friends"]["items"] == [dict(address="bob@two", **item)]

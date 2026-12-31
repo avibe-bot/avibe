@@ -10,6 +10,7 @@ import pytest
 
 from core.control_requests import new_request
 from core.handlers.cli_requests import handle_control_request
+from core.speaking_texts import unheard_line
 from core.speech import spoken
 from core.speech_route import TURN, send_room
 from storage import message_deliveries as store, projects_service, turn_speech
@@ -104,7 +105,7 @@ def test_its_shell_and_its_prompt_say_so_only_in_such_a_turn(chat):
         assert caller_env_for_platform_payload(spec).get(AVIBE_SPEECH_CALL_ENV) == (TURN if speaks else None)
         prompt = build_system_prompt_injection(backend=chat.backend, context=SimpleNamespace(platform='avibe', platform_specific=spec), names_topics=True)
         assert ('text you output is displayed to the user. In Avibe it is not' in prompt) is (speaks and chat.backend == 'claude')
-        assert ('You speak only with `vibe send`' in prompt) is speaks and ('## Silent replies' in prompt) is not speaks
+        assert ('you speak only with it' in prompt) is speaks and ('## Silent replies' in prompt) is not speaks
         assert prompt.count(chat.sid) == build_system_prompt_injection(
             backend=chat.backend, context=SimpleNamespace(platform='avibe', platform_specific={**spec, 'speaks_by_send': False})).count(chat.sid)
     assert AVIBE_SPEECH_CALL_ENV not in caller_env_for_platform_payload(
@@ -234,10 +235,11 @@ def test_an_answer_that_was_only_written_comes_back_once(chat, monkeypatch):
         assert [row['id'] for row in store.list_queued_page(conn, chat.sid, page_request=PageRequest(page=1, limit=9)).items] == [waits]
     monkeypatch.setattr('tests.test_quotes_both_ways.QUIET', SimpleNamespace(include_time_info=True, include_user_info=True))
     above, words = _read(chat.engine, [line], 'turn_back')
-    assert words == f'[Nobody reads the final message. To say this to the user: vibe send {chat.sid}/{number}]'
+    assert words == (f'[The user has been told nothing since their last message: nobody reads the final message. Say it with vibe send {chat.sid}/{number}; that is no tool use. '
+                     'If there is nothing to say, end again without a word.]')
     assert re.fullmatch(r'\[Now: [^,]+\]', above)  # From nobody: it is the system's.
     page = chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()
-    assert said(chat) == before and 'Nobody reads' not in str(page)
+    assert said(chat) == before and 'nobody reads' not in str(page)
     with chat.engine.begin() as conn:
         assert line['id'] not in [row['id'] for row in store.list_queued(conn, chat.sid, include_steering=True)]
         store.claim_start_batch(conn, turn_id='turn_back', session_id=chat.sid, backend=chat.backend, deliveries=[line], dispatch_text=line['dispatch_text'])
@@ -327,7 +329,7 @@ def test_the_line_names_the_last_of_his_questions(chat):
     joins(chat, tid, 'The second one')
     numbers = {row['text']: row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages']}
     line, = ends_with_words(chat, tid)
-    assert line['dispatch_text'].endswith(f"vibe send {chat.sid}/{numbers['The second one']}]"), (line['dispatch_text'], numbers)
+    assert f"vibe send {chat.sid}/{numbers['The second one']};" in line['dispatch_text'], (line['dispatch_text'], numbers)
 
 
 @pytest.mark.parametrize('why', ['a word was sent', 'it failed', 'nobody asked', 'it has an answer on a page', 'he put the chat away'])
@@ -423,7 +425,8 @@ def test_what_its_program_found_by_itself_is_his_where_he_had_asked_for_it(chat)
         assert not store.list_queued(conn, chat.sid)
     line, = ends_with_words(chat, by_itself(chat, 'turn_own'), origin_turn='turn_looks')
     heard = store.delivery_payload(line)
-    assert re.fullmatch(rf'\[Nobody reads the final message\. To say this to the user: vibe send {chat.sid}(/\d+)?\]', line['dispatch_text'])
+    before, after = unheard_line('HERE').split('HERE')
+    assert re.fullmatch(re.escape(before + chat.sid) + r'(/\d+)?' + re.escape(after), line['dispatch_text'])
     assert heard['metadata']['resource_user_context'] == {'user_key': 'u7'} and heard['platform'] == 'telegram'
 
 
@@ -446,14 +449,6 @@ def test_the_way_of_the_turn_before_is_one_step(chat):
     with chat.engine.connect() as conn:
         plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + turn_speech.LAST_TURN, (chat.sid,))]
     assert len(plan) == 1 and 'ix_session_turns_session_created (session_id=?)' in plan[0]
-
-
-def test_it_is_asked_for_no_slip(chat):
-    with chat.engine.begin() as conn:
-        turn_speech.set_slip(conn, True)
-    tid = begin(chat)
-    with chat.engine.connect() as conn:
-        assert turn_speech.marked(conn, tid) and not turn_speech.facts(conn, tid).get('slip')
 
 
 def test_the_number_given_ahead_is_the_one_its_message_has(chat):

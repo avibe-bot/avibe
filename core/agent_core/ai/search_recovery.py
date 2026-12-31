@@ -121,7 +121,9 @@ def search_replay_refusal(error: ProviderError, request: ModelRequest, body: Map
         for block in message.content if isinstance(block, HostedToolBlock) for item in block.native.payload
     }
     if candidates - kept:
-        return Refusal("search_history", endpoint.source_id, endpoint.source_identity, "web_search", "replay")
+        # Only an explicit ciphertext/citation rejection establishes a lasting replay restriction.
+        return Refusal("search_history", endpoint.source_id, endpoint.source_identity, "web_search", "replay",
+                       ("hosted",) if explicit else ())
     if explicit:
         # History-only demotion cannot repair an explicitly rejected in-flight ciphertext. Keep the existing
         # portable opaque fallback available, including after a history trial; never permanently wedge a Session.

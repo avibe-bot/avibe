@@ -6,6 +6,7 @@ import { Skeleton } from '../components/ui/skeleton';
 import { LineGlyph, StatusDot } from '../components/SidebarStatusRow';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog';
 import { cn } from '../lib/utils';
+import { InstanceVersion } from '../components/InstanceVersion';
 import type { DesktopClientState, Instance } from './bridge';
 
 export interface InstanceSwitcherViewProps {
@@ -67,7 +68,7 @@ export function InstanceSwitcherView({ state, localInstanceId, busy, pendingId, 
   const localRow = (selected: boolean) => {
     const opening = pendingId === 'local';
     return <InstanceRow key="local" id="local" name={state.local.slug ?? t('desktopClient.thisDevice')}
-      detail={thisComputer && localItem?.host ? `${localItem.host} · ${t('desktopClient.thisDevice')}` : localItem?.host ?? (state.local.slug ? t('desktopClient.thisDevice') : '')} relationship="owner" selected={selected}
+      version={localItem?.version} detail={thisComputer && localItem?.host ? `${localItem.host} · ${t('desktopClient.thisDevice')}` : localItem?.host ?? (state.local.slug ? t('desktopClient.thisDevice') : '')} relationship="owner" selected={selected}
       opening={opening} dot={selected ? currentDot(opening) : catalogDot(opening, localItem?.available ? true : undefined)} disabled={blocked}
       error={failure?.instanceId === 'local' ? failure.message : null} onClick={selected && failure?.instanceId !== 'local' ? onCancel : onLocal} />;
   };
@@ -78,7 +79,7 @@ export function InstanceSwitcherView({ state, localInstanceId, busy, pendingId, 
   const remoteRow = (item: Instance, selected = false) => {
     const opening = pendingId === item.id;
     const offline = selected ? unreachable : !item.available;
-    return <InstanceRow key={item.id} id={item.id} name={selected ? current.name : item.name} detail={detail({ ...item, available: !offline })} relationship={item.relationship} selected={selected}
+    return <InstanceRow key={item.id} id={item.id} name={selected ? current.name : item.name} version={item.version} detail={detail({ ...item, available: !offline })} relationship={item.relationship} selected={selected}
       offline={offline} opening={opening} announceOpening={!progress} dot={selected ? currentDot(opening) : catalogDot(opening, item.available)} disabled={blocked}
       error={failure?.instanceId === item.id ? failure.message : null} onClick={() => selected && failure?.instanceId !== item.id ? onCancel() : onSelect(item.id)} />;
   };
@@ -148,8 +149,8 @@ type Dot = { tone: 'running' | 'stopped' | 'connecting'; label?: string };
 /** The name's type, which the dot's column shares so both start on the same baseline. */
 const NAME_TYPE = 'text-sm font-semibold';
 
-function InstanceRow({ id, name, detail, relationship, selected = false, offline = false, opening = false, announceOpening = true, dot, disabled, error, onClick }: {
-  id: string; name: string; detail: string; relationship?: 'owner' | 'shared'; selected?: boolean; offline?: boolean; opening?: boolean; announceOpening?: boolean; dot: Dot | null; disabled: boolean; error?: string | null; onClick: () => void;
+function InstanceRow({ id, name, version, detail, relationship, selected = false, offline = false, opening = false, announceOpening = true, dot, disabled, error, onClick }: {
+  id: string; name: string; version?: string | null; detail: string; relationship?: 'owner' | 'shared'; selected?: boolean; offline?: boolean; opening?: boolean; announceOpening?: boolean; dot: Dot | null; disabled: boolean; error?: string | null; onClick: () => void;
 }) {
   const { t } = useTranslation();
   const icon = relationship === 'shared' ? <UsersRound className="size-5" /> : relationship === 'owner' ? <Laptop className="size-5" /> : <Globe className="size-5" />;
@@ -157,7 +158,7 @@ function InstanceRow({ id, name, detail, relationship, selected = false, offline
     <span className="flex min-w-0 flex-1 items-start gap-2">
       {/* A fixed column centred on the name's first line, kept when empty so names align. */}
       <LineGlyph text={name} className={cn('w-2', NAME_TYPE)}>{dot && <StatusDot tone={dot.tone} label={dot.label} />}</LineGlyph>
-      <span className="min-w-0 flex-1"><span className={cn('block break-words [overflow-wrap:anywhere]', NAME_TYPE, offline && 'text-muted')}>{name}</span><span className="mt-1 block break-words text-xs font-normal leading-5 text-muted [overflow-wrap:anywhere]">{detail}</span>
+      <span className="min-w-0 flex-1"><span className="flex flex-wrap items-baseline gap-x-2"><span className={cn('min-w-0 break-words [overflow-wrap:anywhere]', NAME_TYPE, offline && 'text-muted')}>{name}</span><InstanceVersion version={version} /></span><span className="mt-1 block break-words text-xs font-normal leading-5 text-muted [overflow-wrap:anywhere]">{detail}</span>
         {opening && announceOpening && <span role="status" className="mt-1 block text-xs text-gold-ink">{t('desktopAccount.opening')}</span>}
         {error && <span role="alert" className="mt-2 block break-words text-sm font-normal leading-6 text-destructive-ink [overflow-wrap:anywhere]">{error}</span>}
       </span>

@@ -24,14 +24,14 @@ export const DirectTag: React.FC = () => {
   const kind = directTagKind(via, appPath, nativeDirectPathReported(), isAndroidNativeShell());
   if (kind === 'direct') {
     return (
-      <span className="shrink-0 rounded-full border border-mint/30 bg-mint-soft px-1.5 text-2xs font-semibold text-mint-ink">
+      <span className="shrink-0 whitespace-nowrap rounded-full border border-mint/30 bg-mint-soft px-1.5 text-2xs font-semibold text-mint-ink">
         {t('appShell.directTag')}
       </span>
     );
   }
   if (kind === 'relay') {
     return (
-      <span className="shrink-0 rounded-full border border-border bg-surface px-1.5 text-2xs font-semibold text-muted">
+      <span className="shrink-0 whitespace-nowrap rounded-full border border-border bg-surface px-1.5 text-2xs font-semibold text-muted">
         {t('appShell.relayTag')}
       </span>
     );

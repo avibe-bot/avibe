@@ -2,8 +2,9 @@ import { Mic, Send, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 
+import { UNSELECTABLE_CONTROLS } from '@/lib/fingerHold';
 import type { VoiceLevelSource } from '@/lib/voiceLevel';
-import { LOCKED_WARN_SECONDS, type HoldOver } from './useHoldToTalk';
+import { LOCKED_WARN_SECONDS, useHoldLive, type HoldLiveStore, type HoldOver } from './useHoldToTalk';
 import type { ComposerHoldView } from './ComposerHold';
 import { VoiceMeter } from './VoiceMeter';
 
@@ -11,22 +12,28 @@ const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds
 
 export function ComposerHoldActiveSurface({
   phase,
-  over = 'home',
-  seconds = 0,
+  over: propOver = 'home',
+  seconds: propSeconds = 0,
   level,
+  liveStore,
   starting = false,
-  canSend = true,
+  canSend: propCanSend = true,
   onSendLocked,
 }: {
   phase: Exclude<ComposerHoldView['phase'], 'idle' | 'editing' | 'pressing' | 'settling'>;
   over?: HoldOver;
   seconds?: number;
   level?: VoiceLevelSource | null;
+  liveStore?: HoldLiveStore;
   starting?: boolean;
   canSend?: boolean;
   onSendLocked?: () => void;
 }) {
   const { t } = useTranslation();
+  const live = useHoldLive(liveStore, { text: '', stash: '', seconds: propSeconds, over: propOver });
+  const over = liveStore ? live.over : propOver;
+  const seconds = liveStore ? live.seconds : propSeconds;
+  const canSend = liveStore ? Boolean(live.text.trim()) : propCanSend;
   if (phase === 'locked' || phase === 'interrupted') {
     const cut = phase === 'interrupted';
     const nearCap = phase === 'locked' && seconds >= LOCKED_WARN_SECONDS;
@@ -34,6 +41,7 @@ export function ComposerHoldActiveSurface({
       <div
         className={clsx(
           'pointer-events-auto absolute -inset-px z-10 flex items-center gap-2.5 rounded-2xl border-2 bg-surface pl-3.5 pr-1.5 transition-colors',
+          UNSELECTABLE_CONTROLS,
           cut
             ? 'border-gold text-gold-ink'
             : nearCap

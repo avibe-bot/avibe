@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Final, Mapping
 
@@ -48,6 +50,31 @@ class VibeyStream:
     # Only a previously cut (Source, model) gets full patience on re-entry.
     cut_hops: set[tuple[str, str]] = field(default_factory=set)
     hops: list[dict[str, Any]] = field(default_factory=list)
+    waiting_for: str = "free_slot"
+    _source: str | None = None
+    _attempt: int = 1
+    _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
+
+    def watch_first_byte(self, source_id: str | None) -> None:
+        """One clock for the whole gateway POST, including engine startup and recovery waits."""
+        self._source = source_id
+        self._timer = asyncio.get_running_loop().call_later(60, self._warn)
+
+    def select_hop(self, source_id: str) -> None:
+        self._source = source_id
+        self._attempt = len(self.hops) + 1
+        self.waiting_for = "free_slot"
+
+    def _warn(self) -> None:
+        logging.getLogger(__name__).warning(
+            "Vibey waiting 60s for first byte: source=%s attempt=%d waiting_for=%s",
+            self._source or "unselected", self._attempt, self.waiting_for,
+        )
+
+    def stop_watching(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
 
     def headers(self) -> dict[str, str]:
         # Local gateway only. Never let diagnostics overflow a header or

@@ -14,7 +14,7 @@ from core.control_requests import new_request
 from core.handlers.cli_requests import handle_control_request
 from core.speech import spoken
 from core.speech_route import ENV, send_room
-from storage import message_deliveries as store, messages_service as messages, topic_list_setting
+from storage import message_deliveries as store, messages_service as messages
 from tests.test_agent_messages import _send
 from tests.test_partner_speech import _call, _running
 from tests.test_partner_topic_talk import accept, end, start, talk  # noqa: F401
@@ -63,12 +63,12 @@ def speaking(talk, capsys):
 async def test_the_internal_switches_are_not_for_a_partner(talk, speaking):
     for handle in ('+slip', '+every'):
         for caller in ('ses_main', 'ses_research'):
-            assert (await speaking(handle=handle, caller=caller))['enabled'] is False
+            assert (await speaking(handle=handle, caller=caller))['enabled'] is True
             for value in ('on', 'off'):
                 assert (await speaking(value, handle=handle, caller=caller))['code'] == 'partner_caller'
-        assert await speaking('on', handle=handle, caller='ses1234567890') == dict(ok=True, enabled=True, changed=True)
-        assert await speaking('on', handle=handle) == dict(ok=True, enabled=True, changed=False)
-        assert await speaking('off', handle=handle) == dict(ok=True, enabled=False, changed=True)
+        assert await speaking('off', handle=handle, caller='ses1234567890') == dict(ok=True, enabled=False, changed=True)
+        assert await speaking('off', handle=handle) == dict(ok=True, enabled=False, changed=False)
+        assert await speaking('on', handle=handle) == dict(ok=True, enabled=True, changed=True)
 
 
 def test_topics_switched_under_a_live_turn_change_the_next_one(talk):
@@ -205,8 +205,6 @@ async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk,
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
     # Its other Turns speak with this command, and in this one the final message is read. As a letter the words would come
     # back to itself, and the user would never see them.
-    with talk[0].begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
     refused = send_room(None, _request('main'))
     assert refused == {'ok': False, 'code': 'room_final_is_read', 'handle': 'main'}
     # What it plainly means as a letter to itself stays one.

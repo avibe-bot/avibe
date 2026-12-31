@@ -310,17 +310,6 @@ it.each([
   expect(page.frames.at(-1)!.a![0]).toBe('a11');
 });
 
-it('asks nothing for a list that is off when another reader is named', async () => {
-  const server = fullServer();
-  const page = open(server, 'remote:first', false);
-  await settle();
-  page.as('remote:second');
-  await settle();
-  page.as('remote:third');
-  await settle();
-  expect(server.asked()).toEqual([]);
-});
-
 it('is gone after a sign-out, with what was still waiting to be stored', async () => {
   const server = fullServer();
   const page = open(server);

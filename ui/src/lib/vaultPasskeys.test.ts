@@ -184,7 +184,8 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
       is_owner: true,
     };
 
-    // Stage 1 (gate off): single-key backup banner stays hidden.
+    // Stage 1 (default unset or explicit gate off): single-key backup banner stays hidden.
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toBeNull();
     expect(deriveVaultKeyNoticeState(singleOwnerStatus, false)).toBeNull();
     // Stage 2 (gate on): Owner sees the one-time banner until dismissed.
     expect(deriveVaultKeyNoticeState(singleOwnerStatus, true)).toEqual({ kind: 'one' });
@@ -336,6 +337,39 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
           en.vaults.settings.passkey.changeDialog.errors.failed,
         ),
       ).toBe(en.vaults.settings.passkey.changeDialog.errors.failed);
+      // 7. Replay-protection fallback codes localize to plain EN/ZH copy and never leak raw sandbox English.
+      expect(
+        vaultErrorMessage(
+          tZh,
+          { code: 'context_replay_state_unavailable', message: 'signed context replay state is unavailable' },
+          'fb',
+          'zh',
+        ),
+      ).toBe(zh.errors.context_replay_state_unavailable);
+      expect(
+        vaultErrorMessage(
+          tEn,
+          { code: 'context_replay_state_unavailable', message: 'signed context replay state is unavailable' },
+          'fb',
+          'en',
+        ),
+      ).toBe(en.errors.context_replay_state_unavailable);
+      expect(
+        vaultErrorMessage(
+          tZh,
+          { code: 'context_replay_contention', message: 'signed context replay claim could not be serialized' },
+          'fb',
+          'zh',
+        ),
+      ).toBe(zh.errors.context_replay_contention);
+      expect(
+        vaultErrorMessage(
+          tEn,
+          { code: 'context_replay_contention', message: 'signed context replay claim could not be serialized' },
+          'fb',
+          'en',
+        ),
+      ).toBe(en.errors.context_replay_contention);
     } finally {
       setActiveProtectedVaultRoot(null, 0);
       clearCachedProtectedPasskeyKeys();

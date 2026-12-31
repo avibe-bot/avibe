@@ -97,7 +97,7 @@ for xAI's). The loop answers it by rendering the request again, never by the gen
 A `pause_turn` continuation's `pin_unavailable` comes after output, so it is no refusal (`conversion-tables.md`).
 
 **Anthropic search replay compatibility** (`search-history-recovery.md`). An `invalid_request` from HTTP 400 or
-SSE may carry the run-local `search_history` refusal when its precise search ciphertext/citation error corresponds
+SSE may carry the `search_history` refusal when its precise search ciphertext/citation error corresponds
 to native call/result pairs actually sent. A resolvable `messages.N.content.M` path narrows the match; a path that
 does not name such a pair is only a hint, since intermediary indices may differ. The exact
 assistant-prefill rejection is weaker evidence: it permits a trial only when canonical context ends in a real client
@@ -106,7 +106,8 @@ search, and the compiler can demote completed search history. It is not a search
 
 The loop tries once per Source identity per run, on the same hop with only web-search `replay=False`. The existing
 compiler preserves in-flight native content, declarations, saved client results, and signatures, while rendering
-completed history portably. The decision is not persisted or learned as permanent capability evidence. If an explicit
+completed history portably. Explicit refusals persist for this Session and Source identity via a history-scoped
+`replay_refusal` (`search-history-recovery.md`); a guarded prefill trial stays run-local. If an explicit
 search error instead names ciphertext remaining in the current exchange, the existing `opaque_refused(hosted)`
 fallback remains available once, including after a history trial, and persists only the released `hosted` payload kind.
 Absent ciphertext and already-demoted history do not authorize an unchanged retry.

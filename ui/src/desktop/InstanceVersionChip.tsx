@@ -25,9 +25,9 @@ export function InstanceVersionChipView({ name, version, attention = false, upda
   const shown = `${t('dashboard.versionPrefix')}${version}`;
   const label = t('desktopClient.instanceVersion', { name, version: shown });
   return (
-    <VersionChip attention={attention && !updating} updateDot={attention && !updating} size={size} title={label} aria-label={label} onClick={onClick}>
-      {updating && <RefreshCw size={12} aria-hidden="true" className="animate-spin" />}
-      {shown}
+    <VersionChip attention={attention && !updating} updateDot={attention && !updating} size={size} className="max-w-full min-w-0" title={label} aria-label={label} onClick={onClick}>
+      {updating && <RefreshCw size={12} aria-hidden="true" className="shrink-0 animate-spin" />}
+      <span className="min-w-0 truncate">{shown}</span>
     </VersionChip>
   );
 }

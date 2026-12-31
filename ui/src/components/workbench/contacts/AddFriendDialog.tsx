@@ -1,5 +1,5 @@
 // 「加进通讯录」 (Add to Contacts) dialog. Debounced 500 ms `find` lookup (one at a time, stale answers discarded, retry button on
-// `later`/`limit`), optional 64-char name, 「打开它」 for known entries, and address-bound `confirm` round-trip so a late answer can
+// `later`/`limit`), optional 64-char name and 200-char note, 「打开它」 for known entries, and address-bound `confirm` round-trip so a late answer can
 // never confirm or close a different draft. One tap adds, whatever kind of address it is: nobody is asked, and nobody is told.
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Input } from '@/components/ui/input';
 import {
   FRIEND_NAME_MAX_LENGTH,
+  FRIEND_REMARK_MAX_LENGTH,
   type FriendFindResult,
   type FriendKnownKind,
   type FriendsRefusal,
@@ -27,6 +28,7 @@ import { ContactsActionLink } from './contactsPrimitives';
 import {
   formatFriendsRefusal,
   sanitizeFriendNameInput,
+  sanitizeFriendRemarkInput,
   sanitizeStrangerName,
 } from './friendsModel';
 
@@ -58,6 +60,7 @@ export interface AddFriendDialogProps {
   onAddFriend: (input: {
     address: string;
     name?: string;
+    remark?: string;
     confirmed?: boolean;
     letter?: string;
   }) => Promise<FriendsActionResult<LetterFriend>>;
@@ -103,8 +106,10 @@ export function AddFriendDialog({
   const { t } = useTranslation();
   const addressId = useId();
   const nameId = useId();
+  const remarkId = useId();
   const [address, setAddress] = useState(initialAddress);
   const [name, setName] = useState('');
+  const [remark, setRemark] = useState('');
   const [refusalState, setRefusalState] = useState<AddRefusalState | null>(null);
   const [findState, setFindState] = useState<FindLookupState>({ status: 'idle' });
   const [findRetryNonce, setFindRetryNonce] = useState(0);
@@ -202,6 +207,7 @@ export function AddFriendDialog({
       findAbortRef.current = null;
       setAddress('');
       setName('');
+      setRemark('');
       setRefusalState(null);
       setFindState({ status: 'idle' });
       setFindRetryNonce(0);
@@ -239,9 +245,11 @@ export function AddFriendDialog({
     const seq = ++submitSeqRef.current;
     setRefusalState(null);
     const cleanedName = sanitizeFriendNameInput(name).trim();
+    const cleanedRemark = sanitizeFriendRemarkInput(remark).trim();
     const res = await onAddFriend({
       address: person?.address ?? submittedAddress,
       ...(cleanedName ? { name: cleanedName } : {}),
+      ...(cleanedRemark ? { remark: cleanedRemark } : {}),
       ...(confirmed ? { confirmed: true } : {}),
       ...(letter && submittedAddress === initialAddress.trim() ? { letter } : {}),
     });
@@ -415,6 +423,25 @@ export function AddFriendDialog({
               onKeyDown={preventComposingEnter}
               placeholder={(person?.name && sanitizeStrangerName(person.name).trim()) || t('contacts.mailFriends.add.namePlaceholder')}
             />
+          </div>
+
+          {/* The very note of 「改名字和备注」, by the same rules. */}
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={remarkId} className="text-xs font-medium text-muted">
+              {t('contacts.mailFriends.edit.remarkLabel')}
+            </label>
+            <Input
+              id={remarkId}
+              value={remark}
+              disabled={submitting}
+              maxLength={FRIEND_REMARK_MAX_LENGTH}
+              onChange={(event) => {
+                setRemark(sanitizeFriendRemarkInput(event.target.value));
+                if (refusal?.error === 'invalid_request') setRefusalState(null);
+              }}
+              onKeyDown={preventComposingEnter}
+            />
+            <p className="text-xs leading-relaxed text-muted">{t('contacts.mailFriends.edit.footnote')}</p>
           </div>
 
           {isConfirm ? (

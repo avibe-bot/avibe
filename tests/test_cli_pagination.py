@@ -447,6 +447,7 @@ def test_runs_show_prints_the_run_text_once_and_brief_prints_the_list_row(monkey
     assert (brief["status"], "message" in brief) == ("succeeded", False)
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_runs_show_prints_each_fact_once_without_delivery_bookkeeping(monkeypatch, tmp_path, capsys) -> None:
     """The full record keeps what an Agent acts on and drops the reply's ledger and internals."""
 

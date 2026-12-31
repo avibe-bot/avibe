@@ -500,6 +500,12 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
   address_changed: 'notSent',
   contact_blocked: 'notSent',
   rate_limited: 'notSent',
+  file_changed: 'notSent',
+  file_is_ours: 'notSent',
+  takes_no_files: 'notSent',
+  files_full: 'notSent',
+  files_missing: 'notSent',
+  not_up: 'notSent',
   failed: 'notSent',
 };
 
@@ -507,6 +513,7 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
 export function exchangedLetterState(state: unknown, reason: unknown, uncertain: boolean): ExchangedLetterState {
   if (state === 'left' && reason === 'not_added') return 'notAdded';
   if (state === 'accepted' || state === 'taken' || state === 'left') return state;
+  if (state === 'files') return 'waiting'; // Its files go before it.
   if (state === 'waiting') return uncertain ? 'uncertain' : 'waiting';
   if (state === 'held') return 'keyChanged';
   return (state === 'failed' && typeof reason === 'string' && Object.hasOwn(LETTER_FAILURES, reason) && LETTER_FAILURES[reason]) || 'unknown';
@@ -543,8 +550,8 @@ export function createFriendsClient() {
       postParsed('/api/mail/friends/find', { address }, parseFriendFindResult, signal),
     /** It is there at once, whatever kind of address it is: nobody is asked, and nobody is told. `letter`: the one whose writer he adds, for by
      *  now somebody else may have that name. */
-    addFriend: ({ address, name, confirmed, letter }: { address: string; name?: string; confirmed?: boolean; letter?: string }) =>
-      postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}), ...(confirmed ? { confirmed: true } : {}), ...(letter ? { letter } : {}) }, parseLetterFriend),
+    addFriend: ({ address, name, remark, confirmed, letter }: { address: string; name?: string; remark?: string; confirmed?: boolean; letter?: string }) =>
+      postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}), ...(remark ? { remark } : {}), ...(confirmed ? { confirmed: true } : {}), ...(letter ? { letter } : {}) }, parseLetterFriend),
     /** `partner`: of an Avibe of his own the one that he means, by the name it writes from. */
     editFriend: ({ id, name, remark, partner }: { id: string; name?: string; remark?: string; partner?: string }) =>
       postParsed(
@@ -571,6 +578,10 @@ export function createFriendsClient() {
     },
     blockFriend: async (id: string) => {
       await postParsed('/api/mail/friends/block', { id }, (raw) => (isRecord(raw) ? true : null));
+    },
+    /** A stranger's letter, shown to the Avibe team. Before or after its writer is blocked; the same letter again is the same report. */
+    reportLetter: async (id: string) => {
+      await postParsed('/api/mail/friends/report', { id }, (raw) => (isRecord(raw) && raw.reported === true ? true : null));
     },
     unblockFriend: async (id: string) => {
       await postParsed('/api/mail/friends/unblock', { id }, (raw) => (isRecord(raw) ? true : null));

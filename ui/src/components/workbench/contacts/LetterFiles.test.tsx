@@ -144,6 +144,29 @@ describe('LetterFiles', () => {
     expect(drawn()).toEqual([`/api/media/${id(0)}`, `/api/media/${id(1)}`]);
   });
 
+  it('says of a file why it is not fetched, and offers a press only where one helps', () => {
+    const { later } = parseLetterAttachments({ later: [{ ...large('no_room', 0), need: 320 * 1024 ** 2 }, large('again', 1), large('program', 2), large('waits', 3), { ...large('gone', 4), no_room: true }] });
+    render(<LetterFiles files={[]} later={later} letterId="L" />);
+    const row = (state: string) => document.querySelector(`[data-large-file="${state}"]`)!;
+    const why = (state: string) => row(state).querySelector('[data-large-file-why]')?.textContent;
+    expect(why('no_room')).toBe('这台电脑放不下，还差 320 MB。腾出地方就自己接着取。');
+    expect(why('again')).toBe('打不开了，要请对方再寄一次。');
+    expect(why('program')).toBe('陌生人寄来的程序，不取。');
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(row('waits').querySelector('button')).toBeTruthy();
+    // Whoever lost it for want of room reads why, and does not look for the fault with the sender.
+    expect(why('gone')).toBe('已经取不到了：这台电脑放不下。');
+    cleanup();
+    render(<LetterFiles files={[]} later={parseLetterAttachments({ later: [large('a word of a later version')] }).later} letterId="L" />);
+    expect(why('gone')).toBe('已经取不到了');
+    expect(screen.queryByRole('button')).toBeNull();
+    cleanup();
+    // It goes on by itself, but not for ever: he has to make room before that day.
+    const until = new Date(Date.now() + 5.5 * 86_400_000).toISOString();
+    render(<LetterFiles files={[]} later={parseLetterAttachments({ later: [large('no_room')] }).later} until={until} letterId="L" />);
+    expect(screen.getByText('5 天后就取不到了。')).toBeTruthy();
+  });
+
   it('says how far a large file is, and never that all of it is here before it stands there', () => {
     const at = (here?: number) => parseLetterAttachments({ later: [{ ...large('coming'), ...(here === undefined ? {} : { here }) }] }).later;
     const { size } = large('coming');
@@ -154,5 +177,25 @@ describe('LetterFiles', () => {
       rerender(<LetterFiles files={[]} later={at(here)} letterId="L" />);
       expect(said()).toBe(words);
     }
+  });
+
+  it('says that it stopped where nothing moves, until when it can be had, and no longer looks every few seconds', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { size } = large('coming');
+    const again = vi.fn();
+    const view = (rests: boolean) => {
+      const { later, laterUntil } = parseLetterAttachments({ later: [{ ...large('coming'), here: Math.floor(size * 0.625), rests }], later_until: new Date(Date.now() + 5.5 * 86_400_000).toISOString() });
+      return <LetterFiles files={[]} later={later} until={laterUntil} letterId="L" onChanged={again} />;
+    };
+    const { rerender } = render(view(true));
+    expect(screen.getByRole('status').textContent).toBe('停在 62%，过后自己接着取。');
+    expect(screen.getByText('5 天后就取不到了。')).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(6500);
+    expect(again).not.toHaveBeenCalled();
+    rerender(view(false));
+    expect(screen.getByRole('status').textContent).toBe('正在取，62%');
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(again).toHaveBeenCalled();
+    vi.useRealTimers();
   });
 });

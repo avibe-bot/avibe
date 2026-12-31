@@ -243,6 +243,7 @@ def test_quota_after_continuation_owns_both_runs_through_two_empty_attempts(call
     assert [h.requests.get_run(r.id)['status'] for r in pair] == ['succeeded'] * 2
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_unanswered_person_question_keeps_its_place_and_is_never_quoted_to_the_senders(callers):
     from storage import messages_service
     from storage.session_delegations import turn_took_person_input

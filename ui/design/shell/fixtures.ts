@@ -75,9 +75,8 @@ export interface WorkbenchFixtures {
   instanceRole?: InstanceRole | null;
   /** The principal the viewer's own Chat rows are written as (`local`, `remote:<sub>`). */
   readerPrincipal?: string;
-  /** `/api/session` says the one list of topics is on (`topic_list`); off when omitted.
-   *  Pass `true` for the switch with empty groups on `fixtures.projects`, or a `TopicListFixture`
-   *  to populate `TopicListContext` and `TopicUnreadContext` in `DesignShell`. */
+  /** Optional `TopicListFixture` to populate `TopicListContext` and `TopicUnreadContext`
+   *  in `DesignShell` (pass `true` for empty groups on `fixtures.projects`). */
   topicList?: boolean | TopicListFixture;
   /** `/api/session` says letters between friends are on (`letters`); off when omitted. */
   letters?: boolean;
@@ -98,8 +97,6 @@ export interface WorkbenchFixtures {
   projectsLoading?: boolean;
   /** Sessions under each project id (keyed by projectId). */
   sessionsByProject?: Record<string, WorkbenchSession[]>;
-  /** Standalone active sessions for the legacy "Not in a Project" group. */
-  unscopedSessions?: WorkbenchSession[];
   expandedProjects?: string[];
   /** Expanded projects whose first page of Sessions is still being read. */
   sessionsLoading?: string[];
@@ -358,6 +355,7 @@ export const bot = (handle: string, displayName: string, role: string, avatar: B
   session_id: `ses_${handle}`,
   builtin: handle === 'main',
   hide_details: true,
+  voice: 'longanlingxin_v3.1',
 });
 
 /** The main Bot as a new install has it: the mascot, and the localized default name. */

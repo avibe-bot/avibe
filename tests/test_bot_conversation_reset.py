@@ -12,6 +12,7 @@ import httpx
 import pytest
 from sqlalchemy import update
 
+from core import async_timeouts
 from core.agent_core.agent.loop import Agent
 from core.agent_core.ai.anthropic import wire_request
 from core.agent_core.ai.provider import Done, ProviderError
@@ -761,7 +762,7 @@ async def test_unread_words_run_once_after_a_stop_and_a_reset(engine, session, t
             assert (await manager.cancel(bot_id, person_stop=True))["ok"]
         if stop_order == "manual":
             await asyncio.wait_for(running, 3)
-            async with asyncio.timeout(3):
+            async with async_timeouts.timeout(3):
                 while len(bot.provider.requests) == 1:
                     await asyncio.sleep(0.01)
             _wire, new_wire = map(_wire_bytes, bot.provider.requests)
@@ -1005,9 +1006,13 @@ async def test_internal_reset_writes_localized_divider(engine, session, tmp_path
     from core import inbox_events, internal_server
     from vibe.i18n import t
 
+    from storage import seen_messages
+
     bot_id = "ses_main"
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
+        # The eyes of a message that a crash left open: nobody is at it any more.
+        seen_messages._hold(conn, bot_id, bot_id, {"message_id": "msg_left", "at": "2026-12-30T06:00:00.000000Z", "read": True}, "2026-12-30T06:00:00.000000Z")
     bot = _Harness(engine, tmp_path, "avibe", [], session_id=bot_id)
     controller = TurnController()
     controller.agent_service.agents["vibey"] = bot.agent
@@ -1024,6 +1029,8 @@ async def test_internal_reset_writes_localized_divider(engine, session, tmp_path
     divider, = bot.rows("notify")
     assert divider["id"] == response.json()["message_id"]
     assert divider["content_text"] == t("error.conversationReset.divider", language) == expected
+    with engine.connect() as conn:
+        assert seen_messages._held(conn, bot_id)["over"]
 
 
 @pytest.mark.parametrize("same_session", [True, False], ids=["own-turn", "other-session"])

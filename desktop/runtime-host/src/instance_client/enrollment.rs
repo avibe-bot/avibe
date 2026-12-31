@@ -65,6 +65,7 @@ impl EnrollmentFlow {
                 relationship: Relationship::Owner,
                 owner_email: None,
                 available: true,
+                version: None,
             };
             instance_origin(&instance).map_err(|_| ClientError::new("invalid_local_descriptor"))?;
             let backend =

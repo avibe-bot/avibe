@@ -622,6 +622,7 @@ def test_ios_ancestor_opt_in_is_confined_to_trusted_publishers() -> None:
     ("publish.yml", "publish-avibe-os", "pypa/gh-action-pypi-publish@"),
     ("publish.yml", "publish-vibe-remote", "pypa/gh-action-pypi-publish@"),
     ("desktop-release.yml", "stage-macos", "desktop_release.py stage"),
+    ("desktop-release.yml", "stage-rc-macos", "desktop_release.py stage"),
     ("desktop-release.yml", "stage-desktop", "desktop_release.py stage"),
     ("desktop-release.yml", "announce-stable", "github_release.py announce"),
 ])
@@ -1174,7 +1175,8 @@ _NIGHTLY_BROWSER_COMMANDS = (
     "show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts "
     "project-expansion-return.spec.ts cocoon-script-editor.spec.ts geometry.spec.ts native-keyboard.spec.ts "
     "inbox-two.spec.ts topic-rows.spec.ts topic-row-swipe.spec.ts",
-    "run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts",
+    "run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts "
+    "page-file-failure.spec.ts",
     "run test:model-provider",
     "run test:web-fetch",
     "run test:voice-shortcut",
@@ -1773,13 +1775,25 @@ def test_hosted_wire_gate_judges_a_pull_requests_engine_change_and_blocks_merge(
         git("-c", "user.name=CI Fixture", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
         return git("rev-parse", "HEAD")
 
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sleep_stub = bin_dir / "sleep"
+    sleep_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleep_stub.chmod(0o755)
+
     def changed(base: str, head: str, event: str = "pull_request") -> tuple[int, str]:
         git("checkout", "-q", head)
         output = tmp_path / "output"
         output.write_text("")
         result = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", steps[detect]["run"]], cwd=repo,
-            env={**os.environ, "BASE_SHA": base, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)},
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "BASE_SHA": base,
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_OUTPUT": str(output),
+            },
             capture_output=True, text=True,
         )
         return result.returncode, output.read_text()

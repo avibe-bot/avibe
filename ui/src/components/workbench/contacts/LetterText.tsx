@@ -1,4 +1,5 @@
-// The words of a letter: plain text, never Markdown, never a link. avibe.bot marks a link in an ordinary mail whose words
+// The words of an ordinary mail (incoming or outgoing): plain text, never Markdown, never a link. (Letters between
+// Avibes use `Markdown` with `untrusted` instead.) avibe.bot marks a link in an incoming ordinary mail whose words
 // name another place than it leads to. What is said about it stands apart from the letter's own words, or anybody could
 // write the same sentence.
 import { useTranslation } from 'react-i18next';

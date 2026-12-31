@@ -51,7 +51,7 @@ from time import monotonic
 from typing import Callable, Final, Mapping, Optional, Sequence
 
 from core.read_attribution import count_logical, track_read_op
-from config.json_time import utc_now as _utc_now
+from config.json_time import parse_iso_datetime, utc_now as _utc_now
 
 from .fast_mode import FAST_SPEED
 from .identifiers import persisted_ledger_key, usage_ledger_key
@@ -443,7 +443,7 @@ def _instant(value: object) -> Optional[datetime]:
     if not isinstance(value, str) or _calendar_day(value) is not None:
         return None
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = parse_iso_datetime(value)
     except ValueError:
         return None
     return _carried(parsed)
@@ -638,7 +638,7 @@ def _hour_key_parts(value: object, *, day: Optional[date] = None) -> Optional[tu
     if not isinstance(value, str) or not value.strip() or _calendar_day(value.strip()) is not None:
         return None
     try:
-        parsed = datetime.fromisoformat(value.strip())
+        parsed = parse_iso_datetime(value.strip())
     except ValueError:
         return None
     try:

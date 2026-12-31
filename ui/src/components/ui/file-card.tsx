@@ -21,7 +21,7 @@ import { cn } from '@/lib/utils';
 // fetch so we don't have to download the file to label it. Composed from the
 // design-system ``Button`` (ghost/icon) rather than hand-rolled controls.
 
-const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'avif', 'ico', 'heic']);
+const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'avif', 'ico', 'heic', 'heif']);
 const ARCHIVE_EXT = new Set(['zip', 'tar', 'gz', 'tgz', 'rar', '7z', 'bz2', 'xz']);
 const DOC_EXT = new Set(['doc', 'docx', 'txt', 'md', 'rtf', 'csv', 'json', 'log', 'yaml', 'yml', 'xml', 'html']);
 
@@ -49,13 +49,15 @@ function nodeText(node: React.ReactNode): string {
 type Meta = { name?: string; ext?: string; size?: number | null; content_type?: string };
 
 export const FileCard: React.FC<{
-  href: string;
+  /** Without it the file is only named: its bytes are not here, and there is nothing to press. */
+  href?: string;
   children?: React.ReactNode;
   /** The caller knows the file (a letter's): nothing is asked, and nothing opens or plays here but by `onLook`. */
   known?: { size: number; onLook?: () => void };
   /** The row stands on a card already (a letter's paper): it is drawn without a box of its own. */
   plain?: boolean;
-}> = ({ href, children, known, plain = false }) => {
+}> = ({ href: given, children, known, plain = false }) => {
+  const href = given ?? '';
   const { t } = useTranslation();
   const viewer = useFileViewer();
   const sessionId = useMediaSession();
@@ -150,23 +152,25 @@ export const FileCard: React.FC<{
                 </a>
               </Button>
             ))}
-          <Button asChild variant="ghost" size="icon" className="size-8 text-mint-ink" aria-label={t('chat.media.download')}>
-            <a
-              href={mediaDownloadHref(href)}
-              download
-              onClick={(e) => {
-                if (e.defaultPrevented) return;
-                if (proxy && downloadAttachment && (!downloadAttachment.chatOnly || sessionId)
-                    && downloadAttachment.start({ href, filename: meta?.name || label || t('chat.media.attachment'), size: meta?.size })) {
-                  e.preventDefault();
-                } else {
-                  handleMediaDownloadClick(e, href, meta?.name || label);
-                }
-              }}
-            >
-              <Download className="size-4" />
-            </a>
-          </Button>
+          {given ? (
+            <Button asChild variant="ghost" size="icon" className="size-8 text-mint-ink" aria-label={t('chat.media.download')}>
+              <a
+                href={mediaDownloadHref(href)}
+                download
+                onClick={(e) => {
+                  if (e.defaultPrevented) return;
+                  if (proxy && downloadAttachment && (!downloadAttachment.chatOnly || sessionId)
+                      && downloadAttachment.start({ href, filename: meta?.name || label || t('chat.media.attachment'), size: meta?.size })) {
+                    e.preventDefault();
+                  } else {
+                    handleMediaDownloadClick(e, href, meta?.name || label);
+                  }
+                }}
+              >
+                <Download className="size-4" />
+              </a>
+            </Button>
+          ) : null}
         </span>
       </span>
       {inlineAudio && <audio controls preload="metadata" src={href} aria-label={title} className="h-9 w-full min-w-0" />}

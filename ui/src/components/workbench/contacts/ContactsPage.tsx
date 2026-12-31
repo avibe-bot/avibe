@@ -22,7 +22,6 @@ import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProject
 import { hasInAppBackEntry } from '@/lib/navigationHistory';
 import { isSettingsEntryPath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { usePartnerTopics } from '@/lib/topicList/usePartnerTopics';
-import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useMinute } from '@/lib/useMinute';
 
@@ -104,6 +103,8 @@ function friendsDetailPath(selection: FriendsDetailSelection): string {
 
 function scrollOwner(root: HTMLElement | null): HTMLElement | null {
   if (!root) return null;
+  const splitList = root.querySelector<HTMLElement>('[data-split-list-scroll]');
+  if (splitList && getComputedStyle(splitList).overflowY !== 'visible') return splitList;
   const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
   if (shell && getComputedStyle(shell).overflowY !== 'visible') return shell;
   return root.ownerDocument.scrollingElement as HTMLElement | null;
@@ -177,7 +178,6 @@ export function ContactsPage({
   const minute = useMinute();
   const now = minute * 60_000;
 
-  const topicsEnabled = useTopicListEnabled();
   const canManage = capabilities.can_manage_instance === true;
   const isOwner = capabilities.is_instance_owner === true; // Letters alone, until they open too.
   const canReadBots = capabilities.can_read_instance === true || canManage;
@@ -555,7 +555,7 @@ export function ContactsPage({
     [api, botForHandle, navigate],
   );
   const handleSelectPartner = useCallback(
-    (handle: string) => {
+    (handle: string, more?: object) => {
       if (handle === effectiveHandle) {
         if (canReadBots && !isPageHidden()) {
           noteDirectCardRead();
@@ -568,7 +568,7 @@ export function ContactsPage({
         if (!isDesktop) savePhoneScroll();
       }
       const state = nextCardHistoryState();
-      navigate(contactCardPath(handle), state ? { state } : undefined);
+      navigate(contactCardPath(handle), state || more ? { state: { ...state, ...more } } : undefined);
     },
     [
       canReadBots,
@@ -644,6 +644,16 @@ export function ContactsPage({
     }
     navigate('/contacts', { replace: true });
   }, [currentListDepth, navigate]);
+
+  const cardFromMail = (location.state as { fromMail?: boolean } | null)?.fromMail === true;
+  const handleCardBack = useCallback(() => {
+    if (cardFromMail && hasInAppBackEntry(window.history.state)) {
+      navigate(-1);
+      return;
+    }
+    handleBackToList();
+  }, [cardFromMail, handleBackToList, navigate]);
+  const cardBackLabel = cardFromMail ? t('contacts.mail.title') : undefined;
 
   const activeMail = activeFriendsDetail?.kind === 'mail' ? activeFriendsDetail.mail : null;
   const coldPushStrangerLetter = Boolean(
@@ -969,7 +979,8 @@ export function ContactsPage({
         loading={activeCardLoading || (!botsLoaded && !activePartner)}
         notFound={activeCardNotFound || (botsListed && !activePartner)}
         error={activePartner ? activeCardError : listError ?? activeCardError}
-        onBack={!isDesktop && detailOpen ? handleBackToList : undefined}
+        onBack={(!isDesktop && detailOpen) || cardFromMail ? handleCardBack : undefined}
+        backLabel={cardBackLabel}
         onNavigate={handleNavigate}
         emailSlot={emailSlot}
         renderWaitRow={(wait) => <CardWaitRow wait={wait} />}
@@ -979,7 +990,7 @@ export function ContactsPage({
             ? () => openMail({ bot: effectiveHandle }, undefined, { fromPartner: true })
             : undefined
         }
-        newTopicHref={topicsEnabled && capabilities.can_chat ? newTopicPath({ partner: effectiveHandle, projectId: null }) : null}
+        newTopicHref={capabilities.can_chat ? newTopicPath({ partner: effectiveHandle, projectId: null }) : null}
         topics={partnerTopics}
         onSelectDealingFriend={(key) => {
           const { id, name } = readOwnKey(key);
@@ -1027,8 +1038,10 @@ export function ContactsPage({
           onOpenAllLetters={() => openMail({ card: targetId, name: partnerName })}
           onEditFriend={!ownMatch ? friendsState.editFriend : partnerName ? (input) => friendsState.editFriend({ ...input, partner: partnerName }) : undefined}
           onRemoveFriend={handleRemoveFriend}
+          onAddAgain={!ownMatch && lettersEnabled ? openAddDialog : undefined}
           onBlockFriend={friendsState.blockFriend}
-          onBack={!isDesktop ? handleBackToList : undefined}
+          onBack={!isDesktop || cardFromMail ? handleCardBack : undefined}
+          backLabel={cardBackLabel}
         />
       );
     } else {
@@ -1059,7 +1072,8 @@ export function ContactsPage({
           accountHref={AVIBE_BOT_APP_URL}
           onUnblock={handleUnblockFriend}
           onRetryRefresh={() => void friendsState.refresh()}
-          onBack={!isDesktop ? handleBackToList : undefined}
+          onBack={!isDesktop || cardFromMail ? handleCardBack : undefined}
+          backLabel={cardBackLabel}
         />
       );
     }
@@ -1107,6 +1121,7 @@ export function ContactsPage({
           fromInbox={mailFromInbox}
           now={now}
           isDesktop={isDesktop}
+          historyKey={location.key}
           botForHandle={botForHandle}
           botsListed={botsListed}
           resolveBotName={resolveBotName}
@@ -1117,6 +1132,14 @@ export function ContactsPage({
           onLeave={leaveMail}
           onAskAgain={openAddDialog}
           onTalk={talkAboutLetter}
+          onOpenCard={(target) => {
+            if (target.kind === 'blocked') {
+              openFriendsDetail({ kind: 'blocked', id: target.id }, undefined, { fromMail: true });
+            } else {
+              openFriendsDetail({ kind: 'friend', id: target.id, name: target.name ?? null }, undefined, { fromMail: true });
+            }
+          }}
+          onOpenPartner={(handle) => handleSelectPartner(handle, { fromMail: true })}
         />
       ) : (
       <ContactsPageView
@@ -1145,6 +1168,9 @@ export function ContactsPage({
         onSelectBlocked={handleSelectBlocked}
         onNavigate={handleNavigate}
         onPartnersPointerHoldChange={setPointerHeld}
+        isDesktop={isDesktop}
+        historyKey={location.key}
+        detailKey={effectiveHandle ? `partner:${effectiveHandle}` : outsideKey}
       />
       )}
       {lettersEnabled ? (

@@ -455,7 +455,7 @@ describe('DetailSession', () => {
   it('renders a deleted session as a label, not a link', () => {
     const html = render(<DetailSession summary={NO_SESSION} sessionId="sess-gone" />);
 
-    expect(html).toContain('Session deleted');
+    expect(html).toContain('Conversation deleted');
     expect(html).toContain('sess-gone');
     expect(html).not.toContain('<a ');
     expect(html).not.toContain('/chat/');
@@ -495,7 +495,7 @@ describe('DetailSession', () => {
   it('says so when nothing is bound', () => {
     const html = render(<DetailSession summary={NO_SESSION} sessionId={null} />);
 
-    expect(html).toContain('No bound session');
+    expect(html).toContain('No bound conversation');
     expect(html).not.toContain('<a ');
   });
 });

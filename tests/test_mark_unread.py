@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import select
 
 from core import web_push_notifications as push
-from storage import messages_service as service, migrations, topic_list_setting
+from storage import messages_service as service, migrations
 from storage.db import create_sqlite_engine, get_cached_sqlite_engine
 from storage.migration_policy import classify_migration
 from storage.models import agent_sessions, messages
@@ -25,7 +25,6 @@ from vibe.sse_broker import broker
 def conversation(request, management_http):  # noqa: F811
     engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         if request.param == 'chat':
             return request.param, _chat(conn)
     return request.param, open_conversation(request.param)
@@ -69,7 +68,7 @@ def test_reminder_across_devices(conversation, management_http, monkeypatch):  #
             for unread_only in (True, False):
                 cards = service.list_inbox_sessions(conn, topics=True, unread_only=unread_only)['sessions']
                 assert [c['unread_count'] for c in cards if c['session_id'] == sid] == ([] if unread_only and not n else [n])
-            assert push._badge_count_for_user_key(conn, user_key='local', contexts={}) == n
+            assert push._badge_count_for_user_key(conn, user_key='local', contexts={}, preferences={}) == n
         if room != 'main':
             tree = second('GET', '/api/topic-list').get_json()
             assert tree['root']['unread'] == n

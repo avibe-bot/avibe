@@ -8,7 +8,8 @@ import json
 import pytest
 
 from core import closing_slip
-from storage import matters, message_deliveries as store, quota_continuations as quota
+from core.speaking_texts import unheard_line
+from storage import matters, message_deliveries as store, message_reactions, quota_continuations as quota
 from storage.background_turn_runs import run_update_event_transaction
 from storage.models import agent_sessions
 from tests.test_partner_topic_talk import _start_topic, create, local_owner, send, talk  # noqa: F401
@@ -21,13 +22,14 @@ from tests.two_rooms import begin, hear, step
 pytestmark = pytest.mark.asyncio
 
 
-def _comes_back(engine, turn):
+def _comes_back(engine, turn, length=40):
     """The command in the line, or None."""
     with engine.begin() as conn:
-        lost = closing_slip.lost(conn, turn, 40)[0]
-        back = closing_slip.bring_back(conn, PERSON, turn, 40)
+        lost = closing_slip.lost(conn, turn, length)[0]
+        back = closing_slip.bring_back(conn, PERSON, turn, length)
     assert (back is not None) is lost
-    return back and back[1].partition('To say this to the user: ')[2].rstrip(']')
+    before, after = unheard_line('HERE').split('vibe send HERE')
+    return back and back[1].removeprefix(before).removesuffix(after)
 
 
 def _his_address(owner, room):
@@ -54,6 +56,8 @@ async def test_after_a_wait_for_the_quota(talk, here, told):  # noqa: F811
         assert quota.pending(conn, PERSON)
     _, later = await _accept(gate, PERSON)
     assert later != turn and _comes_back(engine, later) == (None if told else _his_address(owner, here))
+    with engine.connect() as conn:  # What stands there of the failure is no answer.
+        assert closing_slip.lost(conn, later, 0)[0] is not told
     # And whoever else spoke in the first one is still behind what the later one writes down for itself (``storage.matters``).
     said = {'platform_specific': {'im_origin': {'role': 'member'}}}
     with engine.begin() as conn:
@@ -81,6 +85,8 @@ async def test_after_he_pressed_retry(talk, here, told):  # noqa: F811
     assert pressed.status_code in (200, 202), pressed.get_json()
     again = await begin(engine, wakes[-1], 'turn_again')
     assert _comes_back(engine, again) == (None if told else _his_address(owner, here))
+    with engine.connect() as conn:  # The notice that it failed is no answer.
+        assert closing_slip.lost(conn, again, 0)[0] is not told
 
 
 async def test_what_was_said_before_his_last_words_does_not_answer_them(talk, here):  # noqa: F811
@@ -135,7 +141,7 @@ async def test_a_letter_that_was_left_unread_does_not_ask_his_question_again(tal
 
 @pytest.mark.parametrize('told', [False, True])
 @pytest.mark.parametrize('ids', [('turn_a', 'turn_b'), ('turn_b', 'turn_a')])
-async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, ids, told):  # noqa: F811
+async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, monkeypatch, ids, told):  # noqa: F811
     engine, owner, wakes = talk
     owner = local_owner()
     topic = create(owner, 'main')
@@ -154,6 +160,11 @@ async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, ids, t
             {**json.loads(one['delivery_history_json']), 'events': [{'kind': quota.KIND, 'cut_turn_id': turn} for turn in ids]}), one['id']))
         one = store.get_delivery(conn, one['id'])
     assert _comes_back(engine, await begin(engine, one, 'turn_later')) == (None if told else _his_address(owner, PERSON))
+    # He is asked about the last one. Words that nobody was to read can answer both, and stand where the fewest read.
+    monkeypatch.setattr(closing_slip, '_before_and_after_the_line', lambda _conn, _sid, turn, said, **_: (said, '42, and 43.', None, turn))
+    with engine.connect() as conn:
+        shown = closing_slip.unsaid(conn, PERSON, 'turn_later', 'I said so.')
+    assert (shown and (shown.words, shown.address, shown.app)) == (None if told else ('42, and 43.', topic, False))
 
 
 @pytest.mark.parametrize('asked, mail, length, comes', [
@@ -179,6 +190,73 @@ async def test_a_mail_on_its_card_is_told(talk, here, asked, mail, length, comes
     _writes_a_mail(engine, here, **mail)
     with engine.connect() as conn:
         assert closing_slip.lost(conn, turn, length)[0] is comes
+
+
+@pytest.mark.parametrize('sees, comes', [
+    ('nothing', True), ('an emoji', False), ('a mail', False), ('a card of the Vault', False), ('a card of before', True), ('a card of somebody else', True),
+    ('a card he has decided', True), ('that it failed', True), ('his to-do struck with a word', False), ('one he struck himself', True), ('one struck of another Session', True)])
+async def test_an_end_without_words_is_asked_about_where_he_sees_nothing(talk, here, sees, comes):  # noqa: F811
+    """Product, 2026-12-30: told means anything he can see. He may have asked a question: there are no words that could say more."""
+    from storage import message_todos, messages_service
+
+    engine, owner, wakes = talk
+    turn, his = await _asked(engine, owner, wakes, here, 'May I?')
+    with run_update_event_transaction(engine) as conn:
+        if sees == 'an emoji':
+            message_reactions.write(conn, here, his['id'], message_reactions.AGENT, {'emoji': '👍', 'at': '2026-12-30T00:00:00Z'}, '2026-12-30T00:00:00Z')
+        elif 'card' in sees:
+            conn.exec_driver_sql("INSERT INTO vault_requests (id, request_type, requester, status, created_at) VALUES ('vrq', 'access', ?, ?, ?)", (
+                json.dumps({'session_id': 'sesk8m4q2p7x' if 'somebody' in sees else PERSON}), 'denied' if 'decided' in sees else 'pending',
+                '2020-01-01T00:00:00Z' if 'before' in sees else '9999-12-27T00:00:00Z'))
+        elif sees == 'that it failed':
+            row = messages_service.append(conn, scope_id=None, session_id=here, platform='avibe', author='agent', message_type='notify', text='Failed', metadata={'event': 'backend_failure'})
+            conn.exec_driver_sql("UPDATE messages SET created_at = '9999-12-27T00:00:00Z' WHERE id = ?", (row['id'],))
+        elif 'struck' in sees:
+            message_todos.put(conn, 'sesk8m4q2p7x' if 'another' in sees else here, 'msg_todo', 0, by=message_reactions.AGENT, line='choose')
+            who = 'owner' if 'himself' in sees else message_reactions.AGENT
+            assert message_todos.strike(conn, 'msg_todo', 0, by=who, why=None if who == 'owner' else 'Done, all nine.')
+    if sees == 'a mail':
+        _writes_a_mail(engine, here)
+    assert _comes_back(engine, turn, 0) == (_his_address(owner, here) if comes else None)
+
+
+@pytest.mark.parametrize('put, comes', [('2020-01-01T00:00:00Z', True), ('9999-12-27T00:00:00Z', False)], ids=['before his second one', 'since'])
+async def test_an_emoji_on_another_message_of_the_turn_counts_since_his_last_words(talk, here, put, comes):  # noqa: F811
+    engine, owner, wakes = talk
+    turn, his = await _asked(engine, owner, wakes, here, 'Thanks')
+    _say(owner, here, 'And how is Pip?', 'second')
+    await hear(engine, turn, wakes[-1])
+    with run_update_event_transaction(engine) as conn:
+        message_reactions.write(conn, here, his['id'], message_reactions.AGENT, {'emoji': '👍', 'at': put}, put)
+    assert (_comes_back(engine, turn, 0) is not None) is comes
+
+
+@pytest.mark.parametrize('room, comes', [('telegram::channel::-100123', False), ('telegram::channel::-100123::thread::4', False), ('telegram::user::7', True)])
+async def test_what_he_does_not_have_to_be_told_in_a_group(talk, monkeypatch, room, comes):  # noqa: F811
+    """"Max, shall we have lunch?" is heard there too. In his own chat with the Agent he waits as on the page. Words that are lost come back as ever."""
+    engine, owner, wakes = talk
+    turn, _ = await _asked(engine, owner, wakes, PERSON, 'Max, shall we have lunch?')
+    heard = closing_slip._heard_last
+    monkeypatch.setattr(closing_slip, '_heard_last', lambda *a: {**heard(*a), 'im_room': room, 'im_number': 5})
+    with engine.connect() as conn:
+        assert closing_slip.lost(conn, turn, 0)[0] is comes and closing_slip.lost(conn, turn, 40)[0]
+
+
+@pytest.mark.parametrize('card', [False, True])
+async def test_a_comment_on_a_page_without_words_of_his(talk, monkeypatch, card):  # noqa: F811
+    engine, owner, wakes = talk
+    turn, _ = await _asked(engine, owner, wakes, PERSON, 'This line is wrong')
+    monkeypatch.setattr(closing_slip, '_heard_last', lambda *a: None)
+    with run_update_event_transaction(engine) as conn:
+        if card:
+            conn.exec_driver_sql("INSERT INTO vault_requests (id, request_type, requester, status, created_at) VALUES ('vrq', 'access', ?, 'pending', '9999-12-27T00:00:00Z')", (json.dumps({'session_id': PERSON}),))
+        assert closing_slip.lost(conn, turn, 0)[0] is not card
+
+
+async def test_the_look_for_what_he_sees_goes_by_the_index(talk):  # noqa: F811
+    with talk[0].connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + closing_slip.WAITS_OR_STRUCK, dict(since='2026', sid='s', rooms='[]'))]
+    assert any('ix_vault_requests_status_created (status=? AND created_at>?)' in step for step in plan) and any('ix_todos_struck (struck_at>?)' in step for step in plan), plan
 
 
 async def test_the_look_for_the_card_goes_by_the_partners_mails_since_then(talk):  # noqa: F811
@@ -213,7 +291,7 @@ def _writes_a_mail(engine, room, *, bot='main', asks='stranger', ago=0, approved
         topic = None if topic else 'top7k2m9x4qa'
     one = mail_sending.Draft(bot, 'pip', 'here', 'Pip', 'li@example.com', 'Thursday', 'At three on Thursday?', None, (), asks)
     with run_update_event_transaction(engine) as conn:
-        mail_sending._keep(conn, Binding('https://avibe.test', 'here'), 'epoch', 'mail_1', 'letter_1', one, [], 'digest', now, topic)
+        mail_sending._keep(conn, Binding('https://avibe.test', 'here'), 'epoch', 'mail_1', 'letter_1', one, [], 'digest', now, topic, '<p>At three on Thursday?</p>')
         if to_avibe:  # Its question stands elsewhere: a letter between Avibes is no ordinary mail.
             pairing = dict(backend_origin='https://avibe.test', local_instance_id='here')
             conn.exec_driver_sql('DELETE FROM mail_sending')

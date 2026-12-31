@@ -825,6 +825,9 @@ class WeChatBot(BaseIMClient):
         suffix = Path(title or file_path).suffix.lower()
         return suffix in {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
+    def shows_title(self, title: str, file_path: str, *, is_image: bool) -> bool:
+        return not (is_image or self._is_video_file(file_path) or self._is_video_file(file_path, title))  # Both go without any name.
+
     async def upload_file_from_path(
         self,
         context: MessageContext,
@@ -1565,7 +1568,7 @@ class WeChatBot(BaseIMClient):
         if parsed and parsed[0] == "stop" and (handler := self.on_command_callbacks.get("stop")):
             if self.sessions and not self.sessions.try_record_processed_message(*disposition):
                 return
-            self._spawn_scoped_stop(from_user, context, handler, parsed[1], notice=self._t("error.stopFailedShort", context.channel_id))
+            self._spawn_scoped_stop(from_user, self._run_stop(context, handler, parsed[1]))
             return
         if await self.dispatch_text_command(
             context,

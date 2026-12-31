@@ -12,7 +12,6 @@ import pytest
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import text
 from core.reply_enhancer import strip_cut_controls
-from storage import topic_list_setting
 from storage import agent_activity_service
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
@@ -47,13 +46,13 @@ async def test_marked_half_stays_in_activity(engine, session, tmp_path, publishe
 
     with engine.begin() as conn:
         _insert_session(conn, 'ses_main', _SCOPES['avibe'])
-        topic_list_setting.update_settings(conn, {'enabled': True})
     continuation_policy(initial_delay_s=0)
     h = _Harness(engine, tmp_path, 'avibe', [_cut('Half.', again=False)], session_id='ses_main')
     await h.agent.handle_message(h.request('write'))
     assert _shown(h) == (['notify'], ['Half.'])
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("scripts,chat,activity", [
     ([_cut("Half.", again=False)], ["Half.", "notify"], []),
     ([_cut(LONG, again=False)], [LONG, "notify"], []),
@@ -177,6 +176,7 @@ async def test_a_clean_end_without_an_answer_leaves_the_half_in_activity(
     assert _shown(harness) == ([], ["Half."]) and not harness.controller.terminals[0]["is_error"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_room_still_gets_each_text_once(
     engine, session, tmp_path, published, continuation_policy,  # noqa: F811
 ):

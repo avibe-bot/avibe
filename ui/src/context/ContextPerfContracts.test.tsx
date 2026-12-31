@@ -78,15 +78,6 @@ vi.mock('../lib/localSnapshots', async (importOriginal) => {
   };
 });
 
-vi.mock('../lib/projectSessionSnapshots', () => ({
-  cachedProjectSessions: () => null,
-  cachedSessionProjects: () => new Map(),
-  forgetProjectSessions: () => {},
-  forgetProjectSessionsListing: () => {},
-  hydrateProjectSessionSnapshots: () => Promise.resolve(),
-  rememberProjectSessions: () => {},
-}));
-
 vi.mock('../lib/projectExpansionSnapshot', () => ({
   readExpandedProjects: () => Promise.resolve(null),
   rememberExpandedProjects: () => {},
@@ -200,17 +191,27 @@ afterEach(() => {
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
 });
 
-describe('WorkbenchProjectsContext split, reconcile pagination, and agent_activity coalescing', () => {
+describe('WorkbenchProjectsContext split and isolation', () => {
   it('does not re-render useWorkbenchProjectsActions consumers on expand, session status, or title updates', async () => {
     const project = makeProject('p1');
     const session = makeSession('ses_1', 'p1');
+    const row = {
+      ...session,
+      partner: null,
+      sentence: null,
+      sorted_at: '2026-01-01T00:00:00Z',
+      unread: 0,
+      capabilities: { can_chat: true, can_move: true, can_edit: true },
+    };
     let handlers: WorkbenchEventHandlers | null = null;
     mockedApiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
+      readTopicList: vi.fn().mockResolvedValue({
         projects: [project],
-        sessions: { p1: { sessions: [session], next_before_id: null } },
+        root: { rows: [], total: 0, next: null, unread: 0 },
+        open: { p1: { rows: [row], total: 1, next: null, unread: 0 } },
+        unread_projects: {},
       }),
-      listSessions: vi.fn().mockResolvedValue({ sessions: [session], next_before_id: null }),
+      readTopicPage: vi.fn().mockResolvedValue({ rows: [row], total: 1, next: null, unread: 0 }),
       getSession: vi.fn().mockResolvedValue(session),
       connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
         handlers = h;
@@ -269,243 +270,6 @@ describe('WorkbenchProjectsContext split, reconcile pagination, and agent_activi
     expect(actionsRenders).toBe(rendersAfterBoot);
   });
 
-  it('batches reconcileSessions up to 200 rows per request instead of limit 8', async () => {
-    const project = makeProject('p1');
-    const loaded80 = Array.from({ length: 80 }, (_, idx) => makeSession(`ses_${idx}`, 'p1'));
-    let handlers: WorkbenchEventHandlers | null = null;
-    const listSessions = vi.fn().mockResolvedValue({ sessions: loaded80, next_before_id: null });
-    mockedApiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
-        projects: [project],
-        sessions: { p1: { sessions: loaded80, next_before_id: null } },
-      }),
-      listSessions,
-      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
-        handlers = h;
-        return () => {};
-      }),
-    };
-
-    const Reader = () => {
-      useWorkbenchProjectsTree();
-      return null;
-    };
-
-    render(
-      <ToastContext.Provider value={{ showToast: () => undefined }}>
-        <WorkbenchProjectsProvider>
-          <Reader />
-        </WorkbenchProjectsProvider>
-      </ToastContext.Provider>,
-    );
-    await settle();
-
-    act(() => {
-      handlers?.onSessionActivity?.({
-        session_id: 'ses_0',
-        scope_id: 'scope_p1',
-        event: 'user_message',
-      });
-    });
-    await settle();
-
-    expect(listSessions).toHaveBeenCalledTimes(1);
-    expect(listSessions).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p1', limit: 80 }));
-  });
-
-  it('coalesces bursty agent_activity events per project into a single reconciled fetch', async () => {
-    vi.useFakeTimers();
-    const project = makeProject('p1');
-    const session = makeSession('ses_1', 'p1');
-    let handlers: WorkbenchEventHandlers | null = null;
-    const listSessions = vi.fn().mockResolvedValue({ sessions: [session], next_before_id: null });
-    mockedApiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
-        projects: [project],
-        sessions: { p1: { sessions: [session], next_before_id: null } },
-      }),
-      listSessions,
-      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
-        handlers = h;
-        return () => {};
-      }),
-    };
-
-    const Reader = () => {
-      useWorkbenchProjectsTree();
-      return null;
-    };
-
-    render(
-      <ToastContext.Provider value={{ showToast: () => undefined }}>
-        <WorkbenchProjectsProvider>
-          <Reader />
-        </WorkbenchProjectsProvider>
-      </ToastContext.Provider>,
-    );
-    await settle();
-    expect(listSessions).not.toHaveBeenCalled();
-
-    for (let i = 0; i < 6; i += 1) {
-      act(() => {
-        handlers?.onSessionActivity?.({
-          session_id: `ses_${i}`,
-          scope_id: 'scope_p1',
-          event: 'agent_activity',
-        });
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(100);
-      });
-    }
-    expect(listSessions).not.toHaveBeenCalled();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(450);
-    });
-    expect(listSessions).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not leave an orphaned trailing agent_activity timer when reconcileSessions is already in flight', async () => {
-    vi.useFakeTimers();
-    const project = makeProject('p1');
-    const session = makeSession('ses_1', 'p1');
-    let handlers: WorkbenchEventHandlers | null = null;
-    let resolveFirst!: (val: { sessions: WorkbenchSession[]; next_before_id: null }) => void;
-    const firstRead = new Promise<{ sessions: WorkbenchSession[]; next_before_id: null }>((resolve) => {
-      resolveFirst = resolve;
-    });
-    const listSessions = vi
-      .fn()
-      .mockReturnValueOnce(firstRead)
-      .mockResolvedValueOnce({ sessions: [session], next_before_id: null });
-    mockedApiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
-        projects: [project],
-        sessions: { p1: { sessions: [session], next_before_id: null } },
-      }),
-      listSessions,
-      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
-        handlers = h;
-        return () => {};
-      }),
-    };
-
-    const Reader = () => {
-      useWorkbenchProjectsTree();
-      return null;
-    };
-
-    render(
-      <ToastContext.Provider value={{ showToast: () => undefined }}>
-        <WorkbenchProjectsProvider>
-          <Reader />
-        </WorkbenchProjectsProvider>
-      </ToastContext.Provider>,
-    );
-    await settle();
-
-    // Start an immediate reconcile, then emit agent_activity mid-flight.
-    act(() => {
-      handlers?.onSessionActivity?.({
-        session_id: 'ses_1',
-        scope_id: 'scope_p1',
-        event: 'user_message',
-      });
-    });
-    await settle();
-    expect(listSessions).toHaveBeenCalledTimes(1);
-
-    act(() => {
-      handlers?.onSessionActivity?.({
-        session_id: 'ses_1',
-        scope_id: 'scope_p1',
-        event: 'agent_activity',
-      });
-    });
-
-    await act(async () => {
-      resolveFirst({ sessions: [session], next_before_id: null });
-      await firstRead;
-    });
-    await settle();
-    expect(listSessions).toHaveBeenCalledTimes(2);
-
-    // Advancing past debounce + max-wait must NOT fire an orphaned 3rd request.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2_000);
-    });
-    expect(listSessions).toHaveBeenCalledTimes(2);
-  });
-
-  it('passes cache: false on fenced fetchSessions retry so stale idle cache never overwrites live running state', async () => {
-    const project = makeProject('p1');
-    const idleSession = makeSession('ses_1', 'p1');
-    const runningSession: WorkbenchSession = { ...idleSession, agent_status: 'running' };
-    let handlers: WorkbenchEventHandlers | null = null;
-    let resolveInitial!: (val: { sessions: WorkbenchSession[]; next_before_id: null }) => void;
-    const initialRead = new Promise<{ sessions: WorkbenchSession[]; next_before_id: null }>((resolve) => {
-      resolveInitial = resolve;
-    });
-    const listSessions = vi
-      .fn()
-      .mockReturnValueOnce(initialRead)
-      .mockResolvedValueOnce({ sessions: [runningSession], next_before_id: null });
-    mockedApiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
-        projects: [project],
-        sessions: { p1: { sessions: [idleSession], next_before_id: null } },
-      }),
-      listSessions,
-      getSession: vi.fn().mockResolvedValue(runningSession),
-      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
-        handlers = h;
-        return () => {};
-      }),
-    };
-
-    let treeHandle: WorkbenchProjectsTree | null = null;
-    const Reader = () => {
-      const tree = useWorkbenchProjectsTree();
-      useEffect(() => {
-        treeHandle = tree;
-      }, [tree]);
-      const rows = tree.sessionsOf('p1').sessions ?? [];
-      return <span data-testid="fenced-status">{rows.map((r) => `${r.id}:${r.agent_status}`).join(',')}</span>;
-    };
-
-    render(
-      <ToastContext.Provider value={{ showToast: () => undefined }}>
-        <WorkbenchProjectsProvider>
-          <Reader />
-        </WorkbenchProjectsProvider>
-      </ToastContext.Provider>,
-    );
-    await settle();
-
-    // reloadSessions('p1') starts fetchSessions; while in flight, session.status arrives and fences it.
-    act(() => {
-      treeHandle?.reloadSessions('p1');
-    });
-    await settle();
-    expect(listSessions).toHaveBeenCalledTimes(1);
-
-    act(() => {
-      handlers?.onSessionStatus?.({ session_id: 'ses_1', agent_status: 'running' });
-    });
-    await act(async () => {
-      resolveInitial({ sessions: [idleSession], next_before_id: null });
-      await initialRead;
-    });
-    await settle();
-
-    expect(listSessions).toHaveBeenCalledTimes(2);
-    expect(listSessions).toHaveBeenLastCalledWith(
-      expect.objectContaining({ projectId: 'p1', cache: false }),
-    );
-    expect(screen.getByTestId('fenced-status').textContent).toBe('ses_1:running');
-  });
-
   it('keeps useWorkbenchProjectsActions compatible with direct WorkbenchProjectsContext.Provider mounts', () => {
     const mockRename = vi.fn();
     const mockTree = { renameProject: mockRename } as unknown as WorkbenchProjectsTree;
@@ -527,12 +291,22 @@ describe('WorkbenchProjectsContext split, reconcile pagination, and agent_activi
     const project = makeProject('p1');
     const session = makeSession('ses_1', 'p1');
     let handlers: WorkbenchEventHandlers | null = null;
+    const row = {
+      ...session,
+      partner: null,
+      sentence: null,
+      sorted_at: '2026-01-01T00:00:00Z',
+      unread: 0,
+      capabilities: { can_chat: true, can_move: true, can_edit: true },
+    };
     mockedApiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
+      readTopicList: vi.fn().mockResolvedValue({
         projects: [project],
-        sessions: { p1: { sessions: [session], next_before_id: null } },
+        root: { rows: [], total: 0, next: null, unread: 0 },
+        open: { p1: { rows: [row], total: 1, next: null, unread: 0 } },
+        unread_projects: {},
       }),
-      listSessions: vi.fn().mockResolvedValue({ sessions: [session], next_before_id: null }),
+      readTopicPage: vi.fn().mockResolvedValue({ rows: [row], total: 1, next: null, unread: 0 }),
       getSession: vi.fn().mockResolvedValue(session),
       connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
         handlers = h;

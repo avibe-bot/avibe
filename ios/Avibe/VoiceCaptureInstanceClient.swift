@@ -624,6 +624,9 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         let store = WKWebsiteDataStore.nonPersistent()
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = store
+        #if DEBUG
+        DebugLockdownMode.apply(to: configuration)
+        #endif
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         self.webView?.navigationDelegate = nil

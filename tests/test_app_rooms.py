@@ -287,7 +287,7 @@ async def send(bot, engine, tmp_path, published, monkeypatch):
     """A foreground command in a Turn whose final message is the answer on the page: the least a partner needs."""
     sid = bot[0].session_id
     h = _Harness(engine, tmp_path, "avibe", [], session_id=sid)
-    client = SimpleNamespace(send_message=AsyncMock(return_value="out"), format_markdown=lambda value: value)
+    client = SimpleNamespace(send_message=AsyncMock(return_value="out"), format_markdown=lambda value: value, shows_title=lambda *_, **__: False)
     h.controller.im_clients = {"avibe": h.controller.im_client}
     h.controller.im_clients.update({name: client for name in ("slack", "telegram", "lark", "wechat", "discord")})
     h.controller.is_im_transport_ready = lambda _: True
@@ -805,6 +805,7 @@ async def test_only_a_room_needs_a_turn_whose_prompt_knows_them(engine, bot, tmp
     assert [row.row_id for row in await h.context_rows() if row.kind == "input"].count(delivery) == 1
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_ordinary_session_knows_of_no_rooms(engine, session, bot, published, tmp_path):
     bind(engine, "slack::channel::C")
     h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))]])

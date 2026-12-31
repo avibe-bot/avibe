@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_asks, mail_friends, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_enclosed, mail_failures, mail_friends, mail_goes_up, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, _pin, blocked, remember_local, validate_peer
@@ -56,6 +56,7 @@ class Opened:
     sender_seal_key: str | None
     sender_sign_key: str
     sender_key_id: str
+    files: object = None  # `mail_relay.Lying`: what avibe.bot has for this letter.
 
 
 @dataclass(frozen=True)
@@ -292,7 +293,7 @@ class PeerMailStore:
             mail_friends.changed(conn)
         if confirmation:
             return Decision("discarded", receipt=value.receipt)
-        return self._store(conn, peer, value, bot, now)
+        return self._store(conn, peer, value, bot, now, opened)
 
     def known(self, conn: Connection, peer: Peer, name: str, bot: str | None) -> str | None:
         """Of an address that does not stand in Contacts: None if his partner has written to it, with his yes. Else why its letter lies with the
@@ -300,12 +301,12 @@ class PeerMailStore:
         k, who, scope = known.c, f"{name}@{peer.instance_id}", asdict(self.binding)
         # Until 12-29 the yes was written down by the Avibe. To whom it was is in the letter that left with it.
         o = outbox.c
-        before = select(letters.c.id).join(outbox, o.row_id == letters.c.id).filter_by(route="outgoing", from_bot=bot, to_bot=who, peer_instance_id=peer.instance_id).where(
+        before = select(letters.c.id).filter_by(route="outgoing", from_bot=bot, to_bot=who, peer_instance_id=peer.instance_id).join(outbox, o.row_id == letters.c.id).where(
             o.accepted_at.is_not(None) | o.attempted_at.is_not(None) | (o.state == "taken")).exists()
         wrote = conn.scalars(select(k.key_id).filter_by(**scope, bot=bot or "").where((k.who == who) | (k.who == peer.instance_id) & before)).all()
         return None if peer.key_id in wrote else "new_key" if wrote else "avibe"
 
-    def _store(self, conn: Connection, peer: Peer, value: Content, bot: str, now: datetime) -> Decision:
+    def _store(self, conn: Connection, peer: Peer, value: Content, bot: str, now: datetime, opened: Opened) -> Decision:
         friend, stranger = self._friend(conn, peer.instance_id), None
         quiet = "blocked" if friend and friend.blocked_at or mail_friends._entry(
             conn, asdict(self.binding), "blocked", f"{value.from_name}@{peer.instance_id}") else None
@@ -328,7 +329,8 @@ class PeerMailStore:
             envelope = replace(envelope, quiet=quiet)
         empty = not mail._has_unread(conn, bot)
         conn.execute(letters.insert().values(**asdict(envelope), body=value.body, peer_instance_id=peer.instance_id,
-                                            peer_message_id=value.message_id, claimed_date=value.date, stranger=stranger))
+                                            peer_message_id=value.message_id, claimed_date=value.date, stranger=stranger,
+                                            enclosed=mail_enclosed.facts(value.body, opened)))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
         self.answered(conn, parent, bot)
@@ -336,8 +338,16 @@ class PeerMailStore:
             mail_quiet.keep(conn, uid, now)
             conn.execution_options(mail_friends_changed=True)  # The owner's pages show it.
             return Decision("stored", row_id=uid, receipt=value.receipt)
+        self._files(conn, uid, now)
         mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
         return Decision("stored", row_id=uid, arrival=replace(envelope, from_bot=value.from_name), receipt=value.receipt)
+
+    @staticmethod
+    def _files(conn: Connection, uid: str, now: datetime) -> None:
+        """Of somebody he knows they come by themselves, as many as fit into the day."""
+        from core import mail_comes_down
+
+        mail_comes_down.arrived(conn, uid, now)
 
     def answered(self, conn: Connection, parent, bot: str) -> None:
         """An answer proves that the letter arrived, whatever became of the sending."""
@@ -348,6 +358,7 @@ class PeerMailStore:
             target = (c.row_id == parent.id) & (c.attempted_at.is_not(None) | c.accepted_at.is_not(None))
             conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note").where(
                 limits.c.entry_id.in_(select(outbox.c.letter_id).where(target))))
+            self._files_lie(conn, target)
             mail.outbox_end(conn, target, None, taken=True, attempted_at=None)
 
     def expire_holds(self) -> int:
@@ -411,7 +422,7 @@ class PeerMailStore:
             bot = mail_names.recipient(conn, value.to_name) if value else None
             if (value and value.type == "letter" and bot and mail._recipient_enabled(conn, bot)
                     and friend and friend.state == "friend" and keys == (friend.seal_key, friend.sign_key, friend.key_id)):
-                result = self._store(conn, hold.sender, value, bot, mail._now())
+                result = self._store(conn, hold.sender, value, bot, mail._now(), opened)
             self._end_hold(conn, hold, result)
             return result
 
@@ -504,7 +515,7 @@ class PeerMailStore:
             raise
 
     def _draft(self, conn: Connection, session_id: str, target: Address, subject: str, body: str,
-               reply_to: str | None, instance_id: str | None, *, limited: bool = True, sends_as: str | None = None) -> tuple[Envelope, str, str | None, str | None]:
+               reply_to: str | None, instance_id: str | None, *, limited: bool = True, sends_as: str | None = None, uid: str | None = None) -> tuple[Envelope, str, str | None, str | None]:
         sender = mail._sender(conn, session_id)
         if not body.strip():
             raise MailError("no_text")
@@ -520,7 +531,7 @@ class PeerMailStore:
             raise MailError("not_this_instance")
         now = mail._now()
         hops = 0
-        uid = ulid(now)
+        uid = uid or ulid(now)  # Its files may lie under its number already.
         message_id = f"{uid}@{self.local_label}.avibe.email"
         parent_id = wire_parent = None
         thread_id = wire_thread = message_id
@@ -572,7 +583,7 @@ class PeerMailStore:
         return envelope, qualified, wire_parent, wire_thread
 
     def queue(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
-              *, reply_to: str | None = None, from_pin: bool = False, sends_as: str | None = None) -> Queued:
+              *, reply_to: str | None = None, from_pin: bool = False, sends_as: str | None = None, parcel=None) -> Queued:
         """A changed pair commits the stop but never a new letter."""
         with self._telling(), self.store._connection(write=True, history=True) as conn:
             validate_peer(peer, self.binding, self.local_label)
@@ -584,18 +595,18 @@ class PeerMailStore:
             if reply_to and self._under_another_key(conn, reply_to, peer):
                 raise MailError("key_changed", stranger=True)
             envelope, qualified, wire_parent, wire_thread = self._draft(
-                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id, sends_as=sends_as,
+                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id, sends_as=sends_as, uid=parcel and parcel.uid,
             )
             if from_pin and (friend.state != "friend" or peer.keys() != (friend.seal_key, friend.sign_key, friend.key_id)):
                 raise MailError("directory_unusable")
             if mail_friends.observed(conn, self.binding, peer, friend, mail._now()):
                 if not self._follow(conn, peer):
                     raise MailError("key_changed")
-                return self._queue(conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body)
+                return self._queue(conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body, parcel)
         raise MailError("key_changed")
 
     def queue_stranger(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
-                       *, reply_to: str | None = None, epoch: str, topic: str | None = None, sends_as: str | None = None) -> Queued:
+                       *, reply_to: str | None = None, epoch: str, topic: str | None = None, sends_as: str | None = None, parcel=None) -> Queued:
         """To an Avibe that is no friend, first letter or answer: it waits for his user. The pair of this moment is the one it is for."""
         with self._telling(), self.store._connection(write=True, history=True) as conn:
             validate_peer(peer, self.binding, self.local_label)
@@ -610,9 +621,9 @@ class PeerMailStore:
             if reply_to and (self._under_another_key(conn, reply_to, peer) or self._was_friend_under_another(conn, reply_to, peer)):
                 raise MailError("key_changed", stranger=True)
             envelope, qualified, wire_parent, wire_thread = self._draft(
-                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id, sends_as=sends_as)
+                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id, sends_as=sends_as, uid=parcel and parcel.uid)
             mail_asks.crowded(conn, asdict(self.binding), envelope.from_bot)
-            queued = self._queue(conn, peer, None, envelope, qualified, wire_parent, wire_thread, body)
+            queued = self._queue(conn, peer, None, envelope, qualified, wire_parent, wire_thread, body, parcel)
             mail_asks.hold(conn, asdict(self.binding), queued.envelope.id, epoch=epoch, topic=topic, now=mail._now())
             mail_threads.keep_ours(conn, asdict(self.binding), thread=envelope.thread_id)
             return replace(queued, state="asks")
@@ -632,14 +643,15 @@ class PeerMailStore:
         pin = _pin(conn, self.binding, peer.instance_id)
         return bool(who and "#" not in who and pin and pin.keys() != peer.keys())
 
-    def _queue(self, conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body) -> Queued:
+    def _queue(self, conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body, parcel=None) -> Queued:
         # Freeze wire references so purging the parent cannot change a retry.
         uid = envelope.id
-        status = Outgoing("waiting", None, envelope.date, uid, waiting_since=envelope.date)
+        status = Outgoing("files" if parcel else "waiting", None, envelope.date, uid, waiting_since=envelope.date)
         view = mail.OutgoingEnvelope(**asdict(envelope), outgoing=status)
-        queued = Queued(str(uuid4()), view, "waiting")
+        queued = Queued(str(uuid4()), view, status.state)
         conn.execute(letters.insert().values(asdict(envelope) | dict(
             body=body, to_bot=qualified, peer_instance_id=peer.instance_id,
+            enclosed=mail_enclosed.ours([(name, source.size) for name, source in zip(parcel.names, parcel.sources)]) if parcel else None,
         )))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(outbox.insert().values(
@@ -649,6 +661,8 @@ class PeerMailStore:
             receipt=secrets.token_urlsafe(32), stranger=None if friend else True,
             wire_parent=wire_parent, wire_thread=wire_thread,
         ))
+        if parcel:
+            mail_goes_up.keep(conn, asdict(self.binding), parcel, mail._now())
         return queued
 
     def status(self, letter_id: str, *, session_id: str | None = None) -> Outgoing | None:
@@ -731,42 +745,49 @@ class PeerMailStore:
             return ()  # Changed since prepare; distinct from a revoked grant or writing name.
         return friend.seal_key, friend.sign_key, friend.key_id
 
+    def _stops(self, conn: Connection, row, letter, directory: Peer) -> str | None:
+        """Why a letter that has not left may not go to that entry of the directory now. Before anything is sealed for it; `attempting` asks once more."""
+        if not row.receipt or not row.request:
+            return "failed"  # Rows queued by an earlier build are local history, never v2 submissions.
+        if row.target_id != directory.instance_id:
+            return "address_changed"  # Retry lookup is by immutable instance ID, never by label.
+        if not letter:
+            return "missing_letter"
+        if directory.instance_id != letter.peer_instance_id:
+            return "address_changed"
+        if blocked(conn, self.binding, directory.instance_id):
+            return mail_holds.BLOCKED
+        if self._shut(conn, directory.instance_id, letter.to_bot):
+            return "contact_blocked"
+        pair = self._sending_pair(conn, row, letter, directory)
+        if pair is None:
+            return "withdrawn"
+        return "key_changed" if directory.keys() != pair or not (row.stranger or self._follow(conn, directory)) else None
+
+    def _leaving(self, conn: Connection, letter_id: str, directory: Peer, state: str):
+        """The receipt and the letter, if it is in that state and may go. Else it has ended, or it never was in it."""
+        row = conn.execute(select(outbox).filter_by(**asdict(self.binding), letter_id=letter_id, state=state)).first()
+        if not row:
+            return None, None
+        validate_peer(directory, self.binding, self.local_label)
+        letter = conn.execute(select(letters).where(letters.c.id == row.row_id)).first()
+        if reason := self._stops(conn, row, letter, directory):
+            mail.outbox_end(conn, outbox.c.letter_id == letter_id, reason)
+            return None, None
+        return row, letter
+
+    def may_go_up(self, letter_id: str, directory: Peer) -> bool:
+        """What is asked of a letter before it goes is asked before its files go."""
+        with self.store._connection(write=True) as conn:
+            return self._leaving(conn, letter_id, directory, mail_goes_up.STATE)[0] is not None
+
     def prepare(self, letter_id: str, directory: Peer) -> bytes | Sealed | None:
         """Recheck continuity on every attempt, including retries. None means do not send."""
         with self.store._connection(write=True) as conn:
-            row = conn.execute(select(outbox).filter_by(**asdict(self.binding), letter_id=letter_id, state="waiting")).first()
+            row, letter = self._leaving(conn, letter_id, directory, "waiting")
             if not row:
                 return None
-            validate_peer(directory, self.binding, self.local_label)
             target = outbox.c.letter_id == letter_id
-            if not row.receipt or not row.request:
-                # Rows queued by an earlier build are local history, never v2 submissions.
-                mail.outbox_end(conn, target, "failed")
-                return None
-            if row.target_id != directory.instance_id:
-                # Retry lookup is by immutable instance ID, never by label.
-                mail.outbox_end(conn, target, "address_changed")
-                return None
-            letter = conn.execute(select(letters).where(letters.c.id == row.row_id)).first()
-            if not letter:
-                mail.outbox_end(conn, target, "missing_letter")
-                return None
-            if directory.instance_id != letter.peer_instance_id:
-                mail.outbox_end(conn, target, "address_changed")
-                return None
-            if blocked(conn, self.binding, directory.instance_id):
-                mail.outbox_end(conn, target, mail_holds.BLOCKED)
-                return None
-            if self._shut(conn, directory.instance_id, letter.to_bot):
-                mail.outbox_end(conn, target, "contact_blocked")  # Before anything is sealed for it. `attempting` asks once more.
-                return None
-            pair = self._sending_pair(conn, row, letter, directory)
-            if pair is None:
-                mail.outbox_end(conn, target, "withdrawn")
-                return None
-            if directory.keys() != pair or not (row.stranger or self._follow(conn, directory)):
-                mail.outbox_end(conn, target, "key_changed")
-                return None
             reusable = row.sealed and row.sealed_at and row.sealed_for == directory.key_id
             # Not yet sealed for the other road: whatever became of the first try, it is the same letter under the same number, and arrives once.
             if row.attempted_at and not reusable and not (row.stranger and row.sealed is None):
@@ -904,6 +925,27 @@ class PeerMailStore:
         conn.execute(insert(limits).values(**asdict(self.binding), kind="note", entry_id=letter_id,
                      expires_at=until.isoformat()).on_conflict_do_nothing())
 
+    def _files_lie(self, conn: Connection, target) -> None:
+        """The letter is settled, but whether its files are fetched shows only after their seven days. Until then somebody has to go on asking."""
+        c = outbox.c
+        for letter_id, left in conn.execute(select(c.letter_id, func.coalesce(c.accepted_at, c.attempted_at)).filter_by(
+                **asdict(self.binding)).join(letters, letters.c.id == c.row_id).where(target, letters.c.enclosed.is_not(None), c.stranger.is_not(True))).all():
+            if left:
+                self._keep_collecting(conn, letter_id, datetime.fromisoformat(left) + timedelta(days=8))
+
+    def unfetched(self, letter_id: str, ns: tuple[int, ...]) -> None:
+        """Its partner hears once which files nobody has said to have. Nothing ever says that somebody did. Of a letter that was not delivered it has
+        heard already: avibe.bot keeps those files their seven days all the same."""
+        with self.store._connection(write=True, durable=True) as conn:
+            row = conn.execute(select(letters.c.id, letters.c.enclosed, outbox.c.state, outbox.c.reason).join(outbox, outbox.c.row_id == letters.c.id).where(
+                outbox.c.letter_id == letter_id, *(outbox.c[key] == value for key, value in asdict(self.binding).items()))).first()
+            facts = json.loads(row.enclosed or "{}") if row else {}
+            ns = [n for n in ns if n < len(facts.get("files", ()))]
+            if not ns or "unfetched" in facts or row.state == "failed" and row.reason not in mail.UNCERTAIN:
+                return
+            conn.execute(letters.update().where(letters.c.id == row.id).values(enclosed=json.dumps(facts | dict(unfetched=ns), ensure_ascii=False)))
+            mail_failures.reconcile(conn, select(letters.c.from_bot, letters.c.id, letters.c.date).where(letters.c.id == row.id), failed_at=mail._now().isoformat())
+
     def _news_deadline(self, conn: Connection, letter_id: str, row) -> datetime | None:
         if not (row.accepted_at or row.attempted_at):
             return None
@@ -952,6 +994,7 @@ class PeerMailStore:
             if not until or mail._now() >= until:
                 return
             conn.execute(limits.delete().filter_by(**scope, kind="note", entry_id=letter_id))
+            self._files_lie(conn, c.letter_id == letter_id)
             mail.outbox_end(conn, c.letter_id == letter_id, None, taken=True, attempted_at=None)
 
     def finish(self, letter_id: str, *, reason: str | None = None) -> None:

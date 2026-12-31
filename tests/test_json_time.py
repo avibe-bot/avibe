@@ -60,6 +60,29 @@ def test_utc_now_iso_z_default_and_timespecs(monkeypatch: pytest.MonkeyPatch) ->
     )
 
 
+@pytest.mark.parametrize(
+    ("stamp", "expected"),
+    [
+        ("2026-12-30T12:00:00Z", "2026-12-30T12:00:00+00:00"),
+        ("2026-12-30T12:00:00.123Z", "2026-12-30T12:00:00.123000+00:00"),
+        ("2026-12-30T12:00:00.001234Z", "2026-12-30T12:00:00.001234+00:00"),
+        ("2026-12-30T12:00:00+0000", "2026-12-30T12:00:00+00:00"),
+        ("2026-12-30T12:00:00.123456-0330", "2026-12-30T12:00:00.123456-03:30"),
+        ("2026-12-30T12:00:00+05:45", "2026-12-30T12:00:00+05:45"),
+        ("2026-12-30T12:00:00", "2026-12-30T12:00:00"),
+    ],
+)
+def test_read_iso_timestamp_preserves_precision_and_offset(stamp: str, expected: str) -> None:
+    assert json_time.parse_iso_datetime(stamp).isoformat() == expected
+
+
+def test_read_iso_timestamp_does_not_repair_bad_input() -> None:
+    with pytest.raises(ValueError):
+        json_time.parse_iso_datetime("2026-12-30Z")
+    with pytest.raises(TypeError):
+        json_time.parse_iso_datetime(None)
+
+
 def test_json_dumps_compact_utf8() -> None:
     payload = {"z": 1, "a": ["你好", True, None]}
     encoded = json_time.json_dumps(payload)

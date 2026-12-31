@@ -66,6 +66,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -112,6 +113,16 @@ def _extract_user_text(message: dict) -> str:
                 parts.append(str(item.get("text", "")))
         return "\\n".join(parts)
     return str(content)
+
+
+def _say(words: str) -> str:
+    """As a real Claude speaks: with the command, from its own shell. What is left for the final message is an empty closing slip."""
+    sent = subprocess.run(
+        [sys.executable, "-m", "vibe", "send", os.environ["AVIBE_SESSION_ID"]],
+        input=words, capture_output=True, text=True, timeout=60, check=False,
+    )
+    (STATE_DIR / "send.log").write_text(f"{{sent.returncode}}\\n{{sent.stdout}}\\n{{sent.stderr}}", encoding="utf-8")
+    return "{{}}"
 
 
 def main() -> int:
@@ -194,14 +205,14 @@ def main() -> int:
             probe_match = re.search(r"SMOKE_PROBE_[A-Za-z0-9_:-]+", user_text)
             digest_input = probe_match.group(0) if probe_match else user_text.strip()
             digest = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:8]
-            reply_text = f"SMOKE_AGENT_REPLY::turn-{{seq}}::{{digest}}"
+            final_text = _say(f"SMOKE_AGENT_REPLY::turn-{{seq}}::{{digest}}")
             _emit({{
                 "type": "assistant",
                 "message": {{
                     "id": f"msg_{{uuid.uuid4().hex[:12]}}",
                     "role": "assistant",
                     "model": "claude-smoke",
-                    "content": [{{"type": "text", "text": reply_text}}],
+                    "content": [{{"type": "text", "text": final_text}}],
                 }},
                 "session_id": session_id,
                 "uuid": f"ast-{{uuid.uuid4().hex[:12]}}",
@@ -214,7 +225,7 @@ def main() -> int:
                 "duration_api_ms": 5,
                 "num_turns": 1,
                 "session_id": session_id,
-                "result": reply_text,
+                "result": final_text,
                 "uuid": f"res-{{uuid.uuid4().hex[:12]}}",
             }})
     return 0
@@ -864,6 +875,10 @@ class LoopbackTLSProxy:
                 dest.write_text(json.dumps({"port": self.port, "rows": self._probe_rows}), encoding="utf-8")
 
 
+def _report_seed_time(tag: str, elapsed: float) -> None:
+    print(f"Instance {tag} seeded in {elapsed:.3f}s", file=sys.stderr, flush=True)
+
+
 @dataclass
 class IsolatedAvibeInstance:
     """One fully isolated Avibe Runtime (main.py + ui_server + TLS proxy)."""
@@ -1058,35 +1073,72 @@ class IsolatedAvibeInstance:
                 f"    projects_service.create_project(conn, {str(self.work_dir)!r}, display_name='Smoke Workspace')",
             ]
         )
-        seed_proc = subprocess.Popen(
-            [sys.executable, "-c", seed_code],
-            cwd=str(REPO_ROOT),
-            env=self._child_env("seed"),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        register_owned_process(seed_proc, founded_group=True)
-        self._processes.append(seed_proc)
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            if self.stop_event is not None and self.stop_event.is_set():
-                raise RuntimeError(f"Instance {self.tag} seed cancelled by stop signal")
-            if seed_proc.poll() is not None:
-                break
-            time.sleep(0.05)
-        if seed_proc.poll() is None:
-            raise RuntimeError(f"Timed out seeding isolated state for {self.tag}")
-        _, stderr_text = seed_proc.communicate(timeout=2)
-        unregister_owned_process(seed_proc)
-        if seed_proc in self._processes:
-            self._processes.remove(seed_proc)
-        if seed_proc.returncode != 0:
-            raise RuntimeError(
-                f"Failed to seed isolated state for {self.tag}: {(stderr_text or '').strip()}"
+        self._run_seed(seed_code)
+
+    def _redact(self, text: str) -> str:
+        from core.agent_core.ai.errors import redact_provider_text
+
+        return redact_provider_text(text, literal_secrets=(self._session_secret, self._instance_secret))
+
+    def _output_tail(self, path: Path) -> str:
+        try:
+            with path.open("rb") as stream:
+                # Leave room to redact secrets that straddle the displayed tail.
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - 8192))
+                text = stream.read(8192).decode("utf-8", errors="replace")
+        except OSError as exc:
+            return f"<unavailable: {type(exc).__name__}>"
+        return self._redact(text)[-3000:].strip() or "<empty>"
+
+    def _run_seed(self, seed_code: str, timeout: float = 30.0) -> None:
+        # Pipes can fill while we poll. Keep the one-shot all-thread dump separate
+        # so even a noisy import can't block it or push it out of the stderr tail.
+        with tempfile.TemporaryDirectory(dir=self.root_dir) as tmp:
+            stdout, stderr, stacks = (Path(tmp) / name for name in ("stdout", "stderr", "stacks"))
+            dump_after = max(timeout - 3.0, timeout / 2)
+            code = (
+                "import faulthandler\n"
+                f"trace = open({str(stacks)!r}, 'wb')\n"
+                f"faulthandler.dump_traceback_later({dump_after}, file=trace, exit=False)\n"
+                + seed_code
             )
+            started = time.monotonic()
+            with stdout.open("wb") as out, stderr.open("wb") as err:
+                seed_proc = subprocess.Popen(
+                    [sys.executable, "-u", "-c", code],
+                    cwd=str(REPO_ROOT),
+                    env=self._child_env("seed"),
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=err,
+                    start_new_session=True,
+                )
+            register_owned_process(seed_proc, founded_group=True)
+            self._processes.append(seed_proc)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if self.stop_event is not None and self.stop_event.is_set():
+                    raise RuntimeError(f"Instance {self.tag} seed cancelled by stop signal")
+                if seed_proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if seed_proc.poll() is None:
+                reap_child(seed_proc, close_stdin=False, grace=5.0, kill_wait=2.0, founded_group=True)
+                self._processes.remove(seed_proc)
+                dump = ""
+                with suppress(OSError):
+                    dump = stacks.read_text(errors="replace")
+                raise RuntimeError(
+                    f"Timed out seeding isolated state for {self.tag} after {timeout}s\n"
+                    f"stdout tail: {self._output_tail(stdout)}\nstderr tail: {self._output_tail(stderr)}\n"
+                    f"Python stacks:\n{dump or '<no dump before deadline>'}"
+                )
+            unregister_owned_process(seed_proc)
+            self._processes.remove(seed_proc)
+            if seed_proc.returncode != 0:
+                raise RuntimeError(f"Failed to seed isolated state for {self.tag}: {self._output_tail(stderr)}")
+            _report_seed_time(self.tag, time.monotonic() - started)
 
     def _spawn(self, argv: list[str], role_tag: str) -> subprocess.Popen[bytes]:
         log_path = self.root_dir / f"{role_tag}.log"
@@ -1111,7 +1163,7 @@ class IsolatedAvibeInstance:
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.check_hostname = False
         ssl_ctx.verify_mode = ssl.CERT_NONE
-        last_err = ""
+        last_err = "no readiness poll before deadline"
         while time.monotonic() < deadline:
             if self.stop_event is not None and self.stop_event.is_set():
                 raise RuntimeError(f"Instance {self.tag} startup cancelled by stop signal")
@@ -1140,13 +1192,25 @@ class IsolatedAvibeInstance:
                         body = resp.read()
                         if resp.status == 200 and b'"remote":true' in body.replace(b" ", b""):
                             return
-                        last_err = f"status={resp.status} body={body[:120]!r}"
+                        last_err = f"waiting for /api/session remote=true, status={resp.status} body={body[:120]!r}"
                     finally:
                         conn.close()
                 except Exception as exc:
-                    last_err = str(exc)
+                    last_err = f"waiting for /api/session: {type(exc).__name__}: {exc}"
+            else:
+                last_err = "waiting for dispatch socket"
             time.sleep(0.15)
-        raise RuntimeError(f"Instance {self.tag} did not become ready within {timeout}s ({last_err})")
+        details = [f"Instance {self.tag} did not become ready within {timeout}s ({self._redact(last_err)})"]
+        for proc, handle in zip(self._processes, self._log_handles):
+            path = Path(handle.name)
+            state = "alive" if proc.poll() is None else f"exited code={proc.returncode}"
+            details.append(f"{path.stem} pid={proc.pid} {state}, output tail: {self._output_tail(path)}")
+        # The isolated environment disables service stdout logging.
+        for name in ("vibe_remote.log", "vibe_ui.log"):
+            log = self.avibe_home / "logs" / name
+            if log.is_file():
+                details.append(f"{name} tail: {self._output_tail(log)}")
+        raise RuntimeError("\n".join(details))
 
     def start(self) -> None:
         if self.stop_event is not None and self.stop_event.is_set():

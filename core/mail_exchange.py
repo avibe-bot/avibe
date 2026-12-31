@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -21,7 +22,7 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_asks, mail_files, mail_handover, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
+from core import mail, mail_asks, mail_files, mail_goes_up, mail_handover, mail_html, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
@@ -31,7 +32,7 @@ from core.mail_stranger_exchange import Hand, StrangerExchange
 from core.mail_exchange_work import binding_tag, read_marker, registered
 from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait, retry_deadline
 from core.mail_pins import Binding, Peer
-from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row
+from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row, Unfetched
 from storage.device_registry import pairing_retired
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from storage.agent_session_rows import reserve_write_lock
@@ -83,6 +84,13 @@ class Outcome(str, Enum):
     UNKNOWN = "unknown"
     UNAVAILABLE = "no_exchange"
     ASKS = "asks"
+    FILES = "files"  # It goes when they lie at avibe.bot.
+    FILES_MISSING = "files_missing"
+    FILES_FULL = "files_full"
+    FILE_CHANGED = "file_changed"
+    FILE_IS_OURS = "file_is_ours"
+    TAKES_NO_FILES = "takes_no_files"
+    NOT_UP = "not_up"
 
 
 @dataclass(frozen=True)
@@ -269,7 +277,7 @@ class _Round:
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
         self.unreached: str | None = None  # Why nothing could be fetched, of a mailbox that is registered.
-        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
+        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop, takes_files=mail_goes_up.can(self.engine, self.config))
         self.relay.deadline = deadline
         self.friends = FriendExchange(self)
         self.strangers = StrangerExchange(self)
@@ -282,6 +290,7 @@ class _Round:
         self.author: str | None = None
         self.stranger = False
         self.sends_as: str | None = None  # Another of its own names than the default, if the partner said so.
+        self.parcel = None  # The files of the letter that is about to be written (``core.mail_goes_up``).
         self.topic: Callable[[], str | None] | None = None  # Where the card stands of a letter that his user has to see first.
         self.snapshot: identity.MailKeySnapshot | None = None
         with self.engine.connect() as conn:
@@ -542,7 +551,7 @@ class _Round:
         if isinstance(opened, custody.MailOpenRejected):
             return Decision("discarded") if row.request else Decision("refused", "unreadable")
         facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, opened.sender_id, opened.sender_seal_key,
-                       opened.sender_sign_key, opened.sender_key_id)
+                       opened.sender_sign_key, opened.sender_key_id, row.files)
         if row.request:
             self.friends.receive(facts, opened.content, row.same_owner)
             return Decision("discarded")
@@ -640,6 +649,8 @@ class _Round:
     def _record_note(self, note) -> None:
         if isinstance(note, Returned):
             self.commit(self.store.confirm, note.letter_id, note.receipt)
+        elif isinstance(note, Unfetched):
+            self.commit(self.store.unfetched, note.letter_id, note.files)
         else:
             self.commit(self.store.finish, note.letter_id, reason=note.reason)
 
@@ -671,12 +682,14 @@ class _Round:
             raise MailError("not_found")
         self.target = Address(self.target.bot, peer.label)
         if self.stranger:
+            if self.parcel and (name := mail_goes_up.program(self.parcel.names)):
+                raise MailError("program_to_stranger", name=name)
             topic = self.topic() if self.topic else None
             queued = self.commit(self.store.queue_stranger, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
-                                 epoch=self.scope.pairing_epoch, topic=topic, sends_as=self.sends_as)
+                                 epoch=self.scope.pairing_epoch, topic=topic, sends_as=self.sends_as, parcel=self.parcel)
         else:
             queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
-                                 from_pin=from_pin, sends_as=self.sends_as)
+                                 from_pin=from_pin, sends_as=self.sends_as, parcel=self.parcel)
         # Once queued, even a lost first answer must return the handle.
         self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id, queued.envelope.to_addr)
         return self.submission
@@ -686,8 +699,8 @@ class _Round:
         # from a historical alias; both current indexes must agree.
         with config_file_lock():
             self.preflight(session_id, address, subject, body, reply_to)
-            if self.stranger:
-                return self.unqueued(Outcome.UNAVAILABLE)  # Only the directory knows who that is.
+            if self.stranger or self.parcel:
+                return self.unqueued(Outcome.UNAVAILABLE)  # Only the directory knows who that is, and what he can take.
             with self.engine.connect() as conn:
                 peer = mail_pins._pin(conn, self.binding, self.author)
                 if not peer or conn.scalar(select(mail_pins.addresses.c.instance_id).filter_by(
@@ -704,7 +717,13 @@ class _Round:
             raise MailError("rate_limited", retry_after=max(1, int(recent[0] - _now()) + 1))
         try:
             target = dict(instance_id=self.author) if self.author else dict(label=self.target.label)
-            peer = self.outside(self.relay.lookup_stranger, **target) if self.stranger else self.relay.lookup(**target)
+            if self.parcel:
+                look = functools.partial(self.relay.lookup_files, stranger=self.stranger)
+                peer, can = self.outside(look, **target) if self.stranger else look(**target)
+                if not can:  # Nobody hears it of the others who does not say it of himself.
+                    raise MailError("takes_no_files" if self.relay.takes_files else "files_off")
+            else:
+                peer = self.outside(self.relay.lookup_stranger, **target) if self.stranger else self.relay.lookup(**target)
             self.validate_target(peer)
             result = self.enqueue(session_id, peer, subject, body, reply_to)
         except (RelayError, MailError, LookupError, custody.MailCustodyError) as exc:
@@ -809,10 +828,10 @@ class _Round:
                     if self.relay.available("strangers/send"):
                         self.attempt(letter_id, expected)  # At once, as a stranger's. It cannot come back here.
                     return
-                if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
+                if exc.code in (Failure.NO_MAILBOX, Failure.FULL, Failure.FILES_FULL, Failure.FILES_MISSING):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.
-                    if status.attempted_at and exc.code == Failure.FULL:
+                    if status.attempted_at and exc.code != Failure.NO_MAILBOX:
                         raise
                     self.commit(self.store.finish, letter_id, reason=exc.code.value)
                     return
@@ -1196,7 +1215,7 @@ class MailExchange:
         return sent  # The letter is stored: nothing above may turn that into a refusal.
 
     def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None, topic: Callable[[], str | None] | None = None,
-             sends_as: str | None = None) -> Result:
+             sends_as: str | None = None, parcel=None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""
         started = time.monotonic()
         end = started + _SUBMIT_BUDGET
@@ -1208,18 +1227,18 @@ class MailExchange:
                 self.submitting.set()
             try:
                 deadline = started + _SUBMIT_WAIT
-                submit = (session_id, address, subject, body, reply_to)
+                submit = (session_id, address, subject, mail_html.clean(body), reply_to)  # What cannot be seen on his card does not leave.
                 while not self.stop.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         round_ = _Round(self, end)
-                        round_.sends_as = sends_as
+                        round_.sends_as, round_.parcel = sends_as, parcel
                         result = round_.from_pin(*submit)
                         break
                     try:
                         with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=min(.1, remaining)):
                             round_ = _Round(self, end)
-                            round_.topic, round_.sends_as = topic, sends_as
+                            round_.topic, round_.sends_as, round_.parcel = topic, sends_as, parcel
                             result = self._cycle(round_, submit)
                             break
                     except MigrationLockTimeout:

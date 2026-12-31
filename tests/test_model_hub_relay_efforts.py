@@ -279,6 +279,7 @@ async def test_native_backend_launch_resolves_effort_before_normalizing_and_pres
         await gateway.close()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("protocol", "effort"), [
     ("google", "xhigh"), ("openai_chat", "xhigh"), ("openai_responses", "xhigh"), ("openai_chat", "minimal"),

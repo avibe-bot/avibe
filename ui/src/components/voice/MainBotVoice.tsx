@@ -20,6 +20,7 @@ import {
 } from './useHoldToTalk';
 import { VoiceMark } from './VoiceMark';
 import { VoiceClose } from './VoicePrimitives';
+import { isBrowserVoiceBlockedByLockdown } from './voiceLockdown';
 
 export const LazyMainBotHoldActiveOverlay = preloadableLazy(() =>
   import('./MainBotHoldActiveOverlay').then((m) => m.MainBotHoldActiveOverlay),
@@ -28,7 +29,7 @@ export const LazyMainBotHoldActiveOverlay = preloadableLazy(() =>
 // Holding the main Bot in the middle of the phone's tab bar (ui/design: mobile/main-bot-voice/*):
 // the take's card above the 3-target arc (Lock up-left, Cancel straight up, Edit up-right), the
 // in-place editable card when Edit is chosen, and afterwards one toast above the bar (including
-// 「已取消 · 撤销」 for 5 s after cancelling a locked take).
+// 「已取消 · 撤销」 for 5 s after cancelling a take that holds words).
 
 /** What the overlay and the toast draw from a hold: its state and the choices it offers. */
 export type HoldView = Pick<
@@ -181,7 +182,7 @@ export function MainBotVoiceToast({ hold, bot, onView, placement = 'bar' }: { ho
               {outcome === 'no-sound' && <span className="text-foreground">{t('voice.noSound')}</span>}
               {outcome === 'mic-busy' && <span className="text-foreground">{t('voice.micBusy')}</span>}
               {outcome === 'no-device' && <span className="text-foreground">{t('voice.noDevice')}</span>}
-              {outcome === 'mic-failed' && <span className="text-foreground">{t('voice.micFailed')}</span>}
+              {outcome === 'mic-failed' && <span className="text-foreground">{t(isBrowserVoiceBlockedByLockdown() ? 'voice.lockdownBlocked' : 'voice.micFailed')}</span>}
               {outcome === 'asking' && <span className="text-foreground">{t('voice.asking')}</span>}
               {outcome === 'denied' && (
                 <>

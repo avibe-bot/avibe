@@ -83,7 +83,11 @@ def _accepted_turn(tmp_path, *, backend, delivery="ready", native_message_id=Non
         controller.im_client.send_message = AsyncMock(side_effect=[OSError("transport offline"), "msg-recovered"])
     starts, contexts = [], []
 
-    async def accepted(sid, ctx, text, **_kwargs):
+    async def accepted(sid, ctx, text, *, managed_resume=None, logical_turn_id=None, **_kwargs):
+        # This fixture replaces the runner, so land the real admission before
+        # recording a dispatch. Otherwise the next restart sees an unused slot.
+        if managed_resume is not None:
+            assert await manager._admit_managed_resume(logical_turn_id, managed_resume)
         starts.append((sid, text))
         contexts.append(ctx)
         _bind_test_native_start(engine, ctx)
@@ -135,10 +139,56 @@ def _notices(engine, session_id):
         ]
 
 
+@pytest.mark.parametrize("writer", ["shutdown", "bare_id", "before_update"])
+def test_restart_keeps_the_one_notice_already_sent_during_shutdown(isolated_state, tmp_path, writer):
+    """MESSAGE-DELIVERY-030: shutdown can commit a notice but lose the terminal write."""
+    from core.backend_failure import emit_backend_failure, emit_replayed_backend_failure
+    from core.handlers.model_hub.provenance import ENGINE_DOWN_TURN_OUTCOME
+    from vibe.i18n import t
+
+    cut = _accepted_turn(tmp_path, backend="claude")
+    controller = cut.manager.controller
+    context = cut.context(cut.session_id)
+    context.platform_specific["turn_token"] = cut.turn_id
+    notice = t("turn.interrupted.serviceRestart", "zh")
+    if writer == "before_update":
+        # The previous version committed a receipt under the bare Turn id.
+        asyncio.run(emit_replayed_backend_failure(
+            controller, context, "claude", notice, failure_id=cut.turn_id, turn_id=cut.turn_id,
+        ))
+    else:
+        emit = controller.emit_agent_message
+
+        async def lose_terminal(ctx, kind, text, **kwargs):
+            if kind == "result":
+                raise InterruptedError("service exited before settlement")
+            return await emit(ctx, kind, text, **kwargs)
+
+        gateway = SimpleNamespace(correlation=SimpleNamespace(terminal_projection=lambda *_a, **_kw: ENGINE_DOWN_TURN_OUTCOME))
+        with (patch.object(controller, "model_hub_turn_gateway", gateway, create=True),
+              patch.object(controller, "shutdown_requested", True, create=True),
+              patch.object(controller, "emit_agent_message", lose_terminal),
+              pytest.raises(InterruptedError, match="before settlement")):
+            asyncio.run(emit_backend_failure(
+                controller, context, "claude", "502 engine_down", failure_id=cut.turn_id if writer == "bare_id" else None,
+            ))
+    first, = _notices(cut.engine, cut.session_id)
+    assert first["text"] == notice and first["metadata"]["turn_id"] == cut.turn_id
+    expected_id = cut.turn_id if writer == "before_update" else f"turn:{cut.turn_id}"
+    assert first["metadata"]["failure_id"] == expected_id
+    _restart(cut)
+    with cut.engine.connect() as conn:
+        assert message_deliveries.get_turn(conn, cut.turn_id)["terminal_evidence_kind"] == "restart_runtime_missing"
+    assert [row["id"] for row in _notices(cut.engine, cut.session_id)] == [first["id"]]
+
+
 def _restart_failure_notice(tmp_path, *, backend, delivery="ready", before_restart=None, jobs=None):
     """Recover an accepted Turn through the real notice dispatcher and storage."""
     cut = _accepted_turn(tmp_path, backend=backend, delivery=delivery, jobs=jobs)
     manager, engine, session_id = cut.manager, cut.engine, cut.session_id
+    if backend == "claude":
+        with engine.begin() as conn:
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(native_session_id="bound"))
     _restart(cut, before_restart)
     assert cut.starts == []
     if delivery != "ready":
@@ -215,6 +265,23 @@ def test_restart_notice_retries_through_web_and_controller(isolated_state, tmp_p
         reloaded = messages_service.get_message(conn, notice["id"])
     assert reloaded["text"] == notice["text"]
     assert reloaded["content"]["failure_retry"]["state"] == "accepted"
+
+
+def test_restart_without_claude_conversation_cannot_continue(isolated_state, tmp_path):
+    """MESSAGE-DELIVERY-030: restart before the Session bind left no resume target."""
+    from core.backend_failure_retry import notice_retryable
+    from vibe import ui_server
+
+    cut = _accepted_turn(tmp_path, backend="claude")
+    _restart(cut)
+    notice, = _notices(cut.engine, cut.session_id)
+    assert not notice_retryable(notice)
+    client = ui_server.app.test_client()
+    with patch("vibe.internal_client.dispatch_async", AsyncMock()) as dispatch:
+        response = client.post(f"/api/sessions/{cut.session_id}/messages", headers=csrf_headers(client),
+                               json={"retry_for": notice["id"]})
+    assert response.status_code == 409
+    dispatch.assert_not_awaited()
 
 
 def _request_stop(engine, _session_id, turn_id):
@@ -561,66 +628,11 @@ def test_a_stop_ends_the_command_of_a_turn_held_for_its_rerun_at_once(isolated_s
     assert jobs.killed == ["job_1"] and jobs.watches == {} and cut.starts == []
 
 
-def test_concurrent_recovery_passes_rerun_a_cut_turn_once(isolated_state, tmp_path):
-    """MESSAGE-DELIVERY-327: two recovery passes over the same cut Turn (a held rerun's transport
-    callback and its retry) both decide to rerun it; one rotates and reruns it, and the other,
-    whose rotation lands after that rerun bound its generation, releases nothing and starts
-    nothing."""
+@pytest.mark.parametrize("second_pass_at", ["rotation", "bound"])
+def test_concurrent_recovery_passes_rerun_a_cut_turn_once(isolated_state, tmp_path, monkeypatch, second_pass_at):
+    """MESSAGE-DELIVERY-327: the second pass skips both a pending rotation and a bound rerun."""
     import threading
 
-    cut = _accepted_turn(tmp_path, backend="vibey")
-    _previous_process("tool")(cut.engine, cut.session_id, cut.turn_id)
-    bound, calls, lock = threading.Event(), [], threading.Lock()
-    observed = threading.Barrier(2, timeout=5)
-    sequence = []
-    rotate = cut.manager._rotate_for_rerun
-
-    def second_after_the_first_bound(turn_id, attempt_id, version):
-        with lock:
-            calls.append((turn_id, attempt_id, version))
-            number = len(calls)
-            sequence.append(f"pass={number}:observed=rerun:{turn_id}@{version}")
-        observed.wait()  # both real decisions have been read, neither writer has run
-        if number == 2:
-            assert bound.wait(5), " -> ".join(sequence)
-        claimed = rotate(turn_id, attempt_id, version)
-        with lock:
-            sequence.append(f"pass={number}:claim={claimed}")
-        return claimed
-
-    async def accepted(sid, ctx, text, **_kwargs):
-        # The rerun's native start binds this process's generation, as Vibey's does.
-        cut.starts.append((sid, text))
-        cut.manager.on_native_start(
-            ctx, backend="vibey", runtime_key=f"runtime:{sid}", runtime_turn_id=f"runtime-turn:{sid}"
-        )
-        sequence.append(f"rerun={cut.turn_id}:runtime-turn:{sid}")
-        bound.set()
-
-    cut.manager.controller._session_id_from_context = lambda ctx: (ctx.platform_specific or {}).get(
-        "agent_session_id"
-    )
-    cut.manager._rotate_for_rerun = second_after_the_first_bound
-    cut.manager._run = accepted
-    cut.manager._active_identity = lambda *_args: None
-    cut.manager._transport_can_deliver = lambda _platform: True
-
-    async def two_passes():
-        await asyncio.gather(
-            *(cut.manager.recover_durable_delivery_state(cut.session_id, service_restart=True) for _ in range(2))
-        )
-
-    asyncio.run(two_passes())
-
-    assert len(calls) == 2 and cut.starts == [(cut.session_id, "")], " -> ".join(sequence)
-    assert calls[0] == calls[1], " -> ".join(sequence)
-    with cut.engine.connect() as conn:
-        turn = message_deliveries.get_turn(conn, cut.turn_id)
-    assert turn["state"] == "active" and turn["runtime_key"] == f"runtime:{cut.session_id}"
-
-
-def test_later_recovery_pass_skips_a_bound_live_rerun(isolated_state, tmp_path, monkeypatch):
-    """MESSAGE-DELIVERY-327: a second pass reads the already-bound generation of a live rerun."""
     from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
     from core.services.dispatch import TurnDispatchOutcome
     from tests import hang_guard
@@ -642,7 +654,15 @@ def test_later_recovery_pass_skips_a_bound_live_rerun(isolated_state, tmp_path, 
 
     async def recover():
         bound, release = asyncio.Event(), asyncio.Event()
-        runners = set()
+        rotating, finish_rotation = threading.Event(), threading.Event()
+        rotate, rotations = manager._rotate_for_rerun, []
+
+        def pause_first_rotation(*args):
+            rotations.append(args)
+            if len(rotations) == 1:
+                rotating.set()
+                assert finish_rotation.wait(5)
+            return rotate(*args)
 
         async def dispatch(_controller, ctx, _text, **_kwargs):
             task = asyncio.current_task()
@@ -657,27 +677,34 @@ def test_later_recovery_pass_skips_a_bound_live_rerun(isolated_state, tmp_path, 
             return TurnDispatchOutcome(None, SETTLED_BY_TERMINAL_RESULT, True)
 
         monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+        if second_pass_at == "rotation":
+            monkeypatch.setattr(manager, "_rotate_for_rerun", pause_first_rotation)
+        else:
+            finish_rotation.set()
+        first = asyncio.create_task(manager.recover_durable_delivery_state(cut.session_id, service_restart=True))
         try:
-            sequence.append(f"pass=1 before={snapshot()}")
-            first = await manager.recover_durable_delivery_state(cut.session_id, service_restart=True)
-            runner = manager.in_flight[cut.session_id]
-            runners.add(runner.task)
+            if second_pass_at == "rotation":
+                await hang_guard.until(rotating.is_set, "first pass to enter rotation")
+                before = snapshot()
+                later = await manager.recover_durable_delivery_state(cut.session_id, service_restart=True)
+                assert later == [] and snapshot() == before and len(rotations) == 1
+                assert dispatches == []
+                finish_rotation.set()
+            await first
             await hang_guard.within(bound.wait(), "first rerun to bind its native generation")
+            runner = manager.in_flight[cut.session_id]
             before = snapshot()
-            sequence.append(f"pass=1 recovered={first} bound={before}; pass=2 in_flight={not runner.task.done()}")
             assert before[1] == "rerun-native" and not runner.task.done(), " -> ".join(sequence)
-            later = await manager.recover_durable_delivery_state(cut.session_id, service_restart=True)
-            projected = manager.in_flight.get(cut.session_id)
-            if projected is not None:
-                runners.add(projected.task)
-            after = snapshot()
-            sequence.append(f"pass=2 recovered={later} after={after} same_runner={projected is runner}")
+            if second_pass_at == "bound":
+                later = await manager.recover_durable_delivery_state(cut.session_id, service_restart=True)
+                assert later == [] and snapshot() == before and manager.in_flight[cut.session_id] is runner
         finally:
+            finish_rotation.set()
             release.set()
-            if runners:
-                await asyncio.gather(*runners)
+            await asyncio.gather(first, return_exceptions=True)
+            if projected := manager.in_flight.get(cut.session_id):
+                await projected.task
         assert dispatches == [cut.turn_id], " -> ".join(sequence)
-        assert later == [] and after == before and projected is runner, " -> ".join(sequence)
 
     asyncio.run(recover())
 
@@ -958,6 +985,8 @@ def test_restart_notice_keeps_retry_boundary_guards(isolated_state, tmp_path, ch
 def _retry_notice(tmp_path, *, backend="claude", not_written=False, content=None):
     scope_id, session_id = _make_session(tmp_path, agent_backend=backend)
     with create_sqlite_engine().begin() as conn:
+        if backend == "claude" and not not_written:
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(native_session_id="bound"))
         notice, turn, inputs = seed_failed_notice(
             conn,
             session_id=session_id,
@@ -965,6 +994,7 @@ def _retry_notice(tmp_path, *, backend="claude", not_written=False, content=None
             backend=backend,
             not_written=not_written,
             content=content,
+            claude_resume="bound" if backend == "claude" and not not_written else None,
         )
     return session_id, notice, turn, inputs
 
@@ -1357,6 +1387,7 @@ def test_retry_facts_use_one_short_public_reason(isolated_state, tmp_path, monke
     assert f": {expected}. Retry was requested at " in dispatch.await_args.args[0]["text"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("scenario", ["held", "switched", "legacy_retry", "new_input"])
 async def test_retry_wakes_held_work_through_fifo(isolated_state, tmp_path, published, monkeypatch, scenario):
     """MESSAGE-DELIVERY-026: the controller must send real successors, not the old assistant tail."""
@@ -1906,12 +1937,17 @@ def _workspace_notice_for(notice, *, run_id=None):
         )
 
 
-def test_workspace_notice_names_its_session_and_retries_there(isolated_state, tmp_path):
+@pytest.mark.parametrize("backend", ["codex", "claude"])
+def test_workspace_notice_names_its_session_and_retries_there(isolated_state, tmp_path, backend):
     """Owner, 11-18: a 工作区通知 error opens its Session and retries it, through the chat page's retry."""
     from vibe.ui_server import app
 
-    session_id, notice, _turn, _inputs = _retry_notice(tmp_path)
+    session_id, notice, _turn, _inputs = _retry_notice(tmp_path, backend=backend)
     workspace_notice = _workspace_notice_for(notice)
+    if backend == "claude":
+        # A workspace report names the Turn, but has no live-client proof of its own.
+        assert workspace_notice["content"]["failure_source"] == {"session_id": session_id, "retry": False}
+        return
     # The live ``message.new`` payload names it too, not only a later read.
     assert workspace_notice["content"]["failure_source"] == {"session_id": session_id, "retry": True}
     with create_sqlite_engine().connect() as conn:

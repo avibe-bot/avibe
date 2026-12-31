@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { noteShift } from './layoutBox';
-import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent } from './transcriptScrollAnchor';
+import { anchorForTouched, messageTop, pickScrollAnchor, resolveScrollAnchor, topInContent } from './transcriptScrollAnchor';
 
 // jsdom does no layout, so each child declares the rect it would have had. The
 // numbers below mirror the real transcript column: the scroll container carries
@@ -55,6 +55,33 @@ describe('pickScrollAnchor', () => {
 
     expect(pick([tall, next])).toMatchObject({ el: tall, top: -300 - CONTENT_TOP });
     expect(pick([tall])).toMatchObject({ el: tall });
+  });
+
+  // What a long message shows above the edge can grow too (the message it answers, an image), so the paragraph
+  // being read is held, not the message's top. Drawn anew, the paragraph is gone and the message is held.
+  it('holds the paragraph on screen inside a message taller than the screen', () => {
+    const tall = row({ top: -900, height: 3000, id: 'm1' });
+    const bubble = tall.appendChild(document.createElement('div'));
+    bubble.dataset.messageBubble = '';
+    const paragraphs = Array.from({ length: 30 }, (_, index) => {
+      const p = bubble.appendChild(document.createElement('p'));
+      p.getBoundingClientRect = () => ({ top: -900 + index * 100, bottom: -820 + index * 100, height: 80 }) as DOMRect;
+      return p;
+    });
+    const content = document.createElement('div');
+    content.append(tall);
+    document.body.append(content);
+
+    const anchor = pick([tall]);
+    expect(anchor).toMatchObject({ el: paragraphs[9], top: 0 - CONTENT_TOP, rowId: 'm1', rowTop: -900 - CONTENT_TOP });
+    // The message's own top is read apart: what grows above the paragraph moves the paragraph alone.
+    expect(messageTop(anchor!, content)).toBe(-900);
+    // One inside a closed fold has no box, and says nothing of where the text stands.
+    for (const index of [4, 7, 15]) paragraphs[index].getBoundingClientRect = () => ({ top: 0, bottom: 0, height: 0 }) as DOMRect;
+    expect(pick([tall])).toMatchObject({ el: paragraphs[9] });
+    paragraphs[9].remove();
+    expect(resolveScrollAnchor(anchor!, content)).toMatchObject({ el: tall, top: -900 - CONTENT_TOP });
+    content.remove();
   });
 
   // An entrance moves a row with a transform its layout knows nothing of: the

@@ -48,7 +48,7 @@ from core.session_turns import (
     _scheduled_merge_key,
     _segment_dispatch_text,
 )
-from core.agent_input import AgentInputMetadata, harness_source
+from core.agent_input import AgentInputMetadata, RoomInputEntry, harness_source
 from core.handlers.message_handler import MessageHandler
 from core.message_context import TERMINAL_COMMIT_KEY, resolve_turn_sink_key
 from modules.agents.service import AgentService
@@ -121,7 +121,8 @@ def _complete_capture_admission(context: MessageContext) -> None:
     payload = context.platform_specific or {}
     assert "_turn_lifecycle_admission" not in payload
     assert "_turn_lifecycle_snapshot" not in payload
-    json.dumps(payload)
+    # Whose words these are and in which room, for the line above them.
+    json.dumps(payload, default=lambda o: vars(o) if isinstance(o, RoomInputEntry) else json.JSONEncoder().default(o))
 
 
 def _agentless_context(session_id: str = "ses_fsm") -> MessageContext:
@@ -865,6 +866,7 @@ def test_fifo_segment_starts_one_turn_and_materializes_one_merged_message(manage
     assert stored["delivered_at"] == accepted[0]["materialized_at"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
     """A batch is dictated or typed, never both: each Turn's input says how its words were entered, and a
     merged Message keeps the voice mark only for words that were spoken."""
@@ -1146,8 +1148,44 @@ def test_queued_owner_report_and_ordinary_prompt_start_separate_turns(managers, 
     assert _row(engine, inputs[1][1])["turn_id"] != first_turn
 
 
+def _record_read_threads(monkeypatch, owner, name):
+    read = getattr(owner, name)
+    threads = []
+
+    def record(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, record)
+    return threads
+
+
 @pytest.mark.anyio
-async def test_scheduled_submit_passes_metadata_separately_to_native_steering(managers) -> None:
+async def test_submit_and_named_receipt_reads_leave_the_controller_loop(managers, monkeypatch):
+    from dataclasses import replace
+
+    manager, _, engine, _, _ = managers
+    loop = threading.get_ident()
+    active = _record_read_threads(monkeypatch, delivery_store, "active_turn")
+    reloads = _record_read_threads(monkeypatch, manager, "_committed_delivery_result")
+    manager._start_persisted_turn = AsyncMock(return_value=False)
+    result = await manager.submit("ses_fsm", _context(), "first", delivery_intent="steer")
+    assert not result.target_was_busy
+    assert active and loop not in active
+    assert reloads and loop not in reloads
+
+    delivery, = _rows(engine)
+    reads = _record_read_threads(monkeypatch, delivery_store, "get_delivery")
+    named = DeliveryRequest(session_id="ses_fsm", priority="p1", delivery_id=delivery["id"])
+    receipt = await manager.deliver(named, context=_context())
+    assert receipt.state == "claimed"
+    with pytest.raises(ValueError, match="P3 requires content"):
+        await manager.deliver(replace(named, priority="p3"), context=_context())
+    assert len(reads) == 2 and loop not in reads
+
+
+@pytest.mark.anyio
+async def test_scheduled_submit_passes_metadata_separately_to_native_steering(managers, monkeypatch) -> None:
     manager, _other, engine, _engine_b, _starts = managers
     metadata = AgentInputMetadata(harness_source="agent run run-1 from #source-session")
     prepare = AsyncMock(return_value=metadata)
@@ -1164,6 +1202,7 @@ async def test_scheduled_submit_passes_metadata_separately_to_native_steering(ma
             "source_session_id": "source-session",
         }
     )
+    payload_reads = _record_read_threads(monkeypatch, delivery_store, "execution_delivery_payload")
     result = await manager.deliver(
         DeliveryRequest(
             session_id="ses_fsm",
@@ -1186,6 +1225,7 @@ async def test_scheduled_submit_passes_metadata_separately_to_native_steering(ma
 
     assert result.state == "accepted"
     prepare.assert_awaited_once()
+    assert payload_reads and threading.get_ident() not in payload_reads
     assert prepare.await_args.kwargs == {"human": False}
     assert prepare.await_args.args[0].platform_specific["source_session_id"] == "source-session"
     manager._steer.assert_awaited_once()
@@ -2602,6 +2642,7 @@ def test_terminal_transaction_claims_fifo_and_projects_running_atomically(manage
     assert status == "running"
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("successor_kind", ["linked_p0", "start_replay", "fifo"])
 def test_terminal_successor_selection_excludes_a_competing_admission(
     managers, monkeypatch, successor_kind,
@@ -4013,7 +4054,7 @@ async def test_cancel_without_runtime_resumes_only_eligible_input(managers, pers
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("order", ["receipt_first", "terminal_first", "recovery", "intervening_fence"])
-async def test_refused_bot_input_starts_before_older_harness_work(managers, order):
+async def test_refused_bot_input_starts_before_older_harness_work(managers, monkeypatch, order):
     """MESSAGE-DELIVERY-339: a Turn ending during the steer can't give the next slot away."""
     manager, _, engine, _, starts = managers
     _seed_session(engine, "ses_main")
@@ -4045,17 +4086,34 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     ), context=_context("ses_main"))
     if order == "intervening_fence":
         assert await manager.terminalize_turn(first.turn_id)
+        with engine.connect() as conn:  # The next Turn cannot begin yet: it waits, and the page says so.
+            assert not delivery_store.starts_next_turn(conn, delivery_store.get_delivery(conn, person.delivery_id))
         assert starts == [(first.turn_id, "first")]
         await manager._finish_steer(fence.delivery_id, steer_result(SteerOutcome.REFUSED), context=None)
     elif order != "terminal_first":
         with engine.connect() as conn:
             assert delivery_store.ordering_head(conn, "ses_main")["id"] == person.delivery_id
             assert delivery_store.list_queued(conn, "ses_main")[0]["id"] == person.delivery_id
+            # The page is told that the next Turn begins with it, so it is not shown as undelivered. What waits is.
+            shown = {row["id"]: row for row in delivery_store.list_queued(conn, "ses_main", include_steering=True)}
+            assert (shown[person.delivery_id]["state"], shown[person.delivery_id].get("next_turn")) == ("queued", True)
+            assert "next_turn" not in shown[older.delivery_id]
+            row = delivery_store.get_delivery(conn, person.delivery_id)
+            assert delivery_store.public_delivery_payload(row, conn)["next_turn"] is True
+            # A later Turn that began without it is one it waits for.
+            passed_over = {**row, "delivery_history_json": row["delivery_history_json"].replace(first.turn_id, "trn_before")}
+            assert not delivery_store.starts_next_turn(conn, passed_over)
         if order == "recovery":
             await manager._terminalize_durable_turn_async(
                 first.turn_id, "completed", settled_by="terminal_result", evidence_kind="terminal_result",
                 resume_successors=False,
             )
+            with engine.connect() as conn:
+                row = delivery_store.get_delivery(conn, person.delivery_id)
+                assert delivery_store.starts_next_turn(conn, row)
+                with monkeypatch.context() as held:  # Held until its owner retries it: that is waiting.
+                    held.setattr(delivery_store, "explicit_start_retry_receipt", lambda _head: {"reason": "model_supply_refusal"})
+                    assert not delivery_store.starts_next_turn(conn, row)
             [observation], _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
             assert observation.delivery_id == person.delivery_id
             assert await manager.recover_runtime_delivery_observation(observation)
@@ -4066,6 +4124,45 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     assert (row["state"], row["priority"]) == ("claimed", "p1")
     assert starts == [(first.turn_id, "first"), (row["turn_id"], "please check")]
     assert _row(engine, older.delivery_id)["state"] == "queued"
+
+
+@pytest.mark.parametrize("over", [False, True])
+@pytest.mark.parametrize("met", [
+    ("refused", "run_closed"), ("refused", "runtime_closing"), ("not_active", "no_matching_active_turn"),
+    ("refused", "unsupported"),  # The program takes nothing while it works: that is waiting, until the Turn is over.
+])
+@pytest.mark.parametrize("rows, begins", [
+    ([("a", {}), ("b", {})], ["a", "b"]),  # Both sent while it ended: one batch.
+    ([("older", None), ("a", {})], []),  # An older input goes first, as a Turn of its own.
+    ([("a", {}), ("other_room", {"room_id": "topk7m2x9qf4c"})], ["a"]),
+    ([("a", {"native_message_id": "im-1"}), ("b", {"native_message_id": "im-2"})], ["a"]),
+])
+def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begins, met, over):
+    """MESSAGE-DELIVERY-339: the page's answer is the batch the next Turn claims, whether or not the last one is over."""
+    from core.session_turns import _collect_delivery_segment
+
+    manager, _, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(manager))
+    with engine.begin() as conn:
+        for index, (key, given) in enumerate(rows):
+            person = given is not None
+            delivery_store.insert_delivery(
+                conn, delivery_id=key, session_id="ses_fsm", priority="p3", state="queued", dispatch_text=key,
+                now=f"2026-12-30T04:22:{index:02d}Z", snapshot=delivery_store.message_snapshot(
+                    scope_id=None, session_id="ses_fsm", platform="avibe", author="user" if person else "harness",
+                    source="user" if person else "harness", message_type="user" if person else "harness", text=key, **(given or {}),
+                ),
+                history_event={"kind": "steer", "outcome": met[0], "turn_id": turn, "receipt": {"reason": met[1]}} if person else None,
+            )
+        if over:
+            conn.execute(update(session_turns).where(session_turns.c.id == turn).values(
+                state="terminal", terminal_outcome="completed", terminal_at="2026-12-30T04:22:31Z",
+            ))
+    with engine.connect() as conn:
+        told = [row["id"] for row in delivery_store.list_queued(conn, "ses_fsm", include_steering=True) if row.get("next_turn")]
+        claimed = [row["id"] for row in _collect_delivery_segment(delivery_store.claimable_fifo_prefix(conn, "ses_fsm"))]
+    assert begins == [key for key in claimed if key != "older"]
+    assert told == ([] if met[1] == "unsupported" and not over else begins)
 
 
 @pytest.mark.parametrize("source,person_stop", [("user", True), ("user", False), ("harness", True)])
@@ -5798,6 +5895,7 @@ def test_scheduled_submit_preserves_trigger_provenance_after_prewrite_failure(
 
     assert result.route == "enqueued"
     assert result.queue_persisted is True
+    assert result.delivery_state == "queued" and result.message_id is None
     assert starts == []
     rows = _rows(engine)
     assert len(rows) == 1
@@ -8836,6 +8934,7 @@ def test_accepted_steer_after_target_terminal_attaches_exact_terminal_turn(manag
     assert message["content_text"] == "late receipt"
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("activity_blocks_settlement", [False, True])
 @pytest.mark.parametrize("terminal_contended", [False, True, "expired", "expired_unknown"])
 def test_late_accepted_agent_run_settles_from_terminal_turn_snapshot(
@@ -9020,6 +9119,7 @@ def test_late_accepted_agent_run_settles_from_terminal_turn_snapshot(
         run_store.close()
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_restart_settles_agent_run_after_late_acceptance_commit(managers) -> None:
     from core.scheduled_tasks import ScheduledTaskService, TaskExecutionStore
     from storage.background import SQLiteBackgroundTaskStore
@@ -10409,7 +10509,9 @@ def test_browser_wait_across_session_reset(managers, browser_wait, monkeypatch, 
 def test_content_p1_with_attachment_steers_the_active_turn(
     managers,
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    from core import workbench_media
     from storage import media_service
 
     manager, _other, engine, _engine_b, _starts = managers
@@ -10429,6 +10531,7 @@ def test_content_p1_with_attachment_steers_the_active_turn(
         )
     manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
 
+    attachments = _record_read_threads(monkeypatch, workbench_media, "resolve_delivery_attachments")
     admitted = asyncio.run(
         manager.deliver(
             DeliveryRequest(
@@ -10444,6 +10547,7 @@ def test_content_p1_with_attachment_steers_the_active_turn(
     assert admitted.state == "accepted"
     assert admitted.turn_id == turn_id
     request = manager._steer.await_args.args[1]
+    assert attachments and threading.get_ident() not in attachments
     assert request.text == "review this first"
     assert request.files[0].local_path == str(attachment)
     row = _row(engine, str(admitted.delivery_id))
@@ -11608,6 +11712,7 @@ async def test_admission_joins_delivered_terminal_instead_of_the_ended_native(
         assert [text for _, text in starts] == ["primary"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.anyio
 @pytest.mark.parametrize("competitor", ["native", "absent_start", "refresh", "shutdown"])
 async def test_pending_terminal_evidence_survives_timeout_and_competing_terminalizer(
@@ -11760,6 +11865,7 @@ def _hold_terminal_probe_writer(db_path, channel) -> None:
         channel.close()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.anyio
 async def test_terminal_evidence_writer_keeps_controller_loop_responsive(managers, monkeypatch):
     """A separate process holds the writer until a queued loop callback runs.
@@ -11904,6 +12010,7 @@ def test_runtime_recovery_reads_a_starting_turns_owner_off_the_controller_loop(m
     assert [started for started, _text in starts] == [turn_id, turn_id]
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_queue_preserves_each_inputs_terminal_at_the_consumer(managers):
     """MESSAGE-DELIVERY-341: queued messages retain their own source at consumption."""
     from core.handlers.message_handler import MessageHandler

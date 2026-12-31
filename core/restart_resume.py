@@ -195,9 +195,40 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
         or session["agent_backend"] != "vibey"
         or (stop_requested(conn, turn) and came_back(conn, str(turn["session_id"]), str(turn["id"])) is None)
         or _initial_run_ended(conn, str(turn["id"]))
-        or restart_streak(conn, turn)[0] >= RESTART_RESUME_LIMIT
     ):
+        return "unavailable"
+    dispatch = resume_dispatch(conn, turn)
+    if dispatch and resume_dispatch_ready(turn, dispatch):
+        # Rotation already charged this restart. Losing a process with no
+        # successor dispatch does not cut another execution.
+        streak = int(deliveries.restart_receipt(turn).get("restart_streak") or 0)
+    else:
+        streak, _ = restart_streak(conn, turn)
+    if streak >= RESTART_RESUME_LIMIT:
         return "unavailable"
     if deliveries.turn_has_unresolved_steer(conn, str(turn["id"])):
         return "wait"
     return "rerun"
+
+
+RESUME_DISPATCH = "vibey_resume_dispatch"
+
+
+def resume_dispatch(conn: Connection, turn: dict[str, Any]) -> dict[str, Any] | None:
+    checkpoint = get_in_connection(conn, str(turn["id"]))
+    receipt = (checkpoint or {}).get(RESUME_DISPATCH)
+    return receipt if isinstance(receipt, dict) else None
+
+
+def resume_dispatch_identity(turn: dict[str, Any]) -> list[Any]:
+    return [turn.get(key) for key in ("start_attempt_id", "runtime_key", "runtime_turn_id", "native_turn_id")]
+
+
+def record_resume_dispatch(conn: Connection, turn: dict[str, Any], receipt: dict[str, Any]) -> None:
+    upsert_in_connection(conn, {
+        "turn_id": turn["id"], "session_id": turn["session_id"], "backend": "vibey", RESUME_DISPATCH: receipt,
+    })
+
+
+def resume_dispatch_ready(turn: dict[str, Any], receipt: dict[str, Any]) -> bool:
+    return receipt.get("phase") == "ready" and receipt.get("owner") == resume_dispatch_identity(turn)

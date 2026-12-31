@@ -153,6 +153,7 @@ def _marker(store, thread):
         SESSION, backend="codex", native_session_id=thread, key=CODEX_PROMPT_STRATEGY_METADATA_KEY)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @BOTH_WAYS
 def test_the_chat_goes_on_in_a_copy_and_makes_another_only_for_another_change(codex_chat, began_on, now_on):
     """MH-CODEX-MOVE-001."""
@@ -177,6 +178,7 @@ def test_the_chat_goes_on_in_a_copy_and_makes_another_only_for_another_change(co
     assert "thread-0" in chat.threads  # Nothing is deleted.
 
 
+@pytest.mark.usefixtures("the_old_way")
 @BOTH_WAYS
 def test_a_refused_copy_is_said_once_and_the_message_goes_back_as_not_sent(codex_chat, monkeypatch, began_on, now_on):
     chat, agent, _store = codex_chat(began_on=began_on, now_on=now_on, refusals=[REFUSED] * 2)
@@ -229,6 +231,7 @@ def test_a_letter_that_meets_a_refused_copy_fails_once_for_its_sender(codex_chat
     assert len(told) == 1 and REFUSED in told[0]
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_a_missing_directory_gets_a_new_app_server_and_the_chat_then_moves(codex_chat):
     chat, agent, _store = codex_chat(began_on=OWN, now_on=HUB, refusals=[MISSING_DIRECTORY])
 
@@ -264,6 +267,7 @@ def test_a_cut_before_the_binding_keeps_the_chat_on_its_old_thread(codex_chat):
     assert set(chat.turns_on) == {"thread-2"} and chat.bound() == "thread-2"
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_an_app_server_lost_after_the_move_goes_on_in_the_same_copy(codex_chat):
     chat, _agent, _store = codex_chat(began_on=OWN, now_on=HUB)
     chat.lost.append("Codex app-server is not running")

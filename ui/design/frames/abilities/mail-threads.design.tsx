@@ -7,7 +7,7 @@ import { teamFixtures } from '../../shell/teamFixtures';
 import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import photoUrl from '../../assets/blog-header-night.jpg';
-import { PICTURE_ID, ProposalCardsScene, SendCardsScene, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
+import { FormattedSendCardScene, PICTURE_ID, ProposalCardsScene, SendCardsScene, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
 
 const shellBots = [
   bot('main', '', '你的第一联系人：和你商量，替你分派和跟进', { kind: 'mascot' }),
@@ -42,10 +42,17 @@ const desk = (name: string, title: string, scene: ThreadsScene = {}, more: Parti
   ...more,
 });
 
+const files = (which: NonNullable<ThreadsScene['files']>): ThreadsScene => ({ open: 't_files', files: which });
+const PITCH: ThreadsScene = { which: 'strangers', open: 't_pitch', pitch: 'mail' };
+const LI = { address: 'li@acme.example' };
+const LONG = { address: 'li.customer-success.north-region@growth-marketing-services.acme.example' };
+
 const designFrames = frames([
   phone('phone', '邮件 · 手机 · 全部：一行一件事，1 封、3 封、12 封，没读的加粗', {}, { height: 1340 }),
   phone('phone-thread', '邮件 · 手机 · 点开：三封，旧的收成一行，最新的打开', { open: 't_chen' }),
+  phone('phone-markdown', '邮件 · 手机 · Avibe 之间：一封收起、一封打开，列表、表格、外链、拒链与完整图片地址', { open: 't_island' }, { height: 1120 }),
   phone('phone-stranger', '邮件 · 手机 · 陌生人的来信：能做的两件事，和一个说明', { open: 't_notion' }),
+  phone('phone-stranger-popover', '邮件 · 手机 · 点陌生人的头像：完整地址、复制、没验证说明与全部来信', { open: 't_wang' }, { click: ['[data-letter-face="popover"]'] }),
   phone('phone-stranger-info', '邮件 · 手机 · 点开说明：每个按钮会做什么', { open: 't_notion' }, { click: ['[aria-label="{t:contacts.mail.thread.whatTheButtonsDo}"]'] }),
   phone('phone-waiting', '邮件 · 手机 · 陌生人的来信，伙伴的回信等你发送', { open: 't_zhou' }, { height: 1100 }),
   phone('phone-waiting-first', '邮件 · 手机 · 第一次写给这个地址：等你发送', { open: 't_editor' }, { height: 1400 }),
@@ -104,6 +111,16 @@ const designFrames = frames([
     render: () => <SendCardsScene />,
   },
   {
+    name: 'phone-formatted-card',
+    title: '手机 · 发出前卡片（带格式的普通邮件：列表、表格、文字与地址不同的链接、长代码行）',
+    width: 390,
+    height: 760,
+    status: 'shipped',
+    route: ROUTE,
+    fixtures,
+    render: () => <FormattedSendCardScene />,
+  },
+  {
     name: 'phone-proposal-cards',
     title: '邮件 · 手机 · 伙伴聊天里想加联系人：带理由的卡片，和回答后的两行',
     width: 390,
@@ -113,6 +130,31 @@ const designFrames = frames([
     fixtures,
     render: () => <ProposalCardsScene />,
   },
+  // Files of a letter between two Avibes go before it, and are fetched when somebody wants them.
+  phone('phone-files-goes', '邮件 · 手机 · 我们的信带三个大文件：正在传，40%', files('goes')),
+  phone('phone-files-disk', '邮件 · 手机 · 传到一半停了：文件不在原来的地方', files('disk')),
+  phone('phone-files-rests', '邮件 · 手机 · 传到一半停了：会自己接着传', files('rests')),
+  phone('phone-files-changed', '邮件 · 手机 · 没寄出：文件在传完之前改过了', files('changed')),
+  phone('phone-files-card', '邮件 · 手机 · 给陌生人的信带着 1.4 GB：等你发送', files('card')),
+  phone('phone-files-comes', '邮件 · 手机 · 来信的三个文件：到了的、正在取的、等你取的', files('comes')),
+  phone('phone-files-stopped', '邮件 · 手机 · 取到一半停了：会自己接着取', files('stopped')),
+  phone('phone-files-cannot', '邮件 · 手机 · 取不了的：放不下、打不开了、陌生人的程序', files('cannot')),
+  phone('phone-files-list', '邮件 · 手机 · 列表：正在传、停住、没寄出', { files: 'list' }),
+  phone('phone-files-small', '邮件 · 最小的手机 · 很长的文件名', files('long'), { width: 320, height: 640 }),
+  desk('desktop-files-disk', '邮件 · 1440 的窗口 · 传到一半停了：文件不在原来的地方', files('disk')),
+  desk('desktop-files-comes', '邮件 · 1440 的窗口 · 来信的三个文件', files('comes')),
+  // Blocking a stranger asks once, and offers to report the letter.
+  phone('phone-block', '邮件 · 手机 · 拉黑陌生人：先问一句，举报没有勾', { ...PITCH, block: { who: LI } }),
+  phone('phone-block-report', '邮件 · 手机 · 拉黑陌生人：勾了举报，按钮跟着变', { ...PITCH, block: { who: LI, report: true } }),
+  phone('phone-block-failed', '邮件 · 手机 · 没有拉黑成功：什么都没有举报，再按一次', { ...PITCH, block: { who: LI, report: true, error: '没有拉黑，再试一次。' } }),
+  phone('phone-block-unsent', '邮件 · 手机 · 已经拉黑了，举报没有发出去', { ...PITCH, block: { who: LI, step: 'unsent' } }),
+  phone('phone-block-used-up', '邮件 · 手机 · 已经拉黑了，今天举报的次数用完了', { ...PITCH, block: { who: LI, step: 'usedUp' } }),
+  phone('phone-block-small', '邮件 · 最小的手机 · 很长的名字和地址：地址整个都在', { ...PITCH, pitch: 'long', block: { who: LONG, report: true } }, { width: 320, height: 568 }),
+  phone('phone-block-avibe', '邮件 · 手机 · 来自另一台 Avibe：拉黑的是整台', { ...PITCH, pitch: 'avibe', block: { who: { avibe: 'harbor' } } }),
+  desk('desktop-block', '邮件 · 1440 的窗口 · 拉黑陌生人：先问一句，举报没有勾', { ...PITCH, block: { who: LI } }),
+  desk('desktop-block-report', '邮件 · 1440 的窗口 · 拉黑陌生人：勾了举报，按钮跟着变', { ...PITCH, block: { who: LI, report: true } }),
+  phone('phone-deep-quote', '邮件 · 手机 · 24 层嵌套引用：缩进封顶后文字仍留在纸面内', { open: 't_deep_quote' }, { height: 540 }),
+  phone('phone-formatted-thread', '邮件 · 手机 · 线程里发出的带格式普通邮件（打开）', { open: 't_formatted_thread' }, { height: 920 }),
 ]);
 
 export default designFrames;

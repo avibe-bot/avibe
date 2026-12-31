@@ -3,7 +3,7 @@ import { announceExperimentsChanged } from '../experimentsChanged';
 import { setLiveSessionTitle } from '../liveSessionTitles';
 import { applyLocalStoreBotsChanged, applyLocalStoreSessionActivity, recordLocalStoreStreamRow } from '../localStore';
 import { reportRemoteAuthorizationState, type RemoteAuthorizationState } from '../remoteAuth';
-import { refreshVoiceConsent } from '../voiceConsent';
+import { rereadVoiceConsent } from '../voiceConsent';
 import type { ApiTransport } from './transport';
 import type {
   HarnessRunStatus,
@@ -114,7 +114,7 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
 
   source.addEventListener('voice.consent.updated', () => {
     if (isActiveSource()) noteStreamFrame('other');
-    void refreshVoiceConsent();
+    rereadVoiceConsent();
   });
 
   source.addEventListener(ADDRESS_RETIRED_EVENT, (e: MessageEvent) => {

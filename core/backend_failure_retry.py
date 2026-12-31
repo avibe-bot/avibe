@@ -86,7 +86,7 @@ def _private_retry(conn, notice):
 
     meta = notice['metadata']
     if meta.get('retry_owner_only') or turn_speech.private_retry(conn, meta['turn_id']):
-        if turn_speech.snapshot(conn, notice['session_id'], 'vibey') == '{}':
+        if not turn_speech.keeps_topics(conn, notice['session_id'], 'vibey'):
             raise RetryUnavailable('retry_not_available')
         return True
     return False
@@ -163,6 +163,35 @@ def work_finished_since(conn: Connection, turn: dict[str, Any]) -> bool:
     return False
 
 
+def _claude_resume_fact(turn, metadata, native):
+    """A live failure must name its client. Only restart recovery has no client to ask."""
+    if not isinstance(native, str) or not native.strip():
+        return None
+    fact = metadata.get("claude_resume", metadata.get("claude_process_exited"))
+    if isinstance(fact, dict) and fact.get("native") == native:
+        return fact
+    if ("claude_resume" not in metadata and "claude_process_exited" not in metadata
+            and (turn["settled_by"] == "restarted" or turn["terminal_evidence_kind"] == "restart_runtime_missing")):
+        return {"native": native}
+    return None
+
+
+def claude_retry_available(conn: Connection, metadata: dict[str, Any]) -> bool:
+    """The public notice's turn_id offers Retry. Keep unwritten originals independent of resume."""
+    t, s = session_turns.c, agent_sessions.c
+    turn = conn.execute(select(
+        t.terminal_outcome, t.settled_by, t.terminal_evidence_kind, s.native_session_id, s.agent_backend,
+    ).join(agent_sessions, s.id == t.session_id).where(t.id == metadata["turn_id"])).mappings().one_or_none()
+    if turn is None:
+        return False
+    if turn["terminal_outcome"] == "not_written":
+        return True
+    # Live notices can be published before the terminal writer has classified a pre-write failure.
+    if turn["terminal_outcome"] != "failed" and not ("claude_resume" in metadata or "claude_process_exited" in metadata):
+        return True
+    return turn["agent_backend"] == "claude" and _claude_resume_fact(turn, metadata, turn["native_session_id"]) is not None
+
+
 def _validate_boundary(
     conn: Connection,
     notice: dict[str, Any],
@@ -186,14 +215,14 @@ def _validate_boundary(
         or (turn["backend"] != session["agent_backend"] and turn["terminal_outcome"] != "not_written")
     ):
         raise RetryUnavailable("retry_not_available")
-    if turn["backend"] == "claude" and turn["terminal_outcome"] == "failed" and notice.get("id"):
-        # The private receiver fact must still match at the press AND queue admission.
-        raw = conn.execute(select(messages.c.metadata_json).where(messages.c.id == notice["id"])).scalar_one()
-        exit_fact = json.loads(raw).get("claude_process_exited")
-        if isinstance(exit_fact, dict):
-            if not exit_fact.get("native") or exit_fact["native"] != session["native_session_id"]:
-                raise RetryUnavailable("retry_stale")
-            turn["claude_exit_code"] = exit_fact.get("code")
+    if turn["backend"] == "claude" and turn["terminal_outcome"] == "failed":
+        # Read the private proof even for workspace notices. The public row never carries it.
+        raw = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == notice.get("id")))
+        fact = _claude_resume_fact(turn, json.loads(raw or "{}"), session["native_session_id"])
+        if not fact:
+            raise RetryUnavailable("retry_stale")
+        turn["claude_exit_code"] = fact.get("code")
+        turn["claude_native"] = fact["native"]
     if has_newer_work(conn, turn) or work_finished_since(conn, turn):
         raise RetryUnavailable("retry_stale")
     return _validate_retry_inputs(conn, turn, exclude_ids)
@@ -442,6 +471,8 @@ def reserve_retry(
         "source_turn_id": turn["id"],
         "delivery_ids": [row["id"] for row in original] or [delivery_id],
     }
+    if turn.get("claude_native"):
+        binding["claude_native"] = turn["claude_native"]
     if private:
         binding['retry_owner_only'] = True
     if carried:
@@ -449,13 +480,17 @@ def reserve_retry(
         binding["carry_wake"] = True
     if original:
         for row in original:
+            event = binding
+            # A retained input can itself be an unwritten continuation.
+            if native := (retry_binding(row) or {}).get("claude_native"):
+                event = {**binding, "claude_native": native}
             saved = deliveries.cas_delivery(
                 conn,
                 row["id"],
                 expected_version=row["version"],
                 expected_states=("queued",),
                 values={},
-                history_event=binding,
+                history_event=event,
             )
             if saved is None:
                 raise RuntimeError("retry retained input claim lost")
@@ -484,8 +519,14 @@ def admission_denial(
     prior = retry_binding(delivery) or {}
     if prior.get('retry_owner_only') and not prior.get('carry_wake'):
         from storage import turn_speech
-        if turn_speech.snapshot(conn, delivery['session_id'], backend) == '{}':
+        if not turn_speech.keeps_topics(conn, delivery['session_id'], backend):
             return 'retry_not_available'
+    # A no-write requeue consumes the first claim, not the continuation's resume target.
+    if native := prior.get("claude_native"):
+        if conn.scalar(select(agent_sessions.c.native_session_id).where(
+            agent_sessions.c.id == delivery["session_id"], agent_sessions.c.agent_backend == "claude",
+        )) != native:
+            return "retry_stale"
     binding = binding or retry_binding(delivery, unclaimed_only=True)
     if binding is None:
         return None
@@ -518,7 +559,7 @@ def workspace_notice_retry_available(
         retained, _ = _retry_inputs(conn, session_id, turn_id)
         _validate_boundary(
             conn,
-            {"session_id": session_id, "metadata": {"turn_id": turn_id}},
+            {"id": notice.get("id"), "session_id": session_id, "metadata": {"turn_id": turn_id}},
             exclude_ids={row["id"] for row in retained},
         )
     except Exception:

@@ -293,6 +293,9 @@ from .resolver import (
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
 from .retry import (
+    ENGINE_MISSING,
+    ENGINE_MISSING_RETRY_SECONDS,
+    ENGINE_SOON_SECONDS,
     RECOVERY_ADMISSION_MARGIN_SECONDS,
     RECOVERY_EXHAUSTED_CODE,
     RecoveryPolicy,
@@ -339,6 +342,8 @@ from .service_hosted_tools import (
     _executor_failure,
 )
 from .service_usage_probe import (
+    ENGINE_DOWNLOAD_FAILED,
+    ENGINE_INSTALL_ALREADY_RUNNING,
     UserTestCall,
     _ACCOUNT_QUOTA_WINDOWS,
     _ModelHubUsageAndProbeMixin,
@@ -512,6 +517,8 @@ def _described_as_unfit_for_agent_turns(match: Mapping[str, Any]) -> bool:
 AGENT_CHAIN_CONTRACT_VERSION = 23
 PROBE_RESULT_CONTRACT_VERSION = 23
 _SOURCE_DISCOVERY_TIMEOUT_SECONDS = 15
+# How long a Source that said it does not serve a model is asked for that model after the others.
+_UNOFFERED_SECONDS = 300.0
 _SOURCE_PROBE_TIMEOUT_SECONDS = 60
 # Background inventory refresh. The first tick doubles as the startup delay, so
 # a stale Source catches up shortly after boot without boot waiting on upstream.
@@ -1150,6 +1157,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._source_attempt_identities: dict[str, tuple | None] = {}
         self._engine_synced = False
         self._engine_preparation_failed = False
+        self._engine_preparation_failure_reason: str | None = None
+        self._engine_was_ready = False  # Once in this process. Sources can be synced before any engine is here.
+        self._first_engine_task: asyncio.Task[None] | None = None
         self._runtime_install_reconcile_lock = asyncio.Lock()
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
@@ -1161,6 +1171,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_resume_deferred = False
         self._runtime_resume_retry_requested = False
         self._runtime_resume_stopped = False
+        self._runtime_resume_timer: asyncio.TimerHandle | None = None
+        self._unoffered_until: dict[tuple[str, str | None], float] = {}
+        self._runtime_fetch_failures = 0
         self._background_discovery_task: asyncio.Task[None] | None = None
         self._background_discovery_stop: asyncio.Event | None = None
         # Process-local schedule state: an unchanged listing persists nothing,
@@ -1487,7 +1500,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     @staticmethod
     def _clone_config(config: ModelHubConfig) -> ModelHubConfig:
-        return ModelHubConfig.from_payload(config.to_payload())
+        return config.revalidated()
 
     @staticmethod
     def _replace_source(config: ModelHubConfig, source: ModelHubSourceConfig) -> ModelHubConfig:
@@ -1535,7 +1548,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self._latest_manual_test.pop(fence_test, None)
             return self._publish_saved(canonical)
 
-        worker = asyncio.create_task(asyncio.to_thread(self._persist_config, config.to_payload(), expected))
+        worker = asyncio.create_task(asyncio.to_thread(self._persist_config, config, expected))
         try:
             canonical = await asyncio.shield(worker)
         except asyncio.CancelledError as cancelled:
@@ -1579,9 +1592,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise ModelHubError("migration_item_conflict", status=409)
         return pending
 
-    def _persist_config(self, payload: dict, expected: ModelHubConfig | None = None) -> ModelHubConfig:
+    def _persist_config(self, config: ModelHubConfig, expected: ModelHubConfig | None = None) -> ModelHubConfig:
         """``_save_config``'s blocking half, run off the loop: canonicalize and write."""
-        canonical = ModelHubConfig.from_payload(payload)
+        canonical = config.revalidated()
         pending = self._permitted_takeover(canonical)
         reverse = pending is not None and pending["phase"] == "reverting"
         if pending is not None and isinstance(self.store, V2ModelHubConfigStore):
@@ -1629,7 +1642,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         if self._bindings(previous) != self._bindings(updated):
             raise AssertionError("projection-neutral mutation changed engine bindings")
-        return self._publish_saved(self._persist_config(updated.to_payload()))
+        return self._publish_saved(self._persist_config(updated))
 
     async def _save_runtime_config(
         self,
@@ -1746,6 +1759,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         async with self._mutation_lock:
             config = self.store.load()
             payload = config.to_payload()
+            config.restore_route_hops(payload)
             addresses: dict[str, str] = {}
             credential = AddressRepair(payload)
             if not startup and payload_carries_credential_address(payload):
@@ -1765,7 +1779,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 # A reader without the SQLite owner must not clear its witness.
                 return False
             try:
-                updated = ModelHubConfig.from_payload(google.payload)
+                updated = ModelHubConfig.from_payload(google.payload, _repaired_from=config)
                 # Reject recovery and takeover conflicts before either store moves.
                 await asyncio.to_thread(self._ensure_config_writable)
                 await asyncio.to_thread(self._permitted_takeover, updated)
@@ -1818,13 +1832,17 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         has_hub_sources = any(
             source.supply_channel == "hub" for source in config.sources
         )
-        if not bindings and not force_empty and not has_hub_sources:
+        # Empty is an intentional projection on downgrade. sync_sources replaces
+        # bindings, not credential files; never leave a stale last Source bound.
+        if not bindings and not force_empty and not has_hub_sources and not config.set_aside_sources:
             self._engine_preparation_failed = False
+            self._engine_preparation_failure_reason = None
             return
         # Reading the catalog copy takes tens of milliseconds; keep it off the loop.
         bindings = await asyncio.to_thread(_with_text_only_models, bindings)
         await self._engine_call(self.adapter.sync_sources(bindings))
         self._engine_preparation_failed = False
+        self._engine_preparation_failure_reason = None
 
     async def _commit_synced(
         self,
@@ -1841,7 +1859,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         independently of selections, and startup must not start the engine.
         """
 
-        updated = ModelHubConfig.from_payload(updated.to_payload())
+        updated = updated.revalidated()
         previous_bindings = self._bindings(previous)
         updated_bindings = self._bindings(updated)
         # SourceBinding order is the engine-config serialization order. Agent
@@ -1906,7 +1924,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             source.id: source.credential_ref for source in config.sources
         }
         for pending in pending_revocations:
-            if active_credentials.get(pending.source_id) == pending.credential_ref:
+            if (pending.credential_ref in config.reserved_credential_refs
+                    or active_credentials.get(pending.source_id) == pending.credential_ref):
                 try:
                     self.revocations.remove(pending.source_id, pending.credential_ref)
                 except OSError:
@@ -1951,7 +1970,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # callers can gate new custody on the actual unowned postcondition.
         return [
             pending for pending in self.revocations.list()
-            if active_credentials.get(pending.source_id) != pending.credential_ref
+            if pending.credential_ref not in config.reserved_credential_refs
+            and active_credentials.get(pending.source_id) != pending.credential_ref
             and (pending.source_id, pending.credential_ref) not in takeover_credentials
         ]
 
@@ -2008,12 +2028,24 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             repaired = await self._repair_stored_model_ids()
             if already_synced and not repaired:
                 self._engine_preparation_failed = False
+                self._engine_preparation_failure_reason = None
+                self._engine_was_ready = True
                 return
             await self._ensure_engine_synced()
-        except Exception:
+        except Exception as exc:
             self._engine_preparation_failed = True
+            reason = (
+                exc.data.get("reason")
+                if isinstance(exc, ModelHubError) and isinstance(exc.data, Mapping)
+                else getattr(exc, "reason", None)
+            )
+            self._engine_preparation_failure_reason = reason if isinstance(reason, str) and reason else None
             raise
+        if self._engine_preparation_failed:
+            self.recovery.notify()  # Requests that wait for the engine go on.
         self._engine_preparation_failed = False
+        self._engine_preparation_failure_reason = None
+        self._engine_was_ready = True
 
     async def stop(self) -> None:
         self._startup_wait_stopped.set()
@@ -2030,12 +2062,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_resume_failed = False
         self._runtime_resume_deferred = False
         self._runtime_resume_retry_requested = False
+        if self._runtime_resume_timer is not None:
+            self._runtime_resume_timer.cancel()
         resume, self._runtime_resume_task = self._runtime_resume_task, None
         if resume is not None and not resume.done():
             # Drain rather than cancel: the installer runs in a worker thread
             # that cancellation cannot stop, and the adapter must not stop
             # beneath it. A retired resume never starts the engine.
             await await_owned_task(resume)
+        first_engine, self._first_engine_task = self._first_engine_task, None
+        if first_engine is not None and not first_engine.done():
+            self.recovery.notify()  # Drained like the resume: it ends after the attempt it is in.
+            await asyncio.gather(await_owned_task(first_engine), return_exceptions=True)
         discovery, self._background_discovery_task = self._background_discovery_task, None
         viewed, self._viewed_discovery_task = self._viewed_discovery_task, None
         balance, self._balance_task = self._balance_task, None
@@ -2511,6 +2549,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # Resolution telemetry is best effort and must never affect routing.
             logger.warning("Failed to persist Model Hub resolution event")
 
+    async def _retire_credential(self, ref: str, revoke: Callable[[str], Awaitable[None]]) -> None:
+        # A source id (including a stale journal id) is not proof of sole ownership.
+        if ref not in (await asyncio.to_thread(self.store.load)).reserved_credential_refs:
+            await revoke(ref)
+
     async def _rollback_credential(
         self,
         source_id: str,
@@ -2518,10 +2561,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         *,
         operation: RevocationOperation | None = None,
     ) -> bool:
-        source = next(
-            (candidate for candidate in self.store.load().sources if candidate.id == source_id),
-            None,
-        )
+        config = self.store.load()
+        if credential_ref in config.reserved_credential_refs:
+            return True
+        source = next((candidate for candidate in config.sources if candidate.id == source_id), None)
         resolved_operation = operation or (
             "revoke_search_credential"
             if source is not None and source.protocol == "search"
@@ -2585,6 +2628,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         source_id: str,
         credential_ref: str,
     ) -> None:
+        if credential_ref in self.store.load().reserved_credential_refs:
+            return
         journaled = False
         try:
             self.revocations.add(
@@ -3564,7 +3609,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
             if old_credential_ref and old_credential_ref != replacement_ref:
                 try:
-                    await self.adapter.revoke_credential(old_credential_ref)
+                    await self._retire_credential(old_credential_ref, self.adapter.revoke_credential)
                 except Exception:
                     pass
                 else:
@@ -4492,7 +4537,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self._drop_search_reenable_trial(source.id)
         if old_credential_ref != replacement_ref:
             try:
-                await self.adapter.revoke_search_credential(old_credential_ref)
+                await self._retire_credential(old_credential_ref, self.adapter.revoke_search_credential)
             except Exception:
                 pass
             else:
@@ -4649,7 +4694,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
             if old_credential_ref != replacement_ref:
                 try:
-                    await self.adapter.revoke_api_key_credential(old_credential_ref)
+                    await self._retire_credential(old_credential_ref, self.adapter.revoke_api_key_credential)
                 except Exception:
                     pass
                 else:
@@ -4758,7 +4803,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     raise
 
                 try:
-                    await self.adapter.revoke_credential(old_credential_ref)
+                    await self._retire_credential(old_credential_ref, self.adapter.revoke_credential)
                 except Exception:
                     pass
                 else:
@@ -5266,10 +5311,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             await self.quota.flush_persisted()
             try:
                 if source.credential_ref:
-                    revoke = (
-                        self.adapter.revoke_search_credential(source.credential_ref)
-                        if source.protocol == "search"
-                        else self.adapter.revoke_credential(source.credential_ref)
+                    revoke = self._retire_credential(
+                        source.credential_ref,
+                        self.adapter.revoke_search_credential if source.protocol == "search" else self.adapter.revoke_credential,
                     )
                     await self._engine_call(revoke)
             except ModelHubError:
@@ -5631,6 +5675,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 )
             if not valid:
                 raise ModelHubError("mapping_target_unavailable", status=409)
+        if route is not None and route.hops and (prior := agent.routes.get(model_id)) is not None:
+            route.set_aside_hops = prior.set_aside_hops
         return agent
 
     def preview_agent_chain(self, backend: str, model_id: object, payload: object) -> dict:
@@ -5824,6 +5870,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         model_supply = [
             {
                 "model_id": model_id,
+                **({"route_reason": "set_aside"} if model_resolution.route_reason == "set_aside" else {}),
                 "chain_length": len(model_resolution.inspected_hops),
                 "route_origin": model_resolution.route_origin,
                 "has_runnable_hop": bool(model_resolution.candidate_hops),
@@ -5866,6 +5913,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         sources = (
             {
                 "order": config.effective_source_order(agent.backend),
+                **({
+                    "set_aside_sources": [source.to_payload() for source in config.set_aside_sources],
+                    "set_aside_order": list(config.set_aside_orders.get(backend, ())),
+                } if config.set_aside_sources else {}),
                 "eligibility": [
                     {
                         **self._source_eligibility(
@@ -7587,7 +7638,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     raise ModelHubError("backend_model_conflict", status=409)
 
                 def move_selections() -> None:
-                    canonical = ModelHubConfig.from_payload(config.to_payload())
+                    canonical = config.revalidated()
                     self._ensure_config_writable()
                     self._permitted_takeover(canonical)
                     rename_selections(backend, moves, opencode_menu_ids=prior_menu_ids)
@@ -8503,14 +8554,21 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise AssertionError("fallback-class outcome must retain its Source reason")
         event_reason = cast(EventReason, decision.reason)
         quota = quota_notice(source.display_name, decision, outcome)
-        if recovery_request is not None:
+        if recovery_request is not None and decision.reason != "model_unavailable":
             recovery_request.quota = quota
         if decision.reason in {"request_refused", "model_unavailable"}:
             # No health verdict or retry timer. Give a half-open slot back.
             self.recovery.release(source.id, target, settlement_generation)
+            if decision.reason == "model_unavailable" and outcome is not None and not outcome.local_model_unregistered:
+                # The provider said it. The engine's own gap closes as soon as it has registered its models.
+                self._unoffered_until[source.id, target] = self.recovery.monotonic() + _UNOFFERED_SECONDS
             return event_reason, False
         settlement_rule = source_settlement_rule(event_reason)
-        if decision.reason == "network" and outcome is not None and outcome.stream_started:
+        if outcome is not None and outcome.stream_started and (
+            decision.reason == "network" or not decision.write_health
+        ):
+            # The Source had just answered. A rest, however short, would also hold every other chat on
+            # it until the next request shows output.
             return event_reason, False
         if (
             decision.reason == "unclassified_error"
@@ -8603,6 +8661,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 )
             self.recovery.release(source.id, target, generation)
         return event_reason, persisted
+
+    def _has_ready_backup(self, resolved: ResolvedInvocation) -> bool:
+        """Whether the next request like this one could run through the Hub on another Source right now."""
+
+        _config, resolution = self._inspect_terminal_chain(
+            backend=resolved.backend, model_id=resolved.requested_model_id, reasoning_effort=resolved.routing_effort,
+        )
+        return any(
+            hop.runnable and hop.source is not None and hop.source.supply_channel == "hub"
+            and hop.source_id != resolved.source_id
+            for hop in resolution.inspected_hops
+        )
 
     def _inspect_terminal_chain(
         self,
@@ -9062,9 +9132,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 None,
             )
             if source is not None:
+                rest = decision
+                if outcome.dropped_stream and self._has_ready_backup(resolved):
+                    # Left without a rest, a Source that cuts every answer would never give way to it.
+                    rest = replace(
+                        decision, cooldown_seconds=RETRY_DELAYS["server_error"][0], retry_delays=None, write_health=True,
+                    )
                 _reason, source_transition_persisted = await self._settle_fallback_source(
                     source,
-                    decision,
+                    rest,
                     backend=resolved.backend,
                     model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
                     settlement_generation=resolved.settlement_generation,
@@ -9170,8 +9246,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if resolution.channel == "direct":
             raise ModelHubError("mapping_target_unavailable", status=409)
         # Apply the same stable ordering at selection and at locked admission, never to the saved chain.
-        if last := getattr(getattr(request, "vibey_stream", None), "last_source", None):
-            ordered = sorted(resolution.candidate_hops, key=lambda hop: hop.source_id == last)
+        # Last comes a Source that lately did not serve this model, before it the one that stayed silent.
+        last, now = getattr(getattr(request, "vibey_stream", None), "last_source", None), self.recovery.monotonic()
+        if last or self._unoffered_until:
+            ordered = sorted(resolution.candidate_hops, key=lambda hop: (
+                self._unoffered_until.get((hop.source_id, hop.model_id), now) > now, hop.source_id == last,
+            ))
             resolution = replace(resolution, candidate_hops=tuple(ordered))
         return resolution
 
@@ -9420,9 +9500,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         generation: int | None = None
         asked_pasts = self._pasts_to_ask(source, request) if backend != "vibey" else frozenset()
 
+        wait = getattr(request, "vibey_stream", None)
+
         def admitted(value: int, listed: bool) -> None:
             nonlocal generation
             generation = value
+            if wait is not None:
+                wait.waiting_for = "connection"
             if on_admitted is not None:
                 on_admitted(value, listed)
 
@@ -9448,6 +9532,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         async def invoke_and_meter_bodyless() -> tuple[InvokeHandle, Optional[RawCallOutcome]]:
             nonlocal acquired_handle
+            if wait is not None:
+                wait.select_hop(source.id)
             try:
                 handle = await self._invoke_admitted(
                     source=source,
@@ -9468,6 +9554,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             except InvokeCancelledError as cancelled:
                 await meter_observed(cancelled.observed, None)
                 raise
+            finally:
+                if wait is not None:
+                    wait.waiting_for = "free_slot"
             acquired_handle = handle
             if handle.stream is not None:
                 # The body is the gateway's to forward, so the tokens in it are the
@@ -9833,7 +9922,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         refused_sources: dict[str, str] = {}
         only_refusals = not (recovery_request and recovery_request.attempt_count)
         globally_blocked_source_ids: set[str] = set()
-        unsupported_hops: set[tuple[str, str]] = set()
+        unsupported_hops: set[tuple[str, str]] = set(recovery_request.unoffered_hops) if recovery_request else set()
         failed_hops: set[tuple[str, str]] = set()
         unsupported_reason: str | None = None
         effort_rejected_sources: list[str] = []
@@ -9931,7 +10020,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 if pinned_hop is not None and getattr(request, "protocol", None) != source.protocol:
                     # Native content is never translated: the pinned hop must speak the request's protocol.
                     raise _pin_unavailable()
-                await self._prepare_engine_for_demand(already_synced=engine_prepared)
+                if recovery_request is None or self._engine_was_ready:
+                    await self._prepare_engine_for_demand(already_synced=engine_prepared)
+                else:
+                    await self._wait_for_the_first_engine(recovery_request.observer)
                 engine_prepared = True
                 handle, outcome, cancelled = await self._invoke(
                     source=source,
@@ -10234,7 +10326,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 )
                 raise _pin_unavailable()
             if decision.action == "fallback":
-                non_retryable_failure |= decision.reason not in RETRY_DELAYS
+                unoffered = decision.reason == "model_unavailable"
+                non_retryable_failure |= decision.reason not in RETRY_DELAYS and not unoffered
                 stream_wait = getattr(request, "vibey_stream", None)
                 if recovery_request is not None and stream_wait is not None and stream_wait.early_cut:
                     stream_wait.early_cut = False
@@ -10245,21 +10338,25 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         recovery_request.start(after_first_byte_cut=bool(recovery_request.owed_hops))
                     if decision.reason in RETRY_DELAYS:
                         recovery_request.reason = decision.reason
+                    elif unoffered:
+                        recovery_request.unoffered_hops.add((source.id, target_model))
                     else:
                         recovery_request.non_retryable_failure = True
                 # The newest refusal wins even without text: an older message
-                # would name a response that did not end this request.
-                last_upstream_failure = self._upstream_failure(
-                    source.display_name, outcome, source_id=source.id,
-                    model_id=target_model, inventory_member=inventory_member,
-                )
-                quota_cut = quota_cut_or_none(
-                    lambda: attempt_quota_cut(
-                        decision, outcome, requested_model=model_id, source_id=source.id,
-                        source_label=source.display_name,
-                    ),
-                    context=f"backend={backend} source={source.id}",
-                )
+                # would name a response that did not end this request. A Source
+                # that has no such model ends nothing while another one failed.
+                if only_refusals or not unoffered:
+                    last_upstream_failure = self._upstream_failure(
+                        source.display_name, outcome, source_id=source.id,
+                        model_id=target_model, inventory_member=inventory_member,
+                    )
+                    quota_cut = quota_cut_or_none(
+                        lambda: attempt_quota_cut(
+                            decision, outcome, requested_model=model_id, source_id=source.id,
+                            source_label=source.display_name,
+                        ),
+                        context=f"backend={backend} source={source.id}",
+                    )
                 if recovery_request is not None:
                     recovery_request.last_upstream_failure = last_upstream_failure
                     recovery_request.quota_cut = quota_cut
@@ -10390,6 +10487,46 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             )
         return proved
 
+    async def _fetch_the_first_engine(self) -> None:
+        """One attempt after another, for every request that waits, until the engine of a new machine is here."""
+
+        while True:
+            changed = self.recovery.changed
+            try:
+                return await self._prepare_engine_for_demand()
+            except ModelHubError as exc:
+                if (
+                    exc.data.get("reason") not in {ENGINE_DOWNLOAD_FAILED, ENGINE_INSTALL_ALREADY_RUNNING}
+                    or self._runtime_resume_stopped or not self.store.load().enabled
+                ):
+                    raise
+            await self.recovery.wait(ENGINE_MISSING_RETRY_SECONDS, changed)
+            if self._runtime_resume_stopped or not self.store.load().enabled:
+                raise ModelHubError("engine_down", status=503)
+
+    async def _wait_for_the_first_engine(self, observer: Callable[[dict | None], None] | None) -> None:
+        """On a new machine a request waits for the engine, however long the net is away, and says so.
+
+        The fetching belongs to the service: a Stop ends the waiting at once, and the next request finds it going on.
+        """
+
+        fetching = self._first_engine_task
+        if fetching is None or fetching.done():
+            fetching = self._first_engine_task = asyncio.create_task(
+                self._fetch_the_first_engine(), name="model-hub-first-engine",
+            )
+            fetching.add_done_callback(lambda task: task.cancelled() or task.exception())
+        waiting = RecoveryRequest(self.recovery, observer=observer, reason=ENGINE_MISSING)
+        try:
+            await asyncio.wait({fetching}, timeout=ENGINE_SOON_SECONDS)
+            if not fetching.done() and (await self.adapter.status()).installed_version is None:
+                waiting.start()
+                waiting.publish("waiting")
+            await asyncio.shield(fetching)
+        finally:
+            if waiting.started is not None:
+                waiting.clear()
+
     async def resolve_with_recovery(
         self, *, recovery_observer: Callable[[dict | None], None] | None = None,
         prepare_response: Callable[[ResolvedInvocation], Awaitable[RawCallOutcome | None]] | None = None,
@@ -10447,6 +10584,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if any(
                         hop.source is not None
                         and hop.model_id is not None
+                        and (hop.source_id, hop.model_id) not in pending.unoffered_hops
                         and (not pending.owed_hops or (hop.source_id, hop.model_id) in pending.owed_hops)
                         and not self._effort_refused(hop.source, hop.model_id, request)
                         for hop in resolution.candidate_hops
@@ -10457,7 +10595,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     # An action already owed elsewhere in the chain keeps it
                     # `interrupted` for display, but must not end this request
                     # while another hop may still heal.
-                    waitable = resolution.self_healing_hops(supply_channel)
+                    waitable = tuple(
+                        hop for hop in resolution.self_healing_hops(supply_channel)
+                        if (hop.source_id, hop.model_id) not in pending.unoffered_hops
+                    )
                     if pending.owed_hops:
                         waitable = tuple(h for h in waitable if (h.source_id, h.model_id) in pending.owed_hops)
                     if not waitable:

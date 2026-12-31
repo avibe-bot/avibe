@@ -2,7 +2,7 @@
 // `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus, X } from 'lucide-react';
+import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus, UserPlus, X } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -17,6 +17,7 @@ import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartne
 import type { Bot } from '@/lib/bots';
 import { cn } from '@/lib/utils';
 
+import { ContactAvatar } from './ContactAvatar';
 import { formatRelativeTimestamp } from './contactsModel';
 import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
@@ -25,7 +26,6 @@ import {
   blockQuestion,
   formatFriendsRefusal,
   formatShortLocalDate,
-  monogramInitial,
   resolveActorPartnerName,
   resolvePartnerDisplayName,
   sanitizeDisplayText,
@@ -58,6 +58,8 @@ export interface FriendCardViewProps {
     remark?: string;
   }) => Promise<FriendsActionResult<FriendsEditOutcome>>;
   onRemoveFriend?: (id: string) => Promise<FriendsActionResult<void>>;
+  /** Where its key changed: opens the window for adding with this address. The question about the key is asked there. */
+  onAddAgain?: (address: string) => void;
   onBlockFriend?: (id: string) => Promise<FriendsActionResult<void>>;
   /** A partner on another Avibe of his own, from 「我的实例」: it has no 「移出通讯录」 and no 「拉黑」. Its one way out is about the whole Avibe: 「不是我的」.
    *  Where that Avibe's key changed (`state: "stopped"`), the card asks again: 「是我的」 goes by `onMine`. */
@@ -74,6 +76,7 @@ export interface FriendCardViewProps {
   /** Everybody in Contacts: a block takes one address or a whole Avibe, by who else of it stands there. */
   friends?: readonly LetterFriend[];
   onBack?: () => void;
+  backLabel?: string;
 }
 
 export function FriendCardView({
@@ -88,11 +91,13 @@ export function FriendCardView({
   onOpenAllLetters,
   onEditFriend,
   onRemoveFriend,
+  onAddAgain,
   onBlockFriend,
   own = null,
   keptAsFriend = null,
   friends = [],
   onBack,
+  backLabel,
 }: FriendCardViewProps) {
   const { t, i18n } = useTranslation();
   const copyFeedback = useCopyAddressFeedback();
@@ -125,7 +130,7 @@ export function FriendCardView({
   if (!friend) {
     return (
       <div className="flex w-full flex-col gap-5">
-        {onBack ? <BackButton onBack={onBack} /> : null}
+        {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
         {loading ? (
           <PartnerCardBodySkeleton label={t('common.loading')} />
         ) : (
@@ -198,7 +203,7 @@ export function FriendCardView({
 
   const canRemoveFriend = !own && (!isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend));
   const canBlockFriend = !own && !isOwnOtherAvibe && Boolean(onBlockFriend);
-  // Where the key changed, the notice asks for 「移出通讯录」: there it stands with the notice, at hand, and
+  // Where the key changed, 「移出通讯录」 is the other answer to the notice: there it stands with it, at hand, and
   // not behind ⋯. Everywhere else it is a rare act.
   const removeAtNotice = Boolean(onRemoveFriend) && canRemoveFriend && friend.state === 'stopped';
   const removeInMenu = Boolean(onRemoveFriend) && canRemoveFriend && !removeAtNotice;
@@ -280,15 +285,10 @@ export function FriendCardView({
 
   return (
     <div className="flex w-full flex-col gap-5">
-      {onBack ? <BackButton onBack={onBack} /> : null}
+      {onBack ? <BackButton onBack={onBack} label={backLabel} /> : null}
 
       <div className="flex items-center gap-3.5 md:gap-3">
-        <span
-          aria-hidden="true"
-          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-2xl font-semibold text-muted md:size-10 md:text-base"
-        >
-          {monogramInitial(displayName)}
-        </span>
+        <ContactAvatar name={displayName} address={friend.address} size={56} className="md:!size-10 md:!text-[17px]" />
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h2
             className={cn(
@@ -484,18 +484,21 @@ export function FriendCardView({
               </Button>
             </div>
           ) : null}
-          {removeAtNotice ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              className={CARD_BUTTON}
-              disabled={busy}
-              onClick={() => void handleRemove()}
-            >
-              <UserMinus aria-hidden="true" />
-              {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
-            </Button>
+          {!own && (onAddAgain || removeAtNotice) ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {onAddAgain ? (
+                <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={busy} onClick={() => onAddAgain(friend.address)}>
+                  <UserPlus aria-hidden="true" />
+                  {t('contacts.mailFriends.card.addAgain')}
+                </Button>
+              ) : null}
+              {removeAtNotice ? (
+                <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={busy} onClick={() => void handleRemove()}>
+                  <UserMinus aria-hidden="true" />
+                  {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </div>
       ) : null}
@@ -520,18 +523,7 @@ export function FriendCardView({
                 <ContactsRow
                   key={dealing.bot}
                   dataHandle={`dealing:${dealing.bot}`}
-                  lead={
-                    localBot ? (
-                      <BotAvatar avatar={localBot.avatar} name={partnerLabel} size={40} inList />
-                    ) : (
-                      <span
-                        aria-hidden="true"
-                        className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                      >
-                        {monogramInitial(partnerLabel)}
-                      </span>
-                    )
-                  }
+                  lead={<BotAvatar avatar={localBot?.avatar ?? null} name={partnerLabel} size={40} inList />}
                   title={partnerLabel}
                   line={line}
                   onSelect={onOpenLetters ? () => onOpenLetters(dealing.bot) : undefined}
@@ -669,16 +661,17 @@ export function FriendCardView({
   );
 }
 
-function BackButton({ onBack }: { onBack: () => void }) {
+function BackButton({ onBack, label }: { onBack: () => void; label?: string }) {
   const { t } = useTranslation();
   return (
     <button
       type="button"
+      data-card-back=""
       onClick={onBack}
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t('contacts.title')}</span>
+      <span>{label ?? t('contacts.title')}</span>
     </button>
   );
 }

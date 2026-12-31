@@ -5,7 +5,6 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import i18n from '@/i18n';
-import { applyTopicListCopySync, preloadTopicListCopy } from '@/i18n/topicList';
 import '@/index.css';
 // The app build makes every product stylesheet global: one a component imports applies to every
 // surface, including ones that use its classes without importing it. A frame document loads only
@@ -19,6 +18,8 @@ import { installFixedClock } from './shell/clock';
 import { apiResponses } from './shell/fixtures';
 import { designNetwork, installDesignNetwork } from './shell/network';
 import { setDeviceChannelRestartHint } from '@/lib/deviceLink';
+import { nativeDirectHandoverAvailable } from '@/lib/native';
+import { installPageFetchCounting } from '@/lib/pageConnections';
 import { keepInboxTab } from '@/lib/inboxFilterMemory';
 import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { loadDeferredParts } from '@/components/deferredParts';
@@ -59,8 +60,6 @@ async function boot() {
   // One document draws one frame (the canvas puts each in its own iframe), so its API
   // fixtures are in place before any provider can fetch.
   designNetwork.setResponses(apiResponses(shown?.fixtures));
-  // With the topic list on, the pages speak of topics, as the app does before it draws them.
-  if (shown?.fixtures?.topicList && (await preloadTopicListCopy(i18n))) applyTopicListCopySync(true, i18n);
   for (const [key, text] of Object.entries(shown?.fixtures?.copy ?? {})) i18n.addResource(lang, 'translation', key, text[lang]);
   designNetwork.setSockets(shown?.fixtures?.sockets);
   designNetwork.setStream(shown?.fixtures?.stream);
@@ -106,25 +105,29 @@ async function boot() {
       value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
     });
   }
-  // The phone app defines its bridge at document start, before any page script (`src/lib/native.ts`).
+  // Native shells define their bridge at document start, before any page script (`src/lib/native.ts`).
   if (shown?.fixtures?.nativeShell) {
     const capabilities = shown.fixtures.nativeShell;
+    const platform = shown.fixtures.desktopShell ? 'desktop' : 'ios';
     const instanceName = shown.fixtures.nativeInstanceName;
     const directStatus = shown.fixtures.nativeDirectStatus;
     // `app.info` and `direct.status` answer as the shell does; every other call answers nothing.
     const call = async (method: string) => {
       if (method === 'app.info') {
-        return { contract: 1, platform: 'ios', shellVersion: 'design', capabilities, ...(instanceName ? { instance: { name: instanceName } } : {}) };
+        return { contract: 1, platform, shellVersion: 'design', capabilities, ...(instanceName ? { instance: { name: instanceName } } : {}) };
       }
       return method === 'direct.status' ? directStatus ?? null : null;
     };
-    const mock = { contract: 1, platform: 'ios', shellVersion: 'design', capabilities, call, on: () => () => {} };
+    const mock = { contract: 1, platform, shellVersion: 'design', capabilities, call, on: () => () => {} };
     const isolation = (window as unknown as {
       __AVIBE_BROWSER_ISOLATION__?: { setNativeMock: (mock: unknown) => void };
     }).__AVIBE_BROWSER_ISOLATION__;
     if (isolation) isolation.setNativeMock(mock);
     else Object.defineProperty(window, 'avibeNative', { configurable: true, value: mock });
   }
+  // The App's page reads how each request arrived once its bridge is there at document start
+  // (`src/lib/apiClient/directHandover.ts`); a frame's bridge comes after the modules load.
+  if (nativeDirectHandoverAvailable()) installPageFetchCounting();
   // The shell's notice bar after the phone link failed through every back-off on a restart-needed home.
   if (shown?.fixtures?.deviceChannelRestartHint) setDeviceChannelRestartHint(shown.fixtures.deviceChannelRestartHint);
   window.__DESIGN__ = {

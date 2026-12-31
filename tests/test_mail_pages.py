@@ -100,8 +100,11 @@ def test_the_marks_of_a_letter_are_taken_out_and_those_of_a_mail_stand_as_it_goe
     rows = _all(homes) + _all(homes, box="junk")
     assert {row["ordinary"] for row in rows} == {True, False}
     for row in rows:
-        assert row["first"] == (" ".join(body.split()) if row["ordinary"] else "Hello I am pm@alex, the first one see the page ls *.md 2 * 3")
-        assert {letter["text"] for letter in _open(homes, row["id"])["letters"]} == {body}  # Opened, each stands as it was written.
+        expected = " ".join(body.split()) if row["ordinary"] else "Hello I am pm@alex, the first one see the page ls *.md 2 * 3"
+        assert row["first"] == expected
+        opened = _open(homes, row["id"])["letters"]
+        assert {letter["text"] for letter in opened} == {body}  # Opened, each stands as it was written.
+        assert {letter["preview"] for letter in opened} == {expected}  # Folded, each matches its list row.
     assert {row["newest"]["text"] for row in _threads(homes)} == {row["first"] for row in _all(homes)}
 
 

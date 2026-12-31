@@ -6,7 +6,7 @@
 import { Fragment, type ReactNode } from 'react';
 import {
   AlarmClock, Bell, ChevronRight, Copy, Download, ExternalLink, Globe, HeartPulse, Laptop, LoaderCircle,
-  LogOut, Monitor, MonitorCog, MonitorSmartphone, Plus, RefreshCw, Smartphone,
+  LogOut, Monitor, MonitorCog, MonitorSmartphone, Plus, RefreshCw, Smartphone, TriangleAlert,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Trans, useTranslation } from 'react-i18next';
@@ -24,9 +24,10 @@ import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, signedInText, timeParts, unrecognized, upperFirst } from './format';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
+import { RebindDialogs } from './RebindViews';
 import { ThisDeviceRouteBand, ThisDeviceRouteSkeleton } from './ThisDeviceRouteBand';
 import { SUPPORT_EMAIL } from '@/lib/support';
-import { claimProblemText, unbindNameKeptText } from './texts';
+import { claimProblemText, rebindRefusalText, unbindNameKeptText } from './texts';
 import { sanitizeDeviceChannelWaitLabel } from './wire';
 import {
   RECENT_ACTIVITY_LIMIT, TESTFLIGHT_INVITE_URL, activityText, functionControl, instanceUrl, lockedOutCount,
@@ -35,7 +36,7 @@ import {
 import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
-  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach,
+  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach, RebindDialog,
   ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth,
 } from './types';
 
@@ -62,6 +63,15 @@ export type DevicesPageActions = {
   onMeasureRoute?: () => void;
   /** To the bind-again row of the connection page. */
   onOpenRebind?: () => void;
+  /** Sign-in recovery for a damaged binding (`can_sign_in: true`). */
+  onSignInDamagedBinding?: () => void;
+  onOpenSignInAgain?: () => void;
+  onCancelSignIn?: () => void;
+  /** Small clearing link below the damaged sign-in row: opens the existing local-clear confirmation. */
+  onClearDamagedBinding?: () => void;
+  onConfirmClearDamagedBinding?: () => void;
+  onCloseClearDamagedBinding?: () => void;
+  onDismissHealthReconnect?: () => void;
   /** 「只允许这台电脑」 under the computer's row: asked first when pressed from another device. */
   onThisComputerOnly?: () => void;
   onOpenDevice?: (id: string) => void;
@@ -156,6 +166,12 @@ export type DevicesPageViewProps = DevicesPageActions & {
   confirm?: DevicesConfirm;
   /** A confirmed action is being carried out. */
   busy?: boolean;
+  /** Open damaged-binding clearing dialog (`asNewLocal` / `resetDone`) started from Devices. */
+  damagedResetDialog?: RebindDialog;
+  /** Clearing preview or commit in flight. */
+  damagedResetBusy?: boolean;
+  /** Shown once after damaged-binding sign-in succeeded with `health_reconnect: true`. */
+  healthReconnectNotice?: boolean;
   /** The full activity list in place of the page. */
   view?: 'page' | 'activity';
   /** 「添加设备」 on one of its tabs: inline while this computer is the only device, else a dialog. */
@@ -297,6 +313,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
     );
   }
   const on = reach.state === 'on';
+  const damaged = reach.damaged === true;
   const down = on && reach.tunnel === 'down';
   const showRouteBand = on && Boolean(thisDeviceRoute);
   const showRouteSkeleton = on && !thisDeviceRoute && thisDeviceRoutePending;
@@ -323,9 +340,9 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
       {/* On a narrow screen the whole domain comes first; its buttons and the switch take the next line. */}
       <div className="flex flex-col gap-3 px-5 py-4 md:flex-row md:items-center md:gap-3.5">
         <div className="flex min-w-0 flex-1 items-center gap-3.5">
-          <IconTile tone={on && !down ? 'on' : 'plain'}><Globe size={18} /></IconTile>
+          <IconTile tone={on && !down && !damaged ? 'on' : 'plain'}><Globe size={18} /></IconTile>
           <div className="min-w-0 flex-1">
-            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
+            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' && !damaged ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
             <div
               className={hasNativeRouteSlot
                 ? 'mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] leading-relaxed text-muted'
@@ -333,35 +350,147 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
             >
               {reach.account && <span className="truncate">{reach.account}</span>}
               {reach.account && <span aria-hidden className={hasNativeRouteSlot ? undefined : 'max-md:hidden'}>{t('devices.dot')}</span>}
-              <span className={down || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>
+              {damaged
+                ? <span className="text-destructive-ink">{t('devices.reach.held.statusDamaged')}</span>
+                : <span className={down || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>}
             </div>
           </div>
         </div>
         <div className="flex items-center gap-1.5 max-md:pl-[50px] md:shrink-0">
-          {on && (
+          {on && !damaged && (
             <>
               <Button variant="ghost" size="2xs" aria-label={t('devices.reach.copyAddress')} onClick={actions.onCopyAddress}><Copy /></Button>
               <Button variant="ghost" size="2xs" aria-label={t('devices.reach.openAddress')} onClick={actions.onOpenAddress}><ExternalLink /></Button>
             </>
           )}
-          {down && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
+          {down && !damaged && <Button variant="secondary" size="xs" onClick={actions.onRetry}><RefreshCw />{t('common.retry')}</Button>}
           <span className="ml-auto pl-2 text-[12px] text-muted md:ml-1">{t('devices.reach.title')}</span>
           <ToggleSwitch
             enabled={on}
-            disabled={reach.busy}
+            disabled={reach.busy || (damaged && !on)}
             onClick={() => actions.onRemoteAccessChange?.(!on)}
             label={t('devices.reach.title')}
           />
         </div>
       </div>
-      {reach.state === 'paused' && ownStay ? (
+      {reach.state === 'paused' && !damaged && ownStay ? (
         <p data-own-avibes-stay="" className="border-t border-border px-5 py-3 text-[12px] leading-relaxed text-muted">{ownStay}</p>
       ) : null}
       {showRouteBand && thisDeviceRoute && (
         <ThisDeviceRouteBand route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
       )}
       {showRouteSkeleton && <ThisDeviceRouteSkeleton selfKind={selfKind} />}
-      {operate && on && (
+      {/* ui/design: remote-access/avault-recovery/card-damaged* */}
+      {damaged && reach.damagedSignIn && (() => {
+        const signIn = reach.damagedSignIn;
+        const waiting = signIn.phase === 'waiting' || signIn.phase === 'retrying' || signIn.phase === 'cancelling';
+        const finishing = signIn.phase === 'finishing';
+        const idleOrStarting = signIn.phase === 'idle' || signIn.phase === 'starting';
+        return (
+          <div
+            role="alert"
+            className="flex flex-col gap-2.5 border-t border-destructive/25 bg-destructive/[0.07] px-5 py-3.5"
+          >
+            <div className="flex flex-col gap-3 md:flex-row md:items-center md:gap-4">
+              <div className="flex min-w-0 flex-1 items-start gap-3.5">
+                <span className="flex w-9 shrink-0 justify-center pt-0.5 text-destructive-ink [&_svg]:size-4"><TriangleAlert /></span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-medium text-foreground">{t('devices.reach.held.signInLead')}</div>
+                  <p className="mt-0.5 max-w-2xl text-pretty text-[12px] leading-relaxed text-muted">
+                    {t(reach.organization ? 'devices.reach.held.signInBodyOrganization' : 'devices.reach.held.signInBody')}
+                  </p>
+                  {(waiting || finishing) && (
+                    <div role="status" className="mt-2 flex items-center gap-2 text-[12px] leading-relaxed text-foreground">
+                      <LoaderCircle className="size-3.5 shrink-0 text-muted motion-safe:animate-spin" />
+                      <span>
+                        {t(finishing
+                          ? 'devices.reach.held.signInFinishing'
+                          : signIn.phase === 'retrying' ? 'devices.reach.retrying' : 'devices.reach.waiting')}
+                      </span>
+                    </div>
+                  )}
+                  {signIn.phase === 'idle' && signIn.refusal && (
+                    <p role="alert" className="mt-2 text-[12px] leading-relaxed text-destructive-ink">
+                      <KeptTail text={rebindRefusalText(t, signIn.refusal)} />
+                    </p>
+                  )}
+                </div>
+              </div>
+              {idleOrStarting && (
+                <div className="shrink-0 max-md:pl-[50px]">
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="sm"
+                    disabled={signIn.phase === 'starting' || signIn.clearing}
+                    onClick={actions.onSignInDamagedBinding}
+                  >
+                    {signIn.phase === 'starting' && <LoaderCircle className="motion-safe:animate-spin" />}
+                    {t('devices.reach.held.signInAction')}
+                  </Button>
+                </div>
+              )}
+              {waiting && (
+                <div className="flex shrink-0 flex-wrap items-center gap-2 max-md:pl-[50px]">
+                  {signIn.userUrl && (
+                    <Button type="button" variant="secondary" size="xs" onClick={actions.onOpenSignInAgain}>
+                      <ExternalLink />{t('devices.reach.held.signInOpenAgain')}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={signIn.phase === 'cancelling'}
+                    onClick={actions.onCancelSignIn}
+                  >
+                    {t('common.cancel')}
+                  </Button>
+                </div>
+              )}
+            </div>
+            {idleOrStarting && (
+              <div className="pl-[50px]">
+                <button
+                  type="button"
+                  disabled={signIn.phase === 'starting' || signIn.clearing}
+                  onClick={actions.onClearDamagedBinding}
+                  className="inline-block rounded-sm py-0.5 text-left text-[12px] leading-relaxed text-muted underline decoration-border-strong underline-offset-4 transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {t('devices.reach.held.signInClearAction')}
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+      {damaged && !reach.damagedSignIn && reach.damagedActionReady !== false && (
+        <div
+          role="alert"
+          className="flex flex-col gap-3 border-t border-destructive/25 bg-destructive/[0.07] px-5 py-3.5 md:flex-row md:items-center md:gap-4"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-3.5">
+            <span className="flex w-9 shrink-0 justify-center pt-0.5 text-destructive-ink [&_svg]:size-4"><TriangleAlert /></span>
+            <div className="min-w-0 flex-1">
+              <div className="text-[13px] font-medium text-foreground">{t('devices.reach.held.damagedLead')}</div>
+              <p className="mt-0.5 max-w-2xl text-pretty text-[12px] leading-relaxed text-muted">
+                {t(reach.organization ? 'devices.reach.held.damagedBodyOrganization' : 'devices.reach.held.damagedBody')}
+              </p>
+              {reach.damagedRefusal && (
+                <p role="alert" className="mt-2 text-[12px] leading-relaxed text-destructive-ink">
+                  <KeptTail text={rebindRefusalText(t, reach.damagedRefusal)} />
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="shrink-0 max-md:pl-[50px]">
+            <Button type="button" variant="secondary" size="sm" onClick={actions.onOpenRebind ?? actions.onOpenConnection}>
+              {t('devices.reach.held.damagedAction')}
+            </Button>
+          </div>
+        </div>
+      )}
+      {operate && on && !damaged && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       )}
       <button
@@ -723,7 +852,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 
 export function DevicesPageView({
   reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, detail, confirm, busy, view = 'page', add, proposal, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -895,6 +1024,16 @@ export function DevicesPageView({
         <SettingsPanel>
           <ThisDeviceRouteBand standalone route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
         </SettingsPanel>
+      )}
+      {healthReconnectNotice && (
+        <Notice
+          tone="plain"
+          action={actions.onDismissHealthReconnect ? (
+            <Button variant="ghost" size="xs" onClick={actions.onDismissHealthReconnect}>{t('devices.notice.dismiss')}</Button>
+          ) : undefined}
+        >
+          <KeptTail text={t('devices.reach.held.healthReconnect')} />
+        </Notice>
       )}
       {problem && (
         <Notice action={<Button variant="ghost" size="xs" onClick={actions.onDismissNotice}>{t('devices.notice.dismiss')}</Button>}>
@@ -1083,6 +1222,19 @@ export function DevicesPageView({
           body={t('devices.confirm.removeAllRemoteBody')}
           action={t('devices.confirm.removeOthersAction')}
           {...confirmProps}
+        />
+      )}
+      {damagedResetDialog && (
+        <RebindDialogs
+          dialog={damagedResetDialog}
+          state={{ state: 'damaged' }}
+          host={reach.state === 'on' || reach.state === 'paused' ? reach.host : undefined}
+          busy={damagedResetBusy}
+          actions={{
+            onRebindAsNewConfirm: actions.onConfirmClearDamagedBinding,
+            onRebindClose: actions.onCloseClearDamagedBinding,
+            onRebindTurnOn: actions.onCloseClearDamagedBinding,
+          }}
         />
       )}
     </SettingsPageShell>

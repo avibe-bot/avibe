@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import itertools
 import json
 import logging
+import sys
 import threading
 import time
 import uuid
@@ -25,6 +26,7 @@ from config.v2_config import (
     enabled_agent_backends,
 )
 from modules.im import BaseIMClient, MessageContext, IMFactory
+from modules.im.base import INBOUND_ROOM
 from modules.im.multi import MultiIMClient
 from modules.agent_router import AgentRouter
 from modules.agents.service import AgentService
@@ -54,9 +56,11 @@ from core.runtime_ownership import RuntimeOwnershipProvider
 from core.runtime_recovery import SessionDeliveryRecoveryHandler
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.scheduled_tasks import ScheduledTaskService
+from core import seen
 from core.show_git import ShowGitCheckpointService
 from core.update_checker import UpdateChecker
 from core.watches import ManagedWatchService
+from core.macos_desktop_wake import watch_macos_desktop_wake
 from core.web_ui_watchdog import watch_web_ui
 from core.vibe_agents import VibeAgent, VibeAgentStore
 from core.blocking import run_blocking
@@ -483,8 +487,10 @@ class Controller:
         # binds the routing-context builder + exposes the gate endpoints; the gate,
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
         turn_started = time.monotonic()
+        from core.mail_comes_down import FromAvibes
         from core.mail_exchange_work import ExchangeWork
         from core.mail_fetch import LargeFiles
+        from core.mail_goes_up_lane import GoesUp
         from core.mail_junk import JunkJudge
         from core.mail_notice import MailNoticeHandler
         from core.mail_sending_lane import OutgoingMail
@@ -515,6 +521,8 @@ class Controller:
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES, LargeFiles(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES_UP, GoesUp(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES_DOWN, FromAvibes(self.mail_exchange)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_SENDING, OutgoingMail(self.mail_exchange)),
         ]
         # The internal server publishes the Session gate before waiting on this
@@ -593,6 +601,7 @@ class Controller:
         self.vibey_recovery = VibeyRecovery(self)
         self.trace_retention_task: Optional[asyncio.Task] = None
         self.web_ui_watchdog_task: Optional[asyncio.Task] = None
+        self.macos_desktop_wake_task: Optional[asyncio.Task] = None
         self.mcp_discovery_task: Optional[asyncio.Task] = None
         self._trace_retention_executor: Optional[Any] = None
         self._trace_retention_cancel_event: Optional[threading.Event] = None
@@ -1268,24 +1277,54 @@ class Controller:
 
         return _wrapped
 
+    def _behind_stops(self):
+        """Keep a message behind a Stop said just before it in the same room by the same person: taken into the Turn that is
+        being stopped, it could be lost. The adapter hands both over in their order and returns, so the order is kept here,
+        where neither hangs on the app's connection."""
+        stopping: dict[tuple[str, str], set[asyncio.Future]] = {}
+
+        async def _in_order(room, is_stop, work):
+            from core.session_turns import SessionTurnManager
+
+            if not is_stop:
+                ahead = tuple(stopping.get(room, ()))  # Those that came before it: a later Stop is meant for this one too.
+                await self._await_runtime_owner_recovery()  # A Stop may be waiting for it as well: its time counts from there.
+                if ahead:
+                    await asyncio.wait(ahead, timeout=SessionTurnManager.END_ANSWER_SECONDS)
+                return await work()
+            stopped = asyncio.get_running_loop().create_future()
+            stopping.setdefault(room, set()).add(stopped)
+            try:
+                return await work()
+            finally:
+                stopped.set_result(None)
+                stopping[room].discard(stopped)
+                if not stopping[room]:
+                    del stopping[room]
+
+        return _in_order
+
     def _dispatch_im_message_to_controller_loop(
         self,
         callback,
         *,
         wait_for_owner_recovery: bool = False,
     ):
-        tracked_platforms = {"telegram", "wechat"}
+        tracked_platforms = {"telegram", "wechat"}  # Their adapters wait for each message, and so keep the order themselves.
+        in_order = self._behind_stops()
 
-        async def _wrapped(context, *args, **kwargs):
+        async def _wrapped(context, text, *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    return await self._invoke_inbound(callback, context, *args, **kwargs)
-                return await callback(context, *args, **kwargs)
+                    return await self._invoke_inbound(callback, context, text, *args, **kwargs)
+                return await callback(context, text, *args, **kwargs)
 
             platform = self._platform_for_im_callback_context(context)
             if platform in tracked_platforms:
                 return await self._run_on_controller_loop(_invoke)
-            self._schedule_controller_callback(_invoke)
+            room = INBOUND_ROOM.get() or f"{context.channel_id}:{context.thread_id or ''}:{context.user_id}"
+            # The Stop is noted at its first step, before it waits for a recovery that the next message may find done.
+            self._schedule_controller_callback(in_order, (platform, room), BaseIMClient.is_stop_word(context, text), _invoke)
             return None
 
         return _wrapped
@@ -1588,37 +1627,49 @@ class Controller:
             self.folder_monitor = FolderMonitor(self)
         await self._restore_active_polls(workbench_platforms)
         self._log_startup_phase("restore_active_polls", restore_started_at)
-        recovery_started_at = time.monotonic()
+        session_turns = getattr(self, "session_turns", None)
+        hold_startup_dispatches = getattr(session_turns, "hold_startup_dispatches", None)
+        release_startup_dispatches = getattr(session_turns, "release_startup_dispatches", None)
+        if callable(hold_startup_dispatches):
+            hold_startup_dispatches()
         try:
-            await self._recover_runtime_owners()
-        except Exception:
-            self.request_shutdown("runtime owner recovery failed")
+            recovery_started_at = time.monotonic()
+            try:
+                await self._recover_runtime_owners()
+            except Exception:
+                self.request_shutdown("runtime owner recovery failed")
+                raise
+            self._log_startup_phase("runtime_owner_recovery", recovery_started_at)
+
+            agent_service = getattr(self, "agent_service", None)
+            codex_agent = getattr(agent_service, "agents", {}).get("codex")
+            prepare_codex_hub = getattr(codex_agent, "prepare_model_hub_runtime", None)
+            if callable(prepare_codex_hub):
+                try:
+                    await prepare_codex_hub()
+                except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
+                    logger.warning("Codex Hub model catalog preparation failed: %s", exc)
+
+            # --- everything above must have succeeded for the service to be up ---
+            # A no-op in any process that does not hold the service lock, so the
+            # embedded and test paths that run a controller are unaffected.
+            # Recovery releases serve() to bind. Publishing immediately can beat
+            # uvicorn's registration of that socket on this very loop. IPC remains
+            # best effort: failure (or no listener at all) must not veto startup.
+            listener = getattr(self, "_internal_server_task", None)
+            if listener is not None and not listener.done():
+                try:
+                    await asyncio.wait_for(self._internal_server_listening.wait(), timeout=2.0)
+                except Exception as exc:
+                    logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
+            if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                if callable(release_startup_dispatches):
+                    release_startup_dispatches()
+                return
+        except BaseException:
+            if callable(release_startup_dispatches):
+                release_startup_dispatches()
             raise
-        self._log_startup_phase("runtime_owner_recovery", recovery_started_at)
-
-        agent_service = getattr(self, "agent_service", None)
-        codex_agent = getattr(agent_service, "agents", {}).get("codex")
-        prepare_codex_hub = getattr(codex_agent, "prepare_model_hub_runtime", None)
-        if callable(prepare_codex_hub):
-            try:
-                await prepare_codex_hub()
-            except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
-                logger.warning("Codex Hub model catalog preparation failed: %s", exc)
-
-        # --- everything above must have succeeded for the service to be up ---
-        # A no-op in any process that does not hold the service lock, so the
-        # embedded and test paths that run a controller are unaffected.
-        # Recovery releases serve() to bind. Publishing immediately can beat
-        # uvicorn's registration of that socket on this very loop. IPC remains
-        # best effort: failure (or no listener at all) must not veto startup.
-        listener = getattr(self, "_internal_server_task", None)
-        if listener is not None and not listener.done():
-            try:
-                await asyncio.wait_for(self._internal_server_listening.wait(), timeout=2.0)
-            except Exception as exc:
-                logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
-        if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
-            return
 
         readiness_started_at = time.monotonic()
         self._publish_readiness_unless_im_runtime_failed()
@@ -1626,6 +1677,11 @@ class Controller:
             self._log_startup_phase("ready", readiness_started_at)
         except Exception:
             logger.exception("Failed to log startup readiness phase")
+        try:
+            if callable(release_startup_dispatches):
+                release_startup_dispatches()
+        except Exception:
+            logger.exception("Failed to release startup recovery dispatches")
         try:
             # Accept, read and reply span multiple loop turns. Leave a probe
             # interval free of optional imports and first-tick work, without
@@ -1749,6 +1805,15 @@ class Controller:
             logger.error("Failed to start the storage notice delivery: %s", e, exc_info=True)
 
         try:
+            # Said once after an Agent outside Avibe had this computer bound, if it could not be said then.
+            if await self._startup_owner() and getattr(self, "binding_notice_task", None) is None:
+                from core import binding_notice
+
+                self.binding_notice_task = asyncio.create_task(binding_notice.deliver(self._t))
+        except Exception as e:
+            logger.error("Failed to start the binding notice delivery: %s", e, exc_info=True)
+
+        try:
             if await self._startup_owner():
                 from core.live_activities import controller_service
 
@@ -1775,6 +1840,17 @@ class Controller:
                 self.web_ui_watchdog_task = asyncio.create_task(watch_web_ui(lambda: self.shutdown_requested))
         except Exception as e:
             logger.error("Failed to start the Web UI watchdog: %s", e, exc_info=True)
+        try:
+            if (
+                sys.platform == "darwin"
+                and await self._startup_owner()
+                and (self.macos_desktop_wake_task is None or self.macos_desktop_wake_task.done())
+            ):
+                self.macos_desktop_wake_task = asyncio.create_task(
+                    watch_macos_desktop_wake(lambda: self.shutdown_requested)
+                )
+        except Exception as e:
+            logger.error("Failed to start the macOS desktop wake watchdog: %s", e, exc_info=True)
         try:
             # Off the readiness path: native MCP handshake must not delay startup.
             task = asyncio.create_task(self.mcp_runtime.submit("discover", {}))
@@ -2374,14 +2450,9 @@ class Controller:
 
         async def _run_bind() -> None:
             if previous is not None and not previous.done():
-                try:
-                    await asyncio.shield(previous)
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    if current_task is not None and current_task.cancelling() > 0:
-                        raise
-                except Exception:
-                    pass
+                # Wait for completion, not the result: a cancelled predecessor
+                # releases this bind, but cancelling this bind still propagates.
+                await asyncio.wait((previous,))
             try:
                 await self._run_off_loop(operation)
             except Exception:
@@ -2442,7 +2513,7 @@ class Controller:
         """Archive one Workbench session through its serialized lifecycle."""
 
         from core.services import sessions as workbench_sessions_service
-        from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_reserved_bot_session
+        from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_reserved_bot_session
 
         if (
             not isinstance(raw_session_id, str)
@@ -2452,15 +2523,14 @@ class Controller:
             raise ValueError("invalid Workbench session ID")
         if raw_session_id == WORKSPACE_NOTICE_SESSION_ID:
             raise workbench_sessions_service.ReservedSessionError(raw_session_id)
-        if is_bot_session_id(raw_session_id):
 
-            def owned_by_bot() -> bool:
-                with _sqlite_engine_scope() as engine:
-                    with engine.connect() as conn:
-                        return is_reserved_bot_session(conn, raw_session_id)
+        def owned_by_bot() -> bool:
+            with _sqlite_engine_scope() as engine:
+                with engine.connect() as conn:
+                    return is_reserved_bot_session(conn, raw_session_id)
 
-            if await asyncio.to_thread(owned_by_bot):
-                raise workbench_sessions_service.ReservedSessionError(raw_session_id)
+        if await asyncio.to_thread(owned_by_bot):
+            raise workbench_sessions_service.ReservedSessionError(raw_session_id)
 
         async def retire_session_resources() -> None:
             js_kernels = getattr(self, "computer_js_kernels", None)
@@ -3004,6 +3074,7 @@ class Controller:
             self._loop_watchdog.start()
             self._schedule_model_hub_snapshot_reconcile()
             self.show_git_checkpoint_service.start()
+            seen.listen()
             # Internal control-IPC ASGI server for the Web UI and the CLI. Lives on
             # the same loop as the IM dispatch path so they share one
             # asyncio scheduler. See core/internal_server.py.
@@ -3140,6 +3211,7 @@ class Controller:
             return None
         return {"days": policy.days}
 
+    @track_read_op("agent_events_retention")
     def _run_agent_events_retention_pass(
         self, cancel_event: Optional[threading.Event] = None
     ) -> dict[str, Any]:
@@ -3951,6 +4023,16 @@ class Controller:
                     pass
             self.web_ui_watchdog_task = None
 
+        async def _cancel_macos_desktop_wake_task() -> None:
+            task = self.macos_desktop_wake_task
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            self.macos_desktop_wake_task = None
+
         async def _cancel_trace_retention_task() -> None:
             cancel_event = getattr(self, "_trace_retention_cancel_event", None)
             if cancel_event is not None:
@@ -4010,6 +4092,7 @@ class Controller:
             ("Vibey model supply seed", _cancel_vibey_model_supply_task, 5),
             ("MCP Hub discovery", _cancel_mcp_discovery_task, 5),
             ("Web UI watchdog task", _cancel_web_ui_watchdog_task, 5),
+            ("macOS desktop wake watchdog task", _cancel_macos_desktop_wake_task, 5),
             # Retention cancellation is cooperative at a delete-batch boundary;
             # wait for that bounded join instead of abandoning the worker after
             # the generic five-second cleanup timeout.

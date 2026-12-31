@@ -11,6 +11,7 @@ import type { VoiceCaptureState } from '@/lib/voiceRecording';
 import { ErrorBoundary } from '../ui/error-boundary';
 import {
   UNDO_CANCEL_WINDOW_MS,
+  type HoldLiveStore,
   type HoldOutcome,
   type HoldOver,
   type HoldSettleFor,
@@ -18,6 +19,7 @@ import {
   type useHoldToTalk,
 } from './useHoldToTalk';
 import { VoiceClose, VoiceHalo, type VoiceTarget } from './VoicePrimitives';
+import { isBrowserVoiceBlockedByLockdown } from './voiceLockdown';
 
 export const LazyComposerHoldActiveCard = preloadableLazy(() =>
   import('./ComposerHoldActiveCard').then((m) => m.ComposerHoldActiveCard),
@@ -32,13 +34,15 @@ const LazyPendingVoiceTakes = preloadableLazy(() =>
 // Holding an empty composer to talk (ui/design: composer/hold-desktop/*, composer/hold-mobile/*):
 // the take's card above the 3-target arc (Lock up-left, Cancel straight up, Edit up-right), the
 // composer box itself as a live recorder bar (with Send on the right when locked), and the note
-// a press that sent nothing leaves behind (including 5s undo after cancelling a locked take).
+// a press that sent nothing leaves behind (including 5s undo after cancelling a take that holds words).
 
 /** What these parts draw from a hold. */
 export type ComposerHoldView = Pick<
   ReturnType<typeof useHoldToTalk>,
   'phase' | 'interruptReason' | 'text' | 'stash' | 'seconds' | 'progress' | 'outcome' | 'canRetry' | 'sendInterrupted' | 'retry' | 'discard' | 'dismiss'
 > & {
+  /** Live store for isolated high-frequency hold updates (`text`, `stash`, `seconds`, `over`). */
+  liveStore?: HoldLiveStore;
   /** Remaining ms for the CSS-driven press ring animation, or null when static. */
   ringDurationMs?: number | null;
   /** Which target the pointer is over while holding. */
@@ -47,7 +51,7 @@ export type ComposerHoldView = Pick<
   settleFor?: HoldSettleFor | null;
   /** Measured arc geometry for the live hold; falls back to viewport defaults in static frames. */
   geo?: VoiceArcGeo | null;
-  /** True during the 5-second undo window after tapping Cancel while locked or interrupted. */
+  /** True during the 5-second undo window after a cancel that can be taken back. */
   canUndoCancel?: boolean;
   /** Stops waiting for a finishing take's words (the card's ×); absent or null when it cannot. */
   cancelSettling?: (() => void) | null;
@@ -261,7 +265,7 @@ function HoldNote({
         {note === 'no-sound' && <span className="text-foreground">{t('voice.composer.noSound')}</span>}
         {note === 'mic-busy' && <span className="text-foreground">{t('voice.composer.micBusy')}</span>}
         {note === 'no-device' && <span className="text-foreground">{t('voice.noDevice')}</span>}
-        {note === 'mic-failed' && <span className="text-foreground">{t('voice.micFailed')}</span>}
+        {note === 'mic-failed' && <span className="text-foreground">{t(isBrowserVoiceBlockedByLockdown() ? 'voice.lockdownBlocked' : 'voice.micFailed')}</span>}
         {note === 'asking' && <span className="text-foreground">{t('voice.asking')}</span>}
         {note === 'denied' && (
           <>
@@ -293,6 +297,7 @@ export function ComposerHoldSurface({
   over = 'home',
   seconds = 0,
   level,
+  liveStore,
   starting = false,
   canSend = true,
   onSendLocked,
@@ -308,6 +313,7 @@ export function ComposerHoldSurface({
   over?: HoldOver;
   seconds?: number;
   level?: VoiceLevelSource | null;
+  liveStore?: HoldLiveStore;
   starting?: boolean;
   canSend?: boolean;
   onSendLocked?: () => void;
@@ -354,6 +360,7 @@ export function ComposerHoldSurface({
           over={over}
           seconds={seconds}
           level={level}
+          liveStore={liveStore}
           starting={starting}
           canSend={canSend}
           onSendLocked={onSendLocked}
@@ -363,9 +370,14 @@ export function ComposerHoldSurface({
   );
 }
 
-/** The ring a mouse press fills, from the gesture's ring delay to its hold. */
+/** How far the ring closes before the microphone is open. A full one says "speak now", and words spoken then were
+ *  lost with a slow device (Product, 2026-12-30): the card takes the ring's place at the moment it opens. */
+const RING_BEFORE_MIC = 0.9;
+
+/** The ring a mouse press fills, from the gesture's ring delay to its hold. It stands until the microphone is open. */
 export function PressRing({ progress, durationMs }: { progress: number; durationMs?: number | null }) {
   const circumference = 2 * Math.PI * 15;
+  const gap = circumference * (1 - RING_BEFORE_MIC);
   const animated = durationMs != null && durationMs > 0 && progress < 1;
   return (
     <span
@@ -382,9 +394,12 @@ export function PressRing({ progress, durationMs }: { progress: number; duration
           strokeWidth="3"
           strokeLinecap="round"
           className={animated ? 'stroke-mint voice-press-ring-fill' : 'stroke-mint'}
-          strokeDasharray={animated ? circumference : `${circumference * Math.min(1, Math.max(0, progress))} ${circumference}`}
+          strokeDasharray={animated ? circumference : `${circumference * RING_BEFORE_MIC * Math.min(1, Math.max(0, progress))} ${circumference}`}
+          // Where the animation ends, and where the ring stands when motion is reduced.
+          strokeDashoffset={animated ? gap : undefined}
           style={animated ? ({
             '--voice-press-ring-circumference': String(circumference),
+            '--voice-press-ring-gap': String(gap),
             '--voice-press-ring-duration': `${durationMs}ms`,
           } as CSSProperties) : undefined}
         />

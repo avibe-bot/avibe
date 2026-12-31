@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import contextmanager
+import logging
 from math import ceil
 from threading import BoundedSemaphore, Lock
 from time import monotonic
@@ -27,6 +28,7 @@ from vibe.system_secrets import (
 )
 
 
+logger = logging.getLogger(__name__)
 # The only caller is the owner Web process. Never retain credentials, share
 # exchange quotas, or hold this small lock during a directory request.
 _previews = WeakKeyDictionary()
@@ -35,6 +37,7 @@ _preview_lock = Lock()
 # so cap those separately and never occupy the ring resolver's slot.
 _lookups = BoundedSemaphore(2)
 _dials = BoundedSemaphore(2)
+_reports = BoundedSemaphore(1)
 
 
 def _directory(engine, identity, action, target, credentials, fence):
@@ -171,7 +174,27 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             state = mail_asks.decide(conn, *asked, label=book.label, sends_as=wanted) or mail_sending.decide(conn, *asked, sends_as=renamed)
             return dict(state=state)
 
+    def report():
+        with admitted() as (conn, book, scope, _):
+            settings.validate(action, data)
+            letter = mail_quiet.reported(conn, book, data["id"])
+
+        def fence():
+            with admitted(expected=scope) as (conn, book, _, _):
+                if mail_quiet.reported(conn, book, data["id"]) != letter:
+                    raise MailError("changed")
+
+        if not _reports.acquire(blocking=False):
+            raise MailError("later")
+        try:
+            Relay(scope[0], fence, dial_slots=_dials).report(letter)
+        finally:
+            _reports.release()
+        return dict(reported=True)
+
     def run():
+        if action == "report":
+            return report()
         if action in ("fetch", "seen", "decide"):
             settings.validate(action, data)
             return retry_sqlite_write(dict(fetch=fetch, seen=look, decide=decide)[action])
@@ -249,6 +272,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
         # Only this answer is about the address. Any other 404 says that avibe.bot has no letters for us right now.
         if exc.code == Failure.NO_MAILBOX:
             return refused("unknown_avibe")
+        # The page says "later" to most of them. Which it was stands here: what he did and one of our own words, never an address or a letter.
+        logger.warning("Contacts: avibe.bot was asked for %s and did not do it: %s", action, exc.code.value)
         if exc.code == Failure.LIMIT:
             return refused("limit", retry_after=exc.retry_after or 60)
         return refused("later", 503)

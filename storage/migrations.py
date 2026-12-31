@@ -279,6 +279,7 @@ HEAD_TABLES = (
         "session_envelopes",
         "message_revision_heads", "message_revisions", "message_revision_splits",
         "message_search_words", "message_search_words_state",
+        "definition_revisions",
         "message_todos", "message_keeps",
         "session_matters", "session_waits", "matter_news",
         "task_clock",
@@ -744,7 +745,12 @@ def run_migrations(
                         binding.check()
                 absent = binding is None or binding.identity is None
                 if absent and not any(os.path.lexists(f'{target_db}{s}') for s in _DB_FILES):
-                    return _build_first_database(target_db, binding)
+                    made = _build_first_database(target_db, binding)
+                    if target_db == paths.get_sqlite_state_path().resolve():
+                        from vibe.system_secrets import note_new_home
+
+                        note_new_home()
+                    return made
                 if binding is not None and not candidate:
                     cfg = alembic_config(original, binding=binding)
             if candidate:

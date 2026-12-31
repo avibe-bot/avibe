@@ -8,14 +8,21 @@ import json
 from pathlib import Path
 import re
 
-from sqlalchemy import and_, case, func, literal, or_, select
+from sqlalchemy import and_, case, exists, func, literal, or_, select
 from sqlalchemy.engine import Connection
 
 from core.first_prompt import first_prompt_title
-from storage import empty_topic, messages_service, project_access_service as access, projects_service, topic_list_setting
+from storage import empty_topic, messages_service, project_access_service as access, projects_service
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import (
-    WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
+    MAIN_BOT_SESSION_ID,
+    WORKSPACE_NOTICE_SESSION_ID,
+    _bot_handle_column,
+    _bot_session_id_column,
+    bot_session_id_for_handle,
+    is_partner_topic,
+    reserve_write_lock,
+    visible_bot_session_agent_id,
 )
 from storage.db import escape_sql_like
 from storage.models import agent_sessions, agents, remote_access_authorizations, scopes, scope_settings
@@ -31,11 +38,6 @@ class ListError(Exception):
         super().__init__(code)
 
 
-def require_enabled(conn: Connection) -> None:
-    if not topic_list_setting.enabled(conn):
-        raise ListError(409, "topic_list_disabled")
-
-
 def create(
     conn: Connection,
     context,
@@ -47,13 +49,12 @@ def create(
     exclude_ids: Collection[str] = (),
 ) -> dict:
     """An empty topic with a partner. The first words said in it name it."""
-    from core.bots import bot_session_id, is_valid_handle
+    from core.bots import is_valid_handle
 
     if not access.manages(context):
         raise ListError(403, "forbidden")
     reserve_write_lock(conn)
-    require_enabled(conn)
-    partner = bot_session_id(handle) if is_valid_handle(handle) else None
+    partner = bot_session_id_for_handle(conn, handle) if is_valid_handle(handle) else None
     agent = partner and visible_bot_session_agent_id(conn, partner)
     if not agent:
         known = partner and conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == partner))
@@ -195,8 +196,11 @@ def _page(keys: list[tuple], counts: dict, place: str, limit: int, cursor: tuple
 
 
 def _sorted_at():
-    c = agent_sessions.c
-    return func.coalesce(messages_service.visible_message_at(c.id), c.created_at).label('sorted_at')
+    # Rows are ranked by these texts, and by the page as times: a chat's whole second and a message's fraction of it must
+    # agree, or an empty chat stands in the first page here and at the end of the list there.
+    created = agent_sessions.c.created_at
+    created = func.replace(created, 'Z', case((created.like('%.%'), 'Z'), else_='.000000Z'))
+    return func.coalesce(messages_service.visible_message_at(agent_sessions.c.id), created).label('sorted_at')
 
 
 def _rows(conn: Connection, ids: list[str], counts: dict, context: AuthorizationContext, stamps: dict) -> dict:
@@ -233,8 +237,6 @@ def _places(context, project_ids):
 
 def listed_topics(conn: Connection, context: AuthorizationContext):
     """Active partner rooms visible on this reader's topic list, before pagination."""
-    if not topic_list_setting.enabled(conn):
-        return False
     projects = projects_service.list_projects(conn, authorization_context=context)
     return (agent_sessions.c.visibility == "topic") & _places(context, [p["id"] for p in projects]) & and_(*_eligible(conn, context))
 
@@ -244,7 +246,6 @@ DEFAULT_ROOT_ROWS = 8
 
 
 def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), place=None, limit="30", cursor=None) -> dict:
-    require_enabled(conn)
     projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
     available = {p["id"] for p in projects}
     if place is None:
@@ -295,13 +296,12 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
 
 def partner_page(conn: Connection, context: AuthorizationContext, handle: str, *, limit="3", cursor=None) -> dict:
     """One partner's newest readable topics, across places. Pins belong to the places."""
-    from core.bots import bot_session_id, is_valid_handle
+    from core.bots import is_valid_handle
 
-    require_enabled(conn)
     size = _limit(limit)
     place = f"partner:{handle}"
     boundary = _cursor(place, cursor)
-    agent = visible_bot_session_agent_id(conn, bot_session_id(handle)) if is_valid_handle(handle) else None
+    agent = visible_bot_session_agent_id(conn, bot_session_id_for_handle(conn, handle)) if is_valid_handle(handle) else None
     if not agent:
         return {"rows": [], "next": None}
 
@@ -331,7 +331,6 @@ def search(
     exclude: str | None = None,
 ) -> dict:
     """Active chats and topics from this reader's topic list, ordered like the list."""
-    require_enabled(conn)
     size = _limit(limit)
     projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
     available = {p["id"] for p in projects}
@@ -558,20 +557,30 @@ def archived_chats(
 
 
 def _live_placement(context=None, *, include_archived=False):
+    from storage.models import agents
+
     c = agent_sessions.c
+    not_bot = ~exists(
+        select(1).select_from(agents).where(_bot_handle_column().is_not(None), _bot_session_id_column() == c.id)
+    )
     query = select(c.id, c.scope_id, scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
-    ).where(access.chat_visibility_sql(context, archived=False), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
-        (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1)
-    ))
+    ).where(
+        access.chat_visibility_sql(context, archived=False),
+        c.id != WORKSPACE_NOTICE_SESSION_ID,
+        c.id != MAIN_BOT_SESSION_ID,
+        not_bot,
+        or_(
+            c.scope_id.is_(None),
+            (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1),
+        ),
+    )
     return query if include_archived else query.where(c.status == "active")
 
 
 def placement(conn: Connection, context: AuthorizationContext, sid: str, *, answer=False, archived=False, at=None):
-    if not isinstance(sid, str) or not sid:
-        return None
-    if is_bot_session_id(sid) and sessions.is_bot_session(conn, sid):
+    if not isinstance(sid, str) or not sid or sid == MAIN_BOT_SESSION_ID:
         return None
     clock = _sorted_at() if at is None else literal(at).label('sorted_at')
     query = _live_placement(context, include_archived=archived).add_columns(clock).where(agent_sessions.c.id == sid)
@@ -609,14 +618,12 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
     if card is not None:
         fields['sentence'] = card['sentence']
     elif answer:
-        # Live fields are asked for only while topics are on.
         fields["sentence"] = messages_service.row_sentences(
-            conn, [row._mapping], context, revisions=Projection(conn, context, on=True)).get(sid)
+            conn, [row._mapping], context, revisions=Projection(conn, context)).get(sid)
     return fields
 
 
 def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
-    require_enabled(conn)
     place = placement(conn, context, sid)
     if place is None:
         raise ListError(404, "not_found")
@@ -655,7 +662,6 @@ def shared(conn: Connection, pid: str, binding) -> bool:
 def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dict, binding,
          *, actor: str = "person") -> tuple[dict, dict | None]:
     reserve_write_lock(conn)
-    require_enabled(conn)
     if not context or not context.has_role("member"):
         raise ListError(403, "forbidden")
     if (set(payload) - {"project_id", "confirm_shared"} or type(payload.get("confirm_shared", False)) is not bool):

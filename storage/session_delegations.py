@@ -138,9 +138,15 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
 def candidate_query(*, limit: int, cursor: str | None = None, occupied: frozenset[str] = frozenset()):
     """Page only pending pairs, never the Run/Message history."""
     query = (
-        select(session_delegations, agent_runs.c.metadata_json.label("dispatch_metadata"),
-               agent_runs.c.status.label("dispatch_status"), message_deliveries.c.state.label("delivery_state"),
-               session_turns.c.state.label("dispatch_state"))
+        select(session_delegations,
+               agent_runs.c.id.label("dispatch_run_id"),
+               agent_runs.c.metadata_json.label("dispatch_metadata"),
+               agent_runs.c.status.label("dispatch_status"),
+               agent_runs.c.cancel_requested.label("dispatch_cancel_requested"),
+               message_deliveries.c.state.label("delivery_state"),
+               session_turns.c.id.label("dispatch_turn_id"),
+               session_turns.c.state.label("dispatch_state"),
+               session_turns.c.terminal_evidence_json.label("dispatch_terminal_evidence_json"))
         .select_from(session_delegations.outerjoin(agent_runs, agent_runs.c.id == session_delegations.c.run_id)
                      .outerjoin(message_deliveries, message_deliveries.c.id == agent_runs.c.delivery_id)
                      .outerjoin(session_turns, session_turns.c.id == message_deliveries.c.turn_id))
@@ -215,7 +221,73 @@ def own_work_queries(session_id: str, since: str):
     )
 
 
-def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
+class _ScanCache:
+    """Single-snapshot read memo shared across rows inside one ``DelegationSafetyNet.scan`` call.
+
+    Never persisted across scans and never used under the writer lock in ``_notify``.
+    """
+
+    __slots__ = (
+        "slip_enabled", "session_status", "has_news", "waits",
+        "own_work_fast", "watch_work", "own_work_tail", "open_children",
+    )
+
+    def __init__(self) -> None:
+        self.slip_enabled: bool | None = None
+        self.session_status: dict[str, str | None] = {}
+        self.has_news: dict[str, bool] = {}
+        self.waits: dict[str, tuple[Any, ...]] = {}
+        self.own_work_fast: dict[str, bool] = {}
+        self.watch_work: dict[tuple[str, str], bool] = {}
+        self.own_work_tail: dict[str, bool] = {}
+        self.open_children: dict[str, list[tuple[str, str]]] = {}
+
+    def prefetch_session_statuses(self, conn: Connection, session_ids: list[str]) -> None:
+        missing = sorted({sid for sid in session_ids if sid and sid not in self.session_status})
+        if not missing:
+            return
+        for sid in missing:
+            self.session_status[sid] = None
+        for row in conn.execute(
+            select(agent_sessions.c.id, agent_sessions.c.status).where(agent_sessions.c.id.in_(missing))
+        ):
+            self.session_status[row[0]] = row[1]
+
+    def get_session_status(self, conn: Connection, session_id: str) -> str | None:
+        if session_id not in self.session_status:
+            row = conn.execute(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)).first()
+            self.session_status[session_id] = None if row is None else row.status
+        return self.session_status[session_id]
+
+
+def _has_own_work(conn: Connection, session_id: str, since: str, *, cache: _ScanCache | None = None) -> bool:
+    queries = own_work_queries(session_id, since)
+    if cache is None:
+        return any(_has_rows(conn, query) for query in queries)
+    # Preserve own_work_queries short-circuit order: fast live-turn/delivery/run
+    # probes [0..3], then since-dependent watches/at-tasks [4], then heavier
+    # outgoing-run and vault probes [5..7].
+    fast_busy = cache.own_work_fast.get(session_id)
+    if fast_busy is None:
+        fast_busy = any(_has_rows(conn, queries[idx]) for idx in (0, 1, 2, 3))
+        cache.own_work_fast[session_id] = fast_busy
+    if fast_busy:
+        return True
+    key = (session_id, since)
+    watch_busy = cache.watch_work.get(key)
+    if watch_busy is None:
+        watch_busy = _has_rows(conn, queries[4])
+        cache.watch_work[key] = watch_busy
+    if watch_busy:
+        return True
+    tail_busy = cache.own_work_tail.get(session_id)
+    if tail_busy is None:
+        tail_busy = any(_has_rows(conn, queries[idx]) for idx in (5, 6, 7))
+        cache.own_work_tail[session_id] = tail_busy
+    return tail_busy
+
+
+def _goes_on(conn: Connection, session_id: str, since: str, *, cache: _ScanCache | None = None) -> bool:
     """Whether anything will still move this Session by itself, also through those whose answer it waits for.
 
     Somebody in that chain who is at work will answer or be told of. Somebody at its end who does nothing any more and owes
@@ -227,7 +299,12 @@ def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
     """
     from storage import matters, turn_speech
 
-    by_name = turn_speech.slip_enabled(conn)  # Switched off, nobody ends a matter any more.
+    if cache is None:
+        by_name = turn_speech.slip_enabled(conn)  # Switched off, nobody ends a matter any more.
+    else:
+        if cache.slip_enabled is None:
+            cache.slip_enabled = turn_speech.slip_enabled(conn)
+        by_name = cache.slip_enabled
     # Two letters can lead to the same Session. For the older one a Watch may count that is too old for the later one.
     seen, todo = {}, [(session_id, since, False)]
     while todo:
@@ -235,18 +312,47 @@ def _goes_on(conn: Connection, session_id: str, since: str) -> bool:
         if (current, heard_of) in seen and since >= seen[current, heard_of]:
             continue
         seen[current, heard_of] = since
-        if any(_has_rows(conn, query) for query in own_work_queries(current, since)) or matters.has_news(conn, current):
+        if _has_own_work(conn, current, since, cache=cache):
             return True
-        waits = matters.waits(conn, current) if by_name else ()
+        if cache is None:
+            has_news = matters.has_news(conn, current)
+        else:
+            has_news = cache.has_news.get(current)
+            if has_news is None:
+                has_news = matters.has_news(conn, current)
+                cache.has_news[current] = has_news
+        if has_news:
+            return True
+        if by_name:
+            if cache is None:
+                waits = matters.waits(conn, current)
+            else:
+                waits = cache.waits.get(current)
+                if waits is None:
+                    waits = tuple(matters.waits(conn, current))
+                    cache.waits[current] = waits
+        else:
+            waits = ()
         if matters.user_is_awaited(conn, waits):
             return True
-        others = conn.execute(select(session_delegations.c.recipient_session_id, session_delegations.c.updated_at).select_from(session_delegations.join(
-            agent_sessions, agent_sessions.c.id == session_delegations.c.recipient_session_id,
-        )).where(
-            session_delegations.c.sender_session_id == current, session_delegations.c.state == "open",
-            agent_sessions.c.status != "archived",
-        )).all()
-        others = [*((*each, True) for each in others), *matters.makers(conn, waits)]
+        if cache is None:
+            children = conn.execute(select(session_delegations.c.recipient_session_id, session_delegations.c.updated_at).select_from(session_delegations.join(
+                agent_sessions, agent_sessions.c.id == session_delegations.c.recipient_session_id,
+            )).where(
+                session_delegations.c.sender_session_id == current, session_delegations.c.state == "open",
+                agent_sessions.c.status != "archived",
+            )).all()
+        else:
+            children = cache.open_children.get(current)
+            if children is None:
+                children = list(conn.execute(select(session_delegations.c.recipient_session_id, session_delegations.c.updated_at).select_from(session_delegations.join(
+                    agent_sessions, agent_sessions.c.id == session_delegations.c.recipient_session_id,
+                )).where(
+                    session_delegations.c.sender_session_id == current, session_delegations.c.state == "open",
+                    agent_sessions.c.status != "archived",
+                )).all())
+                cache.open_children[current] = children
+        others = [*((*each, True) for each in children), *matters.makers(conn, waits)]
         if not others and heard_of:
             return True
         todo.extend(others)
@@ -294,52 +400,91 @@ def pending_return_queries(sender: str, recipient: str, run_id: str | None = Non
     )
 
 
-def eligible_pair(conn: Connection, observation: dict[str, Any]) -> dict[str, Any] | None:
+def eligible_pair(
+    conn: Connection,
+    observation: dict[str, Any],
+    *,
+    prefetched: Any | None = None,
+    cache: _ScanCache | None = None,
+) -> dict[str, Any] | None:
     """A debt whose Session does nothing any more and waits for nothing: rechecked under the caller's writer lock."""
     from storage import matters
 
-    pair = conn.execute(select(session_delegations).where(
-        session_delegations.c.sender_session_id == observation["sender_session_id"],
-        session_delegations.c.recipient_session_id == observation["recipient_session_id"],
-        session_delegations.c.run_id == observation["run_id"], session_delegations.c.state == "open",
-    )).mappings().first()
-    if pair is None:
-        return None
-    run = conn.execute(select(
-        agent_runs.c.metadata_json, agent_runs.c.status, agent_runs.c.cancel_requested, agent_runs.c.created_at,
-    ).where(agent_runs.c.id == pair["run_id"])).mappings().first()
-    if run is None:
-        return None
-    metadata = _object(run["metadata_json"])
+    if prefetched is not None:
+        pair = observation
+        if prefetched["dispatch_run_id"] is None:
+            return None
+        run_metadata_raw = prefetched["dispatch_metadata"]
+        run_status = prefetched["dispatch_status"]
+        run_cancel_requested = prefetched["dispatch_cancel_requested"]
+    else:
+        pair = conn.execute(select(session_delegations).where(
+            session_delegations.c.sender_session_id == observation["sender_session_id"],
+            session_delegations.c.recipient_session_id == observation["recipient_session_id"],
+            session_delegations.c.run_id == observation["run_id"], session_delegations.c.state == "open",
+        )).mappings().first()
+        if pair is None:
+            return None
+        run = conn.execute(select(
+            agent_runs.c.metadata_json, agent_runs.c.status, agent_runs.c.cancel_requested, agent_runs.c.created_at,
+        ).where(agent_runs.c.id == pair["run_id"])).mappings().first()
+        if run is None:
+            return None
+        run_metadata_raw = run["metadata_json"]
+        run_status = run["status"]
+        run_cancel_requested = run["cancel_requested"]
+    metadata = _object(run_metadata_raw)
     if metadata.get("no_reply") is True:
         # An older same-epoch binary can open this pair during rollback.
         # Retire it even when pending work would otherwise defer the receipt.
         return {**dict(pair), "unavailable": True}
-    if run["status"] in _CANCELED_RUN_STATUSES and _canceled_carry(conn, pair["run_id"]):
+    if run_status in _CANCELED_RUN_STATUSES and _canceled_carry(conn, pair["run_id"]):
         return {**dict(pair), "unavailable": True}
     # History is never answered: a receipt is owed only for a dispatched Turn this
     # version ended, marked in the end it wrote. No clock is compared. Anything
     # unresolvable fails closed: no receipt, the pair stays as it is.
-    turn = conn.execute(dispatched_turn_query(str(pair["run_id"]))).mappings().first()
-    if turn is None or turn["state"] != "terminal":
+    if prefetched is not None:
+        turn_id = prefetched["dispatch_turn_id"]
+        turn_state = prefetched["dispatch_state"]
+        turn_evidence = prefetched["dispatch_terminal_evidence_json"]
+    else:
+        turn = conn.execute(dispatched_turn_query(str(pair["run_id"]))).mappings().first()
+        turn_id = None if turn is None else turn["id"]
+        turn_state = None if turn is None else turn["state"]
+        turn_evidence = None if turn is None else turn["terminal_evidence_json"]
+    if turn_id is None or turn_state != "terminal":
         return None
-    if _object(turn["terminal_evidence_json"]).get(RECEIPT_ELIGIBLE_EVIDENCE_KEY) is not True:
+    if _object(turn_evidence).get(RECEIPT_ELIGIBLE_EVIDENCE_KEY) is not True:
         return {**dict(pair), "unavailable": True}
     recipient = pair["recipient_session_id"]
     for session_id in (pair["sender_session_id"], recipient):
-        session = conn.execute(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)).first()
-        if session is None or session.status == "archived":
+        if cache is not None:
+            status = cache.get_session_status(conn, session_id)
+        else:
+            session = conn.execute(select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)).first()
+            status = None if session is None else session.status
+        if status is None or status == "archived":
             return {**dict(pair), "unavailable": True}
-    if _goes_on(conn, recipient, pair["updated_at"]):
+    if _goes_on(conn, recipient, pair["updated_at"], cache=cache):
         return None
     if any(_has_rows(conn, query) for query in pending_return_queries(
         pair["sender_session_id"], recipient, str(pair["run_id"]),
-    )) or matters.has_news(conn, pair["sender_session_id"]):  # Which can be the very word back.
+    )):
         return None
-    if run["cancel_requested"] or run["status"] in _CANCELED_RUN_STATUSES:
+    sender_id = pair["sender_session_id"]
+    if cache is None:
+        sender_has_news = matters.has_news(conn, sender_id)
+    else:
+        sender_has_news = cache.has_news.get(sender_id)
+        if sender_has_news is None:
+            sender_has_news = matters.has_news(conn, sender_id)
+            cache.has_news[sender_id] = sender_has_news
+    if sender_has_news:  # Which can be the very word back.
+        return None
+    if run_cancel_requested or run_status in _CANCELED_RUN_STATUSES:
         # The dispatcher called it off; its failure notice, not a receipt, answers it.
         return {**dict(pair), "unavailable": True}
-    return {**dict(pair), "metadata": metadata, "turn_id": turn["id"]}
+    return {**dict(pair), "metadata": metadata, "turn_id": turn_id}
 
 
 def dispatch_origin_query(turn_id: str, session_id: str, *, prewrite: bool = False):
@@ -368,12 +513,14 @@ def dispatch_failure_origin(turn_id: str, session_id: str, *, prewrite: bool = F
     clears the Delivery's own turn_id. A carry rebinds the Run to a different
     Delivery; never infer ownership from the previous attempt or a parent Run.
     """
-    from storage.agent_session_rows import is_bot_session_id, WORKSPACE_NOTICE_SESSION_ID
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session, is_bot_session_id
     from storage.db import get_cached_sqlite_engine
 
     if not turn_id or not session_id or is_bot_session_id(session_id) or session_id == WORKSPACE_NOTICE_SESSION_ID:
         return None
     with get_cached_sqlite_engine().connect() as conn:
+        if is_bot_session(conn, session_id):
+            return None
         origin = conn.scalar(dispatch_origin_query(turn_id, session_id, prewrite=prewrite))
         if not origin or turn_took_person_input(conn, turn_id):
             return None

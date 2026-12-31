@@ -893,3 +893,13 @@ def test_a_change_refused_before_anybody_is_asked(invoke, argv, stdin, answer):
     run, submit = invoke
     assert run(*argv, stdin=stdin) == (1, answer + "\n")
     submit.assert_not_called()
+
+
+@pytest.mark.parametrize("facts,said", [
+    ({}, "in this Turn the user sees your final message, in sesabc1234567. Say it in that message."),
+    ({"background": True}, "in this Turn your final message is what counts. Say it in that message."),  # Nobody has that chat before his eyes.
+])
+def test_a_turn_whose_final_message_is_read_says_by_whom_only_where_it_is_so(facts, said):
+    from vibe.cli_send import _room_refusal_text
+
+    assert _room_refusal_text("room_final_is_read", "sesabc1234567", None, {"handle": "sesabc1234567", **facts}) == said

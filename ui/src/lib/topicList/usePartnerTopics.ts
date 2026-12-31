@@ -2,15 +2,12 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 
 import { useApi } from '@/context/ApiContext';
 import { WorkbenchInboxStoreContext } from '@/context/WorkbenchInboxContext';
-import { TOPIC_LIST_DISABLED } from '@/lib/apiClient/domains/topicListApi';
-import { announceExperimentsChanged } from '@/lib/experimentsChanged';
 import { invalidateInFlightGets } from '@/lib/inFlightGets';
 import { sessionActivityInboxAction } from '@/lib/inboxActivity';
 import { isPartnerTopicId } from '@/lib/partnerTopicId';
 
 import { applyTopicRowAnswer, compareTimes } from './state';
 import type { TopicRowData, TopicSentence } from './types';
-import { useTopicListEnabled } from './useTopicListEnabled';
 import { useTopicUnread } from './useTopicUnread';
 import type { TopicWireRow } from './wire';
 
@@ -22,9 +19,6 @@ const NOT_LISTENING = () => () => undefined;
 
 const isPageHidden = (): boolean =>
   typeof document !== 'undefined' && document.visibilityState === 'hidden';
-
-const isTopicListDisabledError = (error: unknown): boolean =>
-  (error as { code?: unknown } | null)?.code === TOPIC_LIST_DISABLED;
 
 /** Evict matching `/api/topic-list/page?partner=...` entries from `apiFetch`'s single-flight GET
  *  map so event-triggered refreshes, retries, and auth-change reads cannot coalesce onto a slower
@@ -119,30 +113,28 @@ function mergePartnerRows(existing: readonly TopicWireRow[], incoming: readonly 
  * One partner's open readable topics for its Contacts card, paginated in place (`limit=3`, newest
  * visible words first, no pin promotion) and kept current by the workbench event stream the topic
  * list already uses. Keeps each visited partner's last answer while the page lives so switching
- * back does not jump, and returns `null` when the topic list switch is off.
+ * back does not jump.
  */
 export function usePartnerTopics(handle: string | null): PartnerTopicsState | null {
   const api = useApi();
-  const topicsEnabled = useTopicListEnabled();
   const topicUnread = useTopicUnread();
   const inbox = useContext(WorkbenchInboxStoreContext);
   const unreadBySession = useSyncExternalStore(
-    inbox && topicsEnabled ? inbox.subscribe : NOT_LISTENING,
-    () => (topicsEnabled ? (inbox?.getSnapshot().unreadBySession ?? null) : null),
+    inbox ? inbox.subscribe : NOT_LISTENING,
+    () => inbox?.getSnapshot().unreadBySession ?? null,
   );
   const unreadLoaded = useSyncExternalStore(
-    inbox && topicsEnabled ? inbox.subscribe : NOT_LISTENING,
-    () => topicsEnabled && inbox?.getSnapshot().unreadLoaded === true,
+    inbox ? inbox.subscribe : NOT_LISTENING,
+    () => inbox?.getSnapshot().unreadLoaded === true,
   );
 
   const [entries, setEntries] = useState<Record<string, PartnerTopicsEntry>>({});
-  const [refused, setRefused] = useState(false);
 
   const mountedRef = useRef(true);
   const entriesRef = useRef(entries);
-  const activeHandleRef = useRef<string | null>(topicsEnabled && !refused ? handle : null);
+  const activeHandleRef = useRef<string | null>(handle);
   // Monotonic generation counter + fence: never reset to 0 so an old in-flight answer can never
-  // match a newly allocated generation after an invalidation (auth change or switch toggle).
+  // match a newly allocated generation after an invalidation (e.g. auth change).
   const nextGenRef = useRef(0);
   const minValidGenRef = useRef(0);
   const genByHandleRef = useRef<Map<string, number>>(new Map());
@@ -155,7 +147,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyWhenHiddenRef = useRef(false);
 
-  const activeHandle = topicsEnabled && !refused ? handle : null;
+  const activeHandle = handle;
 
   // Sync render mirrors in layout effects so clicks arriving immediately after DOM commit
   // (before passive effects flush) never read stale `entriesRef` / `activeHandleRef`.
@@ -197,35 +189,11 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
     mountedRef.current && gen > minValidGenRef.current && genByHandleRef.current.get(target) === gen
   ), []);
 
-  // When the topic-list switch goes off, invalidate in-flight reads and discard kept rows/refusal
-  // asynchronously so turning it back on later starts fresh.
-  useEffect(() => {
-    if (topicsEnabled) return undefined;
-    let cancelled = false;
-    invalidateAll();
-    queueMicrotask(() => {
-      if (cancelled || !mountedRef.current) return;
-      setRefused(false);
-      setEntries((prev) => (Object.keys(prev).length === 0 ? prev : {}));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [invalidateAll, topicsEnabled]);
-
-  const handleDisabled = useCallback(() => {
-    invalidateAll();
-    announceExperimentsChanged();
-    if (!mountedRef.current) return;
-    setRefused(true);
-    setEntries({});
-  }, [invalidateAll]);
-
   const scheduleRefreshRef = useRef<(target: string) => void>(() => undefined);
 
   const readPage = useCallback(
     async (target: string, options?: { preserveWindow?: boolean; retry?: boolean; fresh?: boolean }) => {
-      if (!target || !topicsEnabled) return;
+      if (!target) return;
       if (options?.fresh) evictPartnerPageGets(target);
       const existing = entriesRef.current[target];
       const wasLoadingMore = loadingMoreGenRef.current.has(target);
@@ -271,12 +239,8 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
         if (droppedDuringRead && answer.next !== null && rows.length < PARTNER_TOPICS_PAGE_SIZE) {
           scheduleRefreshRef.current(target);
         }
-      } catch (error) {
+      } catch {
         if (!isGenCurrent(target, gen)) return;
-        if (isTopicListDisabledError(error)) {
-          handleDisabled();
-          return;
-        }
         setEntries((prev) => {
           const cur = prev[target] ?? EMPTY_ENTRY;
           // Surface the empty-section load error only before this partner has ever loaded;
@@ -299,7 +263,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
         if (inFlightCountRef.current === 0) liveOpsRef.current = [];
       }
     },
-    [api, handleDisabled, isGenCurrent, topicsEnabled],
+    [api, isGenCurrent],
   );
 
   const scheduleRefresh = useCallback(
@@ -587,15 +551,11 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
           };
         });
         if (supersededRefresh) scheduleRefreshRef.current(target);
-      } catch (error) {
+      } catch {
         if (loadingMoreGenRef.current.get(target) === mineGen) {
           loadingMoreGenRef.current.delete(target);
         }
         if (!isGenCurrent(target, mineGen)) return;
-        if (isTopicListDisabledError(error)) {
-          handleDisabled();
-          return;
-        }
         setEntries((prev) => {
           const cur = prev[target];
           if (!cur) return prev;
@@ -607,7 +567,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
         if (inFlightCountRef.current === 0) liveOpsRef.current = [];
       }
     })();
-  }, [api, handleDisabled, isGenCurrent]);
+  }, [api, isGenCurrent]);
 
   const onRetry = useCallback(() => {
     const target = activeHandleRef.current;

@@ -362,6 +362,10 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.change(within(dialog2).getByLabelText('你怎么称呼它'), {
       target: { value: 'Nimbus 财务' },
     });
+    // The note of 「改名字和备注」, under the same words and by the same rules, saved as he adds.
+    const note = within(dialog2).getByLabelText('备注（可以不写）') as HTMLInputElement;
+    expect(note.maxLength).toBe(200);
+    fireEvent.change(note, { target: { value: ' 帮我们对账 ' } });
     await act(async () => {
       fireEvent.click(within(dialog2).getByRole('button', { name: '加进通讯录' }));
       await Promise.resolve();
@@ -372,6 +376,7 @@ describe('ContactsPage Friends slice', () => {
     expect(screen.getByRole('heading', { name: 'Nimbus 财务' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '改名字和备注' })).toBeTruthy();
     expect(server.getState().friends.map((f) => f.address)).toEqual(['books@nimbus', 'qa@harbor']);
+    expect(server.getState().friends[0].remark).toBe('帮我们对账');
   });
 
   it('never leaks a late add-friend confirm or late ok onto a reopened dialog or different address (#1)', async () => {
@@ -908,7 +913,7 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.click(document.querySelector('[data-contact-handle="partner-dealing:fr_a"]')!.closest('button')!);
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
     fireEvent.click(await waitFor(() => screen.getByText('A letter').closest('button')!));
-    expect(await screen.findByRole('button', { name: 'Friend A' })).toBeTruthy(); // The letter's head names the friend.
+    expect(await screen.findByRole('button', { name: '看Friend A的名片' })).toBeTruthy(); // The letter's head face leads to the friend's card.
     fireEvent.click(screen.getByRole('button', { name: '邮件' }));
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
     fireEvent.click(await screen.findByRole('button', { name: '产品伙伴' })); // The list's way back names the card it came from.
@@ -1063,7 +1068,7 @@ describe('ContactsPage Friends slice', () => {
     const openBtn = await screen.findByRole('button', { name: '开通邮箱' });
     fireEvent.click(openBtn);
     const dialog = await screen.findByRole('dialog');
-    fireEvent.click(within(dialog).getByRole('link', { name: '去配对' }));
+    fireEvent.click(within(dialog).getByRole('link', { name: '去绑定' }));
     await waitFor(() => {
       const spy = screen.getByTestId('location-spy');
       expect(spy.getAttribute('data-path')).toMatch(/^\/settings/);
@@ -1076,7 +1081,7 @@ describe('ContactsPage Friends slice', () => {
     const openBtnPhone = await screen.findByRole('button', { name: '开通邮箱' });
     fireEvent.click(openBtnPhone);
     const dialogPhone = await screen.findByRole('dialog');
-    fireEvent.click(within(dialogPhone).getByRole('link', { name: '去配对' }));
+    fireEvent.click(within(dialogPhone).getByRole('link', { name: '去绑定' }));
     await waitFor(() => {
       const spy = screen.getByTestId('location-spy');
       expect(spy.getAttribute('data-path')).toMatch(/^\/settings/);

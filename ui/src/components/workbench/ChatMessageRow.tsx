@@ -271,8 +271,10 @@ export type MessageRowProps = {
   onReact?: MessageDeeds['onReact'];
   /** Go from this message to the one it quotes, and to the words there. */
   onOpenQuote?: (messageId: string, quotedId: string, words?: string, exact?: Passage) => void;
-  /** The sign that this message of the reader went out to the model; `live`: it has just been put there. */
+  /** The eyes on the reader's last message, once the instance has it; `live`: they have just been put there. */
   seen?: 'live' | 'still';
+  /** Somebody is at work in this chat, as far as the page can tell. Told only to the row with the eyes. */
+  seenAtWork?: boolean;
   // How the row enters: the handover fade when it replaces a skeleton.
   enterClassName?: string;
   // Told as a sending row goes without the server's row taking its place (the
@@ -297,11 +299,11 @@ export type MessageRowProps = {
   followingTailRef?: RefObject<boolean>;
 };
 
-/** How long a message in a topic may be on its way to the partner before the row says so. */
+/** How long a message may be on its way to the instance before the row says so. */
 const UNDELIVERED_AFTER_MS = 5_000;
 
-/** Under a message the partner of a topic has not received yet. Every send waits for a moment, so
- *  it is said only when it lasts (no model to run on, or busy with a step that takes no input). */
+/** Under a message the instance has not answered yet. Every send waits for a moment, so it is said only when it lasts. What
+ *  the instance has wears the eyes, however long the partner takes to get to it. */
 function UndeliveredMark() {
   const { t } = useTranslation();
   const [due, setDue] = useState(false);
@@ -434,6 +436,7 @@ const MessageRowInner = memo(function MessageRowInner({
   onOpenQuote,
   onReact,
   seen,
+  seenAtWork,
   enterClassName,
   visitRevisions,
   onRevisionShown,
@@ -915,7 +918,7 @@ const MessageRowInner = memo(function MessageRowInner({
               <WorkspaceNoticeActions message={message} source={failureSource} />
             </div>
           ) : (
-          <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
+          <div data-notice-actions="" className="flex flex-wrap items-center gap-1.5 empty:hidden">
             <FailureNextStep
               message={message}
               readOnly={readOnly}
@@ -979,7 +982,7 @@ const MessageRowInner = memo(function MessageRowInner({
           {quoteNode}
           {bodyNode}
           {attachmentsNode}
-          <MessageMarks own reactions={message.reactions} seen={seen} onReact={reactHere} />
+          <MessageMarks own reactions={message.reactions} seen={seen} taken={Boolean(message.seen_at) && !message.seen_waits} atWork={seenAtWork} onReact={reactHere} />
         </div>
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
@@ -991,7 +994,7 @@ const MessageRowInner = memo(function MessageRowInner({
           </div>
         ) : <WithTodoMarks messageId={message.id}>{senderHead ? null : time}</WithTodoMarks>}
         {message.unsent ? <UnsentMark />
-          : message.delivery_pending ? <UndeliveredMark /> : null}
+          : pending ? <UndeliveredMark /> : null}
       </div>
     );
     if (omitOuterWrapper) return userInner;
@@ -1182,7 +1185,7 @@ const MessageRowInner = memo(function MessageRowInner({
               onRevisionShown={onRevisionShown}
             />
           )}
-          <MessageMarks own={false} reactions={message.reactions} onReact={reactHere} />
+          <MessageMarks own={false} messageId={message.id} reactions={message.reactions} onReact={reactHere} />
           {isAgent && <WordMarks message={message} canReact={Boolean(onReact)} />}
         </div>
       ) : null}

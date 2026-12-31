@@ -1528,4 +1528,44 @@ describe("RouteChainDialog", () => {
 
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("explains a set-aside manual route and preview as not usable in this version", async () => {
+    const user = userEvent.setup();
+    const setAsideManual: AgentChain = {
+      ...chain,
+      manual_override: { hops: [], set_aside_source_ids: ["src_future01"] },
+      route_origin: "manual",
+      route_reason: "set_aside",
+      current: null,
+      chain: [],
+      supply_state: "interrupted",
+    };
+    const setAsideDefault: AgentChain = {
+      ...setAsideManual,
+      manual_override: null,
+      route_origin: null,
+    };
+    vi.spyOn(modelsApi, "getAgentChain").mockResolvedValue(setAsideManual);
+    vi.spyOn(modelsApi, "previewAgentChain").mockResolvedValue(setAsideDefault);
+    render(
+      <I18nextProvider i18n={i18n}>
+        <RouteChainDialog
+          selection={{ agent, modelId: "opus-5", read: readyRegion(setAsideManual) }}
+          sources={sources}
+          onClose={vi.fn()}
+          readAgents={vi.fn()}
+          readSources={vi.fn()}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(await screen.findByText("Not usable in this version")).toBeTruthy();
+    expect(screen.queryByText("No route entries in this draft.")).toBeNull();
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+
+    await user.click(mode("Follow default routing"));
+    expect(await screen.findByText("After saving: not usable in this version")).toBeTruthy();
+    expect(screen.getByText("Not usable in this version")).toBeTruthy();
+    expect(screen.queryByText(/No provider in default routing lists this model/)).toBeNull();
+  });
 });

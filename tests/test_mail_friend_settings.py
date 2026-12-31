@@ -26,7 +26,7 @@ from vibe.authorization import AuthorizationContext, can_receive_workbench_event
 from vibe.mail_friends import request_friends
 
 ROOT = "/api/mail/friends"
-VERBS = ("add", "answer", "remove", "edit", "find", "block", "unblock", "own")
+VERBS = ("add", "answer", "remove", "edit", "find", "block", "unblock", "own", "report")
 
 
 def _api(homes, home, action="list", status=200, **kwargs):
@@ -95,6 +95,20 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
         assert response.status_code == 422 and response.get_json() == {"error": error}
 
 
+def test_a_contact_who_is_blocked_reads_the_same_as_before(homes):
+    """What the page promises, "the other side is not told": his letter is taken, and he hears that it arrived."""
+    homes.start()
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_friends.update().values(entry_id="entry", name="alice"))
+    before = homes.send()
+    homes.tick("Two"), homes.tick("One")
+    assert _api(homes, "Two", "block", id="entry") == {}
+    after = homes.send()
+    homes.tick("Two"), homes.tick("One")
+    assert homes.outcome("One", before.letter_id) == homes.outcome("One", after.letter_id) == "taken"
+    assert _api(homes, "Two", "quiet")["count"] == 1
+
+
 def test_proposal_is_local_bound_to_the_actual_bot_and_does_not_grant_mail(homes):
     one, _ = _two(homes)
     calls = homes.relay.calls.copy()
@@ -150,7 +164,8 @@ def test_his_yes_to_a_proposal_adds_at_once_tells_the_partner_and_nobody_there(h
     topic = "mail.friends.updated"
     assert len(events) == 2 and all(name == topic and set(data) == {"_event_id"} for name, data in events)
     assert set(_EVENT_LANES[topic]) == {RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK,
-                                       RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_SENDING}
+                                       RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_FILES_UP, RuntimeWorkLane.MAIL_FILES_DOWN,
+                                       RuntimeWorkLane.MAIL_SENDING}
     assert can_receive_workbench_event(instance_owner_context(), topic)
     assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member"), topic)
 
@@ -178,6 +193,16 @@ def test_taken_out_and_added_again_it_has_his_name_and_remark(homes):
     two.expire()
     with two.store.engine.connect() as conn:
         assert not conn.scalar(select(models.mail_friends.c.instance_id))
+
+
+def test_a_note_written_while_adding_is_the_note_of_the_card(homes):
+    _two(homes)
+    friend = _api(homes, "Two", "add", address="alice@one", name="Mine", remark="Release sign-off partner")
+    assert (friend["name"], friend["remark"]) == ("Mine", "Release sign-off partner")
+    _api(homes, "Two", "remove", id=friend["id"])
+    assert _api(homes, "Two", "add", 422, address="alice@one", remark="x" * 201)["error"] == "invalid_request"
+    friend = _api(homes, "Two", "add", address="alice@one", remark="x" * 200)  # What he writes now goes before what he had written then.
+    assert (friend["name"], friend["remark"]) == ("Mine", "x" * 200)
 
 
 def test_whoever_asked_with_an_older_version_is_blocked_from_its_letter(homes):

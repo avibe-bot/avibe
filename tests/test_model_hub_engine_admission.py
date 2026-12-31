@@ -13,6 +13,7 @@ import pytest
 
 from core.handlers.model_hub.adapter import DiscoveredModel, RawCallOutcome, RawOutcomeKind
 from core.handlers.model_hub.classification import classify_outcome
+from tests.scenario_harness.model_hub import separate_asyncio_timeout
 from vibe.model_hub_runtime.admission import EngineAdmission, engine_operation
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import completed_handle
@@ -270,9 +271,38 @@ async def test_routine_drain_releases_routing_for_admitted_continuations():
 
 
 @pytest.mark.asyncio
-async def test_routine_timeout_defers_without_cancelling_or_releasing_work(monkeypatch):
+@pytest.mark.parametrize("python_3_10", [False, True])
+async def test_the_regular_engine_check_goes_on_after_its_first_round(monkeypatch, python_3_10):
+    """The engine updates itself while Avibe runs, not only at a start."""
     from vibe.model_hub_runtime import adapter as module
 
+    if python_3_10:
+        separate_asyncio_timeout(monkeypatch)
+    monkeypatch.setattr(module.random, "uniform", lambda low, high: 0.01)
+    owner = adapter()
+    owner.lifecycle = SimpleNamespace(_status={}, predecessor=None)
+    rounds = []
+
+    async def recovered():
+        rounds.append("check")
+
+    async def reconciled(**kwargs):
+        if len(rounds) == 3:
+            owner._lifecycle_stop.set()
+
+    monkeypatch.setattr(owner, "recover_lifecycle", recovered)
+    monkeypatch.setattr(owner, "_reconcile_engine", reconciled)
+    await owner._run_lifecycle_scheduler()
+    assert rounds == ["check"] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("python_3_10", [False, True])
+async def test_routine_timeout_defers_without_cancelling_or_releasing_work(monkeypatch, python_3_10):
+    from vibe.model_hub_runtime import adapter as module
+
+    if python_3_10:
+        separate_asyncio_timeout(monkeypatch)
     monkeypatch.setattr(module, "_ENGINE_ROUTINE_DRAIN_SECONDS", 0.01)
     owner = adapter()
     work = owner._engine_admission.retain()

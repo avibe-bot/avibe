@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import asynccontextmanager
+import hashlib
 import json
 import os
 import time
@@ -50,11 +51,10 @@ async def test_committed_quotes_reach_plugin_unchanged_and_settle(receipt_owner,
 
     h = receipt_owner
     original = await h.reserve()
-    h.complete(original, text)
-    pending = h.owner.pending[h.conversation.binding][original]
+    output = h.complete(original, text)
     emitted, synthesized, wire = [], [], []
 
-    async def speech(_config, action, value):
+    async def speech(_config, action, value, **_):
         assert action == "speech"
         synthesized.append(value)
         return {"audio": base64.b64encode(b"fixture waveform").decode()}
@@ -82,6 +82,7 @@ async def test_committed_quotes_reach_plugin_unchanged_and_settle(receipt_owner,
     conversation = object.__new__(Conversation)
     conversation.host = Host()
     conversation.conversation_id, conversation.request_id = h.conversation.id, str(uuid4())
+    conversation.session_mode, conversation.epoch_receipts, conversation.idle_link = True, False, False
     conversation._timing = lambda *_: None
 
     # Only audio encoding and firmware are doubles. The actual plugin collects,
@@ -93,7 +94,7 @@ async def test_committed_quotes_reach_plugin_unchanged_and_settle(receipt_owner,
         assert h.conversation.envelope.phase == "started"
 
     async def ack(kind, state, **kwargs):
-        assert not pending.settled_outputs
+        assert not h.pending_entries[original]["settled"]
         wire.append((kind, state))
 
     async def send_bytes(frame):
@@ -109,7 +110,7 @@ async def test_committed_quotes_reach_plugin_unchanged_and_settle(receipt_owner,
     assert synthesized == expected
     assert wire == [("tts", "start"), ("playback", "started"),
                     *([b"fixture frame"] * len(expected)), ("tts", "stop"), ("playback", "drained")]
-    assert pending.settled_outputs
+    assert h.pending_entries[original]["settled"] == {output["id"]: hashlib.sha256(text.encode()).hexdigest()}
     await h.answer()
     assert h.speech == []
 
@@ -165,7 +166,7 @@ async def test_quoted_output_keeps_whole_package_bounds(receipt_owner, text):
     h.complete(original, text)
     await h.answer()
     assert h.speech == []
-    assert not h.owner.pending[h.conversation.binding][original].settled_outputs
+    assert not h.pending_entries[original]["settled"]
 
 
 async def test_quoted_stream_retains_byte_budget(monkeypatch):

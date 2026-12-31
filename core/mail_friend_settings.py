@@ -8,7 +8,7 @@ import re
 
 from sqlalchemy import case, func, select, tuple_, union_all
 
-from core import mail, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
+from core import mail, mail_comes_down, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
@@ -39,12 +39,13 @@ def _line(text, limit, error="invalid_request"):
     return text
 
 
-def _check_label(conn, book, label, name=None):
-    """``name``: whom he wants there. Another partner of a friend's Avibe is not yet one of his."""
+def _check_label(conn, book, label, name=None, *, his=False):
+    """``name``: whom he wants there. Another partner of a friend's Avibe is not yet one of his. ``his``: he adds it himself, and may take the new
+    key of one that stands there. A partner does not propose that."""
     if grants._owner(conn, book.scope, label) == book.binding.local_instance_id:
         raise MailError("self")
     known = grants.resolve(conn, book.binding, label)
-    if known and not (name and (grants.beside(conn, book.binding, label, name) or grants.anew(conn, book.binding, label, name))):
+    if known and not (name and (grants.beside(conn, book.binding, label, name) or grants.anew(conn, book.binding, label, name, standing=his))):
         raise MailError("already_friend", avibe=label, state="blocked" if known.blocked_at else known.state)
 
 
@@ -211,7 +212,7 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
         before &= theirs == conn.scalar(select(theirs).where(c.id == row.id))
     older = newest(before)
     more = sum(conn.scalar(query.where(before)) for query in sides(func.count())) if older else 0
-    full = conn.execute(select(c.id, c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,
+    full = conn.execute(select(c.id, c.from_addr, c.to_addr, c.route, c.outside, c.enclosed, c.stranger, c.subject, c.body, o.state, o.reason, o.attempted_at,
                                o.accepted_at, o.stranger.label("other_road"), not_added(book.scope).label("not_added")).outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
     mine = full.route == "outgoing"
     address = (full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX)
@@ -223,8 +224,9 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
         name = mail_own.called(conn, book.scope)[friend.entry_id].get(address.split("@")[0])
     else:
         name = one.shown
+    text, files = (full.body, {}) if full.outside else mail_comes_down.on_page(conn, full, mine=mine)
     return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot), friend=dict(address=address, name=name),
-                address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=full.body,
+                address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=text, **files,
                 **(sent_state(full, stranger=bool(full.other_road)) if mine else dict(state=None, reason=None, uncertain=False)),
                 older=older.id if older else None, more=more, **(dict(stranger=True) if abroad else {}),
                 **(dict(proof=json.loads(full.outside)["proof"], **mail_quiet._facts(conn, full)) if full.outside else {}))
@@ -328,7 +330,7 @@ class Target:
 
 
 def validate(action, data):
-    keys = {"add": {"address", "name", "confirmed", "letter"}, "answer": {"id", "answer", "confirmed"},
+    keys = {"add": {"address", "name", "remark", "confirmed", "letter"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark", "partner"}, "find": {"address"},
             "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
             "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before", "alone"}, "decide": {"id", "answer", "digest", "from"}}.get(action, {"id"})
@@ -379,6 +381,8 @@ def find(conn, book, label, name, instance=None):
     if row and row.state != "ended":
         kind = "blocked" if row.blocked_at else "friend"
         if kind == "friend" and (one := grants.of(grants.contacts(conn, book.scope, row.instance_id), f"{name}@{row.instance_id}")):
+            if grants._again(row):  # It has another key: he may take that one, from its letter or by adding the address again.
+                return dict(result="found", avibe=row.label, same_owner=row.same_owner)
             return dict(result="known", kind=kind, id=one.id, name=one.shown)
         if held := grants._entry(conn, book.scope, "blocked", f"{name}@{row.instance_id}"):
             return dict(result="known", kind="blocked", id=held.id, name=json.loads(held.payload_json).get("name"))
@@ -419,7 +423,7 @@ def target(conn, book, action, data) -> Target | None:
         result = Target(*_address(json.loads(_work(conn, book, data["id"]).payload_json)["address"], book.label))
     else:
         return None
-    _check_label(conn, book, result.label, result.name)
+    _check_label(conn, book, result.label, result.name, his=action == "add")
     if grants.beside(conn, book.binding, result.label, result.name):
         return None  # Another one there stands in Contacts: the pair of keys is known, and avibe.bot need not be asked.
     if not mail_names.open_generation(conn):
@@ -440,7 +444,7 @@ def _add_beside(conn, book, name, label, now, *, wrote=None, confirmed=False, **
 def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer | None, same_owner) -> dict:
     now, uid = mail._now(), data.get("id")
     if address := _ordinary(conn, action, data):
-        return mail_people.add(conn, book.scope, address, now, nickname=data.get("name") or None,
+        return mail_people.add(conn, book.scope, address, now, nickname=data.get("name") or None, remark=data.get("remark") or None,
                                name=mail_people.given_name(conn, book.scope, address))
     # He adds whoever wrote this letter. By now somebody else may have that name, or it another key: with a stranger's letter that stands beside it.
     wrote = conn.scalar(select(func.coalesce(mail_peer_refs.c.peer_instance_id, mail_letters.c.peer_instance_id)).select_from(mail_letters.outerjoin(
@@ -449,10 +453,10 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         if not peer or target(conn, book, action, data) != expected:
             raise MailError("changed")
         by = json.loads(_work(conn, book, uid).payload_json)["bot"] if action == "answer" else None
-        book.take_in(conn, peer, expected.name, now, confirmed=data.get("confirmed", False), nickname=data.get("name") or None, same_owner=same_owner, by=by, wrote=wrote)
+        book.take_in(conn, peer, expected.name, now, confirmed=data.get("confirmed", False), nickname=data.get("name") or None, remark=data.get("remark") or None, same_owner=same_owner, by=by, wrote=wrote)
         return _one(conn, book, peer.instance_id, expected.name)
     if action == "add":
-        return _add_beside(conn, book, *_address(data["address"], book.label), now, nickname=data.get("name") or None, wrote=wrote, confirmed=data.get("confirmed", False))
+        return _add_beside(conn, book, *_address(data["address"], book.label), now, nickname=data.get("name") or None, remark=data.get("remark") or None, wrote=wrote, confirmed=data.get("confirmed", False))
     if action == "answer":
         row = _work(conn, book, uid)
         said = json.loads(row.payload_json)

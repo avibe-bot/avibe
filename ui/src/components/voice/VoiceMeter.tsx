@@ -180,6 +180,7 @@ function LiveBars({
     <div
       ref={box}
       className={clsx('flex h-6 items-center', fill ? 'w-full justify-between gap-[3px]' : 'gap-0.75', className)}
+      style={{ contain: 'layout style paint', transform: 'translateZ(0)' }}
       aria-hidden="true"
       data-voice-meter={mode}
     >

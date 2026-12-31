@@ -6,6 +6,7 @@ import errno
 from functools import partial
 import hashlib
 import json
+import math
 import os
 import socket
 import stat
@@ -4123,6 +4124,16 @@ def _advance_account_clock(monkeypatch, offset):
     monkeypatch.setattr(browser_channel, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
 
 
+def _expire_account_check(monkeypatch, connection):
+    checked_at = connection.admission.account.checked_at
+    max_age = browser_channel.ACCOUNT_ACTIVE_MAX_AGE
+    expired_at = checked_at + max_age
+    # Crossing a power of two can round the sum down, leaving the observed age just below max_age.
+    if expired_at - checked_at < max_age:
+        expired_at = math.nextafter(expired_at, math.inf)
+    monkeypatch.setattr(browser_account_channel, "account_checked_at", lambda: expired_at)
+
+
 @pytest.mark.parametrize("action", ["park", "resume", "resume-writer-timeout"])
 def test_committed_hold_is_projected_after_fresh_account_check(account_socket, monkeypatch, action):
     state = account_socket
@@ -4144,8 +4155,7 @@ def test_committed_hold_is_projected_after_fresh_account_check(account_socket, m
         try:
             assert state.refresh_started.wait(2)
             with monkeypatch.context() as expired:
-                expired_at = connection.admission.account.checked_at + browser_channel.ACCOUNT_ACTIVE_MAX_AGE
-                expired.setattr(browser_account_channel, "account_checked_at", lambda: expired_at)
+                _expire_account_check(expired, connection)
                 if action == "park":
                     state.client.portal.call(state.service.wait_for_user, caller, hold_id)
                 else:
@@ -4223,8 +4233,7 @@ def test_park_retry_does_not_repeat_a_revision_replayed_to_the_stream(account_so
         caller, hold_id = _activate_snapshot_hold(state, client)
         connection, = state.service._by_device.values()
         with monkeypatch.context() as expired:
-            expired_at = connection.admission.account.checked_at + browser_channel.ACCOUNT_ACTIVE_MAX_AGE
-            expired.setattr(browser_account_channel, "account_checked_at", lambda: expired_at)
+            _expire_account_check(expired, connection)
             state.client.portal.call(state.service.wait_for_user, caller, hold_id)
             with pytest.raises(asyncio.TimeoutError):
                 client.receive(timeout=0.05)
@@ -4453,7 +4462,8 @@ def test_queued_withdrawal_spares_later_snapshot(account_socket, monkeypatch):
         _assert_attached_then_snapshot(peer, hold_id, call)
 
 
-def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monkeypatch):
+@pytest.mark.parametrize("refresh_in_flight", [False, True], ids=["H2-no-proof", "I-refresh-writer"])
+def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monkeypatch, refresh_in_flight):
     """Probe H2: the new read outlives withdrawal without a second proof."""
     state = account_socket
     with _connect_http(state) as stream:
@@ -4500,6 +4510,8 @@ def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monk
             portal.call(state.live_turns.add, owner)
             call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
             assert admitted.wait(3)
+            if refresh_in_flight:
+                _park_during_refresh_writer(state, connection, release, monkeypatch)
         finally:
             portal.call(release.set)
         assert peer.receive(timeout=3) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
@@ -4507,6 +4519,38 @@ def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monk
         assert len(operations) == 2 and operations[0] == operations[1]
         with pytest.raises(asyncio.TimeoutError):
             peer.receive(timeout=0.2)
+
+
+def _park_during_refresh_writer(state, connection, release, monkeypatch):
+    """Probe I: a normal refresh has selected no hold when its SQLite writer blocks."""
+    portal = state.client.portal
+    writing = threading.Event()
+    parked = threading.Event()
+    snapshot_frame = state.service.snapshot_frame
+
+    def observe_writer(conn, cursor, statement, parameters, context, executemany):
+        if statement == "BEGIN IMMEDIATE":
+            writing.set()
+
+    async def observe_read(*args):
+        frame = await snapshot_frame(*args)
+        assert frame is None
+        parked.set()
+        return frame
+
+    with settings_writer() as db:
+        # Observe the second transaction only after this one owns the writer.
+        event.listen(db.engine, "before_cursor_execute", observe_writer)
+        try:
+            refresh = portal.start_task_soon(state.service._refresh_account, connection, connection.admission.account)
+            assert writing.wait(3)
+            monkeypatch.setattr(state.service, "snapshot_frame", observe_read)
+            portal.call(release.set)
+            assert parked.wait(3)
+        finally:
+            event.remove(db.engine, "before_cursor_execute", observe_writer)
+    refresh.result(timeout=5)
+    monkeypatch.setattr(state.service, "snapshot_frame", snapshot_frame)
 
 
 def test_offer_survives_sqlite_writer_timeout_before_stream_delivery(account_socket, monkeypatch):
@@ -5106,7 +5150,7 @@ def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_soc
 def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(saved_socket, monkeypatch, role, named):
     from core.bots import BotService
     from core.vibe_agents import VibeAgentStore
-    from storage import message_deliveries as deliveries, topic_list_setting
+    from storage import message_deliveries as deliveries
     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, metadata_with_resource_user_context
     from tests.test_partner_topic_talk import accept
     from tests.two_rooms import wait_here
@@ -5119,7 +5163,6 @@ def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(
         bots.ensure_main_bot()
         other = bots.create_bot(display_name="Research", handle="research")
         with settings_writer() as db:
-            topic_list_setting.update_settings(db, {"enabled": True})
             topic, foreign = (workbench_sessions_service.create_partner_topic(
                 db, agent_id=bot.agent.id, title="Private matter", project_id=None, opened_from=None,
             ) for bot in (next(bot for bot in bots.list_bots() if bot.handle == "main"), other))

@@ -175,8 +175,8 @@ describe('UsageTab', () => {
     }), { windowKey: '7d' });
 
     const heading = container.querySelector('.model-hub-usage-heading');
-    expect(heading?.textContent).toContain('Aug 18, 2026');
-    expect(heading?.textContent).not.toContain('Sep 24, 2026');
+    expect(heading?.textContent).toContain('Aug 18, 00:00–03:00');
+    expect(heading?.textContent).not.toContain('Sep 24');
   });
 
   it('MH-USAGE-017: folds a vanished Source into Removed providers and never shows its IDs', async () => {
@@ -304,7 +304,7 @@ describe('UsageTab', () => {
       buckets: [bucket('00', [row(shortfall)])],
     }));
 
-    expect(container.textContent).toContain('3 requests have no token report');
+    expect(container.textContent).toContain('3 returned no token count');
     expect(container.textContent).toContain('All tokens');
   });
 
@@ -337,7 +337,7 @@ describe('UsageTab', () => {
     );
     const labels = ['Supplier · removed-model', 'Supplier · Historisches Modell', 'Supplier · Model'];
     for (const label of labels) expect(within(screen.getByRole('table')).getByText(label)).toBeTruthy();
-    expect(within(screen.getByRole('table')).getAllByText('Supplier · Entfernt')).toHaveLength(2);
+    expect(within(screen.getByRole('table')).getAllByText('Entfernt')).toHaveLength(2);
     await userEvent.click(screen.getByRole('button', { name: 'All models' }));
     for (const label of labels) expect(screen.getByRole('option', { name: new RegExp(label) })).toBeTruthy();
     fireEvent.pointerDown(document.body);
@@ -396,13 +396,40 @@ describe('UsageTab', () => {
     expect(amounts()).toEqual(['14', '2']);
   });
 
+  it('shortens large figures above the details table, which keeps every digit', async () => {
+    const big = counters({ requests: 34_567, token_reports: 34_567, input_tokens: 12_300_000_000, cached_input_tokens: 11_000_000_000, output_tokens: 45_678_901 });
+    const { container } = draw(report({ totals: big, sources: [], buckets: [bucket('00', [row(big)]), bucket('01', [row(big)]), bucket('02', [])] }));
+    const stats = container.querySelector('.model-hub-usage-stat-grid')!;
+    expect(stats.textContent).toContain('24.7B');
+    expect(stats.textContent).toContain('69,134');
+    expect(stats.querySelector('strong')!.title).toBe('24,691,357,802');
+    expect(container.querySelector('.model-hub-usage-legend')!.textContent).toContain('22B');
+    expect([...container.querySelectorAll('.model-hub-usage-tick--y')].map((tick) => tick.textContent)).toEqual(['0', '3B', '6B', '9B', '12B']);
+    expect(container.querySelector('tfoot')!.textContent).toContain('24,691,357,802');
+    fireEvent.pointerEnter(screen.getAllByRole('button', { name: /Usage period/ })[0]!);
+    expect(screen.getByRole('dialog').querySelector('.model-hub-usage-tooltip-total')!.textContent).toContain('12.3B');
+  });
+
+  it('labels the axis and the cards in M and B in Chinese too', async () => {
+    await i18n.addResourceBundle('zh', 'translation', zh, true, true);
+    await i18n.changeLanguage('zh');
+    try {
+      const { container } = draw(report({ buckets: [bucket('00', [row({ input_tokens: 24_000_000, cached_input_tokens: 0, output_tokens: 0 })]), bucket('01', []), bucket('02', [])] }));
+      expect([...container.querySelectorAll('.model-hub-usage-tick--y')].map((tick) => tick.textContent)).toEqual(['0', '6M', '12M', '18M', '24M']);
+      expect(container.querySelector('.model-hub-usage-stat-value')!.textContent).toBe('24M');
+      expect(container.textContent).not.toMatch(/\d(万|亿)/);
+    } finally {
+      await i18n.changeLanguage('en');
+    }
+  });
+
   it('MH-USAGE-019: plots every bucket in the window, including the ones that carried nothing', () => {
     const { container } = draw(report({
       buckets: [bucket('00', []), bucket('01', []), bucket('02', [row()])],
     }));
 
-    expect(screen.getAllByRole('button', { name: /Usage bucket/ })).toHaveLength(3);
-    expect(container.textContent).toContain('3 hourly points');
+    expect(screen.getAllByRole('button', { name: /Usage period/ })).toHaveLength(3);
+    expect(container.querySelectorAll('.model-hub-usage-hit-area')).toHaveLength(3);
   });
 
   it('MH-USAGE-021: draws calls whose tokens never came back, and names the window unreported', () => {
@@ -419,19 +446,19 @@ describe('UsageTab', () => {
       buckets: [bucket('00', [row(unreported)])],
     }));
 
-    expect(container.textContent).toContain('Some requests have no token report; token values are unavailable');
+    expect(container.textContent).toContain('4 returned no token count');
     expect(container.textContent).toContain('—');
     expect(container.querySelector('tfoot')?.textContent).not.toContain('100%');
   });
 
   it('MH-USAGE-023: states every bucket in accessible text, not only in a pointer tooltip', () => {
     draw(report());
-    const buckets = screen.getAllByRole('button', { name: /Usage bucket/ });
+    const buckets = screen.getAllByRole('button', { name: /Usage period/ });
 
     expect(buckets.map((item) => item.getAttribute('aria-label'))).toEqual([
-      'Usage bucket Sep 24, 2026, 00:00 UTC+08:00 – Sep 24, 2026, 01:00 UTC+08:00',
-      'Usage bucket Sep 24, 2026, 01:00 UTC+08:00 – Sep 24, 2026, 02:00 UTC+08:00',
-      'Usage bucket Sep 24, 2026, 02:00 UTC+08:00 – Sep 24, 2026, 03:00 UTC+08:00',
+      'Usage period Sep 24, 2026, 00:00 UTC+08:00 – Sep 24, 2026, 01:00 UTC+08:00',
+      'Usage period Sep 24, 2026, 01:00 UTC+08:00 – Sep 24, 2026, 02:00 UTC+08:00',
+      'Usage period Sep 24, 2026, 02:00 UTC+08:00 – Sep 24, 2026, 03:00 UTC+08:00',
     ]);
   });
 
@@ -463,7 +490,7 @@ describe('UsageTab', () => {
       buckets: [bucket('00', [row(measuredZero)])],
     }));
 
-    expect(container.textContent).not.toContain('Some requests have no token report');
+    expect(container.textContent).not.toContain('returned no token count');
     const card = container.querySelector('.model-hub-usage-stat-label')?.parentElement;
     expect(card?.textContent).toContain('0');
   });
@@ -499,7 +526,7 @@ describe('UsageTab', () => {
       buckets: [bucket('00', [row(unreported)])],
     }));
 
-    expect(container.textContent).toContain('Some requests have no token report; token values are unavailable');
+    expect(container.textContent).toContain('2 returned no token count');
     expect(container.querySelector('.model-hub-usage-table-scroll')?.textContent).toContain('—');
   });
 
@@ -510,7 +537,7 @@ describe('UsageTab', () => {
 
     expect(chart).not.toBeNull();
     expect(tableScroll).not.toBeNull();
-    expect(screen.getAllByRole('button', { name: /Usage bucket/ })).toHaveLength(3);
+    expect(screen.getAllByRole('button', { name: /Usage period/ })).toHaveLength(3);
   });
 
   // API price is a report beside the token counts: offered only when the server
@@ -551,12 +578,12 @@ describe('UsageTab', () => {
     expect(stats).not.toBeNull();
     expect(stats!.textContent).toContain('At API price');
     expect(stats!.textContent).toContain('$0.50');
-    expect(stats!.textContent).toContain('At published API prices, not a charge');
+    expect(stats!.textContent).toContain('At list prices, not a charge');
     expect(stats!.textContent).toContain('140 tokens have no price and are left out');
-    expect(stats!.textContent).toContain('Price table from 2026-09-23');
+    expect(container.querySelector('.model-hub-usage-table-foot')!.textContent).toContain('Prices as of 2026-09-23.');
 
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Metric' }), 'cost');
-    expect(container.querySelector('.model-hub-usage-cost-note')?.textContent).toBe('At published API prices, not a charge');
+    expect(container.querySelector('.model-hub-usage-cost-note')?.textContent).toBe('At list prices, not a charge');
     expect(container.querySelector('.model-hub-usage-table-scroll')?.textContent).toContain('No price yet');
     expect(container.querySelector('.model-hub-usage-table-scroll')?.textContent).toContain('$0.50');
     expect(container.querySelector('.model-hub-usage-table-scroll')?.textContent).not.toContain('≥');
@@ -591,9 +618,9 @@ describe('UsageTab', () => {
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Metric' }), 'cost');
     expect(container.querySelector('.model-hub-usage-legend')!.textContent).toContain('≥ $0.75');
 
-    const buckets = screen.getAllByRole('button', { name: /Usage bucket/ });
+    const buckets = screen.getAllByRole('button', { name: /Usage period/ });
     fireEvent.pointerEnter(buckets[0]);
-    const detail = () => screen.getByRole('dialog', { name: 'Usage bucket details' });
+    const detail = () => screen.getByRole('dialog', { name: 'Usage period details' });
     expect(detail().querySelector('.model-hub-usage-tooltip-total')!.textContent).toContain('≥ $0.50');
     expect(detail().querySelector('.model-hub-usage-tooltip-lines')!.textContent).toContain('≥ $0.50');
     fireEvent.pointerEnter(buckets[1]);
@@ -620,8 +647,8 @@ describe('UsageTab', () => {
     expect(legend().textContent).toContain('$0.75');
     expect(legend().textContent).not.toContain('$0.00');
 
-    const buckets = screen.getAllByRole('button', { name: /Usage bucket/ });
-    const detail = () => screen.getByRole('dialog', { name: 'Usage bucket details' });
+    const buckets = screen.getAllByRole('button', { name: /Usage period/ });
+    const detail = () => screen.getByRole('dialog', { name: 'Usage period details' });
     fireEvent.pointerEnter(buckets[0]);
     const relayLine = () => within(detail().querySelector('.model-hub-usage-tooltip-lines') as HTMLElement)
       .getByText('Relay · Relay model').closest('div')!.textContent;
@@ -636,7 +663,7 @@ describe('UsageTab', () => {
 
     // Pinned to the unpriced bucket, the table total has nothing priced either.
     fireEvent.pointerEnter(buckets[0]);
-    await userEvent.click(screen.getByRole('button', { name: 'Pin this bucket' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Pin this period' }));
     const table = container.querySelector('.model-hub-usage-table-scroll')!;
     expect(table.querySelector('tbody')!.textContent).toContain('No price yet');
     expect(table.querySelector('tfoot .model-hub-usage-table-total, tfoot td:nth-last-child(2)')!.textContent).toBe('No price yet');
@@ -651,13 +678,20 @@ describe('UsageTab', () => {
     const { container } = draw(value);
     const stats = container.querySelector('.model-hub-usage-stat-grid--priced')!;
     expect(stats.textContent).toContain('Fetching prices…');
-    expect(stats.textContent).toContain('Fetching the price table…');
+    expect(container.querySelector('.model-hub-usage-table-foot')!.textContent).toContain('Fetching prices…');
     expect(stats.textContent).not.toContain('No price yet');
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Metric' }), 'cost');
     expect(container.querySelector('.model-hub-usage-legend')!.textContent).toContain('Fetching prices…');
     expect(container.querySelector('.model-hub-usage-table-scroll')!.textContent).toContain('Fetching prices…');
     expect(container.textContent).not.toContain('No price yet');
     expect(mutedCostCells(container)).toEqual(['Fetching prices…', 'Fetching prices…']);
+    cleanup();
+
+    // With part of it priced, the card shows that part and says the rest is coming.
+    const part = pricedReport();
+    part.pricing = { currency: 'USD', price_table_date: null, pending: true };
+    const card = draw(part).container.querySelector('.model-hub-usage-stat-grid--priced')!;
+    expect(card.textContent).toContain('$0.50At list prices, not a charge · Fetching prices…');
   });
 
   it('MH-USAGE-031: reads the API-price value in Chinese as a conversion, not a charge', async () => {
@@ -668,7 +702,7 @@ describe('UsageTab', () => {
       const stats = container.querySelector('.model-hub-usage-stat-grid--priced')!;
       expect(stats.textContent).toContain('折合 API 价格');
       expect(stats.textContent).toContain('不是实际扣费');
-      expect(stats.textContent).toContain('价格表日期 2026-09-23');
+      expect(container.querySelector('.model-hub-usage-table-foot')!.textContent).toContain('价格更新于 2026-09-23。');
       await userEvent.selectOptions(screen.getByRole('combobox', { name: '指标' }), 'cost');
       expect(container.querySelector('.model-hub-usage-cost-note')?.textContent).toContain('不是实际扣费');
       expect(container.querySelector('.model-hub-usage-table-scroll')?.textContent).toContain('暂无价格');
@@ -709,8 +743,8 @@ describe('UsageTab', () => {
       ['Removed providersUsage kept after these providers were deleted', '1', '1', 'No price yet', '—'],
     ]);
     expect(services.getByRole('table').querySelector('tfoot')!.textContent).toBe('Total43+1 with unknown billing≥ $0.01$0.01');
-    expect(services.getByText(/Search prices from 2026-10-19/)).toBeTruthy();
-    const details = within(screen.getByRole('region', { name: /^Exact usage details/ }));
+    expect(services.getByText('Prices as of 2026-10-19.')).toBeTruthy();
+    const details = within(screen.getByRole('region', { name: /^Usage details/ }));
     expect(details.queryByText(/Exa key|Removed providers/)).toBeNull();
     // Exports and the model filter are model usage only; a tool-only Source is a Source.
     expect(buildUsageCsv(value, { sourceIds: [], modelKeys: [] }, null, CSV_HEADERS, 'Unknown model')).not.toContain('search');
@@ -762,7 +796,7 @@ describe('UsageTab', () => {
 
     expect(screen.getByText('Same source label · Same model label')).toBeTruthy();
     expect(screen.getByText('Same source label (2) · Same model label')).toBeTruthy();
-    expect(screen.getByText('All tokens = input + output. Cache reads are included in input and shown separately.')).toBeTruthy();
+    expect(screen.getByText('Input includes cache reads.')).toBeTruthy();
     expect(screen.getAllByText('50.0%').length).toBeGreaterThan(0);
   });
 
@@ -778,16 +812,17 @@ describe('UsageTab', () => {
     });
     const { container } = draw(incomplete);
 
-    expect(screen.getAllByText('Some buckets have incomplete history').length).toBeGreaterThan(0);
+    // Said once: the cards read 「—」 and leave the reason to the notice.
+    expect(screen.getAllByText(en.settings.models.usage.partialHistory)).toHaveLength(1);
     expect(screen.queryByText('No usage in this window')).toBeNull();
     expect(container.querySelectorAll('.model-hub-usage-unknown-point')).toHaveLength(9);
     expect(screen.getAllByText('—').length).toBeGreaterThan(0);
   });
 
   it.each([
-    ['en', 'Includes historical usage without hourly time'],
-    ['zh', '含无具体小时记录的历史用量'],
-  ])('shows one localized historical-hourly notice in %s, only for incomplete hourly reports', async (language, note) => {
+    ['en', 'Some periods have incomplete records, so figures may be low.'],
+    ['zh', '有些时段的记录不完整，数字可能偏少。'],
+  ])('shows one localized notice in %s, only for an incomplete report', async (language, note) => {
     const translated = createInstance();
     await translated.use(initReactI18next).init({
       lng: language,
@@ -808,35 +843,35 @@ describe('UsageTab', () => {
     rerender(page(report()));
     expect(screen.queryByText(note)).toBeNull();
     rerender(page({ ...partial, window_key: '7d', granularity: 'day' }));
-    expect(screen.queryByText(note)).toBeNull();
+    expect(screen.getAllByText(note)).toHaveLength(1);
   });
 
   it('keeps ordinary detail dismissible and pins directly from hover', async () => {
     const { container } = draw(report());
-    const buckets = screen.getAllByRole('button', { name: /Usage bucket/ });
+    const buckets = screen.getAllByRole('button', { name: /Usage period/ });
     fireEvent.pointerEnter(buckets[0]);
-    expect(screen.getByRole('dialog', { name: 'Usage bucket details' })).toBeTruthy();
+    expect(screen.getByRole('dialog', { name: 'Usage period details' })).toBeTruthy();
 
     fireEvent.pointerDown(document.body);
-    expect(screen.queryByRole('dialog', { name: 'Usage bucket details' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Usage period details' })).toBeNull();
 
     fireEvent.pointerEnter(buckets[1]);
-    const pin = screen.getByRole('button', { name: 'Pin this bucket' });
+    const pin = screen.getByRole('button', { name: 'Pin this period' });
     await userEvent.click(pin);
-    expect(screen.getByRole('dialog', { name: 'Usage bucket details' }).getAttribute('data-pinned')).toBe('true');
+    expect(screen.getByRole('dialog', { name: 'Usage period details' }).getAttribute('data-pinned')).toBe('true');
     fireEvent.pointerDown(document.body);
-    expect(screen.getByRole('dialog', { name: 'Usage bucket details' })).toBeTruthy();
-    expect(container.querySelector('.model-hub-usage-details-header p')?.textContent).toContain('Showing Sep 24, 2026');
+    expect(screen.getByRole('dialog', { name: 'Usage period details' })).toBeTruthy();
+    expect(container.querySelector('.model-hub-usage-details-header p')?.textContent).toBe('Only Sep 24, 01:00–02:00');
 
-    await userEvent.click(screen.getByRole('button', { name: 'Unpin this bucket' }));
-    expect(screen.getByRole('dialog', { name: 'Usage bucket details' }).getAttribute('data-pinned')).toBe('false');
+    await userEvent.click(screen.getByRole('button', { name: 'Unpin this period' }));
+    expect(screen.getByRole('dialog', { name: 'Usage period details' }).getAttribute('data-pinned')).toBe('false');
     fireEvent.pointerDown(document.body);
-    expect(screen.queryByRole('dialog', { name: 'Usage bucket details' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Usage period details' })).toBeNull();
   });
 
   it('moves keyboard focus into detail and restores the bucket without reopening on Escape', async () => {
     const rendered = draw(report());
-    const bucketButton = screen.getAllByRole('button', { name: /Usage bucket/ })[0]!;
+    const bucketButton = screen.getAllByRole('button', { name: /Usage period/ })[0]!;
     const user = userEvent.setup();
 
     for (let step = 0; step < 32 && document.activeElement !== bucketButton; step += 1) {
@@ -845,19 +880,19 @@ describe('UsageTab', () => {
     expect(document.activeElement).toBe(bucketButton);
 
     await user.keyboard('{Enter}');
-    const pin = screen.getByRole('button', { name: 'Pin this bucket' });
+    const pin = screen.getByRole('button', { name: 'Pin this period' });
     expect(document.activeElement).toBe(pin);
 
     await user.keyboard('{Escape}');
-    expect(screen.queryByRole('dialog', { name: 'Usage bucket details' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Usage period details' })).toBeNull();
     expect(document.activeElement).toBe(bucketButton);
 
     await user.keyboard(' ');
-    const repinned = screen.getByRole('button', { name: 'Pin this bucket' });
+    const repinned = screen.getByRole('button', { name: 'Pin this period' });
     expect(document.activeElement).toBe(repinned);
 
     await user.keyboard('{Enter}');
-    expect(screen.getByRole('dialog', { name: 'Usage bucket details' }).getAttribute('data-pinned')).toBe('true');
+    expect(screen.getByRole('dialog', { name: 'Usage period details' }).getAttribute('data-pinned')).toBe('true');
 
     rendered.rerender(
       <I18nextProvider i18n={i18n}>
@@ -869,11 +904,11 @@ describe('UsageTab', () => {
       </I18nextProvider>,
     );
 
-    expect(screen.getByRole('dialog', { name: 'Usage bucket details' }).getAttribute('data-pinned')).toBe('true');
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Unpin this bucket' }));
+    expect(screen.getByRole('dialog', { name: 'Usage period details' }).getAttribute('data-pinned')).toBe('true');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Unpin this period' }));
 
     await user.keyboard('{Escape}');
-    expect(screen.queryByRole('dialog', { name: 'Usage bucket details' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Usage period details' })).toBeNull();
     expect(document.activeElement).toBe(bucketButton);
 
     // A non-modal detail must not reclaim focus after the user tabs elsewhere.
@@ -882,27 +917,27 @@ describe('UsageTab', () => {
     const tableGrouping = screen.getByRole('button', { name: 'By model' });
     expect(document.activeElement).toBe(tableGrouping);
     await user.keyboard('{Escape}');
-    expect(screen.queryByRole('dialog', { name: 'Usage bucket details' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Usage period details' })).toBeNull();
     expect(document.activeElement).toBe(tableGrouping);
   });
 
   it('dismisses pinned details on the first Escape', async () => {
     draw(report());
-    fireEvent.pointerEnter(screen.getAllByRole('button', { name: /Usage bucket/ })[0]!);
-    await userEvent.click(screen.getByRole('button', { name: 'Pin this bucket' }));
-    expect(screen.getByRole('dialog', { name: 'Usage bucket details' })).toBeTruthy();
+    fireEvent.pointerEnter(screen.getAllByRole('button', { name: /Usage period/ })[0]!);
+    await userEvent.click(screen.getByRole('button', { name: 'Pin this period' }));
+    expect(screen.getByRole('dialog', { name: 'Usage period details' })).toBeTruthy();
 
     fireEvent.keyDown(document, { key: 'Escape' });
 
-    expect(screen.queryByRole('dialog', { name: 'Usage bucket details' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Usage period details' })).toBeNull();
   });
 
   it('clears a pinned bucket that disappears from a same-window refresh', async () => {
     const value = report();
     const rendered = draw(value);
-    fireEvent.pointerEnter(screen.getAllByRole('button', { name: /Usage bucket/ })[1]!);
-    await userEvent.click(screen.getByRole('button', { name: 'Pin this bucket' }));
-    expect(screen.getByRole('dialog', { name: 'Usage bucket details' }).getAttribute('data-pinned')).toBe('true');
+    fireEvent.pointerEnter(screen.getAllByRole('button', { name: /Usage period/ })[1]!);
+    await userEvent.click(screen.getByRole('button', { name: 'Pin this period' }));
+    expect(screen.getByRole('dialog', { name: 'Usage period details' }).getAttribute('data-pinned')).toBe('true');
 
     rendered.rerender(
       <I18nextProvider i18n={i18n}>
@@ -910,8 +945,8 @@ describe('UsageTab', () => {
       </I18nextProvider>,
     );
 
-    expect(screen.queryByRole('dialog', { name: 'Usage bucket details' })).toBeNull();
-    expect(rendered.container.querySelector('.model-hub-usage-details-header p')?.textContent).toContain('same filters');
+    expect(screen.queryByRole('dialog', { name: 'Usage period details' })).toBeNull();
+    expect(rendered.container.querySelector('.model-hub-usage-details-header p')).toBeNull();
   });
 
   it('shows both offsets in the report heading across a DST change', () => {
@@ -932,7 +967,7 @@ describe('UsageTab', () => {
       })],
     });
     draw(dst);
-    fireEvent.pointerEnter(screen.getByRole('button', { name: /Usage bucket/ }));
+    fireEvent.pointerEnter(screen.getByRole('button', { name: /Usage period/ }));
     expect(screen.getByRole('dialog').textContent).toContain('UTC-04:00');
     expect(screen.getByRole('dialog').textContent).toContain('UTC-05:00');
   });
@@ -948,10 +983,10 @@ describe('UsageTab', () => {
     });
     draw(value);
 
-    fireEvent.pointerEnter(screen.getAllByRole('button', { name: /Usage bucket/ })[2]!);
+    fireEvent.pointerEnter(screen.getAllByRole('button', { name: /Usage period/ })[2]!);
 
-    expect(screen.getByRole('dialog').textContent).toContain('Current partial hour');
-    expect(screen.getByRole('dialog').textContent).toContain('History complete');
+    expect(screen.getByRole('dialog').textContent).toContain('This hour is not over');
+    expect(screen.getByRole('dialog').textContent).not.toContain('Incomplete records');
   });
 
   it('neutralizes formula-like supplier/model labels without quoting numeric counters', () => {

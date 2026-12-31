@@ -160,6 +160,16 @@ describe('mergeAnchorWindow', () => {
 });
 
 describe('mergeById', () => {
+  // A chat opened from the Inbox first shows the words its card carries, without files or buttons.
+  it("puts the server's row in the place of one drawn from an Inbox card, whatever was put on it meanwhile", () => {
+    const card = { ...mk('m1', t(1)), text: 'Ready', content: {}, projection: 'inbox_card' } as unknown as WorkbenchMessage;
+    const row = { ...mk('m1', t(1)), text: 'Ready', content: { quick_replies: ['Yes', 'No'] } } as unknown as WorkbenchMessage;
+    expect(mergeById([{ ...card }], [row])).toEqual([row]);
+    const reactions = [{ emoji: '👍', by: 'user', mine: true }] as unknown as WorkbenchMessage['reactions'];
+    expect(mergeById([{ ...card, reactions, reactions_count: 1 }], [row])).toEqual([expect.objectContaining({ content: row.content, reactions, reactions_count: 1 })]);
+    expect(insertMessageOrdered([card], row)).toEqual([row]);
+  });
+
 
   it('dedupes by id and sorts into durable order', () => {
     const existing = [mk('p1', t(1))];
@@ -181,6 +191,8 @@ describe('mergeById', () => {
 
   it('fills late-arriving source-session provenance onto an existing live row (A9a)', () => {
     const live = { id: 'm1', created_at: t(1), source_session_id: null } as unknown as WorkbenchMessage;
+    // What the row is (`matter`) is known only to the read as well.
+    expect(mergeById([live], [{ ...live, metadata: { matter: 'plan' } } as WorkbenchMessage])[0].metadata).toEqual({ matter: 'plan' });
     const enriched = {
       id: 'm1',
       created_at: t(1),

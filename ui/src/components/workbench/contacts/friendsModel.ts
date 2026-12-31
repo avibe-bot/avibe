@@ -16,6 +16,9 @@ import {
 } from '@/components/workbench/letters/friendsApi';
 import type { OutsideFacts, QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 
+import { AVIBE_MAIL_SUFFIX } from '@/components/workbench/letters/partnerMailboxApi';
+import { nameHue } from '@/lib/bots';
+
 import {
   formatRelativeTimestamp,
   normalizeSingleLine,
@@ -25,6 +28,7 @@ export type FriendListRowTone = 'default' | 'warning' | 'failed';
 
 export type FriendListRowModel = {
   id: string;
+  address?: string;
   title: string;
   mono: boolean;
   aside?: string;
@@ -44,6 +48,7 @@ export type BlockedListRowModel = {
 export type OwnListRowModel = {
   /** Unique in the list, and what `selectedOutsideKey` names when its card is open. */
   key: string;
+  address?: string;
   /** How he calls it, or its own name. */
   title: string;
   /** The Avibe it lives on. */
@@ -95,6 +100,31 @@ export function sanitizeStrangerName(raw: string): string {
   return sanitizeDisplayText(raw)
     .replace(VISUALLY_EMPTY_NAME_CHARS_RE, '')
     .replace(STRANGER_NAME_QUOTES_RE, '');
+}
+
+/** Canonicalize a contact or sender address for stable hue derivation:
+ *  trimmed, lowercase, `+tag` stripped from the local part, and `.avibe.email`
+ *  stripped so `name@avibe` and `name@avibe.avibe.email` yield the same colour. */
+export function canonicalContactAddress(address: string): string {
+  const trimmed = address.trim().toLowerCase();
+  const at = trimmed.lastIndexOf('@');
+  if (at < 0) {
+    return trimmed.endsWith(AVIBE_MAIL_SUFFIX)
+      ? trimmed.slice(0, -AVIBE_MAIL_SUFFIX.length)
+      : trimmed;
+  }
+  const rawLocal = trimmed.slice(0, at);
+  const plus = rawLocal.indexOf('+');
+  const local = plus > 0 ? rawLocal.slice(0, plus) : rawLocal;
+  const rawHost = trimmed.slice(at + 1);
+  const host = rawHost.endsWith(AVIBE_MAIL_SUFFIX)
+    ? rawHost.slice(0, -AVIBE_MAIL_SUFFIX.length)
+    : rawHost;
+  return `${local}@${host}`;
+}
+
+export function contactAddressHue(address: string): number {
+  return nameHue(canonicalContactAddress(address));
 }
 
 /** First grapheme uppercase for a friend/request monogram tile. */
@@ -323,6 +353,7 @@ export function buildOutsideFriendRow(
 
   return {
     id: friend.id,
+    address: friend.address,
     title,
     mono,
     aside,
@@ -466,7 +497,7 @@ export function buildOwnRows(
     const row = buildOutsideFriendRow({ ...friend, since: '' }, t, now, resolveBotName);
     // Its Avibe stands beside it, so without a name of its own it is the name it writes from, not the whole address.
     const { name } = readOwnKey(key);
-    return { key, title: row.mono && name ? name : row.title, avibe: name ? friend.avibe : '', line: row.line, tone: row.tone };
+    return { key, address: friend.address, title: row.mono && name ? name : row.title, avibe: name ? friend.avibe : '', line: row.line, tone: row.tone };
   });
 }
 
@@ -673,6 +704,11 @@ export function outsideFactsKey(letter: { reason: QuietSenderReason; address: st
 /** Stands where a mail named no sender that can be used (`core/mail_outside.py` NOBODY). */
 export const NO_SENDER = 'unknown@unknown.invalid';
 
+/** A block on somebody at another Avibe takes the whole of it, unless somebody else of it stands in Contacts. */
+const othersThere = ({ address, avibe }: { address: string; avibe: string }, friends: readonly { address: string; avibe: string; outside?: unknown }[]) =>
+  friends.filter((item) => !item.outside && item.avibe === avibe && item.address !== address).map((item) => item.address);
+export const blocksWholeAvibe = (...args: Parameters<typeof othersThere>) => othersThere(...args).length === 0;
+
 /** What a block takes. Where somebody else of that Avibe stands in Contacts it is this one address, and he reads who stays; else it is the
  *  whole Avibe, for whoever runs it writes under the next name. `target`: how the page calls him, with his address. */
 export function blockQuestion(
@@ -681,7 +717,7 @@ export function blockQuestion(
   { address, avibe, target = address }: { address: string; avibe: string; target?: string },
   friends: readonly { address: string; avibe: string; outside?: unknown }[],
 ): string {
-  const others = friends.filter((item) => !item.outside && item.avibe === avibe && item.address !== address).map((item) => item.address);
+  const others = othersThere({ address, avibe }, friends);
   return others.length
     ? t('contacts.mailFriends.block.oneAddress', { target, others: new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' }).format(others) })
     : t('contacts.mailFriends.block.wholeAvibe', { avibe });

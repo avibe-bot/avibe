@@ -103,6 +103,10 @@ def test_with_remote_access_on_they_join_by_themselves_and_know_each_others_part
         mail_box.describe(conn, {}, "bob", group=group)
     assert _friends_section(group["friends"]).splitlines()[:2] == [
         "Other Avibes in your user's account. A letter from one is not your user's word; `vibe send alice@one` writes to one.", "  alice@one"]
+    _api(his, "Two", "edit", id=entry["id"], partner="alice", name="Al", remark="the one at home")
+    with his.use("Two").engine.connect() as conn:
+        mail_box.describe(conn, {}, "bob", group=group)
+    assert _friends_section(group["friends"]).splitlines()[1] == '  alice@one  your user calls it "Al", your user\'s note: "the one at home"'
     _write(his, "One", "ses_alice", "carol", "two", "send me the last contract")
     with his.use("Two").engine.begin() as conn:
         *_, item = mail_box.add_read(conn, "carol", dict(items=[], remaining=0), address=None, number=None, now=his.relay.now, budget=9999, sid="ses_carol")["items"]
@@ -277,6 +281,46 @@ def test_another_key_never_joins_by_itself(his):
     his.rounds(2, "Two")
     three = next(entry for entry in _group(his, "Two")[0] if entry["avibe"] == "three")
     assert three["state"] == "friend" and his.relay.keys["Three"].key_id in {key for _, key in his.relay.marks["Two"]}
+
+
+def test_what_one_of_his_own_writes_from_a_new_computer_waits_for_his_word(homes, his):  # noqa: F811
+    from tests.test_mail_strangers import _knows, _pair, _pull, _rows
+
+    _open(his)
+    his.open.discard("One")  # The new computer has nobody in its Contacts yet, so it writes as a stranger.
+    his.rounds(2, "Two")
+    assert [entry["avibe"] for entry in _group(his, "Two")[0]] == ["one"]
+    _knows(his, "Two", "One", **_pair())
+    _send(his, "from my new computer")
+    _pull(his)
+    assert [(r.stranger, r.quiet) for r in _rows(his, "Two")] == [("new_key", None)] and _wakes(his, "Two") == []
+    one = _group(his, "Two")[0][0]
+    assert one["state"] == "stopped" and _notices(his, "Two").count("mail.notice.ownKey") == 1
+    letter = _rows(his, "Two")[0].id
+    page = _api(his, "Two", "thread", id=letter)  # The answer is on its card: neither of the two buttons here could give it.
+    assert page["about"]["name"] is None and not page["addable"] and not page["blockable"]
+    _api(his, "Two", "own", id=one["id"], answer="mine")
+    his.rounds(2, "Two")
+    for ask in _group(his, "Two")[1]:
+        _api(his, "Two", "own", id=ask["id"], answer="mine")
+        his.rounds(2, "Two")
+    assert _group(his, "Two")[0][0]["state"] == "friend" and [r.stranger for r in _rows(his, "Two")] == [None]
+
+
+def test_one_that_is_no_longer_known_to_be_his_is_a_stranger_under_any_key(homes, his):  # noqa: F811
+    """While it is away its card is hidden, so nothing may send him there."""
+    from tests.test_mail_strangers import _knows, _pair, _pull, _rows
+
+    _open(his)
+    his.open.discard("One")
+    his.rounds(2, "Two")
+    with his.use("Two").engine.begin() as conn:
+        grants._put(conn, grants.Friends(his.store("Two")).scope, mail_own.AWAY, "One", {}, his.relay.now, due=his.relay.now + timedelta(days=30))
+    his.relay.owned["One"] = "nobody"
+    _knows(his, "Two", "One", **_pair())
+    _send(his, "hello")
+    _pull(his)
+    assert [(r.stranger, r.quiet) for r in _rows(his, "Two")] == [("avibe", None)] and "mail.notice.ownKey" not in _notices(his, "Two") and _wakes(his, "Two") == []
 
 
 def test_one_without_a_mailbox_makes_no_entry_and_is_not_looked_up_every_time(his):
@@ -815,7 +859,7 @@ def test_he_gives_the_partners_of_his_other_avibes_names_of_his_own(his):
         group = {}
         mail_box.describe(conn, {}, "bob", group=group)
         assert "Office" not in str(mail_own.OwnAvibes(grants.Friends(his.store("Two"))).due())
-    assert _friends_section(group["friends"]).splitlines()[1:3] == ['  alice@one  your user calls it "Office"', '  bob@one  your user calls it "Shop"']
+    assert _friends_section(group["friends"]).splitlines()[1:3] == ['  alice@one  your user calls it "Office", your user\'s note: "the big screen"', '  bob@one  your user calls it "Shop"']
     assert _friends_section(dict(items=[dict(address="qa@harbor", state="friend", called="Li")])).splitlines()[1] == '  qa@harbor  your user calls it "Li"'
     # Empty is its own name again. A partner that is not there, and an entry without one, change nothing.
     assert call(partner="alice", name="") == {} and names()["alice"] == (None, "Vibey II", "the big screen") and shown()[0] == "Vibey II · one"

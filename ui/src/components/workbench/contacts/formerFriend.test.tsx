@@ -31,11 +31,13 @@ describe('a name that went to somebody else', () => {
     );
     fireEvent.change(screen.getByLabelText('对方给你的地址'), { target: { value: 'qa@harbor' } });
     await waitFor(() => expect(screen.getByRole('status').textContent).toBe(FORMER), { timeout: 3000 });
+    expect(screen.getByText('只在你这台 Avibe 上：伙伴看得到，对方看不到。')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('备注（可以不写）'), { target: { value: '电话里问过' } });
     fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
     expect((await screen.findByRole('alert')).textContent).toContain(FORMER);
     fireEvent.click(screen.getByRole('button', { name: '仍然加进来' }));
-    await waitFor(() => expect(onAddFriend).toHaveBeenLastCalledWith({ address: 'qa@harbor', confirmed: true }));
-    expect(onAddFriend.mock.calls[0][0]).toEqual({ address: 'qa@harbor' });
+    await waitFor(() => expect(onAddFriend).toHaveBeenLastCalledWith({ address: 'qa@harbor', remark: '电话里问过', confirmed: true }));
+    expect(onAddFriend.mock.calls[0][0]).toEqual({ address: 'qa@harbor', remark: '电话里问过' });
   });
 
   it('asks about the letter it was opened from, as long as the address is still that one', async () => {

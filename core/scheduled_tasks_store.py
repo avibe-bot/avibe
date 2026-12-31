@@ -24,7 +24,7 @@ from core.scheduled_tasks_models import (
     _publish_task_definitions_updated,
     _utc_now_iso,
 )
-from storage.background_definitions import DefinitionReceipt
+from storage.background_definitions import DefinitionReceipt, ResidentRows
 from storage.background import (
     BOT_PAUSE,
     COMMAND_TIMED_OUT_METADATA_KEY,
@@ -88,7 +88,7 @@ class ScheduledTaskStore:
     def _load_unlocked(self) -> None:
         if self._sqlite is not None:
             with track_read_op("task_store_reload"):
-                baseline: list[tuple] = []
+                baseline = ResidentRows()
                 self._tasks = {
                     item["id"]: ScheduledTask.from_dict(item)
                     # Consumed tasks (Run-derived outcome) are retired, not resident.

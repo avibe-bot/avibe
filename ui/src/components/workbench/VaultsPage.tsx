@@ -771,6 +771,7 @@ export const VaultsPage: React.FC = () => {
   const { capabilities } = useInstanceAuthorization();
   const isInstanceOwner = capabilities.is_instance_owner === true;
   const canManageVaultSecrets = capabilities.can_manage_instance;
+  const canManageVaultSecretsRef = useLatestRef(canManageVaultSecrets);
   const canUseVaultSecrets = capabilities.can_use_vault_secrets;
   const canReadVaultState = canUseVaultSecrets;
   const [searchParams, setSearchParams] = useSearchParams();
@@ -800,6 +801,13 @@ export const VaultsPage: React.FC = () => {
   const flowOutcomeSeqRef = useRef(0);
   const [passkeyStatusOverride, setPasskeyStatusOverride] = useState<VaultPasskeyStatus | null | undefined>(undefined);
   const [bannerFlowBusy, setBannerFlowBusy] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [showAudit, setShowAudit] = useState(false);
   const [audit, setAudit] = useState<VaultAuditEvent[] | null>(null);
   const [auditFailed, setAuditFailed] = useState(false);
@@ -972,6 +980,7 @@ export const VaultsPage: React.FC = () => {
         );
         if (outcome.ok) {
           applyPasskeyChangedState(outcome.wrapMeta);
+          if (!mountedRef.current || !canManageVaultSecretsRef.current) return;
           if (outcome.passkey) setPasskeyStatusOverride(outcome.passkey);
           flowOutcomeSeqRef.current += 1;
           openSettingsDialog({
@@ -982,7 +991,22 @@ export const VaultsPage: React.FC = () => {
           });
           return;
         }
-        if (outcome.reason === 'browser_fallback') return;
+        if (!mountedRef.current || !canManageVaultSecretsRef.current) {
+          if (outcome.reason === 'verify_window_needed' && outcome.staged) {
+            void api.cancelVaultPasskeyChange({ rotation_id: outcome.staged.rotationId }).catch(() => {});
+          }
+          return;
+        }
+        if (outcome.reason === 'browser_fallback') {
+          flowOutcomeSeqRef.current += 1;
+          openSettingsDialog({
+            id: flowOutcomeSeqRef.current,
+            mode,
+            beforeKeyIds,
+            outcome,
+          });
+          return;
+        }
         // Leaving before a passkey was made stays silent, as approved.
         if (
           (outcome.reason === 'cancelled' || outcome.code === 'passkey_rotate_expired')
@@ -1000,7 +1024,7 @@ export const VaultsPage: React.FC = () => {
           outcome,
         });
       } finally {
-        setBannerFlowBusy(false);
+        if (mountedRef.current) setBannerFlowBusy(false);
       }
     },
     [api, bannerFlowBusy, openSettingsDialog],

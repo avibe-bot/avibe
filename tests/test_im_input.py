@@ -267,6 +267,7 @@ async def test_single_steer_replays_quote_and_safe_channel(managers, channel, ex
     assert replay.render(recovered_steer_text(json.loads(message["metadata_json"]), message["content_text"]), CONFIG) == rendered
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform,dm", [("slack", False), ("discord", False), ("lark", False), ("slack", True), ("wechat", True)])
 async def test_native_agent_header_uses_admission_not_later_settings(managers, monkeypatch, platform, dm):
