@@ -1,0 +1,74 @@
+name: agy inside Avibe
+
+# Runs only on this branch: the real program of a backend, a real service, a stand-in model.
+on:
+  push:
+    branches: [check/agy-inside]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agy-inside-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  other:
+    name: ${{ matrix.backend }}
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [antigravity]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout driver branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          persist-credentials: false
+
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 33c92b1a3f78e5673f54a26f6ced8d9f3c60e89b
+          path: target
+          persist-credentials: false
+
+      - name: Prepare hermetic UI asset placeholder
+        run: |
+          mkdir -p target/ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > target/ui/dist/index.html
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned uv
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+
+      - name: Install target commit into isolated venv
+        run: |
+          cd target
+          uv venv "$RUNNER_TEMP/venv" --python 3.12
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . requests
+
+      - name: Install agy, its checksum compared
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json" -o manifest.json
+          python3 -c "import json; d=json.load(open('manifest.json')); print('version', d['version']); open('url','w').write(d['url']); open('sum','w').write(d['sha512']+'  agy.tar.gz\n')"
+          curl -fsSL "$(cat url)" -o agy.tar.gz && sha512sum -c sum
+          mkdir -p out && tar -xzf agy.tar.gz -C out && tar -tzvf agy.tar.gz
+          install -m 0755 "$(find out -type f -size +5M -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2-)" agy && ./agy --version
+      - name: Watch it inside
+        run: |
+          export NO_PROXY=127.0.0.1,localhost
+          bash target/scripts/ci_loopback_only.sh "$RUNNER_TEMP/venv/bin/python" -uB driver/inside.py "$RUNNER_TEMP/work" "$PWD/agy"
+      - if: failure()
+        run: grep -aiE "antigravity|acp|session_turns|refused|agy" "$RUNNER_TEMP"/work/avibe/logs/vibe_remote.log | cut -c1-400 | tail -60
