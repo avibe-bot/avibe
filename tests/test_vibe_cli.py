@@ -1693,7 +1693,7 @@ def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
 
 @pytest.mark.parametrize("answers,ready,later,said", [
     (True, True, None, None), (False, True, "running", None), (False, True, "not_answering", "not_answering"),
-    (False, True, "not_running", "not_running"), (False, False, None, "not_answering")])
+    (False, True, "not_running", "not_running"), (False, False, None, "still starting"), (None, False, None, "still starting")])
 @pytest.mark.parametrize("migrating", [True, False])
 def test_cmd_start_says_of_a_page_that_does_not_answer_what_it_is(
     monkeypatch, capsys, start_runtime, answers, ready, later, said, migrating,
@@ -1709,8 +1709,9 @@ def test_cmd_start_says_of_a_page_that_does_not_answer_what_it_is(
 
     assert waited == [(5678, 1234, "127.0.0.1", 5123)]  # It is ready only with the service behind it.
     shown = capsys.readouterr()
-    assert shown.err == (cli._AVIBE_BEHIND[said] + "\n" if said else "")
-    assert ("updating its database" in shown.out) is (migrating and not answers)
+    still = {"still starting": "Avibe: still starting. If this lasts, run: vibe restart"}
+    assert shown.err == ({**cli._AVIBE_BEHIND, **still}[said] + "\n" if said else "")
+    assert ("updating its database" in shown.out) is (migrating and answers is False)
 
 
 @pytest.mark.parametrize("ends", ["it answers", "the page", "the service", "neither"])
