@@ -376,12 +376,10 @@ class ManagedRuntimeManager:
                 staging_dir = Path(tempfile.mkdtemp(prefix="install-", dir=self.runtime_dir))
             except OSError as exc:
                 logger.exception("Failed to create staging directory for %s archive", self.spec.runtime_id)
-                return self._failure(
-                    self._reason("archive_extract_failed"),
+                return self._failure_for_install_exception(
+                    exc,
                     manifest=manifest,
                     archive=archive,
-                    message=str(exc),
-                    error=exc,
                 )
             candidate_install_dir: Path | None = None
             try:

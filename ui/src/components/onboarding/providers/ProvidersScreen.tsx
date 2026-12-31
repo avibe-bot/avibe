@@ -818,8 +818,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     }, [readBack]);
 
     const sourceCanCheck = React.useCallback((source: Source): boolean => (
-      source.kind === 'api_key' ? (hubAdmitted || enginePendingInstall) : hubAdmitted
-    ), [hubAdmitted, enginePendingInstall]);
+      source.kind === 'api_key' ? (hubAdmitted || apiKeyPendingInstall) : hubAdmitted
+    ), [hubAdmitted, apiKeyPendingInstall]);
 
     const checkable = active && sourceRead === 'read' && !verifying;
     React.useEffect(() => {
@@ -1048,7 +1048,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // Said beside Continue rather than discovered on the next screen: every key on the
     // stage has been asked, and none of them can supply a model.
     // A picture the screen could not read keeps its own error and Retry instead.
-    const warnNothingPassed = summary.kind !== 'error' && sourceRead === 'read' && (hubAdmitted || enginePendingInstall)
+    const warnNothingPassed = summary.kind !== 'error' && sourceRead === 'read' && (hubAdmitted || apiKeyPendingInstall)
       && nothingPassed(sources, checks);
     const summaryTone = summary.kind === 'error' || warnNothingPassed ? 'error' : null;
     // 「稍后再配」 stays open whenever the person cannot yet continue (no provider,

@@ -3019,4 +3019,56 @@ describe('ProvidersScreen — the engine', () => {
     const resumedDialog = await screen.findByRole('dialog');
     expect(within(resumedDialog).getByText(/23 of 54/)).toBeTruthy();
   });
+
+  it('still checks a saved API key on disk_full (401 -> rejected, good -> connected while Continue stays stopped)', async () => {
+    const diskFull = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    });
+    const diskErr = new ApiCallError('engine_down', 'down');
+    diskErr.reason = 'model_hub_engine_archive_download_failed';
+    diskErr.downloadFailureCause = 'disk_full';
+
+    // 1. Saved key refused with 401 -> card shows rejected (not a green tick) after 1 check.
+    const badKey = savedKey('src_bad_disk_full', 'openai');
+    serve({
+      runtime: diskFull,
+      sources: [badKey],
+      listing: { src_bad_disk_full: rejectedListing(401) },
+    });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    const view = renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(cardFor('openai').dataset.check).toBe('rejected'));
+    expect(vi.mocked(modelsApi.refreshSource)).toHaveBeenCalledTimes(1);
+    expect(within(cardFor('openai')).getByText(/Key rejected \(401\)/)).toBeTruthy();
+    expect(summary()?.dataset.tone).toBe('error');
+    view.unmount();
+
+    // 2. Saved key passes listing -> card shows Connected, while Continue stays disabled on disk_full.
+    vi.clearAllMocks();
+    const goodKey = savedKey('src_good_disk_full', 'openai');
+    serve({
+      runtime: diskFull,
+      sources: [goodKey],
+      listing: { src_good_disk_full: ['gpt-5'] },
+    });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(cardFor('openai').dataset.check).toBe('connected'));
+    expect(within(cardFor('openai')).getByText(/Connected/)).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+  });
 });
