@@ -91,6 +91,8 @@ When all unanswered items are from verified non-admin senders in chat apps, the 
 
 A committed omission owns a notice when it skips a personal or chat-app input. A response carries it even on a blank stop. If no response carries it, `RunEnded` hands the adapter the decision row ID and notice in process, except on cancellation. The adapter writes a quiet Web notice once; a further terminal refusal uses the existing private error path instead.
 
+A `safety` stop without tool calls goes to the same host callback as a normal end. In work that no person wrote in, and in which nothing was said, the host adds one line saying that the answer was broken off, and the Turn goes on: once in a Turn, also across a restart, with new input and never with the same request. A second `safety` stop stands.
+
 Except for the quiet completion above, a final response with `stop_reason` `refusal` or `safety` and no text is committed as the final
 response, typed `error` ([`transcript.md`](transcript.md) §1); its commit-time display text is the localized
 explanation. (That it is written in the same transaction so that re-delivery after a crash shows it is moot: Avibe

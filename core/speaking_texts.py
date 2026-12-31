@@ -106,6 +106,11 @@ UNHEARD_LINE = "[The user has been told nothing since their last message: nobody
 UNHEARD_IN_A_ROOM = ("[You have said nothing since in the room where you were asked: nobody reads the final message. To say it there, for everyone in it to read: "
                      "{command}; that is no tool use. If there is nothing to say, end again without a word.]")
 
+#: Behind an answer the provider of the model broke off, in work somebody else sent (``core.closing_slip.broken_off``). A fact and no
+#: order to try again: what was asked is not put in other words (Product, 2026-12-31).
+BROKEN_OFF_LINE = ("[Your last answer was broken off by the model's provider, for safety. Nobody has seen it. "
+                   "If a part of the work was the reason, leave that part out and say so; the rest goes on.]")
+
 #: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
 #: the memory, and the next Turn is the other way.
 FINAL_IS_SEEN = "in this Turn the user sees your final message"

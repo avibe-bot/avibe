@@ -2257,6 +2257,7 @@
     "error": {
       "refusal": "The model provider blocked this request. Send the message again, or rephrase it.",
       "safety": "The model stopped this reply for safety reasons.",
+      "safetyForSender": "The model stopped this answer for safety reasons. Send another message to go on, or give it to another model.",
       "emptyResponse": "The model returned an empty reply. Try again or rephrase the request.",
       "interrupted": "{backend}'s run was interrupted before it finished.",
       "contextExhausted": "This chat is too long for the current model, even after condensing. Switch to a model with a larger context to go on.",
