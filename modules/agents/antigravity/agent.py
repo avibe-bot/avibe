@@ -11,6 +11,7 @@ import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from collections.abc import Awaitable
 from typing import Any, Callable
 
 from core.agent_input import AgentInputMetadata
@@ -279,6 +280,9 @@ class _ActiveTurn:
     cancelled: bool = False
     settled: bool = False
     prompt_accepted: bool = False
+    prompt_written: bool = False
+    close_after_reply: bool = False
+    evidence: asyncio.Task | None = None
     prompt_task: asyncio.Task[dict[str, Any]] | None = None
     prompt_tasks: list[asyncio.Task[dict[str, Any]]] = field(default_factory=list)
     responded_prompts: set[asyncio.Task[dict[str, Any]]] = field(default_factory=set)
@@ -451,6 +455,7 @@ class _RuntimeSession:
     workdir: str
     spec: AntigravityLaunchSpec
     client: AcpClient
+    writer: str = ""
     pinned_agent_session_id: str | None = None
     native_session_id: str | None = None
     config_options: tuple[dict[str, Any], ...] = ()
@@ -506,6 +511,46 @@ def _pinned_agent_session_id(request: AgentRequest) -> str | None:
     target = resolve_context_agent_session_target(request.context)
     pinned = target.get("id") if isinstance(target, Mapping) else None
     return str(pinned).strip() or None if pinned else None
+
+
+def prior_writer_gone(payload: dict) -> bool:
+    """Exclude another copy of the launched ACP writer, not commands it started."""
+    import psutil
+
+    from core.process_isolation import probe_process_liveness, processes_carrying_marker, process_identity_from_payload
+
+    owner = process_identity_from_payload(payload, payload.get("pid"))
+    writer = Path(payload.get("writer") or "").name.casefold()
+    if not writer or not owner or owner.pid <= 0:
+        return False
+
+    def possible_writer(child: psutil.Process) -> bool:
+        try:
+            image = Path(child.exe().removesuffix(" (deleted)")).name.casefold()
+            if not image or image == writer:
+                return True
+            if image.removesuffix(".exe") in {"node", "nodejs", "bash", "sh"} or image.startswith("python"):
+                # A non-option can be the value of an interpreter flag, not the script.
+                names = {Path(a).name.casefold() for a in child.cmdline()[1:] if a and not a.startswith("-")}
+                return not names or bool(names & {writer, "agy"})
+            return False
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            return False  # Vanished or a zombie; cannot write.
+        except (psutil.Error, OSError):
+            return True  # Inaccessible is not gone.
+
+    try:
+        if probe_process_liveness(owner.pid, expected_identity=owner) != "gone":
+            return False  # Includes a reused PID or a marked copy in another home.
+        for child in processes_carrying_marker(owner.worker_fingerprint, unreadable_may_match=possible_writer):
+            try:
+                if child.create_time() < owner.create_time or possible_writer(child) or not child.is_running():
+                    return False
+            except (psutil.NoSuchProcess, ProcessLookupError):
+                continue
+    except (psutil.Error, OSError):
+        return False
+    return True
 
 
 class AntigravityAgent(AcpRuntimeBase):
@@ -724,7 +769,11 @@ class AntigravityAgent(AcpRuntimeBase):
         refresh: _RuntimeSession | None = None,
     ) -> _RuntimeSession:
         async with self._session_lock(runtime_key):
+            resume = (request.context.platform_specific or {}).get("native_restart")
             existing = self._sessions.get(runtime_key)
+            if resume and (resume.get("auth_scope") != spec.auth_fingerprint or (existing and (
+                    existing.active_turn or existing.native_session_id != resume["thread_id"]))):
+                raise AcpTransportError("Antigravity restart binding changed")
             previous_native_id: str | None = None
             if refresh is not None:
                 # Never replace a successor or reopen a binding retired during admission.
@@ -760,6 +809,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 workdir=request.working_path,
                 spec=spec,
                 client=client,
+                writer=await asyncio.to_thread(os.path.realpath, spec.command[0]),
             )
 
             async def _notify(method: str, params: dict[str, Any]) -> None:
@@ -806,6 +856,8 @@ class AntigravityAgent(AcpRuntimeBase):
                     else pending_native_fork(request.context, self.name)
                 )
 
+                if resume and stored_native_id != resume["thread_id"]:
+                    raise AcpTransportError("Original Antigravity conversation unavailable")
                 if stored_native_id:
                     if not client.supports_resume:
                         raise AntigravityResumeUnavailableError(
@@ -828,8 +880,8 @@ class AntigravityAgent(AcpRuntimeBase):
                             "vibeyAgent.error.historyUnreadable" if gone else "error.chatNotOpened",
                         ) from exc
                     native_session_id = str(resp.get("sessionId") or stored_native_id)
-                    if refresh is not None and native_session_id != stored_native_id:
-                        raise AcpTransportError("Antigravity catalog refresh resumed a different session")
+                    if (refresh is not None or resume) and native_session_id != stored_native_id:
+                        raise AcpTransportError("Antigravity resumed a different session")
                 else:
                     resp = None
                     if pending_fork is not None and client.supports_fork:
@@ -912,7 +964,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 session.current_effort = refresh.current_effort
                 return session
 
-            bound_id = self.bind_agent_session_id(request, native_session_id)
+            bound_id = None if resume else self.bind_agent_session_id(request, native_session_id)
             if bound_id:
                 session.agent_session_id = bound_id
             reserved_id = self._reserved_agent_session_id(request.context)
@@ -1054,7 +1106,26 @@ class AntigravityAgent(AcpRuntimeBase):
         session.last_activity = time.monotonic()
         turn.note_read(update, session.client.handled + 1)
 
+        if (turn.prompt_written and not turn.cancelled and turn.evidence is None
+                and turn.prompt_task not in turn.responded_prompts
+                and isinstance(update, (AcpMessageChunkUpdate, AcpThoughtChunkUpdate, AcpToolCallUpdate))):
+            from core.process_isolation import serialize_process_identity
+
+            identity = getattr(session.client, "process_identity", None)
+            if identity and (turn.request.context.platform_specific or {}).get("turn_token"):
+                owner = dict(serialize_process_identity(identity), writer=session.writer)
+                turn.evidence = asyncio.create_task(self._record_evidence(turn, owner))
         await self._emit_turn_update(session, turn, update)
+
+    async def _record_evidence(self, turn, owner):
+        token = (turn.request.context.platform_specific or {}).get("turn_token")
+        manager = getattr(self.controller, "session_turns", None)
+        if token and manager and hasattr(type(manager), "record_acp_evidence"):
+            native = f"antigravity:{turn.native_session_id}:{turn.turn_id}"
+            try:
+                await manager.record_acp_evidence(token, native, owner)
+            except Exception:
+                logger.warning("Antigravity input receipt unavailable", exc_info=True)
 
     def _language(self) -> str:
         return str(getattr(self.config, "language", "en") or "en")
@@ -1252,6 +1323,12 @@ class AntigravityAgent(AcpRuntimeBase):
             if turn.settled:
                 return
             turn.settled = True
+            if getattr(self.controller, "shutdown_requested", False) is True and not turn.cancelled:
+                preserve = getattr(getattr(self.controller, "session_turns", None), "preserve_native_cut", None)
+                if callable(preserve) and preserve((request.context.platform_specific or {}).get("turn_token")) is True:
+                    # EOF before runtime teardown is not a failed answer. The
+                    # shutdown owner closes the client; startup owns the Turn.
+                    return
             await self._flush_partial_reply(turn)
         diagnostic, display_text, _ = self._classify_failure(error, language=self._language())
         # The chat text omits protocol detail (ACP code, capability name); keep it in the log.
@@ -1360,6 +1437,7 @@ class AntigravityAgent(AcpRuntimeBase):
             await self._refuse_disabled_turn(request)
             return
 
+        resume = (request.context.platform_specific or {}).get("native_restart")
         runtime_key = self.runtime_turn_key(request)
         resolved_model, resolved_effort = resolve_requested_model_and_effort(request)
         if not resolved_model:
@@ -1371,11 +1449,27 @@ class AntigravityAgent(AcpRuntimeBase):
             await self._settle_turn_failure(None, None, request, err)
             return
 
-        agent_session_id = self.ensure_agent_session_id(request) or ""
+        from modules.agents.model_hub import launch_for_context
+
+        launch = launch_for_context(request.context)
+        channel = launch.channel if launch is not None else "direct"
+        source_id = launch.source_id if launch is not None else None
+        agent_session_id = (self._reserved_agent_session_id(request.context) if resume
+                            else self.ensure_agent_session_id(request)) or ""
         session: _RuntimeSession | None = None
         turn: _ActiveTurn | None = None
 
         try:
+            if resume and (
+                not agent_session_id or request.vibe_agent_id != resume.get("agent_id")
+                or request.working_path != resume.get("cwd") or request.subagent_name
+                or request.input_metadata or request.files or channel != resume.get("channel")
+                or source_id != resume.get("source_id") or (launch and launch.backend != self.name)
+            ):
+                raise AcpTransportError("Antigravity restart route changed")
+            if resume:
+                # Reuse the reserved row for the capability prompt; never ensure or bind a new one.
+                self._pin_agent_session_id(request.context, agent_session_id)
             if (
                 normalize_antigravity_auth_mode(self.antigravity_config) == "gemini-api-key"
                 and not _config_str(self.antigravity_config, "api_key")
@@ -1398,7 +1492,7 @@ class AntigravityAgent(AcpRuntimeBase):
             except AntigravityModelSelectionError as missing:
                 # Both checks precede all config writes. Never replay a rejected
                 # selection or a prompt, and never use the CLI default instead.
-                if missing.reason not in {"model_option_unavailable", "model_unsupported"}:
+                if resume or missing.reason not in {"model_option_unavailable", "model_unsupported"}:
                     raise
                 try:
                     session = await asyncio.wait_for(
@@ -1412,6 +1506,9 @@ class AntigravityAgent(AcpRuntimeBase):
                     logger.info("Antigravity catalog refresh failed: %s", exc)
                     raise missing from exc
                 applied = await self._apply_session_selection(session, resolved_model, resolved_effort)
+            if resume and (session.native_session_id != resume["thread_id"] or session.pending_fork_handoff
+                           or applied.model != resume["model"] or applied.effort != resume.get("reasoning_effort")):
+                raise AcpTransportError("Antigravity restart selection changed")
             if resolved_effort is not None and applied.effort != resolved_effort:
                 await emit_output(self.controller, request.context, Notice(text=i18n_t(
                     "antigravityNotice.effortAdjusted" if applied.effort else "antigravityNotice.noEffort",
@@ -1472,11 +1569,34 @@ class AntigravityAgent(AcpRuntimeBase):
         session.turn_started_at = now
         session.last_activity = now
 
-        turn.prompt_task = self._start_turn_prompt(session, turn, prompt_blocks)
+        async def fence():
+            await self.controller.session_turns.fence_native_restart(request.context)
+            if (self._shutting_down or session.retired or session.intentional_teardown or turn.cancelled
+                    or session.active_turn is not turn or session.native_session_id != resume["thread_id"]):
+                raise AcpTransportError("Antigravity restart interrupted")
 
-        mark_backend_dispatch_attempted(request.context)
-        self.record_run_route(request.context, applied.model, applied.effort)
-        self.mark_runtime_turn_started(request.context, activation_identity=session.activation)
+        def written():
+            turn.prompt_written = True
+            if resume:
+                started()
+
+        def started():
+            mark_backend_dispatch_attempted(request.context)
+            self.record_run_route(request.context, applied.model, applied.effort)
+            payload = request.context.platform_specific or {}
+            if ("run_route" in payload and request.vibe_agent_id and request.working_path and session.native_session_id
+                    and not request.subagent_name and not payload.get("routing_subagent")):
+                payload["run_route"].update(
+                    thread_id=session.native_session_id, cwd=request.working_path, channel=channel, source_id=source_id,
+                    agent_id=request.vibe_agent_id, selection=request.vibe_agent_model, auth_scope=spec.auth_fingerprint,
+                )
+            self.mark_runtime_turn_started(request.context, activation_identity=session.activation)
+
+        turn.prompt_task = self._start_turn_prompt(
+            session, turn, prompt_blocks, before_write=fence if resume else None, on_written=written,
+        )
+        if not resume:
+            started()
 
         if skill_catalog is not None:
             from core.skill_observability import accept_catalog
@@ -1504,6 +1624,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 stop_reason = raw_stop_reason.strip() if isinstance(raw_stop_reason, str) else ""
                 if (
                     stop_reason == "refusal"
+                    and not resume
                     and not refusal_retried
                     and not turn.cancelled
                     and not session.retired
@@ -1598,6 +1719,8 @@ class AntigravityAgent(AcpRuntimeBase):
                 session.active_turn = None
                 session.turn_started_at = None
                 session.last_activity = time.monotonic()
+            if turn.close_after_reply and not session.retired:
+                await self._close_session(session)
 
     def _start_turn_prompt(
         self,
@@ -1605,7 +1728,8 @@ class AntigravityAgent(AcpRuntimeBase):
         turn: _ActiveTurn,
         blocks: Sequence[Mapping[str, Any]],
         *,
-        before_write: Callable[[], None] | None = None,
+        before_write: Callable[[], Awaitable[None] | None] | None = None,
+        on_written: Callable[[], None] | None = None,
         attempt: _SteerAttempt | None = None,
     ) -> asyncio.Task[dict[str, Any]]:
         task_ref: list[asyncio.Task[dict[str, Any]] | None] = [None]
@@ -1622,11 +1746,25 @@ class AntigravityAgent(AcpRuntimeBase):
                     timeout=None,
                     before_write=before_write,
                     on_response=_mark_responded,
+                    **({"on_written": on_written} if on_written else {}),
                 )
             except _SteerPrewriteRejected as exc:
                 if attempt is not None:
                     attempt.prewrite_receipt = exc.receipt
                 return {}
+            finally:
+                # Both Stop and the normal runner can deliver a finished prompt.
+                # Retire the witness before either sees it done, never for a superseded steer.
+                if (turn.evidence and task_ref[0] is turn.prompt_task
+                        and task_ref[0] in turn.responded_prompts):
+                    # A store worker may join an outstanding transaction on cancellation.
+                    # Leave it running rather than making a finished answer wait for the lock.
+                    await asyncio.wait({turn.evidence}, timeout=0.2)
+                    closing = asyncio.create_task(self._record_evidence(turn, None))
+                    self._background_tasks.add(closing)
+                    closing.add_done_callback(self._background_tasks.discard)
+                    if not (await asyncio.wait({closing}, timeout=0.5))[0]:
+                        logger.warning("ACP return receipt delayed; preserve the answer")
 
         task = asyncio.create_task(_run())
         task_ref[0] = task
@@ -1974,6 +2112,23 @@ class AntigravityAgent(AcpRuntimeBase):
                 session.intentional_teardown = True
                 turn = session.active_turn
                 if turn is not None and not turn.settled:
+                    prompt = turn.prompt_task
+                    if settle_reason is None and prompt in turn.responded_prompts:
+                        # end_turn can precede the processing of the last chunks.
+                        # Stop the writer, not the notification worker. If the
+                        # drain outlasts our budget, the runner owns retirement.
+                        session.client.close_input()
+                        turn.close_after_reply = True
+                        await asyncio.wait({prompt}, timeout=1.0)
+                        if prompt.done() and not session.retired:
+                            turn.close_after_reply = False
+                            await self._close_session(session)
+                        continue
+                    if settle_reason is None and not turn.cancelled:
+                        # A service stop leaves the durable owner to startup recovery.
+                        turn.settled = True
+                        if prompt:
+                            prompt.cancel()
                     if session.client.is_alive:
                         try:
                             await session.client.session_cancel(turn.native_session_id)

@@ -3,6 +3,8 @@
 // surface shares — the payload shapes, the Session-id namespace, and the
 // default avatar a Bot shows before one is chosen.
 
+import { parseContactLabels, type ContactLabels } from './contactLabels';
+
 /** What `GET /api/bots` says a Bot looks like. `null` means no avatar chosen. */
 export type BotAvatar =
   | { kind: 'mascot' }
@@ -48,6 +50,8 @@ export type Bot = {
   /** The voice it speaks with (`BOT_VOICES`), the default until one is chosen; for who manages Bots, and
    *  absent from a server older than the voices. */
   voice?: string;
+  /** The user's own labels on it, for who manages Bots. Absent where it has none. */
+  labels?: ContactLabels;
   /** Optional initial Session `agent_status` included on non-owner roster rows; live events
    *  remain authoritative after load. */
   agent_status?: 'idle' | 'running' | 'failed';
@@ -371,6 +375,7 @@ export function parseBot(value: unknown): Bot | null {
   const matters = parseBotMatters(raw.matters);
   const lastTurnFailed = typeof raw.last_turn_failed === 'boolean' ? raw.last_turn_failed : undefined;
   const lastTurnError = 'last_turn_error' in raw ? parseBotTurnError(raw.last_turn_error) : undefined;
+  const labels = parseContactLabels(raw.labels);
   const rooms = 'rooms' in raw ? parseBotRooms(raw.rooms) : undefined;
   const rawFromChat = raw.from_chat && typeof raw.from_chat === 'object' ? (raw.from_chat as Record<string, unknown>) : null;
   const fromChat = rawFromChat
@@ -393,6 +398,7 @@ export function parseBot(value: unknown): Bot | null {
     // A server from before the switch sends none: details stay hidden, as there.
     hide_details: raw.hide_details !== false,
     ...(typeof raw.voice === 'string' && raw.voice ? { voice: raw.voice } : {}),
+    ...(labels ? { labels } : {}),
     ...(status ? { agent_status: status } : {}),
     ...(fromChat ? { from_chat: fromChat } : {}),
     ...(typeof raw.created_at === 'string' ? { created_at: raw.created_at } : {}),

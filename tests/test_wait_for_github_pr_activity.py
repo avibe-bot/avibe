@@ -45,6 +45,7 @@ def _load_module():
     module.github_graphql = lambda *_args, **_kwargs: {
         "repository": {
             "pullRequest": {
+                "headRefOid": "current-head",
                 "reviewThreads": {
                     "nodes": [],
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
@@ -2100,15 +2101,9 @@ def test_fetch_state_includes_combined_actions_and_request_count() -> None:
     module = _load_module()
     with (
         patch.object(module, "list_paginated_with_count", return_value=([], 1)),
-        patch.object(
-            module,
-            "github_get",
-            side_effect=[
-                {"number": 153, "state": "open", "head": {"sha": "abc123"}},
-                {"number": 153, "state": "open", "head": {"sha": "abc123"}},
-            ],
-        ) as fetch_pr,
-        patch.object(module, "_fetch_review_threads", return_value=([], 1)),
+        patch.object(module, "github_get", return_value={
+            "number": 153, "state": "open", "head": {"sha": "abc123"},
+        }) as fetch_pr,
         patch.object(
             module,
             "fetch_workflow_runs",
@@ -2137,37 +2132,35 @@ def test_fetch_state_includes_combined_actions_and_request_count() -> None:
         cache=fetch_actions.call_args.kwargs["cache"],
     )
     assert state["actions"][0]["id"] == 7
-    assert request_count == 2 + 6 + 1 + 2
+    assert request_count == 1 + 4 + 1 + 1 + 2
     assert state["workflow_ids"] == {"CI": 101}
-    assert fetch_pr.call_count == 2
+    fetch_pr.assert_called_once()
 
 
-def test_fetch_state_uses_the_observed_pr_head_for_dynamic_ci() -> None:
+@pytest.mark.parametrize("token", ["token", None])
+def test_fetch_state_uses_the_observed_pr_head_for_dynamic_ci(token) -> None:
     module = _load_module()
+    order = []
+
+    def read_pr(*args, **kwargs):
+        order.append("pr")
+        return {"number": 153, "state": "open", "head": {"sha": "current-head"}}
+
+    def read_actions(*args, **kwargs):
+        order.append("actions")
+        return [], 1
+
     with (
         patch.object(module, "list_paginated_with_count", return_value=([], 1)),
-        patch.object(
-            module,
-            "github_get",
-            side_effect=[
-                {"number": 153, "state": "open", "head": {"sha": "current-head"}},
-                {"number": 153, "state": "open", "head": {"sha": "current-head"}},
-            ],
-        ),
-        patch.object(module, "_fetch_review_threads", return_value=([], 1)),
-        patch.object(module, "fetch_workflow_runs", return_value=([], 1)) as fetch_actions,
+        patch.object(module, "github_get", side_effect=read_pr),
+        patch.object(module, "fetch_workflow_runs", side_effect=read_actions) as fetch_actions,
     ):
-        module._fetch_state(
-            "avibe-bot/avibe",
-            153,
-            "token",
-            ci_branch="feature",
-            ci_workflows=["CI"],
-        )
+        module._fetch_state("avibe-bot/avibe", 153, token, ci_branch="feature", ci_workflows=["CI"])
 
+    assert order == (["actions", "pr"] if token else ["pr", "actions", "pr"])
     fetch_actions.assert_called_once_with(
         "avibe-bot/avibe",
-        "token",
+        token,
         branch="feature",
         head_sha="current-head",
         max_pages=3,
@@ -2177,10 +2170,12 @@ def test_fetch_state_uses_the_observed_pr_head_for_dynamic_ci() -> None:
 
 def test_fetch_state_rejects_dynamic_ci_when_pr_head_is_missing() -> None:
     module = _load_module()
+    page = module.github_graphql()
+    del page["repository"]["pullRequest"]["headRefOid"]
     with (
+        patch.object(module, "github_graphql", return_value=page),
         patch.object(module, "list_paginated_with_count", return_value=([], 1)),
         patch.object(module, "github_get", return_value={"number": 153, "state": "open"}),
-        patch.object(module, "_fetch_review_threads", return_value=([], 1)),
         patch.object(module, "fetch_workflow_runs") as fetch_actions,
         pytest.raises(
             RuntimeError,
@@ -2198,19 +2193,17 @@ def test_fetch_state_rejects_dynamic_ci_when_pr_head_is_missing() -> None:
     fetch_actions.assert_not_called()
 
 
-def test_fetch_state_discards_actions_when_pr_moves_during_fetch() -> None:
+@pytest.mark.parametrize("pinned", [True, False])
+def test_fetch_state_discards_actions_when_pr_moves_during_fetch(pinned) -> None:
     module = _load_module()
+    page = module.github_graphql()
+    page["repository"]["pullRequest"]["headRefOid"] = "abc123"
     with (
         patch.object(module, "list_paginated_with_count", return_value=([], 1)),
-        patch.object(module, "_fetch_review_threads", return_value=([], 1)),
-        patch.object(
-            module,
-            "github_get",
-            side_effect=[
-                {"number": 153, "state": "open", "head": {"sha": "abc123"}},
-                {"number": 153, "state": "open", "head": {"sha": "new-sha"}},
-            ],
-        ),
+        patch.object(module, "github_graphql", return_value=page),
+        patch.object(module, "github_get", return_value={
+            "number": 153, "state": "open", "head": {"sha": "new-sha"},
+        }),
         patch.object(
             module,
             "fetch_workflow_runs",
@@ -2221,7 +2214,7 @@ def test_fetch_state_discards_actions_when_pr_moves_during_fetch() -> None:
             "avibe-bot/avibe",
             153,
             "token",
-            ci_sha="abc123",
+            ci_sha="abc123" if pinned else None,
             ci_workflows=["CI"],
         )
 
@@ -2267,38 +2260,30 @@ def test_fetch_state_shares_one_cache_across_every_request() -> None:
 
 def test_fetch_state_paginates_review_threads_as_part_of_the_pr_snapshot() -> None:
     module = _load_module()
-    graphql_pages = iter(
-        [
-            {
-                "repository": {
-                    "pullRequest": {
-                        "reviewThreads": {
-                            "nodes": [{"id": "thread-1", "isResolved": False}],
-                            "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"},
-                        }
-                    }
-                }
-            },
-            {
-                "repository": {
-                    "pullRequest": {
-                        "reviewThreads": {
-                            "nodes": [{"id": "thread-2", "isResolved": True}],
-                            "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        }
-                    }
-                }
-            },
-        ]
-    )
+    first = _queue_page([_queue_event()], more=True, cursor="event-1")
+    first["repository"]["pullRequest"]["reviewThreads"] = {
+        "nodes": [{"id": "thread-1", "isResolved": False}],
+        "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"},
+    }
+    second = _queue_page([])
+    second["repository"]["pullRequest"]["reviewThreads"] = {
+        "nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "cursor-2"},
+    }
+    third = {"repository": {"pullRequest": {"reviewThreads": {
+        "nodes": [{"id": "thread-2", "isResolved": True}], "pageInfo": {"hasNextPage": False},
+    }}}}
     with (
         patch.object(module, "github_get", return_value={"number": 153, "state": "open"}),
         patch.object(module, "list_paginated_with_count", return_value=([], 1)),
-        patch.object(module, "github_graphql", side_effect=lambda *_args, **_kwargs: next(graphql_pages)),
-        patch.object(module, "_fetch_merge_queue_events", return_value=([], 1)),
+        patch.object(module, "github_graphql", side_effect=[first, second, third]) as graphql,
     ):
         state, request_count = module._fetch_state("avibe-bot/avibe", 153, "token")
 
+    variables = [call.args[1] for call in graphql.call_args_list]
+    assert [(v["threadCursor"], v["eventCursor"], v["events"]) for v in variables] == [
+        (None, None, True), ("cursor-1", "event-1", True), ("cursor-2", None, False),
+    ]
+    assert state["merge_queue_events"] == [_queue_event()]
     assert state["review_threads"] == [
         {"id": "thread-1", "isResolved": False},
         {"id": "thread-2", "isResolved": True},
@@ -4446,9 +4431,23 @@ def _queue_event(kind="AddedToMergeQueueEvent", event_id="queue-1", **fields):
 
 
 def _queue_page(nodes, *, more=False, cursor=None):
-    return {"repository": {"pullRequest": {"timelineItems": {
-        "nodes": nodes, "pageInfo": {"hasNextPage": more, "endCursor": cursor},
-    }}}}
+    return {"repository": {"pullRequest": {
+        "headRefOid": "current-head",
+        "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+        "timelineItems": {"nodes": nodes, "pageInfo": {"hasNextPage": more, "endCursor": cursor}},
+    }}}
+
+
+@pytest.mark.parametrize("connection", [
+    None, {"nodes": []}, {"nodes": [None], "pageInfo": {"hasNextPage": False}},
+    {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "loop"}},
+])
+def test_review_threads_reject_missing_malformed_or_looping_pages(connection):
+    module = _load_module()
+    page = _queue_page([])
+    page["repository"]["pullRequest"]["reviewThreads"] = connection
+    with patch.object(module, "github_graphql", side_effect=[page, page]), pytest.raises(RuntimeError):
+        module._fetch_pr_connections("avibe-bot/avibe", 153, "token")
 
 
 def test_fetch_state_paginates_merge_queue_timeline_and_preserves_evidence():
@@ -4459,16 +4458,17 @@ def test_fetch_state_paginates_merge_queue_timeline_and_preserves_evidence():
     with (
         patch.object(module, "github_get", return_value={"number": 153, "state": "open"}),
         patch.object(module, "list_paginated_with_count", return_value=([], 1)),
-        patch.object(module, "_fetch_review_threads", return_value=([], 1)),
         patch.object(module, "github_graphql", side_effect=[
             _queue_page([added, removed], more=True, cursor="page-2"),
             _queue_page([merged]),
         ]) as graphql,
     ):
         state, count = module._fetch_state("avibe-bot/avibe", 153, "token")
-    assert count == 8
+    assert count == 7
     assert state["merge_queue_events"] == [added, removed, merged]
-    assert [call.args[1]["endCursor"] for call in graphql.call_args_list] == [None, "page-2"]
+    assert [(c.args[1]["eventCursor"], c.args[1]["threads"]) for c in graphql.call_args_list] == [
+        (None, True), ("page-2", False),
+    ]
     query = graphql.call_args.args[0]
     for event_type in ("ADDED_TO_MERGE_QUEUE_EVENT", "REMOVED_FROM_MERGE_QUEUE_EVENT", "MERGED_EVENT"):
         assert event_type in query
@@ -4476,14 +4476,14 @@ def test_fetch_state_paginates_merge_queue_timeline_and_preserves_evidence():
 
 @pytest.mark.parametrize("page", [
     {}, _queue_page([None]),
-    {"repository": {"pullRequest": {"timelineItems": {"nodes": []}}}},
+    {"repository": {"pullRequest": {**_queue_page([])["repository"]["pullRequest"], "timelineItems": {"nodes": []}}}},
     _queue_page([], more=True),
     _queue_page([], more=True, cursor="same-page"),
 ])
 def test_merge_queue_timeline_rejects_incomplete_or_looping_pages(page):
     module = _load_module()
-    with patch.object(module, "github_graphql", return_value=page), pytest.raises(RuntimeError):
-        module._fetch_merge_queue_events("avibe-bot/avibe", 153, "token")
+    with patch.object(module, "github_graphql", side_effect=[page, page]), pytest.raises(RuntimeError):
+        module._fetch_pr_connections("avibe-bot/avibe", 153, "token")
 
 
 @pytest.mark.parametrize("coalesce", [False, True])
@@ -4582,7 +4582,7 @@ def test_fresh_seed_adopts_queue_history_and_missing_token_retains_it(tmp_path):
     payload = json.loads(path.read_text())
     assert "queue-1" in payload["snapshot"]["merge_queue_events"]
     with patch.object(module, "github_graphql", side_effect=AssertionError("no auth")):
-        assert module._fetch_merge_queue_events("avibe-bot/avibe", 153, None) == (None, 0)
+        assert module._fetch_pr_connections("avibe-bot/avibe", 153, None) == (None, [], None, 0)
     unavailable = {**state, "merge_queue_events": None}
     assert module._normalized_pr_snapshot(
         unavailable, committed_snapshot=payload["snapshot"],

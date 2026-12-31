@@ -531,10 +531,12 @@ async def emit_backend_failure(
     )
 
     backend_name = str(backend or "backend").strip() or "backend"
-    if backend_name == "codex" and getattr(controller, "shutdown_requested", False) is True:
+    from storage.message_deliveries import NATIVE_RESTART_BACKENDS
+
+    if backend_name in NATIVE_RESTART_BACKENDS and getattr(controller, "shutdown_requested", False) is True:
         # The gateway and native transport are shutting down. Neither can settle
         # an already accepted Turn on the strength of a teardown error.
-        owns_cut = getattr(getattr(controller, "session_turns", None), "preserve_codex_cut", None)
+        owns_cut = getattr(getattr(controller, "session_turns", None), "preserve_native_cut", None)
         if callable(owns_cut) and owns_cut((getattr(context, "platform_specific", None) or {}).get("turn_token")) is True:
             return False
     folder_timeout = isinstance(cause, FolderTimeout)

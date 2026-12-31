@@ -21,6 +21,7 @@ from tests.test_device_channel_service import candidate
 from tests.fixtures.device_legacy_upgrade import upgraded_home
 from tests.test_device_health_cleanup import pair_health_install, phone
 from tests.test_device_health_release_compat import run_phone, source as released_source
+from tests.test_device_legacy_attachment import registry_of_today
 from tests.fixtures.device_storage.released_health_days import dated_upload
 from vibe.authorization import AuthorizationContext
 
@@ -56,6 +57,7 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
     from tests.fixtures.registry_positions import parent_writer_context
     with parent_writer_context(monkeypatch, tmp_path / 'adoption', through_cut=True):
         ensure_sqlite_state()
+        registry_of_today()
         cfg = V2Config.load(); pair_health_install(cfg,monkeypatch)
         signed, viewer, did = phone(cfg,'test-iphone')
         _, wrong, _ = phone(cfg,'different-install')

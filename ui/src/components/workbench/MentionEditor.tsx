@@ -56,7 +56,7 @@ import {
 import { useTranslation } from 'react-i18next';
 
 import { filesFromClipboard } from '../../lib/clipboardFiles';
-import { isSoftKeyboardOpen, isTouchCapableDevice } from '../../lib/softKeyboard';
+import { isKeyboardCarried, isSoftKeyboardOpen, isTouchCapableDevice } from '../../lib/softKeyboard';
 import { cn } from '../../lib/utils';
 import { dedupeReferences, type MentionReference } from '../../lib/mentions';
 import type { BotAvatar as BotAvatarSpec } from '../../lib/bots';
@@ -112,6 +112,9 @@ export interface MentionEditorHandle {
   /** Append free text at the end (voice transcript) without disturbing chips,
    *  after ``separator`` (a space by default) when the editor is non-empty. */
   append: (text: string, separator?: string) => void;
+  /** Synchronously insert text carried across a new-topic hand-over at the end,
+   *  preserving newlines and leaving the caret behind it. */
+  insertCarriedText: (text: string) => void;
   /** Capture the serialized draft and logical selection before a toolbar click
    *  moves DOM focus away from the editor. */
   captureSelection: () => VoiceInsertionSnapshot;
@@ -175,6 +178,8 @@ export interface MentionEditorProps {
    *  hands it here instead of pasting as text. Unset → paste behaves as plain
    *  text (e.g. when the composer has no upload target). */
   onPasteFiles?: (files: File[]) => void;
+  /** Fires once when the editor is mounted and seeded so a carried keyboard can take over. */
+  onReady?: () => void;
 }
 
 // Per-trigger chip classes — styled in index.css to read like a Badge
@@ -545,10 +550,12 @@ function BootstrapPlugin({
   autoFocus,
   initialText,
   bridgeRef,
+  onReadyRef,
 }: {
   autoFocus: boolean;
   initialText?: string | null;
   bridgeRef: Ref<MentionEditorHandle>;
+  onReadyRef: React.RefObject<(() => void) | undefined>;
 }) {
   const [editor] = useLexicalComposerContext();
   const { insertMention: insertBeautifulMention } = useBeautifulMentions();
@@ -638,6 +645,13 @@ function BootstrapPlugin({
             const prefix = root.getTextContent().length > 0 ? separator : '';
             selection.insertText(`${prefix}${text}`);
           }),
+        insertCarriedText: (text: string) =>
+          editor.update(
+            () => {
+              $getRoot().selectEnd().insertRawText(text);
+            },
+            { discrete: true },
+          ),
         captureSelection: () => editor.getEditorState().read(() => {
           const { text } = serializeCurrentEditor();
           const snapshotAt = (start: number, end: number) => voiceInsertionSnapshot(
@@ -749,7 +763,8 @@ function BootstrapPlugin({
     seeded.current = true;
     const raw = initialText ?? '';
     if (!raw.trim()) {
-      if (autoFocus && !isTouchCapableDevice()) editor.focus();
+      if (autoFocus && !isTouchCapableDevice() && !isKeyboardCarried()) editor.focus();
+      onReadyRef.current?.();
       return;
     }
     editor.update(
@@ -766,7 +781,8 @@ function BootstrapPlugin({
       // Tagged so OnChange reports this as a seed, not a user edit.
       { tag: DRAFT_SEED_TAG },
     );
-    if (autoFocus && !isTouchCapableDevice()) editor.focus();
+    if (autoFocus && !isTouchCapableDevice() && !isKeyboardCarried()) editor.focus();
+    onReadyRef.current?.();
     // Only on mount.
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
   }, []);
@@ -1155,6 +1171,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
     onSearchAgents,
     onSearchSessions,
     onPasteFiles,
+    onReady,
   },
   ref,
 ) {
@@ -1168,6 +1185,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
   const onSearchAgentsRef = useLatestRef(onSearchAgents);
   const onSearchSessionsRef = useLatestRef(onSearchSessions);
   const onPasteFilesRef = useLatestRef(onPasteFiles);
+  const onReadyRef = useLatestRef(onReady);
 
   const handleChange = useCallback(
     (state: EditorState, _editor: unknown, tags: Set<string>) => {
@@ -1346,7 +1364,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
         <PasteFilesPlugin onPasteFiles={hasPasteFiles ? handlePasteFiles : undefined} />
         <MultilineInsertFixPlugin />
         <KeyboardPinnedPagePlugin />
-        <BootstrapPlugin autoFocus={autoFocus} initialText={initialText} bridgeRef={ref} />
+        <BootstrapPlugin autoFocus={autoFocus} initialText={initialText} bridgeRef={ref} onReadyRef={onReadyRef} />
         <MentionCaretFixPlugin />
       </LexicalComposer>
     </div>

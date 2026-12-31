@@ -4862,10 +4862,12 @@ def _who_not_found(exc: Exception, args) -> str | None:
 
 def cmd_who(args) -> int:
     from core.services.who import Roster, WhoNotFound, set_line
-    from vibe.who_output import cmd_who_friend, render
+    from vibe.who_output import cmd_who_friend, cmd_who_label, render
 
     if args.who_command in ('add', 'remove'):
         return cmd_who_friend(args)
+    if getattr(args, 'label', None) or getattr(args, 'unlabel', None):
+        return cmd_who_label(args)
     setting = args.who_command == 'set'
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
@@ -17833,12 +17835,14 @@ def build_parser(*, account_browser: bool = False):
     who = subparsers.add_parser(
         'who',
         help='What waits on you, what you dispatched, what you wait on',
-        usage='vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]',
+        usage='vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]\n       vibe who ADDRESS [--label WORD] [--unlabel WORD] [--json]',
         description='ADDRESS: one Bot (product) or one Session (sesr3l8q5w2n7); ADDRESS/NUMBER drops the number.',
         error_help_command='vibe who --help',
     )
     who.add_argument('--all', action='store_true', help='Without an address: also list Bots and Sessions live or active in the last 24 hours (at most 100); with a Bot: more matters and 24 hours of peers')
     who.add_argument('--q', metavar='WORDS', help='Search visible Bots and Sessions active in the last 24 hours matching any of the words')
+    who.add_argument('--label', metavar='WORD', action='append', help="Give a Bot (product) or a contact (qa@harbor) one of your user's labels, or a new one of at most 16 characters; may be repeated. Your user and the Bots here see it, the other side does not.")
+    who.add_argument('--unlabel', metavar='WORD', action='append', help='Take a label off again; may be repeated')
     lookup = who.add_mutually_exclusive_group()
     lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
     lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
@@ -17876,6 +17880,8 @@ def build_parser(*, account_browser: bool = False):
     who_read.add_argument('address', nargs='?', metavar='ADDRESS', help='Show one Bot (handle) or Session (id)')
     who_read.add_argument('--all', action='store_true')
     who_read.add_argument('--q', metavar='WORDS')
+    who_read.add_argument('--label', metavar='WORD', action='append')
+    who_read.add_argument('--unlabel', metavar='WORD', action='append')
     who_read_lookup = who_read.add_mutually_exclusive_group()
     who_read_lookup.add_argument('--bot', metavar='HANDLE')
     who_read_lookup.add_argument('--session-id', metavar='ID')
@@ -17894,7 +17900,7 @@ def build_parser(*, account_browser: bool = False):
             if skip_next:
                 skip_next = False
                 continue
-            if tok in {'--bot', '--session-id', '--q'}:
+            if tok in {'--bot', '--session-id', '--q', '--label', '--unlabel'}:
                 skip_next = True
                 continue
             if tok.startswith('-'):
@@ -19716,6 +19722,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "cancel"): "member",
     ("who",): "viewer",
     ("who", "set"): "member",
+    ("who", "label"): "member",  # A Bot's, as its name. Of a contact, `request_friends` asks who may change his name and note.
     ("who", "add"): "owner",
     ("who", "remove"): "owner",
     ("harness", "status"): "member",
@@ -19932,6 +19939,12 @@ def _mail_operation(args, invocation: _ServiceInvocation):
     )
 
 
+def _who_label_operation(args, invocation: _ServiceInvocation):
+    from core.handlers.who_labels import label
+
+    return label(invocation.stores.session_engine, args.address, args.give, args.take)
+
+
 def _room_operation(args, invocation: _ServiceInvocation):
     if args.room_command == "react":
         from core.handlers.room_reactions import room_reaction
@@ -19987,6 +20000,7 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "letter.send": _mail_operation,
     "letter.retract": _mail_operation,
     "mail.propose": _mail_operation,
+    "who.label": _who_label_operation,
     "mail.log": _mail_operation,
     "mail.purge": _mail_operation,
     "room.rewrite": _room_operation,

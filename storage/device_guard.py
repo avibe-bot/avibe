@@ -54,7 +54,7 @@ def holds(conn, session_id: str) -> bool:
     """Whether this session may be used as far as the switch goes: it is off, or the device is confirmed.
 
     Every request asks this. By the session alone: with the standing beside it SQLite walks all confirmed devices instead."""
-    return not is_on(conn) or KNOWN in conn.scalars(select(known.c.standing).where(known.c.session_id == session_id))
+    return not is_on(conn) or KNOWN in conn.scalars(select(known.c.standing).where(known.c.session_id == session_id)).all()
 
 
 def reaches():
