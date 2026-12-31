@@ -212,6 +212,24 @@ async def test_a_command_that_cannot_start_has_a_defined_result(tmp_path, make_c
     }[failure]
     assert (result.is_error, result_text(result)) == (True, expected)
     assert not (tmp_path / "ran").exists()
+    assert result.details["never_ran"] is True  # What it was to say to somebody has reached nobody.
+
+
+@pytest.mark.parametrize("command, speaks, told", [("vibe send main/1 <<'M'\nHi\nM", True, True), ("vibe send main/1 <<'M'\nHi\nM", False, False), ("ls", True, False)])
+async def test_who_wanted_to_speak_is_told_what_becomes_of_the_words(tmp_path, make_ctx, command, speaks, told):
+    """Else it tries for ever: GPT-6.3 wrote the same greeting 28 times (2026-12-31)."""
+    ctx = make_ctx(cwd=str(tmp_path / "gone"))
+    ctx = replace(ctx, env={**ctx.env, **({"AVIBE_SPEECH_CALL": "call"} if speaks else {})})
+    result = await BashTool(_host(tmp_path)).execute({"command": command}, ctx)
+    assert [block.text for block in result.content][1:] == (["If it was to answer the user, end your Turn: they are shown what your last `vibe send` was to say."] if told else [])
+
+
+async def test_a_powershell_that_policy_holds_back_ran_nothing(tmp_path, make_ctx):
+    """Its message comes in lines as wide as the console. A command that fails by itself did run."""
+    said = "Bootstrap : The powershell tool cannot\nrun here: this PowerShell is in\nConstrainedLanguage mode. Nothing was run."
+    for words, never_ran in ((said, True), ("The powershell tool is fine", None)):
+        result = await BashTool(_host(tmp_path / str(never_ran))).execute({"command": f"printf '%s' '{words}'; exit 1"}, make_ctx(tool_call_id=f"toolu_{never_ran}"))
+        assert result.is_error and result.details.get("never_ran") is never_ran
 
 
 async def test_stdin_is_closed(tmp_path, make_ctx):

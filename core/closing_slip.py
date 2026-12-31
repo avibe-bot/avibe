@@ -18,6 +18,7 @@ from functools import cache
 import json
 import logging
 import re
+import shlex
 from typing import Any, Iterable, Mapping
 
 from sqlalchemy import text as sql
@@ -818,7 +819,7 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
         return None
     again, first, place, origin = _before_and_after_the_line(conn, session_id, turn_id, said, slip=now.get("slip") is True)
     if again == "" or not (first or again) or not first and origin == turn_id and not _SENDS.fullmatch(again):
-        return None
+        return _never_ran(conn, session_id, turn_id, place) if origin == turn_id else None
     if origin == turn_id:
         gone, heard = lost(conn, turn_id, len(first))
         about = [turn_id]
@@ -836,6 +837,61 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     address, number, app = _among_fewest(conn, session_id, turns, heard)
     words = _in_its_command(first, address) or _in_its_command(again or "", address)
     return Unsaid(words, address, number, app, place=place) if words else None
+
+
+#: What one command of a shell says, and to whom: a here-document, or what a PowerShell pipes. In quotes, so that nothing in it is a variable.
+_SAYS = re.compile(r"""vibe\ send\ (?P<to>[^\n|;&<>]*?)<<'(?P<end>\w+)'[ \t]*\r?\n(?P<words>.*?)\n(?P=end)(?=\s|$)
+    | @'[ \t]*\r?\n(?P<piped>.*?)\r?\n'@[ \t]*\|[ \t]*vibe\ send\ (?P<heard>[^\n|;&<>]*)""", re.DOTALL | re.VERBOSE)
+
+
+def _never_ran(conn: Connection, session_id: str, turn_id: str, place: int | None) -> Unsaid | None:
+    """All of speaking hangs on one command. On a machine where none can start (a broken installation, a folder that is gone) a careful
+    model writes nothing beside its slip, for nobody reads it: he was left without a word, 3 times of 3 (Opus 5.6, 2026-12-31). So he
+    is shown what the last of its commands to this room would have said, once the line has come. Not where one of them ran: what
+    Avibe has refused was heard, and its reason too. A command nobody can read counts as one that ran."""
+    from core.agent_core.messages import message_from_dict
+    from storage.message_revisions import work_of
+
+    if place is None:
+        return None
+    dead = set(conn.execute(sql(  # By the Turn: most have none, and that is one short look.
+        "SELECT json_extract(content_json, '$.message.tool_call_id') FROM agent_events WHERE turn_id = :turn AND +session_id = :sid "
+        "AND +event_type = 'tool_result' AND json_extract(content_json, '$.details.never_ran')"), {"turn": turn_id, "sid": session_id}).scalars())
+    if not dead:
+        return None
+    gone, heard = lost(conn, turn_id, 0)
+    if not gone:
+        return None
+    address, number, app = _among_fewest(conn, session_id, {turn: None for turn in work_of(conn, turn_id)}, heard)
+    words = ""
+    for row in conn.execute(sql(
+            f"SELECT content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND +session_id = :sid AND +author = 'agent' "
+            "AND context_seq IS NOT NULL AND instr(content_json, 'vibe send') ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars().all():
+        for call in message_from_dict(json.loads(row)["model"]["message"]).tool_calls:
+            command = str(call.arguments.get("command") or "")
+            said = [(found["to"] or found["heard"] or "", found["words"] or found["piped"] or "") for found in _SAYS.finditer(command)]
+            if call.id not in dead:
+                if any(_is_told(to, address) for to, _ in said) or command.count("vibe send ") > len(said):
+                    return None
+                continue
+            words = next((says for to, says in reversed(said) if _is_told(to, address) and strip_silent_blocks(says).strip()), words)
+    return Unsaid(words, address, number, app, place=place) if words else None
+
+
+def _is_told(arguments: str, address: str) -> bool:
+    """Whether a command with these arguments says something new in this room."""
+    try:
+        given = iter(shlex.split(arguments))
+    except ValueError:
+        return False
+    for one in given:
+        if one in ("--react", "--edit", "--withdraw", "--done"):
+            return False
+        if one in ("--todo", "--when"):
+            next(given, None)
+        elif not one.startswith("-"):
+            return address in (one, one.rpartition("/")[0])
+    return False
 
 
 def _in_its_command(words: str, address: str) -> str:
