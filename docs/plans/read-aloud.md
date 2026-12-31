@@ -37,7 +37,7 @@ same events on to the page as they come: `audio` with a number and the sound, th
 whole answers as ever. A failure before the first sound is an ordinary refusal and may be tried again; one after it was paid
 for, so only another tap asks for it. What has come is still heard, then the corner says that it failed.
 
-The voice's maker stalls now and then in the middle of a piece (2 of 140 calls in the evening of 2026-12-31, for up to
+The voice's maker stalls now and then in the middle of a piece (2 of 152 calls in the evening of 2026-12-31, for up to
 9 s). The player goes on by itself; after half a second of silence the sign shows the waiting it is.
 
 Where the browser cannot (Apple's Lockdown Mode), the sound is WAV, or the player refuses before anything has sounded, the page
