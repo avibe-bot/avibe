@@ -12,8 +12,6 @@ import binascii
 import json
 from typing import Any, AsyncIterator
 
-from aiohttp.http_exceptions import LineTooLong
-
 CONTENT_TYPE = "text/event-stream"
 MEDIA_TYPE = f"{CONTENT_TYPE}; profile=avibe-speech-v1"
 #: The most sound one event may hold. avibe.bot sends at most 2,880 bytes.
@@ -30,6 +28,9 @@ def sound(seq: int, mp3: bytes) -> bytes:
 
 async def sounds(lines: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
     """The MP3 out of the lines of a stream, as it comes. Anything but a whole stream that says ``done`` is a ``ValueError``."""
+    # Not at the top: the page's server imports this file and starts without aiohttp.
+    from aiohttp.http_exceptions import LineTooLong
+
     name, seq, total = b"", 0, 0
     try:
         async for line in lines:
