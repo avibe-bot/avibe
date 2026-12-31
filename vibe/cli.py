@@ -19695,7 +19695,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "list"): "member",
     ("runs", "show"): "member",
     ("runs", "cancel"): "member",
-    ("who",): "viewer",
+    # Goals and last words of every Session, whatever its Project, and of the partners: not a Viewer's to read.
+    ("who",): "member",
     ("who", "set"): "member",
     ("who", "add"): "owner",
     ("who", "remove"): "owner",
