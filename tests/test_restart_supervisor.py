@@ -822,7 +822,7 @@ def test_restart_job_prepares_show_runtime_after_service_start(monkeypatch, tmp_
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: None)
 
     def fake_run(command, **kwargs):
-        calls.append(("run", command))
+        calls.append(("run", command, kwargs.get("env", {}).get("VIBE_RUNTIME_PREPARE_AUTOMATIC")))
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(restart_supervisor.subprocess, "run", fake_run)
@@ -842,7 +842,7 @@ def test_restart_job_prepares_show_runtime_after_service_start(monkeypatch, tmp_
     assert calls == [
         "stop_runtime",
         "start_runtime",
-        ("run", ["/bin/vibe", "runtime", "prepare", "--strict"]),
+        ("run", ["/bin/vibe", "runtime", "prepare", "--strict"], "1"),
     ]
     assert runtime.read_json(runtime.get_restart_status_path())["state"] == "succeeded"
 

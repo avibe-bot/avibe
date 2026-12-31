@@ -11285,18 +11285,11 @@ def _managed_dependencies_doctor_items(*, language: str = "en", deep: bool = Fal
                 )
             continue
 
-        required = bool(dependency.get("required"))
-        severity = "fail" if required else "warn"
-        if dependency_id == "node":
-            _add_doctor_item(
-                items,
-                severity,
-                i18n_t("doctor.item.nodeNotReady", language, label=label),
-                i18n_t("doctor.action.nodeNotReady", language),
-                code="dependencies.node.not_ready",
-            )
+        if status == "not_required":
             continue
 
+        required = bool(dependency.get("required"))
+        severity = "fail" if required else "warn"
         dependency_reason = str(dependency.get("reason") or "")
         if status == "unsupported" or dependency_reason.endswith("_platform_unsupported"):
             _add_doctor_item(
@@ -11306,6 +11299,16 @@ def _managed_dependencies_doctor_items(*, language: str = "en", deep: bool = Fal
                 i18n_t("doctor.action.dependencyPlatformUnsupported", language),
                 code=f"dependencies.{dependency_id}.platform_unsupported",
                 dependency_status=None,
+            )
+            continue
+
+        if dependency_id == "node":
+            _add_doctor_item(
+                items,
+                severity,
+                i18n_t("doctor.item.nodeNotReady", language, label=label),
+                i18n_t("doctor.action.nodeNotReady", language),
+                code="dependencies.node.not_ready",
             )
             continue
 
@@ -11531,6 +11534,7 @@ def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> l
 
     node_available = bool(status.get("node_available"))
     node_supported = status.get("node_supported") is not False
+    node_ready_or_managed = (node_available and node_supported) or bool(status.get("node_managed_available"))
 
     manifest = status.get("manifest") if isinstance(status.get("manifest"), dict) else None
     archive = status.get("archive") if isinstance(status.get("archive"), dict) else None
@@ -11626,7 +11630,7 @@ def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> l
         )
         return items
 
-    show_runtime_repairable = provider_repairable and node_available and node_supported and archive_scheme_supported
+    show_runtime_repairable = provider_repairable and node_ready_or_managed and archive_scheme_supported
     show_runtime_retry_action = (
         i18n_t("doctor.action.showRuntimeRepair", language)
         if show_runtime_repairable
@@ -15967,7 +15971,15 @@ def _print_runtime_status(payload: dict) -> None:
     print("Show Runtime:")
     print(f"  Provider: {payload.get('provider')}")
     print(f"  Platform: {payload.get('platform')}")
-    print(f"  Node: {'available' if payload.get('node_available') else 'missing'}")
+    node_usable = bool(payload.get("node_available")) and payload.get("node_supported") is not False
+    node_label = (
+        "available"
+        if node_usable
+        else "managed"
+        if payload.get("node_managed_available")
+        else "missing"
+    )
+    print(f"  Node: {node_label}")
     manifest = payload.get("manifest") or {}
     if manifest:
         print(f"  Manifest runtime: {manifest.get('runtime_version')}")
@@ -16010,9 +16022,17 @@ def cmd_runtime(args) -> int:
             _print_runtime_status(payload)
         return 0
     if command == "prepare":
+        from core.show_runtime import deferred_show_preparation
+        from vibe.upgrade import is_automatic_runtime_prepare
+
         offline = True if getattr(args, "offline", False) else None
-        payload = manager.prepare(force=getattr(args, "force", False), offline=offline)
         force = bool(getattr(args, "force", False))
+        deferred = (
+            deferred_show_preparation(manager.status(offline=True))
+            if not force and is_automatic_runtime_prepare()
+            else None
+        )
+        payload = deferred if deferred is not None else manager.prepare(force=force, offline=offline)
         askill = _ensure_askill_during_prepare(offline=bool(offline), force=force)
         tmux = _ensure_tmux_during_prepare(offline=bool(offline), force=force)
         git = _ensure_git_during_prepare(offline=offline, force=force)
@@ -16036,7 +16056,9 @@ def cmd_runtime(args) -> int:
         if getattr(args, "json", False):
             _print_cli_payload("runtime_prepare", **payload)
         else:
-            if runtime_prepared:
+            if payload.get("deferred"):
+                pass
+            elif runtime_prepared:
                 print(i18n_t("runtime.prepare.prepared"))
                 status = payload.get("status") or {}
                 status_install = _show_runtime_install(status)
@@ -16208,7 +16230,11 @@ def cmd_runtime(args) -> int:
 
 
 def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
-    from vibe.upgrade import get_safe_cwd, should_skip_show_runtime_prepare
+    from vibe.upgrade import (
+        RUNTIME_PREPARE_AUTOMATIC_ENV,
+        get_safe_cwd,
+        should_skip_show_runtime_prepare,
+    )
 
     if should_skip_show_runtime_prepare():
         print("\033[33mSkipping Show Runtime preparation because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
@@ -16218,12 +16244,15 @@ def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
         print("\033[33mShow Runtime was not prepared because the vibe executable was not found.\033[0m")
         return
     safe_cwd = get_safe_cwd()
+    env = os.environ.copy()
+    env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
     try:
         result = subprocess.run(
             [executable, "runtime", "prepare", "--strict"],
             capture_output=True,
             text=True,
             cwd=safe_cwd,
+            env=env,
             # 600s (not 300s): prepare now refreshes both the Show Runtime AND
             # askill, so budget for two installers nested in this one call.
             timeout=600,

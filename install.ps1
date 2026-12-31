@@ -21,7 +21,6 @@ $ErrorActionPreference = "Stop"
 # Configuration
 $REPO = "avibe-bot/avibe"
 $PACKAGE_NAME = "avibe-os"
-$NODE_MINIMUM_REQUIREMENT = "20.19+ or 22.12+"
 # uv 0.10.8 and later fetch managed Python from Astral's CDN and fall back to
 # GitHub; earlier uv fetches it from GitHub only. Get-UvPythonInstallMirror
 # gives earlier uv the CDN for the install step unless the user chose a source.
@@ -203,82 +202,6 @@ function Invoke-WebScriptWithRetry {
             Write-Warning "Dependency request failed (attempt $attempt/3); retrying in $delay second(s)."
             Start-Sleep -Seconds $delay
         }
-    }
-}
-
-function Test-Node {
-    if (-not (Test-Command "node")) {
-        return $false
-    }
-    try {
-        $version = (& node --version).Trim().TrimStart("v")
-        $parts = $version.Split(".")
-        $major = [int]$parts[0]
-        $minor = [int]$parts[1]
-        if ($major -eq 20) {
-            return $minor -ge 19
-        }
-        if ($major -gt 22) {
-            return $true
-        }
-        if ($major -eq 22) {
-            return $minor -ge 12
-        }
-        return $false
-    } catch {
-        return $false
-    }
-}
-
-function Install-Node {
-    if ($env:VIBE_INSTALL_SKIP_NODE -eq "1") {
-        Write-Warning "Skipping Node.js installation because VIBE_INSTALL_SKIP_NODE=1"
-        return
-    }
-
-    if (Test-Node) {
-        Write-Success "Node.js is already installed"
-        return
-    }
-
-    Write-Info "Installing Node.js $NODE_MINIMUM_REQUIREMENT for Show Pages runtime..."
-    if (Test-Command "winget") {
-        $result = Invoke-NativeCommand -FilePath "winget" -Arguments @(
-            "install",
-            "OpenJS.NodeJS.LTS",
-            "--accept-source-agreements",
-            "--accept-package-agreements",
-            "--silent"
-        )
-        if (-not $result.Success) {
-            $message = "Failed to install Node.js with winget"
-            if ($result.Output) {
-                $message += ":`n$($result.Output)"
-            }
-            throw $message
-        }
-
-        $persistedPath = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-        $env:Path = $env:Path + ";" + $persistedPath
-        if (Test-Node) {
-            Write-Success "Node.js installed successfully"
-            return
-        }
-    }
-
-    throw "Node.js $NODE_MINIMUM_REQUIREMENT is required for Show Pages runtime. Please install Node.js LTS from https://nodejs.org/ if needed."
-}
-
-function Install-NodeOptional {
-    try {
-        Install-Node
-    } catch {
-        $message = ($_ | Out-String).Trim()
-        if ($message) {
-            Write-Warning $message
-        }
-        Write-Warning "Node.js $NODE_MINIMUM_REQUIREMENT is not available, so managed Show Pages may install/start later when first used."
-        Write-Warning "Continuing with Avibe installation; install Node.js manually if Show Pages runtime reports it missing."
     }
 }
 
@@ -1066,10 +989,20 @@ function Prepare-ShowRuntime {
         return
     }
 
-    Write-Info "Preparing Show Runtime for this platform..."
-    $result = Invoke-NativeCommand -FilePath $stableLauncher -Arguments @("runtime", "prepare", "--strict")
+    Write-Info "Preparing runtime dependencies for this platform..."
+    $previousAutomaticPrepare = $env:VIBE_RUNTIME_PREPARE_AUTOMATIC
+    $env:VIBE_RUNTIME_PREPARE_AUTOMATIC = "1"
+    try {
+        $result = Invoke-NativeCommand -FilePath $stableLauncher -Arguments @("runtime", "prepare", "--strict")
+    } finally {
+        if ($null -eq $previousAutomaticPrepare) {
+            Remove-Item Env:VIBE_RUNTIME_PREPARE_AUTOMATIC -ErrorAction SilentlyContinue
+        } else {
+            $env:VIBE_RUNTIME_PREPARE_AUTOMATIC = $previousAutomaticPrepare
+        }
+    }
     if ($result.Success) {
-        Write-Success "Show Runtime is ready"
+        Write-Success "Runtime dependencies are ready"
         return
     }
 
@@ -1077,7 +1010,7 @@ function Prepare-ShowRuntime {
     if ($result.Output) {
         Write-Warning $result.Output
     }
-    Write-Warning "Run 'vibe runtime prepare' after fixing Node.js or network access"
+    Write-Warning "Run 'vibe runtime prepare' after checking network access"
 }
 
 function Write-NextSteps {
@@ -1927,17 +1860,15 @@ function Main {
     # Install uv (which manages Python automatically)
     Install-Uv
 
-    # Node.js only powers the optional managed Show Page runtime. Never let it
-    # block installation of the main avibe CLI/service.
-    Install-NodeOptional
     # Install avibe-os
     Install-Vibe
     
     # Verify
     Test-Installation
 
-    # Pre-download the current platform Show Runtime when possible. This is
-    # intentionally warning-only so Node/network issues never break avibe.
+    # Prepare runtime dependencies for this platform (Show Runtime defers until
+    # first use when no usable Node.js is installed). Warning-only so network
+    # issues never break avibe.
     Prepare-ShowRuntime
     
     # Done
