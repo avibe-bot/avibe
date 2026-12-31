@@ -3236,6 +3236,7 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.reports.filter { $0 == .usable(generation: "boot:1") }.count, 1)
         // Still neither yes nor no: the held path is closed unused and the page is left alone.
         // No second load, no going round.
+        try await eventually("the public name is asked on the return") { memory.asked.count == 3 }
         memory.asked[2].resolve(.alive)
         try await eventually("the held path is closed") { harness.log.count(of: "connection.close") == 2 }
         XCTAssertEqual(memory.events.filter { $0 == "reload" }.count, 1)
