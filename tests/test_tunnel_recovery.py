@@ -281,6 +281,175 @@ def test_ra_tq_042_recovered_original(monkeypatch, tmp_path, caplog, case):
         assert '127.0.0.1' not in caplog.text and state['tunnel_token_sha256'] not in caplog.text
 
 
+class _RetirementSignalFault:
+    """Delegate OS operations except TERM/KILL for the one recorded child."""
+
+    def __init__(self, loser, before_refusal=lambda: None):
+        self.loser = loser
+        self.before_refusal = before_refusal
+        self.refuse = True
+        self.calls = []
+
+    def __getattr__(self, key):
+        return getattr(os, key)
+
+    def kill(self, pid, signum):
+        import signal
+
+        if signum == 0:
+            return os.kill(pid, signum)
+        self.calls.append((pid, int(signum)))
+        assert pid == self.loser and signum in (signal.SIGTERM, signal.SIGKILL), 'unexpected signal target'
+        if self.refuse:
+            self.before_refusal()
+            raise PermissionError('fixture: refusing the retirement signal')
+        return os.kill(pid, signum)
+
+
+def _finish_retirement_after_restart():
+    """Fresh Python: read the actual PID files, run actual status and monitor cleanup."""
+    import signal
+
+    winner = remote_access._read_pid()
+    drain = remote_access._state_connector('draining')
+    loser = drain['pid']
+    birth = runtime.process_create_time(loser)
+    assert birth is not None
+    assert remote_access._cloudflared_pid_state(winner) == 'dead'
+    assert remote_access._cloudflared_pid_state(loser) == 'cloudflared'
+    fault = _RetirementSignalFault(loser)
+    runtime.os = fault
+    config = V2Config.load()
+
+    def blocked():
+        assert remote_access._state_connector('draining') == drain, 'status erased the real tracked drain'
+        assert remote_access._cloudflared_pid_state(loser) == 'cloudflared'
+        assert runtime.process_create_time(loser) == birth
+        with remote_access._RECOVERY_LOCK:
+            assert remote_access._connector_lane_reserved_locked(), 'a tracked drain failed to reserve the lane'
+        assert not remote_access._connector_can_start_in_monitor(config)
+
+    blocked()
+    status = remote_access.status(config)
+    assert status['running'] is False and status['pid_state'] == 'dead'
+    assert status['connector_presence'] == 'running'
+    assert remote_access._read_pid() is None, 'status did not acquire the cleanup lock'
+    blocked()
+    remote_access._reconcile_connector_lifecycle()
+    assert fault.calls == [(loser, signal.SIGTERM)]
+    blocked()
+    schedule = remote_access._ConnectorRestartSchedule()
+    assert remote_access.connector_requested()
+    assert not remote_access._restart_exited_connector(config, schedule, 1000)
+    assert not remote_access._restart_exited_connector(config, schedule, 1100)
+    assert schedule.due_at is None and schedule.attempts == 0
+    assert fault.calls == [(loser, signal.SIGTERM)]
+    fault.refuse = False
+    remote_access._reconcile_connector_lifecycle()
+    assert fault.calls == [(loser, signal.SIGTERM)] * 2
+    assert not runtime.pid_alive(loser) and remote_access._state_connector('draining') is None
+    with remote_access._RECOVERY_LOCK:
+        assert not remote_access._connector_lane_reserved_locked()
+    assert remote_access._connector_can_start_in_monitor(config)
+    assert not remote_access._restart_exited_connector(config, schedule, 1200)
+    assert schedule.due_at == 1200 + schedule.delay_seconds
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process identity and signals')
+@pytest.mark.parametrize('keep_original', [False, True], ids=['ordinary', 'keep_original'])
+@pytest.mark.parametrize('early_exit', [False, True], ids=['winner_exits_after', 'winner_exits_before'])
+def test_retirement_signal_refusal_survives_status_and_restart(monkeypatch, tmp_path, keep_original, early_exit):
+    import shutil
+    import signal
+    from urllib.parse import urlsplit
+
+    from core.process_isolation import PROCESS_HOME_ENV
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    monkeypatch.setattr(runtime, 'get_working_dir', lambda: tmp_path)
+    binary = tmp_path / 'cloudflared'
+    binary.symlink_to(sys.executable)
+    shutil.copyfile(Path(__file__).with_name('fixtures') / 'renewal_connector.py', tmp_path / 'tunnel')
+    (tmp_path / 'default.rtt').write_text('210')
+    config = _config()
+    cloud = config.remote_access.vibe_cloud
+    cloud.tunnel_token = 'fixture-token'
+    cloud.cloudflared_path = str(binary)
+    cloud.transport_protocol = 'quic'
+    config.save()
+    url = remote_access._allocate_metrics_url()
+    (tmp_path / f'{urlsplit(url).port}.rtt').write_text('70' if keep_original else '210')
+    original = remote_access._spawn_connector(config, 'quic', remote_access._connector_command(str(binary), url))
+    remote_access._write_state(original, config, str(binary), url, 'quic')
+    remote_access._connector_requested_path().touch()
+    assert remote_access._wait_candidate_ready(original, url)
+    assert psutil.Process(original).environ()[PROCESS_HOME_ENV] == str(tmp_path.resolve())
+
+    # Advance only the optimizer's sampling clock; processes, I/O and locks are real.
+    class SamplingClock:
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            time.sleep(.03)
+            self.now += seconds
+
+        def __getattr__(self, key):
+            return getattr(time, key)
+
+    def exit_winner():
+        winner = remote_access._read_pid()
+        assert winner and winner != fault.loser
+        winner_process = psutil.Process(winner)
+        winner_process.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        while runtime.pid_alive(winner):
+            assert time.monotonic() < deadline, 'test winner did not exit'
+            time.sleep(.02)
+
+    fault = _RetirementSignalFault(original, exit_winner if early_exit else lambda: None)
+    # The candidate PID is allocated by the actual spawn; verify which process
+    # the optimizer chose to retire before injecting a signal failure.
+    real_spawn = remote_access._spawn_connector
+
+    def observe_spawn(*args, **kwargs):
+        pid = real_spawn(*args, **kwargs)
+        if keep_original:
+            fault.loser = pid
+        return pid
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote_access, 'time', SamplingClock())
+        patch.setattr(remote_access, '_spawn_connector', observe_spawn)
+        patch.setattr(runtime, 'os', fault)
+        remote_access._run_route_optimization(config, 'availability',
+                                             {**_quality(70), 'ha_connections': 0, 'protocol': 'quic'})
+    drain = remote_access._state_connector('draining')
+    winner = remote_access._read_pid()
+    assert drain and drain['pid'] == fault.loser and winner != fault.loser
+    assert (winner == original) is keep_original
+    assert remote_access._recovery_payload()['last_result'] == ('failed' if keep_original else 'improved')
+    assert fault.calls == [(fault.loser, signal.SIGTERM)]
+    assert remote_access._cloudflared_pid_state(fault.loser) == 'cloudflared'
+    assert not remote_access._candidate_pid_path().exists()
+    with remote_access._RECOVERY_LOCK:
+        assert remote_access._connector_lane_reserved_locked(), 'a tracked drain failed to reserve the lane'
+    if not early_exit:
+        exit_winner()
+    assert remote_access._read_pid() == winner
+    assert remote_access._cloudflared_pid_state(winner) == 'dead'
+    result = subprocess.run([sys.executable, '-c',
+                            'from tests.test_tunnel_recovery import _finish_retirement_after_restart as check; check()'],
+                            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert remote_access._state_connector('draining') is None
+    assert not runtime.pid_alive(fault.loser)
+    assert set(map(int, (tmp_path / 'connector-starts').read_text().split())) == {winner, fault.loser}
+    assert remote_access._connector_can_start_in_monitor(config)
+
+
 def test_optimizer_renewal_busy_cannot_clear_another_candidate(monkeypatch, tmp_path):
     config, _, _, _ = _setup_recovery(monkeypatch, tmp_path, _quality(200))
     candidate = {'pid': 333, 'metrics_url': 'http://127.0.0.1:29003'}
