@@ -200,13 +200,18 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
   const quiet = useRef<number | null>(null);
   // The flow belongs to the generation it started in: a changed account or document generation
   // ends it (native has fenced it already), without a state update from an effect.
-  const [flow, setFlow] = useState<{ generation: number; step: BindStep | null }>({ generation, step: null });
+  const [flow, setFlow] = useState<{ generation: number; step: BindStep | null; elsewhere: boolean }>({ generation, step: null, elsewhere: false });
   const step = flow.generation === generation ? flow.step : null;
-  const setStep = useCallback((next: BindStep | null | ((current: BindStep | null) => BindStep | null)) => {
+  const elsewhere = flow.generation === generation && flow.elsewhere;
+  const setStep = useCallback((next: BindStep | null | ((current: BindStep | null) => BindStep | null), nextElsewhere?: boolean) => {
     setFlow((current) => {
       const at = latest.current?.generation ?? 0;
-      const previous = current.generation === at ? current.step : null;
-      return { generation: at, step: typeof next === 'function' ? next(previous) : next };
+      const same = current.generation === at;
+      const previous = same ? current.step : null;
+      const resolved = typeof next === 'function' ? next(previous) : next;
+      const keepElsewhere = nextElsewhere !== undefined ? nextElsewhere
+        : resolved && (resolved.kind === 'name' || resolved.kind === 'limit') ? (same && current.elsewhere) : false;
+      return { generation: at, step: resolved, elsewhere: keepElsewhere };
     });
   }, []);
   const [review, setReview] = useState<{ account: string; computer: string }>({ account: '', computer: '' });
@@ -214,6 +219,9 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
   // action cannot leave the page disabled, whether or not its finalizer still runs.
   const [busyAt, setBusyAt] = useState<number | null>(null);
   const busy = busyAt === generation;
+  const busyRef = useRef<number | null>(null);
+  const busyTicket = useRef(0);
+  const timer = useRef<number | null>(null);
   const nameRef = useRef('');
   const heldRef = useRef<Set<string>>(new Set());
   // A reply for a document, account or flow that is gone is dropped, never drawn.
@@ -227,6 +235,9 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
 
   const reset = useCallback(() => {
     epoch.current += 1;
+    busyTicket.current += 1;
+    busyRef.current = null;
+    if (timer.current !== null) { window.clearTimeout(timer.current); timer.current = null; }
     if (saving.current?.timer) window.clearTimeout(saving.current.timer);
     saving.current = null;
     handles.current = { ...NO_HANDLES };
@@ -342,7 +353,7 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
             : null;
         if (ask) {
           nameRef.current = ask;
-          setStep({ kind: 'name', name: ask, check: 'checking', held: eligible });
+          setStep({ kind: 'name', name: ask, check: 'checking', held: eligible }, screen.elsewhere === true);
           const reply = await call('desktop_claim_review', { type: 'check', revision, prefix: ask });
           if (!reply) return;
           if (!reply.ok) { setStep(problemFor(reply.code)); return; }
@@ -352,7 +363,7 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
         }
         const name = after === 'read' ? (selected ?? prefilled ?? '') : nameRef.current;
         nameRef.current = name;
-        if (selected !== null && selected !== name) { setStep({ kind: 'name', name, check: 'invalid', held: eligible }); return; }
+        if (selected !== null && selected !== name) { setStep({ kind: 'name', name, check: 'invalid', held: eligible }, screen.elsewhere === true); return; }
         const check = screen.taken === true ? 'taken' : !selected ? 'invalid' : eligible.some((each) => each.prefix === selected) ? 'reclaim' : 'free';
         shown = { account, computer, host: selected ? hostFor(selected) : null, available: check === 'free' || check === 'reclaim' };
         next = { kind: 'name', name, check, held: eligible };
@@ -363,7 +374,7 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
       } else if (kind === 'name_holding_limit_reached') {
         if (after !== 'read' && heldSet.has(nameRef.current)) {
           const ask = nameRef.current;
-          setStep({ kind: 'name', name: ask, check: 'checking', held: eligible });
+          setStep({ kind: 'name', name: ask, check: 'checking', held: eligible }, screen.elsewhere === true);
           const reply = await call('desktop_claim_review', { type: 'check', revision, prefix: ask });
           if (!reply) return;
           if (!reply.ok) { setStep(problemFor(reply.code)); return; }
@@ -396,7 +407,7 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
         // A change no field shows (avibe.bot's suggestion, say) is still a change: say so plainly.
         next = { ...next, changed };
       }
-      setStep(next);
+      setStep(next, (next.kind === 'name' || next.kind === 'limit') && screen.elsewhere === true);
       return;
     }
   }, [call, setStep]);
@@ -419,10 +430,18 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
 
   /** Runs one pressed action; nothing else runs while it is on its way. */
   const run = useCallback(async (work: () => Promise<void>) => {
-    if (busy) return;
-    setBusyAt(latest.current?.generation ?? 0);
+    const at = latest.current?.generation ?? 0;
+    if (busy || busyRef.current === at) return;
+    const ticket = ++busyTicket.current;
+    busyRef.current = at;
+    setBusyAt(at);
     const mine = epoch.current;
-    try { await work(); } finally { if (mine === epoch.current) setBusyAt(null); }
+    try { await work(); } finally {
+      if (busyTicket.current === ticket) {
+        busyRef.current = null;
+        if (mine === epoch.current) setBusyAt(null);
+      }
+    }
   }, [busy]);
 
   /** Opens a review (one ticket) and shows what native read for it. */
@@ -508,7 +527,6 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
     void begin();
   }, [claimView, showing, begin]);
 
-  const timer = useRef<number | null>(null);
   const changeName = useCallback((typed: string) => {
     const name = cleanDomainName(typed);
     nameRef.current = name;
@@ -811,6 +829,41 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
     setStep((current) => current?.kind === 'factor' ? { ...current, method, code: '', error: null } : current);
   }, [setStep]);
 
+  const openElsewhere = useCallback(async (): Promise<boolean> => {
+    const h = handles.current;
+    const at = latest.current?.generation ?? 0;
+    if (busy || busyRef.current === at || !h.receipt) return false;
+    const ticket = ++busyTicket.current;
+    busyRef.current = at;
+    setBusyAt(at);
+    const mine = epoch.current;
+    try {
+      const reply = await call('desktop_claim_review', { type: 'open_elsewhere', receipt: h.receipt });
+      if (!reply) return false;
+      if (!reply.ok) {
+        // Native opens nothing when the claim is busy/contending (for example Confirm ran first):
+        // leave the window untouched. When the claim has ended under the user or the browser failed
+        // after cancel, clear local timers/handles as the good road does so no late check fires.
+        if (reply.code === 'browser_unavailable') {
+          reset();
+          setStep({ kind: 'problem', problem: 'unknown' });
+        } else if (reply.code === 'expired' || reply.code === 'stale_generation' || reply.code === 'decision_changed') {
+          reset();
+          setStep(problemFor(reply.code));
+        }
+        return false;
+      }
+      h.receipt = null;
+      reset();
+      return true;
+    } finally {
+      if (busyTicket.current === ticket) {
+        busyRef.current = null;
+        if (mine === epoch.current) setBusyAt(null);
+      }
+    }
+  }, [busy, call, reset, setStep]);
+
   const close = useCallback(() => {
     const receipt = handles.current.receipt;
     reset();
@@ -843,8 +896,8 @@ export function useDesktopClaim(state: DesktopClientState | null, enabled: boole
     held: step?.kind === 'codes' || finalizing === generation,
     /** Whether 「重新开始」 can do anything: the claim view's one review not yet sent. */
     restartable: !claimView || !opened,
-    account: review.account, computer: review.computer,
+    account: review.account, computer: review.computer, elsewhere,
     start, changeName, pick, confirm, sendCode, submitCode, passkey, beginSetup, savedCodes, setCode, factorStep,
-    close, restart, recoverSaving, observe,
+    openElsewhere, close, restart, recoverSaving, observe,
   };
 }

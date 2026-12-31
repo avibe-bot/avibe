@@ -135,7 +135,7 @@
       "limit_other": "This account can hold {{count}} names, including those still waiting, and has reached that limit.",
       "limitPlain": "This account holds as many names as it may, including those still waiting.",
       "limitDate": "The earliest is expected to be released on {{date}}.",
-      "elsewhere": "Already have an address, or want this in an organization? Choose in your browser",
+      "elsewhere": "Already have an address, or want it in your organization? Choose in the browser",
       "takeBack": "You can take back a name of your own:",
       "confirm": "Claim and bind",
       "binding": "Binding…",

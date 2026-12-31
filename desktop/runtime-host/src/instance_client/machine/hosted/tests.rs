@@ -60,17 +60,21 @@ fn holding() -> Value {
 fn eligible() -> Value {
     json!([{"prefix":"waiting","hostname":"waiting-app.avibe.bot","release_at":null}])
 }
-fn parsed(body: Value, requested: Option<&str>) -> Result<Read> {
+fn parsed_with(body: Value, requested: Option<&str>, asks_choices: bool) -> Result<Read> {
     match projection::parse(
         &serde_json::to_vec(&body).unwrap(),
         &ticket(true),
         "en",
         &account(),
         requested,
+        asks_choices,
     )? {
         Evidence::Review(r) => Ok(r),
         Evidence::RecordedHostname(_) => Err(changed()),
     }
+}
+fn parsed(body: Value, requested: Option<&str>) -> Result<Read> {
+    parsed_with(body, requested, false)
 }
 #[test]
 fn reads_check_the_machine_and_session_before_projecting_or_freezing_any_target() {
@@ -141,27 +145,83 @@ fn distinct_hosted_capacity_fields_never_turn_a_blocked_name_into_a_target() {
         assert!(parsed(v, None).is_err());
     }
     let mut cap = json!({"error":"name_holding_limit_reached","limit":5,"held_count":6,"earliest_release_at":null,"holding":holding(),"reclaimable_names":eligible(),"prefilled_prefix":"desired","requested_name_state":"public"});
-    let parsed = projection::capacity(&serde_json::to_vec(&cap).unwrap(), None).unwrap();
+    let parsed = projection::capacity(&serde_json::to_vec(&cap).unwrap(), None, false).unwrap();
     assert!(
-        matches!(parsed.screen,Screen::Capacity{names:Some(n),..} if n.eligible.len()==1 && n.holding.held_count==6)
+        matches!(parsed.screen,Screen::Capacity{names:Some(n),elsewhere:false,..} if n.eligible.len()==1 && n.holding.held_count==6)
     );
     assert!(parsed.target.is_none());
     cap["reclaimable_names"][0]["release_at"] = json!("private_canary");
-    assert!(projection::capacity(&serde_json::to_vec(&cap).unwrap(), None).is_err());
+    assert!(projection::capacity(&serde_json::to_vec(&cap).unwrap(), None, false).is_err());
+}
+
+#[test]
+fn choices_on_computer_distinguishes_absent_false_true_and_null_and_requires_the_ask() {
+    let base_cap = json!({"error":"name_holding_limit_reached","limit":5,"held_count":6,"earliest_release_at":null,"holding":holding(),"reclaimable_names":eligible(),"prefilled_prefix":"desired","requested_name_state":"public"});
+    for (value, expected) in [
+        (None, false),
+        (Some(json!(false)), false),
+        (Some(json!(true)), true),
+        (Some(Value::Null), true),
+    ] {
+        let mut new_body = new(Some("pc"), Some("pc"), false);
+        let mut cap_body = base_cap.clone();
+        if let Some(v) = &value {
+            new_body["choices_on_computer"] = v.clone();
+            cap_body["choices_on_computer"] = v.clone();
+        }
+        let read = parsed_with(new_body.clone(), None, true).unwrap();
+        assert!(matches!(read.screen, Screen::New { elsewhere, .. } if elsewhere == expected));
+        let cap = projection::capacity(&serde_json::to_vec(&cap_body).unwrap(), None, true).unwrap();
+        assert!(matches!(cap.screen, Screen::Capacity { elsewhere, .. } if elsewhere == expected));
+
+        // Without asking (asleep), any unsolicited choices_on_computer is rejected.
+        if value.is_some() {
+            assert!(parsed_with(new_body, None, false).is_err());
+            assert!(projection::capacity(&serde_json::to_vec(&cap_body).unwrap(), None, false).is_err());
+        } else {
+            assert!(matches!(
+                parsed_with(new_body, None, false).unwrap().screen,
+                Screen::New { elsewhere: false, .. }
+            ));
+        }
+    }
+    for bad_value in [json!("true"), json!(1), json!({})] {
+        let mut v = new(Some("pc"), Some("pc"), false);
+        v["choices_on_computer"] = bad_value.clone();
+        assert!(parsed_with(v, None, true).is_err());
+        let mut c = base_cap.clone();
+        c["choices_on_computer"] = bad_value;
+        assert!(projection::capacity(&serde_json::to_vec(&c).unwrap(), None, true).is_err());
+    }
+    let mut ex = existing();
+    ex["choices_on_computer"] = json!(true);
+    assert!(parsed_with(ex, None, true).is_err());
 }
 
 struct Step(&'static str, Value, u16, Value);
 struct Issuer {
     steps: Mutex<VecDeque<Step>>,
     retire_on_grant: Option<Arc<AtomicU64>>,
+    seen_asks: Mutex<Vec<Option<String>>>,
 }
 #[async_trait::async_trait]
 impl Transport for Issuer {
     async fn send(&self, r: Request) -> Result<Response> {
         let Step(path, body, status, reply) = self.steps.lock().unwrap().pop_front().expect("unscheduled request");
         assert_eq!(r.url.as_str(), format!("https://avibe.bot{path}"));
-        assert_eq!(r.headers[COOKIE], "session=private-fixture");
+        assert!(
+            r.headers[COOKIE] == "session=private-fixture" || r.headers[COOKIE] == "session=discovery-only",
+            "unexpected cookie header"
+        );
         assert!(!r.headers.contains_key(AUTHORIZATION));
+        if path == READ {
+            self.seen_asks
+                .lock()
+                .unwrap()
+                .push(r.headers.get("x-avibe-asks").map(|v| v.to_str().unwrap().to_owned()));
+        } else {
+            assert!(!r.headers.contains_key("x-avibe-asks"));
+        }
         if path == "/api/mobile/session" {
             assert_eq!(r.method, Method::GET);
             assert!(r.body.is_none());
@@ -206,11 +266,15 @@ struct Setup {
     epoch: Arc<AtomicU64>,
 }
 fn setup(steps: Vec<Step>, ack: bool, retire: bool) -> Setup {
+    setup_with_choices(steps, ack, retire, false)
+}
+fn setup_with_choices(steps: Vec<Step>, ack: bool, retire: bool, page_choices: bool) -> Setup {
     let live = Arc::new(AtomicU64::new(7));
     let e = Epoch::new(live.clone(), 7);
     let issuer = Arc::new(Issuer {
         steps: Mutex::new(steps.into()),
         retire_on_grant: retire.then(|| live.clone()),
+        seen_asks: Mutex::new(Vec::new()),
     });
     let mut flow = AccountFlow::new(issuer.clone(), false);
     let origin = flow.session.origin.clone();
@@ -238,6 +302,8 @@ fn setup(steps: Vec<Step>, ack: bool, retire: bool) -> Setup {
         ticket: ticket(ack),
         subject: account().id,
         locale: "en".into(),
+        origin: crate::LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap(),
+        page_choices,
         adoption: adoption_rx,
         arm: send,
         result,
@@ -488,7 +554,7 @@ async fn a_capacity_inventory_has_no_account_id_so_check_the_original_cookie_pri
     s.flow.session = NativeSession::account(s.issuer.clone());
     assert_eq!(
         s.claim
-            .read_ticket(&mut posting, &s.flow, &s.state, None, Some(&sent))
+            .read_ticket(&mut posting, &s.flow, &s.state, None, Some(&sent), false)
             .await
             .err()
             .unwrap()
@@ -525,7 +591,8 @@ async fn a_capacity_inventory_has_no_account_id_so_check_the_original_cookie_pri
                 view.screen,
                 Screen::Capacity {
                     names: None,
-                    prefilled: None
+                    prefilled: None,
+                    elsewhere: false,
                 }
             ) && !view.can_confirm
         );
@@ -609,4 +676,192 @@ fn legacy_binding_refusals_and_private_diagnostics_are_not_actionable_evidence()
         };
         assert_eq!(refusal(&r, grant).as_ref().map(|e| e.code.as_str()), expected);
     }
+}
+
+#[tokio::test]
+async fn read_sends_choices_header_only_when_local_avibe_is_awake_and_projects_elsewhere() {
+    let mut with_choices = new(Some("pc"), Some("pc"), false);
+    with_choices["choices_on_computer"] = Value::Null;
+    let mut awake = setup_with_choices(
+        vec![
+            read_step(with_choices),
+            Step(GRANT, grant_body("pc", None), 409, json!({"error":"taken"})),
+        ],
+        true,
+        false,
+        true,
+    );
+    awake.read(awake.claim.revision()).await.unwrap();
+    assert_eq!(*awake.issuer.seen_asks.lock().unwrap(), vec![Some("choices".into())]);
+    assert!(awake.claim.offers_elsewhere());
+    let view = awake.claim.screen(&awake.flow, &awake.state).unwrap().private_reply();
+    assert_eq!(view["screen"]["elsewhere"], json!(true));
+    // A 409 taken refusal keeps elsewhere available for the edit screen.
+    assert!(matches!(
+        awake.confirm(awake.claim.revision()).await.unwrap(),
+        GrantResponse::NewNameTaken
+    ));
+    assert!(awake.claim.offers_elsewhere());
+    awake.empty();
+
+    let mut cap = json!({"error":"name_holding_limit_reached","limit":5,"held_count":6,"earliest_release_at":null,"holding":holding(),"reclaimable_names":eligible(),"prefilled_prefix":"public","requested_name_state":"public","choices_on_computer":true});
+    let mut awake_cap = setup_with_choices(
+        vec![
+            Step(READ, json!({"user_code":CODE}), 409, cap.clone()),
+            Step(
+                "/api/mobile/session",
+                Value::Null,
+                200,
+                json!({"account":{"id":"fixture-a","email":"fixture@example.test"},"instances":[]}),
+            ),
+        ],
+        true,
+        false,
+        true,
+    );
+    awake_cap.read(awake_cap.claim.revision()).await.unwrap();
+    assert_eq!(
+        *awake_cap.issuer.seen_asks.lock().unwrap(),
+        vec![Some("choices".into())]
+    );
+    assert!(awake_cap.claim.offers_elsewhere());
+    assert_eq!(
+        awake_cap
+            .claim
+            .screen(&awake_cap.flow, &awake_cap.state)
+            .unwrap()
+            .private_reply()["screen"]["elsewhere"],
+        json!(true)
+    );
+    awake_cap.empty();
+
+    // Asleep: never sends X-Avibe-Asks and omits elsewhere from the screen reply.
+    let mut asleep = setup_with_choices(vec![read_step(new(Some("pc"), Some("pc"), false))], true, false, false);
+    asleep.read(asleep.claim.revision()).await.unwrap();
+    assert_eq!(*asleep.issuer.seen_asks.lock().unwrap(), vec![None]);
+    assert!(!asleep.claim.offers_elsewhere());
+    assert!(asleep
+        .claim
+        .screen(&asleep.flow, &asleep.state)
+        .unwrap()
+        .private_reply()["screen"]
+        .get("elsewhere")
+        .is_none());
+    asleep.empty();
+
+    // Asleep capacity with an unsolicited choices_on_computer degrades to generic without elsewhere.
+    cap["choices_on_computer"] = json!(true);
+    let mut asleep_cap = setup_with_choices(
+        vec![Step(READ, json!({"user_code":CODE}), 409, cap)],
+        true,
+        false,
+        false,
+    );
+    asleep_cap.read(asleep_cap.claim.revision()).await.unwrap();
+    assert_eq!(*asleep_cap.issuer.seen_asks.lock().unwrap(), vec![None]);
+    assert!(!asleep_cap.claim.offers_elsewhere());
+    assert!(matches!(
+        asleep_cap
+            .claim
+            .screen(&asleep_cap.flow, &asleep_cap.state)
+            .unwrap()
+            .screen,
+        Screen::Capacity {
+            names: None,
+            prefilled: None,
+            elsewhere: false,
+        }
+    ));
+    // Even if a Screen::New carried elsewhere=true, machine_page_choices() gates offers_elsewhere().
+    asleep_cap.claim.review = Some(Read {
+        screen: Screen::New {
+            prefilled: None,
+            selected: Some("pc".into()),
+            taken: false,
+            names: None,
+            elsewhere: true,
+        },
+        target: None,
+    });
+    assert!(!asleep_cap.claim.offers_elsewhere());
+    asleep_cap.empty();
+}
+
+#[tokio::test]
+async fn proof_reread_carries_choices_ask_and_updates_elsewhere_change_detection() {
+    let mut initial = new(Some("pc"), Some("pc"), false);
+    initial["choices_on_computer"] = json!(true);
+    let mut s = setup_with_choices(
+        vec![
+            read_step(initial.clone()),
+            Step(
+                GRANT,
+                grant_body("pc", None),
+                403,
+                json!({"error":"first_factor_reauthentication_required"}),
+            ),
+            Step(
+                SESSION,
+                Value::Null,
+                200,
+                json!({"account":{"id":"fixture-a","email":"fixture@example.test"}}),
+            ),
+            Step(READ, json!({"user_code":CODE,"prefix":"pc"}), 200, initial),
+        ],
+        true,
+        false,
+        true,
+    );
+    s.read(s.claim.revision()).await.unwrap();
+    let GrantResponse::ProofRequired(proof) = s.confirm(s.claim.revision()).await.unwrap() else {
+        panic!("expected proof refusal");
+    };
+    let (reread, unchanged) = proof.reread(&mut s.flow, &s.state).await.unwrap();
+    assert!(unchanged);
+    assert!(reread.offers_elsewhere());
+    assert_eq!(
+        *s.issuer.seen_asks.lock().unwrap(),
+        vec![Some("choices".into()), Some("choices".into())]
+    );
+    s.empty();
+
+    // If choices_on_computer flips from false -> true on reread, unchanged becomes false and elsewhere turns on.
+    let mut before = new(Some("pc"), Some("pc"), false);
+    before["choices_on_computer"] = json!(false);
+    let mut after = new(Some("pc"), Some("pc"), false);
+    after["choices_on_computer"] = json!(true);
+    let mut flipped = setup_with_choices(
+        vec![
+            read_step(before),
+            Step(
+                GRANT,
+                grant_body("pc", None),
+                403,
+                json!({"error":"first_factor_reauthentication_required"}),
+            ),
+            Step(
+                SESSION,
+                Value::Null,
+                200,
+                json!({"account":{"id":"fixture-a","email":"fixture@example.test"}}),
+            ),
+            Step(READ, json!({"user_code":CODE,"prefix":"pc"}), 200, after),
+        ],
+        true,
+        false,
+        true,
+    );
+    flipped.read(flipped.claim.revision()).await.unwrap();
+    assert!(!flipped.claim.offers_elsewhere());
+    let GrantResponse::ProofRequired(proof) = flipped.confirm(flipped.claim.revision()).await.unwrap() else {
+        panic!("expected proof refusal");
+    };
+    let (reread, unchanged) = proof.reread(&mut flipped.flow, &flipped.state).await.unwrap();
+    assert!(!unchanged);
+    assert!(reread.offers_elsewhere());
+    assert_eq!(
+        *flipped.issuer.seen_asks.lock().unwrap(),
+        vec![Some("choices".into()), Some("choices".into())]
+    );
+    flipped.empty();
 }

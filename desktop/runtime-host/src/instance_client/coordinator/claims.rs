@@ -11,7 +11,7 @@ use crate::{
         machine::{hosted::HostedClaim, MachineAttempt, MachineOutcome},
         protocol::{Account, AccountStatus, ClientError},
     },
-    RuntimeHost,
+    LoopbackOrigin, RuntimeHost,
 };
 mod binding_observation;
 mod decision;
@@ -39,6 +39,9 @@ fn busy() -> ClientError {
 }
 fn changed() -> ClientError {
     ClientError::new("decision_changed")
+}
+fn expired() -> ClientError {
+    ClientError::new("expired")
 }
 fn auth() -> ClientError {
     ClientError::new("authentication_required")
@@ -102,6 +105,9 @@ pub enum ClaimAction {
         code: String,
     },
     Cancel {
+        receipt: String,
+    },
+    OpenElsewhere {
         receipt: String,
     },
 }
@@ -208,6 +214,27 @@ impl Claims {
         }
         self.retire(); // also fences a review already handed back to the shell but not yet delivered
         Ok(())
+    }
+    fn can_open_elsewhere(&mut self, receipt: Uuid) -> Result<LoopbackOrigin> {
+        self.expire();
+        let active = self
+            .active
+            .as_ref()
+            .filter(|a| a.receipt == receipt)
+            .ok_or_else(expired)?;
+        match &active.stage {
+            Stage::Reading {
+                idle: Some(claim),
+                delivery: Delivery::Released(_) | Delivery::EditOnly,
+                ..
+            } => {
+                if !claim.offers_elsewhere() {
+                    return Err(changed());
+                }
+                claim.local_origin()
+            }
+            Stage::Reading { .. } | Stage::Proof(_) | Stage::Reserved { .. } | Stage::Observing { .. } => Err(busy()),
+        }
     }
     fn begin(&mut self, receipt: Uuid, account: &Account, wake: oneshot::Sender<()>) -> Result<oneshot::Receiver<()>> {
         self.expire(); // synchronous also when the native observer was suspended
@@ -370,6 +397,10 @@ impl ClaimCaller {
         }
     }
 }
+pub enum DeliveredClaim {
+    Json(Option<Value>),
+    OpenElsewhere(LoopbackOrigin),
+}
 /// Held natively until the shell has rechecked its physical window and document.
 /// For a cancel ack the stamp is the *post*-cancel epoch. It carries no action.
 pub struct ClaimReply<'a> {
@@ -396,13 +427,32 @@ enum ReplyBody<'a> {
     // Owner-conflict is an observation about one request credential, not a reset permit.
     Conflict(Uuid, Value, std::sync::Weak<Mutex<super::Inner>>),
     Cancelled,
+    Elsewhere(&'a Coordinator, Uuid),
 }
 impl ClaimReply<'_> {
     pub fn deliver(self) -> Result<Option<Value>> {
+        match self.deliver_action()? {
+            DeliveredClaim::Json(value) => Ok(value),
+            DeliveredClaim::OpenElsewhere(_) => Ok(None),
+        }
+    }
+    pub fn deliver_action(self) -> Result<DeliveredClaim> {
         // Never wait on an account transaction while the shell holds its document lock.
         // Read the current account before taking the claim lock (the writer's lock order).
         // These owners revalidate the receipt, account, credential and document
         // themselves. Never hold the claim mutex across their final check or Drop.
+        if let ReplyBody::Elsewhere(c, receipt) = self.body {
+            let _operation = c.operation.claim.try_lock().map_err(|_| busy())?;
+            let mut owner = self.caller.owner.lock().expect("claim owner");
+            self.account.check()?;
+            self.caller.check()?;
+            let origin = owner.can_open_elsewhere(receipt)?;
+            owner.cancel(receipt)?;
+            return Ok(DeliveredClaim::OpenElsewhere(origin));
+        }
+        self.deliver_json().map(DeliveredClaim::Json)
+    }
+    fn deliver_json(self) -> Result<Option<Value>> {
         let body = match self.body {
             ReplyBody::Observation(c, observation) => return observation.take(c).map(Some),
             ReplyBody::Decision(c, decision) => {
@@ -735,6 +785,19 @@ impl Coordinator {
                         owner: self.claims.clone(),
                         epoch: owner.epoch(),
                     },
+                });
+            }
+            ClaimAction::OpenElsewhere { receipt } => {
+                let receipt = opaque(receipt)?;
+                let _operation = self.operation.claim.try_lock().map_err(|_| busy())?;
+                let mut owner = self.claims.lock().expect("claim owner");
+                epoch.check()?;
+                caller.check()?;
+                owner.can_open_elsewhere(receipt)?;
+                return Ok(ClaimReply {
+                    body: ReplyBody::Elsewhere(self, receipt),
+                    account: epoch,
+                    caller: caller.clone(),
                 });
             }
             _ => {}

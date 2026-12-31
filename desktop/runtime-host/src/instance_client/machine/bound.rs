@@ -183,7 +183,7 @@ pub(in crate::instance_client) async fn observe(
     let mut input = child.stdin.take().ok_or_else(invalid)?;
     let mut output = BufReader::new(child.stdout.take().ok_or_else(invalid)?);
     let work = async {
-        admit(
+        let _ = admit(
             &mut output,
             &mut input,
             &origin,
