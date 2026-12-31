@@ -197,6 +197,17 @@ def test_the_switch_going_off_and_on_lets_nobody_in(world, how):
     assert world.turn() == 0 and world.comes(chrome) == "credential_retired" and not world.listed()
 
 
+def test_a_yes_that_nobody_used_is_none_after_off_and_on_either(world):
+    world.turn()
+    chrome = world.link()
+    world.comes(chrome)
+    world.answer(True)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(known.update().values(waits_until=int(time.time()) - 1))
+    world.turn(False)
+    assert world.turn() == 0 and world.comes(chrome) == "new_device_waits"
+
+
 def test_where_too_many_wait_the_next_link_ends_too(world, monkeypatch):
     monkeypatch.setattr(device_guard, "MAX_WAITING", 1)
     world.turn()

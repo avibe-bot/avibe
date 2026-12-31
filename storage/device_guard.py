@@ -216,7 +216,7 @@ def _confirm_links(conn, binding: str, now: int, yes: Mapping[str, Any]) -> int:
     links = channel.read_links(conn, (channel.links.c.binding == binding) & channel.links.c.credential_hash.is_not(None), now)
     return sum(conn.execute(known.update().where(
         known.c.binding == binding, known.c.subject == link["subject"], known.c.browser == _of_link(link["epoch"]), known.c.kind == EXTENSION,
-        known.c.standing == SEEN).values(**yes)).rowcount for link in links if link["link_state"] == "usable")
+        known.c.standing == SEEN, known.c.waits_until.is_(None)).values(**yes)).rowcount for link in links if link["link_state"] == "usable")
 
 
 def waiting(conn, binding: str, subject: str | None, now: int) -> list[dict[str, Any]]:
