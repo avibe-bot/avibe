@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from sqlalchemy import update
@@ -11,6 +12,37 @@ from storage import message_deliveries, messages_service
 from storage.models import agent_sessions
 from tests.test_backend_failure_retry import _accepted_turn, _request_stop
 from tests.test_ui_session_stream import isolated_state  # noqa: F401
+
+
+@pytest.mark.parametrize("case", ["closed", "open", "other_request", "other_message", "wrong_parent", "wrong_source", "swapped", "fork"])
+def test_claude_parallel_reads_require_the_whole_batch(tmp_path, monkeypatch, case):
+    """MESSAGE-DELIVERY-030: sanitized 27-line Claude Code 2.1.358 capture, one result per call."""
+    from modules.agents.native_sessions.claude import completed_answer, encode_project_path
+
+    rows = [json.loads(line) for line in (Path(__file__).parent / "fixtures/claude_parallel_reads.jsonl").read_bytes().splitlines()]
+    one, two, first, second = rows[18:22]
+    if case == "open":
+        rows.remove(first)  # The final still descends from the second result.
+    elif case == "other_request":
+        two["requestRef"] = "other"
+    elif case == "other_message":
+        two["message"]["id"] = "other"
+    elif case == "wrong_parent":
+        first["parentUuid"] = one["parentUuid"]
+    elif case == "wrong_source":
+        second["sourceToolAssistantUUID"] = one["uuid"]
+    elif case == "swapped":
+        first["message"], second["message"] = second["message"], first["message"]
+    elif case == "fork":
+        rows[-1]["parentUuid"] = first["uuid"]
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    root = rows[3]
+    file = tmp_path / "projects" / encode_project_path(root["cwd"]) / (root["sessionId"] + ".jsonl")
+    file.parent.mkdir(parents=True)
+    file.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    answer = completed_answer(root["sessionId"], {"cwd": root["cwd"], "claude_input": root["uuid"]})
+    assert answer == ("both reads finished" if case == "closed" else None)
 
 
 def rollout(monkeypatch, tmp_path, engine, session_id, turn_id, case="final"):

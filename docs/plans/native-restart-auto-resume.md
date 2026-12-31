@@ -34,7 +34,7 @@ input frame and keep it in the accepted route. Never match by prompt text,
 wall time, or the most recent assistant alone. Read a bounded project tail
 off the loop. Require that exact user entry in the original session and
 folder, a single primary chain, paired tools and a clean final. No matching
-UUID, later input, accepted or unresolved steer, fork, incomplete file,
+UUID, later input, accepted or unresolved steer, ambiguous fork, incomplete file,
 synthetic error or ambiguous response: retain the existing interruption
 path. Claude cannot reconcile a missing steer receipt on restart. End the
 Turn so the unconfirmed input can leave the queue after its usual grace
@@ -44,7 +44,11 @@ handling as Codex, with no model call.
 A tool that reported an error still closes its own call. It is not an API
 failure and does not invalidate the answer Claude wrote next. Require one
 matching result per call, including parallel calls. Accept results together
-or on separate links of the same chain, not across a fork. Check a successful
+or on separate links of the same chain. Claude Code 2.1.358 also writes a
+single response as consecutive calls with one result hanging from each.
+Require the same request and assistant message, each result's parent and
+source pointing to its own call, and the whole batch closed before following
+the last result. Do not choose between competing answers. Check a successful
 read, a missing file and two simultaneous reads against real finished files.
 
 Check both service shutdown and loss, the exact outgoing frame, old receipts,
