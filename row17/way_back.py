@@ -29,20 +29,21 @@ signer, server = e.Signer(), ThreadingHTTPServer(("127.0.0.1", 0), e.Index)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
-def listed(sequence, manifests, revoked=()):
-    payload = e.encode(e.payload_document(sequence, releases=[e.release_entry(m, "3.2.10") for m in manifests], revoked=list(revoked)))
+def listed(name):
+    """Word for word the list of avibe-bot/avibe#7422 and the withdrawal that is prepared for it; only the key is a trial's."""
+    payload = e.encode(json.loads((HERE / f"lists/{name}.json").read_text())["payload"])
     return e.envelope_bytes(signer, payload, key_id=e.KEY)
 
 
 e.patch_url(f"http://127.0.0.1:{server.server_port}/index/model-hub-engine.json")
 Path(e.client.SHIPPED_TRUST_ROOTS_PATH).write_text(json.dumps({"schema_version": 1, "sequence_floor": 1, "roots": [{"key_id": e.KEY, "public_key": signer.public_key}]}))
 e.say("installed", avibe=e.vibe.__version__, own_engine=e.PIN,
-      with_the_change="Vibey goes on from there" in (Path(e.vibe.__file__).parents[1] / "core/handlers/model_hub/classification.py").read_text())
+      lists={name: __import__("hashlib").sha256((HERE / f"lists/{name}.json").read_bytes()).hexdigest()[:16] for name in ("first", "second")})
 bad = []
 a = e.Avibe("one", automatic=True)
 try:
     a.run("vibe", "runtime", "prepare", check=False, timeout=900)
-    e.served = listed(1, [OLD, NEW])
+    e.served = listed("first")
     a.start()
     service = scene.Service(f"http://127.0.0.1:{e.PORT}")
     a.run_engine()
@@ -74,7 +75,7 @@ try:
     e.until(lambda: service.call(f"sessions/{other}/turn-state")["foreground"] == "running" and any(x["case"] == "M-LONG" for x in scene.tape.SEEN), "the long answer is being written", 60)
     scene.tape.SCRIPT["M-LONG"] = [("text", "And this is the rest, from the engine that serves now. THE END.")]  # Whoever asks again.
     time.sleep(10)
-    e.served, began = listed(2, [OLD], [e.tombstone(new_tag, old_tag)]), time.monotonic()
+    e.served, began = listed("second"), time.monotonic()
     a.api("/api/dependencies/model-hub-engine/check", {})
     time.sleep(5)
     # He writes somewhere else while the long answer keeps the engine.
