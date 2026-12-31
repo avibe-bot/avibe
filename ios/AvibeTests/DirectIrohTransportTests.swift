@@ -3537,6 +3537,36 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.reports, [])
     }
 
+    func testAQuestionTheAppItselfReplacedMovesNothingWhenItEnds() async throws {
+        // Steward on fcb80701: a request that ends for an unlisted reason reads as "neither", and
+        // a question the App cancels to ask anew ends that way. It is no longer the question
+        // under way: the path that carries stays, and the page is left alone.
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.recently = true
+        memory.unconfirmed = true
+        let harness = memoryHarness(memory)
+        let endpoint = harness.engine.prepare()
+        harness.select()
+        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
+        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+        try await eventually("the public name is asked") { memory.asked.count == 1 }
+
+        // An answer whose endpoint has still to be confirmed asks anew, in place of the first.
+        harness.rendezvous.held[0].resolve(lastingAnswer)
+        try await eventually("the public name is asked anew") { memory.asked.count == 2 }
+        // The first one ends, as a cancelled request does.
+        memory.asked[0].resolve(.alive)
+        memory.asked[1].resolve(.current)
+        try await eventually("the yes of the question under way is kept") { memory.events.last == "confirmed" }
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+        XCTAssertFalse(memory.events.contains("reload"))
+        XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
+        let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
+        stream.cancel()
+    }
+
     func testAPathThatBecameLastingAtARenewalIsAskedAboutEveryFiveMinutes() async throws {
         // Reader on e89787b3: every sign-in begins with an ordinary admission; the lasting one
         // comes with a later answer for the same path, and the lease in force says so.

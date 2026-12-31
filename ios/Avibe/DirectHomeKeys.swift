@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Security
 
 // The App's own transport key for each account and instance
@@ -543,6 +544,10 @@ enum DirectHomeConfirmation: Equatable, Sendable {
 final class DirectHomeConfirmer: Sendable {
     static let seconds: TimeInterval = 3
     private static let label = Data("avibe-direct-confirm/1".utf8) + Data([0])
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "com.avibe",
+        category: "DirectTransport"
+    )
 
     /// `SHA-256(label || nonce || endpoint ID)` in lowercase hex.
     static func proof(nonce: Data, endpointID: DirectEndpointID) -> String {
@@ -611,7 +616,13 @@ final class DirectHomeConfirmer: Sendable {
             return .silence
         default:
             // Whatever else ended the request says nothing of the public
-            // origin, and it ended at once: it lets nothing carry.
+            // origin, and it ended at once: it lets nothing carry. Its
+            // number is logged: one that belongs to "cannot be reached" and
+            // is not in the list above would keep him out in a real outage.
+            let failure = error as NSError
+            logger.info(
+                "Direct home confirm: unlisted failure \(failure.domain, privacy: .public) \(failure.code, privacy: .public)"
+            )
             return .alive
         }
     }
