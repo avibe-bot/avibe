@@ -960,7 +960,7 @@ def test_who_reported_it_has_got_it(out):
 def test_nobody_drops_a_file_or_a_subject_in_silence(out, command):
     for more in (("--subject", "x"), ("--file", "report.pdf")):
         code, said = out.shell("Two", "send", *command, *more, text="hello")
-        assert code == 1 and ("ordinary mail" in said or "alone" in said), said
+        assert code == 1 and ("are for what leaves this Avibe" in said or "alone" in said), said
 
 
 @pytest.mark.parametrize("until", ["9999-99-99T99:99:99Z", "2026-12-28T........Z", "2026-12-28", 5])
@@ -980,8 +980,8 @@ def test_a_time_far_ahead_closes_the_way_for_a_month_at_most(out):
         assert mail_sending.word(conn)["ask_until"] <= (out.relay.now + timedelta(days=31)).isoformat()
 
 
-def test_subject_and_files_are_for_ordinary_mail(out):
-    assert "are for ordinary mail" in out.shell("Two", "send", "alice@one", "--subject", "x", text="hello")[1]
+def test_a_subject_is_for_ordinary_mail(out):
+    assert "--subject is for ordinary mail" in out.shell("Two", "send", "alice@one", "--subject", "x", text="hello")[1]
 
 
 def test_whoever_closes_the_mailbox_or_unpairs_ends_what_is_on_its_way(out):

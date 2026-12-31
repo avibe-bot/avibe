@@ -15,7 +15,8 @@ from sqlalchemy.engine import Connection
 
 from config.json_time import json_dumps, utc_now_iso
 from config.v2_settings import make_thread_native_id
-from core.bots import RESERVED_BOT_HANDLES, bot_session_id
+from core.bots import RESERVED_BOT_HANDLES
+from storage.agent_session_rows import bot_session_id_for_handle
 from core.im_input import admit_bot_im_input
 from core.message_context import resolve_context_platform, resolve_context_thread_id
 from modules.im import MessageContext
@@ -148,12 +149,21 @@ def _claim_removal(conn: Connection, scope_id: str, handle: str) -> RemovedBotNo
     home, agent = agent_sessions.c, agents.c
     metadata = conn.scalar(
         select(agent.metadata_json).select_from(agent_sessions.join(agents, agent.id == home.agent_id)).where(
-            home.id == bot_session_id(handle), home.scope_id.is_(None), home.status == "active",
+            home.id == bot_session_id_for_handle(conn, handle), home.scope_id.is_(None), home.status == "active",
             home.visibility == "foreground", home.agent_backend == "vibey",
             func.json_extract(home.metadata_json, "$.kind") == "bot",
             agent.backend == "vibey", agent.enabled.is_(True), agent.archived_at.is_(None),
         )
     )
+    if metadata is None:
+        metadata = conn.scalar(
+            select(agent.metadata_json).where(
+                agent.backend == "vibey",
+                func.json_extract(agent.metadata_json, "$.bot.handle") == handle,
+                func.json_extract(agent.metadata_json, "$.bot.from_chat").is_not(None),
+                func.json_extract(agent.metadata_json, "$.bot.removed_at").is_not(None),
+            ).limit(1)
+        )
     record = json.loads(metadata or "{}").get("bot")
     if not isinstance(record, dict) or record.get("handle") != handle:
         return None
@@ -172,7 +182,7 @@ def _claim_removal(conn: Connection, scope_id: str, handle: str) -> RemovedBotNo
 def partner_stop_target(context: MessageContext, handle: str) -> bool | RemovedBotNotice:
     """Check the captured partner, not the room's possibly newer route."""
     with get_cached_sqlite_engine().begin() as conn:
-        if visible_bot_session_agent_id(conn, bot_session_id(handle)):
+        if visible_bot_session_agent_id(conn, bot_session_id_for_handle(conn, handle)):
             return True
         scope = _still_bound(conn, context, handle)
         return (_claim_removal(conn, scope, handle) if scope else None) or False
@@ -190,10 +200,10 @@ def reserve_bot_input(
     *, channel_name: str | None = None,
 ) -> dict[str, Any] | RemovedBotNotice | None:
     """Only a delivery dict takes ownership of the input and its media."""
-    session_id = bot_session_id(handle)
     delivery_id = message_deliveries.new_delivery_id()
     with get_cached_sqlite_engine().begin() as conn:
         reserve_write_lock(conn)
+        session_id = bot_session_id_for_handle(conn, handle)
         scope_id = _still_bound(conn, context, handle)
         if not scope_id:
             logger.info("Skipping unavailable Bot or changed IM binding for %s", session_id)

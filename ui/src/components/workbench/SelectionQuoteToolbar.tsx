@@ -439,7 +439,7 @@ export const SelectionQuoteToolbar: React.FC<{
     };
   }, [armPressExpiry, clearPress, containerRef, isTouch, recompute]);
 
-  const canTodo = Boolean(canManageTodos && todosStatus !== 'forbidden' && todoPlace?.partner && !todoPlace.readOnly);
+  const canTodo = Boolean(canManageTodos && todosStatus !== 'forbidden' && todoPlace && !todoPlace.readOnly);
 
   // Measure the rendered toolbar so we can clamp it on-screen by its real width
   // and height (label widths vary by locale + which actions are shown).
@@ -655,12 +655,14 @@ export const SelectionQuoteToolbar: React.FC<{
   const runTodo = () => {
     if (todoAlready) {
       strikeTodo(todoAlready);
-    } else if (canKeepSelection && canTodo && sel.from && sel.passage && todoPlace?.partner) {
+    } else if (canKeepSelection && canTodo && sel.from && sel.passage && todoPlace) {
       addTodo({
         sessionId: todoPlace.sessionId,
         messageId: sel.from,
         partner: todoPlace.partner,
         topic: todoPlace.topic,
+        title: todoPlace.title,
+        agentBackend: todoPlace.agentBackend,
         line: wordsText,
         words: sel.passage,
       });

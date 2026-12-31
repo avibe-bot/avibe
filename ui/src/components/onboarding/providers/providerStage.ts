@@ -809,6 +809,7 @@ export type ProviderActionKind =
   | 'continue'
   | 'add'
   | 'retrySupply'
+  | 'downloading'
   | 'connecting'
   | 'checking';
 
@@ -871,6 +872,8 @@ export function providerAction(input: {
   supply: SupplyState;
   /** The engine is installing or starting. */
   gatewayBusy: boolean;
+  /** Specifically, the engine archive is being fetched (as opposed to starting). */
+  gatewayDownloading?: boolean;
   /** The flow is admitted to the Hub and the Hub is serving it: the configuration
    *  prerequisite the next screen is gated on, plus the authoritative runtime read —
    *  never this screen's own attempt, and never one without the other. Writing and
@@ -882,7 +885,7 @@ export function providerAction(input: {
    *  answers would leave the person to find the answer on the next screen. */
   checking?: boolean;
 }): ProviderActionState {
-  if (input.gatewayBusy) return { kind: 'connecting', count: 0 };
+  if (input.gatewayBusy) return { kind: input.gatewayDownloading ? 'downloading' : 'connecting', count: 0 };
   if (input.verifying || input.checking) return { kind: 'checking', count: 0 };
   if (input.pendingCount > 0) {
     // Ahead of the inventory on purpose: a scan that arrived is an answer of its
@@ -929,11 +932,12 @@ export const PLAIN_LABEL = {
   // The shared label, not a new one: the contract lets the active owner publish
   // Retry as the CTA while Continue is held, and this is that.
   retrySupply: 'common.retry',
+  downloading: 'onboarding.providers.actionDownloading',
   connecting: 'onboarding.providers.actionConnecting',
   checking: 'onboarding.providers.actionChecking',
 } as const satisfies Record<Exclude<ProviderActionKind, CountedActionKind>, TranslationKey>;
 
-const BUSY_ACTIONS = new Set<ProviderActionKind>(['connecting', 'checking']);
+const BUSY_ACTIONS = new Set<ProviderActionKind>(['downloading', 'connecting', 'checking']);
 
 /** The arrow means the press leaves this screen. Adding a provider and asking for a
  *  read again both stay here, so neither wears it. */

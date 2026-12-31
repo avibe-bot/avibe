@@ -327,13 +327,17 @@
   transition: border-color 150ms, box-shadow 150ms;
 }
 /* The one place the band's fixed height gives way, because what replaces the tagline
-   is two sentences and a way out of them. The wires re-measure on the stage's resize,
-   so the diagram follows the card rather than detaching from it. */
+   is a progress line or two sentences with a way out. The wires re-measure on the
+   stage's resize, so the diagram follows the card rather than detaching from it. */
+.setup-gateway[data-state='installing'],
 .setup-gateway[data-state='failed'],
 .setup-gateway[data-state='unsupported'] {
   height: auto;
   min-height: var(--obp-gateway-h);
   padding: calc(10 * var(--ob-u)) var(--obp-card-ph);
+}
+.setup-gateway[data-state='failed'],
+.setup-gateway[data-state='unsupported'] {
   border-color: var(--destructive-ink);
 }
 /* Both places a read can fail offer the same way out, at a size that fits the band it
@@ -368,9 +372,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.setup-gateway[data-state='installing'] .setup-gateway-tagline {
+  white-space: normal;
+  text-wrap: balance;
+  font-variant-numeric: tabular-nums;
+}
 .setup-gateway-tagline[data-tone='error'] {
   color: var(--destructive-ink);
   white-space: normal;
+  text-wrap: balance;
 }
 /* Spinning is Tailwind's `motion-safe:animate-spin` on the icon itself, the same way
    every other busy control in this surface does it; only the size is ours. */
@@ -731,6 +741,13 @@
   }
   .setup-wires { display: none; }
   .setup-gateway { height: calc(64 * var(--ob-u)); }
+  .setup-gateway[data-state='installing'],
+  .setup-gateway[data-state='failed'],
+  .setup-gateway[data-state='unsupported'] {
+    height: auto;
+    min-height: calc(64 * var(--ob-u));
+    padding: calc(10 * var(--ob-u)) var(--obp-card-ph);
+  }
   .setup-provider-summary { height: auto; min-height: var(--obp-summary-h); }
 
   /* Tighter insets and the phone's full width. The height stays one value and

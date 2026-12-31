@@ -385,7 +385,15 @@ _THERE = ("s.status = 'active' AND NOT (json_valid(s.metadata_json) AND json_val
 
 
 def _session_of(conn: Connection, address: str) -> str | None:
-    for candidate in (address, f"ses_{address}"):
+    from storage.agent_session_rows import bot_session_id_for_handle
+
+    candidates = [address]
+    resolved = bot_session_id_for_handle(conn, address)
+    if resolved and resolved not in candidates:
+        candidates.append(resolved)
+    if f"ses_{address}" not in candidates:
+        candidates.append(f"ses_{address}")
+    for candidate in candidates:
         if conn.execute(sql(f"SELECT 1 FROM agent_sessions s LEFT JOIN agents a ON a.id = s.agent_id WHERE s.id = :sid AND s.visibility <> 'topic' AND {_THERE}"),
                         {"sid": candidate}).first():
             return candidate
@@ -531,7 +539,19 @@ def _ring(conn: Connection, start: Mapping[str, Any]) -> list[Mapping[str, Any]]
 
 def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> None:
     """A Session is put away, or its memory was reset (``how="reset"``): what it had in hand goes with it, whoever waited for it is
-    told, and it waits for nothing itself. After a reset it would not know what its own notes mean (Product, 2026-12-29)."""
+    told, and it waits for nothing itself. After a reset it would not know what its own notes mean (Product, 2026-12-29).
+    ``how="left"``: a partner is an ordinary chat again. Its notes were written in private topics too, and one of them would wake
+    a chat that others read, also one that is already on its way and waits behind a Turn."""
+    if how == "left":
+        from storage import message_deliveries
+        from storage.background_turn_runs import cancel_bound_run
+
+        for run, delivery in conn.execute(sql(
+                "SELECT id, delivery_id FROM agent_runs WHERE source_kind = 'callback' AND session_id = :sid AND source_actor = 'matter' "
+                "AND status IN ('pending', 'queued', 'running', 'processing')"), {"sid": session_id}).all():  # Claimed, and still in the queue.
+            if delivery is None or message_deliveries.retire_not_written(conn, session_id, delivery, reason="withdrawn", withdrawn=True):
+                cancel_bound_run(conn, run, session_id, delivery, withdraw=True)
+        conn.execute(sql("DELETE FROM session_who_lines WHERE session_id = :sid"), {"sid": session_id})
     for row in conn.execute(sql("DELETE FROM session_waits WHERE on_session = :sid RETURNING *"), {"sid": session_id}).mappings().all():
         if row["session_id"] != session_id and row["heard"] is None:
             _tell(conn, row["session_id"], {"kind": how, "of": session_id, "matter": row["address"].partition("/")[2], "next": _own(row)},

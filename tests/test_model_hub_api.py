@@ -1594,6 +1594,21 @@ async def test_a_start_without_a_net_starts_the_engine_when_the_net_is_back(tmp_
 
 
 @pytest.mark.asyncio
+async def test_a_page_that_shows_the_download_is_not_kept_waiting_for_minutes(tmp_path, monkeypatch):
+    """Without anybody looking the long wait stays; a page that asks every few seconds brings the next attempt nearer once."""
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe.ENGINE_MISSING_RETRY_SECONDS", 0.2)
+    service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 1, (300,))
+    await asyncio.sleep(0.3)
+    assert len(attempts) == 1
+    for _ in range(100):
+        await service.runtime_status()
+        if len(attempts) == 2:
+            break
+        await asyncio.sleep(0.02)
+    assert len(attempts) == 2 and await asyncio.wait_for(service._runtime_resume_task, 2) is True
+
+
+@pytest.mark.asyncio
 async def test_who_asks_while_the_start_waits_for_the_net_tries_at_once(tmp_path, monkeypatch):
     service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 1, (30,))
     await asyncio.wait_for(service._prepare_engine_for_demand(), 2)
@@ -2356,6 +2371,8 @@ def test_runtime_status_reports_observed_not_installed_state(tmp_path):
         "health": "not_installed",
         "last_check": None,
         "error_key": None,
+        "error_reason": None,
+        "download_progress": None,
     }
 
 
@@ -2403,8 +2420,58 @@ def test_runtime_install_enters_one_idempotent_server_owned_job(tmp_path):
         "health": "installing",
         "last_check": None,
         "error_key": None,
+        "error_reason": None,
+        "download_progress": None,
     }
     _assert_valid("runtime-dependency.schema.json", first)
+
+
+@pytest.mark.asyncio
+async def test_runtime_status_carries_download_progress_and_stopped_download_reason(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._FETCH_WAITS_S", (30,))
+    adapter = FakeAdapter()
+    adapter.health = EngineHealth.NOT_INSTALLED
+    progress = {"downloaded_bytes": 23_000_000, "total_bytes": 54_000_000}
+
+    async def status_with_progress():
+        return EngineStatus(
+            health=adapter.health,
+            installed_version=None,
+            verified=False,
+            listen_host="127.0.0.1",
+            listen_port=None,
+            last_check_iso=None,
+            download_progress=progress,
+        )
+
+    adapter.status = status_with_progress
+    service = ModelHubService(
+        store=MemoryStore(),
+        adapter=adapter,
+        events=BoundedEventLog(tmp_path / "events.json"),
+        oauth_flows=OAuthFlowRegistry(tmp_path / "oauth_flows.json"),
+        revocations=CredentialRevocationJournal(tmp_path / "revocations.json"),
+    )
+
+    fetching = await service.runtime_status()
+    assert fetching["status"]["health"] == "not_installed"
+    assert fetching["status"]["download_progress"] == progress
+    assert fetching["status"]["error_reason"] is None
+    _assert_valid("runtime-dependency.schema.json", fetching)
+
+    # When offline download fails during startup resume, status carries the exact reason token.
+    progress = None
+    _crossed_starts(adapter, 1, "model_hub_engine_archive_download_failed")
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(service._runtime_resume_task, 2)
+    try:
+        stopped = await service.runtime_status()
+        assert stopped["status"]["health"] == "down"
+        assert stopped["status"]["download_progress"] is None
+        assert stopped["status"]["error_reason"] == "model_hub_engine_archive_download_failed"
+        _assert_valid("runtime-dependency.schema.json", stopped)
+    finally:
+        await service.stop()
 
 
 @pytest.mark.parametrize(

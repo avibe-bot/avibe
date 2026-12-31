@@ -524,7 +524,7 @@ class Conversation:
                 wake = None
                 await self.host.call("idle_begin", conversation_id=self.conversation_id)
                 if not await self._turns():
-                    return  # Local farewell, fault or request limit closes the link.
+                    return  # The request limit closes the link.
                 self.phase = "conversation_end"
                 self.end_ack_seen = False
                 end = {"type": "conversation", "state": "end", "session_id": self.session_id}
@@ -820,7 +820,7 @@ class Conversation:
                 frames = await self._reply(utterance, deadline, enter, log)
                 if frames is None:
                     log["outcome"] = "farewell"
-                    return False
+                    return self.idle_link
                 if frames == "silent":
                     log["outcome"] = "silent" if utterance.started else "no_speech"
                     return True
