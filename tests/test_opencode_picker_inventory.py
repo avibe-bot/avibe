@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace as NS
 
 import pytest
@@ -175,6 +177,60 @@ class Handler(BaseHTTPRequestHandler):
 port=int(next(s for s in sys.argv if s.startswith("--port=")).split("=")[1])
 HTTPServer(("127.0.0.1",port),Handler).serve_forever()
 """
+
+
+@pytest.mark.asyncio
+async def test_unresponsive_project_does_not_hold_other_picker_work(native, monkeypatch):
+    from core.folder_health import FolderTimeout, folder_silence
+    from modules.agents.direct_inventory import InventoryNotReady
+    from modules.agents.opencode.server import OpenCodeGeneration
+
+    # Two cold directories: neither may be probed over HTTP, even with valid credentials.
+    native.env["OPENAI_API_KEY"] = "fixture"
+    other = native.tmp / "other"
+    (other / ".git").mkdir(parents=True)
+    generation = OpenCodeGeneration(generation_id="fixture", pid=1, port=1, spec_digest="", process_created_at=None)
+
+    @asynccontextmanager
+    async def borrow():
+        yield generation
+
+    controller = NS(agent_service=NS(agents={"opencode": NS(borrow_picker_server=borrow)}))
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    exists, realpath = Path.exists, os.path.realpath
+    loop_thread = threading.get_ident()
+
+    def stalled(path):
+        if path == native.cwd / ".git":
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(10)
+        return exists(path)
+
+    def resolve(path, *args, **kwargs):
+        if path == str(other):
+            assert threading.get_ident() != loop_thread, "checking a served directory blocked the controller"
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", stalled)
+    monkeypatch.setattr(os.path, "realpath", resolve)
+    pending = asyncio.create_task(picker.discover(controller, sys.executable, str(native.cwd)))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        with pytest.raises(InventoryNotReady, match="cold directory"):
+            await asyncio.wait_for(picker.discover(controller, sys.executable, str(other)), 2)
+        with pytest.raises(FolderTimeout):
+            await asyncio.wait_for(pending, 5)
+        assert folder_silence(native.cwd).reason == "hang"
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+
+    async def recovered():
+        while folder_silence(native.cwd):
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(recovered(), 2)
 
 
 @pytest.mark.reap_processes

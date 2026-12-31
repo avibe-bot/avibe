@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import tempfile
 
@@ -70,9 +69,9 @@ async def _codex(binary: str, scope: NativeScope) -> list[PickerModel]:
 async def _claude(settings, binary: str, scope: NativeScope, controller) -> list[PickerModel]:
     from modules.claude_sdk_compat import ClaudeAgentOptions, ClaudeSDKClient
     from vibe.claude_config import CLAUDE_NATIVE_MCP_DISABLED
-    from core.handlers.direct_inventory_identity import SUBSCRIPTION, claude_auth_overridden, claude_picker_environment
+    from core.handlers.direct_inventory_identity import SUBSCRIPTION, claude_auth_overridden, read_claude_picker_environment
 
-    file, env = await asyncio.to_thread(claude_picker_environment, settings)
+    file, env = await read_claude_picker_environment(settings)
     if scope.mode == SUBSCRIPTION and (claude_auth_overridden(file, env) or env.get("ANTHROPIC_API_KEY")):
         raise ValueError("another credential answers for the Claude sign-in")
     with tempfile.TemporaryDirectory() as cwd:

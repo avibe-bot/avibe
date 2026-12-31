@@ -7362,8 +7362,37 @@ async def test_concurrent_im_attachment_retry_keeps_one_reserved_owner(
             admission_context={},
         )
 
+    from storage import agent_session_rows, media_service
+
+    probes = []
+    unlinks = []
+    fingerprint, unlink = media_service._fingerprint, Path.unlink
+    lock = agent_session_rows.reserve_write_lock
+    writer_started = False
+
+    def observe_lock(conn):
+        nonlocal writer_started
+        writer_started = True
+        return lock(conn)
+
+    def observe_probe(path):
+        if path == str(first_path):
+            assert not writer_started
+        probes.append(threading.get_ident())
+        return fingerprint(path)
+
+    def observe_unlink(path, **kwargs):
+        if path == retry_path:
+            unlinks.append(threading.get_ident())
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(agent_session_rows, "reserve_write_lock", observe_lock)
+    monkeypatch.setattr(media_service, "_fingerprint", observe_probe)
+    monkeypatch.setattr(Path, "unlink", observe_unlink)
     await admit(first_path)
+    assert writer_started
     await admit(retry_path)
+    assert probes and unlinks and threading.get_ident() not in probes + unlinks
 
     with engine.connect() as conn:
         deliveries = conn.execute(select(message_deliveries)).mappings().all()

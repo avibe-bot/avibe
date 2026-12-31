@@ -108,6 +108,16 @@ export class VoiceTakeKeeper {
     this.save();
   }
 
+  /** Records or clears the `client_message_id` of an in-flight / uncertain send so a detached
+   *  or reloaded card reuses the exact same id, and a certain refusal clears it. */
+  setClientMessageId(clientMessageId: string | undefined): void {
+    if (this.ended) return;
+    if (this.take.clientMessageId === clientMessageId) return;
+    if (clientMessageId) this.take.clientMessageId = clientMessageId;
+    else delete this.take.clientMessageId;
+    this.save();
+  }
+
   /** Its words were inserted or sent, or the reader discarded it: deleted, after any write
    *  still queued. */
   forget(): void {
