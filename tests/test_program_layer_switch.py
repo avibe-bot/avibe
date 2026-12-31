@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -385,6 +386,17 @@ def test_the_job_starts_the_old_program_again_only_when_it_had_stopped_it(monkey
     if stopped:
         assert (jobs[1]["trigger"], jobs[1]["delay_seconds"], jobs[1].get("switch")) == ("program-layer-back", 0.0, None)
         assert jobs[1]["back_to"] == OLD  # The record says so, and no other restart begins beside it.
+
+
+@pytest.mark.parametrize("breaks", [lambda: 4, lambda: 1 / 0])
+@pytest.mark.parametrize("change_breaks", [lambda: 3, lambda: 1 / 0])
+def test_when_going_back_fails_too_a_new_interpreter_starts_what_is_whole(monkeypatch, breaks, change_breaks):
+    ran = []
+    monkeypatch.setattr(restart_supervisor, "ProgramSwitch", lambda program, *, why: SimpleNamespace(came_from=OLD, go_back=lambda: True))
+    monkeypatch.setattr(restart_supervisor, "_run_restart_job", lambda **job: change_breaks() if job.get("switch") else breaks())
+    monkeypatch.setattr(restart_supervisor.subprocess, "run", lambda command, **_: ran.append(command))
+    assert restart_supervisor.main(["--job-id", "j", "--trigger", "update", "--program", NEW]) != 0
+    assert ran == [[sys.executable, "-I", "-B", "-m", "vibe", "start", "--no-open-browser"]]
 
 
 def test_a_change_does_not_start_beside_a_restart_that_is_under_way(monkeypatch, tmp_path):

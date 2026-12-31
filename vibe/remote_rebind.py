@@ -664,12 +664,14 @@ def _say(key: str, **values) -> None:
 
 
 def _interactive() -> bool:
+    """Whether a person sits here. A terminal alone does not tell, an Agent can open one and leave its marks out of it."""
     from core.caller_context import started_by_avibe
     from vibe.authorization import current_invocation_authority
     from vibe.cli import _cli_invocation_authority
+    from vibe.local_caller import an_agent_runs_this
 
     return (current_invocation_authority() is None and _cli_invocation_authority() is None and not started_by_avibe()
-            and sys.stdin.isatty() and sys.stdout.isatty())
+            and sys.stdin.isatty() and sys.stdout.isatty() and not an_agent_runs_this())
 
 
 def _context() -> _Context:

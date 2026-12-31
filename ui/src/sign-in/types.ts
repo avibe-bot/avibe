@@ -63,6 +63,7 @@ export type SignInErrorCode =
   | 'stale_session'
   | 'local_state_unavailable'
   | 'local_state_write_failed'
+  | 'credentials_unavailable'
   | 'network'
   | (string & {});
 

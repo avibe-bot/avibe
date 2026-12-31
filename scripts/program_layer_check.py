@@ -38,7 +38,7 @@ import time
 import zipfile
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "desktop" / "program-layer")]
@@ -211,11 +211,17 @@ class App:
         self.vibe("desktop", "program", "--use", self.plan["name"])
         self.runs(self.plan["version"])
 
-    def shape(self) -> set[tuple[str, ...]]:
-        """The tables, indexes and triggers of the home's database."""
+    def shape(self, paths: Iterable[Path] = ()) -> dict[Path, set[tuple[str, ...]]]:
+        """The tables, indexes and triggers of the home's databases, and the number a store keeps of its form."""
 
-        with closing(sqlite3.connect(f"file:{self.home / '.avibe' / 'state' / 'vibe.sqlite'}?mode=ro", uri=True)) as database:
-            return set(database.execute("select type, name, coalesce(sql, '') from sqlite_master"))
+        shapes = {}
+        for path in paths or sorted((self.home / ".avibe" / "state").rglob("*")):
+            if path.is_symlink() or not path.is_file() or path.open("rb").read(16) != b"SQLite format 3\0" or "backups" in path.parts:
+                continue
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as database:
+                shapes[path] = set(database.execute("select type, name, coalesce(sql, '') from sqlite_master"))
+                shapes[path] |= {("version", str(number), "") for number, in database.execute("pragma user_version")}
+        return shapes
 
     def leaves_by_itself(self) -> None:
         """Withdrawn, with nobody pressing anything: it reads its index once a minute."""
@@ -269,9 +275,13 @@ def main() -> int:
         app.until("the layer is offered", app.offered, 240)
         before = app.shape()
         app.use()
-        if changed := before ^ app.shape():
-            raise SystemExit(f"the layer changes the form of the database: {sorted(name for _type, name, _sql in changed)}")
-        print("the database keeps its form: yes", flush=True)
+        after = app.shape(before)
+        for path, shape in before.items():
+            if changed := shape ^ after.get(path, set()):
+                raise SystemExit(f"the layer changes the form of {path.name}: {sorted(name for _type, name, _sql in changed)}")
+        print(f"{', '.join(path.name for path in before)} keep their form: {'yes' if before else 'none was found'}", flush=True)
+        if not before:
+            raise SystemExit("there is no database to look at")
         page = app.ask("GET", "/").decode()
         with zipfile.ZipFile(args.layer) as source:
             script = re.search(r'src="(/[^"]+\.js)"', source.read("vibe/ui/dist/index.html").decode())[1]

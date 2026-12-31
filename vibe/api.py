@@ -11605,6 +11605,46 @@ def _cli_repair_refusal(name: str, *, conflict: bool = False) -> dict:
     }
 
 
+def _install_native_codex(truncate_output, *, mode: str, version: str | None) -> dict:
+    """Run OpenAI's standalone installer, binding both install and readback to its visible launcher."""
+    target = native_vendor_install_target("codex")
+    if target is None or not target.is_absolute():
+        return _cli_repair_refusal("codex")
+    if mode == "install" and os.path.lexists(target):
+        return _cli_repair_refusal("codex", conflict=True)
+    env = native_bootstrap_env(_command_env_for(None))
+    env.update(CODEX_NON_INTERACTIVE="1", CODEX_RELEASE=version or "latest", CODEX_INSTALL_DIR=str(target.parent))
+    # Interactive installs must not inherit the daemon updater's selection
+    # guards: they can turn the installer into a successful no-op.
+    for key in ("CODEX_INSTALL_DAEMON_ONLY", "CODEX_INSTALL_DEFER_SELECTION", "CODEX_INSTALL_IF_LATEST",
+                "CODEX_INSTALL_IF_CURRENT", "CODEX_UPDATE_FROM_RELEASE"):
+        env.pop(key, None)
+    if os.name == "nt":
+        powershell = resolve_cli_path("powershell")
+        if not powershell:
+            return _cli_repair_refusal("codex")
+        cmd = [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+               "irm https://chatgpt.com/codex/install.ps1 -ErrorAction Stop | iex"]
+    else:
+        bash, curl = resolve_cli_path("bash"), resolve_cli_path("curl")
+        if not bash or not curl:
+            return _cli_repair_refusal("codex")
+        download = shlex.join([curl, "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                               *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://chatgpt.com/codex/install.sh"])
+        cmd = [bash, "--noprofile", "--norc", "-c", f"set -euo pipefail; {download} | /bin/sh"]
+
+    def standalone(path: str) -> bool:
+        source = identify_repair_source("codex", path)
+        return bool(source and source.kind == "native")
+
+    return _run_install_command(
+        "codex", cmd, truncate_output, mode=mode, env=env, expected_path=str(target),
+        # A fresh install owns an initially empty destination. Only existing
+        # installations need to prove standalone provenance across updates.
+        expected_version=version, readback_validator=None if mode == "install" else standalone,
+    )
+
+
 def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: str | None = None) -> dict:
     source = identify_repair_source(name, selected)
     if source is None:
@@ -11627,6 +11667,8 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
             return _cli_repair_refusal(name)
         cmd = [str(brew), "reinstall", *(["--cask"] if source.cask else []), source.package]
         command_env = _command_env_for(str(brew))
+    elif name == "codex":
+        return _install_native_codex(truncate_output, mode="repair", version=version)
     elif name == "opencode":
         if os.name == "nt":
             return _cli_repair_refusal(name)
@@ -11709,6 +11751,7 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
       - ``opencode upgrade`` — auto-detects curl/npm/pnpm/bun/brew/choco/scoop
       - Codex npm installs use ``npm install -g @openai/codex`` with a
         user-owned npm prefix.
+      - Standalone Codex installs use OpenAI's installer with the selected release.
       - Codex Homebrew installs use ``brew upgrade --cask codex``.
       - Unknown Codex installs fall back to ``codex update``.
 
@@ -11845,6 +11888,11 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
         expected_opencode_version: str | None = None
         require_newer_than: str | None = None
         if name == "codex":
+            # A later npm install may claim the same ~/.local/bin prefix. The
+            # standalone link chain is stronger evidence than a prefix match.
+            source = identify_repair_source(name, existing_path)
+            if source and source.kind == "native":
+                return _install_native_codex(_truncate_output, mode="upgrade", version=version)
             brew_path = resolve_cli_path("brew")
             homebrew_target = _homebrew_codex_target(brew_path, existing_path) if brew_path else None
             if homebrew_target is not None:
@@ -11964,8 +12012,7 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
             cmd = _curl_installer_command("https://claude.ai/install.sh", "bash")
             expected_path = _native_vendor_install_target(name)
     elif name == "codex":
-        # Fresh installs use npm because it is the documented cross-platform
-        # package source that does not require OS package-manager privileges.
+        # Preserve the npm path where it exists; otherwise use OpenAI's launcher.
         npm_path = resolve_cli_path("npm")
         if npm_path:
             cmd = [npm_path, "install", "-g", f"@openai/codex@{version}" if version else "@openai/codex"]
@@ -11979,11 +12026,7 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
                 }
             expected_path = _declared_codex_npm_target(command_env)
         else:
-            return {
-                "ok": False,
-                "message": "npm not found. Please install Node.js first.",
-                "output": None,
-            }
+            return _install_native_codex(_truncate_output, mode="install", version=version)
     elif name == "antigravity":
         if version is not None:
             return _antigravity_pinned_version_unsupported()
@@ -12254,7 +12297,7 @@ def _run_install_command(
                     "ok": False,
                     "code": "version_mismatch",
                     "message": backend_t("cliHealth.versionMismatch", _configured_backend_language(),
-                                         expected=expected_label, actual=observed),
+                                         backend=display_name_for_backend(name), expected=expected_label, actual=observed),
                     "path": installed_path,
                     "output": output,
                     "detection": health,

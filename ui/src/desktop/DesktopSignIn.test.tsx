@@ -5,6 +5,7 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { desktopEn as en, desktopZh as zh } from '../i18n/desktop';
+import { pageErrorKey, passkeySignInErrorKey, providerErrorKey } from '../sign-in/errors';
 import type { DesktopClientState } from './bridge';
 import { DesktopSignIn } from './DesktopSignIn';
 
@@ -133,3 +134,50 @@ for (const [code, key] of [
     expect(screen.queryByText(copy.signIn.provider.continueInBrowser)).toBeNull();
   });
 }
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable during sign-in says this computer cannot read or save sign-in data, not a network error (%s)',
+  async (lng, copy) => {
+    const i18n = createInstance();
+    await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    const send = vi.fn(async (action: { type: string }) => action.type === 'refresh_sign_in_methods'
+      ? null
+      : ({ version: 1 as const, request_id: 'fixture', ok: false as const, state: signedOut, error: { code: 'credentials_unavailable' } }));
+    render(
+      <I18nextProvider i18n={i18n}>
+        <DesktopSignIn
+          state={signedOut}
+          send={send}
+          methods={{ providers: ['google', 'github', 'apple'], passkey: true }}
+          onLocal={() => undefined}
+          onDifferentAccount={() => undefined}
+          onOpenSecurity={() => undefined}
+          renderEnroll={() => null}
+        />
+      </I18nextProvider>,
+    );
+    // Provider sign-in refused with credentials_unavailable
+    fireEvent.click(screen.getByRole('button', { name: copy.mobileApp.welcome.continueWithGitHub }));
+    expect((await screen.findByRole('alert')).textContent).toBe(copy.desktopAccount.errors.credentialsSignInBlocked);
+    expect(screen.queryByText(copy.mobileApp.errors.network)).toBeNull();
+
+    // Email code request refused with credentials_unavailable
+    fireEvent.click(screen.getByRole('button', { name: copy.mobileApp.welcome.continueWithEmail }));
+    fireEvent.change(screen.getByLabelText(copy.mobileApp.email.label), { target: { value: 'max@example.test' } });
+    fireEvent.click(screen.getByRole('button', { name: copy.mobileApp.email.send }));
+    expect((await screen.findByRole('alert')).textContent).toBe(copy.desktopAccount.errors.credentialsSignInBlocked);
+    expect(screen.queryByText(copy.mobileApp.errors.network)).toBeNull();
+  },
+);
+
+it('shared sign-in error mapping never returns a desktopAccount key for mobile or unspecified platforms', () => {
+  const err = { code: 'credentials_unavailable', message: 'unavailable' } as const;
+  for (const platform of ['ios', 'android', undefined] as const) {
+    expect(pageErrorKey(err, 'request', platform)).not.toMatch(/^desktopAccount\./);
+    expect(providerErrorKey(err, 'github', platform)).not.toMatch(/^desktopAccount\./);
+    expect(passkeySignInErrorKey(err, platform)).not.toMatch(/^desktopAccount\./);
+  }
+  expect(pageErrorKey(err, 'request', 'desktop')).toBe('desktopAccount.errors.credentialsSignInBlocked');
+  expect(providerErrorKey(err, 'github', 'desktop')).toBe('desktopAccount.errors.credentialsSignInBlocked');
+  expect(passkeySignInErrorKey(err, 'desktop')).toBe('desktopAccount.errors.credentialsSignInBlocked');
+});
