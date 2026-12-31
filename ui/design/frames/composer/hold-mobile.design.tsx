@@ -50,6 +50,7 @@ const withKeyboard = (overlay?: ReactNode) => () => (
 );
 
 const small: [number, number] = [375, 667];
+const narrow: [number, number] = [320, 667];
 const recording = { phase: 'recording', text: said.text, stash: said.stash, seconds: 6 } as const;
 
 const designFrames = frames([
@@ -60,6 +61,8 @@ const designFrames = frames([
   frame('c-listening', '3 · 麦克风开始收音：轻震一下，开始录音，还没出字', hold({ phase: 'listening', seconds: 1 })),
   frame('d-recording', '4 · 录音中：实时转写，上滑取消 · 松开发送', hold(recording)),
   frame('d-recording-no-live', '4e · 实时转写连不上（或说了几秒话却一直没出字）：卡片安静地说明，松手后整段识别，说的话都留着', hold({ phase: 'recording', seconds: 23, liveUnavailable: true })),
+  frame('d-recording-weak-empty', '4h · 弱网无回音（320 宽、还没出字）：预览处直接显示弱网提示，不叠实时不可用，录音不停', hold({ phase: 'listening', seconds: 4, weakConnection: true, liveUnavailable: true }), csoFixtures(), narrow),
+  frame('d-recording-weak-words', '4i · 弱网中途断流（320 宽、已有前文）：保留已出文字，下方一行显示弱网提示，不叠实时不可用', hold({ phase: 'recording', text: said.text, seconds: 8, weakConnection: true, liveUnavailable: true }), csoFixtures(), narrow),
   frame('d-recording-recorder', '4f · 这台设备的实时音频卡住了（iOS 在 48k 停止渲染，换采样率也不行）：改用系统录音，没有实时文字和音量，波形静止；卡片说明松手后整段识别', hold({ phase: 'listening', seconds: 5, liveUnavailable: true, captureState: 'recorder' })),
   frame('d-recording-no-sound', '4g · 系统录音也收不到麦克风的声音：卡片说「麦克风没有声音」，波形压平；录音不会自己结束', hold({ phase: 'listening', seconds: 4, liveUnavailable: true, captureState: 'no_sound' })),
   frame('d-recording-long', '4b · 说得很长：转写区滚动，停在最新一行，不限时长', hold({ phase: 'recording', text: saidLong.text, stash: saidLong.stash, seconds: 48 })),

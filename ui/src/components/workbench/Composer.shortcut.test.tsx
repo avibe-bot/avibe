@@ -931,10 +931,10 @@ describe('Composer native App Lock cancellation', () => {
       await waitFor(() => expect(voiceMocks.pipelineStart).toHaveBeenCalled());
       await screen.findByRole('button', { name: en.chat.compose.stopRecording });
 
-      // Now freeze timers and speak PCM frames for 3 s without any realtime preview echo.
+      // Now freeze timers and speak >= 1 s of PCM frames, then wait 3 s without any realtime preview echo.
       vi.useFakeTimers();
       await act(async () => {
-        voiceMocks.onPcm?.(pcm(0.05, 500));
+        voiceMocks.onPcm?.(pcm(0.05, 1_100));
         await vi.advanceTimersByTimeAsync(3_100);
       });
       expect(screen.getByText('Weak connection: your words will be recognized when you finish')).toBeTruthy();
@@ -965,5 +965,54 @@ describe('Composer native App Lock cancellation', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('preserves recording finalization when the composer unmounts mid-recording and restores the transcript on remount', async () => {
+    let resolveFinish!: (result: { text: string; cleanup: 'success' }) => void;
+    voiceMocks.realtimeStart.mockResolvedValue(undefined);
+    voiceMocks.realtimeFinish.mockImplementation(() => new Promise((resolve) => { resolveFinish = resolve; }));
+    voiceMocks.finish.mockImplementation(() => {
+      // Simulate async capture flush after unmount calls recorder.finish().
+      queueMicrotask(() => {
+        voiceMocks.onSegment?.(new Blob(['nav-audio'], { type: 'audio/wav' }), { durationMs: 2_000, final: true });
+        voiceMocks.onStopped?.('finish', { pendingSegmentCount: 1 });
+      });
+    });
+    apiFetch.mockImplementation((path: string) => {
+      if (path === '/api/asr/telemetry') return Promise.resolve(Response.json({ ok: true }));
+      return Promise.resolve(Response.json({ available: true, max_file_bytes: 25 * 1024 * 1024, consent: 'granted' }));
+    });
+    const stream = { getTracks: () => [{ stop: vi.fn() }] } as unknown as MediaStream;
+    voiceMocks.getUserMedia.mockResolvedValue(stream);
+    voiceMocks.pipelineStart.mockResolvedValue(true);
+
+    const view = renderComposer('unmount-keep-recording');
+    const textbox = await screen.findByRole('textbox') as HTMLTextAreaElement;
+    await screen.findByRole('button', { name: en.chat.compose.voice });
+    fireEvent.keyDown(textbox, { code: 'KeyZ', altKey: true });
+    await waitFor(() => expect(voiceMocks.pipelineStart).toHaveBeenCalled());
+    await screen.findByRole('button', { name: en.chat.compose.stopRecording });
+    act(() => {
+      voiceMocks.onPcm?.(pcm(0.05, 1_100));
+    });
+
+    // Navigate away (unmount Composer): must finish asynchronously without aborting the session!
+    view.unmount();
+    await waitFor(() => expect(voiceMocks.finish).toHaveBeenCalled());
+    await waitFor(() => expect(voiceMocks.realtimeFinish).toHaveBeenCalled());
+    expect(voiceMocks.realtimeAbort).not.toHaveBeenCalled();
+
+    // Finalization settles while away; returning to the same chat restores the transcript once
+    // and leaves the draft unlocked.
+    await act(async () => {
+      resolveFinish({ text: 'after navigation', cleanup: 'success' });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    renderComposer('unmount-keep-recording');
+    const restoredBox = await screen.findByRole('textbox') as HTMLTextAreaElement;
+    await waitFor(() => expect(restoredBox.value).toBe('after navigation'));
+    expect(restoredBox.readOnly).toBe(false);
   });
 });

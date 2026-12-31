@@ -1537,10 +1537,10 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
     await speakWithClock(pipeline, 4_000, 0.004);
     expect(onWeak).not.toHaveBeenCalled();
 
-    // 1 s of real speech followed by 2.2 s of waiting in silence -> 3 s since speech sent!
-    await speakWithClock(pipeline, 960, 0.05);
+    // 1.1 s of real speech followed by 3.1 s of waiting in silence -> 3 s since 1 s speech threshold!
+    await speakWithClock(pipeline, 1_120, 0.05);
     expect(onWeak).not.toHaveBeenCalled();
-    await speakWithClock(pipeline, 2_240, 0.004);
+    await speakWithClock(pipeline, 3_104, 0.004);
     expect(onWeak).toHaveBeenCalledExactlyOnceWith(true);
     dictation.abort();
 
@@ -1569,5 +1569,134 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
     expect(onLiveUnpaired).toHaveBeenCalledExactlyOnceWith(false);
     expect(onWeakUnpaired).not.toHaveBeenCalled();
     d2.abort();
+  });
+
+  it('never warns or suppresses words when pausing 5 s with a 200 ms cough after live words, and clears a wall-clock-only notice when words resume', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    const onWeakConnection = vi.fn();
+    const onPreviewParts = vi.fn();
+    let pipeline!: VoiceRecordingPipelineOptions;
+    let realtimeOptions!: VoiceRealtimeOptions;
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      onWeakConnection,
+      onPreviewParts,
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        realtimeOptions = options;
+        return {
+          start: async () => undefined,
+          sendPcm: () => true,
+          finish: async () => ({ text: '第一句，继续说，后面恢复了', cleanup: 'success' as const }),
+          abort: vi.fn(),
+        };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['wav']), { durationMs: 12_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 1 });
+          },
+        };
+      },
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+
+    // 1) Words arrive, then user pauses 5 s with a 200 ms cough in the middle: zero warning, next words show normally.
+    await speakWithClock(pipeline, 960, 0.05);
+    realtimeOptions.onPreview?.({ text: '第一句', stash: '' });
+    expect(onWeakConnection).not.toHaveBeenCalled();
+    await speakWithClock(pipeline, 2_000, 0.004);
+    await speakWithClock(pipeline, 224, 0.06); // ~200 ms cough / filler
+    await speakWithClock(pipeline, 2_800, 0.004);
+    expect(onWeakConnection).not.toHaveBeenCalled();
+    realtimeOptions.onPreview?.({ text: '第一句，继续说', stash: '' });
+    expect(onPreviewParts).toHaveBeenLastCalledWith({ text: '第一句，继续说', stash: '' });
+
+    // 2) User speaks 1.2 s (< 3 s) then waits 3.1 s: wall-clock shows weak connection WITHOUT latching,
+    //    so when live words arrive they clear the notice and appear normally.
+    await speakWithClock(pipeline, 1_216, 0.05);
+    expect(onWeakConnection).not.toHaveBeenCalled();
+    await speakWithClock(pipeline, 3_104, 0.004);
+    expect(onWeakConnection).toHaveBeenLastCalledWith(true);
+    realtimeOptions.onPreview?.({ text: '第一句，继续说，后面恢复了', stash: '' });
+    expect(onWeakConnection).toHaveBeenLastCalledWith(false);
+    expect(onPreviewParts).toHaveBeenLastCalledWith({ text: '第一句，继续说，后面恢复了', stash: '' });
+
+    dictation.finish();
+    await expect(dictation.done).resolves.toBe('第一句，继续说，后面恢复了');
+  });
+
+  it('shows weak connection and launches 0 ms HTTP immediately on release after 4 s continuous mid-stream speech with zero echo', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    const onWeakConnection = vi.fn();
+    const onPreviewParts = vi.fn();
+    let resolveHttp!: (result: { text: string; cleanup: 'success' }) => void;
+    const finalize = vi.fn(() => new Promise<{ text: string; cleanup: 'success' }>((resolve) => {
+      resolveHttp = resolve;
+    }));
+    let pipeline!: VoiceRecordingPipelineOptions;
+    let realtimeOptions!: VoiceRealtimeOptions;
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      onWeakConnection,
+      onPreviewParts,
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        realtimeOptions = options;
+        return {
+          start: async () => undefined,
+          sendPcm: () => true,
+          finish: () => new Promise(() => undefined),
+          abort: vi.fn(),
+        };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          enableProgressiveFallback: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['wav-4s']), { durationMs: 5_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 1 });
+          },
+        };
+      },
+      finalize,
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+
+    await speakWithClock(pipeline, 960, 0.05);
+    realtimeOptions.onPreview?.({ text: '前文', stash: '' });
+    expect(onPreviewParts).toHaveBeenCalledTimes(1);
+
+    // 4 s continuous speech without echo -> weak connection shows and latches.
+    await speakWithClock(pipeline, 4_000, 0.05);
+    expect(onWeakConnection).toHaveBeenCalledExactlyOnceWith(true);
+    realtimeOptions.onPreview?.({ text: '前文', stash: '滞' });
+    expect(onPreviewParts).toHaveBeenCalledTimes(1);
+
+    // Release launches full-take HTTP at 0 ms.
+    dictation.finish();
+    await Promise.resolve();
+    expect(finalize).toHaveBeenCalledTimes(1);
+    resolveHttp({ text: '前文加上四秒后的整句', cleanup: 'success' });
+    await expect(dictation.done).resolves.toBe('前文加上四秒后的整句');
   });
 });

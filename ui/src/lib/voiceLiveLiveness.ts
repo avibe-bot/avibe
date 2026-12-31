@@ -6,9 +6,16 @@ import { VoiceTranscriptionError } from './voiceTranscription';
  *  the connection is weak and switching release to immediate ordinary HTTP dictation. */
 export const VOICE_WEAK_CONNECTION_MS = 3_000;
 
-/** Minimum accumulated speech (~3 readings, ~96 ms) before arming the 3 s no-echo timer,
- *  so a single mic-open click in a quiet room never triggers a false weak-connection notice. */
-const MIN_SPEECH_ARM_MS = VOICE_LEVEL_INTERVAL_MS * 3;
+/** Minimum accumulated real speech (1 s at or above `VOICE_SPEECH_RMS`) since the start
+ *  or the last preview before arming the 3 s no-echo wall-clock timer, so a brief cough,
+ *  keyboard click, or filler sound while pausing on a healthy line never trips a warning. */
+export const VOICE_WEAK_SPEECH_ARM_MS = 1_000;
+
+/** Accumulated continuous speech without any preview echo (3 s): triggers weak connection
+ *  at once and, once earlier words were already shown, latches preview suppression so
+ *  lagging word-by-word trickles from a stalled socket do not keep dripping in. */
+const VOICE_WEAK_LATCH_SPEECH_MS = VOICE_WEAK_CONNECTION_MS;
+
 const PCM_SAMPLE_RATE = 16_000;
 const READING_SAMPLES = Math.round((PCM_SAMPLE_RATE * VOICE_LEVEL_INTERVAL_MS) / 1000);
 
@@ -34,15 +41,16 @@ export const isRealtimeNetworkError = (error: unknown): boolean => {
 /**
  * Tracks whether live recognition is keeping up with speech during a single take.
  *
- * - Once real speech (~96 ms at or above `VOICE_SPEECH_RMS`) has been sent and 3 s pass
- *   (by wall clock or accumulated speech) with no preview echo, fires `onWeakConnection(true)`
- *   while letting recording continue uninterrupted.
- * - A cold-start slow connection that recovers and sends its first preview before release
- *   smoothly clears `weakConnection` back to `false`.
- * - Once a take that already had live words stalls for 3 s, or hits a realtime network
- *   failure, weak-connection mode latches: lagging trickle previews are suppressed so words
- *   do not trickle in one character at a time, and release immediately launches full HTTP
- *   dictation (`isBehind() === true`) at 0 ms.
+ * - Requires at least `VOICE_WEAK_SPEECH_ARM_MS` (1 s) of accumulated real speech since the
+ *   start or the last preview before arming the `VOICE_WEAK_CONNECTION_MS` (3 s) wall-clock
+ *   no-echo timer; brief noises (cough, door, keystroke) during a pause never trigger a warning.
+ * - If only the wall-clock timer elapses (< 3 s of accumulated speech), weak-connection mode
+ *   shows without latching: if preview words arrive before release, the notice clears and live
+ *   words resume normally; if the user releases before words arrive, `isBehind()` is true so
+ *   ordinary HTTP dictation launches at 0 ms.
+ * - If continuous speech reaches 3 s without echo after words were already shown, or realtime
+ *   hits a network failure (`noteNetworkFailure`), weak-connection mode latches: lagging
+ *   trickle previews are suppressed and release launches full HTTP dictation at 0 ms.
  * - Calling `stop()` on release/cancel stops timers and suppresses all post-release previews
  *   while preserving `isBehind()` for finalization.
  */
@@ -53,7 +61,6 @@ export class VoiceLiveLiveness {
   private stopped = false;
   private everPreviewed = false;
   private speechMsSincePreview = 0;
-  private firstSpeechAt: number | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pcmSquares = 0;
   private pcmCounted = 0;
@@ -66,21 +73,21 @@ export class VoiceLiveLiveness {
     if (this.stopped || this.latched) return;
     if (!(rms >= VOICE_SPEECH_RMS)) return;
     this.speechMsSincePreview += VOICE_LEVEL_INTERVAL_MS;
-    if (this.firstSpeechAt === null) this.firstSpeechAt = Date.now();
-    if (this.speechMsSincePreview < MIN_SPEECH_ARM_MS) return;
-    if (this.speechMsSincePreview >= VOICE_WEAK_CONNECTION_MS) {
+    if (this.speechMsSincePreview < VOICE_WEAK_SPEECH_ARM_MS) return;
+    if (this.speechMsSincePreview >= VOICE_WEAK_LATCH_SPEECH_MS) {
+      // Mid-stream 3 s continuous speech without any preview latches suppression of lagging
+      // trickles; on an initial slow cold start (!everPreviewed), keep recovery open if the
+      // first preview arrives before release.
       this.trip(this.everPreviewed);
       return;
     }
     if (this.timer === null && !this.weak) {
-      const elapsed = Math.max(0, Date.now() - this.firstSpeechAt);
-      const delay = Math.max(1, VOICE_WEAK_CONNECTION_MS - elapsed);
       this.timer = setTimeout(() => {
         this.timer = null;
         if (!this.stopped && !this.latched) {
-          this.trip(this.everPreviewed);
+          this.trip(false);
         }
-      }, delay);
+      }, VOICE_WEAK_CONNECTION_MS);
     }
   }
 
@@ -102,13 +109,12 @@ export class VoiceLiveLiveness {
 
   /** Records a live preview message from the realtime socket. Returns `false` when the preview
    *  should be ignored (take already stopped, or mid-stream stall latched). Only non-empty
-   *  previews count as echo and reset the 3 s weak-connection window. */
+   *  previews count as echo and reset the weak-connection window. */
   notePreview(combinedText: string): boolean {
     if (this.stopped || this.latched) return false;
     if (combinedText.trim().length === 0) return true;
     this.clearTimer();
     this.speechMsSincePreview = 0;
-    this.firstSpeechAt = null;
     this.everPreviewed = true;
     if (this.weak) {
       this.weak = false;
@@ -133,7 +139,7 @@ export class VoiceLiveLiveness {
     return this.weak;
   }
 
-  /** True when live preview fell behind (3 s without echo or network failure), so release
+  /** True when live preview fell behind (weak connection tripped or network failed), so release
    *  should launch ordinary HTTP dictation immediately without waiting for the 4 s hedge. */
   isBehind(): boolean {
     return this.weak || this.latched;

@@ -42,10 +42,7 @@ import {
   type VoiceTelemetryOutcome,
 } from '../../lib/voiceTelemetry';
 import type { VoiceRecordingPipeline } from '../../lib/voiceRecording';
-import type {
-  VoiceRealtimeFinal,
-  VoiceRealtimeSession,
-} from '../../lib/voiceRealtime';
+import type { VoiceRealtimeSession } from '../../lib/voiceRealtime';
 import type { VoiceLiveLiveness } from '../../lib/voiceLiveLiveness';
 import {
   appRecordsEveryTake,
@@ -485,6 +482,22 @@ const formatRecordingDuration = (seconds: number): string => {
   return `${minutes}:${String(seconds % 60).padStart(2, '0')}`;
 };
 
+/** Status line shown above the composer during tap-to-dictate / ⌥Z once sent speech goes
+ *  without a live preview echo; never written into the draft. */
+export function VoiceWeakConnectionBanner({ className }: { className?: string }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      className={cn('flex items-center gap-1.5 px-2 text-xs text-muted', className)}
+      role="status"
+      data-voice-weak-connection
+    >
+      <CloudOff className="size-3.5 shrink-0" />
+      {t('voice.weakConnection')}
+    </div>
+  );
+}
+
 export interface ComposerProps {
   /** Fired with the trimmed text (+ ready attachments) when the user sends.
    *  Return (or resolve to) ``false`` to signal the send couldn't start, so the
@@ -919,10 +932,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       } catch {
         /* already stopped */
       }
-      if (recordingSessionRef.current) {
-        recordingSessionRef.current.liveness?.stop();
-        recordingSessionRef.current.abortController.abort();
-      }
+      // Stop the weak-connection liveness timer without aborting an active recording:
+      // `recorderRef.current.finish()` above flushes and finalizes the take on navigation.
+      recordingSessionRef.current?.liveness?.stop();
       voiceCaptureClaimRef.current?.release();
       voiceCaptureClaimRef.current = null;
       clearRecordingTimers();
@@ -1354,7 +1366,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   const finishRealtimeVoiceSession = async (
     session: VoiceRecordingSession,
-    voiceRuntime?: Awaited<ReturnType<typeof loadVoiceRuntime>>,
+    voiceRuntime: Awaited<ReturnType<typeof loadVoiceRuntime>>,
   ) => {
     const activeHere = !unmountedRef.current && currentVoiceKey.current === session.sessionId;
     if (activeHere) {
@@ -1372,43 +1384,22 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         void runVoiceFinalization(session).then(resolveFinalization, rejectFinalization);
         return;
       }
-      const realtime = session.realtime;
-      const immediateHedge = session.liveness?.isBehind() ?? false;
-      let settled = false;
-      let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
-      let hedgeStarted = false;
-      let hedgeDone = false;
-      let realtimeDone = false;
-      let realtimeFailure: unknown;
-      let hedgeFailure: unknown;
-      let hedgeAbort: AbortController | null = null;
-      let hedgeSegments: VoiceSegment[] | null = null;
-
-      const syncHedgeReceipts = () => {
-        if (!hedgeSegments) return;
-        for (let i = 0; i < hedgeSegments.length && i < session.segments.length; i += 1) {
-          const cloned = hedgeSegments[i];
-          const target = session.segments[i];
-          if (!cloned.final && cloned.receipt && !cloned.error && !target.receipt) {
-            target.receipt = cloned.receipt;
-            target.transcriptionStarted = true;
-          }
-        }
-      };
-
-      const finishRace = (
-        outcome:
-          | { kind: 'ok'; text: string; cleanup: VoiceCleanupOutcome; viaRealtime: boolean }
-          | { kind: 'fallback' }
-          | { kind: 'both-failed'; error: unknown },
-      ) => {
-        if (settled) return;
-        settled = true;
-        if (hedgeTimer !== null) {
-          clearTimeout(hedgeTimer);
-          hedgeTimer = null;
-        }
-        session.abortController.signal.removeEventListener('abort', onParentAbort);
+      voiceRuntime.startRealtimeFinishRace({
+        signal: session.abortController.signal,
+        realtime: session.realtime,
+        segments: session.segments,
+        immediateHedge: session.liveness?.isBehind() ?? false,
+        hedgeDelayMs: voiceRuntime.VOICE_REALTIME_FINISH_HEDGE_MS,
+        finalizeHttp: (clonedSegments, hedgeSignal) => voiceRuntime.finalizeVoiceDictation(clonedSegments, {
+          dictationId: session.dictationId,
+          before: session.insertion.before,
+          after: session.insertion.after,
+        }, {
+          signal: hedgeSignal,
+          context: session.context,
+          retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
+        }),
+      }, (outcome) => {
         if (session.abortController.signal.aborted) {
           deleteMapValueIfCurrent(voiceSessionsById, session.sessionId, session);
           resolveFinalization();
@@ -1444,118 +1435,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         activateHttpFallback(session);
         session.status = 'transcribing';
         void runVoiceFinalization(session).then(resolveFinalization, rejectFinalization);
-      };
-
-      const onParentAbort = () => {
-        hedgeAbort?.abort();
-        realtime.abort();
-        finishRace({ kind: 'both-failed', error: new VoiceTranscriptionError('cancelled') });
-      };
-
-      if (session.abortController.signal.aborted) {
-        finishRace({ kind: 'both-failed', error: new VoiceTranscriptionError('cancelled') });
-        return;
-      }
-      session.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
-
-      const startHedge = () => {
-        if (settled || hedgeStarted || session.abortController.signal.aborted) return;
-        hedgeStarted = true;
-        hedgeAbort = new AbortController();
-        hedgeSegments = session.segments.map((segment) => ({
-          ...segment,
-          task: Promise.resolve(),
-          transcriptionStarted: false,
-          error: undefined,
-        }));
-        const finalize = (voiceRuntime
-          ? Promise.resolve(voiceRuntime)
-          : loadVoiceRuntime()
-        ).then((runtime) => runtime.finalizeVoiceDictation(hedgeSegments!, {
-          dictationId: session.dictationId,
-          before: session.insertion.before,
-          after: session.insertion.after,
-        }, {
-          signal: hedgeAbort!.signal,
-          context: session.context,
-          retryUntil: Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS,
-        }));
-        void finalize.then((result) => {
-          hedgeDone = true;
-          if (settled) return;
-          if (session.abortController.signal.aborted) {
-            finishRace({ kind: 'both-failed', error: new VoiceTranscriptionError('cancelled') });
-            return;
-          }
-          if (!result.text.trim()) {
-            hedgeFailure = new VoiceTranscriptionError('empty');
-            if (realtimeDone) finishRace({ kind: 'both-failed', error: hedgeFailure });
-            return;
-          }
-          realtime.abort();
-          finishRace({ kind: 'ok', text: result.text, cleanup: result.cleanup, viaRealtime: false });
-        }, (error) => {
-          hedgeDone = true;
-          syncHedgeReceipts();
-          if (settled) return;
-          if (session.abortController.signal.aborted) {
-            finishRace({ kind: 'both-failed', error: new VoiceTranscriptionError('cancelled') });
-            return;
-          }
-          hedgeFailure = error;
-          if (realtimeDone) finishRace({ kind: 'both-failed', error: hedgeFailure ?? realtimeFailure });
-        });
-      };
-
-      let rawRealtimePromise: Promise<VoiceRealtimeFinal> | undefined;
-      try {
-        rawRealtimePromise = realtime.finish();
-      } catch (error) {
-        rawRealtimePromise = Promise.reject(error);
-      }
-      const realtimePromise = Promise.resolve(rawRealtimePromise);
-      if (immediateHedge) {
-        startHedge();
-      } else {
-        hedgeTimer = setTimeout(() => {
-          hedgeTimer = null;
-          startHedge();
-        }, voiceRuntime?.VOICE_REALTIME_FINISH_HEDGE_MS ?? 4_000);
-      }
-
-      void realtimePromise.then((result: VoiceRealtimeFinal | undefined) => {
-        realtimeDone = true;
-        if (settled) return;
-        if (session.abortController.signal.aborted) {
-          hedgeAbort?.abort();
-          finishRace({ kind: 'both-failed', error: new VoiceTranscriptionError('cancelled') });
-          return;
-        }
-        if (!result?.text?.trim()) {
-          realtimeFailure = new VoiceTranscriptionError('empty');
-          if (!hedgeStarted) {
-            finishRace({ kind: 'fallback' });
-            return;
-          }
-          if (hedgeDone) finishRace({ kind: 'both-failed', error: hedgeFailure ?? realtimeFailure });
-          return;
-        }
-        hedgeAbort?.abort();
-        finishRace({ kind: 'ok', text: result.text, cleanup: result.cleanup, viaRealtime: true });
-      }, (error) => {
-        realtimeDone = true;
-        if (settled) return;
-        if (session.abortController.signal.aborted) {
-          hedgeAbort?.abort();
-          finishRace({ kind: 'both-failed', error: new VoiceTranscriptionError('cancelled') });
-          return;
-        }
-        realtimeFailure = error;
-        if (!hedgeStarted) {
-          finishRace({ kind: 'fallback' });
-          return;
-        }
-        if (hedgeDone) finishRace({ kind: 'both-failed', error: hedgeFailure ?? realtimeFailure });
       });
     });
     try {
@@ -3288,16 +3167,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {realtimeAnnouncement ? `${t('chat.compose.voicePreview')}: ${realtimeAnnouncement}` : ''}
       </div>
-      {recording && voiceWeakConnection && (
-        <div
-          className="flex items-center gap-1.5 px-2 text-xs text-muted"
-          role="status"
-          data-voice-weak-connection
-        >
-          <CloudOff className="size-3.5 shrink-0" />
-          {t('voice.weakConnection')}
-        </div>
-      )}
+      {recording && voiceWeakConnection && <VoiceWeakConnectionBanner />}
       {holdHandsFreeControl}
       {stacked ? (
         /* Two-row box: the input across the top, then the action row — Attach
