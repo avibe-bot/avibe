@@ -586,6 +586,13 @@ def test_a_lasting_key_without_a_session_gets_the_tunnels_refusal_route_by_route
         through_the_key = answers()
     finally:
         patch.__exit__(None, None, None)
+    # One route answers the direct ingress differently, on purpose, and with less: the public
+    # name's word on the endpoint key is never given there (``direct_confirm``), where an instance
+    # would confirm itself to the very connection that was dialled. Through the tunnel it answers
+    # the question's own way: here, that this one was no question. Every other route: the same.
+    confirm = ("GET", "/api/direct/confirm")
+    assert through_the_key.pop(confirm) == (404, "not_found")
+    assert through_the_tunnel.pop(confirm) == (400, "invalid_request")
     assert through_the_key == through_the_tunnel
     refused = [status for status, _ in through_the_key.values() if status in (401, 403)]
     assert len(refused) > 0.9 * len(endpoints)

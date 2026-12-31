@@ -15242,6 +15242,10 @@ def cmd_remote_status(args):
     if link := remote_login_agent.waiting():
         result["login"] = {"state": "waiting", "expires_at": link["expires_at"]}
     if getattr(args, "json", False):
+        from vibe import tunnel_renewal
+        if tunnel_renewal.ENABLED:
+            tunnel_renewal.reporting(config, result)
+            result.update(tunnel_renewal.status(config))
         _print_cli_payload("remote_status", **result)
     else:
         _print_remote_status(result)

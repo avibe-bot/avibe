@@ -64,7 +64,13 @@ an answer close). Anything else in that field is ignored. So the backend can
 shorten or end this for every instance that still hears it, before an outage. During the silence nothing is started: no certificate is
 ordered or fetched, nothing is installed, and the endpoint key's daily
 replacement waits for the next answer, because a new key reaches clients only
-through the public origin. Whatever closes the endpoint meanwhile (the
+through the public origin. The replacement waits earlier than the silence has a
+name: the key is replaced only on a yes younger than six minutes
+(`TURNOVER_YES_MAX_AGE_SECONDS`, one report's interval and a minute), so a
+single overdue report holds it back and the next yes lets it go.
+**A stated limit:** a silence that begins within those six minutes before the
+key falls due is not seen in time; the key is replaced, and a client that
+cannot reach the public origin then has no direct path until it can. Whatever closes the endpoint meanwhile (the
 certificate's end, a changed binary, a changed setting or pairing) closes it
 until the next yes, and a process that starts in silence opens nothing: the yes
 is kept in memory only. The instance asks once at the moment the silence begins

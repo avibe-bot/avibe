@@ -369,7 +369,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 change of a desktop Runtime's program to the layer that is ready (POST /api/update/program), like an upgrade.
     # + 3 of the switch for new devices: who waits (Viewer; the handler shows each his own), an answer (Viewer; for another
     #   account's device the handler requires the Owner himself or this computer), and the switch (Owner, checked the same way).
-    assert len(endpoints) == 552
+    # + 1 question anybody may ask the public name: is this endpoint key still published (GET /api/direct/confirm).
+    assert len(endpoints) == 553
     for method, path, role in (("GET", "/api/devices/waiting", "viewer"), ("POST", "/api/devices/waiting/{key}", "viewer"),
                                ("PUT", "/api/devices/guard", "owner")):
         assert (method, path) in endpoints and http_authorization_policy(method, path.replace("{key}", "k1")).minimum_role == role

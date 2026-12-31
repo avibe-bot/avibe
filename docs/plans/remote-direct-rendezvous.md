@@ -149,6 +149,36 @@ Decided 2026-12-31 (gate deputy and steward). The iPhone App keeps one transport
 
 No endpoint private key, TLS private key, tunnel token, instance secret, session secret, cookie, or CSRF token. The transport hands the rendezvous an endpoint ID and bound socket addresses and nothing else, so there is no secret in reach to leak. Addresses are returned to signed-in users of this instance only and are not written to logs.
 
+## 6a. The public road's word on the endpoint key
+
+Decided 2026-12-31 (gate deputy and steward), for a client that remembers this instance's endpoint and dials it again without asking first (lasting admission). Such a client must know that the endpoint ID it remembers is still the one **the public name leads to**, and its signed rendezvous request cannot tell it: that request runs in the page's WebView and rides whatever the page rides, the remembered connection included, so a computer that no longer is this instance (sold, taken, replaced by a new binding) would confirm itself for ever. What a computer says about how a request reached it is that computer's own word.
+
+```http
+GET /api/direct/confirm?n=<64 lowercase hex>&p=<64 lowercase hex>
+```
+
+- `n` is 32 random bytes. `p` is `SHA-256("avibe-direct-confirm/1" || 0x00 || n || endpoint ID bytes)` of the endpoint ID the client remembers (`direct_rendezvous.confirm_proof`). The client asks natively, with no cookie, straight at the instance's public name and never through its own listener.
+- No session is read, nothing is looked up in the database, nothing is logged. The comparison is constant-time.
+
+| Answer | Meaning to the client |
+| --- | --- |
+| `200 {"current": true}` | The instance behind the public name publishes that endpoint ID now. Only this moves the client's own seven-day limit. |
+| `200 {"current": false}` | It publishes another one. **The only no:** the client forgets what it remembers and closes the remembered connection. |
+| `503` | It publishes nothing at this moment (starting, a permission being renewed, direct off, the key past its limit). Not now; never a no. |
+| `404` | Asked on the direct ingress, or under a name that is not this instance's public one. An instance must never confirm itself to the connection that was dialled from memory. |
+| `429` | Over the limit: each address has the small budget of the unauthenticated routes, and the process answers 600 a minute. |
+| `400` | Not two fields of 64 lowercase hex characters. |
+
+Everything but the two `200` answers is no answer to the client, and so is whatever stands in the instance's place: Cloudflare's own error page with the tunnel down, a portal's page, a redirect, a timeout. Nothing is moved and nothing is forgotten on those; what is remembered runs out by the client's own limit.
+
+**What a stranger gets.** Nothing without the endpoint ID. With it, one bit that a dial already tells him. The question names no key, address or user.
+
+**What it does not hold against.** The public name leads where the tunnel leads. Where a tunnel still ends at an old computer, that computer answers.
+
+A ready rendezvous answer also carries `client.sign_in` for a registered session: 32 hex characters, a hash of the pairing binding and the session's ID (`direct_rendezvous.sign_in_tag`), never either of them. A client that remembers an endpoint forgets it when an answer carries another tag than the one it remembered under, and when a sign-in page comes up.
+
+Tests, in `tests/test_direct_rendezvous.py`: `test_the_public_road_says_whether_a_remembered_endpoint_key_is_still_published`, `test_an_instance_that_publishes_nothing_says_not_now_and_never_no`, `test_the_direct_ingress_never_confirms_itself`, `test_a_malformed_question_is_no_answer`, `test_over_the_limit_the_question_is_refused_and_that_is_no_answer`, `test_a_ready_answer_names_the_sign_in_by_an_opaque_tag`.
+
 ## 7. Phase 1 and Phase 2
 
 - **Phase 1** publishes the endpoint (`DirectRendezvous.publish`) when the transport starts and whenever its addresses change, withdraws it with a reason when the transport stops, and enforces admission (`is_admitted`).

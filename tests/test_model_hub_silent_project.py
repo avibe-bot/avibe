@@ -770,6 +770,42 @@ def test_a_file_that_cannot_be_read_when_the_project_is_back_is_looked_at_again(
     assert b"fixture-" not in mine.read_bytes() and _owed(service) == []
 
 
+def test_a_look_that_fails_is_not_the_last_one_and_is_said_once(two_projects, monkeypatch, tmp_path, caplog):
+    """A file he saves while it is read, or a drive that goes away again in the middle."""
+    from core.handlers.model_hub import migration, service_usage_probe
+
+    _, _, _, gone = two_projects
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+    monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
+    drawer, clean, looks = tmp_path / "in the drawer", migration._clean_project, []
+    gone.rename(drawer)
+
+    def fails_at_first(*args):
+        looks.append(1)
+        if len(looks) < 4:
+            raise migration.TakeoverStateError("native configuration changed")
+        return clean(*args)
+
+    async def scene():
+        _new_process(service)
+        monkeypatch.setattr(migration, "_clean_project", fails_at_first)
+        drawer.rename(gone)
+        service._settle_absent_later()
+        await asyncio.wait_for(asyncio.shield(service._absent_task), 15)
+
+    async def start():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        await service.stop()
+
+    service.adapter.stop = AsyncMock()
+    asyncio.run(start())
+    caplog.clear()
+    asyncio.run(scene())
+    assert len(looks) == 4 and b"fixture-" not in (gone / ".claude/settings.json").read_bytes() and _owed(service) == []
+    assert len([record for record in caplog.records if "could not look after a project" in record.message]) == 1
+
+
 def test_a_way_back_that_was_nearly_done_is_done_and_never_turned_round(two_projects, monkeypatch, tmp_path):
     """The files have their keys again and the Hub's copies are gone. Forward from here would delete the last ones."""
     from core.handlers.model_hub import migration

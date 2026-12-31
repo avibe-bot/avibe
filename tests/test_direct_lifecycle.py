@@ -1912,6 +1912,35 @@ async def test_the_daily_key_turnover_waits_for_the_next_answer(reports, monkeyp
         assert ('retire_at', retire_at) in calls
 
 
+async def test_the_daily_key_turnover_waits_from_the_first_report_that_is_overdue(reports, monkeypatch):
+    clock = _silence_clock(monkeypatch)
+    config = _config()
+    async with _owner(config, reports) as (owner, calls, _, rv):
+        await _permission(owner, config)
+        await _wait(lambda: owner.status().state == 'running')
+        retire_at, endpoint = owner._endpoint_retire_at, rv.endpoint
+        # The key falls due with the last yes ten minutes old: a report is overdue, and that
+        # may be how a silence begins. Nothing is replaced, though the yes could still start one.
+        clock[0] = retire_at - 600
+        await _permission(owner, config)
+        clock[0] = retire_at + 1
+        await _wait(lambda: owner._turnover_waits)
+        await asyncio.sleep(0.05)
+        assert not owner._silent and owner._permission_fresh()
+        assert ('retire_at', None) in calls and owner._can_commit(owner._generation, owner._ingress)
+        assert rv.endpoint is endpoint and 'supervisor_stop' not in calls and owner._turnover_retry_at is None
+        # The next yes: now.
+        await _permission(owner, config)
+        await _wait(lambda: calls.count('supervisor_start') == 2 and owner.status().state == 'running')
+        assert 'supervisor_stop' in calls and not owner._turnover_waits
+        # With a yes of the last report it is replaced when it falls due, and waits for nobody.
+        again = owner._endpoint_retire_at
+        clock[0] = again - (module.TURNOVER_YES_MAX_AGE_SECONDS - 1)
+        await _permission(owner, config)
+        clock[0] = again
+        await _wait(lambda: calls.count('supervisor_start') == 3 and owner.status().state == 'running')
+
+
 @pytest.mark.parametrize('answer,verdict', [
     ({'ok': True, 'direct_access_allowed': False}, 'no'),
     ({'ok': True}, 'no'),  # a good answer without the field
