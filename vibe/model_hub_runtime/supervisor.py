@@ -554,11 +554,11 @@ class EngineSupervisor:
     @property
     def native_responses_enabled(self) -> bool:
         # Require the actual managed engine generation. No version or manifest grants support.
-        # The engine of the Avibe before this one may serve for a while; what this road asks of an engine is this one's.
+        # An older one may serve; what this road asks of an engine is this Avibe's own.
         generation = self._generation
         if generation is None or not generation.manifest_sha256:
             return False
-        return self.lifecycle is None or self.lifecycle.predecessor is None or generation.document() != self.lifecycle.predecessor
+        return self.lifecycle is None or not self.lifecycle.is_older(generation.asset_release_tag)
 
     def native_route_current(self, route: NativeRoute) -> bool:
         """Non-waiting generation fence for the event-loop handoff after an off-thread snapshot.

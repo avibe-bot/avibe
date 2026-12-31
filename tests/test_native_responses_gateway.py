@@ -603,16 +603,15 @@ async def test_engine_evidence_is_independent_and_no_ambiguous_replay(
 
 
 @pytest.mark.asyncio
-async def test_the_engine_of_the_version_before_is_never_offered_native(engine, tmp_path, monkeypatch):
+async def test_an_older_engine_is_never_offered_native(engine, tmp_path, monkeypatch):
     async with fixture_hub(tmp_path, monkeypatch) as hub:
-        serving = {"runtime_version": "v0", "manifest_sha256": MANIFEST}
-        hub.supervisor._generation.document = lambda: serving
-        hub.supervisor.lifecycle = SimpleNamespace(predecessor=dict(serving))
+        hub.supervisor._generation.asset_release_tag, older = "the one in use", {"the one in use"}
+        hub.supervisor.lifecycle = SimpleNamespace(is_older=older.__contains__)
         result = await resolved_launch(hub, claim(engine, "session_old", "turn_old"))
         assert result.native_responses_refusal is NativeRefusal.NO_GENERATION
         assert result.pending_first_bind is result.native_responses_grant is None
         assert not hub.sockets and not hub.frames
-        hub.supervisor.lifecycle.predecessor = None  # The packaged engine has taken over.
+        older.clear()  # The packaged engine has taken over.
         assert (await launch(hub, claim(engine, "session_new", "turn_new"))).get("native_responses_grant")
         hub.supervisor.lifecycle = None
 
