@@ -7805,8 +7805,9 @@ def _persist_pairing_impl(
             prepared = store.prepare_live(prepared)
         except Exception as exc:
             # As without avault: a computer that keeps nothing sealed is bound all the same, and the service seals it
-            # once that works. In place of sealed credentials the publication below refuses this.
-            logger.warning('Remote access credentials could not be sealed while binding: %s', type(exc).__name__)
+            # once that works. In place of sealed credentials the publication below refuses this. Not a warning: a
+            # terminal would print it right above "Binding saved".
+            logger.info('Remote access credentials could not be sealed while binding: %s', type(exc).__name__)
             prepared = {}
     with _pairing_persist_lock():
         if _read_pending_pairing_record() != (record, None):

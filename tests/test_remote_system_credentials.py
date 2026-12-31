@@ -248,6 +248,7 @@ def test_restart_opens_the_key_file_from_any_login_session(paired, custody, monk
     ('new', True, 'refused'), ('plain', True, 'refused'), ('sealed', True, 'refused'),
 ])
 def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, caplog, source, enabled, suppressed):
+    caplog.set_level('INFO', logger='vibe.remote_access')
     if source == 'sealed':
         seal(paired)
     elif source == 'new':
@@ -273,7 +274,8 @@ def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, ca
         assert result['ok'] and not remote._pending_pairing_path().exists()
         cloud = V2Config.load().remote_access.vibe_cloud
         assert cloud.instance_secret == 'new-instance-secret' and not cloud.has_sealed_credentials()
-        assert 'could not be sealed' in caplog.text and 'new-instance-secret' not in caplog.text
+        said = [r for r in caplog.records if 'could not be sealed' in r.getMessage()]
+        assert [r.levelname for r in said] == ['INFO'] and 'new-instance-secret' not in caplog.text
         # Once sealing works, the service does the rest by itself.
         from vibe import runtime
         monkeypatch.setattr(api, 'avault_system_seal', sealing)
