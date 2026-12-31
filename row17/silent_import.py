@@ -21,7 +21,7 @@ import scene  # noqa: E402
 
 WORK, VENV, MUST = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
 DISK = Path("/mnt/silent")
-bad, said, numbers, PAGES = [], [0], [], []
+bad, said, numbers, PAGES, CHOSEN = [], [0], [], [], []
 SCENES = os.environ.get("SCENES") or "page press silent unplugged login"
 
 
@@ -164,6 +164,7 @@ def cut(at, n, login=False):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({"claudeAiOauth": {"accessToken": f"inert-access-{again}", "refreshToken": f"inert-refresh-{again}", "expiresAt": int((time.time() + 86400) * 1000)}}))
         chosen, pids, reply = wanted(login), service_pids(), []
+        CHOSEN.append(chosen)
         asked = threading.Thread(target=lambda: reply.append(call("models/migration/apply", {"item_ids": chosen, "clean_api_keys": True})), daemon=True)
         asked.start()
         end = time.monotonic() + 60
@@ -186,7 +187,7 @@ def cut(at, n, login=False):
     raise SystemExit(f"never caught at {at}")
 
 
-def start_without(name, away, back, seconds):
+def start_without(name, away, back, seconds, confirmed=True):
     """Avibe starts while the disk is away; then it comes back and nobody touches anything."""
     old, was = length(), phase()
     away()
@@ -202,6 +203,14 @@ def start_without(name, away, back, seconds):
     while phase() not in (None, "complete") and time.monotonic() - returned < 100:
         time.sleep(0.2)
     settled = round(time.monotonic() - returned, 1) if phase() in (None, "complete") else None
+    if not confirmed:
+        time.sleep(60)  # Two more looks, if it still looked.
+        tries = len(lines(old, "oauth_credential_validation_failed"))
+        print(f"    a login that cannot be confirmed: tried {tries} times in {round(time.monotonic() - returned)} s, the journal {phase()!r}", flush=True)
+        again, took = call("models/migration/apply", {"item_ids": CHOSEN[-1], "clean_api_keys": True})
+        print(f"    his own press then: {took} s, {str(again)[:200]}; a chat is answered after {written(20)} s", flush=True)
+        must(tries == 3 and len(lines(old, "cannot be finished")) == 1 and phase() == "exposed", f"{name}: three tries, said once, and no more")
+        must("migration_recovery_pending" in str(again), f"{name}: his own press is tried and says that it is not finished")
     if first is None:
         first = f"not in {seconds}; {written(90)} after it was back"
     starting.wait(120)
@@ -214,7 +223,7 @@ def start_without(name, away, back, seconds):
     if MUST == "after":
         must(isinstance(first, float) and first < 30 and all(others) and max(others) < 10, f"{name}: Avibe starts and answers without the disk: {first} s, {others}")
         must(still not in (None, "complete"), f"{name}: the import waits meanwhile ({still})")
-        must(settled is not None and settled < 40, f"{name}: it is settled by itself {settled} s after the disk is back")
+        must(not confirmed or settled is not None and settled < 40, f"{name}: it is settled by itself {settled} s after the disk is back")
         must(keys == ([True, True] if was == "prepared" else [False, False]), f"{name}: cut at {was!r}, the keys are {'back' if was == 'prepared' else 'in the Hub'}: {keys}")
         rows, _ = scan()
         must(not isinstance(rows, str), f"{name}: the next look works: {str(rows)[:120]}")
@@ -265,6 +274,7 @@ def on_the_page():
     refused = round(time.monotonic() - began, 1)
     says = read(first, "2-start migration while it is silent")
     must(re.search("无法安全迁移|safely migrate|could not be migrated safely|safely", says) and refused < 15, f"the page says after {refused} s that it cannot be done")
+    print("    Claude Code to its own sign-in first:", str(call("models/agents/claude/mode", {"mode": "direct"}, "PATCH"))[:60], flush=True)
     second = opened("/settings/backends/claude")
     began = time.monotonic()
     second.locator("[role=radio]").first.wait_for(timeout=20_000)
@@ -374,7 +384,7 @@ try:
         start_without("cut off behind the keys, the disk not plugged in", unplug, plug, 75)
     if "login" in SCENES:
         cut("exposed", 5, login=True)
-        start_without("with a login, the disk silent", silence, answers, 45)
+        start_without("with a login, the disk silent", silence, answers, 45, confirmed=False)
         print("    the login's file:", (WORK / "home/.claude/.credentials.json").read_text()[:200] if (WORK / "home/.claude/.credentials.json").exists() else "gone", flush=True)
     got, _ = call("models/sources")
     print("    the sources at the end:", [(each.get("display_name"), each.get("kind"), (each.get("state") or {}).get("status"), (each.get("state") or {}).get("detail_key")) for each in got.get("sources", [])] if isinstance(got, dict) else got, flush=True)
