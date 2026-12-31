@@ -32,6 +32,7 @@ RECOVERY_ADMISSION_MARGIN_SECONDS = 1.0
 RECOVERY_EXHAUSTED_CODE = "model_hub_recovery_exhausted"
 # What a request waits for on a new machine whose engine is still being fetched, and how often it tries itself.
 ENGINE_MISSING = "engine_missing"
+ENGINE_HAS_NO_ROOM = "engine_has_no_room"
 ENGINE_MISSING_RETRY_SECONDS = 30.0
 ENGINE_SOON_SECONDS = 3.0  # An engine that is here has started by then, and nothing needs saying.
 RECOVERY_EXHAUSTED_MESSAGE = "Automatic recovery has ended. Try again or choose another model."

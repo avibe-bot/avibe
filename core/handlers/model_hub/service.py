@@ -294,6 +294,7 @@ from .resolver import (
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
 from .retry import (
+    ENGINE_HAS_NO_ROOM,
     ENGINE_MISSING,
     ENGINE_MISSING_RETRY_SECONDS,
     ENGINE_SOON_SECONDS,
@@ -1163,6 +1164,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._engine_preparation_failure_cause: str | None = None
         self._engine_was_ready = False  # Once in this process. Sources can be synced before any engine is here.
         self._first_engine_task: asyncio.Task[None] | None = None
+        self._first_engine_has_no_room = False
         self._runtime_install_reconcile_lock = asyncio.Lock()
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
@@ -10564,12 +10566,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         while True:
             changed = self.recovery.changed
+            self._first_engine_has_no_room = False
             try:
                 return await self._prepare_engine_for_demand()
             except ModelHubError as exc:
-                passes = (
+                self._first_engine_has_no_room = _is_disk_full_error(exc)
+                passes = self._first_engine_has_no_room or (
                     exc.data.get("reason") in {ENGINE_DOWNLOAD_FAILED, ENGINE_INSTALL_ALREADY_RUNNING}
-                    or _is_disk_full_error(exc)
                 )
                 if not passes or self._runtime_resume_stopped or not self.store.load().enabled:
                     raise
@@ -10589,12 +10592,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self._fetch_the_first_engine(), name="model-hub-first-engine",
             )
             fetching.add_done_callback(lambda task: task.cancelled() or task.exception())
-        waiting = RecoveryRequest(self.recovery, observer=observer, reason=ENGINE_MISSING)
+        waiting = RecoveryRequest(self.recovery, observer=observer)
         try:
-            await asyncio.wait({fetching}, timeout=ENGINE_SOON_SECONDS)
-            if not fetching.done() and (await self.adapter.status()).installed_version is None:
-                waiting.start()
-                waiting.publish("waiting")
+            while not (await asyncio.wait({fetching}, timeout=ENGINE_SOON_SECONDS))[0]:
+                if waiting.started is None and (await self.adapter.status()).installed_version is not None:
+                    continue
+                reason = ENGINE_HAS_NO_ROOM if self._first_engine_has_no_room else ENGINE_MISSING
+                if waiting.reason != reason:  # Room on the disk is the one thing only he can make.
+                    waiting.reason = reason
+                    waiting.start()
+                    waiting.publish("waiting")
             await asyncio.shield(fetching)
         finally:
             if waiting.started is not None:
