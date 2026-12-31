@@ -146,6 +146,7 @@ def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, devi
     subject = identity["sub"]
     row = conn.execute(select(known).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser)).mappings().first()
     if row and row["standing"] == WAITING and row["waits_until"] > now:
+        conn.execute(known.update().where(known.c.key == row["key"]).values(last_seen=now))  # What its page is about from now on.
         return
     waiting = conn.scalar(select(func.count()).select_from(known).where(
         known.c.binding == binding, known.c.standing == WAITING, known.c.waits_until > now, known.c.subject == subject))
@@ -213,9 +214,11 @@ def answer(conn, *, binding: str, key: str, yes: bool, by: str, device: str | No
 
 
 def of_browser(conn, binding: str, browser: str):
-    """What this browser asked for last. The cookie is the proof; an account's name is never asked for."""
+    """What this browser asked for last. The cookie is the proof; an account's name is never asked for.
+
+    A request before a device that is in: one browser may be in for one account and ask for another."""
     return conn.execute(select(known).where(known.c.browser == browser, known.c.binding == binding)
-                        .order_by(known.c.first_at.desc()).limit(1)).mappings().first()
+                        .order_by(known.c.waits_until.is_(None), known.c.last_seen.desc(), known.c.first_at.desc()).limit(1)).mappings().first()
 
 
 def state_of(row, now: int) -> str:

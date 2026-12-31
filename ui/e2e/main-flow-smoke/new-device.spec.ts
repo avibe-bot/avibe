@@ -70,7 +70,8 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
     origin = info.instances.a.origin;
     atHome = info.instances.a.local_origin;
     await harness.setIdpMode('normal', false);
-    stranger = await playwright.webkit.launch();
+    // Without the project's own arguments: CI has Chromium write a log, and WebKit does not start with that word.
+    stranger = await playwright.webkit.launch({ args: [] });
   });
 
   test.afterAll(async () => {

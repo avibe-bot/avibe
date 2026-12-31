@@ -530,6 +530,32 @@ def test_who_gives_up_leaves_no_yes_behind(install, monkeypatch, his):  # noqa: 
     assert is_in(stranger) and sign_in(monkeypatch, install, stranger).headers["Location"] == "/inbox"
 
 
+def test_the_waiting_page_is_about_the_account_that_was_tried_last(install, monkeypatch, his):  # noqa: F811
+    """One browser asked for two accounts, and the first one is tried again: the page, and giving up, are about that one."""
+    clock, right = [int(time.time())], time.time
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    shared = knock(install, monkeypatch, "member", role="member", source="email")
+    clock[0] += 10
+    assert sign_in(monkeypatch, install, shared).headers["Location"].startswith("/new-device/wait")
+    assert stands(shared)["invited"] is False
+    clock[0] += 10
+    assert sign_in(monkeypatch, install, shared, "member", role="member", source="email").headers["Location"].startswith("/new-device/wait")
+    assert len(waiting(his)) == 2, "tried again is no second request"
+    mine = next(row for row in waiting(his) if row["group"] == "mine")
+    assert answer(his, mine["id"], True).get_json() == {"state": "yes"}
+    assert (stands(shared)["state"], stands(shared)["invited"]) == ("waiting", True), "the yes was for the other account"
+    gives_up(shared)
+    assert not waiting(his)
+    assert sign_in(monkeypatch, install, shared).headers["Location"] == "/inbox", "that yes is still there"
+    # In as one account, the browser asks for the other: the page is about the request, not about the one that is in.
+    clock[0] += 60
+    assert is_in(shared) and sign_in(monkeypatch, install, shared, "member", role="member", source="email").headers["Location"].startswith("/new-device/wait")
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_known_devices.update().where(remote_known_devices.c.session_id.is_not(None)).values(last_seen=clock[0] + 5))
+    assert stands(shared)["state"] == "waiting"
+    monkeypatch.setattr(time, "time", right)
+
+
 def test_several_at_once_ring_once_in_ten_minutes(install, monkeypatch, his):  # noqa: F811
     """They knock before the first notice is out. Another account's device rings beside them."""
     with get_cached_sqlite_engine().begin() as conn:
