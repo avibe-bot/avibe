@@ -121,6 +121,7 @@ def _publish_run_rows_updated(rows: list[Any]) -> None:
                 ),
                 has_pending_callback=has_pending_callback,
                 has_owed_failure_notice=has_owed_failure_notice,
+                source_session_id=row.get("source_actor") if row.get("source_kind") == "agent" else None,
             )
             bus.publish(RUNS_UPDATED_EVENT, payload)
             if not is_controller_process():

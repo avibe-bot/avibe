@@ -31,14 +31,36 @@ if TYPE_CHECKING:
 class DelegationSafetyNet:
     def __init__(self, service: ScheduledTaskService) -> None:
         self.service = service
+        # A known open debt can outlive the failed worker by several days.
+        # No lock, writer query, or timer: only the serial scanner mutates
+        # the builder. Fall back to a wake until we have a full pass.
+        self._recipients: frozenset[str] | None = None
+        self._collecting: set[str] | None = None
+
+    def concerns_session(self, session_id: str | None, source_session_id: str | None = None) -> bool:
+        recipients = self._recipients
+        # Another Run in the same Session, or a letter it sent which never
+        # reached its destination, can be the last thing holding a notice back.
+        return (
+            recipients is None or not session_id or session_id in recipients
+            or source_session_id in recipients
+        )
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         store = self.service.request_store.sqlite_backend
         if store is None:
             return [], False
+        if cursor is None:
+            self._collecting = set()
+            self._recipients = None
+        if occupied:
+            # Excluded rows can be anywhere, including an earlier page.
+            self._collecting = None
         with store.engine.connect() as conn:
             rows = list(conn.execute(candidate_query(limit=limit + 1, cursor=cursor, occupied=occupied)).mappings())
             page = rows[:limit]
+            if self._collecting is not None:
+                self._collecting.update(row["recipient_session_id"] for row in page)
             cache = _ScanCache()
             sids_to_prefetch = [
                 sid
@@ -57,6 +79,9 @@ class DelegationSafetyNet:
                 )
                 items.append(RuntimeWorkItem(str(row["run_id"]), observation,
                                              rearm_after_process=False, cursor_only=held))
+        if len(rows) <= limit and self._collecting is not None:
+            self._recipients = frozenset(self._collecting)
+            self._collecting = None
         return items, len(rows) > limit
 
     async def process(self, item: RuntimeWorkItem) -> bool:
