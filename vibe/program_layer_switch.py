@@ -82,6 +82,8 @@ class ProgramSwitch:
             if self._forward:
                 from storage import daily_backup
 
+                if not daily_backup.has_room():
+                    return "program refused: the disk is nearly full"
                 if not daily_backup.has_copy_of(date.today()):
                     daily_backup.make_copy()
         except LayerError as exc:

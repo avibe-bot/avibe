@@ -111,11 +111,17 @@ def make_copy(*, before: str | None = None, now: datetime | None = None, source:
     with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
         if not target.exists():
             prune()
-            if shutil.disk_usage(directory).free < MIN_FREE_BYTES:
+            if not has_room():
                 raise DailyBackupError(f"less than {MIN_FREE_BYTES >> 30} GB of the disk are free")
             clone_live_database(source or paths.get_sqlite_state_path(), target)
         prune(protect=target)
     return target
+
+
+def has_room() -> bool:
+    """Whether a copy may be made now, and so whether the program may change."""
+
+    return shutil.disk_usage(paths.get_state_backups_dir().parent).free >= MIN_FREE_BYTES
 
 
 def keep_room() -> None:

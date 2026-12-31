@@ -54,6 +54,7 @@ def copies(monkeypatch):
     made = []
     monkeypatch.setattr(daily_backup, "has_copy_of", lambda day: bool(made))
     monkeypatch.setattr(daily_backup, "make_copy", lambda *, before=None: made.append(before))
+    monkeypatch.setattr(daily_backup, "has_room", lambda: True)
     return made
 
 
@@ -125,6 +126,23 @@ def test_without_the_days_copy_nothing_stops(switch, monkeypatch):
     monkeypatch.setattr(daily_backup, "make_copy", no_copy)
     change, _ = switch()
     assert "cannot clone" in change.prepare(io.StringIO())
+
+
+def test_a_full_disk_refuses_at_the_press_and_is_not_held_against_the_layer(switch, monkeypatch):
+    from core import program_layer
+    from storage import daily_backup
+    from vibe import api
+
+    monkeypatch.setattr(daily_backup, "has_room", lambda: False)
+    asked = []
+    monkeypatch.setattr(program_layer_switch, "request_change", lambda program, *, why: asked.append(program) or {"ok": None})
+    layers = SimpleNamespace(available=True, active=OLD, ready=lambda: {"name": NEW}, previous=lambda: SEALED)
+    monkeypatch.setattr(program_layer, "ProgramLayers", lambda: layers)
+    assert api.change_program(NEW) == {"ok": False, "error": "disk_full"}
+    assert api.change_program("back") == {"ok": None} and asked == [SEALED]  # Going back needs no copy.
+    change, records = switch()
+    assert change.prepare(io.StringIO()) == "program refused: the disk is nearly full"
+    assert change.go_back() is False and records.records == []
 
 
 @pytest.mark.parametrize("touches", [(), ("database",)])

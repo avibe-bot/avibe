@@ -9603,6 +9603,7 @@ def change_program(program: str) -> dict:
     """
 
     from core.program_layer import LayerError, ProgramLayers
+    from storage import daily_backup
     from vibe.program_layer_switch import request_change
 
     layers = ProgramLayers()
@@ -9619,6 +9620,8 @@ def change_program(program: str) -> dict:
         return {"ok": False, "error": exc.reason}
     if ready is None or ready["name"] != program:
         return {"ok": False, "error": "no_update_available"}
+    if not daily_backup.has_room():
+        return {"ok": False, "error": "disk_full"}  # No copy of the database can be made.
     return request_change(program, why="update")
 
 
