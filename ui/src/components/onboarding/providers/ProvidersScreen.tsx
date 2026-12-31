@@ -743,6 +743,11 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     dialogOpenRef.current = addDialog !== null || importOpen || editing !== null;
     const activeRef = React.useRef(active);
     activeRef.current = active;
+    const offlineSuspected = gatewayDownloadStopped
+      || (typeof navigator !== 'undefined' && navigator.onLine === false);
+    const offlineSuspectedRef = React.useRef(offlineSuspected);
+    offlineSuspectedRef.current = offlineSuspected;
+    const lateRetryInFlightRef = React.useRef(new Set<string>());
 
     // Saving a key does not ask the provider about it, so a refused key would look
     // exactly like a working one until the next screen came up empty. Listing its
@@ -757,8 +762,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       options?: { fromLateRetry?: boolean },
     ) => {
       const key = sourceCheckKey(source);
-      checkedRef.current.add(key);
-      setChecks((previous) => new Map(previous).set(key, { kind: 'checking' }));
+      if (options?.fromLateRetry) {
+        if (lateRetryInFlightRef.current.has(key)) return;
+        lateRetryInFlightRef.current.add(key);
+      } else {
+        checkedRef.current.add(key);
+        setChecks((previous) => new Map(previous).set(key, { kind: 'checking' }));
+      }
       let result: SourceCheck;
       try {
         const refreshed = await sendAgreed(agreed !== null, agreed, (plan) =>
@@ -770,7 +780,12 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           ? { kind: 'changed', plan }
           : sourceCheckFailure(apiFailure(error), {
             unverifiedApiKey: source.kind === 'api_key' && Boolean(source.verification_pending),
+            offlineSuspected: offlineSuspectedRef.current,
           });
+      } finally {
+        if (options?.fromLateRetry) {
+          lateRetryInFlightRef.current.delete(key);
+        }
       }
       setChecks((previous) => new Map(previous).set(key, result));
       // The listing rewrote the source's state either way; the stage reads it back.
@@ -1017,9 +1032,21 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     const warnNothingPassed = summary.kind !== 'error' && sourceRead === 'read' && (hubAdmitted || enginePendingInstall)
       && nothingPassed(sources, checks);
     const summaryTone = summary.kind === 'error' || warnNothingPassed ? 'error' : null;
-    // 「稍后再配」 stays open whenever Continue is not yet pressable (no key, downloading,
-    // offline unchecked key, or blocked), so nobody is ever held on this page.
-    const offerLater = onLater !== undefined && !(action.kind === 'continue' && !action.blocked);
+    // 「稍后再配」 stays open whenever the person cannot yet continue (no provider,
+    // downloading/stopped engine, or an unchecked offline key), without blinking in
+    // during an ordinary sub-second online key check.
+    const offerLater = onLater !== undefined
+      && !(action.kind === 'continue' && !action.blocked)
+      && !(action.kind === 'checking' && hasSource && !hasUncheckedOnly && hubAdmitted);
+    const dialogEngineWaiting: 'downloading' | 'stopped' | 'starting' | null = writeAdmitted
+      ? null
+      : gatewayPhase === 'installing'
+        ? 'downloading'
+        : gatewayPhase === 'starting'
+          ? 'starting'
+          : gatewayDownloadStopped
+            ? 'stopped'
+            : null;
     const summaryText = warnNothingPassed
       ? t('onboarding.providers.nothingPassed')
       : summary.kind === 'pending'
@@ -1117,9 +1144,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
                       {t('common.retry')}
                     </Button>
                   )}
-                  {/* The way out for someone with nothing to add yet: quiet, in the
-                      sentence above the action rather than a second control beside it,
-                      the way the assistants step offers its rescan. */}
+                  {/* Quiet way out whenever the person cannot yet continue (no provider,
+                      engine still downloading/stopped, or an offline unchecked key). */}
                   {offerLater && (
                     <Button type="button" variant="link" size="xs" className="setup-summary-later h-auto p-0"
                       disabled={!active || laterPending} onClick={onLater}>
@@ -1146,7 +1172,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             // report of what it landed, which is worse than the press it prevents.
             writable={writeAdmitted}
             apiKeyWritable={apiKeyAdmitted}
-            engineWaiting={enginePendingInstall && !writeAdmitted}
+            engineWaiting={dialogEngineWaiting}
             downloadProgress={liveDownloadProgress}
             isSelected={(slot) => slotSelected(slot, selection.selectedBackends)}
             onToggleDetected={toggleSlot}

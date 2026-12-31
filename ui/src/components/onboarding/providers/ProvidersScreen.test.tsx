@@ -2302,7 +2302,7 @@ describe('ProvidersScreen — the engine', () => {
       await act(async () => { await Promise.resolve(); await Promise.resolve(); });
       expect(gatewayCard().dataset.state).toBe('failed');
       expect(gatewayCard().dataset.failureKind).toBe('download-stopped');
-      expect(lastAction().disabled).toBe(true);
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
 
       // Background retry starts downloading (5s passive poll).
       await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
@@ -2565,5 +2565,112 @@ describe('ProvidersScreen — the engine', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps discovery_failed without upstreamStatus as failed (not unchecked) when online with engine ok', async () => {
+    const mistyped = savedKey('src_mistyped', 'openai');
+    serve({
+      runtime: runtimeOf('ok'),
+      sources: [mistyped],
+      listing: {
+        src_mistyped: new ApiCallError('discovery_failed', undefined, true, [], [], [], 502),
+      },
+    });
+    renderScreen({ runtimeRead: readyRegion(runtimeOf('ok')) });
+    await settled();
+
+    await waitFor(() => expect(cardFor('openai').dataset.check).toBe('failed'));
+    expect(within(cardFor('openai')).getByText('Could not check the key · try again')).toBeTruthy();
+    expect(summary()?.dataset.tone).toBe('error');
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+  });
+
+  it('keeps the 30s late check calm without taking Continue away from a good key beside an unchecked key', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const good = source({
+        id: 'src_good_key',
+        vendor: 'openai',
+        display_name: 'OpenAI',
+        masked_credential: 'sk-good-…1234',
+        models: [modelOf('gpt-5')],
+      });
+      const unchecked = savedKey('src_pending_key', 'anthropic');
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      const pendingLateCheck = deferred<{ source: Source; removed_hops: never[]; interrupted: never[] }>();
+      serve({ runtime: stopped, sources: [good, unchecked] });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockReturnValueOnce(pendingLateCheck.promise);
+
+      renderScreen({ runtimeRead: readyRegion(stopped), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(cardFor('anthropic').dataset.check).toBe('unchecked');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+
+      // 30s late check fires and stays in flight: neither the unchecked card nor Continue flickers.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+      });
+      expect(cardFor('anthropic').dataset.check).toBe('unchecked');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+      expect(screen.queryByRole('button', { name: 'Set up later' })).toBeNull();
+
+      pendingLateCheck.reject(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the main Add button enabled when download stopped with no key, and shows stopped copy with no spinner inside the dialog', async () => {
+    const stopped = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_progress: null,
+      },
+    });
+    const err = new ApiCallError('engine_down', 'down');
+    err.reason = 'model_hub_engine_archive_download_failed';
+    serve({ runtime: stopped, sources: [] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+
+    const { handle } = renderScreen({ runtimeRead: readyRegion(stopped) });
+    await settled();
+
+    expect(gatewayCard().dataset.state).toBe('failed');
+    expect(lastAction()).toMatchObject({
+      labelKey: 'onboarding.providers.actionAdd',
+      disabled: false,
+    });
+
+    await act(async () => { handle.current?.activate(); });
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('The download did not finish. It continues by itself once you are online.')).toBeTruthy();
+    expect(dialog.querySelector('.setup-add-wait-icon')).toBeNull();
   });
 });

@@ -604,6 +604,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.setup-add-wait[data-state='stopped'] {
+  border-color: var(--border-strong);
+  background: transparent;
+  color: var(--muted);
+}
+
 .setup-add-wait-icon {
   flex: none;
   width: 14px;

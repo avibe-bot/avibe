@@ -174,6 +174,26 @@ const designFrames = frames([
     click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
     hover: undefined,
   }),
+  screen('add-waiting-subscription-stopped', '设置向导 · 模型供应商 · 下载中断打开窗口（订阅页离线提示，无转圈）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+  }, {
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
+  screen('add-waiting-subscription-stopped-phone', '设置向导 · 模型供应商 · 下载中断打开窗口（订阅页离线提示，手机）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+  }, {
+    width: 390,
+    height: 844,
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
   screen('add-waiting-apikey', '设置向导 · 模型供应商 · 下载中打开窗口（API Key 可立即填写）', {
     sources: [],
     health: 'not_installed',

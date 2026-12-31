@@ -131,13 +131,14 @@ export const suppliedModelCount = (source: Source): number =>
  */
 export function sourceCheckFailure(
   failure: { code?: string; detail?: string; upstreamStatus?: number } | null,
-  options?: { unverifiedApiKey?: boolean },
+  options?: { unverifiedApiKey?: boolean; offlineSuspected?: boolean },
 ): SourceCheck {
   if (failure?.detail === 'modelHub.errors.authentication_failed') {
     return { kind: 'rejected', status: failure.upstreamStatus ?? null };
   }
   if (
     options?.unverifiedApiKey
+    && options?.offlineSuspected
     && failure?.code === 'discovery_failed'
     && failure.upstreamStatus === undefined
   ) {
@@ -951,7 +952,7 @@ export function providerAction(input: {
       blocked: !(canContinueWithHub || canContinueWhileDownloading),
     };
   }
-  return { kind: 'add', count: 0, blocked: !input.hubAdmitted };
+  return { kind: 'add', count: 0, blocked: !(input.hubAdmitted || input.enginePendingInstall) };
 }
 
 /** Kinds `providerAction` only ever produces from a positive pending count. */

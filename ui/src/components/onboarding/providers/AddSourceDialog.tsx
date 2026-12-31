@@ -159,10 +159,11 @@ export const AddSourceDialog: React.FC<{
   /** Whether saving an API key is admitted right now. Defaults to `writable` so
    *  callers that do not split engine vs key writes keep existing behaviour. */
   apiKeyWritable?: boolean;
-  /** The engine is still downloading (or waiting to continue downloading), so the
-   *  Subscription tab explains what sign-in is waiting for instead of showing dead
-   *  buttons silently. */
-  engineWaiting?: boolean;
+  /** Why Subscription sign-in is waiting for the engine, when not yet writable:
+   *  `downloading`: engine archive is being fetched (shows live MB when known).
+   *  `stopped`: download stopped offline (reuses the card's stopped copy, no spinner).
+   *  `starting`: downloaded engine is starting up. */
+  engineWaiting?: 'downloading' | 'stopped' | 'starting' | null;
   /** Live archive download progress shown inside the Subscription waiting notice. */
   downloadProgress?: RuntimeDownloadProgress | null;
   sources: Source[];
@@ -183,7 +184,7 @@ export const AddSourceDialog: React.FC<{
   pendingCount,
   writable,
   apiKeyWritable,
-  engineWaiting = false,
+  engineWaiting = null,
   downloadProgress = null,
   sources,
   sourceReads,
@@ -350,8 +351,8 @@ export const AddSourceDialog: React.FC<{
   const unsettled = phase.kind === 'failed' && !phase.settled;
   const keyBlocked = busy || !keyWritable || !draftComplete(draft);
   const keyPreset = apiKeyVendorPreset(draft.vendor);
-  const subscriptionWaiting = engineWaiting && !writable;
-  const waitingMb = subscriptionWaiting ? formatDownloadProgressMb(downloadProgress) : null;
+  const subscriptionWaiting = engineWaiting !== null && !writable ? engineWaiting : null;
+  const waitingMb = subscriptionWaiting === 'downloading' ? formatDownloadProgressMb(downloadProgress) : null;
 
   // Every method's primary is a write — a key saved, a sign-in started, a batch handed
   // to the takeover — so every one of them needs the screen to still admit one. The
@@ -493,13 +494,19 @@ export const AddSourceDialog: React.FC<{
 
             {active === 'subscription' && (
               <>
-                {subscriptionWaiting ? (
-                  <div className="setup-add-wait" data-state="waiting">
-                    <RefreshCw className="setup-add-wait-icon motion-safe:animate-spin" aria-hidden="true" />
+                {subscriptionWaiting !== null ? (
+                  <div className="setup-add-wait" data-state={subscriptionWaiting}>
+                    {subscriptionWaiting !== 'stopped' && (
+                      <RefreshCw className="setup-add-wait-icon motion-safe:animate-spin" aria-hidden="true" />
+                    )}
                     <span {...(waitingMb === null ? { role: 'status', 'aria-live': 'polite' as const } : {})}>
-                      {waitingMb !== null
-                        ? t('onboarding.providers.addSubscriptionWaitingProgress', waitingMb)
-                        : t('onboarding.providers.addSubscriptionWaiting')}
+                      {subscriptionWaiting === 'stopped'
+                        ? t('onboarding.providers.gatewayDownloadStopped')
+                        : subscriptionWaiting === 'starting'
+                          ? t('onboarding.providers.gatewayStarting')
+                          : waitingMb !== null
+                            ? t('onboarding.providers.addSubscriptionWaitingProgress', waitingMb)
+                            : t('onboarding.providers.addSubscriptionWaiting')}
                     </span>
                     {waitingMb !== null && (
                       <span className="sr-only" role="status" aria-live="polite">

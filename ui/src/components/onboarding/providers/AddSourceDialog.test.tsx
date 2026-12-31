@@ -93,7 +93,7 @@ type Options = {
   selected?: (slot: ProviderSlot) => boolean;
   writable?: boolean;
   apiKeyWritable?: boolean;
-  engineWaiting?: boolean;
+  engineWaiting?: 'downloading' | 'stopped' | 'starting' | null;
   downloadProgress?: { downloaded_bytes: number; total_bytes?: number } | null;
 };
 
@@ -106,7 +106,7 @@ const renderDialog = ({
   selected = () => false,
   writable = true,
   apiKeyWritable,
-  engineWaiting = false,
+  engineWaiting = null,
   downloadProgress = null,
 }: Options = {}) => {
   const view = render(
@@ -139,7 +139,7 @@ const renderDialog = ({
         pendingCount={next.pendingCount ?? pendingCount}
         writable={next.writable ?? writable}
         apiKeyWritable={next.apiKeyWritable ?? apiKeyWritable}
-        engineWaiting={next.engineWaiting ?? engineWaiting}
+        engineWaiting={next.engineWaiting !== undefined ? next.engineWaiting : engineWaiting}
         downloadProgress={next.downloadProgress !== undefined ? next.downloadProgress : downloadProgress}
         sources={next.sources ?? sources}
         sourceReads={createSourceCollectionReadAuthority()}
@@ -927,17 +927,18 @@ describe('AddSourceDialog — what comes back from an authorization', () => {
     expect(within(body()).getByLabelText('API key')).toBeTruthy();
   });
 
-  it('shows waiting copy on Subscription while fetching, keeps API Key writable, and unlocks sign-in live without losing the draft', async () => {
+  it('shows waiting copy on Subscription while fetching, stopped copy with no spinner when stopped, keeps API Key writable, and unlocks sign-in live without losing the draft', async () => {
     const user = userEvent.setup();
     const { rerender } = renderDialog({
       vendor: 'openai',
       writable: false,
       apiKeyWritable: true,
-      engineWaiting: true,
+      engineWaiting: 'downloading',
       downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
     });
 
     expect(within(body()).getByText('What the models need is still downloading (23 of 54 MB). You can sign in here afterwards.')).toBeTruthy();
+    expect(body().querySelector('.setup-add-wait-icon')).toBeTruthy();
     expect(primary().disabled).toBe(true);
     expect((within(body()).getByRole('button', { name: 'Sign in with ChatGPT' }) as HTMLButtonElement).disabled).toBe(true);
 
@@ -946,19 +947,48 @@ describe('AddSourceDialog — what comes back from an authorization', () => {
       vendor: 'openai',
       writable: false,
       apiKeyWritable: true,
-      engineWaiting: true,
+      engineWaiting: 'downloading',
       downloadProgress: null,
     });
     expect(within(body()).getByText('What the models need is still downloading. You can sign in here afterwards.')).toBeTruthy();
 
+    // Stopped download reuses the stopped-download wording with NO spinner.
+    rerender({
+      vendor: 'openai',
+      writable: false,
+      apiKeyWritable: true,
+      engineWaiting: 'stopped',
+      downloadProgress: null,
+    });
+    expect(within(body()).getByText('The download did not finish. It continues by itself once you are online.')).toBeTruthy();
+    expect(body().querySelector('.setup-add-wait-icon')).toBeNull();
+
+    // Starting (between downloaded and running) shows Starting Model Hub with spinner.
+    rerender({
+      vendor: 'openai',
+      writable: false,
+      apiKeyWritable: true,
+      engineWaiting: 'starting',
+      downloadProgress: null,
+    });
+    expect(within(body()).getByText('Starting Model Hub…')).toBeTruthy();
+    expect(body().querySelector('.setup-add-wait-icon')).toBeTruthy();
+
     await act(async () => { await i18n.changeLanguage('zh'); });
     try {
+      rerender({
+        vendor: 'openai',
+        writable: false,
+        apiKeyWritable: true,
+        engineWaiting: 'downloading',
+        downloadProgress: null,
+      });
       expect(within(body()).getByText('模型要用的组件还在下载，下载好以后就可以在这里登录。')).toBeTruthy();
       rerender({
         vendor: 'openai',
         writable: false,
         apiKeyWritable: true,
-        engineWaiting: true,
+        engineWaiting: 'downloading',
         downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
       });
       expect(within(body()).getByText('模型要用的组件还在下载（23 / 54 MB），下载好以后就可以在这里登录。')).toBeTruthy();
@@ -979,7 +1009,7 @@ describe('AddSourceDialog — what comes back from an authorization', () => {
       vendor: 'openai',
       writable: true,
       apiKeyWritable: true,
-      engineWaiting: false,
+      engineWaiting: null,
       downloadProgress: null,
     });
     expect(onClose).not.toHaveBeenCalled();

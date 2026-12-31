@@ -6502,6 +6502,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """
 
         agent = config.agents["vibey"]
+        if agent.models or agent.removed_model_ids:
+            # The user has already configured (or intentionally emptied) Vibey's
+            # catalog: never overwrite their choice on a later discovery.
+            config.vibey_supply_pending = False
+            return False
         placeable = [
             source
             for source in config.sources
@@ -6656,22 +6661,36 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         async with self._mutation_lock:
             previous = self.store.load()
             vibey = previous.agents["vibey"]
-            if previous.vibey_supply_pending or vibey.models or vibey.removed_model_ids:
+            if vibey.models or vibey.removed_model_ids:
                 return []
-            starting = self._vibey_starting_model(previous)
-            if starting is None:
-                return []
-            config = self._clone_config(previous)
-            config.agents["vibey"].models = [starting]
-            try:
-                # As for the seed, an engine that is not up must not undo the start: the
-                # config is saved first, and the Agent still has to hear about it.
-                await self._commit_synced(previous, config, rollback_on_sync_failure=False)
-            except ModelHubError:
-                if not self.store.load().agents["vibey"].models:
-                    raise
+            if previous.vibey_supply_pending:
+                config = self._clone_config(previous)
+                if not self._seed_vibey(config):
+                    return []
+                try:
+                    # An engine that is not up must not undo the seed: the config is
+                    # saved first, and the engine takes it on its next demand.
+                    await self._commit_synced(previous, config, rollback_on_sync_failure=False)
+                except ModelHubError:
+                    if self.store.load().vibey_supply_pending:
+                        raise
+                seeded_ids = [model.id for model in config.agents["vibey"].models]
+            else:
+                starting = self._vibey_starting_model(previous)
+                if starting is None:
+                    return []
+                config = self._clone_config(previous)
+                config.agents["vibey"].models = [starting]
+                try:
+                    # As for the seed, an engine that is not up must not undo the start: the
+                    # config is saved first, and the Agent still has to hear about it.
+                    await self._commit_synced(previous, config, rollback_on_sync_failure=False)
+                except ModelHubError:
+                    if not self.store.load().agents["vibey"].models:
+                        raise
+                seeded_ids = [starting.id]
         await self._announce_vibey_seed()
-        return [starting.id]
+        return seeded_ids
 
     def _ensure_models_dev_copy(self) -> None:
         """Fetch models.dev in the foreground, bounded, when no copy is cached.
@@ -7618,6 +7637,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if model.id not in ordered_ids and model.id in merged_by_id:
                         ordered_ids.append(model.id)
             agent.models = [merged_by_id[model_id] for model_id in ordered_ids]
+            if agent.backend == "vibey" and config.vibey_supply_pending and (
+                agent.models or agent.removed_model_ids
+            ):
+                config.vibey_supply_pending = False
+                for source in config.sources:
+                    self._apply_source_placement(config, source, ("vibey",))
             for model_id in caller_added_model_ids:
                 if model_id in agent.removed_model_ids:
                     agent.removed_model_ids = [
