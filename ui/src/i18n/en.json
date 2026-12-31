@@ -10725,6 +10725,39 @@
       "done": "This computer is unbound",
       "notChanged": "Not unbound. Nothing changed. avibe.bot does not allow unbinding this Avibe here; the remote access switch is back as it was before.",
       "thatComputer": "the computer running Avibe"
+    },
+    "guard": {
+      "facts": {
+        "device": "Device",
+        "account": "Account",
+        "time": "Time",
+        "from": "From",
+        "firstCame": "First came"
+      },
+      "seen": {
+        "direct": "Direct, recorded by this Avibe itself",
+        "tunnel": "Through the tunnel, reported by Cloudflare"
+      },
+      "strike": {
+        "titleIn": "Sign this device out?",
+        "leadIn": "Signed out, it cannot open your Avibe any more.",
+        "actionIn": "Sign it out",
+        "doneIn": "It is signed out.",
+        "then": "Somebody signed in with your account. Under <go>Account security</go> at avibe.bot, sign out other devices, then change how you sign in.",
+        "used": "This link has been used.",
+        "expired": "This link has expired.",
+        "expiredLead": "To sign a device out, open Settings › Devices in Avibe.",
+        "unread": "No connection right now: this link has not been read yet.",
+        "gone": "This device is no longer there.",
+        "failed": "That did not work. Try again."
+      },
+      "activity": {
+        "firstSignedIn": "{{device}} signed in for the first time",
+        "from": "{{said}} · {{from}}",
+        "formerFirstSignedIn": "A device no longer in the list signed in for the first time",
+        "signedOutLink": "{{device}} was signed out · by the link in the mail",
+        "formerSignedOutLink": "A device no longer in the list was signed out · by the link in the mail"
+      }
     }
   },
   "domainField": {

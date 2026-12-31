@@ -75,12 +75,19 @@ export type Device = {
    *  close), or is bound: never filled in from a missing answer. */
   networkOpen?: boolean;
   recent?: DeviceActivity[];
+  /** What this Avibe wrote down when the device first came. Absent for one that was there before it wrote such things down. */
+  record?: DeviceRecord;
 };
+
+/** When a device first came and from where, as this Avibe itself knows it; nothing here is taken from avibe.bot.
+ *  `direct`: over a direct connection. `tunnel`: the address is the one Cloudflare reported. */
+export type DeviceRecord = { at: string; country?: string; ip?: string; seen?: 'direct' | 'tunnel' };
 
 export type ActivityEvent =
   | { kind: 'signedIn' }
-  /** `actor`: the device it was signed out from, when this viewer may know it. */
-  | { kind: 'signedOut'; actor?: string | null }
+  | { kind: 'firstSignedIn'; country?: string; ip?: string }
+  /** `actor`: the device it was signed out from, when this viewer may know it. `link`: by the link in the mail about it. */
+  | { kind: 'signedOut'; actor?: string | null; link?: boolean }
   | { kind: 'healthRead'; data: HealthData[]; fromDay: string; toDay: string; task?: string }
   /** `label` only for the owner of the device it was created on. */
   | { kind: 'alarmCreated' | 'reminderCreated'; confirmed: boolean; label?: string }

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from storage import device_functions as gates, system_schedule_service as schedule
 from storage.db import get_cached_sqlite_engine
+from tests.test_device_legacy_attachment import registry_of_today
 from tests.test_instance_device_registry import login
 from tests.test_remote_access_vibe_cloud import _config
 from tests.test_system_schedule_service import NOW, _create, _get, _receipt, _record, isolated_state  # noqa: F401
@@ -31,6 +32,7 @@ def test_two_phones_recheck_current_gate_and_preserve_old_work(isolated_state, m
         authority, "_evaluate_record_authorization", lambda *_a, **_kw: SimpleNamespace(authorized=True, context=ctx)
     )
     engine = get_cached_sqlite_engine()
+    registry_of_today(engine)
 
     def handset(name):
         cookie = login(cfg, "owner", "owner")

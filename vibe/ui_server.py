@@ -622,7 +622,8 @@ REMOTE_OAUTH_HANDSHAKE_TTL_SECONDS = 300
 # attacker cannot supply for a victim's browser — this closes the login-CSRF that
 # a bare code+state callback URL would otherwise allow.
 REMOTE_OAUTH_DEVICE_COOKIE_NAME = "__Host-vibe_oauth_device"
-REMOTE_OAUTH_DEVICE_TTL_SECONDS = 180 * 24 * 60 * 60
+# Also what a remembered device is known by (``storage/known_devices.py``): kept as long as a browser allows.
+REMOTE_OAUTH_DEVICE_TTL_SECONDS = 400 * 24 * 60 * 60
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 TRUSTED_PROXY_IPS_ENV = declared_proxy.PEERS_ENV
 TRUSTED_PUBLIC_ORIGINS_ENV = declared_proxy.ORIGINS_ENV
@@ -2096,6 +2097,10 @@ _PWA_PUBLIC_ASSETS = frozenset(
 )
 
 
+# The page behind the mail about a new device asks for no sign-in: the link itself is the right to end that one device.
+_NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end"})
+
+
 def _remote_auth_exempt_path() -> bool:
     path = request.path
     return (
@@ -2105,6 +2110,7 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/api/mcp/oauth/callback"
         or path == "/auth/show-identity/callback"
         or path == "/auth/logout"
+        or path in _NEW_DEVICE_LINK_PATHS
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
@@ -2382,6 +2388,11 @@ def _redirect_to_vibe_cloud_login(
         path="/",
         max_age=REMOTE_OAUTH_HANDSHAKE_TTL_SECONDS,
     )
+    _set_device_cookie(response, device_id)
+    return response
+
+
+def _set_device_cookie(response, device_id: str) -> None:
     response.set_cookie(
         REMOTE_OAUTH_DEVICE_COOKIE_NAME,
         device_id,
@@ -2391,7 +2402,75 @@ def _redirect_to_vibe_cloud_login(
         path="/",
         max_age=REMOTE_OAUTH_DEVICE_TTL_SECONDS,
     )
-    return response
+
+
+def _sign_in_origin():
+    """From where this sign-in came, as far as this instance itself can tell. Shown and mailed, never a right."""
+    from storage.known_devices import Origin
+
+    def address(value: str) -> str | None:
+        try:
+            parsed = ipaddress.ip_address(value.strip())
+        except ValueError:
+            return None
+        return (getattr(parsed, "ipv4_mapped", None) or parsed).compressed
+
+    if _is_direct_ingress_request():
+        return Origin(via="direct")  # Its transport names an endpoint, not an address.
+    if _has_trusted_forwarded_metadata():
+        # Behind a proxy of the owner's own only what that proxy adds counts, as for the rate limit (``_auth_client_id``).
+        forwarded = _trusted_forwarded_client_address() if _trusted_forwarded_host() is not None else None
+        return Origin(ip=forwarded.compressed if forwarded else None)
+    if _is_loopback_peer() and (ip := address(request.headers.get("CF-Connecting-IP") or "")):
+        country = (request.headers.get("CF-IPCountry") or "").strip().upper()
+        # XX is unknown and T1 is Tor: neither is a country.
+        return Origin(ip=ip, country=country if re.fullmatch(r"[A-Z]{2}", country) and country != "XX" else None, via="tunnel")
+    return Origin()
+
+
+_REMEMBERED_SESSIONS_MAX = 4096
+_remembered_sessions: OrderedDict[str, None] = OrderedDict()
+
+
+def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
+    """Take over a device that was signed in before devices were remembered: once per session, silently.
+
+    A session issued since then was written with its device. Never in the way of the request: a busy store is
+    asked again with the next one.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+    from storage import known_devices
+    from storage.agent_session_rows import try_reserve_write_lock
+    from storage.db import get_cached_sqlite_engine
+
+    sid = str(identity.get("browser_session_id") or "")
+    binding = identity.get("_device_binding")
+    if not sid or not binding or identity.get("device_known") or sid in _remembered_sessions or _is_ui_static_request():
+        return  # A file that every browser caches is no place for a cookie.
+    try:
+        engine = get_cached_sqlite_engine()
+        with engine.connect() as conn:
+            done = known_devices.recorded(conn, sid)
+        if not done:
+            token = _oauth_device_id()
+            if not token:
+                # The same for every request of this session, however many arrive before the first cookie is stored.
+                secret = resolve_remote_access(config)[0].signing_secret
+                token = base64.urlsafe_b64encode(
+                    hmac.digest(secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")).rstrip(b"=").decode("ascii")
+                g.new_device_cookie = token
+            with engine.connect() as conn:
+                if not try_reserve_write_lock(conn):
+                    return  # Somebody is writing. This request does not wait for that; the next one asks again.
+                known_devices.take_over(conn, binding=binding, subject=str(identity["sub"]), session_id=sid,
+                                        browser=known_devices.browser_hash(token), now=int(time.time()))
+                conn.commit()
+    except (OSError, SQLAlchemyError):
+        logger.warning("a signed-in device could not be remembered yet")
+        return
+    _remembered_sessions[sid] = None
+    while len(_remembered_sessions) > _REMEMBERED_SESSIONS_MAX:
+        _remembered_sessions.popitem(last=False)
 
 
 def _restart_vibe_cloud_login_from_state(config: V2Config, state: str | None):
@@ -3057,6 +3136,7 @@ def enforce_remote_access_cookie():
         g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
+        _remember_device(config, identity)
         if remote_access.session_needs_renewal(
             payload,
             instance_kind=config.remote_access.vibe_cloud.instance_kind,
@@ -4613,6 +4693,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
     if getattr(g, "remote_session_logout", False):
         return response
+    if new_device_cookie := getattr(g, "new_device_cookie", None):
+        _set_device_cookie(response, new_device_cookie)
     # A credentialed Push worker read is not an interactive visit. It may
     # arrive regularly while the app is closed and must not keep a remote
     # browser session alive merely by refreshing its icon badge.
@@ -4664,6 +4746,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
         path="/",
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
+    if device_id := _oauth_device_id():
+        _set_device_cookie(response, device_id)  # What the device is known by outlives its sign-in.
     return response
 
 
@@ -10583,6 +10667,7 @@ def remote_access_auth_callback():
     if claims.get("nonce") != handshake_nonce:
         return _oauth_callback_error_response("invalid_oauth_nonce", next_target=next_target)
     from vibe.account_session_revoke import verified_reference
+    device_id = _oauth_device_id() or secrets.token_urlsafe(24)
     try:
         session_cookie = remote_access.make_session_cookie(
             config,
@@ -10598,6 +10683,8 @@ def remote_access_auth_callback():
             # The signed-out session this browser's own cookie names: an owner sign-out to finish.
             owner_signed_out=remote_access.signed_out_session(
                 config, request.cookies.get(remote_access.SESSION_COOKIE_NAME)),
+            browser=device_id,
+            origin=_sign_in_origin(),
         )
     except AccountSignInEnded:
         # Committed here: avibe.bot's sign-out of this account session is queued (the worker may
@@ -10623,6 +10710,7 @@ def remote_access_auth_callback():
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
     response.delete_cookie(REMOTE_OAUTH_COOKIE_NAME, path="/", secure=True, samesite="Lax")
+    _set_device_cookie(response, device_id)
     _observe_device_proof(response, config, session_cookie=session_cookie)
     return response
 
@@ -11617,6 +11705,96 @@ def device_sign_out(device_id=None):
     if caller in ids:
         _clear_remote_browser_cookie(response)
     return response
+
+
+def _new_device_link_answer(body, status=200):
+    response = jsonify(body)
+    response.status_code = status
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
+
+
+@app.route('/auth/new-device', methods=['POST'])
+@app.route('/auth/new-device/end', methods=['POST'])
+def new_device_link():
+    """What the link in the mail about a new device shows, and its one button.
+
+    The secret comes in the body, so no address and no log holds it. Looking changes nothing. A link nobody
+    was given is answered like one whose device is gone.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+    from core.handlers.mobile_health import remembered_owner
+    from core.mobile_health_contract import MobileError
+    from storage import device_registry, known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe import remote_access
+    from vibe.account_session_revoke import pairing_epoch
+
+    if _auth_rate_limited():
+        return _auth_rate_limit_response()
+    body = request.json
+    token = body.get('token') if isinstance(body, dict) and set(body) == {'token'} else None
+    if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
+        return _new_device_link_answer({'state': 'gone', 'device': None})
+    config = _load_remote_access_config()
+    if config is None or not config.remote_access.vibe_cloud.is_runtime_paired():
+        return _new_device_link_answer({'state': 'gone', 'device': None})
+    ensure_sqlite_state()
+    binding = remote_access.device_binding(config)
+
+    def of_another(row):
+        """The mail goes to the owner for everybody's devices: what to do about an account is said to him only about his own."""
+        try:
+            owner = remembered_owner(config)[0]
+        except MobileError:
+            return False
+        subject = owner['owner_subject']
+        return row['subject'] != subject if subject else row['email'].casefold() != owner['owner']
+
+    def said(state, row):
+        return {'state': state, 'device': row and {
+            'name': row['display_name'], 'kind': row['kind'], 'account': row['email'], 'at': row['first_at'],
+            'ip': row['ip'], 'country': row['country'], 'via': row['via'], 'other': of_another(row),
+        }}
+
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        row = known_devices.by_link(conn, binding, token)
+    state = known_devices.link_state(row, int(time.time()))
+    if request.path == '/auth/new-device' or state != 'ask':
+        return _new_device_link_answer(said(state, row))
+    spent = []
+
+    def spend(conn):
+        spent.append(known_devices.use_link(conn, binding, token, int(time.time())))
+        if spent[0][0] != 'ask':
+            raise PermissionError('new_device_link_spent')
+        if spent[0][1]['device_id'] != row['device_id']:
+            # The list filed it under another id since it was read: nothing is spent, the button stays.
+            raise DeviceMoved
+
+    class DeviceMoved(Exception):
+        pass
+
+    # The host's own sign-out of this one device, avibe.bot's sign-in of it included; the link is spent in the same write.
+    epoch, retired, selection = pairing_epoch(config), None, {}
+    if device_channel_release.SHIPS_V1:
+        from storage.device_cutover import open_paired_source
+        retired, selection = set(), {'open_source': open_paired_source}
+    try:
+        ids, _, _, _ = device_registry.sign_out(
+            binding, None, owner=True, caller=None, device_id=row['device_id'], now=int(time.time()),
+            lifetime=remote_access.SESSION_ABSOLUTE_TTL_SECONDS, delegate=True, host_epoch=epoch, receipt_scope=epoch,
+            by_owner=True, prepare=spend, actor='link', retired_channel_devices=retired, **selection)
+    except PermissionError:
+        return _new_device_link_answer(said(*spent[0]))
+    except (DeviceMoved, MobileError, SQLAlchemyError):  # Busy, or changed since it was read: nothing was spent.
+        return _new_device_link_answer({'error': 'try_again'}, 503)
+    for sid in ids:
+        remote_access.publish_browser_session_revoked(sid)
+    return _new_device_link_answer(said('done', row))
 
 
 _unbind_confirmations = {}

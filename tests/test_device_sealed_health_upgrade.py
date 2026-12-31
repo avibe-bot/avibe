@@ -20,6 +20,7 @@ from tests.test_device_channel_schedule_flow import create as create_alarm
 from tests.test_device_health_cleanup import pair_health_install, phone
 from tests.test_device_health_consent import Phone
 from tests.test_device_health_release_compat import run_phone, source as released_source
+from tests.test_device_legacy_attachment import registry_of_today
 from tests.fixtures.device_serving_origin import serving_paired_origin
 from vibe.authorization import AuthorizationContext
 
@@ -44,6 +45,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
     monkeypatch.delenv('AVIBE_SESSION_ID',raising=False)
     with parent_writer_context(monkeypatch, tmp_path):
         ensure_sqlite_state()
+        registry_of_today()
         config = V2Config.load()
         pair_health_install(config,monkeypatch)
         if historical_intent:
