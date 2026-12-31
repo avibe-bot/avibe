@@ -151,7 +151,7 @@ async def test_selector_survives_inventory_changes_and_cooldown(hub):
     after = svc._clone_config(before)
     after.sources[0].models.append(replace(src.models[0], id="moon-medium"))
     assert not svc._inventory_removed_hops(before, after)
-    assert not svc._moves_supply(before, after)
+    assert not svc._moves_supply(before, after, frozenset())
     gateway = ModelHubTurnGateway(svc)
     try:
         router = ModelHubRuntimeRouter(service=svc, turn_gateway=gateway)

@@ -30,10 +30,10 @@ function Where() {
   return <div data-testid="where">{location.pathname}</div>;
 }
 
-function mount(path = '/settings/remote-access/connection', remote = false, letters?: boolean) {
+function mount(path = '/settings/remote-access/connection', remote = false, letters?: boolean, instanceKind: 'personal' | 'organization' = 'personal') {
   const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
   return render(
-    <InstanceAuthorizationContext.Provider value={{ remote, instanceKind: 'personal', instanceRole: 'owner', capabilities, letters }}>
+    <InstanceAuthorizationContext.Provider value={{ remote, instanceKind, instanceRole: 'owner', capabilities, letters }}>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/settings/remote-access/connection" element={<><ConnectionPage /><Where /></>} />
@@ -1009,6 +1009,32 @@ describe('ConnectionPage · binding again', () => {
     expect(follow).not.toHaveBeenCalled();
     expect(readClaimMarker()).toBeNull();
     expect((screen.getByRole('button', { name: '重新绑定' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('names the way in the terminal for an organization, whose Avibe avibe.bot does not bind again from this page', async () => {
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready' });
+    const way = said('这个 Avibe 属于一个组织，要在终端里重新绑定：在运行 Avibe 的那台电脑上打开终端，运行 vibe remote login，用拥有这个 Avibe 的账号登录。');
+    const keeps = said('地址、能打开它的人和对话都不变；手机和浏览器要重新登录一次。');
+    const page = mount(undefined, false, undefined, 'organization');
+    expect(await screen.findByText(way)).toBeTruthy();
+    expect(screen.getByText(keeps)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '重新绑定' })).toBeNull();
+    page.unmount();
+
+    // Also from afar, where there is no page at the computer to send him to.
+    const afar = mount(undefined, true, undefined, 'organization');
+    expect(await screen.findByText(way)).toBeTruthy();
+    afar.unmount();
+
+    // In Avibe Desktop nothing goes on in a browser; and what avibe.bot refuses may not come back as it was.
+    const inBrowser = said('重新绑定会在这台电脑的浏览器里继续。');
+    const desktop = view({ rebind: { state: 'ready', organization: true, rejected: true }, rebindNeedsBrowser: true });
+    expect(screen.getByText(way)).toBeTruthy();
+    expect(screen.queryByText(inBrowser)).toBeNull();
+    expect(screen.queryByText(keeps)).toBeNull();
+    desktop.unmount();
+    view({ rebind: { state: 'ready' }, rebindNeedsBrowser: true });
+    expect(screen.getByText(inBrowser)).toBeTruthy();
   });
 
   it('offers nothing after an unexplained refusal, and continues an unfinished attempt instead of starting one', async () => {

@@ -260,7 +260,7 @@ function glide(
           [{ transform: `translateY(${from}px)` }, { transform: 'translateY(0px)' }],
           animOpts,
         );
-        void anim.finished.then(() => { column.style.willChange = ''; }, () => {});
+        boundAnimation(anim, timing.duration, delay, () => { column.style.willChange = ''; });
         return anim;
       })();
   animation.id = GLIDE;
@@ -268,13 +268,41 @@ function glide(
   return animation;
 }
 
+/** Fallback ceiling (ms) past an animation's declared duration+delay so a stalled Web Animation
+ *  (e.g. headless WebKit or a backgrounded tab) never leaves a departing ghost painted forever or
+ *  an entering row stuck invisible at `opacity: 0`. */
+const ANIMATION_FALLBACK_PAD_MS = 250;
+
+function boundAnimation(animation: Animation, durationMs: number, delayMs: number, onSettle: () => void): () => void {
+  let settled = false;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    onSettle();
+  };
+  const timer = window.setTimeout(() => {
+    try {
+      animation.cancel();
+    } catch {
+      // Already idle or detached.
+    }
+    finish();
+  }, Math.max(0, durationMs) + Math.max(0, delayMs) + ANIMATION_FALLBACK_PAD_MS);
+  void animation.finished.then(finish, finish);
+  return finish;
+}
+
 /** One element's entrance: a transform on the content spring and a fade, optionally a beat late. */
 function enter(column: HTMLElement, el: HTMLElement, tokens: Tokens, { origin, from, fade, delay = 0 }: { origin: string; from: string; fade: MotionTiming; delay?: number }) {
   el.style.transformOrigin = origin;
-  el.animate([{ opacity: 0 }, { opacity: 1 }], { ...fade, delay, fill: 'backwards' });
+  const fadeAnim = el.animate([{ opacity: 0 }, { opacity: 1 }], { ...fade, delay, fill: 'backwards' });
+  boundAnimation(fadeAnim, fade.duration, delay, () => {});
   const rise = el.animate([{ transform: from }, { transform: 'none' }], { ...tokens.rise, delay, fill: 'backwards' });
   trackActiveMotion(column, rise);
-  void rise.finished.then(() => { el.style.transformOrigin = ''; }, () => {});
+  boundAnimation(rise, tokens.rise.duration, delay, () => {
+    el.style.transformOrigin = '';
+  });
 }
 
 /** Whether `item` is one the Harness group `head` lays out when it opens: one of its members, or its
@@ -1220,6 +1248,10 @@ const GHOST_STRIP_MARKS = [
   'data-quick-replies-held',
   REV_BLOCK_KEY_ATTRIBUTE,
   'data-message-bubble',
+  'data-own-bubble',
+  'data-undelivered',
+  'data-unsent',
+  'role',
   'data-message-withdrawn',
   'data-head-stamp',
   'data-revision-end-sentinel',
@@ -1241,6 +1273,7 @@ function ghostOf(column: HTMLElement, departure: Placed): HTMLElement {
   const ghost = departure.node.cloneNode(true) as HTMLElement;
   // A copy is nothing the transcript or its scroller may take for an item.
   stripGhostMarks(ghost);
+  ghost.setAttribute('data-transcript-ghost', '');
   if (departure.dotStates?.length) {
     // Freeze the typing dots at the exact brightness/position they had when leaving
     // so cloning does not restart their CSS pulse animation from frame 0.
@@ -1424,22 +1457,49 @@ function leave(
   tokens: Tokens,
   bodyOnly = false,
   workingTiming?: MotionTiming,
+  activeGhosts?: Set<{ stop: () => void }>,
 ): Animation {
   const ghost = ghostOf(column, bodyOnly && departure.body ? departure.body : departure);
+  const animations: Animation[] = [];
   let animation: Animation;
+  let durationMs: number;
   // Held at its last frame until the copy is gone, so it can never show again for a frame.
   if (reduced) {
+    durationMs = tokens.fadeOutFast.duration;
     animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { ...tokens.fadeOutFast, fill: 'forwards' });
+    animations.push(animation);
   } else if (departure.kind === 'working') {
-    animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { ...(workingTiming ?? tokens.fadeOutInstant), fill: 'forwards' });
+    const timing = workingTiming ?? tokens.fadeOutInstant;
+    durationMs = timing.duration;
+    animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { ...timing, fill: 'forwards' });
+    animations.push(animation);
   } else {
     // The way it came: back down under the composer, shrinking to where it grew from, fading.
     ghost.style.transformOrigin = 'bottom right';
     const sink = `translateY(${tokens.offset}px) scale(${tokens.scaleEnter})`;
-    ghost.animate([{ transform: 'none' }, { transform: sink }], { ...tokens.sinkMove, fill: 'forwards' });
+    animations.push(ghost.animate([{ transform: 'none' }, { transform: sink }], { ...tokens.sinkMove, fill: 'forwards' }));
+    durationMs = Math.max(tokens.sinkMove.duration, tokens.fadeOutBase.duration);
     animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { ...tokens.fadeOutBase, fill: 'forwards' });
+    animations.push(animation);
   }
-  void animation.finished.then(() => ghost.remove(), () => ghost.remove());
+  const entry = { stop: () => {} };
+  const cleanup = () => {
+    activeGhosts?.delete(entry);
+    for (const anim of animations) {
+      try {
+        if (anim.playState !== 'finished' && anim.playState !== 'idle') anim.cancel();
+      } catch {
+        // Ignore already-settled animations.
+      }
+    }
+    ghost.remove();
+  };
+  const stop = boundAnimation(animation, durationMs, 0, cleanup);
+  entry.stop = () => {
+    activeGhosts?.delete(entry);
+    stop();
+  };
+  activeGhosts?.add(entry);
   return animation;
 }
 
@@ -1485,6 +1545,7 @@ export function useTranscriptMotion({
   // The copies of the turn at work still fading where it was, and when each is faint enough for what
   // comes in there to start (ms into its fade).
   const fading = useRef<{ fade: Animation; clearAt: number }[]>([]);
+  const activeLeaveGhosts = useRef(new Set<{ stop: () => void }>());
   // The item whose disclosure control the reader just tapped to open it, and what a disclosure opens that
   // the last commit showed (so only what one opens now shows itself, never what a read brings back, and
   // an element shown again after it was gone counts as new).
@@ -1515,10 +1576,19 @@ export function useTranscriptMotion({
     for (const id of [...activeSwaps.current.keys()]) cancelSwapVisuals(id);
   }, [cancelSwapVisuals]);
 
-  // Clean up active swap ghosts/washes when the session changes, the surface hides, or the switch turns off.
+  const clearLeaveGhosts = useCallback(() => {
+    for (const entry of [...activeLeaveGhosts.current]) entry.stop();
+    activeLeaveGhosts.current.clear();
+    fading.current = [];
+  }, []);
+
+  // Clean up active swap ghosts/washes and departing ghosts when the session changes or unmounts.
   useEffect(() => {
-    return cancelAllSwaps;
-  }, [sessionId, cancelAllSwaps]);
+    return () => {
+      cancelAllSwaps();
+      clearLeaveGhosts();
+    };
+  }, [sessionId, cancelAllSwaps, clearLeaveGhosts]);
 
   useEffect(() => {
     if (!surfaceVisible || !reviseLatestEnabled) cancelAllSwaps();
@@ -2208,7 +2278,7 @@ export function useTranscriptMotion({
         departure.kind === 'working' && (reduced || workingLeavingAlone)
           ? tokens.fadeOutFast
           : tokens.fadeOutInstant;
-      const fade = leave(column, departure, reduced, tokens, bodyOnly, workingFade);
+      const fade = leave(column, departure, reduced, tokens, bodyOnly, workingFade, activeLeaveGhosts.current);
       if (departure.kind === 'working' && !bodyOnly) {
         fading.current.push({ fade, clearAt: timeToProgress(workingFade, HANDOFF_PROGRESS) });
       }
@@ -2252,12 +2322,18 @@ export function useTranscriptMotion({
       if (item === reply) {
         // The body grows from where the bubble's body was (its top-left corner), and the rest fades in.
         bodyOf(item).forEach((part, index) => {
-          if (index === 0 && !reduced) enter(column, part, tokens, { origin: 'top left', from: `scale(${tokens.scaleEnter})`, fade: tokens.fadeInBase });
-          else part.animate([{ opacity: 0 }, { opacity: 1 }], { ...(reduced ? tokens.fadeInFast : tokens.fadeInBase), fill: 'backwards' });
+          if (index === 0 && !reduced) {
+            enter(column, part, tokens, { origin: 'top left', from: `scale(${tokens.scaleEnter})`, fade: tokens.fadeInBase });
+          } else {
+            const fadeTiming = reduced ? tokens.fadeInFast : tokens.fadeInBase;
+            const fadeAnim = part.animate([{ opacity: 0 }, { opacity: 1 }], { ...fadeTiming, fill: 'backwards' });
+            boundAnimation(fadeAnim, fadeTiming.duration, 0, () => {});
+          }
         });
       } else if (reduced || handover) {
         const fade = reduced ? tokens.fadeInFast : { duration: tokens.handover, easing: 'ease-out' };
-        item.animate([{ opacity: 0 }, { opacity: 1 }], { ...fade, delay: handoff, fill: 'backwards' });
+        const fadeAnim = item.animate([{ opacity: 0 }, { opacity: 1 }], { ...fade, delay: handoff, fill: 'backwards' });
+        boundAnimation(fadeAnim, fade.duration, handoff, () => {});
       } else if (onRight(item)) {
         // From the composer: up from behind its edge, out of the corner nearest it.
         enter(column, item, tokens, {

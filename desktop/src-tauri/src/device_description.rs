@@ -154,6 +154,26 @@ fn installation_id(seed: &[u8; 32], origin: &str) -> String {
     hex(&hash.finalize())
 }
 
+/// The value of the private cookie by which the instance `instance_id` at
+/// `origin` knows this installation at its next sign-in
+/// (`docs/plans/new-device-sign-in.md`). Made from the seed instead of kept: a
+/// run saves nothing of a sign-in. It belongs to the address, as a browser's
+/// does: avibe.bot names both, and could name the ID with another address.
+pub(crate) fn device_cookie(app: &AppHandle, instance_id: &str, origin: &Url) -> Option<String> {
+    let origin = origin.origin().ascii_serialization();
+    Some(device_secret(&facts(app)?.seed, instance_id, &origin))
+}
+
+fn device_secret(seed: &[u8; 32], instance_id: &str, origin: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"avibe-desktop-device-cookie:v1\0");
+    hash.update(seed);
+    hash.update(instance_id.as_bytes());
+    hash.update(b"\0");
+    hash.update(origin.as_bytes());
+    hex(&hash.finalize())
+}
+
 /// The seed kept in `directory`; made the first time. A seed that cannot be
 /// read is replaced: the computer is then listed anew, never as another one.
 fn seed(directory: &Path) -> Option<[u8; 32]> {
@@ -374,6 +394,18 @@ mod tests {
                 "/topics/",
             ]
         );
+    }
+
+    #[test]
+    fn each_instance_gets_its_own_device_cookie_and_it_is_not_the_id_it_is_told() {
+        let seed = [7u8; 32];
+        let alex = "https://alex.avibe.bot";
+        let one = device_secret(&seed, "inst-1", alex);
+        assert_eq!(one, device_secret(&seed, "inst-1", alex));
+        assert_ne!(one, device_secret(&seed, "inst-1", "https://sam.avibe.bot"));
+        assert_ne!(one, device_secret(&seed, "inst-2", alex));
+        assert_ne!(one, device_secret(&[8u8; 32], "inst-1", alex));
+        assert_ne!(one, installation_id(&seed, alex));
     }
 
     #[test]

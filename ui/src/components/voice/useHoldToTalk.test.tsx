@@ -6173,7 +6173,10 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     await flush();
     expect(pipeline.takes[0].landed).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledTimes(2);
-    expect(send).toHaveBeenNthCalledWith(2, '第二句完整', { input: 'voice' });
+    expect(send).toHaveBeenNthCalledWith(2, '第二句完整', {
+      input: 'voice',
+      client_message_id: expect.any(String),
+    });
     expect(hold.phase).toBe('settling');
     expect(hold.outcome).toBeNull();
 
@@ -6226,7 +6229,10 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     up(el);
     await act(async () => pipeline.takes[1].resolve('第二句继续'));
     await flush();
-    expect(send).toHaveBeenNthCalledWith(2, '第二句继续', { input: 'voice' });
+    expect(send).toHaveBeenNthCalledWith(2, '第二句继续', {
+      input: 'voice',
+      client_message_id: expect.any(String),
+    });
     expect(pipeline.takes[1].landed).toHaveBeenCalledOnce();
     expect(hold.phase).toBe('idle');
     expect(hold.outcome).toBe('sent');

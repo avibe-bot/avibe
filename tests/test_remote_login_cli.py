@@ -87,14 +87,15 @@ def test_whoever_opened_the_link_gets_nothing_without_the_yes_here(terminal, ser
 
 @pytest.mark.parametrize("argv", [("remote", "login"), ("remote",)])
 def test_a_bound_computer_is_left_exactly_as_it_is(bound_terminal, service, monkeypatch, capsys, argv):
-    before = _binding()
+    before, bound_terminal.answers = _binding(), [""]
     monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a bind request was started"))
 
     assert _command(monkeypatch, *argv) == 0
 
     out = capsys.readouterr().out
     assert "already configured" in out and "vibe remote rebind" in out and "vibe remote pair" not in out
-    assert _binding() == before and not bound_terminal.prompts and not service.starts
+    # Only who typed `login` is asked whether he wants to sign in again: see test_remote_login_bound.
+    assert _binding() == before and len(bound_terminal.prompts) == (argv[-1] == "login") and not service.starts
 
 
 @pytest.mark.parametrize("state", [

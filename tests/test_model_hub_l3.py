@@ -10083,6 +10083,118 @@ def test_failure_notice_route_check_reads_native_readiness_off_loop(tmp_path: Pa
     assert readiness_threads and threading.get_ident() not in readiness_threads
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["get_agent_chain", "get_agent_chains", "preview_agent_chain", "probe_agent", "launch"])
+async def test_native_readiness_does_not_hold_the_controller(tmp_path, monkeypatch, operation):
+    """A stalled CLI home must leave unrelated RPCs runnable and recovery on its owning loop."""
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+    from modules.agents import model_hub
+    from vibe import codex_config
+
+    native = _source("src_nativecli1", "Native CLI", channel="native_cli", status="active")
+    service = _service(tmp_path, sources=[native])
+    model = _canonicalize_fixed_test_routes(service)["codex"]
+    router = ModelHubRuntimeRouter(service=service, overlay_path=tmp_path / "overlay.json")
+    cli = SimpleNamespace(enabled=True, cli_path="codex")
+    monkeypatch.setattr(model_hub, "load_config_or_default", lambda: SimpleNamespace(agents=SimpleNamespace(codex=cli)))
+    monkeypatch.setattr(model_hub.shutil, "which", lambda path: path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    annotations = service.recovery.annotations
+
+    def on_owner(config):
+        assert asyncio.get_running_loop() is loop
+        return annotations(config)
+
+    def stalled():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(2), "controller could not run the unrelated RPC"
+        return {}  # Active, verified OAuth needs no ChatGPT token in the file.
+
+    monkeypatch.setattr(service.recovery, "annotations", on_owner)
+    monkeypatch.setattr(codex_config, "read_codex_auth_state", stalled)
+    override = {"hops": [{"source_id": native.id, "model_id": "shared-model"}]}
+    payload = {"backend": "codex", "model_id": model, "chain": {"manual_override": override}}
+    pending = asyncio.create_task(router.resolve("codex", model) if operation == "launch" else
+                                  dispatch_model_hub_rpc(service, operation, payload))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await dispatch_model_hub_rpc(service, "get_opencode_public_models", {})
+        assert not pending.done()
+    finally:
+        release.set()
+        result = await pending
+    if operation == "launch":
+        assert result.channel == "native_cli"
+    elif operation == "probe_agent":
+        assert result["reachable"]
+    elif operation == "get_agent_chains":
+        assert next(row for row in result if row["model_id"] == model)["current"]["source_id"] == native.id
+    else:
+        assert result["current"]["source_id"] == native.id
+
+
+@pytest.mark.asyncio
+async def test_native_timeout_refuses_launch_and_edit_but_finishes_settlement(tmp_path, monkeypatch):
+    """MH-RES-LIVE-003: the same hung read cannot silently reroute a launch, admit an edit or strand a failed stream."""
+    from core import folder_health
+    from core.handlers.model_hub import service as hub
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+
+    backup = _source("src_primary01", "Backup")
+    native = _source("src_nativecli1", "Native CLI", channel="native_cli", vendor="anthropic", protocol="anthropic")
+    service = _service(tmp_path, sources=[native, backup])
+    model = _canonicalize_fixed_test_routes(service)["claude"]
+    before = service.store.load().to_payload()
+    release = threading.Event()
+    calls = []
+
+    def stalled(backend):
+        calls.append(backend)
+        assert release.wait(5), "late result must not be awaited"
+        return True
+
+    router = ModelHubRuntimeRouter(service=service, native_cli_ready=stalled, overlay_path=tmp_path / "overlay.json")
+
+    async def short_read(root, operation, **kwargs):
+        return await folder_health.read_folder(root, operation, timeout=0.1, **kwargs)
+
+    monkeypatch.setattr(hub, "read_folder", short_read)
+    try:
+        with pytest.raises(ModelHubError) as launch:
+            await router.resolve("claude", model)
+        assert launch.value.code == "mapping_target_unavailable"
+        with pytest.raises(ModelHubError) as edit:
+            await service.set_agent_chain("claude", model, {"hops": [{"source_id": backup.id, "model_id": "shared-model"}]})
+        assert edit.value.code == "mapping_target_unavailable"
+        assert service.store.load().to_payload() == before
+        assert not service._mutation_lock.locked()
+        chain = await dispatch_model_hub_rpc(service, "get_agent_chain", {"backend": "claude", "model_id": model})
+        assert chain["chain"][0]["reason"] == "native_cli_unavailable"
+        assert chain["current"]["source_id"] == backup.id
+
+        resolved = ResolvedInvocation(
+            backend="claude", requested_model_id=model, source_id=backup.id, source_label=backup.display_name,
+            model_id="shared-model", handle=None, outcome=None, credential_ref=backup.credential_ref,
+            settlement_generation=service._reserve_settlement_generation(backup.id),
+        )
+        outcome = _outcome(RawOutcomeKind.HTTP_ERROR, status=401, code="authentication_error",
+                           source_id=backup.id, stream_started=True)
+        recorded = Mock()
+        settlement = await service.settle_handle_outcome(
+            resolved, outcome, termination_origin="upstream_terminal", record_attempt=recorded,
+        )
+        recorded.assert_called_once()
+        assert settlement.turn_outcome.supply_facts.supply_state == "interrupted"
+        assert service.store.load().sources[1].state_for("shared-model").status == "needs_action"
+        assert calls == ["claude"]  # The timed-out worker retains admission until it returns.
+    finally:
+        release.set()
+
+
 def test_native_chain_visibility_and_probe_readiness(tmp_path: Path) -> None:
     native = _source(
         "src_nativecli1",
