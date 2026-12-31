@@ -5002,3 +5002,57 @@ async fn passive_recovery_reattach_adopts_unbundled_origin_override_without_laun
     assert_eq!(reattached.notice.code, BootstrapNoticeCode::Adopted);
     assert_eq!(launcher.calls(), 0);
 }
+
+#[tokio::test]
+async fn only_first_automatic_recovery_requests_keeping_unresponsive_ui() {
+    #[derive(Clone, Default)]
+    struct OptionRecordingLauncher {
+        calls: Arc<Mutex<Vec<(bool, bool)>>>,
+    }
+    impl RuntimeLauncher for OptionRecordingLauncher {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+    impl ResolvedRuntimeLauncher for OptionRecordingLauncher {
+        fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+            Ok(origin())
+        }
+        fn expected_runtime_id(&self) -> Option<&str> {
+            Some("own-runtime")
+        }
+        fn launch(&self, hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+            self.launch_with_options(hand_over, Duration::from_secs(1), false)
+        }
+        fn launch_with_options(
+            &self,
+            hand_over: bool,
+            _ready_timeout: Duration,
+            keep_unresponsive_ui: bool,
+        ) -> Result<LaunchedRuntime, LaunchError> {
+            self.calls.lock().unwrap().push((hand_over, keep_unresponsive_ui));
+            Ok(LaunchedRuntime {
+                pid: 42,
+                watch: LaunchWatch::exited(LaunchExit::Started),
+            })
+        }
+    }
+
+    for (trigger, expected_handover, expected_keep_ui) in [
+        (BootstrapTrigger::Launch, true, false),
+        (BootstrapTrigger::Retry, true, false),
+        (BootstrapTrigger::Recovery, false, true),
+        (BootstrapTrigger::RecoveryReplace, false, false),
+    ] {
+        let launcher = OptionRecordingLauncher::default();
+        let probe = FakeProbe::serving([Served::Nothing, Served::Ready(Some("own-runtime".to_owned()))]);
+        let host = RuntimeHost::new(probe, Arc::new(launcher.clone()), fast_settings());
+        let status = host.bootstrap(&Recorder::default(), trigger).await;
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert_eq!(
+            *launcher.calls.lock().unwrap(),
+            vec![(expected_handover, expected_keep_ui)],
+            "trigger {trigger:?} launch options"
+        );
+    }
+}

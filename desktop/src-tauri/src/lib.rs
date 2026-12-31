@@ -127,6 +127,15 @@ const EXTERNAL_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 /// starting a second service.
 const RECOVERY_RECONNECT_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long an outage must stay unanswered before passive recovery escalates
+/// to a replacement `vibe start` (without `AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI`)
+/// so a permanently hung UI process is replaced automatically.
+const RECOVERY_REPLACE_INITIAL_DELAY: Duration = Duration::from_secs(5 * 60);
+
+/// Upper bound on the growing pause between subsequent replacement recovery
+/// attempts during a prolonged outage.
+const RECOVERY_REPLACE_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
+
 /// Error code returned to a detached local Workbench that asks the shell for a
 /// native action while the shell is not attached and is reconnecting.
 pub(crate) const DESKTOP_SHELL_RECONNECTING_ERROR: &str = "desktop_shell_reconnecting";
@@ -464,6 +473,7 @@ struct Shell {
     window_generation: Arc<AtomicU64>,
     monitor_generation: Arc<AtomicU64>,
     reconnecting: Arc<AtomicBool>,
+    connection_clear_pending: Arc<AtomicBool>,
     connection_store: Mutex<Option<avibe_runtime_host::update_status::ShellConnectionStore>>,
     dialog_pending: AtomicBool,
     exit_authorized: AtomicBool,
@@ -482,6 +492,7 @@ impl Shell {
             window_generation: Arc::new(AtomicU64::new(0)),
             monitor_generation: Arc::new(AtomicU64::new(0)),
             reconnecting: Arc::new(AtomicBool::new(false)),
+            connection_clear_pending: Arc::new(AtomicBool::new(false)),
             connection_store: Mutex::new(None),
             dialog_pending: AtomicBool::new(false),
             exit_authorized: AtomicBool::new(false),
@@ -1205,13 +1216,19 @@ fn set_shell_reconnecting(app: &AppHandle, reconnecting: bool) {
         return;
     }
     if let Some(store) = guard.as_ref() {
-        let result = if effective {
-            store.set_reconnecting()
+        if effective {
+            match store.set_reconnecting() {
+                Ok(()) => shell.connection_clear_pending.store(false, Ordering::SeqCst),
+                Err(error) => eprintln!("desktop shell connection state: {error}"),
+            }
         } else {
-            store.clear()
-        };
-        if let Err(error) = result {
-            eprintln!("desktop shell connection state: {error}");
+            match store.clear() {
+                Ok(()) => shell.connection_clear_pending.store(false, Ordering::SeqCst),
+                Err(error) => {
+                    shell.connection_clear_pending.store(true, Ordering::SeqCst);
+                    eprintln!("desktop shell connection state: {error}");
+                }
+            }
         }
     }
 }
@@ -1228,9 +1245,50 @@ fn clear_shell_reconnecting_if_generation(app: &AppHandle, observed_generation: 
     }
     shell.reconnecting.store(false, Ordering::SeqCst);
     if let Some(store) = guard.as_ref() {
-        if let Err(error) = store.clear() {
-            eprintln!("desktop shell connection state: {error}");
+        match store.clear() {
+            Ok(()) => shell.connection_clear_pending.store(false, Ordering::SeqCst),
+            Err(error) => {
+                shell.connection_clear_pending.store(true, Ordering::SeqCst);
+                eprintln!("desktop shell connection state: {error}");
+            }
         }
+    }
+}
+
+fn reconcile_shell_connection_clear(
+    reconnecting: &AtomicBool,
+    clear_pending: &AtomicBool,
+    clear: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
+    if !clear_pending.load(Ordering::SeqCst) || reconnecting.load(Ordering::SeqCst) {
+        return false;
+    }
+    match clear() {
+        Ok(()) => {
+            clear_pending.store(false, Ordering::SeqCst);
+            true
+        }
+        Err(error) => {
+            clear_pending.store(true, Ordering::SeqCst);
+            eprintln!("desktop shell connection state: {error}");
+            false
+        }
+    }
+}
+
+fn retry_pending_shell_connection_clear(app: &AppHandle) {
+    let Some(shell) = app.try_state::<Shell>() else {
+        return;
+    };
+    if !shell.connection_clear_pending.load(Ordering::SeqCst) || shell.reconnecting.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(guard) = shell.connection_store.lock() else {
+        return;
+    };
+    if let Some(store) = guard.as_ref() {
+        let _ =
+            reconcile_shell_connection_clear(&shell.reconnecting, &shell.connection_clear_pending, || store.clear());
     }
 }
 
@@ -2162,7 +2220,54 @@ fn should_reveal_on_bootstrap_failure(
     phase: BootstrapPhase,
     trigger: BootstrapTrigger,
 ) -> bool {
-    phase == BootstrapPhase::Failed && trigger != BootstrapTrigger::Recovery && gate.is_background_startup()
+    phase == BootstrapPhase::Failed
+        && !matches!(trigger, BootstrapTrigger::Recovery | BootstrapTrigger::RecoveryReplace)
+        && gate.is_background_startup()
+}
+
+/// Pause before the `attempt`-th (0-based) escalating replacement recovery:
+/// 5 min, 10 min, 20 min, 40 min, capped at 60 min.
+fn recovery_replace_delay(attempt: u32) -> Duration {
+    let factor = 1_u32.checked_shl(attempt.min(4)).unwrap_or(u32::MAX);
+    RECOVERY_REPLACE_INITIAL_DELAY
+        .saturating_mul(factor)
+        .min(RECOVERY_REPLACE_MAX_DELAY)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecoveryEscalation {
+    started_at: std::time::Instant,
+    replace_attempts: u32,
+}
+
+impl RecoveryEscalation {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            started_at: now,
+            replace_attempts: 0,
+        }
+    }
+
+    fn next_replace_deadline(&self, trigger: BootstrapTrigger, failure_now: std::time::Instant) -> std::time::Instant {
+        match trigger {
+            // Five minutes from when readiness loss started so a 3-minute
+            // transient freeze always reattaches passively without replacement,
+            // while a permanently hung UI is replaced well under 8 minutes.
+            BootstrapTrigger::Recovery => self.started_at + recovery_replace_delay(0),
+            // After an escalated replacement itself fails, back off from this
+            // failure (`10m -> 20m -> 40m -> 60m` capped) while continuing
+            // passive 30s `/ready` polling in between.
+            BootstrapTrigger::RecoveryReplace => failure_now + recovery_replace_delay(self.replace_attempts),
+            _ => failure_now + recovery_replace_delay(0),
+        }
+    }
+
+    fn next_attempt(&self) -> Self {
+        Self {
+            started_at: self.started_at,
+            replace_attempts: self.replace_attempts.saturating_add(1),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2283,6 +2388,14 @@ async fn pause_between_rollback_rounds(app: &AppHandle, activity: &AtomicU8, wai
 /// Only the app-launch run and the user's Try again may hand over from a
 /// predecessor Runtime; every run the shell starts by itself is a recovery.
 fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
+    spawn_owned_bootstrap_with_recovery(app, trigger, RecoveryEscalation::new(std::time::Instant::now()));
+}
+
+fn spawn_owned_bootstrap_with_recovery(
+    app: AppHandle,
+    trigger: BootstrapTrigger,
+    recovery_escalation: RecoveryEscalation,
+) {
     let (host, latest, activity, monitor_generation) = {
         let shell = app.state::<Shell>();
         (
@@ -2408,7 +2521,15 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                         start_external_reconnect_watcher(app.clone(), origin, activity, observed_generation);
                     }
                     ReconnectWatcherKind::Recovery => {
-                        start_recovery_reconnect_watcher(app.clone(), origin, activity, observed_generation);
+                        let escalate_at = recovery_escalation.next_replace_deadline(trigger, std::time::Instant::now());
+                        start_recovery_reconnect_watcher(
+                            app.clone(),
+                            origin,
+                            activity,
+                            observed_generation,
+                            recovery_escalation,
+                            escalate_at,
+                        );
                     }
                 }
             }
@@ -2451,12 +2572,14 @@ async fn run_passive_reconnect_loop<ProbeFn, ProbeFut, ReattachFn, ReattachFut>(
     activity: Arc<AtomicU8>,
     generation: Arc<AtomicU64>,
     observed_generation: u64,
+    escalate_at: Option<std::time::Instant>,
     is_exiting: impl Fn() -> bool,
     is_bootstrap_ready: impl Fn() -> bool,
     mut probe: ProbeFn,
     mut on_disarm: impl FnMut(),
     mut reattach: ReattachFn,
     mut on_reattached: impl FnMut(BootstrapStatus, Arc<AtomicU8>),
+    mut on_escalate: impl FnMut(Arc<AtomicU8>),
 ) where
     ProbeFn: FnMut() -> ProbeFut,
     ProbeFut: std::future::Future<Output = ReconnectProbe>,
@@ -2472,7 +2595,34 @@ async fn run_passive_reconnect_loop<ProbeFn, ProbeFut, ReattachFn, ReattachFut>(
             break;
         }
         match probe().await {
-            ReconnectProbe::NotReady => continue,
+            ReconnectProbe::NotReady => {
+                if escalate_at.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+                        break;
+                    }
+                    if !is_bootstrap_ready() {
+                        continue;
+                    }
+                    if activity
+                        .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+                        let _ = activity.compare_exchange(
+                            ACTIVITY_BOOTSTRAP,
+                            ACTIVITY_IDLE,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        break;
+                    }
+                    on_escalate(activity);
+                    break;
+                }
+                continue;
+            }
             ReconnectProbe::Disarm => {
                 if generation.load(Ordering::SeqCst) == observed_generation {
                     on_disarm();
@@ -2513,11 +2663,16 @@ async fn run_passive_reconnect_loop<ProbeFn, ProbeFut, ReattachFn, ReattachFut>(
 /// Passively polls `origin` at a slow cadence after a failed bootstrap/recovery
 /// so the shell reattaches automatically as soon as Avibe answers `/ready`,
 /// without launching a second service or bringing any window to the front.
+/// If the service stays unanswered past `escalate_at` (e.g. a permanently hung
+/// UI process), escalates once to `BootstrapTrigger::RecoveryReplace` with
+/// growing backoff pauses while continuing passive polling between attempts.
 fn start_recovery_reconnect_watcher(
     app: AppHandle,
     origin: LoopbackOrigin,
     activity: Arc<AtomicU8>,
     observed_generation: u64,
+    recovery_escalation: RecoveryEscalation,
+    escalate_at: std::time::Instant,
 ) {
     let (host, latest, generation) = {
         let shell = app.state::<Shell>();
@@ -2536,11 +2691,13 @@ fn start_recovery_reconnect_watcher(
         let reattach_app = app.clone();
         let reattach_latest = latest.clone();
         let done_app = app.clone();
+        let escalate_app = app.clone();
         run_passive_reconnect_loop(
             RECOVERY_RECONNECT_INTERVAL,
             activity,
             generation,
             observed_generation,
+            Some(escalate_at),
             || is_exiting(&app),
             || app.state::<Shell>().is_bootstrap_ready(),
             move || {
@@ -2571,6 +2728,18 @@ fn start_recovery_reconnect_watcher(
                     .record("runtime.reconnect", &[("outcome", "Ready".to_owned())]);
                 open_workbench(&done_app, &status, activity);
                 refresh_latest_tray(&done_app);
+            },
+            move |_activity| {
+                let next_escalation = recovery_escalation.next_attempt();
+                escalate_app.state::<Shell>().diagnostics.record(
+                    "runtime.reconnect.escalate",
+                    &[("attempt", next_escalation.replace_attempts.to_string())],
+                );
+                spawn_owned_bootstrap_with_recovery(
+                    escalate_app.clone(),
+                    BootstrapTrigger::RecoveryReplace,
+                    next_escalation,
+                );
             },
         )
         .await;
@@ -2610,6 +2779,7 @@ fn start_external_reconnect_watcher(
             activity,
             generation,
             observed_generation,
+            None,
             || is_exiting(&app),
             || app.state::<Shell>().is_bootstrap_ready(),
             move || {
@@ -2643,6 +2813,7 @@ fn start_external_reconnect_watcher(
                 open_workbench(&done_app, &status, activity);
                 refresh_latest_tray(&done_app);
             },
+            |_| {},
         )
         .await;
     });
@@ -2812,6 +2983,7 @@ fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<A
             {
                 break;
             }
+            retry_pending_shell_connection_clear(&app);
             let ready = host.is_serving(&origin).await;
             // Window recreation or a stop can take over while the probe is
             // pending. The host has already dropped the probe's observation;
@@ -5638,6 +5810,11 @@ mod tests {
             BootstrapPhase::Failed,
             BootstrapTrigger::Recovery
         ));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::RecoveryReplace
+        ));
         assert!(should_reveal_on_bootstrap_failure(
             &login,
             BootstrapPhase::Failed,
@@ -5734,6 +5911,7 @@ mod tests {
             activity.clone(),
             generation.clone(),
             7,
+            None,
             || false,
             || true,
             move || {
@@ -5756,6 +5934,7 @@ mod tests {
                 assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
                 handed_off_c.lock().unwrap().push(status);
             },
+            |_| {},
         )
         .await;
 
@@ -5793,6 +5972,7 @@ mod tests {
             activity.clone(),
             generation.clone(),
             3,
+            None,
             || false,
             || true,
             move || {
@@ -5815,6 +5995,7 @@ mod tests {
             move |_, _| {
                 handed_off_c.fetch_add(1, Ordering::SeqCst);
             },
+            |_| {},
         ));
 
         // Let the passive reconnect watcher run at least one NotReady poll.
@@ -5898,6 +6079,7 @@ mod tests {
             activity.clone(),
             generation.clone(),
             observed_generation,
+            None,
             || false,
             || true,
             || async { ReconnectProbe::Ready },
@@ -5908,6 +6090,7 @@ mod tests {
                 async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
             },
             |_, _| {},
+            |_| {},
         )
         .await;
 
@@ -5961,6 +6144,7 @@ mod tests {
             activity.clone(),
             generation.clone(),
             11,
+            None,
             || false,
             || true,
             move || {
@@ -5979,6 +6163,7 @@ mod tests {
                 async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
             },
             |_, _| {},
+            |_| {},
         ));
 
         probe_entered.notified().await;
@@ -6014,6 +6199,7 @@ mod tests {
                 removal_activity.clone(),
                 removal_generation.clone(),
                 20,
+                None,
                 || false,
                 || true,
                 move || {
@@ -6032,6 +6218,7 @@ mod tests {
                     async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
                 },
                 |_, _| {},
+                |_| {},
             ));
 
             removal_entered.notified().await;
@@ -6049,6 +6236,167 @@ mod tests {
                 .expect("removal watcher task succeeds");
             assert_eq!(removal_reattach.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn recovery_replace_delay_grows_and_caps_at_one_hour() {
+        assert_eq!(recovery_replace_delay(0), Duration::from_secs(5 * 60));
+        assert_eq!(recovery_replace_delay(1), Duration::from_secs(10 * 60));
+        assert_eq!(recovery_replace_delay(2), Duration::from_secs(20 * 60));
+        assert_eq!(recovery_replace_delay(3), Duration::from_secs(40 * 60));
+        assert_eq!(recovery_replace_delay(4), Duration::from_secs(60 * 60));
+        assert_eq!(recovery_replace_delay(10), Duration::from_secs(60 * 60));
+
+        let start = std::time::Instant::now();
+        let failed_at = start + Duration::from_secs(150);
+        let initial = RecoveryEscalation::new(start);
+        assert_eq!(
+            initial.next_replace_deadline(BootstrapTrigger::Recovery, failed_at),
+            start + Duration::from_secs(5 * 60)
+        );
+        let after_first_replace = initial.next_attempt();
+        assert_eq!(
+            after_first_replace.next_replace_deadline(BootstrapTrigger::RecoveryReplace, failed_at),
+            failed_at + Duration::from_secs(10 * 60)
+        );
+        assert_eq!(
+            initial.next_replace_deadline(BootstrapTrigger::Retry, failed_at),
+            failed_at + Duration::from_secs(5 * 60)
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_reconnect_loop_escalates_to_replacement_after_deadline_and_respects_stop() {
+        // Case 1: unanswered past deadline escalates once, claiming ACTIVITY_BOOTSTRAP.
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(31));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let escalations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let probes_c = probes.clone();
+        let escalations_c = escalations.clone();
+        let deadline = std::time::Instant::now() + Duration::from_millis(25);
+        run_passive_reconnect_loop(
+            Duration::from_millis(5),
+            activity.clone(),
+            generation.clone(),
+            31,
+            Some(deadline),
+            || false,
+            || true,
+            move || {
+                probes_c.fetch_add(1, Ordering::SeqCst);
+                async { ReconnectProbe::NotReady }
+            },
+            || {},
+            || async { unreachable!("origin never became ready") },
+            |_, _| unreachable!("origin never became ready"),
+            move |act| {
+                assert_eq!(act.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
+                escalations_c.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+
+        assert!(probes.load(Ordering::SeqCst) >= 2);
+        assert_eq!(escalations.load(Ordering::SeqCst), 1);
+        assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
+
+        // Case 2: explicit Stop during an in-flight NotReady probe past the
+        // deadline cancels escalation too.
+        let stop_activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let stop_generation = Arc::new(AtomicU64::new(41));
+        let stop_escalations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_entered = Arc::new(tokio::sync::Notify::new());
+        let probe_release = Arc::new(tokio::sync::Notify::new());
+
+        let entered_c = probe_entered.clone();
+        let release_c = probe_release.clone();
+        let stop_esc_c = stop_escalations.clone();
+        let watcher = tokio::spawn(run_passive_reconnect_loop(
+            Duration::from_millis(5),
+            stop_activity.clone(),
+            stop_generation.clone(),
+            41,
+            Some(std::time::Instant::now()),
+            || false,
+            || true,
+            move || {
+                let entered = entered_c.clone();
+                let release = release_c.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    ReconnectProbe::NotReady
+                }
+            },
+            || {},
+            || async { None },
+            |_, _| {},
+            move |_| {
+                stop_esc_c.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        probe_entered.notified().await;
+        assert!(claim_stop_and_cancel_reconnect(
+            &stop_activity,
+            &stop_generation,
+            false,
+            || {}
+        ));
+        stop_activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+        probe_release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits without escalating after Stop")
+            .expect("watcher task succeeds");
+        assert_eq!(stop_escalations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn failed_shell_connection_clear_is_retried_while_attached() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(
+            dir.path()
+                .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE),
+        );
+        store.set_reconnecting().expect("write marker");
+        assert!(store.read().expect("read marker").is_some());
+
+        let reconnecting = AtomicBool::new(false);
+        let clear_pending = AtomicBool::new(true);
+
+        // If the first retry fails with a transient I/O error, clear_pending stays true.
+        assert!(!reconcile_shell_connection_clear(&reconnecting, &clear_pending, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "transient sharing violation",
+            ))
+        }));
+        assert!(clear_pending.load(Ordering::SeqCst));
+        assert!(store.read().expect("marker still on disk").is_some());
+
+        // While reconnecting is true, an attached retry does not delete the marker.
+        reconnecting.store(true, Ordering::SeqCst);
+        assert!(!reconcile_shell_connection_clear(&reconnecting, &clear_pending, || {
+            store.clear()
+        }));
+        assert!(store.read().expect("marker preserved while reconnecting").is_some());
+
+        // Once attached (reconnecting == false), retry succeeds and clears pending flag.
+        reconnecting.store(false, Ordering::SeqCst);
+        assert!(reconcile_shell_connection_clear(&reconnecting, &clear_pending, || {
+            store.clear()
+        }));
+        assert!(!clear_pending.load(Ordering::SeqCst));
+        assert!(store.read().expect("marker cleared").is_none());
+
+        // Subsequent ticks are a fast no-op.
+        assert!(!reconcile_shell_connection_clear(&reconnecting, &clear_pending, || {
+            unreachable!("no disk I/O once clear_pending is false")
+        }));
     }
 
     #[derive(Debug, PartialEq, Eq)]

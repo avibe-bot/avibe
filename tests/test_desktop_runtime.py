@@ -2425,10 +2425,13 @@ def test_fast_desktop_endpoint_origin_fields_matches_effective_ui_bind_host(
 @pytest.mark.parametrize("timeout_stage", ["health", "ready"])
 @pytest.mark.parametrize("exc_kind", ["timeout", "url_timeout"])
 @pytest.mark.parametrize("argv_style", ["modern", "legacy"])
-def test_start_ui_keeps_live_ui_on_probe_timeout_instead_of_replacing(
+def test_start_ui_keeps_live_ui_on_probe_timeout_only_when_opt_in(
     tmp_path, monkeypatch, timeout_stage, exc_kind, argv_style
 ):
+    from vibe.desktop_runtime import DESKTOP_KEEP_UNRESPONSIVE_UI_ENV
+
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".avibe")
+    monkeypatch.setenv(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, "1")
     runtime.ensure_dirs()
     paths.get_runtime_ui_pid_path().write_text("12345", encoding="utf-8")
 
@@ -2478,12 +2481,20 @@ def test_start_ui_keeps_live_ui_on_probe_timeout_instead_of_replacing(
     assert info.reused is True
 
 
-@pytest.mark.parametrize("case", ["different_port", "different_host", "connection_refused"])
-def test_start_ui_still_replaces_when_target_differs_or_connection_refused(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize("case", ["default_without_opt_in", "different_port", "different_host", "connection_refused"])
+def test_start_ui_still_replaces_when_not_opted_in_target_differs_or_connection_refused(tmp_path, monkeypatch, case):
+    from vibe.desktop_runtime import DESKTOP_KEEP_UNRESPONSIVE_UI_ENV
+    from vibe.login_path import runtime_environment
+
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".avibe")
+    if case == "default_without_opt_in":
+        monkeypatch.delenv(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, raising=False)
+    else:
+        monkeypatch.setenv(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV, "1")
     runtime.ensure_dirs()
     paths.get_runtime_ui_pid_path().write_text("12345", encoding="utf-8")
     stopped = []
+    spawned_envs = []
 
     def fake_urlopen(url, timeout):
         del url, timeout
@@ -2496,7 +2507,7 @@ def test_start_ui_still_replaces_when_target_differs_or_connection_refused(tmp_p
     cmdline = runtime.ui_server_argv(sys.executable, old_host, old_port)
 
     def fake_spawn(_args, pid_path, _stdout_name, _stderr_name, env=None):
-        del env
+        spawned_envs.append(env or {})
         pid_path.write_text("67890", encoding="utf-8")
         return 67890
 
@@ -2514,3 +2525,5 @@ def test_start_ui_still_replaces_when_target_differs_or_connection_refused(tmp_p
 
     assert runtime.start_ui("127.0.0.1", 5123) == 67890
     assert stopped == [12345]
+    assert spawned_envs and DESKTOP_KEEP_UNRESPONSIVE_UI_ENV not in spawned_envs[0]
+    assert DESKTOP_KEEP_UNRESPONSIVE_UI_ENV not in runtime_environment({DESKTOP_KEEP_UNRESPONSIVE_UI_ENV: "1"})

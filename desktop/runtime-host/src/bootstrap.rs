@@ -216,12 +216,24 @@ fn parse_timeout(raw: &str) -> Option<Duration> {
 pub enum BootstrapTrigger {
     Launch,
     Retry,
+    /// First automatic recovery after readiness loss: asks `vibe start` to keep
+    /// a live unresponsive UI process instead of replacing it during a brief
+    /// outage, and never hands over from a foreign desktop Runtime.
     Recovery,
+    /// Escalated automatic recovery after a prolonged outage (or after a
+    /// handover pause): still never hands over from a foreign desktop Runtime,
+    /// but omits the keep-unresponsive-UI hint so a permanently hung UI server
+    /// is stopped and replaced while the healthy service keeps its PID.
+    RecoveryReplace,
 }
 
 impl BootstrapTrigger {
     fn allows_handover(self) -> bool {
         matches!(self, Self::Launch | Self::Retry)
+    }
+
+    fn keep_unresponsive_ui(self) -> bool {
+        matches!(self, Self::Recovery)
     }
 }
 
@@ -1564,7 +1576,7 @@ impl RuntimeHost {
         sink: &dyn StatusSink,
         checked_origin: &LoopbackOrigin,
     ) -> Option<BootstrapStatus> {
-        self.bootstrap_inner(sink, BootstrapTrigger::Recovery, Some(checked_origin))
+        self.bootstrap_inner(sink, BootstrapTrigger::RecoveryReplace, Some(checked_origin))
             .await
     }
 
@@ -1579,9 +1591,12 @@ impl RuntimeHost {
             let run = state.begin_run();
             (run, state.adopted_external.clone())
         };
-        let external_fence = matches!(trigger, BootstrapTrigger::Recovery | BootstrapTrigger::Retry)
-            .then_some(adopted_external)
-            .flatten();
+        let external_fence = matches!(
+            trigger,
+            BootstrapTrigger::Recovery | BootstrapTrigger::RecoveryReplace | BootstrapTrigger::Retry
+        )
+        .then_some(adopted_external)
+        .flatten();
         if checked_absent_origin.is_none() {
             publish(
                 sink,
@@ -1822,7 +1837,12 @@ impl RuntimeHost {
         }
         // The lock makes the decision and launch atomic, so concurrent runs
         // cannot both start the Runtime.
-        let launched = self.launch_if_needed(launcher.clone(), trigger.allows_handover(), prepared);
+        let launched = self.launch_if_needed(
+            launcher.clone(),
+            trigger.allows_handover(),
+            trigger.keep_unresponsive_ui(),
+            prepared,
+        );
         drop(reservation);
         if let Err(error) = launched {
             return Some(publish(
@@ -2524,6 +2544,7 @@ impl RuntimeHost {
         &self,
         launcher: Arc<dyn ResolvedRuntimeLauncher>,
         hand_over: bool,
+        keep_unresponsive_ui: bool,
         prepared: bool,
     ) -> Result<(), LaunchError> {
         let mut state = self.launched_runtime();
@@ -2538,7 +2559,8 @@ impl RuntimeHost {
             // Spawning the helper is evidence that a Runtime may exist even
             // when the helper later reports failure. Keep that fact separate
             // from retry deduplication and stop authority.
-            state.attempt = Some(launcher.launch_with_ready_timeout(hand_over, self.settings.ready_timeout)?);
+            state.attempt =
+                Some(launcher.launch_with_options(hand_over, self.settings.ready_timeout, keep_unresponsive_ui)?);
             state.runtime_may_be_running = true;
         }
         Ok(())
@@ -2848,7 +2870,7 @@ mod tests {
         }
 
         assert!(matches!(
-            host.launch_if_needed(resolved.clone(), false, true),
+            host.launch_if_needed(resolved.clone(), false, false, true),
             Err(LaunchError::RuntimeStop)
         ));
         assert_eq!(counting.launches.load(Ordering::SeqCst), 0);
@@ -3491,12 +3513,12 @@ mod tests {
             watch: LaunchWatch::exited(LaunchExit::Started),
         });
 
-        host.launch_if_needed(resolved.clone(), false, false)
+        host.launch_if_needed(resolved.clone(), false, false, false)
             .expect("an unprepared run waits instead");
         assert_eq!(counting.launches.load(Ordering::SeqCst), 0);
         assert_eq!(counting.prepares.load(Ordering::SeqCst), 0);
 
-        host.launch_if_needed(resolved, false, true)
+        host.launch_if_needed(resolved, false, false, true)
             .expect("a prepared run launches");
         assert_eq!(counting.launches.load(Ordering::SeqCst), 1);
     }

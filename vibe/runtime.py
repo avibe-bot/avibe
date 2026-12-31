@@ -4095,6 +4095,12 @@ def _ui_command_target(argv: list[str] | None, command: str | None) -> tuple[str
     return None
 
 
+def _should_keep_unresponsive_ui() -> bool:
+    from vibe.desktop_runtime import DESKTOP_KEEP_UNRESPONSIVE_UI_ENV
+
+    return os.environ.get(DESKTOP_KEEP_UNRESPONSIVE_UI_ENV) == "1"
+
+
 def _ui_pid_matches_target(pid: int, host: str, port: int) -> bool:
     from vibe.desktop_runtime import _normalized_bind_host
 
@@ -4450,13 +4456,16 @@ def start_ui(
             if (
                 is_ui_server
                 and not foreign
+                and _should_keep_unresponsive_ui()
                 and getattr(_LAST_UI_PROBE_TIMED_OUT, "value", False)
                 and _ui_pid_matches_target(existing_pid, host, port)
             ):
-                # The live UI process for this exact address simply did not answer
-                # within the adoption probe timeout (for example while the service
-                # or disk is momentarily frozen). Keeping it avoids killing open
-                # pages and spawning a replacement while recovery waits.
+                # Only the desktop shell's first automatic recovery sets
+                # AVIBE_DESKTOP_KEEP_UNRESPONSIVE_UI=1. While the service/disk
+                # is momentarily stalled, keeping the live UI for this exact
+                # address avoids killing open pages and spawning a replacement;
+                # Retry, terminal starts, and escalated recoveries leave the
+                # flag unset so a permanently hung UI is stopped and replaced.
                 logger.warning(
                     "Keeping unresponsive live UI process pid=%s for %s:%s instead of replacing it",
                     existing_pid,
