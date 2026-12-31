@@ -69,6 +69,14 @@ struct DirectIrohMemory {
     /// hold code is to be removed and the page loaded again, from where the
     /// public name leads.
     var notHome: @MainActor (DirectIrohSelection) -> Void = { _ in }
+    /// A rendezvous answer that came by the public name named this sign-in
+    /// (`client.sign_in`), or none. "By the public name" is read from the
+    /// state: no direct path stood when the request was started, and none
+    /// was installed until its answer was taken. The request itself refuses
+    /// a service worker and a cache (`DirectRendezvousFetcher`).
+    var publicSignIn: @MainActor (DirectIrohSelection, String?) -> Void = { _, _ in }
+    /// The public name asked for a sign-in, read from the state the same way.
+    var signInAsked: @MainActor (DirectIrohSelection) -> Void = { _ in }
 }
 
 /// The tags one direct stream is opened under.
@@ -434,6 +442,10 @@ final class DirectIrohTransport {
     private var confirmStamp: Int?
     /// The endpoint the question under way is about.
     private var confirmEndpoint: DirectEndpointID?
+    /// How many paths have been installed: an answer whose request was
+    /// started without a path, and that finds this number unchanged, came
+    /// by the public name (`DirectIrohMemory.publicSignIn`).
+    private var installs = 0
     private var confirmTask: Task<Void, Never>?
     private var confirmTimer: (any DirectIrohTimer)?
     private var selection: DirectIrohSelection?
@@ -776,6 +788,8 @@ final class DirectIrohTransport {
         let fetch = fetchRendezvous
         let seconds = timing.fetchSeconds
         let askedAt = uptime()
+        let withoutPath = session == nil
+        let installsBefore = installs
         fetchTask = Task { @MainActor [weak self] in
             let result: Result<Data, Error>
             do {
@@ -809,7 +823,10 @@ final class DirectIrohTransport {
             self.reconcileLease()
             self.fetchStamp = nil
             self.fetchTask = nil
-            self.fetchDidFinish(result, selection: selection, key: key, askedAt: askedAt)
+            self.fetchDidFinish(
+                result, selection: selection, key: key, askedAt: askedAt,
+                byPublicName: withoutPath && self.installs == installsBefore
+            )
         }
     }
 
@@ -832,7 +849,8 @@ final class DirectIrohTransport {
         _ result: Result<Data, Error>,
         selection: DirectIrohSelection,
         key: DirectIrohLaunchKey,
-        askedAt: TimeInterval
+        askedAt: TimeInterval,
+        byPublicName: Bool
     ) {
         let answer: DirectRendezvousAnswer
         do {
@@ -845,7 +863,7 @@ final class DirectIrohTransport {
                 )
             )
         } catch {
-            fetchDidFail(error)
+            fetchDidFail(error, byPublicName: byPublicName)
             return
         }
         pageRetries = 0
@@ -866,6 +884,9 @@ final class DirectIrohTransport {
             scheduleFetch(after: TimeInterval(retryAfterSeconds))
             emit(.answeredWithoutLink)
         case .ready(var offer):
+            if byPublicName {
+                memory?.publicSignIn(selection, offer.signIn)
+            }
             // Only the App's kept key can have a lasting admission: said of
             // a key made for this launch, it is an ordinary one, and says
             // nothing of what is remembered.
@@ -1388,7 +1409,7 @@ final class DirectIrohTransport {
         }
     }
 
-    private func fetchDidFail(_ error: Error) {
+    private func fetchDidFail(_ error: Error, byPublicName: Bool = false) {
         if let rejection = error as? DirectRendezvousRejection {
             Self.logger.info(
                 "Direct transport: rendezvous answer not accepted: \(String(describing: rejection), privacy: .public)"
@@ -1399,6 +1420,9 @@ final class DirectIrohTransport {
             // to the one that is over, and so did a path dialled from it or
             // kept by it. An ordinary path runs out with its answer.
             memory?.forget(selection)
+            if byPublicName {
+                memory?.signInAsked(selection)
+            }
             if lease?.deadline.isFinite == false {
                 endPublicWord()
                 cancelDial()
@@ -1745,6 +1769,7 @@ final class DirectIrohTransport {
 
     /// The path carries from now on: it becomes the live path and is reported usable.
     private func install(_ link: Link, under accepted: Lease, source: DirectDialSource) {
+        installs += 1
         let offer = accepted.offer
         lease = accepted
         if let times = returnTimes {

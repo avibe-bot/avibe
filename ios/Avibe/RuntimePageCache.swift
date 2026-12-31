@@ -202,3 +202,125 @@ final class RuntimePageCache {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
+
+
+/// The page's stores of an account's instance are clean under one sign-in:
+/// the tag the PUBLIC NAME last gave for it, from a rendezvous answer that
+/// came while no direct path stood and that no service worker and no cache
+/// could touch (`DirectIrohMemory.publicSignIn`; rendezvous contract,
+/// section 6a). Another sign-in at the public name, a sign-in asked for, or
+/// a no for an endpoint a path had carried to, and everything in the store
+/// that can hold code goes (`AppModel.cleanPage`). The instance's own change
+/// of its endpoint key leaves the tag as it was, and nothing happens.
+///
+/// Kept in the App's preferences, by account and instance: the tag, or
+/// `notClean`. That is written before anything is removed and taken away
+/// only after a live load has finished, so a cleaning that was cut at any
+/// point is done once more, never once less.
+struct PageSignIns {
+    enum Step: Equatable {
+        case nothing
+        /// What can hold code is removed; with `openingAgain` the page is
+        /// then opened anew.
+        case clean(openingAgain: Bool)
+    }
+
+    static let notClean = "!"
+
+    private let defaults: UserDefaults
+    private let key: String
+    /// The cleanings of this process that still wait for their live load:
+    /// 0 while the removal runs, 1 once WebKit has confirmed it, 2 once a
+    /// live load of the instance has started after that.
+    private var stage: [String: Int] = [:]
+    /// The tag to keep once the cleaning has ended.
+    private var toKeep: [String: String] = [:]
+
+    init(defaults: UserDefaults, key: String = "avibe.mobile.pageSignIns") {
+        self.defaults = defaults
+        self.key = key
+    }
+
+    static func name(account: String, instance: String) -> String {
+        "\(account)|\(instance)"
+    }
+
+    func kept(_ name: String) -> String? {
+        (defaults.dictionary(forKey: key) as? [String: String])?[name]
+    }
+
+    private func keep(_ tag: String?, as name: String) {
+        var all = (defaults.dictionary(forKey: key) as? [String: String]) ?? [:]
+        all[name] = tag
+        defaults.set(all, forKey: key)
+    }
+
+    /// The public name named this sign-in. The one that is kept changes
+    /// nothing; the first is taken as it comes; another one cleans. No tag
+    /// is no other tag: an instance of before sends none.
+    mutating func named(_ tag: String?, for name: String) -> Step {
+        guard let tag else {
+            return .nothing
+        }
+        guard let kept = kept(name) else {
+            keep(tag, as: name)
+            return .nothing
+        }
+        if kept == Self.notClean {
+            toKeep[name] = tag
+            // Not clean, and no cleaning of this process waits for its
+            // load: one was cut. Once more.
+            return stage[name] == nil ? .clean(openingAgain: true) : .nothing
+        }
+        if kept != tag {
+            toKeep[name] = tag
+            return .clean(openingAgain: true)
+        }
+        return .nothing
+    }
+
+    /// The public name asked for a sign-in. Where a tag was held, what can
+    /// hold code goes at once, before the sign-in page and the way back
+    /// from it; asked again while that removal waits for its load, nothing
+    /// more.
+    mutating func asked(for name: String) -> Step {
+        guard let kept = kept(name) else {
+            return .nothing
+        }
+        toKeep[name] = nil
+        if kept == Self.notClean, stage[name] != nil {
+            return .nothing
+        }
+        return .clean(openingAgain: false)
+    }
+
+    /// A cleaning begins. `inFront`: the page is the one in front and its
+    /// removal starts now; otherwise it only stays not clean.
+    mutating func begin(_ name: String, inFront: Bool) {
+        keep(Self.notClean, as: name)
+        stage[name] = inFront ? 0 : nil
+    }
+
+    /// WebKit has confirmed the removal. `cut`: the page was to be opened
+    /// again and could not be, so the next answer cleans once more.
+    mutating func removed(_ name: String, cut: Bool) {
+        guard stage[name] == 0 else {
+            return
+        }
+        stage[name] = cut ? nil : 1
+    }
+
+    mutating func liveLoadStarted(_ name: String) {
+        if stage[name] == 1 {
+            stage[name] = 2
+        }
+    }
+
+    mutating func liveLoadFinished(_ name: String) {
+        guard stage[name] == 2 else {
+            return
+        }
+        stage[name] = nil
+        keep(toKeep.removeValue(forKey: name), as: name)
+    }
+}

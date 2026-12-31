@@ -310,4 +310,106 @@ final class DirectHomeMemoryTests: XCTestCase {
         }
         XCTAssertEqual(faults.pending.count, DirectDialFaults.limit)
     }
+
+    // MARK: The page's stores are clean under one sign-in
+
+    private let page = PageSignIns.name(account: "acct_1", instance: "inst_1")
+
+    func testTheHomesOwnKeyChangeUnderTheSameSignInCleansNothing() {
+        var signIns = PageSignIns(defaults: defaults)
+        // The first tag the public name gives is taken as it comes.
+        XCTAssertEqual(signIns.named("a", for: page), .nothing)
+        XCTAssertEqual(signIns.kept(page), "a")
+        // Every later stay's first answer: the same sign-in, whatever endpoint key the home has now.
+        XCTAssertEqual(signIns.named("a", for: page), .nothing)
+        // No tag is no other tag: an instance of before sends none.
+        XCTAssertEqual(signIns.named(nil, for: page), .nothing)
+        XCTAssertEqual(signIns.kept(page), "a")
+    }
+
+    func testAnotherSignInAtThePublicNameCleansOnceAndIsKeptOnlyAfterALiveLoad() {
+        var signIns = PageSignIns(defaults: defaults)
+        XCTAssertEqual(signIns.named("a", for: page), .nothing)
+        XCTAssertEqual(signIns.named("b", for: page), .clean(openingAgain: true))
+        signIns.begin(page, inFront: true)
+        // Written before anything is removed.
+        XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
+        // The same answer again while that cleaning is under way: no second one.
+        XCTAssertEqual(signIns.named("b", for: page), .nothing)
+        // A load that began before the removal was confirmed may have been served by what was there.
+        signIns.liveLoadStarted(page)
+        signIns.liveLoadFinished(page)
+        XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
+        signIns.removed(page, cut: false)
+        signIns.liveLoadFinished(page)
+        XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
+        signIns.liveLoadStarted(page)
+        signIns.liveLoadFinished(page)
+        XCTAssertEqual(signIns.kept(page), "b")
+        XCTAssertEqual(signIns.named("b", for: page), .nothing)
+    }
+
+    func testACleaningThatWasCutIsDoneOnceMore() {
+        var signIns = PageSignIns(defaults: defaults)
+        XCTAssertEqual(signIns.named("a", for: page), .nothing)
+        XCTAssertEqual(signIns.named("b", for: page), .clean(openingAgain: true))
+        signIns.begin(page, inFront: true)
+        // The App ends in the middle of the removal. The next launch finds it not clean.
+        var next = PageSignIns(defaults: defaults)
+        XCTAssertEqual(next.kept(page), PageSignIns.notClean)
+        XCTAssertEqual(next.named("b", for: page), .clean(openingAgain: true))
+        XCTAssertEqual(next.asked(for: page), .clean(openingAgain: false))
+        // The page was not in front (the App in the back, another instance), or could not be
+        // opened again after the removal: the next answer cleans, also under the same tag.
+        next.begin(page, inFront: false)
+        XCTAssertEqual(next.named("b", for: page), .clean(openingAgain: true))
+        next.begin(page, inFront: true)
+        next.removed(page, cut: true)
+        XCTAssertEqual(next.named("b", for: page), .clean(openingAgain: true))
+        next.begin(page, inFront: true)
+        next.removed(page, cut: false)
+        next.liveLoadStarted(page)
+        next.liveLoadFinished(page)
+        XCTAssertEqual(next.kept(page), "b")
+    }
+
+    func testASignInThatIsAskedForRemovesOnceAndTheNextTagIsTakenWithoutASecondCleaning() {
+        var signIns = PageSignIns(defaults: defaults)
+        // Where no tag was held there is nothing of a sign-in to remove.
+        XCTAssertEqual(signIns.asked(for: page), .nothing)
+        XCTAssertEqual(signIns.named("a", for: page), .nothing)
+        // Removed at once, and nothing loaded for it: the sign-in is the load there is.
+        XCTAssertEqual(signIns.asked(for: page), .clean(openingAgain: false))
+        signIns.begin(page, inFront: true)
+        XCTAssertEqual(signIns.asked(for: page), .nothing)
+        signIns.removed(page, cut: false)
+        XCTAssertEqual(signIns.asked(for: page), .nothing)
+        // Signed in again: the new tag is taken once the instance's page has loaded live.
+        XCTAssertEqual(signIns.named("c", for: page), .nothing)
+        XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
+        signIns.liveLoadStarted(page)
+        signIns.liveLoadFinished(page)
+        XCTAssertEqual(signIns.kept(page), "c")
+    }
+
+    func testTwoAccountsOnOnePhoneKeepTheirOwnSignIns() {
+        var signIns = PageSignIns(defaults: defaults)
+        let other = PageSignIns.name(account: "acct_2", instance: "inst_1")
+        XCTAssertEqual(signIns.named("a", for: page), .nothing)
+        XCTAssertEqual(signIns.named("z", for: other), .nothing)
+        // A no for a path of the other account's instance: its stores, and nobody else's.
+        signIns.begin(other, inFront: true)
+        XCTAssertEqual(signIns.kept(page), "a")
+        XCTAssertEqual(signIns.named("a", for: page), .nothing)
+        signIns.removed(other, cut: false)
+        signIns.liveLoadStarted(page)
+        signIns.liveLoadFinished(page)
+        XCTAssertEqual(signIns.kept(other), PageSignIns.notClean)
+        signIns.liveLoadStarted(other)
+        signIns.liveLoadFinished(other)
+        // After a no no tag is kept: the next one the public name gives is taken.
+        XCTAssertNil(signIns.kept(other))
+        XCTAssertEqual(signIns.named("y", for: other), .nothing)
+        XCTAssertEqual(signIns.kept(other), "y")
+    }
 }

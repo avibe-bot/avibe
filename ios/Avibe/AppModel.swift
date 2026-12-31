@@ -3376,6 +3376,13 @@ final class AppModel: ObservableObject {
                     self.runtimeLoadsLiveOnce = nil
                     return nil
                 }
+                if let self, self.pageSignIns.kept(
+                    PageSignIns.name(account: accountID, instance: runtime.instance.id)
+                ) == PageSignIns.notClean {
+                    // Not clean (`cleanPage`): the stored copy is not shown.
+                    cache.removePage(accountID: accountID, origin: origin)
+                    return nil
+                }
                 guard let page = cache.page(accountID: accountID, origin: origin) else {
                     return nil
                 }
@@ -3413,6 +3420,7 @@ final class AppModel: ObservableObject {
             invalidatePendingSystemSchedule()
         }
         directOnlyDidNavigate(event, attemptID: attemptID, runtime: runtime)
+        pageSignInDidNavigate(event, attemptID: attemptID, runtime: runtime)
         guard
             runtimeIdentity == attemptID,
             runtimeOpenAttempt?.id == attemptID,
@@ -4688,21 +4696,56 @@ final class AppModel: ObservableObject {
         return runtimeController.livePrimaryWebView
     }
 
+    // MARK: The page's stores are clean under one sign-in
+
+    /// Which sign-in the page's stores of each instance are clean under,
+    /// and the cleanings that wait for their live load (`PageSignIns`).
+    private lazy var pageSignIns = PageSignIns(defaults: defaults)
+
+    /// The public name named the sign-in of `selection`'s session
+    /// (`DirectIrohMemory.publicSignIn`).
+    func publicNameNamedSignIn(_ tag: String?, for selection: DirectIrohSelection) {
+        let name = PageSignIns.name(account: selection.accountID, instance: selection.instanceID)
+        if case .clean(let openingAgain) = pageSignIns.named(tag, for: name) {
+            cleanPage(of: selection, openingAgain: openingAgain)
+        }
+    }
+
+    /// The public name asked for a sign-in (`DirectIrohMemory.signInAsked`).
+    /// Nothing is loaded for it: the sign-in is the load there is.
+    func publicNameAskedSignIn(for selection: DirectIrohSelection) {
+        let name = PageSignIns.name(account: selection.accountID, instance: selection.instanceID)
+        if case .clean(let openingAgain) = pageSignIns.asked(for: name) {
+            cleanPage(of: selection, openingAgain: openingAgain)
+        }
+    }
+
     /// The public name said no for an endpoint a path of `selection` had
     /// carried to (`DirectIrohMemory.notHome`). The path is closed already.
+    func reloadPageAfterFormerEndpoint(for selection: DirectIrohSelection) {
+        cleanPage(of: selection, openingAgain: true)
+    }
+
     /// Everything in the page's store that can hold code goes (the HTTP
     /// caches, fetch caches, service workers), and the App's own stored copy
-    /// of the page; then the page, if it is the one shown, is loaded again
-    /// where it is, which can only go by the public name. What he wrote
-    /// stays: local storage and databases are not touched.
-    func reloadPageAfterFormerEndpoint(for selection: DirectIrohSelection) {
+    /// of the page; then, with `openingAgain`, the page is opened anew where
+    /// it was, in a new view, so that the document that was shown is gone
+    /// whether or not the load succeeds. What he wrote stays: local storage
+    /// and databases are not touched.
+    private func cleanPage(of selection: DirectIrohSelection, openingAgain: Bool) {
+        let name = PageSignIns.name(account: selection.accountID, instance: selection.instanceID)
         guard
             let target = directPathController?.selectedTarget,
             DirectIrohSelection(target) == selection,
             target.storeIdentifier == websiteDataStore.identifier
         else {
+            // Not the page in front now (the App is in the back, or on
+            // another instance): it stays not clean, and the next answer by
+            // the public name cleans it.
+            pageSignIns.begin(name, inFront: false)
             return
         }
+        pageSignIns.begin(name, inFront: true)
         // The App's own copy of the page, which a cold start would show
         // before any load. A capture that is under way is fenced first, so
         // that it cannot bring back what is removed here.
@@ -4718,46 +4761,86 @@ final class AppModel: ObservableObject {
             // old page: after two seconds it is loaded anyway.
             let early = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, openingAgain else {
                     return
                 }
                 self?.reloadShownPage(of: selection)
             }
             await removal.value
             early.cancel()
+            guard let self else {
+                return
+            }
             // The fence once more, and the stored copy once more: a page
             // that was loaded while the removal was under way may have been
             // served by what was still there. Its capture is not kept if it
             // is under way, and removed if it was already written.
-            self?.pageCleanings += 1
+            self.pageCleanings += 1
             pages?.remove()
+            guard openingAgain else {
+                self.pageSignIns.removed(name, cut: false)
+                return
+            }
             // Always after the removal, also when the page was loaded
-            // meanwhile.
-            self?.reloadShownPage(of: selection)
+            // meanwhile. Where it cannot be opened now, the cleaning counts
+            // as cut: the next answer by the public name does it again.
+            guard let shown = self.shownTarget(of: selection) else {
+                self.pageSignIns.removed(name, cut: true)
+                return
+            }
+            self.pageSignIns.removed(name, cut: false)
+            self.reopenRuntime(shown.runtime, at: self.runtimeController?.instancePageURL)
         }
     }
 
-    /// Loads the shown page again if it is still that instance's, of that
-    /// account, on that store. Not by the selection's number: that advances
-    /// with every return from the background, and the page that was shown
-    /// then is still the one to load again.
-    private func reloadShownPage(of selection: DirectIrohSelection) {
+    /// The target whose page is shown, if it is still that instance's, of
+    /// that account, on that store. Not by the selection's number: that
+    /// advances with every return from the background, and the page that
+    /// was shown then is still the one to load again.
+    private func shownTarget(of selection: DirectIrohSelection) -> DirectTarget? {
         guard
             let target = directPathController?.selectedTarget,
             target.storeIdentifier == websiteDataStore.identifier,
             route.runtime == target.runtime,
             sessionCoordinator.isCurrentRuntime(target.runtime)
         else {
-            return
+            return nil
         }
         let shown = DirectIrohSelection(target)
         guard
             shown.instanceID == selection.instanceID, shown.host == selection.host,
             shown.storeIdentifier == selection.storeIdentifier, shown.accountID == selection.accountID
         else {
+            return nil
+        }
+        return target
+    }
+
+    private func reloadShownPage(of selection: DirectIrohSelection) {
+        guard shownTarget(of: selection) != nil else {
             return
         }
         runtimeController?.reloadInstancePage(reason: .other)
+    }
+
+    /// The view's navigations, for a cleaning that waits for its live load.
+    private func pageSignInDidNavigate(
+        _ event: RuntimeNavigationEvent,
+        attemptID: Int,
+        runtime: MobileRuntimeContext
+    ) {
+        guard
+            runtimeIdentity == attemptID, !event.fromCache, event.destination == .instance,
+            directPathController?.selectedTarget?.runtime == runtime
+        else {
+            return
+        }
+        let name = PageSignIns.name(account: runtime.account.id, instance: runtime.instance.id)
+        if event.stage == .started {
+            pageSignIns.liveLoadStarted(name)
+        } else if event.stage == .finished {
+            pageSignIns.liveLoadFinished(name)
+        }
     }
 
     /// The kinds of website data that can hold code or answers of the
