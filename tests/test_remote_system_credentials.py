@@ -245,13 +245,19 @@ def test_restart_opens_the_key_file_from_any_login_session(paired, custody, monk
 @pytest.mark.parametrize('source,enabled,suppressed', [
     ('new', True, False), ('plain', True, False), ('sealed', True, False),
     ('sealed', True, True), ('sealed', False, False),
+    ('new', True, 'refused'), ('plain', True, 'refused'), ('sealed', True, 'refused'),
 ])
-def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, source, enabled, suppressed):
+def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, caplog, source, enabled, suppressed):
     if source == 'sealed':
         seal(paired)
     elif source == 'new':
         V2Config.default().save()
-    if suppressed:
+    sealing = api.avault_system_seal
+    if suppressed == 'refused':  # For example a folder on Windows whose access rights avault may not set.
+        def refused(*_, **__):
+            raise api.AvaultError('new-instance-secret')
+        monkeypatch.setattr(api, 'avault_system_seal', refused)
+    elif suppressed:
         monkeypatch.setattr(system.SystemSecretStore, 'prepare_live', lambda *a: {})
     from tests.test_remote_access_vibe_cloud import _pair_redeem_response
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', enabled)
@@ -263,6 +269,20 @@ def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, so
     monkeypatch.setattr(remote, 'status', lambda *a, **kw: {'ok': True, 'running': True, 'paired': True})
     monkeypatch.setattr(remote, '_stop_direct_lifecycle_before_pairing_discard', lambda *a: None)
     result = remote.pair('vrp_test', 'https://backend.test')
+    if suppressed == 'refused' and source != 'sealed':
+        assert result['ok'] and not remote._pending_pairing_path().exists()
+        cloud = V2Config.load().remote_access.vibe_cloud
+        assert cloud.instance_secret == 'new-instance-secret' and not cloud.has_sealed_credentials()
+        assert 'could not be sealed' in caplog.text and 'new-instance-secret' not in caplog.text
+        # Once sealing works, the service does the rest by itself.
+        from vibe import runtime
+        monkeypatch.setattr(api, 'avault_system_seal', sealing)
+        monkeypatch.setattr(runtime, 'service_credential_migration_ready', lambda: True)
+        assert system.maintain_config_credentials()
+        assert V2Config.load().remote_access.vibe_cloud.has_sealed_credentials()
+        assert system.require_remote_access(V2Config.load()).instance_secret == 'new-instance-secret'
+        assert 'new-instance-secret' not in paths.get_config_path().read_text()
+        return
     if enabled and suppressed:
         assert not result['ok'] and result['pairing']['recoverable']
         assert remote._pending_pairing_path().exists()
