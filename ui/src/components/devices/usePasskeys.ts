@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
+import { useToast } from '@/context/ToastContext';
+import { useLatestRef } from '@/lib/useLatestRef';
 import { isDesktopShell } from '@/lib/desktopShell';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
 import { devicesApi as api } from './api';
@@ -20,17 +22,26 @@ export function usePasskeys(may: boolean, on: boolean | undefined) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
+  const { showToast } = useToast();
   const [snapshot, setSnapshot] = useState<PasskeysSnapshot | null>(null);
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [fresh, setFresh] = useState(false);
+  const [fresh, setFresh] = useState<string | null>(null);
+  const openRef = useLatestRef(open);
 
+  // Of two reads the later one counts, whichever comes back last.
+  const reads = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++reads.current;
     try {
-      setSnapshot(await api.passkeys());
-    } catch { /* What was read last stays; without anything read there is no row. */ }
+      const read = await api.passkeys();
+      if (mine === reads.current) setSnapshot(read);
+      return read;
+    } catch {
+      return null;  // What was read last stays; without anything read there is no row.
+    }
   }, []);
   useEffect(() => {
     if (may) queueMicrotask(() => void load());
@@ -43,18 +54,22 @@ export function usePasskeys(may: boolean, on: boolean | undefined) {
     return () => window.removeEventListener('focus', again);
   }, [load, may, open]);
 
-  const act = useCallback(async (what: () => Promise<boolean | void>) => {
+  /** `after`: where the answer was lost, what the list read afterwards says of it. */
+  const act = useCallback(async (what: () => Promise<boolean | void>, after?: (read: PasskeysSnapshot) => boolean) => {
     setBusy(true);
     setFailed(false);
-    let done = false;
+    let done: boolean | undefined;
     try {
       done = await what() !== false;
-    } catch { /* Said below; how it stands is read. */ }
-    await load();
-    setFailed(!done);
+    } catch { /* Said below. */ }
+    const read = await load();
+    done ??= Boolean(read && after?.(read));
     setBusy(false);
+    setFailed(!done);
+    // He has closed the sheet meanwhile: said where he is.
+    if (!done && !openRef.current) showToast(t('devices.guard.failed'), 'error');
     return done;
-  }, [load]);
+  }, [load, openRef, showToast, t]);
 
   // Back from that page. The answer leaves the address first, and goes on with the navigation: at the page's own address
   // it is another mount. There it is taken out, handed over once, and the sheet he pressed in stands open again.
@@ -68,7 +83,13 @@ export function usePasskeys(may: boolean, on: boolean | undefined) {
     navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true, state: Object.keys(rest).length > 0 ? rest : null });
     queueMicrotask(() => {
       setOpen(true);
-      void act(() => api.keepPasskey(answer as Record<string, unknown>)).then(setFresh);
+      void act(async () => {
+        const once = () => api.keepPasskey(answer as Record<string, unknown>);
+        // Lost on its way: the same answer once more tells whether it was kept.
+        const made = await once().catch(once);
+        setFresh(made);
+        return made !== null;
+      });
     });
     return undefined;
   }, [act, back, location, navigate]);
@@ -78,23 +99,21 @@ export function usePasskeys(may: boolean, on: boolean | undefined) {
       setOpen(next);
       setAsking(null);
       setFailed(false);
-      if (!next) setFresh(false);
+      if (!next) setFresh(null);
     },
     onCreatePasskey: () => void act(async () => {
       goConfirm(await api.askPasskey(), isDesktopShell() ? (url) => { openLinkInNewContext(url, 'noopener,noreferrer'); } : undefined);
     }),
     onAskRemovePasskey: setAsking,
-    onRemovePasskey: (id: string) => void act(async () => {
-      await api.removePasskey(id);
-      setAsking(null);
-      setFresh(false);
+    onRemovePasskey: (id: string) => void act(() => api.removePasskey(id), (read) => read.keys.every((each) => each.id !== id)).then((done) => {
+      if (done) setAsking(null);
     }),
   }), [act]);
 
   const passkeys = useMemo<PasskeysState | undefined>(() => {
     if (!may || !(snapshot?.offered || open)) return undefined;
     return {
-      keys: (snapshot?.keys ?? []).map((each, index) => ({ id: each.id, at: each.at, name: passkeyName(t, each.keeper, each.madeOn), fresh: fresh && index === 0 })),
+      keys: (snapshot?.keys ?? []).map((each) => ({ id: each.id, at: each.at, name: passkeyName(t, each.keeper, each.madeOn), fresh: each.id === fresh })),
       // Elsewhere it is said where one is made; at the computer itself nothing is, while the switch is off.
       canCreate: snapshot?.here ? snapshot.makes || undefined : false, open, asking, busy, failed,
     };

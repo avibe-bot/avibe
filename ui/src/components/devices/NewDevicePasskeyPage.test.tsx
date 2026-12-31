@@ -45,7 +45,10 @@ describe('the third way on the waiting page', () => {
     render(<NewDeviceWaitPage />);
     await press();
     expect(went).toEqual([go]);
-    expect((screen.getByRole('button', { name: '正在确认…' }) as HTMLButtonElement).disabled).toBe(true);
+    const busy = screen.getByRole('button', { name: '正在确认…' });
+    expect(busy.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(busy);
+    expect(sent('/auth/new-device/passkey/ask')).toHaveLength(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(12_100); });
     expect(screen.getByText('确认页没有打开，请再试一次。')).toBeTruthy();
     await press();
@@ -53,6 +56,20 @@ describe('the third way on the waiting page', () => {
     // Back by the browser's own way, the page as it was kept can be pressed again.
     await act(async () => { window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true })); });
     expect(screen.getByRole('button', { name: '使用通行密钥' })).toBeTruthy();
+  });
+
+  it('does not call a slow answer of this Avibe a page that did not open', async () => {
+    let told!: () => void;
+    const answers = apiFetch.getMockImplementation()!;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/auth/new-device/passkey/ask') await new Promise<void>((resolve) => { told = resolve; });
+      return answers(path);
+    });
+    render(<NewDeviceWaitPage />);
+    await press();
+    await act(async () => { await vi.advanceTimersByTimeAsync(11_000); told(); await vi.advanceTimersByTimeAsync(5_000); });
+    expect(went).toEqual([go]);
+    expect(screen.queryByText('确认页没有打开，请再试一次。')).toBeNull();
   });
 
   it('goes nowhere else, whatever it is told', async () => {
@@ -120,11 +137,28 @@ describe('back from the page that asks for the key', () => {
     expect(screen.queryByText('验证没有通过，请再试一次。')).toBeNull();
   });
 
-  it('asks how it stands where the word was lost', async () => {
-    said = async () => { stand = { state: 'in', device }; throw new Error('lost'); };
+  it('brings the answer again until the word of it is heard, and goes nowhere without it', async () => {
+    // His own browser, which is in: without the word the page would send him on, and the warning would be lost.
+    stand = { state: 'in', device };
+    let times = 0;
+    said = async () => { times += 1; if (times < 3) throw new Error('lost'); return { state: 'stray' }; };
     render(<NewDevicePasskeyPage />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(3_200); });
-    expect(went).toEqual(['/auth/login?next=%2Finbox']);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect([times, went.length]).toEqual([2, 0]);
+    expect(screen.getByRole('status')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: '这次确认不是这个浏览器要的，已经拒绝。' }));
+    expect(went).toEqual([]);
+  });
+
+  it('never has an answer judged twice', async () => {
+    said = async () => ({ state: 'late' });
+    for (let loaded = 0; loaded < 3; loaded += 1) {
+      render(<NewDevicePasskeyPage />);
+      expect(await screen.findByText('验证没有通过，请再试一次。')).toBeTruthy();
+      cleanup();
+    }
+    expect(sent('/auth/new-device/passkey')).toHaveLength(1);
   });
 
   it('warns whoever asked for nothing here, names what was refused, and no network address', async () => {
@@ -137,12 +171,14 @@ describe('back from the page that asks for the key', () => {
     expect(document.querySelector('img')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '查看所有设备' }));
     expect(went).toEqual(['/settings/remote-access']);
-    // Loaded again, the tab's own entry brings the same answer: the facts are not told twice.
+    // Loaded again, or come back to: the warning stands, also where this browser is in by now, and the facts are not told twice.
     cleanup();
-    said = async () => ({ state: 'stray' });
+    stand = { state: 'in', device };
     render(<NewDevicePasskeyPage />);
-    expect(await screen.findByText('这次确认不是这个浏览器要的，已经拒绝。')).toBeTruthy();
-    expect(JSON.parse(sent('/auth/new-device/passkey')[1][1].body)).toEqual({ answer });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
+    expect(screen.getByText('这次确认不是这个浏览器要的，已经拒绝。')).toBeTruthy();
+    expect(sent('/auth/new-device/passkey')).toHaveLength(1);
+    expect(went).toHaveLength(1);
     expect(screen.queryByText('被拒绝的请求')).toBeNull();
   });
 

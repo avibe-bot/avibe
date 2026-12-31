@@ -208,6 +208,9 @@ export function KnockPlace({ children }: { children: ReactNode }) {
   );
 }
 
+/** A button that is not to be pressed just now, and keeps the focus. */
+const RESTING = 'aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:shadow-none';
+
 export type WaitState = 'waiting' | 'refused' | 'expired' | 'left' | 'full';
 
 /** Where the third way stands on the waiting page. `offered`: it can be pressed. `busy`: on the way to the page that
@@ -283,7 +286,8 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
       how: t(ended ? 'devices.guard.wait.passkeyEnded' : 'devices.guard.wait.passkeyHow'),
       // The answer to the press stands where the button stood: busy while this Avibe checks what came back.
       action: ended ? undefined : (
-        <Button variant="brand" size="sm" disabled={passkey === 'busy' || offline} data-wait-passkey="" onClick={onPasskey} className="max-md:shrink-0 md:w-full">
+        // Not `disabled`: the focus stays on it while it is busy.
+        <Button variant="brand" size="sm" aria-disabled={passkey === 'busy' || offline} data-wait-passkey="" onClick={() => { if (passkey !== 'busy' && !offline) onPasskey?.(); }} className={cn('max-md:shrink-0 md:w-full', RESTING)}>
           {passkey === 'busy' && <LoaderCircle className="motion-safe:animate-spin" />}
           {t(passkey === 'busy' ? 'devices.guard.wait.passkeyChecking' : 'devices.guard.wait.passkeyAction')}
         </Button>
@@ -423,12 +427,15 @@ export function StrayConfirmPage({ device, host, onOpenDevices }: {
   onOpenDevices?: () => void;
 }) {
   const { t } = useTranslation();
+  // It takes the place of an empty page: it is read out, and the focus stands there.
+  const said = useRef<HTMLHeadingElement>(null);
+  useEffect(() => said.current?.focus(), []);
   return (
     <main data-stray-page="" className="flex min-h-screen items-center justify-center bg-background px-5 py-8 text-foreground">
       <div className="w-full max-w-md">
         {host && <div className="mb-5 font-mono text-[12px] text-muted">{host}</div>}
         <div className="mb-5 grid size-12 place-items-center rounded-2xl border border-gold/40 bg-gold/10"><ShieldAlert className="size-5 text-gold-ink" /></div>
-        <h1 className="text-pretty text-xl font-semibold leading-snug text-foreground">{t('devices.guard.stray.title')}</h1>
+        <h1 ref={said} tabIndex={-1} className="text-pretty text-xl font-semibold leading-snug text-foreground outline-none">{t('devices.guard.stray.title')}</h1>
         <p className="mt-2 text-[14px] leading-relaxed text-foreground">
           <Trans
             i18nKey="devices.guard.stray.lead"
@@ -467,6 +474,9 @@ export function PasskeyDoor({ count, onOpen }: { count: number; onOpen?: () => v
   );
 }
 
+/** A question that has just come under the pointer takes no answer yet. */
+export const NO_ANSWER_MS = 700;
+
 /** The most keys this Avibe keeps for confirming. */
 export const PASSKEY_LIMIT = 5;
 
@@ -490,9 +500,27 @@ export function PasskeysDialog({ open, onOpenChange, keys, canCreate, asking = n
 }) {
   const { t, i18n } = useTranslation();
   const full = keys.length >= PASSKEY_LIMIT;
+  const sheet = useRef<HTMLDivElement>(null);
+  // The second press stands where the first did: it takes no answer before the question could be read.
+  const read = useRef(false);
+  useEffect(() => {
+    read.current = false;
+    const timer = window.setTimeout(() => { read.current = true; }, NO_ANSWER_MS);
+    return () => window.clearTimeout(timer);
+  }, [asking]);
+  const press = (id: string) => {
+    if (busy) return;
+    if (asking !== id) onAskRemove?.(id);
+    else if (read.current) onRemove?.(id);
+  };
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md" closeLabel={t('common.close')}>
+      <DialogContent
+        ref={sheet} className="sm:max-w-md" closeLabel={t('common.close')}
+        // Not on the first 「删除」; and a key that is held down presses once.
+        onOpenAutoFocus={(event) => { event.preventDefault(); sheet.current?.focus(); }}
+        onKeyDown={(event) => { if (event.repeat && event.key === 'Enter') event.preventDefault(); }}
+      >
         <DialogHeader>
           <DialogTitle>{t('devices.guard.passkey.title')}</DialogTitle>
           <DialogDescription>{t('devices.guard.passkey.lead')}</DialogDescription>
@@ -506,7 +534,7 @@ export function PasskeysDialog({ open, onOpenChange, keys, canCreate, asking = n
                 <li key={key.id} data-passkey={key.id} className="flex min-h-[56px] items-center gap-3 py-2.5">
                   <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-muted"><KeyRound size={18} /></span>
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[13px] font-medium text-foreground">{key.name}</span>
+                    <span id={`passkey-${key.id}`} className={cn('block text-[13px] font-medium text-foreground', asked ? '[overflow-wrap:anywhere]' : 'truncate')}>{key.name}</span>
                     {asked ? (
                       // Which key is asked about stays said: the question takes the day's line.
                       <span role="alert" className="block text-[11px] leading-relaxed text-foreground">{t('devices.guard.passkey.removeAsk')}</span>
@@ -516,9 +544,11 @@ export function PasskeysDialog({ open, onOpenChange, keys, canCreate, asking = n
                       </span>
                     )}
                   </span>
-                  {asked && <Button variant="ghost" size="xs" disabled={busy} onClick={() => onAskRemove?.(null)}>{t('common.cancel')}</Button>}
-                  {/* The second press stands where the first did. */}
-                  <Button variant={asked ? 'destructive' : 'ghost'} size="xs" disabled={busy} data-passkey-remove="" className={asked ? undefined : 'text-muted'} onClick={() => (asked ? onRemove?.(key.id) : onAskRemove?.(key.id))}>
+                  {asked && <Button variant="ghost" size="xs" aria-disabled={busy} className={RESTING} onClick={() => { if (!busy) onAskRemove?.(null); }}>{t('common.cancel')}</Button>}
+                  <Button
+                    variant={asked ? 'destructive' : 'ghost'} size="xs" aria-disabled={busy} id={`remove-${key.id}`} aria-labelledby={`remove-${key.id} passkey-${key.id}`}
+                    data-passkey-remove="" className={cn(RESTING, !asked && 'text-muted')} onClick={() => press(key.id)}
+                  >
                     {t('devices.guard.passkey.remove')}
                   </Button>
                 </li>
@@ -529,7 +559,7 @@ export function PasskeysDialog({ open, onOpenChange, keys, canCreate, asking = n
         {failed && <p role="alert" className="text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.failed')}</p>}
         {canCreate ? (
           <div className="flex flex-col gap-2">
-            <Button variant={keys.length ? 'secondary' : 'default'} disabled={full || busy} data-passkey-create="" onClick={onCreate}>
+            <Button variant={keys.length ? 'secondary' : 'default'} disabled={full} aria-disabled={busy} data-passkey-create="" className={RESTING} onClick={() => { if (!busy) onCreate?.(); }}>
               <KeyRound />
               {t('devices.guard.passkey.create')}
             </Button>

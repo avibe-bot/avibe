@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import { WaitingPage, type NewDevice, type WaitPasskey, type WaitState } from './NewDevice';
 import { goConfirm, keepNext, LEAVES_WITHIN_MS, opensConfirmPage, wantedNext } from './passkeyWay';
+import { LoadingPage } from './parts';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
 type Stand = { state: WaitState; device: NewDevice; until?: string; known: boolean; invited: boolean; passkey?: 'offered' | 'ended' };
@@ -16,7 +17,9 @@ const ASK_MS = 3_000;
 const ASK_LATER_MS = 15_000;
 const SOON = 100;
 
-const passkeyStands = (confirming: boolean, tried: 'busy' | 'failed' | 'unopened' | null): WaitPasskey => (confirming ? 'busy' : tried ?? 'offered');
+/** From the press on: home is asked where to go, then this page is leaving. Still here after a while, that one did not open. */
+type Tried = 'busy' | 'leaving' | 'failed' | 'unopened';
+const passkeyStands = (confirming: boolean, tried: Tried | null): WaitPasskey => (confirming || tried === 'leaving' ? 'busy' : tried ?? 'offered');
 
 /** `confirming`: an answer by passkey is with this Avibe; until it has judged it, nothing here goes on by itself.
  *  `refused`: that answer was not taken. */
@@ -26,8 +29,7 @@ export function NewDeviceWaitPage({ confirming = false, refused = false }: { con
   const [offline, setOffline] = useState(false);
   const [left, setLeft] = useState(false);
   const [failed, setFailed] = useState(false);
-  // The third way, from the press on: on its way to that page, or back here with nothing.
-  const [passkey, setPasskey] = useState<'busy' | 'failed' | 'unopened' | null>(null);
+  const [passkey, setPasskey] = useState<Tried | null>(null);
   // He pressed 「退出登录」: from then on nothing here signs in by itself, whatever the next answer is.
   const leaving = useRef(false);
   // Too many wait already: nothing was written down about this one, so there is nothing to ask after.
@@ -94,7 +96,7 @@ export function NewDeviceWaitPage({ confirming = false, refused = false }: { con
     return () => window.removeEventListener('pageshow', back);
   }, []);
   useEffect(() => {
-    if (passkey !== 'busy') return undefined;
+    if (passkey !== 'leaving') return undefined;
     const timer = window.setTimeout(() => setPasskey('unopened'), LEAVES_WITHIN_MS);
     return () => window.clearTimeout(timer);
   }, [passkey]);
@@ -110,6 +112,7 @@ export function NewDeviceWaitPage({ confirming = false, refused = false }: { con
       if (said.state !== 'ask') return setPasskey(null);
       keepNext(wantedNext());
       goConfirm(said.go);
+      setPasskey('leaving');
     } catch {
       setPasskey('unopened');
     }
@@ -133,9 +136,9 @@ export function NewDeviceWaitPage({ confirming = false, refused = false }: { con
   if (full) return <WaitingPage device={null} state="full" onAgain={signIn} />;
   if (!stand) {
     return (
-      <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background px-6">
+      <LoadingPage>
         {offline && <p role="alert" className="max-w-md rounded-lg border border-gold/40 bg-gold/10 px-3.5 py-2 text-[12px] leading-relaxed text-foreground">{t('devices.guard.wait.offline')}</p>}
-      </main>
+      </LoadingPage>
     );
   }
   return (

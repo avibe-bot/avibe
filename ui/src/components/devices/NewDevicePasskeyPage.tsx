@@ -12,29 +12,51 @@ import { readAnswer } from './passkeyWay';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
 type Said = { state: string; device?: Record<string, unknown> };
+/** In the tab's own history entry: the answer until it is judged, then what was said of it. Loaded again, or come back
+ *  to, the page says the same once more, without the facts, and an answer is never judged twice. */
+type Kept = { answer?: Record<string, unknown>; judged?: string };
 const DEADLINE_MS = 20_000;
+const AGAIN_MS = 3_000;
+
+const kept = (): Kept => (window.history.state as { passkey?: Kept } | null)?.passkey ?? {};
+const keep = (passkey: Kept) => window.history.replaceState({ ...window.history.state, passkey }, '', window.location.pathname);
 
 export function NewDevicePasskeyPage() {
   const { t } = useTranslation();
-  const [answer] = useState(() => readAnswer(window.location.hash) ?? (window.history.state as { confirmed?: Record<string, unknown> } | null)?.confirmed ?? null);
-  const [said, setSaid] = useState<Said | null>(answer ? null : { state: 'none' });
+  const [brought] = useState<Kept>(() => (window.location.hash ? { answer: readAnswer(window.location.hash) ?? undefined } : kept()));
+  const [said, setSaid] = useState<Said | null>(() => (brought.answer ? null : { state: brought.judged ?? 'none' }));
 
-  // Before the effect that sends. Loaded again, the tab's own history entry still has it: then this Avibe says once more
-  // how it stands, without the facts it told the first time.
+  // Before the effect that sends.
   useLayoutEffect(() => {
-    if (window.location.hash) window.history.replaceState({ ...window.history.state, confirmed: answer }, '', window.location.pathname);
-  }, [answer]);
+    if (window.location.hash) keep(brought);
+  }, [brought]);
   useEffect(() => {
+    const { answer } = brought;
     if (!answer) return undefined;
     let over = false;
-    withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
-      const response = await apiFetch('/auth/new-device/passkey', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answer }), signal });
-      if (!response.ok) throw new Error(String(response.status));
-      return await response.json() as Said;
-    // Lost on its way, there or back: the waiting page asks how it stands, and he can press again.
-    }).catch((): Said => ({ state: 'again' })).then((what) => { if (!over) setSaid(what); });
-    return () => { over = true; };
-  }, [answer]);
+    let timer: number | undefined;
+    // Until it is judged, however often the word of it is lost: in a browser that asked for nothing, going on without
+    // it would leave the warning out.
+    const send = async () => {
+      try {
+        const what = await withApiDeadline(DEADLINE_MS, undefined, async (signal): Promise<Said> => {
+          const response = await apiFetch('/auth/new-device/passkey', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answer }), signal });
+          if (response.status === 429 || response.status >= 500) throw new Error(String(response.status));
+          return response.ok ? await response.json() as Said : { state: 'again' };
+        });
+        if (over) return;
+        keep({ judged: what.state });
+        setSaid(what);
+      } catch {
+        if (!over) timer = window.setTimeout(() => void send(), AGAIN_MS);
+      }
+    };
+    void send();
+    return () => {
+      over = true;
+      window.clearTimeout(timer);
+    };
+  }, [brought]);
 
   if (said?.state === 'stray') {
     const record = recordFromWire(said.device);

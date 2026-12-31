@@ -8,9 +8,11 @@ import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import { devicesApi } from './api';
 import { DevicesPage } from './DevicesPage';
+import { NO_ANSWER_MS } from './NewDevice';
 import type { PasskeysSnapshot } from './wire';
 
-vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+const toast = vi.hoisted(() => vi.fn());
+vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: toast }) }));
 const external = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/pwaNavigation', async (real) => ({ ...await real<object>(), openLinkInNewContext: external }));
 
@@ -25,6 +27,7 @@ beforeEach(async () => {
   await i18n.changeLanguage('zh');
   went.mockReset();
   external.mockReset();
+  toast.mockReset();
   home = { on: true, keys: [], offered: true, here: true, makes: true };
   const real = window.location;
   vi.stubGlobal('location', { ...real, hash: '', pathname: real.pathname, search: '', href: real.href, origin: real.origin, assign: went });
@@ -38,6 +41,7 @@ beforeEach(async () => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); delete window.__AVIBE_DESKTOP_SHELL__; });
 
+const settled = () => act(async () => { await new Promise((done) => setTimeout(done, NO_ANSWER_MS + 50)); });
 const door = () => document.querySelector<HTMLButtonElement>('[data-passkey-door]');
 async function mount(at = '/settings/remote-access') {
   const router = createMemoryRouter([
@@ -80,7 +84,7 @@ it.each([[false], [true]])('leads to the page that makes one (from the Desktop a
 
 it('keeps the key that page brings back, and shows it first', async () => {
   home.keys = [old];
-  const keep = vi.spyOn(devicesApi, 'keepPasskey').mockImplementation(async () => { home.keys = [made, old]; return true; });
+  const keep = vi.spyOn(devicesApi, 'keepPasskey').mockImplementation(async () => { home.keys = [made, old]; return 'new'; });
   const router = await mount(`/settings/devices/passkey#${btoa(JSON.stringify(answer)).replaceAll('=', '')}`);
   const sheet = within(await screen.findByRole('dialog'));
   await waitFor(() => expect(sheet.getByText('刚刚创建')).toBeTruthy());
@@ -94,7 +98,7 @@ it('keeps the key that page brings back, and shows it first', async () => {
   expect(document.body.textContent).toContain('其他设备都用不了时，可以在运行 Avibe 的电脑上确认，或者用通行密钥。');
 });
 
-it.each([['refused', async () => false], ['lost', async () => { throw new Error('lost'); }]])('says when it was not kept (%s)', async (_name, what) => {
+it.each([['refused', async () => null], ['lost', async () => { throw new Error('lost'); }]])('says when it was not kept (%s)', async (_name, what) => {
   vi.spyOn(devicesApi, 'keepPasskey').mockImplementation(what);
   await mount(`/settings/devices/passkey#${btoa(JSON.stringify(answer)).replaceAll('=', '')}`);
   const sheet = within(await screen.findByRole('dialog'));
@@ -108,7 +112,7 @@ it('makes none at the computer while the switch is off, and does not send him to
   await waitFor(() => expect(door()).toBeTruthy());
   fireEvent.click(door()!);
   const sheet = within(await screen.findByRole('dialog'));
-  expect(sheet.getByRole('button', { name: '删除' })).toBeTruthy();
+  expect(sheet.getByRole('button', { name: '删除 1Password' })).toBeTruthy();
   expect(sheet.queryByRole('button', { name: '创建通行密钥' })).toBeNull();
   expect(sheet.queryByText('只能在运行 Avibe 的电脑上创建。')).toBeNull();
 });
@@ -123,10 +127,42 @@ it('takes one away from afar after asking, and makes none there', async () => {
   expect(sheet.queryByRole('button', { name: '创建通行密钥' })).toBeNull();
   expect(sheet.getByText('只能在运行 Avibe 的电脑上创建。')).toBeTruthy();
   const row = () => within(document.querySelector<HTMLElement>('[data-passkey="old"]')!);
-  fireEvent.click(row().getByRole('button', { name: '删除' }));
+  // The sheet has the focus, not a 「删除」; and each of these says which key.
+  expect(document.activeElement).toBe(screen.getByRole('dialog'));
+  fireEvent.click(row().getByRole('button', { name: '删除 1Password' }));
   expect(row().getByText('删除后，不能再用它确认新设备。')).toBeTruthy();
+  // A double press deletes nothing: the question was not there to be read.
+  fireEvent.click(row().getByRole('button', { name: '删除 1Password' }));
+  await settled();
   expect(remove).not.toHaveBeenCalled();
-  fireEvent.click(row().getByRole('button', { name: '删除' }));
+  fireEvent.click(row().getByRole('button', { name: '删除 1Password' }));
   await waitFor(() => expect(document.querySelector('[data-passkey="old"]')).toBeNull());
   expect(remove.mock.calls).toEqual([['old']]);
+});
+
+it('says what became of it where the word was lost: taken away, and made', async () => {
+  home.keys = [made, old];
+  vi.spyOn(devicesApi, 'removePasskey').mockImplementation(async (id) => { home.keys = home.keys.filter((each) => each.id !== id); throw new Error('lost'); });
+  const keep = vi.spyOn(devicesApi, 'keepPasskey').mockRejectedValueOnce(new Error('lost')).mockResolvedValueOnce('new');
+  await mount(`/settings/devices/passkey#${btoa(JSON.stringify(answer)).replaceAll('=', '')}`);
+  const sheet = within(await screen.findByRole('dialog'));
+  expect(await sheet.findByText('刚刚创建')).toBeTruthy();
+  expect(keep).toHaveBeenCalledTimes(2);
+  const row = within(document.querySelector<HTMLElement>('[data-passkey="old"]')!);
+  fireEvent.click(row.getByRole('button', { name: '删除 1Password' }));
+  await settled();
+  fireEvent.click(row.getByRole('button', { name: '删除 1Password' }));
+  await waitFor(() => expect(document.querySelector('[data-passkey="old"]')).toBeNull());
+  expect(sheet.queryByText('没有完成，请再试一次。')).toBeNull();
+  expect(sheet.getByText('刚刚创建')).toBeTruthy();
+});
+
+it('says it where he is, if he has closed the sheet before the answer', async () => {
+  let refuse!: () => void;
+  vi.spyOn(devicesApi, 'keepPasskey').mockImplementation(() => new Promise((resolve) => { refuse = () => resolve(null); }));
+  await mount(`/settings/devices/passkey#${btoa(JSON.stringify(answer)).replaceAll('=', '')}`);
+  fireEvent.keyDown(await screen.findByRole('dialog'), { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  refuse();
+  await waitFor(() => expect(toast).toHaveBeenCalledWith('没有完成，请再试一次。', 'error'));
 });

@@ -233,8 +233,11 @@ export const devicesApi = {
   passkeys: async (): Promise<PasskeysSnapshot> => passkeysFromWire(await get('/api/devices/passkeys')),
   askPasskey: async (): Promise<unknown> =>
     (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys/ask', {}, signal))).go,
-  keepPasskey: async (answer: Record<string, unknown>): Promise<boolean> =>
-    (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys', { answer }, signal))).state === 'made',
+  /** The name of the key here, also when the same answer comes once more; null where it was not taken. */
+  keepPasskey: async (answer: Record<string, unknown>): Promise<string | null> => {
+    const said = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys', { answer }, signal));
+    return said.state === 'made' && typeof said.id === 'string' ? said.id : null;
+  },
   removePasskey: async (id: string): Promise<void> => {
     await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call(`/api/devices/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE', body: {}, signal }));
   },

@@ -7,14 +7,12 @@ import { useTranslation } from 'react-i18next';
 import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { devicesApi } from './api';
 import { deviceName } from './format';
-import { KnockCard, KnockPlace, type KnockAnswer } from './NewDevice';
+import { KnockCard, KnockPlace, NO_ANSWER_MS, type KnockAnswer } from './NewDevice';
 import { knockTitle } from './rules';
 import type { Device } from './types';
 
 /** How long 「已确认。」 stands before the card leaves by itself. What was refused stays until it is read. */
 const LET_IN_STANDS_MS = 2_600;
-/** The card comes by itself, maybe under a finger that is on its way to something else: no answer is taken so soon. */
-export const NO_ANSWER_MS = 700;
 
 export function NewDeviceAsk() {
   const { t } = useTranslation();
@@ -55,6 +53,7 @@ export function NewDeviceAsk() {
   const ready = useRef(false);
   useEffect(() => {
     ready.current = false;
+    // The card comes by itself, maybe under a finger that is on its way to something else.
     const timer = window.setTimeout(() => { ready.current = true; }, NO_ANSWER_MS);
     return () => window.clearTimeout(timer);
   }, [asked]);
