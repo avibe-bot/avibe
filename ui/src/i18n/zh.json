@@ -10276,7 +10276,8 @@
       "downloadsFrom": "avibe.bot",
       "iphoneSignInPlain": "打开 App，登录你的 Avibe 账号。",
       "androidSignInPlain": "登录你的 Avibe 账号，它会出现在这个列表里。",
-      "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。"
+      "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。",
+      "storageWaiting": "现在就能打开和聊天。闹钟、提醒和健康数据要等设备连接好了才能用。"
     },
     "ownAvibes": {
       "two": "{{first}} 和 {{second}}",

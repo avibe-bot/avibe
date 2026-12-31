@@ -971,7 +971,7 @@ export function DevicesPage() {
   const handleShowActivity = useCallback(() => go(DEVICES_ACTIVITY_PATH), [go]);
   const handleMoreActivity = useCallback(() => { void loadOlderRef.current(); }, [loadOlderRef]);
   const handleAddDevice = useCallback(
-    () => setAdd(snapshotRef.current.deviceStorage?.state === 'waiting' || snapshotRef.current.deviceStorage?.state === 'unusable' ? 'computer' : 'iphone'),
+    () => setAdd(snapshotRef.current.deviceStorage?.state === 'unusable' ? 'computer' : 'iphone'),
     [snapshotRef],
   );
   const handleCloseAdd = useCallback(() => setAdd(undefined), []);
