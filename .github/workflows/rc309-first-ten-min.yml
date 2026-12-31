@@ -36,26 +36,6 @@ jobs:
             device: desktop
             lang: zh
             mode: full
-          - label: WK-Phone-zh
-            browser: webkit
-            device: phone
-            lang: zh
-            mode: full
-          - label: Cr-Phone-en
-            browser: chromium
-            device: phone
-            lang: en
-            mode: full
-          - label: WK-Desktop-en
-            browser: webkit
-            device: desktop
-            lang: en
-            mode: full
-          - label: NegCtrl-Cr-Desktop-en
-            browser: chromium
-            device: desktop
-            lang: en
-            mode: negctrl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0

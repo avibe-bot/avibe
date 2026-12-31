@@ -320,6 +320,17 @@ async function waitForStandinReply(page: Page, tag: string, timeoutMs = 90_000):
 
 async function countExchanges(page: Page, tag: string): Promise<{ userCount: number; replyCount: number }> {
   const reReply = new RegExp(`FTM_(?:PARTNER_)?REPLY::[^\\n]*${tag}`);
+  await expect
+    .poll(
+      async () => {
+        const u = await page.locator('main [data-message-id]').filter({ hasText: tag }).filter({ hasNotText: /FTM_(?:PARTNER_)?REPLY::/ }).count();
+        const r = await page.locator('main [data-message-id]').filter({ hasText: reReply }).count();
+        return u >= 1 && r >= 1;
+      },
+      { timeout: 10_000, intervals: [200] },
+    )
+    .toBe(true)
+    .catch(() => {});
   const replyCount = await page.locator('main [data-message-id]').filter({ hasText: reReply }).count();
   const userCount = await page.locator('main [data-message-id]').filter({ hasText: tag }).filter({ hasNotText: /FTM_(?:PARTNER_)?REPLY::/ }).count();
   return { userCount, replyCount };
@@ -567,7 +578,9 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
 
       // Open main partner chat (`歪比`/`Vibey`) by click to check how the chat itself behaves without a provider!
       if (device === 'desktop') {
-        await page.locator('aside button, aside a').filter({ hasText: lang === 'zh' ? /歪比|Vibey/i : /Vibey|歪比/i }).first().click();
+        const deskPartner = page.locator('aside button[aria-label="歪比"], aside button[aria-label="Vibey"], aside button[aria-label*="歪比"], aside button[aria-label*="Vibey"]').first();
+        await expect(deskPartner, 'Desktop sidebar must show main partner avatar button').toBeVisible({ timeout: 15_000 });
+        await deskPartner.click();
       } else {
         // On phone Home is already Vibey's surface; check if composer is enabled or disabled right here
       }
@@ -603,12 +616,13 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       // Click the offered button -> verify it leads to the right Models / Model Hub screen!
       await noticeBtn.click();
       await expect.poll(() => new URL(page!.url()).pathname, { timeout: 15_000, message: 'No-model action button must navigate to Models/Settings' }).not.toBe(new URL(sameChatUrlBefore).pathname);
+      // Wait for Models page to finish Loading... and show "+ Add API key" / "+ 添加 API Key" before capturing L05!
+      const addKeyInSettingsBtn = page.getByRole('button', { name: lang === 'zh' ? /添加 API Key/ : /Add API key/i }).first();
+      await expect(addKeyInSettingsBtn, 'Destination Models screen must offer Add API Key button').toBeEnabled({ timeout: 180_000 });
       const sL05 = await captureScreen(page, outSetUpLater, 'L05-later-button-destination');
       notes['laterButtonDestination'] = { url: sL05.url };
 
       // Add loopback Anthropic API-key provider RIGHT THERE by clicks only!
-      const addKeyInSettingsBtn = page.getByRole('button', { name: lang === 'zh' ? /添加 API Key|添加供应商|添加/ : /Add API key|Add provider|Add/i }).first();
-      await expect(addKeyInSettingsBtn, 'Destination Models screen must offer Add API Key / Add provider button').toBeEnabled({ timeout: 180_000 });
       await addKeyInSettingsBtn.click();
       await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outSetUpLater, 'L06-settings');
       await expect(page.getByText(/127\.0\.0\.1|claude-sonnet-4-5|Claude Sonnet 4\.5|已接入|Connected|In Model Hub/i).first()).toBeVisible({ timeout: 30_000 });
@@ -616,21 +630,26 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
 
       // Return to the SAME main chat by clicks only (NO page.goto!)
       if (device === 'desktop') {
-        const partnerBtn = page.locator('aside button, aside a').filter({ hasText: lang === 'zh' ? /歪比|Vibey/i : /Vibey|歪比/i }).first();
-        await expect(partnerBtn, 'Desktop sidebar must offer main partner button to return to same chat').toBeVisible({ timeout: 12_000 });
+        // Close Settings back to workbench first if sidebar isn't visible, else click partner avatar directly
+        const partnerBtn = page.locator('aside button[aria-label="歪比"], aside button[aria-label="Vibey"], aside button[aria-label*="歪比"], aside button[aria-label*="Vibey"]').first();
+        if ((await partnerBtn.count()) === 0 || !(await partnerBtn.isVisible())) {
+          const backToWb = page.locator('button[aria-label*="返回"], button[aria-label*="Back"], a[href="/"], button').filter({ hasText: /返回|工作台|Back|Workbench|Avibe/i }).first();
+          if ((await backToWb.count()) > 0 && (await backToWb.isVisible())) await backToWb.click();
+        }
+        await expect(partnerBtn, 'Desktop sidebar must offer main partner avatar button to return to same chat').toBeVisible({ timeout: 15_000 });
         await partnerBtn.click();
       } else {
-        // On phone: click bottom nav partner tab (`歪比` / `Vibey`) or Back button!
-        const mobilePartnerBtn = page.locator('nav button, nav a, footer button, button').filter({ hasText: lang === 'zh' ? /^歪比$|^Vibey$/i : /^Vibey$|^歪比$/i }).first();
-        if ((await mobilePartnerBtn.count()) > 0 && (await mobilePartnerBtn.isVisible())) {
-          await mobilePartnerBtn.click();
-        } else {
-          const backBtn = page.locator('button[aria-label*="返回"], button[aria-label*="Back"]').first();
-          await expect(backBtn).toBeVisible({ timeout: 10_000 });
+        // On phone Settings -> Models: press Back to exit Settings, then tap bottom nav partner tab (`歪比` / `Vibey`)!
+        for (let step = 0; step < 3; step++) {
+          const mobilePartnerBtn = page.locator('nav button, nav a, footer button, button').filter({ hasText: lang === 'zh' ? /^歪比$|^Vibey$/i : /^Vibey$|^歪比$/i }).first();
+          if ((await mobilePartnerBtn.count()) > 0 && (await mobilePartnerBtn.isVisible())) {
+            await mobilePartnerBtn.click();
+            break;
+          }
+          const backBtn = page.locator('header button, main button, button[aria-label*="返回"], button[aria-label*="Back"], button[aria-label*="All settings"]').first();
+          await expect(backBtn, 'Phone Settings must offer Back button to return to Workbench').toBeVisible({ timeout: 10_000 });
           await backBtn.click();
           await page.waitForTimeout(400);
-          const partnerAgain = page.locator('nav button, nav a, button').filter({ hasText: /歪比|Vibey/i }).first();
-          if ((await partnerAgain.count()) > 0 && (await partnerAgain.isVisible())) await partnerAgain.click();
         }
       }
 
