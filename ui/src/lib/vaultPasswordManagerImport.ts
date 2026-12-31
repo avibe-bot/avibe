@@ -18,6 +18,8 @@
  * - Of an item that comes in, no field with content is lost without a word: it is imported, or the item
  *   says so (`passkey_skipped`; `fields_unread` with the labels in `unreadFields`, for an attachment or a
  *   kind of value this reader does not know). Only a pointer to another item or field is passed over.
+ *   An item that holds nothing but such content is skipped with the reason `fields_unread` and the same
+ *   labels; `empty` is said only of what is empty.
  * - An SSH key is an ordinary item with the fields `private_key`, `public_key` and `fingerprint`; a
  *   payment card is one with `number`, `expiry`, `cvv` and `holder`.
  * - A secret's name is not sealed. It comes from the item's title; only when the title has no Latin
@@ -68,6 +70,8 @@ export type ImportFieldType = 'secret' | 'totp';
 export type ImportSkipReason =
   | 'dedicated_key_flow'
   | 'unsupported_category'
+  /** It holds something, and nothing of it can be read here: `unreadFields` says what. */
+  | 'fields_unread'
   | 'empty';
 
 export type ImportItemWarning =
@@ -144,6 +148,8 @@ export type SkippedImportItem = {
   title: string;
   sourceCategory: string;
   reason: ImportSkipReason;
+  /** As on a `ParsedImportItem`: labels of fields that hold something and did not come in. */
+  unreadFields?: string[];
   sourceVault?: string;
 };
 
@@ -568,12 +574,15 @@ function finalizeParsedItem(params: {
   batchNames: BatchNames;
 }): { item: ParsedImportItem } | { skipped: SkippedImportItem } {
   const nonEmpty = params.rawFields.filter((field) => field.value.length > 0);
+  const unreadFields = [...(params.unreadFields ?? [])];
+  const unread = unreadFields.length > 0 ? { unreadFields } : {};
   if (nonEmpty.length === 0) {
     return {
       skipped: {
         title: params.title,
         sourceCategory: params.sourceCategory,
-        reason: params.hasSkippedPasskey ? 'dedicated_key_flow' : 'empty',
+        reason: params.hasSkippedPasskey ? 'dedicated_key_flow' : unreadFields.length > 0 ? 'fields_unread' : 'empty',
+        ...unread,
         ...(params.sourceVault ? { sourceVault: params.sourceVault } : {}),
       },
     };
@@ -585,6 +594,7 @@ function finalizeParsedItem(params: {
         title: params.title,
         sourceCategory: params.sourceCategory,
         reason: 'dedicated_key_flow',
+        ...unread,
         ...(params.sourceVault ? { sourceVault: params.sourceVault } : {}),
       },
     };
@@ -627,7 +637,6 @@ function finalizeParsedItem(params: {
   if (truncatedFieldCount > 0) {
     warnings.add('fields_truncated');
   }
-  const unreadFields = [...(params.unreadFields ?? [])];
   if (unreadFields.length > 0) {
     warnings.add('fields_unread');
   }
@@ -752,7 +761,7 @@ function extractOnePasswordSectionFieldValue(rawValue: unknown): OnePasswordFiel
   if (typeof rawValue === 'string') {
     return rawValue.length > 0 ? { kind: 'value', value: rawValue } : { kind: 'skip' };
   }
-  if (!isRecord(rawValue)) return { kind: 'skip' };
+  if (!isRecord(rawValue)) return holdsContent(rawValue) ? { kind: 'unread' } : { kind: 'skip' };
 
   if ('passkey' in rawValue && rawValue.passkey != null) {
     return { kind: 'passkey' };

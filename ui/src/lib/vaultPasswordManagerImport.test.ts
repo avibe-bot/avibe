@@ -505,6 +505,53 @@ describe('1Password .1pux parser', () => {
     expect(parsed.items[1].unreadFields).toEqual([]);
     expect(parsed.items[1].warnings).not.toContain('fields_unread');
   });
+
+  it('an item that holds only what cannot be read is never called empty', async () => {
+    const field = (title: string, value: unknown) => ({ title, id: title, value });
+    const item = (title: string, categoryUuid: string, ...fields: unknown[]) => ({
+      state: 'active',
+      categoryUuid,
+      overview: { title },
+      details: { sections: [{ title: 's', fields }] },
+    });
+    const parsed = await parsePasswordManagerImportBytes(
+      'only.1pux',
+      build1puxArchive({
+        accounts: [
+          {
+            attrs: {},
+            vaults: [
+              {
+                attrs: { name: 'P' },
+                items: [
+                  item('A note with a file', '003', field('Contract', { file: { fileName: 'a.pdf', documentId: 'x' } })),
+                  item('Nothing at all', '003', field('blank', { string: '' })),
+                  item('Sign in with only', '001', field('Sign in with', { ssoLogin: { provider: 'example' } })),
+                  // A passkey and a file: both are said, not the passkey alone.
+                  item(
+                    'Passkey and a file',
+                    '001',
+                    field('Passkey', { passkey: { credentialId: 'pk' } }),
+                    field('Scan', { file: { fileName: 'scan.png', documentId: 'y' } }),
+                  ),
+                  // A bare number or a list is no value a 1PUX field has: named, not passed over.
+                  item('Odd values', '005', field('password', { concealed: 'SYNTH_PW' }), field('Count', 7), field('List', ['a']), field('Nil', null)),
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(parsed.items.map((each) => [each.title, each.unreadFields])).toEqual([['Odd values', ['Count', 'List']]]);
+    expect(parsed.skipped.map((each) => [each.title, each.reason, each.unreadFields])).toEqual([
+      ['A note with a file', 'fields_unread', ['Contract']],
+      ['Nothing at all', 'empty', undefined],
+      ['Sign in with only', 'fields_unread', ['Sign in with']],
+      ['Passkey and a file', 'dedicated_key_flow', ['Scan']],
+    ]);
+    expect(parsed.items.length + parsed.skipped.length).toBe(parsed.totalCount);
+  });
 });
 
 describe('1Password .csv parser', () => {
