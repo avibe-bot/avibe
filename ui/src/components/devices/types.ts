@@ -365,7 +365,7 @@ export type RebindRefusal =
 /** What this page can say about binding again. */
 export type RebindState =
   /** Not this computer (or not its owner at it): said, never offered. */
-  | { state: 'remote' }
+  | { state: 'remote'; organization?: boolean }
   | { state: 'unpaired' }
   /** Bound: the quiet row. `rejected`: avibe.bot has refused this binding at least twice. */
   | { state: 'ready'; rejected?: boolean; tunnelRunning?: boolean; replayRefused?: boolean; refusal?: RebindRefusal; busy?: boolean;

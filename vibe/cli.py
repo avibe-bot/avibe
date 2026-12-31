@@ -14827,7 +14827,7 @@ def _print_remote_already_configured(result: dict) -> None:
     print("  vibe remote start    Start the tunnel again after a reboot or stop")
     print("  vibe remote stop     Temporarily disable remote access")
     print("")
-    print("To bind this computer again, or to another account:")
+    print("To bind this computer to another account, or as a new one:")
     print("  vibe remote rebind")
     print("To change the domain, open Devices in Avibe.")
 

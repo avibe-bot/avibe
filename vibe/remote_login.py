@@ -21,8 +21,8 @@ TEXT = {
         "the account and the address and asks once. There is no key to copy.\n"
         "\n"
         "After binding, it starts Avibe if it is not running. On a computer that is already\n"
-        "bound it offers new keys for the same Avibe; without a yes it changes nothing and\n"
-        "starts nothing. Where avibe.bot refuses the old binding,\n"
+        "bound it offers to sign in again for the same Avibe; without a yes it changes nothing\n"
+        "and starts nothing. Where avibe.bot refuses the old binding,\n"
         "for example because its address opens another computer now, it asks before it clears\n"
         "what is left of it. The questions are for the person who will own this Avibe: an Agent\n"
         "does not answer them, but uses --account."
@@ -53,13 +53,14 @@ TEXT = {
         "  vibe remote rebind"
     ),
     "held": (
-        "You can sign in again here: this computer then gets new keys for the same Avibe, for\n"
-        "example when somebody may have a copy of its files. The address, who can open it, the\n"
+        "If you only wanted to look, press Enter.\n"
+        "Sign in again if you suspect that somebody changed this computer's remote access: the\n"
+        "old sign-in of this computer then stops working. The address, who can open it, the\n"
         "workspace and the chats stay. Phones and browsers have to sign in once more."
     ),
     "held_unanswered": (
-        "An earlier attempt was cut off before the answer of avibe.bot arrived. The old binding\n"
-        "of this computer may have ended with it. A new link takes its place."
+        "The last sign-in on this computer was cut off before it finished, so its address may\n"
+        "not open. Finish it with a new link; the address, the workspace and the chats stay."
     ),
     "held_question": "Sign in again? [y/N] ",
     "again_by_hand": (

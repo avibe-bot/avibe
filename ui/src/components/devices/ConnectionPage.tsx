@@ -681,6 +681,7 @@ export function ConnectionPage() {
     if (rebind.state === 'ready') return { ...rebind, busy: flowBusy, refusal: rebindRefused ?? rebind.refusal, ...(organization ? { organization: true } : {}) };
     if (rebind.state === 'asNewOffered') return { ...rebind, busy: flowBusy || rebindBusy, refusal: rebindRefused };
     if (rebind.state === 'damaged') return { ...rebind, busy: rebindBusy, refusal: rebindRefused, ...(organization ? { organization: true } : {}) };
+    if (rebind.state === 'remote' && organization) return { ...rebind, organization: true };
     return rebind;
   }, [flowBusy, organization, rebind, rebindBusy, rebindRefused]);
   const rebindStateRef = useLatestRef(rebindState);

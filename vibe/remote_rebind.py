@@ -63,6 +63,12 @@ TEXT = {
         "    ssh -L {port}:127.0.0.1:{port} <user>@<this-server>\n"
         "then open http://127.0.0.1:{port} there and go to Devices."
     ),
+    "way_login_title": "1. Sign in again",
+    "way_login_body": (
+        "For the Avibe this computer is bound to now. The address, who can open it, the\n"
+        "workspace and the chats stay. Phones and browsers have to sign in once more:\n"
+        "  vibe remote login"
+    ),
     "way_browser_effects": (
         "After binding again, devices that are signed in reconnect by themselves.\n"
         "Pages open on this computer are not affected.\n"
@@ -104,14 +110,31 @@ TEXT = {
         "account that owns it:\n"
         "  vibe remote login"
     ),
+    "held_replaces": (
+        "avibe.bot lists the computer at this address as {computer}. If that is a different\n"
+        "computer, it can no longer be opened remotely once you accept.\n"
+    ),
+    "held_confirm": (
+        "avibe.bot reports that this request was approved by:\n"
+        "  Account: {email}\n"
+        "  Address: {host}\n"
+        "{more}This account owns this computer's Avibe and can open everything in it from\n"
+        "anywhere. If the account or the address is not what you expect, answer no."
+    ),
+    "held_link_question": "Sign this computer in again with this account? [y/N] ",
     "held_unchanged": "Nothing changed. This computer stays bound as it was.",
+    "held_unfinished": (
+        "Not finished. The earlier sign-in is still open, and until it is finished this\n"
+        "computer's address may not open. To finish it:\n" + LOGIN
+    ),
+    "sign_in_unavailable": "avibe.bot does not offer this sign-in at the moment. Nothing changed on this computer.",
     "held_stopped_after_accept": (
-        "Stopped after you accepted. avibe.bot may have ended the old binding of this computer\n"
-        "already. To see where it stands, and to go on:\n" + LOGIN
+        "Stopped after you accepted, so this computer's address may not open. To see where it\n"
+        "stands, and to go on:\n" + LOGIN
     ),
     "held_reply_lost": (
-        "The reply from avibe.bot did not arrive whole after you accepted, and it cannot be asked\n"
-        "for again. The old binding of this computer may have ended with it. Run this and approve once more:\n" + LOGIN
+        "The reply from avibe.bot did not arrive whole after you accepted. This computer's\n"
+        "address may not open until you sign in once more:\n" + LOGIN
     ),
     "again_health": (
         "On your iPhone, connect Health once more. The Health data already on this computer stays."
@@ -468,6 +491,7 @@ LINK_REFUSALS = {
     "name_taken": "name_taken",
     "local_binding_changed": "binding_changed",
     "binding_unavailable": "refused_unexplained",
+    "sign_in_unavailable": "sign_in_unavailable",
 }
 # After this proved refusal a computer with no browser cannot be bound as it is.
 # The reset that may follow is a separate choice made at this terminal, never a
@@ -499,6 +523,7 @@ class _Context:
     host: str
     port: int
     bound: bool = False
+    organization: bool = False
 
 
 RESET_COMMAND = "  vibe remote reset"
@@ -641,6 +666,7 @@ def _context() -> _Context:
         url = str(cloud.public_url or "")
         port = int(config.ui.setup_port)
         bound = bool(cloud.instance_id and cloud.has_credential('instance_secret'))
+        organization = cloud.instance_kind == "organization"
     except Exception:
         return _Context("", "", 5123)
     host = ""
@@ -649,7 +675,7 @@ def _context() -> _Context:
             host = urlsplit(url).hostname or ""
         except ValueError:
             host = ""
-    return _Context(url if host else "", host, port if 0 < port < 65536 else 5123, bound)
+    return _Context(url if host else "", host, port if 0 < port < 65536 else 5123, bound, organization)
 
 
 def read_state() -> tuple[str, bool, str | None]:
@@ -716,8 +742,9 @@ def _print_two_ways(ctx: _Context) -> None:
     print()
     _say("two_ways")
     print()
-    _say("way_browser_title")
-    for key in ("way_browser_body", "way_browser_effects", "copied_warning"):
+    # avibe.bot does not take an organization's Avibe from that page.
+    _say("way_login_title" if ctx.organization else "way_browser_title")
+    for key in (("way_login_body",) if ctx.organization else ("way_browser_body", "way_browser_effects")) + ("copied_warning",):
         print(indent(TEXT[key].format(port=ctx.port), "   "))
         print()
     _say("way_new_title")
@@ -1171,6 +1198,11 @@ def _offer_keep_binding(view: dict) -> dict | None:
     return result
 
 
+def _where_held() -> str:
+    """What stands on a computer that has an Avibe when signing in again came to nothing, as a key of TEXT."""
+    return "held_unfinished" if read_state()[0] == "pairing_recovery_required" else "held_unchanged"
+
+
 def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, deleted: bool = False,
           finish: Callable[[str, str], int] | None = None, own: type[SameAvibeSource] | None = None) -> int:
     """``own``: signing in again for the Avibe this computer has or had; what is asked is said by the caller."""
@@ -1189,13 +1221,13 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         nonlocal accepted
         print()
         # Names of servers repeat, and nobody here can tell whether one of the same name is this very computer.
-        leaves = "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
+        leaves = "held_replaces" if held else "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
         more = "".join((TEXT[leaves].format(computer=replaces) if replaces else "",
                         TEXT["link_organization"].format(organization=organization) if organization else "",
                         TEXT["link_shared"] if shared else ""))
-        _say("link_confirm", email=email, host=hostname, more=more)
+        _say("held_confirm" if held else "link_confirm", email=email, host=hostname, more=more)
         try:
-            answer = input(TEXT["link_question"])
+            answer = input(TEXT["held_link_question" if held else "link_question"])
         except (EOFError, KeyboardInterrupt):
             print()
             return False
@@ -1217,7 +1249,7 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         print()
         state = read_state()[0]
         if held:
-            _say("held_stopped_after_accept" if accepted else "held_unchanged")
+            _say("held_stopped_after_accept" if accepted else _where_held())
         elif state == "pairing_recovery_required":
             _say("recovery_required")
         elif state in ("bound", "binding_rejected"):
@@ -1245,7 +1277,7 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
             _say("name_back_pointer")
         return 0
     if state == "declined":
-        _say("again_other" if code == "other_avibe" else "held_unchanged" if held else "link_declined")
+        _say("again_other" if code == "other_avibe" else _where_held() if held else "link_declined")
         return 1
     if code == "already_bound":
         _say("already_bound")
@@ -1259,8 +1291,16 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
             return 1
         _say("refused_other_account", email=email, port=ctx.port) if email else _say("refused_unexplained")
         return 1
-    if held and code == "fresh_claim_required":
-        _say("held_reply_lost")
+    if held:
+        if code == "fresh_claim_required":
+            _say("held_reply_lost")
+            return 1
+        seconds = view.get("retry_after_seconds")
+        _say(LINK_REFUSALS.get(code) or OFFER_NEW_AFTER.get(code, ("link_failed",))[0], port=ctx.port,
+             seconds=seconds if type(seconds) is int and seconds > 0 else 60, code=code if _CODE.fullmatch(code) else "unknown")
+        if code != "local_binding_changed":
+            print()
+            _say(_where_held())
         return 1
     if code in LINK_REFUSALS:
         seconds = view.get("retry_after_seconds")

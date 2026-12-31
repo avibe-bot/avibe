@@ -45,8 +45,11 @@ def test_it_gets_new_keys_for_the_same_avibe_after_two_yes(bound, terminal, caps
     assert _login() == 0
 
     said = capsys.readouterr().out
-    assert said.index("already configured") < said.index("new keys for the same Avibe") < said.index("Account: actual@fixture.test") < said.index("Ready.")
+    assert said.index("already configured") < said.index("only wanted to look, press Enter") < said.index("Account: actual@fixture.test") < said.index("Ready.")
     assert "choose a name" not in said and "not bound" not in said
+    # It may be this very computer that avibe.bot names, whatever name it keeps for it: no alarm, and no new owner.
+    assert "lists the computer at this address as MacBook Pro. If that is a different" in said and "opens MacBook Pro now" not in said
+    assert "becomes the owner" not in said
     cloud = _cloud()
     assert (cloud.instance_id, cloud.public_url, cloud.optimization_profile) == ("inst_A", "https://fixture.avibe.bot", "low_latency")
     assert _secret() == "fixture-secret-again" and local._installation_id() == bound.installation
@@ -101,11 +104,35 @@ def test_a_lost_answer_is_not_called_unbound_and_the_next_link_takes_its_place(b
     assert cli.cmd_remote_login(SimpleNamespace(remote_command="login", account="actual@fixture.test")) == 1
     assert "by hand in a terminal on this computer" in capsys.readouterr().out and len(bound.peer.calls) == before
 
+    # A no here leaves the earlier one open, and says so.
+    _grants(bound.peer)
+    del bound.peer.outcomes[1]
+    terminal.answers = ["n"]
+    assert _login(command) == 1
+    said = capsys.readouterr().out
+    assert remote_rebind.TEXT["held_unfinished"] in said and remote_rebind.TEXT["held_unchanged"] not in said
+
     _grants(bound.peer)
     bound.answer.body = good
     terminal.answers = ["y"]  # He wanted it before: only the account and the address are asked.
     assert _login(command) == 0 and _cloud().instance_id == "inst_A" and not remote_access._pending_pairing_path().exists()
     assert remote_login.TEXT["held_unanswered"] in capsys.readouterr().out and remote_login.state() == "bound"
+
+
+@pytest.mark.parametrize("answer,says", [
+    ((422, {"error": "invalid_request"}, None), "sign_in_unavailable"), ((409, {"error": "binding_unavailable"}, None), "refused_unexplained")])
+def test_a_refusal_after_his_yes_says_that_he_is_still_bound(bound, terminal, capsys, answer, says):
+    if says == "sign_in_unavailable":
+        bound.peer.refused_modes = ("page", "login")
+    else:
+        bound.peer.outcomes += [answer]
+    terminal.answers = ["y"]
+
+    assert _login() == 1
+
+    said = capsys.readouterr().out
+    assert remote_rebind.TEXT[says] in said and said.rstrip().endswith(remote_rebind.TEXT["held_unchanged"])
+    _unchanged(bound)
 
 
 def test_a_vault_that_is_locked_meanwhile_is_not_taken_for_a_lost_answer(bound, monkeypatch):
@@ -120,3 +147,15 @@ def test_a_computer_unbound_while_he_is_asked_gets_no_link(bound, terminal, monk
     monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a link was asked for"))
     terminal.answers = ["y"]
     assert _login() == 1 and remote_rebind.TEXT["binding_changed"] in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["personal", "organization"])
+def test_rebind_leads_an_organization_here_and_not_to_a_page_that_is_refused(bound, capsys, kind):
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_kind = kind
+    config.save()
+
+    remote_rebind._print_two_ways(remote_rebind._context())
+
+    said = capsys.readouterr().out
+    assert ("vibe remote login" in said, "go to Devices" in said) == (kind == "organization", kind == "personal")
