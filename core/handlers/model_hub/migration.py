@@ -1961,7 +1961,8 @@ async def _prepare_takeover(
     ``retained_keys`` are keys an earlier copy-only batch already copied; a
     cleanup batch withdraws them natively without provisioning them again.
     ``silent``: projects that are left out because they do not answer. They may name
-    a variable of a shell start file, so its line stays. Its key is copied, counts as
+    a variable of a shell start file, so its line stays, and what refers to it stays
+    too: often only that tells that the line holds a key. The key is copied, counts as
     kept meanwhile, and is listed again together with theirs (``settle_absent``).
     """
     for item in selected:
@@ -1975,10 +1976,22 @@ async def _prepare_takeover(
             item.native_store_placeholder and item.backend in clean_native_stores
         )),
     ]
+    profiles = {str(path) for path in shell_profile_paths(host.migration_home)} if silent else set()
+    staying = [item for item in cleanup_items if profiles & set(item.source_paths)]
+    if staying:  # Assistants that share a line are chosen together only for the line's sake.
+        staying = [replace(item, required_backends=()) for item in staying]
+        cleanup_items = [
+            replace(item, required_backends=()) for item in cleanup_items if not profiles & set(item.source_paths)
+        ]
     edits = await asyncio.to_thread(
         plan_native_cleanup, cleanup_items, home=host.migration_home, project_roots=project_roots,
-        clean_api_keys=clean_api_keys, _include_shell=not silent,
+        clean_api_keys=clean_api_keys,
     )
+    if staying:
+        planned = {edit.path for edit in edits}
+        edits += [edit for edit in await asyncio.to_thread(
+            plan_native_cleanup, staying, home=host.migration_home, project_roots=project_roots, clean_api_keys=False,
+        ) if edit.path not in planned]
     updated = host._clone_config(previous)
     provisioned: list[dict[str, str]] = []
     source_ids: list[str] = list(retained_source_ids or ())
@@ -2188,14 +2201,12 @@ async def _prepare_takeover(
                 for name in (_retained_key_identity(item), _retained_key_fingerprint(item))
             }),
         }
-        if silent:
-            profiles = {str(path) for path in shell_profile_paths(host.migration_home)}
-            record["retained_native_ids"].update({
-                identity: {
-                    **{key: value for key, value in copy.items() if key != "source_paths"}, "listed_with": record["silent_projects"],
-                }
-                for identity, copy in record["copies"].items() if profiles & set(copy["source_paths"])
-            })
+        record["retained_native_ids"].update({
+            identity: {
+                **{key: value for key, value in copy.items() if key != "source_paths"}, "listed_with": record["silent_projects"],
+            }
+            for identity, copy in record["copies"].items() if profiles & set(copy["source_paths"])
+        })
         seen_stores: set[str] = set()
         for item in native_store_items([*selected, *retained_keys], clean_api_keys=clean_api_keys):
             edit = item.native_store_edit
@@ -2309,14 +2320,18 @@ def _leave_absent_out(record: dict[str, Any], project_roots: Callable[[], Iterab
         owners = sorted({str(root) for folder in away if (root := next((r for r in roots if folder.is_relative_to(r)), None))})
         for identity, copy in record.get("copies", {}).items():
             here = {path for path in copy["source_paths"] if path in paths}
-            if here or shell & set(copy["source_paths"]):
+            before = record["retained_native_ids"].get(identity, {})
+            waits = {*before.get("listed_with", ())}  # Its line stays already, and may serve those who are away now, too.
+            in_shell = bool(waits or shell & set(copy["source_paths"]))
+            if here or in_shell:
                 projects = {str(root) for path in here if (root := next((r for r in roots if Path(path).is_relative_to(r)), None))}
                 # One key can stand in several projects, and they need not be away at the same time.
-                projects |= {*record["retained_native_ids"].get(identity, {}).get("clean_in", ())}
+                projects |= {*before.get("clean_in", ())}
+                waits |= {*owners} if in_shell else set()
                 record["retained_native_ids"][identity] = {
                     **{key: value for key, value in copy.items() if key != "source_paths"},
                     **({"clean_in": sorted(projects)} if projects else {}),
-                    **({"listed_with": owners} if shell & set(copy["source_paths"]) and owners else {}),
+                    **({"listed_with": sorted(waits)} if waits else {}),
                 }
                 if record.get("writing"):
                     # An older Avibe that takes over from here would go back, and withdraw what stands in this list.
@@ -2422,8 +2437,9 @@ async def settle_absent(
                 copy["clean_in"] = [other for other in copy["clean_in"] if other != project]
                 if not copy["clean_in"]:
                     del copy["clean_in"]
-        away = {project for copy in waiting for project in copy["listed_with"] if project in roots}
-        away -= {project for project in away if await run_owned_in_thread(_is_back, Path(project), host.migration_home)}
+        asked = sorted({project for copy in waiting for project in copy["listed_with"] if project in roots})
+        back = await run_owned_in_thread(side_by_side, lambda project: _is_back(Path(project), host.migration_home), asked)
+        away = {project for project, there in zip(asked, back) if not there}
         for copy in waiting:
             still = [project for project in copy["listed_with"] if project in away]
             changed = changed or still != copy["listed_with"]

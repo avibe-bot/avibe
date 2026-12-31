@@ -275,6 +275,7 @@ async def dispatch_model_hub_rpc(
         # result is discarded and keeps its slot until the syscall returns.
         # The 10 s hold for the wait behind a takeover too.
         async def scan() -> dict:
+            await service.look_after_the_absent()
             async with service._migration_lock:
                 return await read_folder(
                     None, service.migration_scan, opaque_key=(dispatch_model_hub_rpc, operation), timeout=10,
