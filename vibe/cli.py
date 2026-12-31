@@ -14874,6 +14874,15 @@ def _run_remote_pair(args) -> int:
         )
         return 1
 
+    from vibe import remote_login_agent
+
+    if False:  # As for `vibe remote login`, and before anything is read or resumed.
+        if getattr(args, "json", False):
+            _print_cli_payload("remote_pair", ok=False, error="inside_avibe", hint=remote_login_agent.TEXT["inside"])
+        else:
+            print(remote_login_agent.TEXT["inside"], file=sys.stderr)
+        return 1
+
     provided_pairing_key = (getattr(args, "pairing_key", None) or "").strip()
     pairing_key = provided_pairing_key
     if not pairing_key and not pending_operation_exists:
@@ -14891,8 +14900,6 @@ def _run_remote_pair(args) -> int:
             else:
                 print(login_text["no_key"], file=sys.stderr)
             return 1
-
-    from vibe import remote_login_agent
 
     json_output = getattr(args, "json", False)
     if remote_login_agent.still_runs():
