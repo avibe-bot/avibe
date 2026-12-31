@@ -90,6 +90,7 @@ export function ContactsRow({
   title,
   aside,
   line,
+  subline,
   tone = 'default',
   mono = false,
   dim = false,
@@ -104,6 +105,7 @@ export function ContactsRow({
   title: string;
   aside?: string;
   line?: string | null;
+  subline?: string | null;
   tone?: 'default' | 'warning' | 'failed';
   mono?: boolean;
   dim?: boolean;
@@ -155,6 +157,9 @@ export function ContactsRow({
           >
             {line}
           </span>
+        ) : null}
+        {subline ? (
+          <span className="truncate text-xs text-muted">{subline}</span>
         ) : null}
       </span>
       {hideChevron ? null : (
