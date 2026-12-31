@@ -1678,7 +1678,7 @@ iOS XCTest runs live in two physically separated manual 4-shard workflows
 (`workflow_dispatch` only from `master` with an explicit 40-hex `source_sha`):
 
 - `.github/workflows/ios-gate.yml` (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`):
-  RC-only trusted candidate proof (currently 339 exact IDs: 8 `MAIN_PATH` + 331
+  RC-only trusted candidate proof (currently 340 exact IDs: 8 `MAIN_PATH` + 332
   `BOUNDARY_CONFIRMED` from `ios/ci/rc-candidate-set.tsv`, pinned by
   `rc_set_sha256`, with all 19 dormant methods — 18 `shipsV1` + 1 `shipsLockScreenProgress` — now in the set, guarded by `ios/ci/dormant-feature-rc.tsv`
   for `DeviceChannelRelease.shipsV1` and `TurnActivityCoordinator.shipsLockScreenProgress`)

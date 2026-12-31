@@ -1098,7 +1098,17 @@ final class TurnActivityCoordinator {
         } catch { throw Failure.unavailable }
         guard generation == epoch, ledger.records[record.id] != nil, !locallyEnding.contains(record.id) else {
             // A PUT may have reached the instance after a concurrent DELETE.
-            if selectedTarget == record.target {
+            // If a partner dismissal check is already verifying this activity,
+            // leave the row untouched so handleExternalPartnerDismissal observes
+            // `tracking` and sends DELETE `dismissed` itself.
+            let dismissalChecking = record.isPartner && pendingPartnerDismissalChecks.contains(
+                Self.partnerSuppressionKey(
+                    accountID: record.target.accountID,
+                    instanceOrigin: record.target.instanceOrigin,
+                    turnID: record.turnID
+                )
+            )
+            if selectedTarget == record.target && !dismissalChecking {
                 _ = try? await request(record.target, "DELETE", Self.base + "/" + record.id, ["reason": "system_ended"])
             }
             return false
@@ -1162,8 +1172,7 @@ final class TurnActivityCoordinator {
         if let record { await remove(record, reason: reason) }
     }
     private func handleExternalPartnerDismissal(_ record: Record) async {
-        // Take the LIVE ledger row (not the start-time snapshot) so `registeredAt`
-        // reflects whether PUT succeeded, and guard against observeState/reconcile races.
+        // Guard against observeState and reconcile racing on the same dismissal.
         guard let current = ledger.records.removeValue(forKey: record.id) else { return }
         tokenTasks.removeValue(forKey: current.id)?.cancel()
         // Remove without cancelling: when invoked from observeState, this IS the running task.
@@ -1173,23 +1182,16 @@ final class TurnActivityCoordinator {
             instanceOrigin: current.target.instanceOrigin,
             turnID: current.turnID
         )
-        // If PUT never confirmed this card, the home could not have ended it:
-        // this dismissal was a user swipe. Suppress for one hour immediately.
-        if current.registeredAt == nil {
-            ledger.dismissedPartners[key] = Int(now().timeIntervalSince1970)
-            save()
-            _ = try? await mutations[current.id]?.value
-            _ = try? await request(current.target, "DELETE", Self.base + "/" + current.id, ["reason": "dismissed"])
-            return
-        }
         save()
         pendingPartnerDismissalChecks.insert(key)
         defer { pendingPartnerDismissalChecks.remove(key) }
         _ = try? await mutations[current.id]?.value
-        // Check with the home before treating a missing/dismissed partner card
-        // as a user swipe: `tracking` or `404` means the user swiped it away
-        // (suppress for one hour). `ended`/`stopped` means the home ended it,
-        // and no answer avoids suppression ("a card too many is the smaller harm").
+        // Always check with the home before treating a missing/dismissed partner
+        // card as a user swipe, even when `registeredAt` is nil (a lost PUT
+        // response or token rotation clears `registeredAt` while the home can
+        // still end the card via APNs). `tracking` or `404` (home never had a
+        // row) means the user swiped -> suppress for one hour; `ended`/`stopped`
+        // or no answer avoids suppression ("a card too many is the smaller harm").
         guard let response = try? await request(current.target, "GET", Self.base + "/" + current.id, nil) else {
             return
         }

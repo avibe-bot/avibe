@@ -1,6 +1,7 @@
 target	class	method	bucket	median_s	evidence
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testColdRealBundleNeedsItsOwnWebContentAfterNativeReadiness	MAIN_PATH	26.6	read
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testReadinessMutationGuardsRejectMissingReceipts	BOUNDARY_CONFIRMED	2.0	0.2 s guard
+AvibeSheetFixtureTests	TurnLiveActivityLayoutUITests	testAPartnerCardLiesOnScreenWithoutAClockInTheIslandAndOnTheLockScreen	BOUNDARY_CONFIRMED	53.4	Partner Lock Screen and Dynamic Island layout guard: verifies picture, name, bare status, and no clock.
 AvibeTests	AppLockCapabilityTests	testAPassingRefusalNeverUnlocks	BOUNDARY_CONFIRMED	0.0	Controller-level: a transient refusal keeps the App locked; only a verified unlock opens it.
 AvibeTests	AppLockCapabilityTests	testDecodesLocalAuthenticationAnswers	RETAIN_NOT_AUTOMATIC	0.0	Biometry state mapping for copy; visible.
 AvibeTests	AppLockCapabilityTests	testLockScreenNamesOnlyWhatCanUnlockNow	RETAIN_NOT_AUTOMATIC	0.0	Lock-screen copy keys; visible.

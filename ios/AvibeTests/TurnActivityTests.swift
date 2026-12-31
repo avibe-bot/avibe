@@ -1686,15 +1686,20 @@ final class TurnActivityTests: XCTestCase {
         XCTAssertEqual(cards.count, 1)
         await multi.endAll(reason: "logout")
 
-        // 1g. Unregistered swipe (swiped before PUT is answered) -> suppressed immediately for 1 hour without needing GET!
+        // 1g. Unregistered swipe (PUT never reached home -> GET returns 404) -> suppressed for 1 hour;
+        //     but if PUT DID reach home with a lost response (`registeredAt == nil`) and home ended
+        //     the card via APNs (GET returns `ended`), do NOT suppress!
         cards.removeAll()
         calls.removeAll()
         var putBehavior: String = "offline"
+        var earlyGetStatus = 404
+        var earlyGetBody: [String: Any]? = ["error": "not_found"]
         let earlySwipeTurn: [String: Any] = [
             "turn_id": "partner:ses_early", "phase": "working", "started_at": 1795000000, "confirmed_at": 1795000005, "partner": true,
         ]
         let earlySwipe = shippedCoordinator(available: true, now: { clock.now }, response: { _, method, path, _ in
             if path.contains("/turn?") { return .init(status: 200, json: ["turn": earlySwipeTurn], redirected: false) }
+            if method == "GET" { return .init(status: earlyGetStatus, json: earlyGetBody, redirected: false) }
             if method == "PUT" {
                 if putBehavior == "offline" { throw VoiceCaptureInstanceClient.Failure.offline }
                 if putBehavior == "bare409" { return .init(status: 409, json: ["error": "turn_not_active"], redirected: false) }
@@ -1702,13 +1707,25 @@ final class TurnActivityTests: XCTestCase {
             return .init(status: 200, json: ["ok": true], redirected: false)
         })
         await earlySwipe.observe(.init(sessionID: "ses_early", agentName: "Early", sessionTitle: nil, running: true, target: target, partner: true, avatar: .mascot))
+        // First: lost PUT response, home actually ended card (`GET -> 200 ended`) -> NO suppression!
         await earlySwipe.willDeactivate(registrationID: "registration-1")?.value
         XCTAssertEqual(cards.count, 1)
+        earlyGetStatus = 200
+        earlyGetBody = ["activity": earlySwipeTurn.merging(["status": "ended"]) { _, n in n }]
         cards.removeAll()
         calls.removeAll()
         await earlySwipe.reconcile(target: target)
-        XCTAssertFalse(calls.contains { $0.0 == "GET" && !$0.1.contains("/turn?") })
-        XCTAssertTrue(calls.contains { $0.0 == "DELETE" && $0.2?["reason"] as? String == "dismissed" })
+        XCTAssertTrue(calls.contains { $0.0 == "GET" && !$0.1.contains("/turn?") })
+        await earlySwipe.willDeactivate(registrationID: "registration-1")?.value
+        XCTAssertEqual(cards.count, 1)
+
+        // Second: PUT never reached home (`GET -> 404`) -> user swiped -> suppressed for 1 hour!
+        earlyGetStatus = 404
+        earlyGetBody = ["error": "not_found"]
+        cards.removeAll()
+        calls.removeAll()
+        await earlySwipe.reconcile(target: target)
+        XCTAssertTrue(calls.contains { $0.0 == "GET" && !$0.1.contains("/turn?") })
         XCTAssertNil(earlySwipe.willDeactivate(registrationID: "registration-1"))
 
         // 1h. Unanswered PUT -> partner finishes -> App opens -> bare 409 turn_not_active (no `activity`) retires the card cleanly!
