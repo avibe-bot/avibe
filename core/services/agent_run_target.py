@@ -871,7 +871,7 @@ def _resolve_workdir(
     settings_key: str,
     session_key: str,
     source: str,
-    defer: bool,
+    defer: bool = False,
 ) -> str:
     if candidate:
         ensured_candidate = _ensure_workdir(
