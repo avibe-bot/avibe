@@ -133,6 +133,25 @@ def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str
                                        recorded=0, first_at=row["signed_in_at"], last_seen=now, **current))
 
 
+def of_session(conn, session_id: str):
+    """``(key, browser)`` of the device that holds this session: what a pass to a new address is made for."""
+    row = conn.execute(select(known.c.key, known.c.browser).where(known.c.session_id == session_id, known.c.browser.is_not(None))).first()
+    return tuple(row) if row else None
+
+
+def move(conn, *, binding: str, key: str, from_browser: str, to_browser: str, now: int) -> bool:
+    """The same device under another cookie, once: the pass names the cookie it leaves, and that one is gone afterwards."""
+    row = conn.execute(select(known).where(known.c.key == key, known.c.binding == binding)).mappings().first()
+    if row is None or row["browser"] != from_browser or not still_known(conn, {**row, "session_id": None}, now):
+        return False
+    other = conn.scalar(select(known.c.key).where(known.c.binding == binding, known.c.subject == row["subject"],
+                                                  known.c.browser == to_browser, known.c.key != key))
+    if other:
+        drop(conn, other)
+    conn.execute(known.update().where(known.c.key == key).values(browser=to_browser, last_seen=now))
+    return True
+
+
 def touch(conn, session_id: str, now: int) -> None:
     conn.execute(known.update().where(known.c.session_id == session_id, known.c.last_seen < now - _TOUCH_SECONDS).values(last_seen=now))
 
@@ -182,7 +201,9 @@ def first_comings(conn, binding: str, session_ids) -> dict[str, dict[str, Any]]:
                                             (known.c.recorded == 1) | known.c.yes_by.is_not(None))).mappings()
     said = {}
     for row in rows:
-        came = {"at": row["first_at"], "ip": row["ip"], "country": row["country"], "via": row["via"], "recorded": bool(row["recorded"])}
+        came = {"at": row["first_at"], "ip": row["ip"], "country": row["country"], "via": row["via"]}
+        if not row["recorded"]:
+            came["recorded"] = False  # Taken over: nothing was written down when it first came.
         if row["standing"] == "known":  # Who said yes counts only while the device is confirmed.
             came["yes"] = {"by": row["yes_by"], "device": row["yes_device"]}
         if row["recorded"] or "yes" in came:
