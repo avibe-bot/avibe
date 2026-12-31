@@ -337,10 +337,11 @@ def test_count_and_used_are_two_bounded_indexed_reads_not_one_per_name(homes):
         friend, = _api(homes, "Two")["friends"]
     finally:
         event.remove(engine, "before_cursor_execute", capture)
-    history, = [plan for plan in plans if any("mail_letters" in step for step in plan)]
-    # Only the letters of this pairing, whichever side of the join SQLite starts from.
+    late, history = [plan for plan in plans if any("mail_letters" in step for step in plan)]
+    # Only open receipts for late counts, and only the letters of this pairing for history.
+    assert all(any(f"SEARCH {table}" in s for s in late) for table in ("mail_outbox", "mail_letters"))
     assert all(any(f"SEARCH {table}" in s for s in history) for table in ("mail_letters", "mail_peer_refs", "mail_outbox"))
-    assert not any("SCAN mail_" in s for s in history)
+    assert not any("SCAN mail_" in s for s in late + history)
     assert friend["with"] == [dict(bot="bob", name="bob", letters=2, last=friend["last"])] and friend["last"]
 
 
