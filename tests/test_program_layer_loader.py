@@ -237,9 +237,9 @@ def test_only_the_script_decides_not_a_path_among_the_arguments(app):
     assert app.run(str(own), str(other)) == "layer"
 
 
-def test_a_layer_that_cannot_come_before_the_sealed_packages_is_refused(loader, tmp_path):
+def test_a_layer_that_cannot_come_before_the_sealed_packages_is_refused(loader, tmp_path, monkeypatch):
     before = list(sys.path), list(sys.path_hooks)
-    assert loader._SITE not in sys.path
+    monkeypatch.setattr(loader, "_SITE", str(tmp_path / "elsewhere"))
     with pytest.raises(loader.Refused, match="before this app's own packages"):
         loader._import_only_what_was_signed(SimpleNamespace(root=str(tmp_path)))
     assert (sys.path, sys.path_hooks) == before
