@@ -328,6 +328,8 @@ def test_the_way_back_and_forward_leaves_no_older_binding(ready, monkeypatch, ch
         config = V2Config.load()
         config.remote_access.vibe_cloud.enabled = False
         cleared = {i.key: None for i in system.REMOTE_FIELDS} if change == 'reset' else {}
+        if change == 'reset':
+            config.remote_access.vibe_cloud.instance_id = ''  # A reset leaves no name behind either.
         with system.config_file_lock(), system.SystemSecretStore().publishing(config, config, cleared):
             config.save()
     assert json.loads(paths.get_remote_binding_path().read_text())['remote_access']['vibe_cloud']['enabled'] is True

@@ -1,6 +1,6 @@
 import type { InboxSession, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { WorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
-import { BOT_SESSION_ID_PREFIX } from '../../lib/bots';
+import { botSessionIdForHandle } from '../../lib/bots';
 import { ROOT } from '../../lib/topicList/state';
 
 // What the lists a chat is opened from already say about it, so a chat with no
@@ -63,7 +63,7 @@ export function sessionFromList(
       ? {
           visibility: 'topic' as const,
           partner,
-          person_id: botSessionId ?? `${BOT_SESSION_ID_PREFIX}${partner}`,
+          person_id: botSessionId ?? botSessionIdForHandle(partner),
         }
       : {}),
     pinned: false,

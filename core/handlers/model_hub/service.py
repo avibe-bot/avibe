@@ -1157,6 +1157,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._source_attempt_identities: dict[str, tuple | None] = {}
         self._engine_synced = False
         self._engine_preparation_failed = False
+        self._engine_preparation_failure_reason: str | None = None
         self._engine_was_ready = False  # Once in this process. Sources can be synced before any engine is here.
         self._first_engine_task: asyncio.Task[None] | None = None
         self._runtime_install_reconcile_lock = asyncio.Lock()
@@ -1835,11 +1836,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # bindings, not credential files; never leave a stale last Source bound.
         if not bindings and not force_empty and not has_hub_sources and not config.set_aside_sources:
             self._engine_preparation_failed = False
+            self._engine_preparation_failure_reason = None
             return
         # Reading the catalog copy takes tens of milliseconds; keep it off the loop.
         bindings = await asyncio.to_thread(_with_text_only_models, bindings)
         await self._engine_call(self.adapter.sync_sources(bindings))
         self._engine_preparation_failed = False
+        self._engine_preparation_failure_reason = None
 
     async def _commit_synced(
         self,
@@ -2025,15 +2028,23 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             repaired = await self._repair_stored_model_ids()
             if already_synced and not repaired:
                 self._engine_preparation_failed = False
+                self._engine_preparation_failure_reason = None
                 self._engine_was_ready = True
                 return
             await self._ensure_engine_synced()
-        except Exception:
+        except Exception as exc:
             self._engine_preparation_failed = True
+            reason = (
+                exc.data.get("reason")
+                if isinstance(exc, ModelHubError) and isinstance(exc.data, Mapping)
+                else getattr(exc, "reason", None)
+            )
+            self._engine_preparation_failure_reason = reason if isinstance(reason, str) and reason else None
             raise
         if self._engine_preparation_failed:
             self.recovery.notify()  # Requests that wait for the engine go on.
         self._engine_preparation_failed = False
+        self._engine_preparation_failure_reason = None
         self._engine_was_ready = True
 
     async def stop(self) -> None:
