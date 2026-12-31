@@ -5,7 +5,9 @@ A="$HOME/Library/Application Support/bot.avibe.desktop"; HERE=$(cd "$(dirname "$
 say(){ echo "$(date +%T) $*"; }
 shell(){ pgrep -f '^/Applications/Avibe\.app/Contents/MacOS/avibe-desktop'; }
 svc(){ ps -axo pid=,command= | awk '/runtime\/trees/ && (/service_main\.py/ || /vibe\.ui_server/) && !/awk/ {print $1}' | sort -n | xargs; }
-ready(){ curl -s -m 5 http://127.0.0.1:5100/ready | grep -q '"ready":true' && echo true; }
+port(){ local u; u=$(ps -axo pid=,command= | awk '/runtime\/trees/ && /vibe\.ui_server/ && !/awk/ {print $1}' | head -1); lsof -nP -a -p "$u" -iTCP -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*:\([0-9]*\)$/\1/p' | sort -un | while read -r q; do curl -s -m 5 "http://127.0.0.1:$q/ready" | grep -q '"product":"avibe"' && { echo "$q"; break; }; done; }
+ready(){ curl -s -m 5 "http://127.0.0.1:$PORT/ready" | grep -q '"ready":true' && echo true; }
+PORT=$(port); echo "port $PORT"
 S0=$(svc); O=$(shell); L0=$(wc -l < "$A/bootstrap.log"); U0=$(stat -f %m "$A/update-status.json" 2>/dev/null || echo 0)
 say "before: shell [$O] service [$S0] ready $(ready) log lines $L0"
 [ "$(echo $O | wc -w)" -eq 1 ] || { say "not exactly one shell"; exit 1; }; [ "$(echo $S0 | wc -w)" -eq 2 ] || { say "not exactly two service processes"; exit 1; }
