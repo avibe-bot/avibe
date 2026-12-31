@@ -17,6 +17,7 @@ from contextlib import suppress
 from datetime import date
 from typing import Any, Callable
 
+from core.daemon_pool import DaemonPool
 from core.dependency_network import DependencyNetworkError
 from core.program_layer import LayerError, ProgramLayers, takes_prereleases
 
@@ -42,6 +43,9 @@ class ProgramLayerService:
         self._wanted = wanted
         self._change = _request_change if change is None else change
         self._task: asyncio.Task | None = None
+        # A slow download must not hold up a stop: nobody waits for this thread, and what it leaves
+        # half done is thrown away by the next one that does the same.
+        self._worker: DaemonPool = DaemonPool(1, thread_name_prefix="program-layers")
         self._retry_at = 0.0
         self._leave_at = 0.0
 
@@ -61,12 +65,12 @@ class ProgramLayerService:
 
     async def _run(self) -> None:
         try:
-            await asyncio.to_thread(self._arrived)
+            await asyncio.wrap_future(self._worker.submit(self._arrived))
         except Exception:  # noqa: BLE001 - layers never keep a ready service from working
             logger.exception("Program layers could not be settled at the start")
         while self.layers.available:
             try:
-                await asyncio.to_thread(self.look)
+                await asyncio.wrap_future(self._worker.submit(self.look))
             except Exception:  # noqa: BLE001
                 logger.exception("Looking for a program layer failed")
             await asyncio.sleep(_INTERVAL_SECONDS)

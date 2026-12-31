@@ -7,12 +7,15 @@ is a dictionary, so a missing entry is an unreachable channel.
 
 from __future__ import annotations
 
+import builtins
+import errno
 import hashlib
 import importlib.util
 import io
 import json
 import os
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -298,6 +301,89 @@ def test_a_withdrawn_layer_or_a_key_thrown_out_has_to_be_left(channel):
         channel.layers.refresh()  # The index is still by the old key.
     assert "does not accept" in channel.layers.must_leave()
     assert channel.layers.previous() == SEALED
+
+
+@pytest.fixture
+def once(monkeypatch):
+    """The next opening of a file of this name fails, as with too many open files."""
+
+    real, armed = io.open, set()
+
+    def opening(path, *arguments, **options):
+        if isinstance(path, (str, Path)) and Path(path).name in armed:
+            armed.remove(Path(path).name)
+            raise OSError(errno.EMFILE, "Too many open files", str(path))
+        return real(path, *arguments, **options)
+
+    monkeypatch.setattr(builtins, "open", opening)
+    monkeypatch.setattr(io, "open", opening)
+    return armed.add
+
+
+@pytest.mark.parametrize("which", ["keys.json", "list", "_avibe_program_layer_roots.json", "index.json", "state.json"])
+def test_one_failed_look_does_not_leave_a_good_layer(channel, copies, once, which):
+    name = install(channel, 7301)
+    channel.running(name)
+    layers, changes = service(channel)
+    layers.look()
+    channel.layers.refresh = lambda: None  # Unreachable this minute, as on a train.
+    once(f"{name}.json" if which == "list" else which)
+    with suppress(OSError):
+        layers.look()
+    assert changes == []
+
+
+def test_a_state_that_cannot_be_read_once_is_not_forgotten(channel, once):
+    channel.publish(7301, sequence=50)
+    channel.layers.refresh()
+    once("state.json")
+    with pytest.raises(OSError):
+        channel.layers._update(left=None)
+    assert channel.layers._state()["index_sequence"] == 50
+
+
+def test_a_waiting_layer_that_was_damaged_is_installed_again(channel, monkeypatch):
+    from vibe.program_layer_switch import ProgramSwitch
+
+    name = install(channel, 7301)
+    (channel.home / "layers" / name / "vibe/__init__.py").write_text("damaged")
+    monkeypatch.setattr(ProgramSwitch, "_running", lambda self: SEALED)
+    assert "not what was signed" in ProgramSwitch(name, why="update", layers=channel.layers).prepare(io.StringIO())
+    assert channel.layers.ready() is None
+    assert channel.layers.install_offered() == name
+    channel.layers.installed(name).check_all()
+
+
+@pytest.mark.parametrize("which", ["list", "__init__.py"])
+def test_a_pointer_stays_when_its_layer_could_not_be_looked_at(channel, once, which):
+    name = install(channel, 7301)
+    channel.layers.commit(name, came_from=SEALED, why="update")
+    once(f"{name}.json" if which == "list" else which)
+    channel.layers.settle()
+    assert (channel.home / "current.json").exists() and "failed" not in channel.history()[-1]["why"]
+
+
+def test_a_stop_does_not_wait_for_a_download():
+    """The interpreter joins an ordinary worker thread before it exits, and a layer on a slow line takes minutes."""
+
+    import subprocess
+    import sys
+
+    code = """
+import asyncio, time
+from types import SimpleNamespace
+from core.program_layer_service import ProgramLayerService
+layers = SimpleNamespace(loader=True, available=True, active=None, settle=lambda: None, started=lambda: None)
+async def main():
+    service = ProgramLayerService(layers, wanted=lambda: True)
+    service.look = lambda: (print("downloading", flush=True), time.sleep(60))
+    service.start()
+    await asyncio.sleep(0.5)
+    await service.stop()
+asyncio.run(main())
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, cwd=Path(__file__).parents[1])
+    assert (done.returncode, done.stdout.strip()) == (0, "downloading"), done.stderr
 
 
 def test_a_pointer_the_loader_gave_up_on_is_dropped_and_an_outdated_one_is_not_a_failure(channel, monkeypatch):

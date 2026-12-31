@@ -44,6 +44,7 @@ from core.process_isolation import (
     processes_carrying_marker,
     stamp_process_home,
 )
+from vibe import switch_proof
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
 from vibe.service_prewarm import ACK_FD_ENV, GO_FD_ENV, ServicePrewarm
@@ -3482,6 +3483,7 @@ def service_environment(base: Mapping[str, str]) -> dict[str, str]:
     env = {**base, "VIBE_DISABLE_STDOUT_LOGGING": "1", SHUTDOWN_INTENT_ENV: "1"}
     env.pop(GO_FD_ENV, None)
     env.pop(ACK_FD_ENV, None)
+    env.pop(switch_proof.SECRET_ENV, None)  # Only the Web UI answers with it, and only it removes it.
     return env
 
 

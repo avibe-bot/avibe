@@ -79,7 +79,11 @@ class ProgramSwitch:
                 if self.program in self.layers.index()[1]:
                     return "program refused: the layer was withdrawn"
                 layer = self.layers.installed(self.program)
-                layer.check_all()
+                try:
+                    layer.check_all()
+                except self.layers.loader.Refused:
+                    self.layers._remove(self.program)  # Damaged on this disk. It is fetched again, and offered then.
+                    raise
                 self.touches = self.layers.touches(layer.about)
             if self._forward:
                 from storage import daily_backup
