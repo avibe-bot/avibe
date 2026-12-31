@@ -2,7 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 export default defineConfig({
   testDir: './e2e/main-flow-smoke',
-  testMatch: ['**/rc309-*.spec.ts', '**/rc3010-*.spec.ts', '**/rc3011-*.spec.ts'],
+  testMatch: ['**/rc309-*.spec.ts', '**/rc3010-*.spec.ts', '**/rc3011-*.spec.ts', '**/v330-*.spec.ts'],
   timeout: 600_000,
   expect: { timeout: 20_000 },
   fullyParallel: false,

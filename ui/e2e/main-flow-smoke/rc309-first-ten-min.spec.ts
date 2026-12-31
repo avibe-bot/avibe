@@ -413,54 +413,71 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       const s03 = await captureScreen(page, outWithProvider, '03-providers-initial');
       notes['providersInitialSawEngineState'] = /正在安装|正在启动|Installing|Starting|模型网关|Model Hub/i.test(s03.text);
 
-      // 4. Press Back to intro -> confirm intro -> go forward to providers again!
-      const backIntroBtn = page.getByRole('button', { name: lang === 'zh' ? /返回介绍/ : /Back to introduction/i }).first();
-      await expect(backIntroBtn, 'Providers screen must offer Back to intro button').toBeEnabled({ timeout: 15_000 });
-      await page.waitForTimeout(600);
-      await backIntroBtn.click();
-      await expect(page.getByRole('button', { name: lang === 'zh' ? /立即开始/ : /Get started/i }).first()).toBeVisible({ timeout: 15_000 });
-      await captureScreen(page, outWithProvider, '04-back-to-intro');
-      await page.waitForTimeout(500);
-      await page.getByRole('button', { name: lang === 'zh' ? /立即开始/ : /Get started/i }).first().click();
-      await expect(page.getByText(lang === 'zh' ? /添加模型供应商/ : /Add model providers/i).first()).toBeVisible({ timeout: 20_000 });
-
-      // 5. Mid-setup reload on Providers screen -> verify comes back with chosen language intact!
-      await page.reload({ waitUntil: 'domcontentloaded' });
-      await expect(page.locator('.onboarding-shell').first()).toBeVisible({ timeout: 20_000 });
-      const s05 = await captureScreen(page, outWithProvider, '05-after-mid-setup-reload');
-      const stayedOnProvidersAfterReload = (lang === 'zh' ? /添加模型供应商/ : /Add model providers/i).test(s05.text);
-      const langKeptAfterReload = lang === 'zh' ? /模型|开始/.test(s05.text) : /provider|Get started/i.test(s05.text);
-      expect(langKeptAfterReload, 'Reload mid-setup must preserve chosen language').toBe(true);
-      notes['midReload1'] = { stayedOnProvidersAfterReload, langKeptAfterReload, url: s05.url };
-      if (!stayedOnProvidersAfterReload) {
-        await page.getByRole('button', { name: lang === 'zh' ? /立即开始/ : /Get started/i }).first().click();
-        await expect(page.getByText(lang === 'zh' ? /添加模型供应商/ : /Add model providers/i).first()).toBeVisible({ timeout: 20_000 });
-      }
-
-      // 6. #7239: Open Add subscription or API Key IMMEDIATELY (WITHOUT waiting for engine ready!),
-      //    capture Subscription tab waiting wording while engine downloads, and enter API key BEFORE engine is ready!
-      const tEng0 = Date.now();
-      const addSourceBtn = page.getByRole('button', { name: lang === 'zh' ? /添加订阅或 API Key/ : /Add subscription or API Key/i }).first();
-      await expect(addSourceBtn, '#7239: Add subscription or API Key button must be enabled immediately even while engine downloads').toBeEnabled({ timeout: 25_000 });
-      const engineButtonWaitMs = Date.now() - tEng0;
-      const preDialogText = await page.evaluate(() => document.body.innerText);
-      const engineStillDownloadingBeforeKey = /正在安装|正在启动|下载|Installing|Starting|downloading/i.test(preDialogText);
-      notes['keyBeforeEngine7239'] = { engineButtonWaitMs, engineStillDownloadingBeforeKey, holdEngine };
       if (holdEngine) {
+        // #7239 genuine held-engine proof: wait until EngineHoldProxy has actually received the engine download
+        // request (and is holding it open!), confirm UI is still loading/downloading, click "添加更多 / Add more"
+        // and save API key BEFORE releasing the engine download!
+        await expect
+          .poll(async () => {
+            const info = await ctrlGet<{ engine_request_seen?: boolean; engine_hold_active?: boolean }>(ready.control_url, '/__control/info');
+            return Boolean(info.engine_request_seen && info.engine_hold_active);
+          }, { timeout: 30_000, intervals: [300], message: 'EngineHoldProxy must observe active engine download request in flight' })
+          .toBe(true);
+        const preDialogText = await page.evaluate(() => document.body.innerText);
+        const engineStillDownloadingBeforeKey = /加载中|正在安装|正在启动|下载|Loading|Installing|Starting|downloading/i.test(preDialogText);
         expect(engineStillDownloadingBeforeKey, '#7239 hold-engine cell MUST prove engine is still downloading before API key is typed').toBe(true);
-      }
-      await captureScreen(page, outWithProvider, '06-providers-before-add-7239');
+        notes['keyBeforeEngine7239'] = { engineStillDownloadingBeforeKey, holdEngine: true, proxyHeldDuringKeySave: true };
+        await captureScreen(page, outWithProvider, '06-providers-before-add-7239');
 
-      // 7. Click Add IMMEDIATELY -> capture Subscription tab (showing download wait explanation while held!) -> enter API Key -> save!
-      await addSourceBtn.click();
-      await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outWithProvider, '07-setup');
-      if (holdEngine) {
+        const addMoreCard = page.locator('button').filter({ hasText: lang === 'zh' ? /添加更多/ : /Add more/i }).first();
+        await expect(addMoreCard, '#7239: Add more (订阅 / API Key) card must be enabled while engine is still downloading').toBeEnabled({ timeout: 15_000 });
+        await addMoreCard.click();
+        await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outWithProvider, '07-setup');
         await captureScreen(page, outWithProvider, '07b-key-saved-while-engine-still-held');
         const rel = await ctrlPost(ready.control_url, '/__control/release-engine', {});
         notes['engineReleasedAfterKeySaved'] = rel;
+        await expect(page.getByText(lang === 'zh' ? /已接入模型网关|已保存|已连接|个模型/ : /In Model Hub|Saved|Connected|\d+ model/i).first(), 'Provider card must show In Model Hub / Saved / Connected after engine finishes').toBeVisible({ timeout: 120_000 });
+        await captureScreen(page, outWithProvider, '08-providers-connected');
+      } else {
+        // 4. Press Back to intro -> confirm intro -> go forward to providers again!
+        const backIntroBtn = page.getByRole('button', { name: lang === 'zh' ? /返回介绍/ : /Back to introduction/i }).first();
+        await expect(backIntroBtn, 'Providers screen must offer Back to intro button').toBeEnabled({ timeout: 15_000 });
+        await page.waitForTimeout(600);
+        await backIntroBtn.click();
+        await expect(page.getByRole('button', { name: lang === 'zh' ? /立即开始/ : /Get started/i }).first()).toBeVisible({ timeout: 15_000 });
+        await captureScreen(page, outWithProvider, '04-back-to-intro');
+        await page.waitForTimeout(500);
+        await page.getByRole('button', { name: lang === 'zh' ? /立即开始/ : /Get started/i }).first().click();
+        await expect(page.getByText(lang === 'zh' ? /添加模型供应商/ : /Add model providers/i).first()).toBeVisible({ timeout: 20_000 });
+
+        // 5. Mid-setup reload on Providers screen -> verify comes back with chosen language intact!
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await expect(page.locator('.onboarding-shell').first()).toBeVisible({ timeout: 20_000 });
+        const s05 = await captureScreen(page, outWithProvider, '05-after-mid-setup-reload');
+        const stayedOnProvidersAfterReload = (lang === 'zh' ? /添加模型供应商/ : /Add model providers/i).test(s05.text);
+        const langKeptAfterReload = lang === 'zh' ? /模型|开始/.test(s05.text) : /provider|Get started/i.test(s05.text);
+        expect(langKeptAfterReload, 'Reload mid-setup must preserve chosen language').toBe(true);
+        notes['midReload1'] = { stayedOnProvidersAfterReload, langKeptAfterReload, url: s05.url };
+        if (!stayedOnProvidersAfterReload) {
+          await page.getByRole('button', { name: lang === 'zh' ? /立即开始/ : /Get started/i }).first().click();
+          await expect(page.getByText(lang === 'zh' ? /添加模型供应商/ : /Add model providers/i).first()).toBeVisible({ timeout: 20_000 });
+        }
+
+        // 6. Open Add subscription or API Key -> enter API Key -> save!
+        const tEng0 = Date.now();
+        const addSourceBtn = page.getByRole('button', { name: lang === 'zh' ? /添加订阅或 API Key/ : /Add subscription or API Key/i }).first();
+        await expect(addSourceBtn, '#7239: Add subscription or API Key button must be enabled immediately even while engine downloads').toBeEnabled({ timeout: 25_000 });
+        const engineButtonWaitMs = Date.now() - tEng0;
+        const preDialogText = await page.evaluate(() => document.body.innerText);
+        const engineStillDownloadingBeforeKey = /正在安装|正在启动|下载|Installing|Starting|downloading/i.test(preDialogText);
+        notes['keyBeforeEngine7239'] = { engineButtonWaitMs, engineStillDownloadingBeforeKey, holdEngine: false };
+        await captureScreen(page, outWithProvider, '06-providers-before-add-7239');
+
+        await addSourceBtn.click();
+        await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outWithProvider, '07-setup');
+        await expect(page.getByText(lang === 'zh' ? /已接入模型网关|已保存|已连接|个模型/ : /In Model Hub|Saved|Connected|\d+ model/i).first(), 'Provider card must show In Model Hub / Saved / Connected').toBeVisible({ timeout: 120_000 });
+        await captureScreen(page, outWithProvider, '08-providers-connected');
       }
-      await expect(page.getByText(lang === 'zh' ? /已接入模型网关|已保存|已连接|个模型/ : /In Model Hub|Saved|Connected|\d+ model/i).first(), 'Provider card must show In Model Hub / Saved / Connected').toBeVisible({ timeout: 120_000 });
-      await captureScreen(page, outWithProvider, '08-providers-connected');
 
       // 8. Mid-setup reload AFTER adding provider -> verify provider stays connected & language stays intact!
       await page.reload({ waitUntil: 'domcontentloaded' });
