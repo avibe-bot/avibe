@@ -446,7 +446,7 @@ class Part2Controller:
             "base_url": self.standin.base_url, "key": _STANDIN_KEY,
             "protocol": "anthropic", "supply_channel": "hub", "billing": "metered",
         })
-        assert st == 200 and created.get("source"), f"create_source failed: {st} {created}"
+        assert st in (200, 201) and created.get("source"), f"create_source failed: {st} {created}"
 
         cfg_path = self.avibe_home / "config" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
