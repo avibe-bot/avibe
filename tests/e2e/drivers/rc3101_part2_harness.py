@@ -445,12 +445,13 @@ sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/a
 from config.v2_config import V2Config
 cfg = V2Config.default()
 cfg.ui.setup_port = {self.port}
-cfg.ui.setup_completed = True
+cfg.setup_completed = True
 cfg.save()
 cfg_path = Path(os.environ['AVIBE_HOME']) / 'config' / 'config.json'
 raw = json.loads(cfg_path.read_text(encoding='utf-8'))
-raw.setdefault('ui', {{}})['setup_completed'] = True
+raw['setup_completed'] = True
 raw.setdefault('audio_asr', {{}})['enabled'] = True
+raw.setdefault('audio_asr', {{}})['enabled_configured'] = True
 vc = raw.setdefault('remote_access', {{}}).setdefault('vibe_cloud', {{}})
 vc.update({{'enabled': True, 'backend_url': {json.dumps(self.standin.base_url)}, 'instance_id': 'inst_p2_loopback', 'instance_secret': 'p2-loopback-secret'}})
 cfg_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -463,6 +464,8 @@ cfg_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding='utf
         version = self._wait_api(self.base_url)
 
         api = self._api_client(self.base_url)
+        _, cfg_live = api("GET", "/api/config")
+        assert not (cfg_live.get("setup_state") or {}).get("needs_setup", True), f"Expected needs_setup=False, got {cfg_live.get('setup_state')}"
         st, created = api("POST", "/api/models/sources", {
             "kind": "api_key", "vendor": "custom", "display_name": "p2-loopback",
             "base_url": self.standin.base_url, "key": _STANDIN_KEY,
@@ -564,7 +567,7 @@ sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/a
 from config.v2_config import V2Config
 cfg = V2Config.default()
 cfg.ui.setup_port = {port}
-cfg.ui.setup_completed = False
+cfg.setup_completed = False
 cfg.save()
 """
         subprocess.run([self.vibe_python, "-c", seed_port], cwd="/tmp", env=env, check=True, timeout=30)
