@@ -878,8 +878,8 @@ def test_a_look_that_fails_is_not_the_last_one_and_is_said_once(two_projects, mo
 def test_one_returned_project_does_not_hold_up_the_other(two_projects, monkeypatch, tmp_path, bad, trouble):
     from core.handlers.model_hub import migration, service_usage_probe
 
-    if trouble == "read only" and os.geteuid() == 0:
-        pytest.skip("root may write everywhere")
+    if trouble == "read only" and (os.name == "nt" or os.geteuid() == 0):
+        pytest.skip("only a user of a POSIX system can be kept from writing by a mode")
     projects = dict(zip(("good", "gone"), two_projects[2:]))
     files = {name: project / ".claude/settings.json" for name, project in projects.items()}
     before = {name: file.read_bytes() for name, file in files.items()}
@@ -921,6 +921,43 @@ def test_one_returned_project_does_not_hold_up_the_other(two_projects, monkeypat
         assert _owed(service) == [[str(projects[bad])]] and offered == []
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="only a POSIX user is kept from writing by a mode")
+def test_a_key_offered_again_in_one_project_is_still_owed_in_the_other(two_projects, monkeypatch, tmp_path):
+    """The first one back can only be read, so he decides there. The second is cleaned as was promised."""
+    from core.handlers.model_hub import service_usage_probe
+
+    projects = two_projects[2:]
+    files = [project / ".claude/settings.json" for project in projects]
+    for file in files:
+        file.write_text(_claude("fixture-one-key"))
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+    monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
+    drawers = [tmp_path / f"drawer {index}" for index in range(2)]
+    for file, project, drawer in zip(files, projects, drawers):
+        file.write_text(_claude("fixture-one-key"))
+        project.rename(drawer)
+
+    def offered():
+        return [item["source_paths"] for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        assert _owed(service) == [sorted(map(str, projects))] and offered() == []
+        (drawers[0] / ".claude").chmod(0o555)
+        drawers[0].rename(projects[0])
+        await asyncio.sleep(0.5)
+        assert _owed(service) == [[str(projects[1])]] and offered() == [[str(files[0])]]
+        drawers[1].rename(projects[1])
+        await asyncio.wait_for(asyncio.shield(service._absent_task), 15)
+
+    try:
+        asyncio.run(scene())
+    finally:
+        (projects[0] / ".claude").chmod(0o755)
+    assert _owed(service) == [] and b"fixture-" not in files[1].read_bytes() and offered() == [[str(files[0])]]
+
+
 @pytest.mark.parametrize("clean", [False, True])
 def test_what_is_owed_outlives_the_next_import(two_projects, monkeypatch, tmp_path, clean):
     """The same key stands in a project that is there, too, and he imports again while the other one is away."""
@@ -949,6 +986,34 @@ def test_what_is_owed_outlives_the_next_import(two_projects, monkeypatch, tmp_pa
     asyncio.run(scene())
     assert b"fixture-" not in mine.read_bytes() and _owed(service) == []
     assert (b"fixture-" in (good / ".claude/settings.json").read_bytes()) is not clean
+
+
+@pytest.mark.parametrize("same_key", [False, True])
+def test_an_import_beside_a_debt_that_cannot_be_read_is_finished(two_projects, monkeypatch, tmp_path, same_key):
+    from core.handlers.model_hub import service_usage_probe
+
+    _, _, good, gone = two_projects
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+    monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
+    gone.rename(tmp_path / "in the drawer")
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        receipt = service.migration_journal.completed()
+        [identity] = [name for name, copy in receipt["retained_native_ids"].items() if copy.get("clean_in")]
+        del receipt["retained_native_ids"][identity]["backend"]
+        store = migration_journal.NativeTakeoverJournal(service.migration_journal.path.with_name("last-completed.json"))
+        store.save(receipt)
+        record = {**receipt, "phase": "exposed", "updated": {"sources": []}, "source_ids": [], "retained_native_ids": {
+            identity: {key: receipt["retained_native_ids"][identity][key] for key in ("source_id", "credential_ref", "key_fingerprint")},
+        } if same_key else {}}
+        service.migration_journal.complete(record)
+        assert _owed(service) == [[str(gone)]]
+        await service.stop()
+
+    service.adapter.stop = AsyncMock()
+    asyncio.run(scene())
 
 
 @pytest.mark.parametrize("wrong", [{"backend": None}, {"key_fingerprint": None}, {"backend": "of a later Avibe"}])

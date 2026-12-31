@@ -305,7 +305,7 @@ def _retained_key_fingerprint(item: NativeMigrationItem) -> str:
     return "keymat_" + _stable_suffix(item.backend, (item.secret or "").strip())
 
 
-def _retained_copy_live(copy: Mapping[str, str] | None, live_credentials: Mapping[str, object]) -> bool:
+def _retained_copy_live(copy: Mapping[str, Any] | None, live_credentials: Mapping[str, object]) -> bool:
     """A kept native key is shadowed only while Hub still holds its exact copy."""
     return copy is not None and live_credentials.get(copy["source_id"], None) == copy["credential_ref"]
 
@@ -1815,9 +1815,8 @@ def scan_native_configs(
             continue
         if (
             item.kind != "oauth_native" and item.secret
-            and _retained_copy_live(
-                (retained_native_ids or {}).get(_retained_key_identity(item)), live_credentials,
-            )
+            and _retained_copy_live(kept := (retained_native_ids or {}).get(_retained_key_identity(item)), live_credentials)
+            and not kept.get("offered")
         ):
             # A completed takeover copied this exact static key and left it
             # native by choice. It is shadowed by the Hub launch, not pending.
@@ -2416,7 +2415,9 @@ async def settle_absent(
                     del copy["clean_in"]
         for identity, copy in tuple(receipt["retained_native_ids"].items()):
             if (copy.get("backend"), copy.get("key_fingerprint")) in offered:
-                del receipt["retained_native_ids"][identity]  # We could not clean it, so it is a find again, and he sees it.
+                copy["offered"] = True  # We could not clean it, so it is a find again, and he sees it.
+            if copy.get("offered") and not copy.get("clean_in"):  # Until then another project is still owed its cleaning.
+                del receipt["retained_native_ids"][identity]
         if changed:
             NativeTakeoverJournal(host.migration_journal.path.with_name("last-completed.json")).save(receipt)
         if failed is not None:
