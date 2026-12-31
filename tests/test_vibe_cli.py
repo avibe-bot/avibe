@@ -5418,12 +5418,14 @@ def test_cmd_remote_direct_on_writes_setting_without_restart(monkeypatch, capsys
         assert "Direct paths enabled." in output
 
 
-@pytest.mark.parametrize("connected", [True, False])
-def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, connected):
+@pytest.mark.parametrize("runs,connected,closed", [
+    (True, True, None), (True, False, "tunnel_not_connected"), (False, True, "avibe_not_running")])
+def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, runs, connected, closed):
     captured = {}
 
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: "vrp_prompt")
     monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: connected)
+    monkeypatch.setattr(remote_access, "avibe_answers", lambda **_how: runs)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound", True, None))
 
     def fake_pair(pairing_key: str, backend_url: str, device_name: str):
@@ -5459,11 +5461,11 @@ def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, connec
         "device_name": "Mac Studio",
     }
     output = capsys.readouterr().out
-    # The process runs in both cases. Only a connection that Cloudflare has registered makes the address open.
-    assert ("Remote access is ready" in output) is connected
-    assert ("Tunnel: connected" in output) is connected
-    assert (remote_rebind.TEXT["tunnel_not_connected"] in output) is not connected
-    assert ("Once it is connected, open:" in output) is not connected
+    # The connector's process runs in all of them. The address opens only once Avibe answers behind it and Cloudflare
+    # has registered a connection.
+    assert ("Remote access is ready" in output) is ("Tunnel: connected" in output) is (closed is None)
+    assert [key for key in ("tunnel_not_connected", "avibe_not_running") if remote_rebind.TEXT[key] in output] == ([closed] if closed else [])
+    assert ("Once it is connected, open:" in output, "Once it runs, open:" in output) == (runs and not connected, not runs)
     assert "https://alex.avibe.bot" in output
     assert "vibe remote status" in output
 
@@ -5483,6 +5485,7 @@ def test_a_running_tunnel_is_not_called_connected_before_it_is(monkeypatch, caps
         return SimpleNamespace(registered_connections=connections)
 
     monkeypatch.setattr(remote_access.tunnel_quality, "scrape_metrics", scrape)
+    monkeypatch.setattr(remote_access, "avibe_answers", lambda **_how: True)
     if command == "status":
         assert cli.cmd_remote_status(SimpleNamespace(json=False)) == 0
     else:
@@ -5490,6 +5493,23 @@ def test_a_running_tunnel_is_not_called_connected_before_it_is(monkeypatch, caps
     out = capsys.readouterr().out
     assert ("Tunnel: running, not connected to Cloudflare" in out, "Tunnel: connected" in out) == (connections != 1, connections == 1)
     assert ("Once it is connected, open:" in out) is (command == "again" and connections != 1)
+
+
+@pytest.mark.parametrize("answers,gone,missing", [(True, False, False), (False, True, True), (False, False, False)])
+def test_the_status_says_when_avibe_itself_does_not_run_behind_the_tunnel(monkeypatch, capsys, answers, gone, missing):
+    bound = {"ok": True, "paired": True, "enabled": True, "running": True, "public_url": "https://alex.avibe.bot"}
+    monkeypatch.setattr(remote_access, "status", lambda config: dict(bound))
+    monkeypatch.setattr(remote_access, "live_direct_status", lambda config: None)
+    monkeypatch.setattr(remote_access, "avibe_answers", lambda **_how: answers)
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda *_args, **_how: gone)
+
+    assert cli.cmd_remote_status(SimpleNamespace(json=False)) == 0
+    assert ("Avibe: not running, so the address does not open. Start it: vibe start" in capsys.readouterr().out) is missing
+    cli._print_remote_already_configured(bound)
+    again = capsys.readouterr().out
+    assert (cli._AVIBE_MISSING in again, "Once it runs, open:" in again) == (missing, missing)
+    assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
+    assert (json.loads(capsys.readouterr().out).get("avibe_running") is False) is missing
 
 
 def test_the_connector_is_asked_directly_although_the_network_has_a_proxy(monkeypatch):

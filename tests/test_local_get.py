@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vibe import cloudflare_network, remote_access, tunnel_quality
+from vibe import cloudflare_network, remote_access, runtime, tunnel_quality
 
 
 @pytest.fixture
@@ -50,3 +50,25 @@ def test_the_page_of_this_computer_counts_as_healthy_behind_a_proxy(listener, mo
 def test_the_connector_names_its_edges_behind_a_proxy(listener):
     cloudflare_network._DIAG_CACHE.clear()
     assert cloudflare_network.tunnel_edge_ips(listener) == ["198.41.192.47"]
+
+
+@pytest.mark.parametrize("gone", [True, False])
+def test_an_avibe_that_does_not_answer_is_waited_for_only_while_it_starts(listener, monkeypatch, gone):
+    asked = []
+
+    def address(_config):
+        asked.append(1)
+        return listener if len(asked) > 2 else "http://127.0.0.1:9"
+
+    monkeypatch.setattr(remote_access, "origin_service_for_pairing", address)
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: gone)
+
+    assert remote_access.avibe_answers() is not gone
+    assert len(asked) == (1 if gone else 3)
+
+
+def test_an_avibe_that_never_answers_is_not_waited_for_without_end(monkeypatch):
+    monkeypatch.setattr(remote_access, "origin_service_for_pairing", lambda _config: "http://127.0.0.1:9")
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: False)
+
+    assert remote_access.avibe_answers(within=0.6) is False

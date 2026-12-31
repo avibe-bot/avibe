@@ -1512,6 +1512,20 @@ def connector_connects(*, within: float = 20.0) -> bool:
         time.sleep(0.5)
 
 
+def avibe_answers(*, within: float = 10.0) -> bool:
+    """Whether this computer's own Avibe answers behind the tunnel, waiting for one that is starting ``within`` seconds.
+
+    A connected tunnel in front of an Avibe that does not run opens an error page."""
+    from vibe import runtime
+
+    deadline = time.monotonic() + within
+    while not _local_ui_healthy(None):
+        if runtime.recorded_ui_is_gone() or time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+    return True
+
+
 def _discard_exited_connector_records(pid: int) -> None:
     """Remove an exited connector's records unless a lifecycle change owns them.
 
@@ -2009,7 +2023,7 @@ def live_direct_status(config: V2Config, *, wait_for_setting: bool = False) -> d
             time.sleep(0.05)
 
 
-def _local_ui_healthy(config: V2Config) -> bool:
+def _local_ui_healthy(config: V2Config | None) -> bool:
     try:
         response = tunnel_quality.local_get(f"{origin_service_for_pairing(config)}/health", timeout=1.0)
         return response.ok

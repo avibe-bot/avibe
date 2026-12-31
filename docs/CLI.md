@@ -818,7 +818,7 @@ vibe remote start
 vibe remote stop
 ```
 
-Use `--json` on these subcommands for the JSON envelope. When pairing hands off a tunnel start, its exit code is 0 and the result includes `pairing.ok: true` and `start.pending: true`. Check `vibe remote status --json` for download progress and whether the tunnel is running; its `tunnel_connected` says whether Cloudflare has a connection of it, so that the address opens, and is absent where that is unknown. A foreground start failure still returns a nonzero exit code and includes the successful pairing and failed start in the result. Any immediate binding notice is written to stderr in JSON mode.
+Use `--json` on these subcommands for the JSON envelope. When pairing hands off a tunnel start, its exit code is 0 and the result includes `pairing.ok: true` and `start.pending: true`. Check `vibe remote status --json` for download progress and whether the tunnel is running; its `tunnel_connected` says whether Cloudflare has a connection of it, and is absent where that is unknown. `avibe_running: false` says that Avibe itself does not run behind the tunnel, so the address gives an error until `vibe start`. A foreground start failure still returns a nonzero exit code and includes the successful pairing and failed start in the result. Any immediate binding notice is written to stderr in JSON mode.
 
 To bind a computer again, run this by hand in a terminal on that computer (an SSH session works):
 

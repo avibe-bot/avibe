@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
@@ -593,7 +594,10 @@ def _run_alembic_upgrade(cfg: Config, revision: str) -> None:
         starting_rev=None,
         destination_rev=revision,
         tag=None,
-    ):
+    ), warnings.catch_warnings():
+        # Released rebuilds put these indexes back themselves. Whoever runs the first command of a new home would
+        # otherwise read a technical line for each of them in his terminal.
+        warnings.filterwarnings("ignore", message="Skipped unsupported reflection of expression-based index")
         script.run_env()
 
 

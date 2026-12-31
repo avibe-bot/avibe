@@ -196,9 +196,11 @@ def test_the_address_is_not_called_ready_before_the_tunnel_is_connected(terminal
     assert captured.err.strip() == remote_rebind.TEXT["tunnel_not_running" if meanwhile == "it ends" else "tunnel_not_connected"]
 
 
-@pytest.mark.parametrize("connected", [True, False])
-def test_rebind_names_other_devices_only_once_the_tunnel_is_connected(terminal, monkeypatch, capsys, connected):
+@pytest.mark.parametrize("runs,connected,said", [
+    (True, True, "bound_sign_in"), (True, False, "tunnel_not_connected"), (False, True, "avibe_not_running")])
+def test_rebind_names_other_devices_only_once_the_address_opens(terminal, monkeypatch, capsys, runs, connected, said):
     read_state = remote_rebind.read_state
+    monkeypatch.setattr(remote_access, "avibe_answers", lambda **_how: runs)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: (read_state()[0], True, read_state()[2]))
     monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: connected)
     terminal.answers = ["y"]
@@ -207,8 +209,7 @@ def test_rebind_names_other_devices_only_once_the_tunnel_is_connected(terminal, 
 
     out = capsys.readouterr().out
     assert _binding()[0] == "inst_A"
-    assert (remote_rebind.TEXT["bound_sign_in"] in out) is connected
-    assert (remote_rebind.TEXT["tunnel_not_connected"] in out) is not connected
+    assert [key for key in ("bound_sign_in", "tunnel_not_connected", "avibe_not_running") if remote_rebind.TEXT[key] in out] == [said]
 
 
 @pytest.mark.parametrize("enabled", [True, False])

@@ -235,6 +235,11 @@ TEXT = {
     "bound": "Bound. This computer's Avibe is at https://{host}, owned by {email}.",
     "bound_sign_in": "Sign in at that address on your other devices.",
     "tunnel_wait": "Checking the connection, up to 20 seconds.",
+    "avibe_not_running": (
+        "This computer is bound, but Avibe is not running yet, so the address does not\n"
+        "open. Start it with:\n"
+        "  vibe start"
+    ),
     "tunnel_not_running": (
         "This computer is bound, but its tunnel is not running, so the address does not open.\n"
         "Start it with:\n"
@@ -663,11 +668,14 @@ def read_state() -> tuple[str, bool, str | None]:
 
 
 def what_keeps_it_closed() -> str | None:
-    """Why the address of this bound computer does not open, as a key of TEXT. None once Cloudflare has a connection."""
-    from vibe.remote_access import connector_connects
+    """Why the address of this bound computer does not open, as a key of TEXT. None once Avibe answers here and
+    Cloudflare has a connection to it."""
+    from vibe.remote_access import avibe_answers, connector_connects
 
     if not read_state()[1]:
-        return "tunnel_not_running"
+        return "tunnel_not_running"  # `vibe start` does not bring it up, so this is said first.
+    if not avibe_answers():
+        return "avibe_not_running"
     if connector_connects(within=1.0):
         return None
     print(TEXT["tunnel_wait"], flush=True)

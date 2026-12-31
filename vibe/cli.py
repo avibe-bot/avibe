@@ -14545,6 +14545,14 @@ def _tunnel_connected(result: dict) -> bool | None:
     return None
 
 
+def _avibe_missing(result: dict) -> bool:
+    """Whether the tunnel runs in front of an Avibe that does not. One that only answers late does run."""
+    from vibe import remote_access, runtime
+
+    return bool(result.get("running")) and runtime.recorded_ui_is_gone() and not remote_access.avibe_answers(within=0)
+
+
+_AVIBE_MISSING = "Avibe: not running, so the address does not open. Start it: vibe start"
 _RUNNING_TUNNEL = {True: "connected", False: "running, not connected to Cloudflare", None: "running"}
 
 
@@ -14569,6 +14577,8 @@ def _print_remote_status(result: dict) -> None:
             print(f"  Tunnel: {stage}")
         else:
             print("  Tunnel: stopped")
+    if result.get("avibe_running") is False:
+        print(f"  {_AVIBE_MISSING}")
     if result.get("binary_found") is not None:
         print(f"  cloudflared: {'found' if result.get('binary_found') else 'not found'}")
     direct = result.get("direct")
@@ -14795,7 +14805,7 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
         print("")
     public_url = result.get("public_url")
     if public_url:
-        print("Open:" if connected else "Once it is connected, open:")
+        print("Open:" if connected else "Once it runs, open:" if closed == "avibe_not_running" else "Once it is connected, open:")
         print(f"  {public_url}")
         print("")
         print("This URL opens the Web UI for this local Avibe instance.")
@@ -14811,16 +14821,18 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
 
 def _print_remote_already_configured(result: dict) -> None:
     print("Remote access is already configured.")
-    connected = _tunnel_connected(result)
+    connected, missing = _tunnel_connected(result), _avibe_missing(result)
     public_url = result.get("public_url")
     if public_url:
         print("")
-        print("Once it is connected, open:" if connected is False else "Open:")
+        print("Once it runs, open:" if missing else "Once it is connected, open:" if connected is False else "Open:")
         print(f"  {public_url}")
         print("")
         print("When you open this URL, sign in with the same avibe.bot account to access this local Web UI.")
     print("")
     print(f"Tunnel: {_RUNNING_TUNNEL[connected] if result.get('running') else 'stopped'}")
+    if missing:
+        print(_AVIBE_MISSING)
     print("")
     print("Useful commands:")
     print("  vibe remote status   Show the remote URL and tunnel status")
@@ -14990,6 +15002,8 @@ def cmd_remote_status(args):
     result["connector_requested"] = remote_access.connector_requested()
     if (connected := _tunnel_connected(result)) is not None:
         result["tunnel_connected"] = connected
+    if _avibe_missing(result):
+        result["avibe_running"] = False
     if result.get("paired") and result.get("enabled") and not result.get("running"):
         from core.cloudflared_runtime import CloudflaredRuntimeManager
 
