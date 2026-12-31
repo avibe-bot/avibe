@@ -33,6 +33,8 @@ $PUBLIC_INSTALL_SCRIPT_URL = "https://avibe.bot/install.ps1"
 $INSTALLER_LAUNCHER_DIRS = @("~/.local/bin", "~/bin", "/usr/local/bin", "/opt/homebrew/bin")
 $script:ActivatedLauncher = $null
 $script:ActivatedCandidate = $null
+# Capture command resolution before the installer prepends its own directory.
+$script:OriginalVibe = Get-Command vibe -ListImported -ErrorAction SilentlyContinue | Select-Object -First 1
 
 function Write-Banner {
     Write-Host @"
@@ -1165,7 +1167,17 @@ function Write-NextSteps {
     Write-Host "Installation complete!" -ForegroundColor Green
     if ($serviceRunning) {
         Write-Host ""
-        Write-Warning "Avibe is still running. Run 'vibe restart' to switch to the newly installed version; work in progress will be interrupted."
+        $restart = "'vibe restart'"
+        if ($env:AVIBE_HOME -or -not $script:OriginalVibe -or $script:OriginalVibe.CommandType -ne 'Application' -or
+            $script:OriginalVibe.Path -ne $script:ActivatedLauncher) {
+            $launcher = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($script:ActivatedLauncher)
+            $restart = "& '$launcher' restart"
+            if ($env:AVIBE_HOME) {
+                $selectedHome = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent((Get-RuntimeHome))
+                $restart = "`$env:AVIBE_HOME = '$selectedHome'; $restart"
+            }
+        }
+        Write-Warning "Avibe is still running. Run $restart to switch to the newly installed version. This restarts Avibe once and briefly interrupts your tasks."
     } else {
         Write-Host ""
         Write-Host "Next steps:" -ForegroundColor Blue

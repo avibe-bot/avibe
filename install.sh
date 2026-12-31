@@ -2157,7 +2157,7 @@ print_next_steps() {
         # Print the message literally so backslashes from printf '%q' are never
         # interpreted by echo -e.
         printf '%b%s\n' "${YELLOW}[WARN]${NC} " \
-            "Avibe is still running. Run ${restart_cmd} to switch to the newly installed version; work in progress will be interrupted."
+            "Avibe is still running. Run ${restart_cmd} to switch to the newly installed version. This restarts Avibe once and briefly interrupts your tasks."
     fi
     if [ "${REMOTE_ACCESS_PAIRED:-}" = "1" ]; then
         echo ""

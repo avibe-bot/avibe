@@ -39,8 +39,9 @@ running service is older than the last activation, `vibe status` includes a
 launcher to run the new version. Rerunning `install.sh` (without `--restart`,
 which is POSIX-only) or `install.ps1` while a script-managed Avibe service is
 already running updates the launcher without restarting the service and prompts
-you to run `vibe restart` (or the printed launcher path when `vibe` is not
-first on `PATH`).
+you to run `vibe restart`. Use the command printed by the installer: it names
+the launcher when `vibe` would select another version and includes the home
+when you supplied `AVIBE_HOME`. Restarting briefly interrupts running tasks.
 
 ## Upgrading a pip install to a higher Python version
 

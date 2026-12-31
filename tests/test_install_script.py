@@ -1194,6 +1194,11 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
     env.pop("AVIBE_PAIRING_KEY", None)
     env.pop("AVIBE_PAIRING_BACKEND_URL", None)
     env.pop("VIBE_TEST_DESKTOP_REFUSE", None)
+    env.pop("AVIBE_DESKTOP_MANAGED_RUNTIME", None)
+    # Exercise the local browser flow regardless of the host running pytest.
+    for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+        env.pop(key, None)
+    env["DISPLAY"] = ":0"
 
     running_cases = {
         "running",
@@ -1264,7 +1269,7 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
     assert "/secret/" not in combined
 
     prefix = "Avibe is still running. Run "
-    suffix = " to switch to the newly installed version; work in progress will be interrupted."
+    suffix = " to switch to the newly installed version. This restarts Avibe once and briefly interrupts your tasks."
 
     if case in running_cases:
         assert combined.count(prefix) == 1, combined

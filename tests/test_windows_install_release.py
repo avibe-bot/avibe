@@ -478,6 +478,8 @@ def _windows_generation_fixture(tmp_path_factory):
     "case",
     [
         "running",
+        "running-old-path",
+        "running-custom-home",
         "fresh",
         "stale-lock",
         "starting-phase",
@@ -493,14 +495,15 @@ def test_powershell_running_service_restart_prompt(tmp_path, shell, case, _windo
 
     home = tmp_path / "home"
     home.mkdir()
-    runtime_home = home / ".avibe"
+    custom = case == "running-custom-home"
+    runtime_home = home / ("chosen ' $x" if custom else ".avibe")
     runtime_home.mkdir()
     other_home = tmp_path / "other-home"
     other_home.mkdir()
     desktop_plan_log = tmp_path / "desktop-plan.log"
 
     candidate = _windows_generation_fixture
-    stable_bin = home / ".local" / "bin"
+    stable_bin = home / ("tools ' $x" if custom else ".local") / "bin"
     stable_bin.mkdir(parents=True)
     stable_launcher = stable_bin / "vibe.exe"
     if case == "switched-launcher":
@@ -508,10 +511,16 @@ def test_powershell_running_service_restart_prompt(tmp_path, shell, case, _windo
     else:
         stable_launcher.write_bytes(b"candidate launcher bytes")
 
+    running_cases = {"running", "running-old-path", "running-custom-home"}
+    original_bin = stable_bin
+    if case == "running-old-path":
+        original_bin = home / "old"
+        original_bin.mkdir()
+        (original_bin / "vibe.exe").write_bytes(b"old launcher")
     lock_fh = None
     locked = False
     try:
-        if case in {"running", "starting-phase", "other-home", "switched-launcher", "desktop-refused"}:
+        if case in running_cases | {"starting-phase", "other-home", "switched-launcher", "desktop-refused"}:
             (runtime_home / "runtime").mkdir(parents=True, exist_ok=True)
             phase = "starting" if case == "starting-phase" else "running"
             lock_fh = (runtime_home / "runtime" / "service.lock").open("a+", encoding="utf-8")
@@ -535,6 +544,8 @@ def test_powershell_running_service_restart_prompt(tmp_path, shell, case, _windo
             source + r'''
 $script:ActivatedCandidate = $env:TEST_CANDIDATE
 $script:ActivatedLauncher = $env:TEST_LAUNCHER
+# Installation changes this process's PATH, not the caller's.
+$env:Path = (Split-Path -Parent $script:ActivatedLauncher) + ";" + $env:Path
 Write-NextSteps
 exit 0
 ''',
@@ -551,11 +562,15 @@ exit 0
             PYTHONPATH=str(tmp_path / "ignored-pythonpath"),
             VIRTUAL_ENV=r"C:\should\be\cleared",
         )
+        env["PATH"] = str(original_bin) + os.pathsep + env.get("PATH", "")
+        env.pop("AVIBE_DESKTOP_MANAGED_RUNTIME", None)
         env.pop("PYTHONHOME", None)
         env.pop("VIBE_TEST_DESKTOP_REFUSE", None)
         if case == "desktop-refused":
             env["VIBE_TEST_DESKTOP_REFUSE"] = "1"
-        if case == "other-home":
+        if custom:
+            env["AVIBE_HOME"] = str(runtime_home.relative_to(tmp_path))
+        elif case == "other-home":
             env["AVIBE_HOME"] = str(other_home)
         else:
             env.pop("AVIBE_HOME", None)
@@ -579,17 +594,24 @@ exit 0
     assert result.returncode == 0, combined
     # PowerShell 5.1 wraps long Write-Warning lines at console width; normalize whitespace.
     normalized = " ".join(combined.split())
+    command = "'vibe restart'"
+    if case == "running-old-path" or custom:
+        launcher = str(stable_launcher).replace("'", "''")
+        command = f"& '{launcher}' restart"
+        if custom:
+            chosen_home = str(runtime_home).replace("'", "''")
+            command = f"$env:AVIBE_HOME = '{chosen_home}'; {command}"
     notice = (
-        "Avibe is still running. Run 'vibe restart' to switch to the newly installed version; "
-        "work in progress will be interrupted."
+        f"Avibe is still running. Run {command} to switch to the newly installed version. "
+        "This restarts Avibe once and briefly interrupts your tasks."
     )
-    if case == "running":
+    if case in running_cases:
         assert normalized.count(notice) == 1, combined
         assert "Run 'vibe' to start the setup wizard" not in normalized, combined
         assert "Configure your Slack app tokens" not in normalized, combined
         assert "Quick commands:" in normalized, combined
     else:
-        assert notice not in normalized, combined
+        assert "Avibe is still running." not in normalized, combined
         assert "vibe restart" not in normalized, combined
         assert "Run 'vibe' to start the setup wizard" in normalized, combined
         assert "Configure your Slack app tokens" in normalized, combined

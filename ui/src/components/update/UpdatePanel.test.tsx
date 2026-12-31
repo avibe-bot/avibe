@@ -658,7 +658,7 @@ it('renders Python version requirement guidance with static copyable commands fo
   const posixCommand = "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'";
   const powershellCommand = 'irm https://avibe.bot/install.ps1 | iex';
   const zhPosixRestartWarning = '运行后 Avibe 会重启一次，正在做的事会断一下。';
-  const enPosixRestartWarning = 'Avibe will restart once after you run this, and work in progress will be briefly interrupted.';
+  const enPosixRestartWarning = 'This restarts Avibe once and briefly interrupts your tasks.';
 
   try {
     // Chinese POSIX: exact approved copy, copyable POSIX --restart command, POSIX-only restart warning, small venv hint, no Retry/Update or data promise.

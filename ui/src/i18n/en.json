@@ -10003,7 +10003,7 @@
         "reasonOnly": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works.",
         "posix": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works. To update, open a terminal on the computer running Avibe and run:",
         "powershell": "The new version needs Python {{minimum}} or newer, and this Avibe uses {{current}}, so it wasn't updated. Your current version still works. To update, open PowerShell on the computer running Avibe and run:",
-        "posixRestartWarning": "Avibe will restart once after you run this, and work in progress will be briefly interrupted.",
+        "posixRestartWarning": "This restarts Avibe once and briefly interrupts your tasks.",
         "venvHint": "If you're in a virtual environment, deactivate it first."
       }
     },
