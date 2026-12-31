@@ -41,28 +41,67 @@ def test_linux_uses_the_tightest_ancestor_even_when_a_child_claims_more(monkeypa
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux procfs')
-def test_shared_or_mapped_pages_do_not_authorize_a_stop(monkeypatch):
+@pytest.mark.parametrize('counter', ['cgroup', 'host', 'neither'])
+def test_shared_or_mapped_pages_do_not_authorize_a_stop(monkeypatch, counter):
     # A dying process and a file-backed model are not private anonymous bytes.
-    files = {'/proc/loadavg': b'0 0 0 1/25 24'}
+    current = '/sys/fs/cgroup/job/memory.current'
+    files = {'/proc/loadavg': b'0 0 0 1/25 24', '/proc/self/cgroup': b'0::/job',
+             '/sys/fs/cgroup/memory.max': b'max', '/sys/fs/cgroup/job/memory.max': b'4294967296'}
+
+    def pressure(kib):
+        if counter == 'cgroup':
+            files[current] = str(kib * 1024).encode()
+        elif counter == 'host':
+            files['/proc/meminfo'] = f'MemAvailable: {6000000 - kib} kB\n'.encode()
+
+    pressure(1500000)
     for pid in (21, 22, 23, 25):
         files[f'/proc/{pid}/stat'] = f'{pid} (odd ) name) S 20 20 20 '.encode() + b'0 ' * 15 + b'900 0'
         leader = 21 if pid == 25 else pid
         files[f'/proc/{pid}/status'] = f'Name: test\nTgid:\t{leader}\nVmRSS: 9000000 kB\nRssAnon: 2000000 kB\nVmSwap: 0 kB\n'.encode()
         files[f'/proc/{pid}/smaps_rollup'] = b'Pss_File: 7000000 kB\nPss_Anon: 650000 kB\nSwapPss: 100 kB\n'
+    now = [1.0]
+    walks = []
+    monkeypatch.setattr(job_resources.time, 'monotonic', lambda: now[0])
     def read(path):
-        if path == '/proc/23/smaps_rollup':
+        if path.endswith('/smaps_rollup'):
+            walks.append(path)
+            now[0] += 0.01
+        if path == '/proc/23/smaps_rollup' or path not in files:
             raise PermissionError
         return files[path]
     monkeypatch.setattr(job_resources, '_read', read)
     monkeypatch.setattr(os, 'listdir', lambda path: ['20', '21', '22', '23', '24'])
     monkeypatch.setattr(os, 'getpgid', lambda pid: 20 if pid != 24 else 24)
     reader = job_resources._Linux()
+    monkeypatch.setattr(os, 'sysconf', lambda k: 4096 if k == 'SC_PAGE_SIZE' else 2**24)
+    assert reader.limits()[1] == 3 * 1024**3
     sample = reader.sample(20, 3 * 1024**3)
     assert sample.processes == 3 and sample.memory == 1300200 * 1024
     # A thread is addressable by a numeric proc path even though the directory
     # listing omitted it. Counting this next PID charged the UI build repeatedly.
     files['/proc/loadavg'] = b'0 0 0 1/25 25'
+    # A 30 ms walk buys 300 ms of quiet, or 90 ms without a comparable
+    # counter. Process bursts must still be caught inside either interval.
+    now[0] = 1.11 if counter == 'neither' else 1.32
+    paused = reader.sample(20, 3 * 1024**3, 3)
+    assert paused.processes == 3 and paused.memory == 0 and len(walks) == 3
+    assert reader.sample(20, 3 * 1024**3, 2).processes == 3
+    now[0] += 0.02
     assert reader.sample(20, 3 * 1024**3, 3) == sample
+    assert len(walks) == 6
+    if counter == 'neither':
+        return
+    # A blind pause missed real writes with no RSS change. Half the spare
+    # 1,845,528 KiB advances one walk, not a kill or an endless rescan.
+    pressure(1500000 + 922763)
+    assert reader.sample(20, 3 * 1024**3).memory == 0 and len(walks) == 6
+    pressure(1500000 + 922764)
+    assert reader.sample(20, 3 * 1024**3) == sample and len(walks) == 9
+    assert reader.sample(20, 3 * 1024**3).memory == 0 and len(walks) == 9
+    files['/proc/21/smaps_rollup'] = files['/proc/22/smaps_rollup'] = b'Pss_Anon: 1800000 kB\n'
+    pressure(3800000)
+    assert reader.sample(20, 3 * 1024**3).memory == 3600000 * 1024
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux procfs')
@@ -105,6 +144,34 @@ def test_recheck_before_signal_even_after_writing_the_stop(tmp_path, monkeypatch
     assert (tmp_path / 'stopped').read_text().strip() == 'processes:810:768'
 
 
+@pytest.mark.parametrize('sample_index', [1, 2], ids=['before-poll', 'draining'])
+def test_breach_after_shell_exit_is_late_even_before_exit_file(tmp_path, monkeypatch, sample_index):
+    # The real delayed-child case below starts after exit is durable. Exercise
+    # the interval between shell exit and the wrapper finishing its pipe drain.
+    from types import SimpleNamespace
+    from core.agent_core.tools import job_wrapper
+
+    class Stopped(Exception):
+        pass
+
+    proc = SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: 7), returncode=None)
+    def poll():
+        proc.returncode = 7
+        return 7
+    proc.poll = poll
+    samples = iter([(True, None)] * (sample_index - 1) + [(True, 'processes:9:8')])
+    guard = SimpleNamespace(check=lambda **kw: next(samples), next_check=0)
+    log = SimpleNamespace(snapshot=lambda **kw: None)
+    ready = iter([False, True])
+    monkeypatch.setattr(job_wrapper, '_readable', lambda *_: next(ready))
+    def stop(guard, job_dir, reason, late):
+        assert late and (tmp_path / 'exit').read_text() == '7\n'
+        raise Stopped
+    monkeypatch.setattr(job_wrapper, '_stop_at_limit', stop)
+    with pytest.raises(Stopped):
+        job_wrapper._run(str(tmp_path), proc, log, None, guard)
+
+
 @pytest.mark.skipif(sys.platform not in ('darwin', 'linux'), reason='POSIX group')
 @pytest.mark.reap_processes
 async def test_overrun_after_exit_with_no_pipe_stays_with_its_session(tmp_path, monkeypatch):
@@ -132,7 +199,19 @@ async def test_overrun_after_exit_with_no_pipe_stays_with_its_session(tmp_path, 
             await asyncio.sleep(0.05)
         assert host.stop_reason(job) == 'processes:3:2'
         assert host.status(job) == JobStatus('exited', 7)
-        notices = await asyncio.to_thread(host.late_stops)
+        # A page of stale job links ahead of a real notice used to starve it
+        # forever. Supply the order explicitly, not the filesystem's order.
+        scan = os.scandir
+        def stale_first(folder):
+            from types import SimpleNamespace
+            for i in range(16):
+                yield SimpleNamespace(name=f'job_stale{i}', is_file=lambda **kw: True)
+            with scan(folder) as entries:
+                yield from entries
+        with monkeypatch.context() as patch:
+            patch.setattr(os, 'scandir', stale_first)
+            assert not await asyncio.to_thread(host.late_stops)
+            notices = await asyncio.to_thread(host.late_stops)
         assert len(notices) == 1
         meta, line = next(iter(notices.values()))
         assert meta['session_id'] == 'ses_test' and meta['job_id'] == job

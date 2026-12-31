@@ -415,6 +415,7 @@ class LocalJobHost:
         # Wrappers this host spawned. Each has a reaper thread, so a finished wrapper never lingers
         # as a zombie (which would keep its process group alive), and an unreaped pid cannot be recycled.
         self._children: dict[str, subprocess.Popen] = {}
+        self._late_scan = None
 
     @property
     def shell(self) -> Shell:
@@ -959,32 +960,43 @@ class LocalJobHost:
         from core.agent_core.tools.job_limit_copy import limit_line
 
         stops = {}
-        folder = Path(self._jobs_dir, 'limits')
+        # Retain the directory cursor across bounded batches. A damaged or
+        # stale page must not starve later notices, even if it cannot be removed.
+        if self._late_scan is None:
+            try:
+                self._late_scan = os.scandir(Path(self._jobs_dir, 'limits'))
+            except FileNotFoundError:
+                return stops
         try:
-            with os.scandir(folder) as entries:
-                for entry in islice(entries, 16):
-                    job_id = entry.name
-                    if not _JOB_ID.fullmatch(job_id) or not entry.is_file(follow_symlinks=False):
-                        continue
-                    try:
-                        meta = self.meta(job_id)
-                        call = call_instance(meta)
-                        if not call or _call_job_id(call) != job_id or meta.get('job_id') != job_id:
-                            continue
-                        if not os.path.samefile(entry.path, self._path(job_id, 'stopped')):
-                            continue
-                        code = self._exit_code(job_id)
-                        reason = self.stop_reason(job_id)
-                        breach = resource_stop(reason)
-                        if code is None or not breach:
-                            continue
-                        uncertain = self.unconfirmed_stop(job_id, reason)
-                        line = limit_line(*breach, exit_code=code, uncertain=uncertain)
-                        stops[Path(entry.path)] = meta, line
-                    except (OSError, KeyError, ValueError, RecursionError):
-                        continue
-        except FileNotFoundError:
-            pass
+            entries = list(islice(self._late_scan, 16))
+        except OSError:
+            self._late_scan.close()
+            self._late_scan = None
+            raise
+        if len(entries) < 16:
+            self._late_scan.close()
+            self._late_scan = None
+        for entry in entries:
+            job_id = entry.name
+            try:
+                if not _JOB_ID.fullmatch(job_id) or not entry.is_file(follow_symlinks=False):
+                    continue
+                meta = self.meta(job_id)
+                call = call_instance(meta)
+                if not call or _call_job_id(call) != job_id or meta.get('job_id') != job_id:
+                    continue
+                if not os.path.samefile(entry.path, self._path(job_id, 'stopped')):
+                    continue
+                code = self._exit_code(job_id)
+                reason = self.stop_reason(job_id)
+                breach = resource_stop(reason)
+                if code is None or not breach:
+                    continue
+                uncertain = self.unconfirmed_stop(job_id, reason)
+                line = limit_line(*breach, exit_code=code, uncertain=uncertain)
+                stops[Path(entry.path)] = meta, line
+            except (OSError, KeyError, ValueError, RecursionError):
+                continue
         return stops
 
     def never_began(self, job_id: str) -> bool:

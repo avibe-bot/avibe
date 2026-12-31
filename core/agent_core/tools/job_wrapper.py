@@ -293,10 +293,19 @@ def _run(job_dir: str, proc: subprocess.Popen, log: _BoundedLog, deadline: Optio
         _stop_group(job_dir, "timeout", proc)
 
     def check_group(*, force: bool = False) -> bool:
+        nonlocal exit_written
         if guard is None:
             return False
         occupied, breach = guard.check(force=force)
         if breach:
+            # Sampling may have spanned shell exit, or we may already be
+            # draining its pipe. Preserve the result before killing ourselves.
+            if not exit_written and proc.poll() is not None:
+                with contextlib.suppress(OSError):
+                    log.snapshot(force=True)
+                with contextlib.suppress(OSError):
+                    write_exit()
+                    exit_written = True
             _stop_at_limit(guard, job_dir, breach, exit_written)
         return occupied
 
@@ -323,8 +332,9 @@ def _run(job_dir: str, proc: subprocess.Popen, log: _BoundedLog, deadline: Optio
                 else:
                     eof = True
             log.snapshot(force=True)
-            write_exit()
-            exit_written = True
+            if not exit_written:
+                write_exit()
+                exit_written = True
         log.snapshot()
     log.snapshot(force=True)
     # The command closed its output but may still run (``exec >/dev/null``): keep the deadline while waiting.

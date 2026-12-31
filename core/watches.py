@@ -1659,6 +1659,7 @@ class ManagedWatchService:
         self._runtime_work_token: RuntimeWorkRegistrationToken | None = None
         self._runtime_work_unregistration_task: asyncio.Task[None] | None = None
         self._legacy_probe_task: asyncio.Task[None] | None = None
+        self._late_job_host = None
         self._legacy_watch_signature: tuple[int, int, int] | None = None
 
     def _t(self, key: str, **kwargs: Any) -> str:
@@ -2747,8 +2748,10 @@ class ManagedWatchService:
         root = agent_jobs_dir()
         if not (root / 'limits').is_dir():
             return False
+        if self._late_job_host is None:
+            self._late_job_host = LocalJobHost(str(root))
         queued = False
-        for path, (job, line) in LocalJobHost(str(root)).late_stops().items():
+        for path, (job, line) in self._late_job_host.late_stops().items():
             try:
                 queued |= self._queue_late_limit(job, line)
                 # A crash between enqueue and unlink replays the same Run id.
@@ -2787,8 +2790,8 @@ class ManagedWatchService:
             return False
         self.request_store.enqueue_agent_run(
             run_id=run_id, session_policy='existing', session_id=session_id, session_key=target.session_key.to_key(),
-            agent_name=target.agent_name, agent_id=target.agent_id, source_kind='job_limit', metadata=metadata,
-            delivery_intent='steer', message=f'{job_id}: {line}',
+            agent_name=target.agent_name, agent_id=target.agent_id, source_kind='job_limit',
+            source_actor=job_id, metadata=metadata, delivery_intent='steer', message=line,
         )
         return True
 

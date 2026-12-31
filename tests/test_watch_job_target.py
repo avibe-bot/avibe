@@ -257,14 +257,15 @@ async def test_late_stop_wakes_only_the_existing_session_once_even_across_restar
         await service.stop()
     pending.hardlink_to(stopped)  # Crash after durable enqueue but before unlink.
     assert not await asyncio.to_thread(_service(ManagedWatchStore())._drain_late_limits)
-    rows = _sql("SELECT session_id, prompt, session_policy, metadata_json FROM agent_runs WHERE source_kind='job_limit'")
+    rows = _sql("SELECT session_id, prompt, session_policy, metadata_json, source_actor FROM agent_runs WHERE source_kind='job_limit'")
     if archived:
         assert not rows
     else:
         assert len(rows) == 1
-        sid, prompt, policy, metadata = rows[0]
+        sid, prompt, policy, metadata, actor = rows[0]
         assert sid == SESSION_ID and policy == 'existing' and 'steer' in metadata
-        assert job in prompt and 'code 7' in prompt and '810 processes' in prompt and '768' in prompt
+        assert actor == job and job not in prompt
+        assert 'code 7' in prompt and '810 processes' in prompt and '768' in prompt
         assert 'private_marker' not in prompt
     assert not ManagedWatchStore().list_watches()
 

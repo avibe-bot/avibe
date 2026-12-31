@@ -23,8 +23,9 @@ def _read(path: str) -> bytes:
         return stream.read(16384)
 
 
-def _linux_memory() -> int:
+def _linux_memory() -> tuple[int, str | None]:
     total = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+    current = None
     # Like resource_governance, but take the tightest ancestor, even in a
     # private cgroup namespace. Never follow a relative path outside the mount.
     root = '/sys/fs/cgroup'
@@ -41,9 +42,29 @@ def _linux_memory() -> int:
                 value = _read(path + '/memory.max').strip()
             except FileNotFoundError:
                 continue
-            if value.isdigit() and int(value) > 0:
-                total = min(total, int(value))
-    return total
+            if value.isdigit() and 0 < int(value) <= total:
+                total = int(value)
+                current = path + '/memory.current'
+        if current is None and path != root:
+            current = path + '/memory.current'
+    return total, current
+
+
+def _growth_hint(current: str | None) -> tuple[str, int] | None:
+    # Only compare changes from the same counter. Neither cgroup usage nor
+    # falling host availability attributes any pages to this command.
+    if current:
+        try:
+            return current, int(_read(current))
+        except (OSError, ValueError):
+            pass
+    try:
+        for line in _read('/proc/meminfo').splitlines():
+            if line.startswith(b'MemAvailable:'):
+                return 'available', -int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 def _linux_identity(pid: int, group: int) -> bytes | None:
@@ -78,6 +99,10 @@ class _Linux:
     def __init__(self) -> None:
         self._last_pid = 0
         self._refresh = 0.0
+        self._current: str | None = None
+        self._mark: tuple[str, int] | None = None
+        self._last_walk = self._walk_duration = 0.0
+        self._headroom = 0
         self._members: set[int] = set()
 
     def _candidates(self) -> tuple[set[int], bool]:
@@ -96,7 +121,20 @@ class _Linux:
         return {int(name) for name in os.listdir('/proc') if name.isdecimal()}, True
 
     def limits(self) -> tuple[int, int]:
-        return max(768, (os.cpu_count() or 1) * 8), _linux_memory() * 3 // 4
+        total, self._current = _linux_memory()
+        return max(768, (os.cpu_count() or 1) * 8), total * 3 // 4
+
+    def _walk_due(self, now: float, hint: tuple[str, int] | None) -> bool:
+        # COW writes need not change the RSS sum. Advance one scan when
+        # growth since its start consumes half the last measured headroom.
+        if hint and self._mark and hint[0] == self._mark[0]:
+            growth = hint[1] - self._mark[1]
+            if growth > 0 and growth * 2 >= self._headroom:
+                return True
+            pause = 10
+        else:
+            pause = 3
+        return now >= self._last_walk + pause * self._walk_duration
 
     def sample(self, group: int, memory_limit: int, process_limit: int = 768) -> Usage:
         members = []
@@ -126,6 +164,13 @@ class _Linux:
         if len(members) > process_limit:
             return _confirmed(self, group, members)
         if memory > memory_limit:
+            # A shared parent can keep the cheap sum over budget indefinitely.
+            # Pace only the page-table walk, never process checks. A skipped
+            # measurement is not evidence: never act on the cheap sum alone.
+            started = time.monotonic()
+            hint = _growth_hint(self._current)
+            if not self._walk_due(started, hint):
+                return Usage(len(members), 0, complete)
             # Anonymous RSS includes every copy-on-write mapping. Only charge
             # each process its share, not a whole parent heap per worker.
             for index, (pid, birth, _) in enumerate(members):
@@ -134,7 +179,13 @@ class _Linux:
                     members[index] = pid, birth, _kilobytes(rollup, (b'Pss_Anon:', b'SwapPss:'))
                 except (OSError, IndexError, ValueError):
                     continue
-            return _confirmed(self, group, members)
+            confirmed = _confirmed(self, group, members)
+            if confirmed.memory <= memory_limit:
+                self._last_walk = time.monotonic()
+                self._walk_duration = self._last_walk - started
+                self._headroom = memory_limit - confirmed.memory
+                self._mark = hint
+            return confirmed
         return Usage(len(members), memory, complete)
 
 
