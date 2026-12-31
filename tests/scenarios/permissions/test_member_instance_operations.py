@@ -39,7 +39,7 @@ ORIGIN = "https://alex.avibe.bot"
 
 
 @pytest.fixture(params=["personal", "organization"])
-def operations(request, tmp_path, monkeypatch):
+def operations(request, tmp_path, tmp_project_folder, monkeypatch):
     config = _save_config(tmp_path, paired=True, instance_kind=request.param)
     ensure_sqlite_state()
     monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
@@ -51,7 +51,7 @@ def operations(request, tmp_path, monkeypatch):
     with engine.begin() as conn:
         # A built-in without an ACL is the reported Organization failure.
         conn.execute(resource_access_policies.delete().where(resource_access_policies.c.resource_id == agent.id))
-        project = projects_service.create_project(conn, str(tmp_path), display_name="项目 α")
+        project = projects_service.create_project(conn, str(tmp_project_folder), display_name="项目 α")
         project_access_service.apply_project_access_intent(
             conn,
             {
@@ -416,7 +416,7 @@ def test_permissions_014_runtime_discovery_and_harness_bindings(operations, tmp_
         command=["true"],
         shell_command=None,
         prefix=None,
-        cwd=str(tmp_path),
+        cwd=state.project["folder_path"],
         mode="once",
         timeout_seconds=1,
         lifetime_timeout_seconds=0,

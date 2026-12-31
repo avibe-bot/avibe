@@ -1053,7 +1053,7 @@ fn every_main_window_sends_new_browsing_contexts_to_the_system_browser() {
             "{name} must register the new-window handler"
         );
     }
-    let setup = &source[source.find(".setup(|app|").expect("shell setup")..];
+    let setup = &source[source.find(".setup(").expect("shell setup")..];
     assert!(setup.contains("ensure_main_window(app.handle())"));
     assert!(source.contains("build_main_window(app, None, false, None)"));
     let instance_client = shipping_source("src/instance_client.rs");
@@ -1281,7 +1281,7 @@ fn native_lifecycle_controls_never_add_a_webview_permission() {
         let permission = permission.as_str().expect("string permission");
         assert!(!permission.contains("autostart") && !permission.contains("tray") && !permission.contains("dialog"));
     }
-    let setup = &source[source.find(".setup(|app|").expect("shell setup")..];
+    let setup = &source[source.find(".setup(").expect("shell setup")..];
     assert!(
         !setup.contains(".enable()"),
         "login registration is never a startup side effect"
@@ -1339,7 +1339,29 @@ fn every_quit_boundary_reuses_one_bounded_computer_use_cleanup() {
     }
     assert!(termination.contains("crate::request_runtime_lifecycle(app, true)"));
     assert!(termination.contains("crate::stop_for_session_end(app)"));
-    assert!(updater.contains("super::restart_after_computer_use_shutdown(app)"));
+    assert!(updater.contains("super::restart_after_computer_use_shutdown(app,"));
+    let forward_restart = shell
+        .split("fn restart_after_computer_use_shutdown(")
+        .nth(1)
+        .expect("forward restart helper")
+        .split("const MACOS_ROLLBACK_SHUTDOWN_LIMIT")
+        .next()
+        .unwrap();
+    let shutdown = forward_restart
+        .find("shutdown_computer_use(&app)")
+        .expect("bounded cleanup");
+    for launch in ["app.restart()", "spawn_macos_update_successor("] {
+        assert!(shutdown < forward_restart.find(launch).expect(launch));
+    }
+    let failed_open = forward_restart
+        .find("if let Some(error) = match opened")
+        .expect("open result is observed");
+    assert!(forward_restart[failed_open..].contains("app.restart()"));
+    let watchdog = forward_restart
+        .find("std::process::exit(0)")
+        .expect("old shell exit watchdog");
+    let exit = forward_restart.find("app.exit(0)").expect("old shell exit request");
+    assert!(watchdog < exit);
     assert!(computer_use.contains("_shell_lock: shell_lock"));
     assert!(computer_use.contains("drop(shell_lock);"));
     assert!(computer_use.contains("let _ = reply.send(());"));
@@ -1676,20 +1698,59 @@ fn windows_remote_update_refuses_an_unwritable_install_before_shell_exit() {
     let wait_for_marker = windows_installer
         .find("while !staging.path().join(\"ready\").exists() && !requires_host.exists()")
         .expect("Rust waits for ready or requires-host");
-    let handoff_gate = windows_installer
-        .find("if let Err(error) = before_install()")
-        .expect("fresh handoff gate");
+    let handoff_gate = windows_installer.find("let prepare = ||").expect("fresh handoff gate");
+    let rejected = windows_installer
+        .find("if let Err(error) = prepare()")
+        .expect("cancel rejected handoff");
     let before_exit = windows_installer.find("before_exit();").expect("pre-exit receipt");
-    assert!(wait_for_marker < handoff_gate && handoff_gate < before_exit);
-    let declined_handoff: String = windows_installer[handoff_gate..before_exit]
-        .split_whitespace()
-        .collect();
+    assert!(wait_for_marker < handoff_gate && handoff_gate < rejected && rejected < before_exit);
+    let prepare_handoff = &windows_installer[handoff_gate..rejected];
+    let recheck = prepare_handoff
+        .find("before_install()?")
+        .expect("recheck installation eligibility");
+    let prepare = prepare_handoff
+        .find("attempt.prepare()")
+        .expect("prepare optional handoff");
+    assert!(recheck < prepare);
+    let declined_handoff: String = windows_installer[rejected..before_exit].split_whitespace().collect();
     assert!(declined_handoff.contains("child.kill()") && declined_handoff.contains("child.wait()"));
     assert!(
         wait_for_marker < before_exit,
         "a privileged install must return requires_host before the shell records restart and exits"
     );
     assert!(windows_installer.contains("return Err(\"requires_host\".into());"));
+}
+
+#[test]
+fn forward_update_claims_a_ticket_only_after_primary_election_and_before_bootstrap() {
+    let shell = shipping_source("src/lib.rs");
+    let run = shell.split("pub fn run() {").nth(1).expect("regular shell startup");
+    let single_instance = run
+        .find("tauri_plugin_single_instance::init")
+        .expect("primary election");
+    let setup = run.find(".setup(move |app|").expect("primary only setup");
+    let claim = run.find("UpdateSuccessor::attach(").expect("forward-only claim");
+    let runtime = run.find("bundled_runtime_host(").expect("runtime discovery");
+    assert!(single_instance < setup && setup < claim && claim < runtime);
+}
+
+#[test]
+fn runtime_startup_cannot_make_the_optional_update_drain_block_installation() {
+    let updater = shipping_source("src/updater.rs");
+    let worker = updater
+        .split("update::install_verified(download, &artifact, KEY, |data|")
+        .nth(1)
+        .unwrap();
+    let optional_drain = worker
+        .find("let mut drain = super::update_install::optional_update_ticket(")
+        .expect("optional Runtime drain");
+    let install = worker
+        .find("super::update_install::install_with_before_exit(")
+        .expect("forward installation");
+    assert!(optional_drain < install);
+    let preparation = &worker[optional_drain..install];
+    assert!(preparation.contains(".host.update_drain(),") && preparation.contains(".flatten();"));
+    assert!(!preparation.contains("?"));
 }
 
 #[test]

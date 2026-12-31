@@ -667,6 +667,9 @@ class _ManagedRestart:
     released: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[bool] | None = None
     resume_claim_failed: bool = False
+    expires_at: float = 0.0
+    renew_until: float | None = None
+    desktop_holder: str | None = None
 
 
 @dataclass(frozen=True)
@@ -11648,6 +11651,17 @@ class SessionTurnManager:
                 # The row shown in the room the words were said in, not what the partner remembers.
                 row = messages_service.get_message(conn, shown_id(delivery_id))
                 person = (delivery_store.get_delivery(conn, delivery_id) or {}).get("session_id")
+                # Acceptance, not a queue write, opens a delegation. The indexed
+                # lookup also covers merged letters and late steer acceptance.
+                supervisor = getattr(self.controller, "runtime_work_supervisor", None)
+                if supervisor and person and row and row.get("author") == "harness":
+                    from core.runtime_work import RuntimeWorkLane
+
+                    try:
+                        if conn.scalar(session_delegations.opened_by_message_query(person, delivery_id)):
+                            supervisor.notify(RuntimeWorkLane.DELEGATION_SAFETY_NET)
+                    except Exception:
+                        logger.debug("delegation hint failed; periodic reconciliation will retry", exc_info=True)
                 inbox_row = (
                     messages_service.get_inbox_session(
                         conn,
@@ -16218,36 +16232,81 @@ class SessionTurnManager:
     MANAGED_RESTART_GRACE = 30.0
     MANAGED_RESTART_PROOF_TIMEOUT = 2.0
     MANAGED_RESTART_HANDOFF_LEASE = 10.0
+    DESKTOP_UPDATE_HANDOFF_LIMIT = 15 * 60.0
 
-    async def prepare_managed_restart(self, token: str) -> bool:
+    async def prepare_managed_restart(self, token: str, *, desktop_holder: str | None = None) -> bool:
         """Fence execution only; keep the listeners and durable input admission online."""
         if self._shutting_down or getattr(self.controller, "shutdown_requested", False) is True:
             return False
         current = self._managed_restart
         if current is not None:
-            return token == current.token and current.task is not None and await asyncio.shield(current.task)
+            if token != current.token or current.desktop_holder != desktop_holder or current.task is None:
+                return False
+            drained = await asyncio.shield(current.task)
+            return drained and (desktop_holder is None or self.renew_desktop_update_handoff(token, desktop_holder))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.MANAGED_RESTART_GRACE
         old_admissions = tuple(self._inflight_admissions.values())
         self._managed_restart = current = _ManagedRestart(token)
+        if desktop_holder is not None:
+            current.renew_until = loop.time() + self.DESKTOP_UPDATE_HANDOFF_LIMIT
+            current.desktop_holder = desktop_holder
         self._managed_restart_epoch += 1
         task = current.task = asyncio.create_task(self._drain_for_managed_restart(deadline, old_admissions, current))
 
-        def expire() -> None:
-            asyncio.create_task(self.abort_managed_restart(token))
-
-        self._managed_restart_expiry = loop.call_at(
-            deadline + self.MANAGED_RESTART_PROOF_TIMEOUT + self.MANAGED_RESTART_HANDOFF_LEASE, expire,
+        self._arm_managed_restart_expiry(
+            current, deadline + self.MANAGED_RESTART_PROOF_TIMEOUT + self.MANAGED_RESTART_HANDOFF_LEASE,
         )
         try:
-            return await asyncio.shield(task)
+            drained = await asyncio.shield(task)
+            # Completing grace does not prove that the admitting lease still
+            # exists: a concurrent withdrawal can win before we acknowledge.
+            return drained and (desktop_holder is None or self.renew_desktop_update_handoff(token, desktop_holder))
         except Exception:
-            await self.abort_managed_restart(token)
+            await self.abort_managed_restart(token, desktop_holder=current.desktop_holder)
             raise
 
-    async def abort_managed_restart(self, token: str) -> bool:
+    def _arm_managed_restart_expiry(self, handoff: _ManagedRestart, expires_at: float) -> None:
+        loop = asyncio.get_running_loop()
+        if self._managed_restart_expiry is not None:
+            self._managed_restart_expiry.cancel()
+        handoff.expires_at = expires_at
+
+        async def expire() -> None:
+            if self._managed_restart is handoff:
+                if loop.time() >= handoff.expires_at:
+                    await self.abort_managed_restart(handoff.token, desktop_holder=handoff.desktop_holder)
+                else:
+                    self._arm_managed_restart_expiry(handoff, handoff.expires_at)
+
+        self._managed_restart_expiry = loop.call_at(expires_at, lambda: asyncio.create_task(expire()))
+
+    def renew_desktop_update_handoff(self, token: str, holder: str, next_holder: str | None = None) -> bool:
+        """Extend only the exact, confirmed fence; a late worker cannot recreate it."""
+        handoff = self._managed_restart
+        now = asyncio.get_running_loop().time()
+        if (handoff is None or handoff.token != token or handoff.desktop_holder != holder or handoff.renew_until is None
+                or not handoff.task or not handoff.task.done() or handoff.task.cancelled()
+                or handoff.task.exception() is not None or not handoff.task.result()
+                or now >= min(handoff.expires_at, handoff.renew_until)):
+            return False
+        self._arm_managed_restart_expiry(
+            handoff, min(now + self.MANAGED_RESTART_HANDOFF_LEASE, handoff.renew_until),
+        )
+        if next_holder is not None:
+            handoff.desktop_holder = next_holder
+        return True
+
+    async def abort_desktop_update_handoff(self, token: str, holder: str) -> bool:
+        handoff = self._managed_restart
+        if handoff is None or handoff.desktop_holder != holder:
+            return False
+        return await self.abort_managed_restart(token, desktop_holder=holder)
+
+    async def abort_managed_restart(self, token: str, *, desktop_holder: str | None = None) -> bool:
         current = self._managed_restart
-        if current is None or current.token != token or current.released.is_set():
+        if (current is None or current.token != token or current.desktop_holder != desktop_holder
+                or current.released.is_set()):
             return False
         current.released.set()
         if self._managed_restart_expiry is not None:

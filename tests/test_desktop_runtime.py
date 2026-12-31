@@ -1302,6 +1302,7 @@ def test_start_ui_replaces_a_ui_with_an_invalid_runtime_identity(tmp_path, monke
     monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     assert runtime.start_ui("100.97.103.112", 5123) == 67890
     assert stopped == [12345]
@@ -1351,6 +1352,7 @@ def test_start_ui_restarts_old_specific_bind_without_desktop_listener(tmp_path, 
     monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     assert runtime.start_ui("100.97.103.112", 5123) == 67890
     assert stopped == [12345]
@@ -1477,6 +1479,7 @@ def test_start_ui_restarts_old_default_or_wildcard_ui_without_ready_identity(tmp
     monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     assert runtime.start_ui(host, 5123) == 67890
     assert stopped == [12345]
@@ -2058,7 +2061,7 @@ def test_cmd_start_reused_controller_starts_missing_ui_and_emits_untagged_ready(
     monkeypatch.setattr(cli, "_guard_cli_default_state_migration", lambda: None)
     monkeypatch.setattr(cli, "_ensure_config", lambda: config)
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
     monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
     monkeypatch.setattr(vibe.runtime, "resolve_service_owner_pid", lambda **_kwargs: controller.pid)
     monkeypatch.setattr(vibe.runtime, "wait_for_service_ready", lambda pid, timeout: pid)
@@ -2092,13 +2095,13 @@ def test_cmd_start_reused_controller_starts_missing_ui_and_emits_untagged_ready(
     # listener bind handshake (covered by the CLI socket regression).
     monkeypatch.setattr(vibe.runtime, "_wait_for_ui_bind", lambda *args: None)
 
-    def wait_for_ui(host, port):
+    def wait_for_ui(_ui_pid, _service_pid, host, port):
         response = app.test_client().get("/ready", base_url=f"http://{host}:{port}")
         assert response.status_code == 200
         assert response.get_json() == READY_EXTERNAL_CONTROLLER_BUNDLED_UI_FIXTURE
         return True
 
-    monkeypatch.setattr(vibe.runtime, "wait_for_ui_server", wait_for_ui)
+    monkeypatch.setattr(vibe.runtime, "_wait_for_ui_and_service", wait_for_ui)
     monkeypatch.setattr(vibe.runtime, "stop_service", lambda **kwargs: pytest.fail("reused Controller must survive"))
     monkeypatch.setattr(
         vibe.runtime,

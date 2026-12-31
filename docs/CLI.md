@@ -686,7 +686,7 @@ service for subsequent turns.
 - Runtime process, install, and restart metadata state
 - Stable `vibe` launchers that select different installed versions (fails with both paths and versions; `stable-launchers` points them all at the newest one, and changes nothing when two installs tie as the last activation)
 - A running service older than the last activated install (warns)
-- askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js readiness through one dependency diagnostic group
+- askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js readiness through one dependency diagnostic group (on supported `x64`/`arm64` macOS, Windows, and Linux `glibc >= 2.28` hosts using the default packaged Show manifest, Node.js 22.24.0 is downloaded privately into `runtime/node` for Show only on first Show Page use or explicit `vibe runtime prepare`, with no `PATH` change or `npm` requirement; see [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) and [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE))
 - avault's one-time macOS Keychain authorization (warns; Doctor never authorizes, see `vibe vault key authorize`)
 - `vibe doctor --deep` also probes missing dependencies without downloading their bodies
 - managed downloads retry transient HTTP, DNS, timeout, and connection failures with bounded backoff
@@ -833,6 +833,14 @@ vibe remote rebind
 ```
 
 It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page, or with `vibe remote login` if the Avibe belongs to an organization; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the address it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
+
+When "New devices need my confirmation" is on (Settings › Devices) and no confirmed device is at hand, let a new device in at the computer itself. On its screen, open Avibe and tap "It's me". Without a screen, run this by hand in its terminal (an SSH session works):
+
+```bash
+vibe remote allow
+```
+
+It shows each device that waits, with its account, the time and where it came from, and asks for `yes` or `no`. It does not run from an Agent, a Task, a script or a pipe. `vibe remote status` says how many devices wait.
 
 ### `vibe screenshot`
 

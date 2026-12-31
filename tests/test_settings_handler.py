@@ -640,6 +640,29 @@ def test_configured_routing_menu_requires_both_enabled_agent_and_live_adapter() 
         assert key not in {a.id for a in asyncio.run(handler._gather_routing_modal_data(context)).agents}
 
 
+@pytest.mark.parametrize('backend', ['claude', 'codex'])
+async def test_route_menu_reads_project_agents_off_loop(tmp_path, guard_loop_folders, monkeypatch, backend):
+    home, project = tmp_path / 'home', tmp_path / 'project'
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('USERPROFILE', str(home))
+    monkeypatch.setenv('CODEX_HOME', str(home / '.codex'))
+    directory = project / f'.{backend}' / 'agents'
+    directory.mkdir(parents=True)
+    if backend == 'claude':
+        (directory / 'reader.md').write_text('Read the project.')
+    else:
+        (directory / 'reader.toml').write_text(
+            'name="reader"\ndescription="Read only"\ndeveloper_instructions="Read the project."\n'
+        )
+    handler, _ = _make_routing_handler(backend)
+    handler.controller.get_cwd = lambda context: str(project)
+    monkeypatch.setattr(handler, '_load_hub_route_menu', AsyncMock(return_value=True))
+    menu = BackendRouteMenu(backend)
+    guard_loop_folders(home, project)
+    await getattr(handler, f'_load_{backend}_route_menu')(None, menu, None, set())
+    assert 'reader' in _values(menu.variants)
+
+
 def test_gather_routing_modal_data_only_fetches_current_backend() -> None:
     handler, server = _make_routing_handler()
     context = MessageContext(user_id="U1", channel_id="D0APS47LPU2", platform="slack")

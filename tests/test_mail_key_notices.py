@@ -459,7 +459,7 @@ def test_the_number_outside_the_page_goes_with_the_row(homes, monkeypatch):  # n
     homes.use("Two")
     engine, scheduled = two.store.engine, []
     monkeypatch.setattr(ui_server, "_projects_engine", lambda: engine)
-    monkeypatch.setattr("core.web_push_notifications.schedule_badge_reconciliation", lambda *who: scheduled.append(who[0]))
+    monkeypatch.setattr("core.web_push_notifications.schedule_first_letter_badge_reconciliation", lambda *who: scheduled.append(who[0]))
 
     def badge(**switches):
         with engine.connect() as conn:

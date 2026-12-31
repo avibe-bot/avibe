@@ -31,6 +31,12 @@ from vibe.direct_rendezvous import LASTING_RENEW_SECONDS, DirectRendezvous, rend
 
 logger = logging.getLogger(__name__)
 PERMISSION_MAX_AGE_SECONDS = 15 * 60
+# Silence is not a no. A yes younger than PERMISSION_MAX_AGE_SECONDS is needed to
+# START anything. An endpoint that such a yes opened stays open, with its key,
+# while avibe.bot answers nothing, for this long after the LAST YES (sleep
+# counted). Seven days: after as long without a report the backend stops
+# renewing this instance's certificate. A no still closes at once.
+SILENCE_MAX_AGE_SECONDS = 7 * 24 * 3600
 # Start replacing the supervised process a minute before the 24h key limit.
 # Its ephemeral QUIC identity is unrelated to the instance TLS certificate.
 ENDPOINT_TURNOVER_SECONDS = 24 * 3600 - 60
@@ -235,7 +241,7 @@ class _OwnedRendezvous:
     def publish(self, endpoint: Any, *, reason: str = "not_running") -> None:
         if endpoint is not None:
             if self._owner._can_commit(self._generation, self._ingress):
-                self._owner._rendezvous.publish(endpoint, reason=reason, retire_at=self._owner._endpoint_retire_at,
+                self._owner._rendezvous.publish(endpoint, reason=reason, retire_at=self._owner._retire_at(),
                                                 publisher=self._publisher)
         else:
             self._owner._rendezvous.publish(None, reason=reason, publisher=self._publisher)
@@ -318,6 +324,11 @@ class DirectAccessLifecycle:
         self._permission_received_at: float | None = None
         self._permission_reason = "permission_required"
         self._public_traversal_allowed = False
+        # The last yes is older than PERMISSION_MAX_AGE_SECONDS and the open
+        # endpoint is kept (``_observe_silence``).
+        self._silent = False
+        # From the last yes: the backend may shorten the limit, or end it with 0.
+        self._silence_limit = float(SILENCE_MAX_AGE_SECONDS)
         self._resume_required = False
         self._binding_epoch = object()
         self._request_sequence = 0
@@ -475,6 +486,12 @@ class DirectAccessLifecycle:
             self._permission_allowed = True
             self._permission_received_at = received
             self._permission_reason = "permission_allowed"
+            # The switch from outside: every yes may say for how long it may be
+            # kept in silence. Never longer than our own limit; 0 is the old rule.
+            limit = result.get("direct_silence_max_seconds")
+            self._silence_limit = float(
+                limit if type(limit) is int and 0 <= limit <= SILENCE_MAX_AGE_SECONDS else SILENCE_MAX_AGE_SECONDS
+            )
             if self._permission_timer is not None:
                 self._permission_timer.cancel()
             remaining = max(0.0, received + PERMISSION_MAX_AGE_SECONDS - suspend_elapsed())
@@ -484,11 +501,45 @@ class DirectAccessLifecycle:
             self._wake.set()
 
     def _expire_permission(self) -> None:
-        if not self._shutdown and self._permission_allowed is True and not self._permission_fresh():
+        if not self._shutdown:
+            self._observe_silence()
+            self._wake.set()
+
+    def _observe_silence(self) -> None:
+        """Tell an answer that stays away from a no.
+
+        Only a yes sets ``_permission_allowed``; a no (``_deny``) clears it and
+        nothing but a later yes sets it again, so a no outlives any silence.
+        Without a fresh yes an endpoint that is open for this generation is
+        kept until SILENCE_MAX_AGE_SECONDS after the last yes; everything else
+        ends as an expired permission, as before.
+        """
+        silent = self._permission_allowed is True and not self._permission_fresh()
+        if silent and not self._permission_held():
             self._deny("permission_expired")
+            return
+        if silent == self._silent:
+            return
+        self._silent = silent
+        # The key's daily replacement waits for the next answer: a new key
+        # reaches clients only through the public origin.
+        self._rendezvous.set_retirement(self._retire_at(), publisher=self._publisher)
+        if not silent:
+            if self._permission_fresh():
+                logger.info("Direct access: avibe.bot answered again")
+            return
+        logger.info("Direct access: no answer from avibe.bot; the open direct path stays open")
+        config = self._config
+        if config is not None:
+            # Ask at once (after a sleep the next heartbeat may be minutes
+            # away): a no that waited is heard now.
+            with contextlib.suppress(Exception):
+                from vibe import remote_access
+                remote_access._report_runtime_status_async(copy.deepcopy(config), event="heartbeat")
 
     def _deny(self, reason: str) -> None:
         self._invalidate()
+        self._silent = False
         self._permission_allowed = False
         self._public_traversal_allowed = False
         self._permission_received_at = None
@@ -497,8 +548,25 @@ class DirectAccessLifecycle:
         self._rendezvous.publish(None, reason=reason, publisher=self._publisher)
 
     def _permission_fresh(self) -> bool:
+        """The right to start: an endpoint, an order, an install, a new key."""
         return (self._permission_allowed is True and self._permission_received_at is not None
                 and 0 <= suspend_elapsed() - self._permission_received_at < PERMISSION_MAX_AGE_SECONDS)
+
+    def _permission_held(self) -> bool:
+        """The right to keep what a fresh yes opened, and to start nothing.
+
+        "Opened" is an endpoint the sidecar has published and still has. A
+        supervisor that never got one, or lost it (its child crashed and is
+        being started again, which would be a new key), holds nothing: that
+        ends as an expired permission, and the next yes starts afresh.
+        """
+        return (self._permission_allowed is True and self._permission_received_at is not None
+                and 0 <= suspend_elapsed() - self._permission_received_at < self._silence_limit
+                and self._supervisor is not None and self._resource_generation == self._generation
+                and bool(self._supervisor.status.endpoint_id))
+
+    def _retire_at(self) -> float | None:
+        return None if self._silent else self._endpoint_retire_at
 
     async def prepare_pairing_change(self) -> str:
         """Fence starts, then let the one resource owner stop before key discard.
@@ -760,7 +828,7 @@ class DirectAccessLifecycle:
             return "transport-not-installed", "transport_not_installed", None
         if not _subprocess_loop_supported():
             return "error", "windows_proactor_required", None
-        if not self._permission_fresh():
+        if not self._permission_fresh() and not self._permission_held():
             return "waiting-permission", self._permission_reason, None
         return "starting", "starting", str(binary)
 
@@ -771,8 +839,7 @@ class DirectAccessLifecycle:
                 await self._finish_turnover_on_shutdown()
                 return
             try:
-                if self._permission_allowed is True and not self._permission_fresh():
-                    self._deny("permission_expired")
+                self._observe_silence()
                 await self._reconcile()
             except asyncio.CancelledError:
                 raise
@@ -854,7 +921,8 @@ class DirectAccessLifecycle:
             self._turnover_retry_at = None
 
     async def _reconcile(self) -> None:
-        if self._turnover_retry_at is None and self._endpoint_retire_at is not None and suspend_elapsed() >= self._endpoint_retire_at:
+        retire_at = self._retire_at()
+        if self._turnover_retry_at is None and retire_at is not None and suspend_elapsed() >= retire_at:
             # Retire once. Ordinary permission renewals and further ticks must
             # neither reset cleanup backoff nor authorize a second supervisor.
             self._turnover_retry_at = 0.0
@@ -888,7 +956,10 @@ class DirectAccessLifecycle:
             if self._loop.time() < self._next_start:
                 return
             self._failed_generation = None
-        if self._poll_at is not None and time.time() >= self._poll_at and self._poll_task is None:
+        # In silence nothing is ordered or fetched: the certificate routes need
+        # the backend, and their deadline is the fresh yes's.
+        if (self._poll_at is not None and time.time() >= self._poll_at and self._poll_task is None
+                and self._permission_fresh()):
             self._schedule_poll()
         if not _certificate_usable(self._certificate_result):
             await self._stop_direct("certificate_not_ready")
@@ -955,8 +1026,9 @@ class DirectAccessLifecycle:
         self._resource_generation = generation
 
     def _can_commit(self, generation: int, ingress: Any) -> bool:
+        retire_at = self._retire_at()
         return (generation == self._generation and ingress is self._ingress
-                and (self._endpoint_retire_at is None or suspend_elapsed() < self._endpoint_retire_at)
+                and (retire_at is None or suspend_elapsed() < retire_at)
                 and self._gate()[2] is not None and _certificate_usable(self._certificate_result))
 
     async def _prepare_tls(self, operation: Callable, *args: Any, generation: int, ingress: Any) -> Any:
@@ -1096,7 +1168,8 @@ class DirectAccessLifecycle:
         active-key backend renewal causes the client to abandon the rotation.
         Automatic rotation timing is deliberately undecided.
         """
-        if self._gate()[2] is None:
+        # A new key is something started: never on a yes that is only held in silence.
+        if self._gate()[2] is None or not self._permission_fresh():
             return CertificateResult("disabled", last_error_code="direct_access_not_allowed")
         if asyncio.get_running_loop() is not self._loop:
             raise RuntimeError("direct lifecycle belongs to the Web UI loop")
@@ -1147,7 +1220,7 @@ class DirectAccessLifecycle:
                 enabled=bool(self._signature and self._signature[0]), state=state, reason=reason,
                 certificate_not_after=getattr(self._certificate_result, "certificate_not_after", None),
                 transport_running=bool(self._supervisor is not None and self._supervisor.running),
-                direct_access_allowed=self._permission_fresh(),
+                direct_access_allowed=self._permission_fresh() or self._permission_held(),
                 streams_opened=diagnostics.connections if diagnostics else 0,
                 refusals=diagnostics.refusals if diagnostics else 0,
             )

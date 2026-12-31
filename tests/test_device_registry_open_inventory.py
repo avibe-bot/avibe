@@ -32,6 +32,9 @@ SITES = {
     ('storage/backups.py', '_startup_sqlite_limit', 'bound', 'sqlite3.connect'),
     ('storage/mobile_read_proof.py', '_registry', 'bound', 'sqlite3.connect'),
     ('storage/mobile_read_proof.py', '_registry', 'sqlite', "path.as_uri() + ('?mode=rw' if writer else '?mode=ro')"),
+    # The day's clone: the write transaction keeps other writers out and is rolled back; the second opens the clone.
+    ('storage/daily_backup.py', 'clone_live_database', 'bound', 'sqlite3.connect'),
+    ('storage/daily_backup.py', 'clone_live_database', 'sqlite', 'staged'),
     # Private store and owned backup/initialization destinations, NOT the live main.
     ('storage/mobile_store.py', 'transaction', 'sqlite', "self.path.absolute().as_uri() + '?mode=rw'"),
     ('storage/source_filter_log.py', '_transaction', 'sqlite', "path.absolute().as_uri() + '?mode=rw'"),

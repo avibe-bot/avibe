@@ -2141,10 +2141,14 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             raise
         _clear_availability_cooldown(source="runtime_status")
         try:
-            if direct_lifecycle is not None:
+            # Only the backend's own answer decides: its ``ok`` is true, and a
+            # missing or false ``direct_access_allowed`` in it is a no. Anything
+            # else that came back as 200 (a portal's page, another service) is
+            # silence, like no answer at all.
+            if direct_lifecycle is not None and isinstance(result, dict) and result.get("ok") is True:
                 direct_lifecycle.accept_runtime_status_response(
                     runtime_status_ticket,
-                    {"ok": True, **result},
+                    {**result},
                 )
         except Exception:
             logger.debug("Direct runtime-status response handoff failed")
@@ -8135,9 +8139,12 @@ def make_session_cookie(
     account_enroll_before: int | None = None,
     previous: Mapping[str, Any] | None = None,
     owner_signed_out: Mapping[str, Any] | None = None,
+    browser: str | None = None,
+    origin: Any = None,
 ) -> str:
     """Issue a new session. ``previous`` (from :func:`same_browser_session`) is the session this
-    browser already holds; the new one takes over its device row and it is signed out."""
+    browser already holds; the new one takes over its device row and it is signed out. ``browser`` is
+    the private cookie this browser carries, ``origin`` from where it came (``storage.known_devices``)."""
     cloud, _ = resolve_remote_access(config)
     if not cloud.session_secret:
         raise ValueError("Remote access session secret is not configured")
@@ -8180,13 +8187,15 @@ def make_session_cookie(
         "auth_time": issued_at,
         "claims_issued_at": issued_at,
         "device_registered": True,
+        # Written down with its device, so no request of it ever does that again.
+        **({"device_known": True} if browser else {}),
         _SESSION_BROWSER_ID_KEY: secrets.token_urlsafe(24),
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }
     cookie = _encode_session_cookie(cloud.signing_secret, payload)
     register_device_session(config, payload, validated_claims, device_headers or {}, fresh=True,
                             account_session_ref=account_session_ref, account_enroll_before=account_enroll_before,
-                            previous=previous, owner_signed_out=owner_signed_out)
+                            previous=previous, owner_signed_out=owner_signed_out, browser=browser, origin=origin)
     return cookie
 
 
@@ -8197,8 +8206,12 @@ def device_binding(config: V2Config) -> str:
     return binding_key(cloud.instance_id, cloud.session_secret)
 
 
+class NewDeviceWaits(Exception):
+    """Signed in correctly, and not confirmed here yet: written down, and without a session."""
+
+
 def register_device_session(config, identity, claims, headers, *, fresh=True, account_session_ref=None,
-                            account_enroll_before=None, previous=None, owner_signed_out=None):
+                            account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None):
     from vibe.account_session_revoke import pairing_epoch
     from storage import device_health_registry, device_registry
     from storage.db import get_cached_sqlite_engine
@@ -8206,13 +8219,22 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
 
     if not fresh:
         raise PermissionError("session_registration_requires_sign_in")
+    notify_epoch = pairing_epoch(config) if browser else None
+    if browser and not notify_epoch:
+        logger.warning("a sign-in without a device secret: a new device would be recorded and no mail sent")
     replaced = device_registry.record_session(
         device_binding(config), identity, claims['vibe_instance_role'], describe(headers),
         expires_at=identity['auth_time'] + SESSION_ABSOLUTE_TTL_SECONDS, now=int(time.time()), fresh=True,
         epoch=pairing_epoch(config) if account_session_ref else None, reference=account_session_ref,
         account_enroll_before=account_enroll_before, previous=previous,
-        owner_signed_out=owner_signed_out,
+        owner_signed_out=owner_signed_out, browser=browser, origin=origin,
+        notify_epoch=notify_epoch,
     )
+    if browser:
+        from vibe.new_device_notices import notify_committed as new_device_committed
+        new_device_committed()
+    if replaced == device_registry.WAITS:
+        raise NewDeviceWaits
     if replaced == device_registry.ENDED:
         from storage.device_account_signout import AccountSignInEnded
         from vibe.account_signout_worker import notify_committed
@@ -8223,6 +8245,39 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
         old_sid, pending = replaced
         publish_browser_session_revoked(old_sid)
         device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
+
+
+def sign_out_as_host(config, binding, device_id, *, actor=None, prepare=None) -> list[str]:
+    """Sign one device out as this computer itself does, avibe.bot's sign-in of it included. Returns the sessions it ended."""
+    from core import device_channel_release
+    from storage import device_registry
+    from vibe.account_session_revoke import pairing_epoch
+
+    epoch, retired, selection = pairing_epoch(config), None, {}
+    if device_channel_release.SHIPS_V1:
+        from storage.device_cutover import open_paired_source
+
+        retired, selection = set(), {"open_source": open_paired_source}
+    ids, _, _, _ = device_registry.sign_out(
+        binding, None, owner=True, caller=None, device_id=device_id, now=int(time.time()),
+        lifetime=SESSION_ABSOLUTE_TTL_SECONDS, delegate=True, host_epoch=epoch, receipt_scope=epoch,
+        by_owner=True, prepare=prepare, actor=actor, retired_channel_devices=retired, **selection)
+    return ids
+
+
+def end_confirmed_device(config, binding, key, *, actor) -> list[str]:
+    """A no that came after a yes: the device is in already, so it is signed out, under whatever id the list has for it now."""
+    from storage import device_guard
+    from storage.db import get_cached_sqlite_engine
+
+    for _ in range(3):
+        with get_cached_sqlite_engine().connect() as conn:
+            row = device_guard.by_key(conn, binding, key)
+        if row is None or not row["session_id"]:
+            return []
+        if ids := sign_out_as_host(config, binding, row["device_id"], actor=actor):
+            return ids
+    raise RuntimeError("the device could not be signed out")
 
 
 def signed_out_session(config: V2Config, cookie_value: str | None) -> dict[str, Any] | None:
@@ -8493,8 +8548,9 @@ def parse_session_identity(
     claims_issued_at = _positive_int(payload.get("claims_issued_at"))
     if claims_issued_at is not None:
         cleaned["claims_issued_at"] = claims_issued_at
-    if payload.get("device_registered") is True:
-        cleaned["device_registered"] = True
+    for flag in ("device_registered", "device_known"):
+        if payload.get(flag) is True:
+            cleaned[flag] = True
     if not allow_revoked and _browser_session_is_revoked(cleaned, now=current):
         return None
     return cleaned
@@ -9302,7 +9358,7 @@ def renew_session_cookie(
         "exp": expires_at,
         "auth_time": auth_time,
         "claims_issued_at": int(payload.get("claims_issued_at", payload.get("iat", current))),
-        **({'device_registered': True} if payload.get('device_registered') else {}),
+        **{flag: True for flag in ('device_registered', 'device_known') if payload.get(flag)},
         _SESSION_BROWSER_ID_KEY: browser_session_id,
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }

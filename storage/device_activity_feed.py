@@ -117,9 +117,11 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
         for r in page(stmt, events.c.at, events.c.id, "e", 1000000, lambda t: t // 1000000):
             extra = (
                 {"actor_device_id": r["actor_id"] if owner or r["actor_subject"] == subject else None}
-                if r["kind"] == "signedOut"
+                if r["kind"] in ("signedOut", "letIn", "keptOut", "guardOn", "guardOff")
                 else {}
             )
+            if r["detail"]:
+                extra.update({key: value for key, value in json.loads(r["detail"]).items() if key in ("name", "ip", "country")})
             add(r["at"] * 1000000, "e", r["id"], kind=r["kind"], device_id=r["device_id"], **extra)
 
         stmt = (

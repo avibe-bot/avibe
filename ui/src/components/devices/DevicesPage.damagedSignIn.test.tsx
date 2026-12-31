@@ -465,6 +465,7 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
   });
 
   it('keeps polling an active sign-in claim to bound even when a concurrent page refresh sees healthy credentials first', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true); // Only a page that has it can come back.
     let damaged = true;
     let running = false;
     vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
@@ -499,7 +500,9 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
     await waitFor(() => expect(screen.queryByText('需要重新登录一次')).toBeNull());
 
     // Now the in-flight claim poll resolves with bound + health_reconnect: true -> must NOT be dropped.
-    await waitFor(() => expect(devicesApi.damagedSignInState).toHaveBeenCalled());
+    // On a slow computer the page may be shown again before it listens; then it asks at its next poll.
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(devicesApi.damagedSignInState).toHaveBeenCalled();
     await act(async () => {
       resolvePoll({ claimId: 'claim_race', state: 'bound', healthReconnect: true });
     });

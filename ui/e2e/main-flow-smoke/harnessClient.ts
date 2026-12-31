@@ -17,6 +17,8 @@ export type InstanceMetadata = {
   origin: string;
   host: string;
   port: number;
+  /** The same Avibe as the person at the computer opens it: no tunnel, no sign-in. */
+  local_origin: string;
   instance_id: string;
   subject: string;
   email: string;
@@ -142,6 +144,17 @@ export class ManagedHarness {
       body: JSON.stringify({ instance: instanceTag, mode }),
     });
     if (!res.ok) throw new Error(`Failed to set agent mode (${res.status})`);
+  }
+
+  /** Run `vibe …` by hand at a terminal of that computer and answer the one question it asks. */
+  async terminal(instanceTag: string, argv: string[], say: string): Promise<string> {
+    const res = await fetch(`${this.info.control_url}/__control/terminal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instance: instanceTag, argv, say }),
+    });
+    if (!res.ok) throw new Error(`Failed to run at the terminal (${res.status})`);
+    return (await res.json() as { shown: string }).shown;
   }
 
   async dropEventStreams(instanceTag: string): Promise<number> {

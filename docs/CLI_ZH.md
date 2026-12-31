@@ -534,7 +534,7 @@ vibe doctor repair tmux --yes
 - runtime 进程、安装来源和重启元数据状态
 - 稳定 `vibe` 启动器是否选中了不同的已安装版本（失败时列出两边的路径和版本；`stable-launchers` 会把它们都指向最新版本；两个安装同为最后激活时不做任何改动）
 - 正在运行的服务是否比最近一次激活的安装更旧（警告）
-- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js
+- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js（在受支持的 `x64`/`arm64` macOS、Windows 及 `glibc >= 2.28` Linux 平台上使用默认打包 Show 清单时，Avibe 仅在首次使用 Show Page 或显式运行 `vibe runtime prepare` 时将官方 Node.js 22.24.0 私有下载到 `runtime/node` 仅供 Show 使用，不修改 `PATH`，无需 `npm`，不支持 Ubuntu 18.04、CentOS 7 或 `musl`；压缩包与解压目录均附带 `LICENSE`，详见 [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) 与 [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE)）
 - avault 一次性的 macOS 钥匙串授权（警告；Doctor 从不代为授权，见 `vibe vault key authorize`）
 - `vibe doctor --deep` 还会在不下载正文的情况下探测缺失依赖的精确地址
 - 托管下载会对临时 HTTP、DNS、超时和连接故障执行有界退避重试
@@ -666,6 +666,14 @@ vibe remote rebind
 ```
 
 它会显示这台电脑绑定的是哪个 Avibe、绑定处于什么状态。继续绑定同一个 Avibe 要在浏览器里完成：用浏览器打开这台电脑本机地址上的 Avibe，进入「设备」页；命令会说明做法，包括没有浏览器的服务器如何用 SSH 端口转发。命令本身提供的是「作为一台新电脑重新绑定」：先列出会失去和会保留的东西，要求输入 `yes`，在 avibe.bot 上删除这台电脑的 Avibe（名字为拥有它的账号保留 30 天），然后给出一个链接，等你在 avibe.bot 上确认，再请你在终端里确认它显示的账号和地址。它不能由 Agent、定时任务、脚本或管道运行。`vibe remote status` 出现 `Binding:` 一行时，指的就是这条命令。命令的提示是英文。
+
+打开了「新设备需要我确认」（「设置 › 设备」），手边又没有已确认的设备时，可以在运行 Avibe 的电脑上确认：有屏幕就打开 Avibe，点「是我」；没有屏幕，就在它的终端里手动运行（SSH 登录也可以）：
+
+```bash
+vibe remote allow
+```
+
+它逐台列出在等的设备，写明账号、时间和来自哪里，由你输入 `yes` 或 `no`。它不能由 Agent、定时任务、脚本或管道运行。`vibe remote status` 会说有几台在等。命令的提示是英文。
 
 ### `vibe screenshot`
 

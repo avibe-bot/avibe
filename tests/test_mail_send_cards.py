@@ -350,8 +350,9 @@ def test_no_partner_says_yes_to_itself(management_http, monkeypatch):  # noqa: F
     from vibe import ui_server
 
     assert "/api/mail/sending/decide" in ui_server._HIS_OWN_HAND
-    for role, source in (("viewer", None), ("member", None), ("owner", "organization_group")):
+    for role, source in (("viewer", None), ("owner", "organization_group")):
         assert management_http(role, access_source=source)("POST", "/api/mail/sending/decide").status_code == 403
+    assert management_http("member")("POST", "/api/mail/sending/decide", payload={"id": "x", "answer": "send", "digest": "d"}).status_code == 409  # Organization.
 
 
 def test_many_that_wait_are_counted_once_each(out, cards):
