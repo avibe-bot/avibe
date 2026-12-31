@@ -89,7 +89,7 @@ jobs:
       - name: A disk that can clone a file, as a Mac's can
         run: |
           sudo apt-get -qq install -y btrfs-progs >/dev/null
-          truncate -s 12G "$RUNNER_TEMP/disk.img"
+          truncate -s 48G "$RUNNER_TEMP/disk.img"
           mkfs.btrfs -q "$RUNNER_TEMP/disk.img"
           mkdir "$RUNNER_TEMP/disk"
           sudo mount -o loop "$RUNNER_TEMP/disk.img" "$RUNNER_TEMP/disk"

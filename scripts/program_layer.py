@@ -76,7 +76,7 @@ _PROGRAM = ("vibe/", "core/", "config/", "modules/", "storage/", "ui/src/", "mai
 _MIGRATIONS = "storage/alembic/versions/"
 _ADDITIVE_RE = re.compile(r"^MIGRATION_COMPATIBILITY = ['\"]additive['\"]$", re.MULTILINE)
 _TAG_RE = re.compile(r"(?:gh-)?v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?")
-_CONSENT_RE = re.compile(r"program-layer consent ([0-9a-f]{40}) deputy [0-9]+ steward [0-9]+")
+_CONSENT_RE = re.compile(r"program-layer consent ([0-9a-f]{40}) ((?:deputy|steward) [0-9]+(?: (?:deputy|steward) [0-9]+)?)")
 
 _PACKAGES = frozenset({"vibe", "core", "config", "modules", "storage", "avibe_device"})
 _IN_GIT = {"vibe/builtin_skills_source/": "skills/", "avibe_device/": "packaging/avibe-device/avibe_device/"}
@@ -141,6 +141,8 @@ class Plan:
     source_sha: str
     over: dict[str, int]
     touched: dict[str, int]
+    #: The yes found for each new merge that needs one, with its letter's number, for whoever compares the two.
+    consents: list[dict[str, Any]]
     base_tag: str
     run_id: int
     run_attempt: int
@@ -203,8 +205,8 @@ def carries_over(tag: str, source_sha: str, merges: Sequence[Merge], *, repo: Pa
     return True
 
 
-def _require_consent(api: Any, merge: Merge, number: int, head_sha: str, merged_at: Any) -> None:
-    """The gate deputy's and the steward's yes, as `merge-pr.sh` wrote it before it merged."""
+def _consent(api: Any, merge: Merge, number: int, head_sha: str, merged_at: Any) -> dict[str, Any]:
+    """The gate deputy's or the steward's yes to this very head, as `merge-pr.sh` wrote it before it merged."""
 
     for comment in backstop._paged(api, f"issues/{number}/comments", query={}):
         found = _CONSENT_RE.fullmatch(str(comment.get("body", "")).strip())
@@ -214,7 +216,7 @@ def _require_consent(api: Any, merge: Merge, number: int, head_sha: str, merged_
             and comment.get("created_at") == comment.get("updated_at")
             and backstop._timestamp(comment.get("created_at"), context="comment time") <= merged_at
         ):
-            return
+            return {"pull": number, "head": head_sha, "by": found[2]}
     what = ", ".join([*touches(merge.files), *(["settings"] if SETTINGS in merge.files else [])])
     raise LayerError(f"#{number} touches {what} and carries no consent from before its merge; the next RC brings it")
 
@@ -260,15 +262,16 @@ def admit(source_sha: str, *, api: Any, index: Mapping[str, Any], repo: Path = R
     for merge in longest:
         for kind in touches(merge.files):
             touched.setdefault(kind, merge.place)
+    consents = []
     settled = max(published, over[_version(base)])
     for merge in longest:
         if merge.place > settled:
             number, head_sha, merged_at = backstop._merged_pull(api, merge.sha)
             if needs_consent(merge.files):
-                _require_consent(api, merge, number, head_sha, merged_at)
+                consents.append(_consent(api, merge, number, head_sha, merged_at))
     return Plan(
         name=f"{place}-{source_sha[:12]}", version=f"{_version(base)}.post{place}", source_sha=source_sha,
-        over=over, touched=touched, base_tag=base, run_id=proof.run_id, run_attempt=proof.run_attempt,
+        over=over, touched=touched, consents=consents, base_tag=base, run_id=proof.run_id, run_attempt=proof.run_attempt,
     )
 
 
@@ -757,7 +760,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         body = archive(files)
         if hashlib.sha256(body).hexdigest() != args.checked:
             raise LayerError("this is not the archive that was checked")
-        about = {"name": plan.name, "version": plan.version, "source_sha": plan.source_sha, "over": plan.over, "touched": plan.touched}
+        about = {
+            "name": plan.name, "version": plan.version, "source_sha": plan.source_sha, "over": plan.over,
+            "touched": plan.touched, "consents": plan.consents,
+        }
         listed = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     with signer(args.avault, bundle) as sign:
         if args.command == "sign":

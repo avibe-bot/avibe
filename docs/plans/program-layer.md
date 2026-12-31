@@ -79,11 +79,14 @@ released app is left, layers pause until the next release candidate.
 **What needs a person's yes.** `KINDS` in the script names, by path, what counts
 as database, Vault and sign-in; the settings file is asked about too. For each
 such merge the signer looks for one comment on its pull request, written before
-the merge and never edited:
+the merge and never edited, with the gate deputy's letter, the steward's, or
+both:
 
-    program-layer consent <full head SHA> deputy <letter> steward <letter>
+    program-layer consent <full head SHA> deputy <letter>
 
-Without it layers pause until the next release candidate brings that merge.
+One is enough: it is the yes such a merge needs anyway. The comment is an index,
+not proof: the letters' numbers are signed into the layer's list, and the
+steward compares each with the letter itself. Without it layers pause until the next release candidate brings that merge.
 `python3 scripts/program_layer.py touches` tells the merging script which
 merges these are.
 

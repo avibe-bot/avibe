@@ -94,7 +94,7 @@ def master(tmp_path, monkeypatch):
 
     def consent(sha, **changes):
         comments["7"] = [{
-            "body": f"program-layer consent {sha[::-1]} deputy 1 steward 2", "author_association": "OWNER",
+            "body": f"program-layer consent {sha[::-1]} steward 2", "author_association": "OWNER",
             "created_at": MERGED, "updated_at": MERGED, **changes,
         }]
 
@@ -164,13 +164,24 @@ def test_what_needs_a_persons_yes_waits_for_it(master, path, text, kind):
     touching = master.merge(**{path: text})
     later = master.merge(**{"core/a.py": "1"})
     refused(master, later, f"touches {kind or 'settings'} and carries no consent")
-    for wrong in ({"updated_at": "2026-12-31T11:00:00Z"}, {"created_at": "2026-12-31T11:00:00Z", "updated_at": "2026-12-31T11:00:00Z"}, {"author_association": "NONE"}):
+    late = "2026-12-31T11:00:00Z"
+    for wrong in (
+        {"body": f"program-layer consent {touching[::-1]} somebody 1"},
+        {"body": f"program-layer consent {touching[::-1]}"},
+        {"updated_at": late},
+        {"created_at": late, "updated_at": late},
+        {"author_association": "NONE"},
+    ):
         master.consent(touching, **wrong)
         refused(master, later, "carries no consent")
     master.consent(later)
     refused(master, later, "carries no consent")  # The yes was for another commit.
     master.consent(touching)
-    assert master.admit(later).touched == ({kind: 2} if kind else {})
+    plan = master.admit(later)
+    assert plan.touched == ({kind: 2} if kind else {})
+    assert plan.consents == [{"pull": 7, "head": touching[::-1], "by": "steward 2"}]
+    master.consent(touching, body=f"program-layer consent {touching[::-1]} deputy 1 steward 2")
+    assert master.admit(later).consents[0]["by"] == "deputy 1 steward 2"
 
 
 def test_a_yes_is_asked_for_once_and_the_layer_after_still_says_what_is_in_it(master):
