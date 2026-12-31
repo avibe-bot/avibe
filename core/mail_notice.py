@@ -258,14 +258,14 @@ class MailNoticeHandler:
 
     def _stuck_bots(self, conn: Connection) -> list[str]:
         """Whose own line stands refused in front, with nothing else that would tell of it. No new one comes about: it is looked for
-        after a start, until a pass finds none."""
+        after a start, until a pass finds that nothing waits anywhere. Behind whatever does, a refused message of the user's too, one may stand."""
         if self._none_stuck:
             return []
         names = mail_names.names.c
-        found = [bot for bot in conn.scalars(select(names.bot).where(names.closed_at.is_(None)).distinct())
-                 if _stuck(deliveries.ordering_head(conn, bot_session_id_for_handle(conn, bot)))]
-        self._none_stuck = not found
-        return found
+        heads = {bot: deliveries.ordering_head(conn, bot_session_id_for_handle(conn, bot))
+                 for bot in conn.scalars(select(names.bot).where(names.closed_at.is_(None)).distinct())}
+        self._none_stuck = not any(heads.values())
+        return [bot for bot, head in heads.items() if _stuck(head)]
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         with self.manager._sqlite_engine().connect() as conn:

@@ -742,7 +742,7 @@ jobs:
           repository: avibe-bot/vibe-show-runtime
           # Producer of the checked-in generated router. Release builds export
           # it again from the same Runtime source as their platform archives.
-          ref: f9589924fdc046e6011bfb7ceb5d90ae8564125d
+          ref: 8bffff211bef62d7fd0f0afa5bf383b8da95c1b8
           path: .show-runtime-test
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:

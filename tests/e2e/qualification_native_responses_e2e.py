@@ -50,6 +50,7 @@ from tests.test_model_hub_vibey_consumer import _vibey_service
 from tests.test_native_responses_gateway import accept, claim, launch, resolved_launch, settle
 from tests.test_vibey_agent import engine  # noqa: F401 - pytest fixture
 from vibe.model_hub_runtime import native_responses_wire as wire
+from vibe.model_hub_runtime import supervisor as supervisor_module
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineClient
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
@@ -334,8 +335,7 @@ async def _native_harness(
     supervisor: EngineSupervisor | None = None
     client: OpenAIResponsesAdapter | None = None
     try:
-        if not enabled:
-            monkeypatch.setattr(EngineSupervisor, "native_responses_enabled", False)
+        monkeypatch.setattr(supervisor_module, "SEND_ONLY_WHAT_IS_NEW", enabled)
 
         store = EngineStateStore(tmp_path / "engine-state")
         primary = _source(PRIMARY_SRC, "Primary fixture")

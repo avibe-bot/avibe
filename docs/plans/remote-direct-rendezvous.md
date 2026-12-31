@@ -166,7 +166,7 @@ GET /api/direct/confirm?n=<64 lowercase hex>&p=<64 lowercase hex>
 | `200 {"current": false}` | It publishes another one. **The only no:** the client forgets what it remembers and closes the remembered connection. |
 | `503` | It publishes nothing at this moment (starting, a permission being renewed, direct off, the key past its limit). Not now; never a no. |
 | `404` | Asked on the direct ingress, or under a name that is not this instance's public one. An instance must never confirm itself to the connection that was dialled from memory. |
-| `429` | Over the limit: each address has the small budget of the unauthenticated routes, and the process answers 600 a minute. |
+| `429` | Over the limit: each address has the small budget of the unauthenticated routes, before any work. There is no limit for the whole process: nobody else's asking costs a client its yes or its no. |
 | `400` | Not two fields of 64 lowercase hex characters. |
 
 Everything but the two `200` answers is no answer to the client, and so is whatever stands in the instance's place: Cloudflare's own error page with the tunnel down, a portal's page, a redirect, a timeout. Nothing is moved and nothing is forgotten on those; what is remembered runs out by the client's own limit.
@@ -177,7 +177,7 @@ Everything but the two `200` answers is no answer to the client, and so is whate
 
 A ready rendezvous answer also carries `client.sign_in` for a registered session: 32 hex characters, a hash of the pairing binding and the session's ID (`direct_rendezvous.sign_in_tag`), never either of them. A client that remembers an endpoint forgets it when an answer carries another tag than the one it remembered under, and when a sign-in page comes up.
 
-Tests, in `tests/test_direct_rendezvous.py`: `test_the_public_road_says_whether_a_remembered_endpoint_key_is_still_published`, `test_an_instance_that_publishes_nothing_says_not_now_and_never_no`, `test_the_direct_ingress_never_confirms_itself`, `test_a_malformed_question_is_no_answer`, `test_over_the_limit_the_question_is_refused_and_that_is_no_answer`, `test_a_ready_answer_names_the_sign_in_by_an_opaque_tag`.
+Tests, in `tests/test_direct_rendezvous.py`: `test_the_public_road_says_whether_a_remembered_endpoint_key_is_still_published`, `test_an_instance_that_publishes_nothing_says_not_now_and_never_no`, `test_the_direct_ingress_never_confirms_itself`, `test_a_malformed_question_is_no_answer`, `test_nobody_elses_asking_costs_an_answer_and_each_address_has_its_own_budget`, `test_a_ready_answer_names_the_sign_in_by_an_opaque_tag`; in `tests/test_direct_lasting_admission.py`: `test_an_answer_that_says_lasting_names_its_sign_in_in_the_same_answer`.
 
 ## 7. Phase 1 and Phase 2
 
