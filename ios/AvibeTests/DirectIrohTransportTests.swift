@@ -3453,6 +3453,94 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.engine.bound.count, 1)
     }
 
+    func testAnAnswerOverAPathThatAwaitsThePublicNamesYesCannotEndTheQuestionsAboutIt() async throws {
+        // Reader on fcb80701: the same endpoint, generation and relay, and no longer "lasting". The
+        // path gets the answer's deadline; the public name is asked about it all the same, on a
+        // yes of the last quarter of an hour every five minutes, on silence every half minute.
+        for recently in [true, false] {
+            let memory = Memory()
+            memory.offer = Memory.remembered
+            memory.recently = recently
+            let harness = memoryHarness(memory)
+            let endpoint = harness.engine.prepare()
+            harness.select()
+            try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
+            try await eventually("the public name is asked") { memory.asked.count == 1 }
+            endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+            if !recently {
+                try await eventually("the path is held") { harness.transport.holdsPathForPublicWord }
+            }
+            memory.asked[0].resolve(.silence)
+            try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
+            let again: TimeInterval = recently ? 300 : 30
+            try await eventually("the next question is set") { harness.scheduler.pending.contains(again) }
+
+            harness.rendezvous.held[0].resolve(
+                DirectIrohFixtures.ready(client: Memory.kept.endpointID, signIn: Memory.tag)
+            )
+            try await eventually("the answer is taken") { memory.events.last == "forget" }
+            XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+            XCTAssertTrue(harness.scheduler.fire(again))
+            try await eventually("the public name is asked again") { memory.asked.count == 2 }
+            // And its no closes the path and loads the page again.
+            memory.asked[1].resolve(.another)
+            try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
+            XCTAssertEqual(memory.events.suffix(2), ["reject", "reload"])
+            harness.transport.deselect()
+        }
+    }
+
+    func testAnAnswerOverAPathThatAwaitsThePublicNamesYesCannotReplaceIt() async throws {
+        // Reader on fcb80701: the same endpoint under another generation or relay would have the
+        // path closed and dialled again as the answer's own, with nothing left that says it was
+        // never confirmed. Such an answer is not believed.
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.recently = true
+        let harness = memoryHarness(memory)
+        let endpoint = harness.engine.prepare()
+        harness.select()
+        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
+        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+
+        harness.rendezvous.held[0].resolve(
+            DirectIrohFixtures.ready(generation: "boot:2", client: Memory.kept.endpointID, lasting: true, signIn: Memory.tag)
+        )
+        try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
+        try await eventually("the instance is asked afresh") { harness.rendezvous.requests.count == 2 }
+        XCTAssertEqual(memory.events.last, "reload")
+        XCTAssertFalse(memory.events.contains { $0.hasPrefix("remember") })
+        XCTAssertEqual(harness.engine.bound.count, 1)
+        XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
+    }
+
+    func testAfterThePublicNamesYesOfThisStayAnAnswerReplacesThePathTheOrdinaryWay() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.recently = true
+        let harness = memoryHarness(memory)
+        let endpoint = harness.engine.prepare()
+        harness.select()
+        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
+        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+        try await eventually("the public name is asked") { memory.asked.count == 1 }
+        memory.asked[0].resolve(.current)
+        try await eventually("its yes is kept") { memory.events.last == "confirmed" }
+
+        // The instance changed its relay policy: the old path is retired and the new one dialled,
+        // and the page is left alone.
+        let second = harness.engine.prepare()
+        harness.rendezvous.held[0].resolve(
+            DirectIrohFixtures.ready(generation: "boot:2", client: Memory.kept.endpointID, lasting: true, signIn: Memory.tag)
+        )
+        try await eventually("the new path is dialled") { second.dials.count == 1 }
+        XCTAssertEqual(harness.reports.last, .lost(.superseded))
+        XCTAssertFalse(memory.events.contains("reload"))
+        XCTAssertTrue(memory.events.contains("remember boot:2"))
+    }
+
     func testAnAnswerThatNamesAnotherEndpointClosesAHeldPathUnused() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered

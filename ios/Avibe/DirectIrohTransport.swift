@@ -429,6 +429,15 @@ final class DirectIrohTransport {
     /// public name has given no word for its endpoint: it is asked more
     /// often, and an answer of the rendezvous cannot vouch for it.
     private var pathLacksYes = false
+    /// The public name has said yes, in this stay, for the endpoint that
+    /// was dialled from memory.
+    private var confirmedThisStay = false
+    /// The live path was dialled from memory and the public name has not
+    /// said yes for it since (it may carry on a yes of the last quarter of
+    /// an hour, or on silence). Until that yes, an answer of the rendezvous
+    /// may have travelled over this very path: it cannot vouch for the
+    /// path, replace it, or end the questions about it.
+    private var pathAwaitsYes = false
     /// Where the dial under way, or the live path, got its endpoint: from
     /// memory until an accepted answer has named the same endpoint.
     private var dialSource = DirectDialSource.answer
@@ -891,12 +900,17 @@ final class DirectIrohTransport {
             // names is over, its question to the public name with it,
             // before anything is asked about the endpoint this answer names.
             let dialledFromMemory = dialSource == .memory && (session != nil || dialStamp != nil || held != nil)
-            if dialSource == .memory || pathLacksYes, let session, session.offer.endpointID != offer.endpointID {
-                // A path from memory has carried, and this answer names
-                // another endpoint. The answer may itself have travelled
-                // over that path, so it is not believed either: the path is
-                // closed, the page loaded again, and the instance asked
-                // afresh, which can now only go by the public origin.
+            if pathAwaitsYes, let session,
+               session.offer.endpointID != offer.endpointID || session.offer.generation != offer.generation
+               || session.offer.relay != offer.relay
+            {
+                // A path from memory carries without the public name's yes
+                // of this stay, and this answer asks for another path
+                // (another endpoint, generation or relay). The answer may
+                // itself have travelled over that path, so it is not
+                // believed: the path is closed, the page loaded again, and
+                // the instance asked afresh, which can now only go by the
+                // public origin.
                 Self.logger.info("Direct transport: the answer does not name the endpoint that was dialled from memory")
                 closePathAndAskAfresh(selection)
                 return
@@ -979,7 +993,7 @@ final class DirectIrohTransport {
                 dialSource = .answer
                 session.authority.renew(deadline: accepted.deadline)
                 armLeaseTimer()
-                if offer.isLasting {
+                if offer.isLasting || pathAwaitsYes {
                     keepAskingPublicName(offer.endpointID)
                 }
                 scheduleFetch(after: refresh)
@@ -1056,8 +1070,10 @@ final class DirectIrohTransport {
         Self.logger.info("Direct transport: dialling the remembered endpoint")
         dialSource = .memory
         memoryBeganAt = uptime()
-        // A yes of the last quarter of an hour stands for this stay too.
+        // A yes of the last quarter of an hour lets the path carry at once;
+        // it is not the yes of this stay.
         publicWord = known.confirmedRecently ? .current : nil
+        confirmedThisStay = false
         startDial(under: Lease(offer: offer, deadline: .infinity), key: key, host: selection.host)
         askPublicName(offer.endpointID)
     }
@@ -1229,7 +1245,9 @@ final class DirectIrohTransport {
             memory?.confirmed(selection, endpointID)
             if aboutThePath {
                 publicWord = .current
+                confirmedThisStay = true
                 pathLacksYes = false
+                pathAwaitsYes = false
                 memoryBeganAt = nil
                 releaseHeld()
             }
@@ -1298,7 +1316,7 @@ final class DirectIrohTransport {
             self.confirmTimer = nil
             // The lease in force says whether the path has a deadline of its
             // own: the session keeps the answer it was made under.
-            if self.session != nil, let live = self.lease?.offer, live.isLasting || self.dialSource == .memory {
+            if self.session != nil, let live = self.lease?.offer, live.isLasting || self.pathAwaitsYes {
                 self.askPublicName(live.endpointID)
             }
         }
@@ -1322,6 +1340,7 @@ final class DirectIrohTransport {
         wordTimer = nil
         memoryBeganAt = nil
         publicWord = nil
+        confirmedThisStay = false
     }
 
     /// A dial from memory that failed gets its word once the next answer
@@ -1838,6 +1857,7 @@ final class DirectIrohTransport {
         let offer = accepted.offer
         lease = accepted
         pathLacksYes = source == .memory && publicWord != .current
+        pathAwaitsYes = source == .memory && !confirmedThisStay
         stamp += 1
         let session = Session(
             id: stamp,
@@ -2073,6 +2093,7 @@ final class DirectIrohTransport {
         dropLease()
         self.session = nil
         pathLacksYes = false
+        pathAwaitsYes = false
         raiseFloor()
         return session
     }
