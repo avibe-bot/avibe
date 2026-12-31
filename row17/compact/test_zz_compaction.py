@@ -89,7 +89,8 @@ async def test_compacted_in_the_middle(tmp_path, monkeypatch, engine, session, p
     observed, logged = [], []
 
     class Noted(loop.ThreadObservation):
-        def __post_init__(self):
+        def __init__(self, *args, **more):
+            super().__init__(*args, **more)
             observed.append(self)
 
     monkeypatch.setattr(loop, "ThreadObservation", Noted)
@@ -173,8 +174,8 @@ async def test_compacted_in_the_middle(tmp_path, monkeypatch, engine, session, p
         stale = [index for index, (mode, how) in enumerate(shape) if how == "not_sent" and mode != "direct_full"]
         after = shape[stale[0] + 1:] if stale else []
         total = re.compile(r"TOTAL\W+\d+")
-        # With "vibe send" that is what a person reads, else the last words.
-        answers = [each for each in Fenced.sent if total.search(each)] or [words(row) for row in rows if row.kind == "response" and total.search(words(row))]
+        # What a person reads: what it sent, or else its last words, after the product has reminded it once.
+        answers = [each for each in Fenced.sent if total.search(each)] or [each for each in [words(row) for row in rows if row.kind == "response"][-1:] if total.search(each)]
         everything = "\n".join(logged)
         log = [line for line in logged if "Model Hub sen" in line or "not admitted" in line or "run failed" in line]
         facts.update(sent=len(Fenced.sent), tools=[block.name for row in rows if row.kind == "response" for block in row.message.content if isinstance(block, ToolCallBlock)], rows=kinds, frames=[f"{mode}:{how}" for mode, how in shape], answers=answers, log=log[:30], terminals=str(h.controller.terminals)[-300:],
