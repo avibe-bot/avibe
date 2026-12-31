@@ -2243,8 +2243,13 @@ seconds for the new token, and PUTs. No conversation control, toast, or hint is
 rendered. Agent names and titles stay in immutable phone-local attributes.
 
 The persisted shown-Turn ledger survives dismissal, replacement, timeout,
-logout, and relaunch. A Turn cannot create another card; entries are retained
-for up to 30 days, including Turns that outlive ActivityKit's eight-hour limit.
+logout, and relaunch. For temporary Agents, a Turn cannot create another card;
+entries are retained for up to 30 days, including Turns that outlive
+ActivityKit's eight-hour limit. Partner cards follow the partner across main
+chat and topics (`partner:<session_id>`); only a confirmed user swipe (the home
+still reports `tracking` on `GET /<activity_id>`) suppresses that partner on
+that account and instance for one hour, while home-ended cards, replacement,
+timeouts, refused `PUT`s, and offline reconciles do not suppress.
 The registration ledger separately tracks requested_at and whether the current
 token received a successful PUT. Token rotation and foreground reconciliation
 follow the shared contract. A 503 or lost PUT response leaves an unregistered
