@@ -275,6 +275,8 @@ export type MessageRowProps = {
   seen?: 'live' | 'still';
   /** Somebody is at work in this chat, as far as the page can tell. Told only to the row with the eyes. */
   seenAtWork?: boolean;
+  /** Nobody has answered it, for the work on it failed: the card that says why. */
+  unanswered?: WorkbenchMessage['unanswered'];
   // How the row enters: the handover fade when it replaces a skeleton.
   enterClassName?: string;
   // Told as a sending row goes without the server's row taking its place (the
@@ -324,6 +326,21 @@ function UnsentMark() {
       <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
       {t('chat.queue.unconfirmed.unsent')}
     </span>
+  );
+}
+
+/** Under his words in a topic when the work on them failed. The reason and "try again" stand once, in the main chat. */
+function UnansweredMark({ card }: { card: NonNullable<WorkbenchMessage['unanswered']> }) {
+  const { t } = useTranslation();
+  return (
+    <Link
+      data-unanswered=""
+      to={`/chat/${encodeURIComponent(card.session_id)}?msg=${encodeURIComponent(card.message_id)}`}
+      className="flex items-center justify-end gap-1.5 rounded text-right text-[12.5px] text-gold-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:min-h-11 md:text-[11.5px]"
+    >
+      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
+      {t('chat.unanswered')}
+    </Link>
   );
 }
 
@@ -437,6 +454,7 @@ const MessageRowInner = memo(function MessageRowInner({
   onReact,
   seen,
   seenAtWork,
+  unanswered,
   enterClassName,
   visitRevisions,
   onRevisionShown,
@@ -994,7 +1012,8 @@ const MessageRowInner = memo(function MessageRowInner({
           </div>
         ) : <WithTodoMarks messageId={message.id}>{senderHead ? null : time}</WithTodoMarks>}
         {message.unsent ? <UnsentMark />
-          : pending ? <UndeliveredMark /> : null}
+          : pending ? <UndeliveredMark />
+            : unanswered ? <UnansweredMark card={unanswered} /> : null}
       </div>
     );
     if (omitOuterWrapper) return userInner;
