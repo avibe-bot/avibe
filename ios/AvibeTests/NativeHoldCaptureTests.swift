@@ -3480,11 +3480,14 @@ final class NativeHoldCaptureTests: XCTestCase {
             }
         )
 
-        // Foreign origin, unmarked Workbench, Show Page, and subframe cannot ask.
+        // Foreign origin, unmarked Workbench, and standalone /show/ or /p/ pages (even with
+        // the consent meta tag) cannot ask.
         for (base, html, expected) in [
             ("https://elsewhere.example/chat", marked, "forbidden"),
             ("https://instance-one.example/chat", unmarkedWorkbench, "consent"),
             ("https://instance-one.example/show/demo", showPage, "consent"),
+            ("https://instance-one.example/show/demo", marked, "consent"),
+            ("https://instance-one.example/p/demo", marked, "consent"),
         ] {
             let webView = WKWebView(
                 frame: .zero,
@@ -3518,7 +3521,11 @@ final class NativeHoldCaptureTests: XCTestCase {
         }
         XCTAssertEqual(askCount, 0)
 
-        // Marked instance document: rejects parameters, rejects subframes, allows parameterless call.
+        // Marked instance document hosting an embedded Show Page iframe (as in chat /
+        // /apps/show/): rejects parameters, rejects subframes, allows parameterless call.
+        let embeddedHost = #"<!doctype html><meta name="avibe-voice-consent" content="1">"#
+            + #"<iframe id="child" srcdoc="<p>x</p>"></iframe>"#
+            + #"<iframe id="show" srcdoc="<p>show</p>"></iframe>"#
         let webView = WKWebView(
             frame: .zero,
             configuration: NativeBridgeConfiguration.make(
@@ -3529,7 +3536,7 @@ final class NativeHoldCaptureTests: XCTestCase {
         )
         let loader = FixtureDocumentLoadProbe()
         webView.navigationDelegate = loader
-        try await loader.loadHTML(marked, baseURL: URL(string: "https://instance-one.example/chat")!, in: webView)
+        try await loader.loadHTML(embeddedHost, baseURL: URL(string: "https://instance-one.example/chat/ses_1")!, in: webView)
         let outcomes = try await webView.callAsyncJavaScript(
             """
             const call = (params) => window.avibeNative.call("voice.requestPermission", params).then(
@@ -3581,7 +3588,7 @@ final class NativeHoldCaptureTests: XCTestCase {
         let gatedRequester = NativeVoicePermissionRequester(
             currentState: stateBox,
             isActive: { active },
-            isCovered: { false },
+            isCovered: { appLock.isCovered },
             askSystem: { completion in
                 askCount += 1
                 completion(true)

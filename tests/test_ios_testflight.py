@@ -570,6 +570,34 @@ def test_the_app_manifest_declares_uploaded_health_data_exactly(tmp_path: Path):
         testflight.check_health_privacy_declaration(app)
 
 
+def test_the_app_privacy_manifest_matches_apple_collected_data_declarations():
+    # Matches the published App Store Connect App Privacy answers (2026-12-30):
+    # nine collected types, each linked, non-tracking, App Functionality only
+    # (no Name, no diagnostics).
+    repo = Path(__file__).resolve().parents[1]
+    manifest = plistlib.loads((repo / "ios/Avibe/Resources/PrivacyInfo.xcprivacy").read_bytes())
+    collected = manifest["NSPrivacyCollectedDataTypes"]
+    expected_types = [
+        "NSPrivacyCollectedDataTypeEmailAddress",
+        "NSPrivacyCollectedDataTypeUserID",
+        "NSPrivacyCollectedDataTypeDeviceID",
+        "NSPrivacyCollectedDataTypeAudioData",
+        "NSPrivacyCollectedDataTypeHealth",
+        "NSPrivacyCollectedDataTypeFitness",
+        "NSPrivacyCollectedDataTypeEmailsOrTextMessages",
+        "NSPrivacyCollectedDataTypeOtherUserContent",
+        "NSPrivacyCollectedDataTypeOtherUsageData",
+    ]
+    declared_types = [entry["NSPrivacyCollectedDataType"] for entry in collected]
+    assert sorted(declared_types) == sorted(expected_types)
+    for entry in collected:
+        assert entry["NSPrivacyCollectedDataTypeLinked"] is True
+        assert entry["NSPrivacyCollectedDataTypeTracking"] is False
+        assert entry["NSPrivacyCollectedDataTypePurposes"] == [
+            "NSPrivacyCollectedDataTypePurposeAppFunctionality"
+        ]
+
+
 DEFAULT_NOTIFICATION_STRINGS = {
     "en.lproj": {
         "AVIBE_PUSH_FALLBACK": "New Avibe notification",
