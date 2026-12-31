@@ -531,6 +531,12 @@ async def emit_backend_failure(
     )
 
     backend_name = str(backend or "backend").strip() or "backend"
+    if backend_name == "codex" and getattr(controller, "shutdown_requested", False) is True:
+        # The gateway and native transport are shutting down. Neither can settle
+        # an already accepted Turn on the strength of a teardown error.
+        owns_cut = getattr(getattr(controller, "session_turns", None), "preserve_codex_cut", None)
+        if callable(owns_cut) and owns_cut((getattr(context, "platform_specific", None) or {}).get("turn_token")) is True:
+            return False
     folder_timeout = isinstance(cause, FolderTimeout)
     folder_spec = (getattr(context, "platform_specific", None) or {}) if folder_timeout else {}
     primary_platform = getattr(controller, "primary_platform", None) if folder_timeout else None
@@ -554,7 +560,11 @@ async def emit_backend_failure(
         visible = i18n_t("turn.interrupted.serviceRestart", _controller_language(controller))
     hub_failure = None if folder_timeout or reopening else _model_hub_failure(controller, context, request, backend_name)
     terminal = _terminal_output(request, output)
-    if prewrite_failure_evidence(context).get("unsent"):
+    if reopening:
+        # A failed reopen did not reject the original input. It was already accepted.
+        terminal = replace(terminal, metadata={k: v for k, v in terminal.metadata.items()
+                                               if k not in ("input_unsent", "failure_next_step")})
+    elif prewrite_failure_evidence(context).get("unsent"):
         # The message goes back as not sent and is sent again from there. A Retry would find nothing to take.
         terminal = replace(terminal, metadata={**terminal.metadata, "input_unsent": True})
     if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"

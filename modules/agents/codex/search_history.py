@@ -116,24 +116,26 @@ def thread_history_path(thread_id: str) -> Path | None:
         return None
 
 
-def _rollout_tail(thread_id: str):
+def _rollout_tail(thread_id: str, *, require_newline: bool = False):
     """Read a bounded tail off-loop, after verifying the indexed file's owner."""
     path = thread_history_path(thread_id)
     if not path:
         return
     with path.open("rb") as stream:
         meta = json.loads(stream.readline(4 << 20))
-        if meta.get("type") != "session_meta" or meta["payload"]["id"] != thread_id:
+        if not isinstance(meta, dict) or meta.get("type") != "session_meta" or meta["payload"]["id"] != thread_id:
             return
         offset = max(0, stream.seek(0, 2) - (4 << 20))
         stream.seek(offset)
         if offset:
             stream.readline(4 << 20)
         tail = stream.read(4 << 20)
-        if stream.read(1) or not tail.endswith(b"\n"):
+        if stream.read(1) or (require_newline and not tail.endswith(b"\n")):
             return
         for line in tail.splitlines():
             row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
+                raise ValueError("invalid rollout row")
             yield row["type"], row["payload"]
 
 
@@ -160,10 +162,14 @@ def completed_answer(thread_id: str, turn_id: str) -> str | None:
 def _step_name(item) -> str:
     """No shell fragments, URLs, option values or paths in the Harness line."""
     name = item["name"]
+    if not isinstance(name, str) or not name:
+        raise ValueError("missing tool name")
     if name != "exec_command":
         return name if re.fullmatch(r"[a-zA-Z_][\w.-]{0,63}", name) else "tool"
     raw = json.loads(item["arguments"])["cmd"]
-    if not isinstance(raw, str) or len(raw) > 4096:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("invalid command")
+    if len(raw) > 4096:
         return name
     try:
         lexer = shlex.shlex(raw, posix=True, punctuation_chars=";&|")
@@ -194,7 +200,7 @@ def interrupted_steps(thread_id: str, turn_id: str) -> tuple[str, ...] | None:
     calls = {}
     paired = set()
     try:
-        for kind, item in _rollout_tail(thread_id):
+        for kind, item in _rollout_tail(thread_id, require_newline=True):
             event = item.get("type")
             if kind == "event_msg" and event in ("task_started", "turn_started"):
                 if started:
@@ -214,6 +220,8 @@ def interrupted_steps(thread_id: str, turn_id: str) -> tuple[str, ...] | None:
             if kind != "response_item":
                 continue
             if event == "message" and item.get("role") == "user":
+                if not isinstance(item.get("content"), list):
+                    return None
                 text = "".join(part.get("text", "") for part in item["content"]).strip()
                 if text.startswith("<turn_aborted>"):
                     continue
@@ -241,14 +249,16 @@ def interrupted_steps(thread_id: str, turn_id: str) -> tuple[str, ...] | None:
                 paired.add(key)
                 # Program output is not a Codex interruption receipt.
                 header = result.partition("Output:")[0]
-                if re.search(r"(?m)^Process exited with code -?\d+\b", header) or header.strip() == "aborted before dispatch":
+                command = calls[key][1:] == ("exec_command", "function_call")
+                if command and (re.search(r"(?m)^Process exited with code -?\d+\b", header)
+                                or header.strip() == "aborted before dispatch"):
                     del calls[key]
                 elif re.search(r"(?m)^Process running with session ID\b", header):
                     return None
                 elif not re.search(r"(?im)^(?:aborted|interrupted|cancelled|canceled)\b", header):
-                    if calls[key][1] == "exec_command":
-                        return None
-                    del calls[key]
+                    # Other tools have their own result formats. Pairing alone
+                    # doesn't prove they finished before the interruption.
+                    return None
         return tuple(call[0] for call in calls.values()) if received and aborted and not assistant_tail else None
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return None

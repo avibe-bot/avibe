@@ -77,8 +77,12 @@ continuation. Explicit next-Turn inputs retain their place. Leave the existing
 notice and free the queue if the original conversation cannot be reopened.
 
 Rotate only the runtime generation. Use the existing durable dispatch claim
-and recheck the original Agent, thread, model, folder and cancellation at the
-native write. Do not replay an uncertain write. Keep the accepted Deliveries,
+and recheck the original Agent, thread, model, folder, channel, source and
+cancellation at the native write. Require a matching provider on read and
+resume. An automatic reopen cannot fork, unarchive or rewrite the Session's
+binding. A shutdown error or silent stream release must leave an accepted
+Turn open for startup, not fail its Runs or drain queued work.
+Do not replay an uncertain write. Keep the accepted Deliveries,
 Run, letters and original speech marks, including anything already told. Bound
 reopening, not execution. Count consecutive cuts as for Vibey. Older records
 without a route stay on the interruption path; no new scheduler or migration.
@@ -96,8 +100,8 @@ managed restart and controller loss.
    refusal. The accepted Turn stays in place, subject to the same restart limit
    as [Vibey](vibey-restart-auto-resume.md). No prompt for a final, a live owner,
    an uncertain identity, a Stop, a replacement or a cancellation.
-2. Reconcile accepted but unanswered inputs; one immediate new user input can
-   carry the interruption facts. Preserve explicit next-Turn ordering. Verify
+2. Reconcile accepted but unanswered inputs. An immediate new human input
+   supersedes continuation. Preserve explicit next-Turn ordering. Verify
    completed work and external effects separately from answer delivery.
 3. Cover Codex continuation, then Antigravity, Claude Code and OpenCode, retaining
    OpenCode's poll-first recovery. Verify a refused or hung reopen and interruption

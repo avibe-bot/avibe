@@ -70,18 +70,31 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
         from vibe.i18n import t
 
+        from core.backend_failure import output_with_next_step
+        from core.native_dispatch_phase import mark_prewrite_input_retired
+
         for started in (False, True):
             request = _request()
             request.context.platform_specific["native_restart"] = {"attempt": "cut"}
+            # The ordinary prewrite error offers actions for an unwritten input;
+            # neither applies to a message accepted before this process started.
+            if not started:
+                mark_prewrite_input_retired(request.context, "cannot_resume", unsent=True)
             emit = AsyncMock()
             controller = SimpleNamespace(config=SimpleNamespace(language="zh"), emit_agent_message=emit,
                                          agent_service=SimpleNamespace(runtime_turn_started=lambda _: started))
-            await emit_backend_failure(controller, request.context, "codex", "internal refusal", request=request)
+            await emit_backend_failure(
+                controller, request.context, "codex", "internal refusal", request=request,
+                output=None if started else output_with_next_step(request, "continue_on_vibey"),
+            )
             shown = emit.await_args_list[0].args[2]
             if started:
                 self.assertIn("internal refusal", shown)
             else:
                 self.assertEqual(shown, t("turn.interrupted.serviceRestart", "zh"))
+                for call in emit.await_args_list:
+                    self.assertNotIn("input_unsent", call.kwargs["output"].metadata)
+                    self.assertNotIn("failure_next_step", call.kwargs["output"].metadata)
                 self.assertEqual(emit.await_args_list[-1].kwargs["terminal_error"], t("harness.run.interrupted.restarted", "zh"))
 
     async def test_turn_without_current_runs_preserves_primary_delivery_for_late_runs(

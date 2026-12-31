@@ -566,6 +566,7 @@ class MessageHandler(BaseHandler):
             if durable_delivery_owned:
                 self._restore_reaction_target(context, delivery_context)
 
+            resume = platform_payload.get("native_restart")
             if restored_route is not None:
                 base_session_id = str(
                     restored_route.get("base_session_id") or base_session_id
@@ -583,7 +584,7 @@ class MessageHandler(BaseHandler):
                     spec = dict(context.platform_specific or {})
                     spec["routing_subagent"] = subagent_name
                     context.platform_specific = spec
-            elif agent_name in NATIVE_CLI_BACKENDS:
+            elif not resume and agent_name in NATIVE_CLI_BACKENDS:
                 from modules.agents.subagent_router import (
                     load_antigravity_subagent,
                     load_claude_subagent,
@@ -659,7 +660,7 @@ class MessageHandler(BaseHandler):
                         subagent_message = parsed.message
 
             namespaced_subagent_backend = _uses_namespaced_subagent_session(agent_name)
-            if restored_route is None:
+            if restored_route is None and not resume:
                 if subagent_name and subagent_message:
                     message = subagent_message
                     if namespaced_subagent_backend:
@@ -823,21 +824,31 @@ class MessageHandler(BaseHandler):
             # strips a matched ``name:`` prefix off ``message``, and the echo must show
             # the prompt as it was stored (which is what the Workbench row shows too),
             # including the prefix that names the requested subagent.
-            if source != self.TURN_SOURCE_HUMAN and not (context.platform_specific or {}).get("native_restart"):
+            if source != self.TURN_SOURCE_HUMAN and not resume:
                 self._stage_harness_prompt_echo(context, control_message)
 
-            user_message = self._get_user_message(context, message)
-            # Bot IM audio was transcribed before admission, inside the sender's quote.
-            audio_transcripts = [] if payload.get("im_origin") else await self._transcribe_audio_attachments(
-                context, processed_files or []
-            )
-            if audio_transcripts:
-                message = append_audio_transcripts_to_message(message, audio_transcripts)
-                user_message = append_audio_transcripts_to_message(user_message, audio_transcripts)
-                await self._echo_audio_transcripts_if_enabled(context, audio_transcripts)
+            if resume:
+                if (not vibe_agent or vibe_agent.id != resume["agent_id"] or agent_name != resume["backend"]
+                        or subagent_name or working_path != resume["cwd"]):
+                    raise RuntimeError("original native Turn route unavailable")
+                effective_model = inherited_model = resume.get("selection") or resume["model"]
+                effective_reasoning_effort = inherited_reasoning_effort = resume.get("reasoning_effort")
+                explicit_overrides = {"model", "reasoning_effort"}
+                input_metadata = None
+                user_message = message
+            else:
+                user_message = self._get_user_message(context, message)
+                # Bot IM audio was transcribed before admission, inside the sender's quote.
+                audio_transcripts = [] if payload.get("im_origin") else await self._transcribe_audio_attachments(
+                    context, processed_files or []
+                )
+                if audio_transcripts:
+                    message = append_audio_transcripts_to_message(message, audio_transcripts)
+                    user_message = append_audio_transcripts_to_message(user_message, audio_transcripts)
+                    await self._echo_audio_transcripts_if_enabled(context, audio_transcripts)
 
-            message = self._append_attachment_errors(message, attachment_errors)
-            input_metadata = await self.prepare_input_metadata(context, human=is_human)
+                message = self._append_attachment_errors(message, attachment_errors)
+                input_metadata = await self.prepare_input_metadata(context, human=is_human)
 
             if vibe_agent:
                 spec = dict(context.platform_specific or {})
@@ -850,16 +861,6 @@ class MessageHandler(BaseHandler):
 
             system_prompt = vibe_agent.system_prompt if vibe_agent else None
             spec = context.platform_specific or {}
-            resume = spec.get("native_restart")
-            if resume:
-                if (not vibe_agent or vibe_agent.id != resume["agent_id"] or agent_name != resume["backend"]
-                        or subagent_name or working_path != resume["cwd"]):
-                    raise RuntimeError("original native Turn route unavailable")
-                effective_model = inherited_model = resume.get("selection") or resume["model"]
-                effective_reasoning_effort = inherited_reasoning_effort = resume.get("reasoning_effort")
-                explicit_overrides = {"model", "reasoning_effort"}
-                input_metadata = None
-                user_message = message
             recorded = spec.get("vibey_execution") if spec.get("vibey_resume") is True else None
             if isinstance(recorded, dict):
                 # A Turn rerun after a restart runs with the request it was accepted with, as

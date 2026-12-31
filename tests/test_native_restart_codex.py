@@ -58,7 +58,7 @@ def _cut(monkeypatch, tmp_path, original, *, steps=(), ending="turn_aborted"):
             runtime_key=None,
             runtime_turn_id=None,
             native_turn_id=native_id,
-            execution=dict(model="test-model", agent_id=agent_id, cwd=str(tmp_path), thread_id="thread"),
+            execution=dict(model="test-model", agent_id=agent_id, cwd=str(tmp_path), thread_id="thread", channel="direct"),
         )
     return path, native_id
 
@@ -92,6 +92,12 @@ def _cut(monkeypatch, tmp_path, original, *, steps=(), ending="turn_aborted"):
         "synthetic",
         "untrusted",
         "partial",
+        "custom_error",
+        "custom_json",
+        "custom_exit",
+        "bad_payload",
+        "bad_content",
+        "bad_arguments",
     ],
 )
 def test_interruption_needs_exact_native_evidence(isolated_state, tmp_path, monkeypatch, case):
@@ -114,6 +120,10 @@ def test_interruption_needs_exact_native_evidence(isolated_state, tmp_path, monk
         "synthetic": [("python3 sink.py send", "aborted")],
         "mismatched_type": [("python3 sink.py send", aborted)],
         "partial": [("python3 sink.py send", "Wall time:")],
+        "custom_error": [("tool", "Error: interrupted")],
+        "custom_json": [("tool", '{"error":"aborted"}')],
+        "custom_exit": [("tool", "Process exited with code 0")],
+        "bad_arguments": [("python3", aborted)],
     }.get(case, [])
     path, native = _cut(
         monkeypatch, tmp_path, cut, steps=steps, ending={"no_end": None, "error": "error"}.get(case, "turn_aborted")
@@ -146,6 +156,17 @@ def test_interruption_needs_exact_native_evidence(isolated_state, tmp_path, monk
     if case == "second_input":
         rows = path.read_bytes().splitlines(keepends=True)
         path.write_bytes(b"".join(rows[:-1] + rows[-2:]))
+    if case.startswith("custom_"):
+        path.write_text(path.read_text().replace("exec_command", "apply_patch").replace("function_call", "custom_tool_call"))
+    if case.startswith("bad_"):
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        if case == "bad_arguments":
+            rows[4]["payload"]["arguments"] = "{}"
+        elif case == "bad_content":
+            rows[3]["payload"]["content"] = "text"
+        else:
+            rows[3]["payload"] = None
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     if case == "mismatched_type":
         path.write_text(path.read_text().replace('"function_call_output"', '"custom_tool_call_output"'))
     if case == "unterminated":
@@ -266,7 +287,7 @@ def test_restart_runs_the_original_turn_without_its_initial_prompt(isolated_stat
     assert not _notices(cut.engine, cut.session_id)
 
 
-@pytest.mark.parametrize("loss", ["agent", "thread", "input", "stop", "twice", "unknown"])
+@pytest.mark.parametrize("loss", ["agent", "thread", "folder", "disabled", "archived", "backend", "input", "stop", "twice", "unknown"])
 def test_native_write_fence_checks_changes_during_reopen(isolated_state, tmp_path, monkeypatch, loss):
     """The first admission cannot see an input or a rebind while the CLI is opening."""
     from sqlalchemy import update
@@ -277,10 +298,17 @@ def test_native_write_fence_checks_changes_during_reopen(isolated_state, tmp_pat
     _cut(monkeypatch, tmp_path, cut)
     _restart(cut)
     assert len(cut.starts) == 1
-    if loss in ("agent", "thread"):
-        column = "native_session_id" if loss == "thread" else "agent_id"
+    if loss in ("agent", "thread", "folder"):
+        column = {"agent": "agent_id", "thread": "native_session_id", "folder": "workdir"}[loss]
         with cut.engine.begin() as conn:
             conn.execute(update(agent_sessions).where(agent_sessions.c.id == cut.session_id).values({column: "different"}))
+    elif loss in ("disabled", "archived", "backend"):
+        from storage.models import agents
+
+        values = {"disabled": {"enabled": 0}, "archived": {"archived_at": "2026-12-30T00:00:00Z"}, "backend": {"backend": "claude"}}
+        agent_id = cut.contexts[0].platform_specific["native_restart"]["agent_id"]
+        with cut.engine.begin() as conn:
+            assert conn.execute(update(agents).where(agents.c.id == agent_id).values(**values[loss])).rowcount == 1
     elif loss == "input":
         _immediate(cut)
     elif loss == "stop":
@@ -338,7 +366,7 @@ def test_original_speech_receipts_survive_reopen(isolated_state, tmp_path, monke
     assert not _notices(cut.engine, sid)
 
 
-@pytest.mark.parametrize("case", ["continued", "cancel", "stop", "third", "after_response"])
+@pytest.mark.parametrize("case", ["continued", "failed", "interrupted", "cancel", "stop", "third", "after_response"])
 def test_reopen_owns_the_original_run_and_its_stops(isolated_state, tmp_path, monkeypatch, case):
     """A held final never exercises generation rotation, stop ownership or the restart loop bound."""
     from core.agent_output import TurnEnd, emit_output
@@ -358,7 +386,7 @@ def test_reopen_owns_the_original_run_and_its_stops(isolated_state, tmp_path, mo
     manager.controller.scheduled_task_service = _drain_service(tmp_path, manager.controller, runs.sqlite_backend, runs)
     run = runs.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend="codex")
     assert runs.claim(run.id)
-    _cut(monkeypatch, tmp_path, cut)
+    _, native_id = _cut(monkeypatch, tmp_path, cut)
     with cut.engine.begin() as conn:
         first = store.delivery_for_turn(conn, tid)
         assert attach_agent_run_delivery_in_connection(conn, run.id, session_id=sid, delivery_id=first["id"])
@@ -378,7 +406,50 @@ def test_reopen_owns_the_original_run_and_its_stops(isolated_state, tmp_path, mo
     if case == "stop":
         _request_stop(cut.engine, sid, tid)
 
+    async def teardown():
+        # The service flush alone misses two competing writers: Codex's failed
+        # notification and the runner's silent release when its pipe closes.
+        from unittest.mock import AsyncMock
+        from core.run_settlement import SETTLED_BY_NO_TERMINAL_RESULT
+        from core.services.dispatch import TurnDispatchOutcome
+        from modules.agents.codex.event_handler import CodexEventHandler
+        from modules.agents.codex.turn_state import CodexTurnRegistry
+
+        controller = manager.controller
+        registry = CodexTurnRegistry()
+        handler = CodexEventHandler(SimpleNamespace(
+            controller=controller, _turn_registry=registry, consume_user_stop_intent=lambda _: False,
+            _remove_ack_reaction=AsyncMock(),
+        ))
+        context = cut.context(sid)
+        context.platform_specific["accepted_agent_run_ids"] = [run.id]
+        request = SimpleNamespace(context=context, base_session_id=sid)
+        registry.register_turn(native_id, request).terminal_error = "transport closed"
+
+        async def dispatch(controller, context, text, **kwargs):
+            controller.shutdown_requested = True
+            if case == "interrupted":
+                await manager.release_for_service_shutdown()
+            await handler._on_turn_completed({"turn": {"id": native_id, "status": case}}, request)
+            return TurnDispatchOutcome(error=None, settled_by=SETTLED_BY_NO_TERMINAL_RESULT, backend_dispatch_attempted=True)
+
+        with monkeypatch.context() as patch:
+            patch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+            flush = AsyncMock()
+            patch.setattr(manager, "_resume_post_terminal", flush)
+            await type(manager)._run(manager, sid, context, "work", logical_turn_id=tid, durable_preallocated=True)
+            await asyncio.wait_for(manager.in_flight[sid].task, 2)
+            assert controller.runtime_release_calls == 1
+            flush.assert_not_awaited()
+        assert not _notices(cut.engine, sid)
+        assert runs.get_run(run.id)["status"] == "running"
+        with cut.engine.connect() as conn:
+            assert store.get_turn(conn, tid)["state"] == "active"
+        manager._shutting_down = controller.shutdown_requested = False
+
     async def restart():
+        if case in {"failed", "interrupted"}:
+            await teardown()
         if case == "after_response":
             from core.agent_output import Reply
             context = cut.context(sid)
@@ -395,7 +466,7 @@ def test_reopen_owns_the_original_run_and_its_stops(isolated_state, tmp_path, mo
             manager._shutting_down = False
         manager._active_identity = lambda *_: None
         await manager.recover_durable_delivery_state(service_restart=True)
-        if case in {"continued", "after_response"}:
+        if case in {"continued", "failed", "interrupted", "after_response"}:
             assert len(cut.starts) == 1 and cut.starts[0][1].startswith("[Harness: Avibe stopped and cut this work off")
             context = cut.contexts[0]
             await manager.fence_native_restart(context)
@@ -423,7 +494,7 @@ def test_reopen_owns_the_original_run_and_its_stops(isolated_state, tmp_path, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("attempt", ["resume", "changed", "ordinary"])
+@pytest.mark.parametrize("attempt", ["resume", "changed", "folder", "agent", "channel", "source", "ordinary"])
 async def test_codex_transport_only_retries_ordinary_inputs(isolated_state, tmp_path, attempt):
     """Ordinary collaboration-mode fallback has a second turn/start; never use that for a cut."""
     from unittest.mock import AsyncMock, Mock
@@ -448,7 +519,13 @@ async def test_codex_transport_only_retries_ordinary_inputs(isolated_state, tmp_
     agent._thread_prompt_strategies = {"session": ("thread", "collaboration")}
     spec = {"turn_token": "original"}
     if attempt != "ordinary":
-        spec["native_restart"] = dict(thread_id="thread", model="original", reasoning_effort=None)
+        spec["native_restart"] = dict(
+            thread_id="thread", model="original", reasoning_effort=None,
+            agent_id="other" if attempt == "agent" else "worker",
+            cwd="elsewhere" if attempt == "folder" else str(tmp_path),
+            channel="hub" if attempt == "channel" else "direct",
+            source_id="other" if attempt == "source" else None,
+        )
     request = SimpleNamespace(
         session_key="channel",
         base_session_id="session",
@@ -478,10 +555,12 @@ async def test_codex_transport_only_retries_ordinary_inputs(isolated_state, tmp_
         assert transport.send_request.await_count == 2
         route = request.context.platform_specific["run_route"]
         assert route["thread_id"] == "thread" and route["agent_id"] == "worker"
+        assert route["channel"] == "direct"
         fence.assert_not_called()
-    elif attempt == "changed":
+    elif attempt != "resume":
         with pytest.raises(CodexResumeUnavailableError):
-            await agent._start_turn(transport, request, "other-thread")
+            await agent._start_turn(transport, request, "other-thread" if attempt == "changed" else "thread")
+        fence.assert_not_called()
         transport.send_request.assert_not_called()
     else:
         with pytest.raises(RuntimeError, match="unknown field"):
@@ -491,7 +570,54 @@ async def test_codex_transport_only_retries_ordinary_inputs(isolated_state, tmp_
         assert transport.send_request.await_args.args[1]["input"] == [{"type": "text", "text": request.message}]
 
 
-@pytest.mark.parametrize("mode", ["stop", "refusal", "hang", "normal"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["same", "config", "read", "missing", "provider", "thread", "response", "cwd"])
+async def test_restart_requires_verified_provider_and_thread(isolated_state, tmp_path, case):
+    """Ordinary resume may tolerate missing provider evidence or move a thread. Automatic input cannot."""
+    from unittest.mock import AsyncMock, Mock
+    from modules.agents.codex.agent import CodexAgent, CodexResumeUnavailableError
+    from tests.test_codex_agent import init_generation_state
+
+    agent = init_generation_state(object.__new__(CodexAgent))
+    agent.controller = SimpleNamespace(config=SimpleNamespace(platform="avibe"))
+    agent.codex_config = SimpleNamespace(default_model=None)
+    agent._session_mgr = SimpleNamespace(set_thread_id=Mock())
+    agent.bind_agent_session_id = Mock()
+    agent._inject_caller_env_config = Mock(return_value=("", False))
+    agent._caller_env_for_request = Mock(return_value={})
+    agent.sessions = SimpleNamespace(get_agent_session_id=Mock(return_value="thread"), ensure_agent_session_id=Mock(return_value="session"))
+    request = SimpleNamespace(
+        working_path=str(tmp_path), base_session_id="session", session_key="project", subagent_name=None,
+        context=SimpleNamespace(platform="avibe", user_id="u", channel_id="c", thread_id=None,
+                                platform_specific={"native_restart": {"thread_id": "thread", "cwd": str(tmp_path)}}),
+    )
+    thread = dict(id="other" if case == "thread" else "thread", modelProvider="custom")
+    if case == "missing":
+        del thread["modelProvider"]
+    response = dict(id="thread", modelProvider="other" if case == "response" else "custom",
+                    cwd="elsewhere" if case == "cwd" else str(tmp_path))
+    send = AsyncMock(side_effect=[
+        ValueError() if case == "config" else {"config": {"model_provider": "other" if case == "provider" else "custom"}},
+        ValueError() if case == "read" else {"thread": thread},
+        {"thread": response},
+    ])
+    transport = SimpleNamespace(send_request=send)
+    if case == "same":
+        assert await agent._start_or_resume_thread(transport, request) == "thread"
+    else:
+        with pytest.raises(CodexResumeUnavailableError):
+            await agent._start_or_resume_thread(transport, request)
+        agent._session_mgr.set_thread_id.assert_not_called()
+    methods = ["config/read"]
+    if case != "config":
+        methods.append("thread/read")
+    if case in ("same", "response", "cwd"):
+        methods.append("thread/resume")
+    assert [call.args[0] for call in send.await_args_list] == methods
+    agent.bind_agent_session_id.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["stop", "held", "refusal", "hang", "normal"])
 def test_stop_or_failed_reopen_releases_fifo(isolated_state, tmp_path, monkeypatch, mode):
     """The real runner must keep Stop addressable during reopen, not defer FIFO forever."""
     from core.controller import Controller
@@ -536,16 +662,27 @@ def test_stop_or_failed_reopen_releases_fifo(isolated_state, tmp_path, monkeypat
     monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
 
     async def run():
+        if mode == "held":
+            manager.hold_startup_dispatches()
         await manager.recover_durable_delivery_state(service_restart=True)
-        await asyncio.wait_for(opening.wait(), 1)
+        if mode == "held":
+            from core.native_dispatch_phase import backend_dispatch_attempted
+
+            assert backend_dispatch_attempted(manager.in_flight[sid].context) is False
+            manager._run = capture
+        else:
+            await asyncio.wait_for(opening.wait(), 1)
         task = manager.in_flight[sid].task
-        if mode == "stop":
-            stopped = await asyncio.wait_for(manager.cancel(sid), 1)
+        if mode in ("stop", "held"):
+            stopped = await asyncio.wait_for(manager.cancel(sid, person_stop=True), 1)
             assert stopped["ok"], stopped
+        if mode == "held":
+            manager.release_startup_dispatches()
+            assert not opening.is_set()
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
         with cut.engine.connect() as conn:
             row = message_deliveries.get_turn(conn, tid)
-        assert row["terminal_outcome"] == {"stop": "canceled", "normal": "completed"}.get(mode, "failed")
+        assert row["terminal_outcome"] == {"stop": "canceled", "held": "canceled", "normal": "completed"}.get(mode, "failed")
         assert cut.starts == [(sid, "next")]
 
     asyncio.run(run())

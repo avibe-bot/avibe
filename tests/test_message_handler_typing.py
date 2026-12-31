@@ -743,6 +743,30 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.message, "reviewer: inspect the change")
         self.assertIsNone(request.subagent_name)
 
+    async def test_native_reopen_uses_no_new_subagent_or_human_metadata(self):
+        """MESSAGE-DELIVERY-328: unlike a human input, a cut fact must not be rerouted or attributed anew."""
+        controller = _StubController(platform="slack", ack_mode="reaction", typing_result=True)
+        controller.settings_manager.routing = types.SimpleNamespace(codex_agent="new-default")
+        handler = MessageHandler(controller)
+        handler.set_session_handler(_StubSessionHandler())
+        handler.prepare_input_metadata = AsyncMock()
+        context = MessageContext(
+            user_id="U1", channel_id="C1", message_id="m1", platform="slack",
+            platform_specific={
+                "delivery_ids": ["accepted"],
+                "native_restart": {"backend": "codex", "agent_id": "agent-default", "model": "original",
+                                   "reasoning_effort": "medium", "cwd": "/tmp"},
+            },
+        )
+        with patch("modules.agents.subagent_router.parse_subagent_prefix") as parse:
+            await handler.handle_user_message(context, "[Harness: cut]")
+        parse.assert_not_called()
+        handler.prepare_input_metadata.assert_not_awaited()
+        backend, request = controller.agent_service.requests[0]
+        self.assertEqual((backend, request.base_session_id, request.subagent_name), ("codex", "base-session", None))
+        self.assertEqual((request.message, request.user_message), ("[Harness: cut]", "[Harness: cut]"))
+        self.assertEqual((request.vibe_agent_model, request.vibe_agent_reasoning_effort), ("original", "medium"))
+
     async def test_a_restart_rerun_runs_with_the_request_its_turn_was_accepted_with(self):
         """MESSAGE-DELIVERY-327: the rerun's request carries the model, effort, and instructions its
         native start recorded, before the shared model validation, so an Agent edited (or its

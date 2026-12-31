@@ -1124,6 +1124,7 @@ class SessionTurnManager:
         self._owner_observers: dict[str, asyncio.Task] = {}
         self._owner_notices: set[asyncio.Task] = set()
         self._owner_wait_announced: set[str] = set()
+        self._restart_ready_at: datetime | None = None
         self._restart_resume_policy: Any = None
         # The live turn sink per TURN SINK KEY. Each is
         # ``{on_chunk, done_event, turn_token}`` — the turn's stream callback +
@@ -8213,8 +8214,11 @@ class SessionTurnManager:
         known, agent = self._turn_vibe_agent(session_id, turn_id, execution, turn["backend"])
         restart_input = ""
         if native_steps is not None:
+            from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
             from core.restart_resume import restart_line
 
+            # Stop is already authoritative while the projected runner waits for admission.
+            set_dispatch_phase(resolved, DISPATCH_PHASE_PREWRITE, evidence={})
             if not receipt or not receipt.get("interrupted_turn"):
                 return False
             resolved.platform_specific.pop("vibey_resume")
@@ -8222,7 +8226,7 @@ class SessionTurnManager:
             resolved.platform_specific["native_restart"] = {
                 **execution, "backend": turn["backend"], "receipt": receipt, "epoch": restart_epoch,
             }
-            restart_input = restart_line(native_steps, self._restart_ready_at)
+            restart_input = restart_line(native_steps, self._restart_ready_at or datetime.now().astimezone())
         if known is not None and agent is None:
             # No other Agent continues this work.
             return False
@@ -13857,6 +13861,23 @@ class SessionTurnManager:
             for d in delivery_store.deliveries_for_turn(conn, turn_id)
         )
 
+    def preserve_codex_cut(self, turn_id: str | None) -> bool:
+        """Only an accepted Codex generation can pass from shutdown to startup.
+
+        The native transport can close before or after the service flush. Keep
+        both releases from settling a lost stream, but never hide a real Stop.
+        """
+        from core.restart_resume import stop_requested
+
+        if not turn_id or turn_id in self._early_stops:
+            return False
+        with self._sqlite_engine().connect() as conn:
+            turn = delivery_store.get_turn(conn, turn_id)
+            return bool(turn and turn["backend"] == "codex" and turn["state"] == "active"
+                        and turn["start_receipt_outcome"] == "accepted"
+                        and delivery_store.recorded_execution(turn).get("thread_id")
+                        and not stop_requested(conn, turn))
+
     def _native_final(self, turn_id: str, *, shutdown: bool = False) -> tuple[str, str, str] | None:
         """Off-loop read. The native Turn id alone does not identify its conversation."""
         with self._sqlite_engine().connect() as conn:
@@ -14588,7 +14609,7 @@ class SessionTurnManager:
                         service_restart=service_restart,
                     )
 
-            if service_restart and not hasattr(self, "_restart_ready_at"):
+            if service_restart and self._restart_ready_at is None:
                 self._restart_ready_at = datetime.now().astimezone()
             for target_session, turn_id, attempt_id, backend, is_outage_trial in lost_active_turns:
                 try:
@@ -15555,6 +15576,15 @@ class SessionTurnManager:
                     terminal_commit = (context.platform_specific or {}).pop(
                         TERMINAL_COMMIT_KEY, None
                     )
+                    preserve_cut = bool(
+                        (self._shutting_down or getattr(self.controller, "shutdown_requested", False) is True)
+                        and durable_turn_registered and terminal_commit is None
+                        and settled_by in (SETTLED_BY_NO_TERMINAL_RESULT, SETTLED_BY_RESTARTED)
+                        and not cancel_defers_queue_resume and self.preserve_codex_cut(logical_turn_id)
+                    )
+                    if preserve_cut:
+                        durable_terminal_result = {"changed": False, "defer_queue_resume": True}
+                        settled_by = SETTLED_BY_RESTARTED
                     reconciled = "changed" in durable_terminal_result
 
                     async def reconcile_release() -> dict[str, Any]:
@@ -15608,7 +15638,7 @@ class SessionTurnManager:
                     released_projection = turn is not None and self.in_flight.get(session_id) is turn
                     if released_projection:
                         self.in_flight.pop(session_id, None)
-                    if released_projection:
+                    if released_projection and not preserve_cut:
                         # After the terminal write, so its session.status precedes
                         # turn.end as it does when the emit's own write lands (#2735).
                         bus.publish(
@@ -15621,7 +15651,7 @@ class SessionTurnManager:
                     # exact reconciliation; an empty fallback would overwrite that
                     # evidence with a fabricated terminal response.
                     if (
-                        definitive_prewrite_exit
+                        definitive_prewrite_exit and not preserve_cut
                         and settled_by != SETTLED_BY_STOPPED
                     ):
                         try:
@@ -15641,7 +15671,8 @@ class SessionTurnManager:
                     # this one owned is still ``running``. Placed after the failure
                     # emit above so the honest outbound terminal writes first and this
                     # guarded write degrades to a no-op.
-                    self._settle_turn_owned_agent_runs(context, settled_by)
+                    if not preserve_cut:
+                        self._settle_turn_owned_agent_runs(context, settled_by)
                     if browser_caller is not None:
                         await self._run_browser_hook(browser.finish_turn, browser_caller)
                     await self._flush_controller_session_bind(session_id)
@@ -16386,11 +16417,8 @@ class SessionTurnManager:
             )
             if not user_stopped and owner["backend"] == "vibey":
                 continue
-            if not user_stopped and owner["backend"] == "codex":
-                with self._sqlite_engine().connect() as conn:
-                    cut = delivery_store.get_turn(conn, turn_id)
-                if cut and cut["state"] == "active" and delivery_store.recorded_execution(cut).get("thread_id"):
-                    continue  # Startup owns this accepted Turn, including its Runs.
+            if not user_stopped and owner["backend"] == "codex" and self.preserve_codex_cut(turn_id):
+                continue  # Startup owns this accepted Turn, including its Runs.
             if (not user_stopped and owner["backend"] in ("codex", "claude")
                     and await asyncio.to_thread(self._native_final, turn_id, shutdown=True)):
                 continue  # Preserve the accepted Turn and its Runs for startup delivery.

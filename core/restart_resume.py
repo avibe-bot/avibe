@@ -19,7 +19,7 @@ from sqlalchemy.engine import Connection
 
 from storage import agent_transcript, message_deliveries as deliveries
 from storage.background import normalize_run_status
-from storage.models import agent_runs, agent_sessions
+from storage.models import agent_runs, agent_sessions, agents
 from storage.turn_resume_checkpoints import get_in_connection, upsert_in_connection
 
 logger = logging.getLogger(__name__)
@@ -179,11 +179,11 @@ def _initial_run_ended(conn: Connection, turn_id: str) -> bool:
 
 
 def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
-    """How recovery settles an accepted Vibey Turn a restart cut.
+    """How recovery settles an accepted Turn a restart cut.
 
     ``"unavailable"``: it keeps the restart notice (start not accepted, Stop or
     replacement requested, a Run cancelled or already ended, Session archived or
-    system, Agent off Vibey, or the loop bound reached). Decided first: a steer still
+    system, Agent or native route unavailable, or the loop bound reached). Decided first: a steer still
     unsettled then settles against the ended Turn, as before a rerun existed.
     ``"wait"``: a Turn that would rerun has a steer still unsettled (its receipt could
     not be materialized yet); it stays open and recovery retries, so the steer joins
@@ -203,7 +203,7 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
         return "unavailable"
     session = conn.execute(
         select(agent_sessions.c.status, agent_sessions.c.visibility, agent_sessions.c.agent_backend,
-               agent_sessions.c.agent_id, agent_sessions.c.native_session_id).where(
+               agent_sessions.c.agent_id, agent_sessions.c.native_session_id, agent_sessions.c.workdir).where(
             agent_sessions.c.id == turn["session_id"]
         )
     ).mappings().one_or_none()
@@ -218,9 +218,15 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
         return "unavailable"
     if backend != "vibey":
         route = deliveries.recorded_execution(turn)
-        if (not all(route.get(key) for key in ("agent_id", "model", "cwd", "thread_id"))
+        if (not all(isinstance(route.get(key), str) and route[key].strip() for key in ("agent_id", "model", "cwd", "thread_id"))
+                or route.get("channel") not in ("direct", "native_cli", "hub")
                 or session["agent_id"] != route["agent_id"]
                 or session["native_session_id"] != route["thread_id"]
+                or (session["workdir"] and session["workdir"] != route["cwd"])
+                or not conn.scalar(select(agents.c.id).where(
+                    agents.c.id == session["agent_id"], agents.c.enabled == 1,
+                    agents.c.archived_at.is_(None), agents.c.backend == backend,
+                ))
                 or deliveries.native_restart_superseded(conn, turn)):
             return "unavailable"
     dispatch = resume_dispatch(conn, turn)
