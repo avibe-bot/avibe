@@ -350,6 +350,11 @@ final class DirectIrohTransport {
     /// Used only where no kept key can be read: made at the first selection
     /// that needs it, kept in memory for this launch only.
     private var launchKey: DirectIrohLaunchKey?
+    /// The key this selection asks and dials with, chosen at its first
+    /// request and kept until the next selection: a path's admission is for
+    /// the key its connection was made with, so a renewal must name that
+    /// key, whatever the Keychain can give by then.
+    private var selectionKey: DirectIrohLaunchKey?
     private var selection: DirectIrohSelection?
     private var report: (@MainActor (DirectIrohReport) -> Void)?
     private var isInBackground: Bool
@@ -489,6 +494,7 @@ final class DirectIrohTransport {
         stopWork()
         self.selection = selection
         self.report = report
+        selectionKey = nil
         // The history speaks for one selection (one instance, one account).
         attempts.removeAll()
         counts = DirectPathCounts()
@@ -513,6 +519,7 @@ final class DirectIrohTransport {
         stopWork()
         selection = nil
         report = nil
+        selectionKey = nil
         attempts.removeAll()
         counts = DirectPathCounts()
         ignoredUpdatesAtSelection = network.ignoredUpdates
@@ -657,7 +664,9 @@ final class DirectIrohTransport {
             return
         }
         let key: DirectIrohLaunchKey
-        if let kept = keptKey?(selection) {
+        if let chosen = selectionKey {
+            key = chosen
+        } else if let kept = keptKey?(selection) {
             // The same key at every launch, so that the instance can know it.
             key = kept
         } else if let existing = launchKey {
@@ -669,6 +678,7 @@ final class DirectIrohTransport {
             fetchDidFail(DirectIrohError.noLaunchKey)
             return
         }
+        selectionKey = key
         stamp += 1
         let token = stamp
         fetchStamp = token

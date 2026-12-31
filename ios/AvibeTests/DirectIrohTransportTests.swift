@@ -2963,8 +2963,18 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.engine.secrets, [kept.secret])
         XCTAssertFalse(harness.log.all.contains("key"))
 
-        // The Keychain cannot be read (the iPhone is locked): the key of this launch, as before.
+        // A renewal names the key the connection was made with, whatever the Keychain can give by
+        // then: the admission it extends is that key's.
         readable = false
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: kept.endpointID))
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the answer is asked again") { harness.rendezvous.requests.count == 2 }
+        XCTAssertEqual(harness.rendezvous.requests.map(\.clientEndpointID), [kept.endpointID, kept.endpointID])
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+
+        // Another selection while the Keychain cannot be read (the iPhone is locked): the key of
+        // this launch, as before.
         harness.transport.deselect()
         harness.rendezvous.answer(DirectIrohFixtures.unavailable(retryAfterSeconds: 60))
         harness.select(selection)
