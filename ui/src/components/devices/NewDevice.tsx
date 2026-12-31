@@ -87,6 +87,7 @@ export function StrikePage({ device, host, state = 'ask', onStrike }: {
             <h1 className="text-xl font-semibold text-foreground">
               {t(state === 'done' || state === 'used' || state === 'expired' ? overKeys[state] : 'devices.guard.strike.gone')}
             </h1>
+            {state === 'expired' && <p className="mt-2 text-[14px] leading-relaxed text-muted">{t('devices.guard.strike.expiredLead')}</p>}
             {device && <RecordFacts device={device} className="mt-5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0" />}
             {state === 'done' && (
               <p className="mt-5 text-[13px] leading-relaxed text-foreground">

@@ -474,6 +474,7 @@ def describe_in_transaction(conn, binding, subject, sid, report, now):
     previous = conn.scalar(select(sessions.c.device_id).where(*target))
     if conn.execute(stmt).rowcount:
         device_functions.promote(conn,binding,subject,previous,key,sid)
+        known_devices.renamed(conn, sid, device_id=key, kind=values["kind"], display_name=values["display_name"])
         conn.execute(links.update().where(links.c.session_id == sid, links.c.binding == binding,
                                           links.c.subject == subject).values(device_id=key))
         return 200
@@ -555,6 +556,7 @@ def attach_push(conn, identity, subscription):
             values.update(identity_source="push", device_id=key)
         conn.execute(sessions.update().where(sessions.c.session_id == sid).values(**values))
         device_functions.promote(conn,row.binding,subject,row.device_id,key,sid)
+        known_devices.renamed(conn, sid, device_id=key)
     device_push.attest(conn, subscription, sid, row.binding, subject, key, row.email, row.login_role)
 
 

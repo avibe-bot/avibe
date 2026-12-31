@@ -364,7 +364,7 @@ async def serve(load_config):
     try:
         await asyncio.gather(_poll(lambda: _account_delay(hint), lambda: run_once(_fresh_signout_config, hint), account_event, 'Device account sign-out'),
                              _poll(_health_delay, lambda: health.run_once(load_config), health_event, 'Device Health owner proof'),
-                             _poll(notices.delay, lambda: notices.run_once(_fresh_signout_config), notice_event, 'New device notice'))
+                             _poll(notices.delay, lambda: notices.run_once(lambda: _load_proven_config(_fresh_signout_config)), notice_event, 'New device notice'))
     finally:
         _waiters = None
         notices.detach()

@@ -106,13 +106,16 @@ def _words(row, device, language):
 def run_once(load_config) -> None:
     from vibe.account_session_revoke import pairing_epoch, post_once
     from vibe.binding_admission import reset_in_progress
+    from vibe.system_secrets import remote_config_lock
 
-    if reset_in_progress():
-        return
-    config = load_config()
-    epoch = pairing_epoch(config)
     now = int(time.time())
-    job = _claim(epoch, now)
+    # What another pairing left is dropped here: the config is read and the claim written on one side of its publication.
+    with remote_config_lock():
+        if reset_in_progress():
+            return
+        config = load_config()
+        epoch = pairing_epoch(config)
+        job = _claim(epoch, now)
     if job is None:
         return
     row, device = job

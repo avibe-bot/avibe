@@ -1,9 +1,8 @@
 // The page the link in the mail about a new device opens (`StrikePage`). No sign-in: the secret behind the `#` is the
 // right to end that one device, and to nothing else. It leaves the address bar before anything is sent, so that no
 // history, log or report keeps it; a reload finds it in the tab's own history entry.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useLocation, useNavigate } from 'react-router-dom';
 
 import { apiFetch } from '@/lib/apiFetch';
 import { Button } from '../ui/button';
@@ -29,9 +28,7 @@ async function ask(path: string, token: string, unnamed: string): Promise<Answer
 
 export function NewDeviceLinkPage() {
   const { t } = useTranslation();
-  const { hash, state: kept } = useLocation();
-  const navigate = useNavigate();
-  const [token] = useState<string>(() => hash.slice(1) || (kept as { newDevice?: string } | null)?.newDevice || '');
+  const [token] = useState<string>(() => window.location.hash.slice(1) || (window.history.state as { newDevice?: string } | null)?.newDevice || '');
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [unread, setUnread] = useState(false);
   const [pressed, setPressed] = useState<'busy' | 'failed' | null>(null);
@@ -46,10 +43,11 @@ export function NewDeviceLinkPage() {
     }
   }, [token, unnamed]);
 
-  useEffect(() => {
-    if (hash) void navigate('/new-device', { replace: true, state: { newDevice: token } });
-    else void look();
-  }, [hash, look, navigate, token]);
+  // Before the effect that asks.
+  useLayoutEffect(() => {
+    if (window.location.hash) window.history.replaceState({ ...window.history.state, newDevice: token }, '', window.location.pathname);
+  }, [token]);
+  useEffect(() => { void look(); }, [look]);
 
   const strike = async () => {
     setPressed('busy');

@@ -10723,7 +10723,8 @@
         "doneIn": "It is signed out.",
         "then": "Somebody signed in with your account. Under <go>Account security</go> at avibe.bot, sign out other devices, then change how you sign in.",
         "used": "This link has been used.",
-        "expired": "This link has expired. To sign a device out, open Settings › Devices in Avibe.",
+        "expired": "This link has expired.",
+        "expiredLead": "To sign a device out, open Settings › Devices in Avibe.",
         "gone": "This device is no longer there.",
         "failed": "That did not work. Try again."
       },

@@ -11707,6 +11707,12 @@ def new_device_link():
         spent.append(known_devices.use_link(conn, binding, token, int(time.time())))
         if spent[0][0] != 'ask':
             raise PermissionError('new_device_link_spent')
+        if spent[0][1]['device_id'] != row['device_id']:
+            # The list filed it under another id since it was read: nothing is spent, the button stays.
+            raise DeviceMoved
+
+    class DeviceMoved(Exception):
+        pass
 
     # The host's own sign-out of this one device, avibe.bot's sign-in of it included; the link is spent in the same write.
     epoch, retired, selection = pairing_epoch(config), None, {}
@@ -11720,6 +11726,8 @@ def new_device_link():
             by_owner=True, prepare=spend, actor='link', retired_channel_devices=retired, **selection)
     except PermissionError:
         return _new_device_link_answer(said(*spent[0]))
+    except DeviceMoved:
+        return _new_device_link_answer({'error': 'try_again'}, 503)
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)
     return _new_device_link_answer(said('done', row))

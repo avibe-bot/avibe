@@ -11,7 +11,7 @@ from storage import known_devices
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import device_activity_events, remote_device_sessions, remote_known_devices, remote_new_device_mails
-from tests.test_instance_device_registry import ORIGIN, install, listing, login, sign_out  # noqa: F401 - install is a fixture
+from tests.test_instance_device_registry import ORIGIN, install, listing, login, report, sign_out  # noqa: F401 - install is a fixture
 from tests.test_remote_access_vibe_cloud import _session_claims
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import new_device_notices, remote_access, ui_server
@@ -174,6 +174,16 @@ def test_the_link_ends_exactly_that_device_and_only_when_pressed(install, monkey
     assert kinds().count("firstSignedIn") == 3
     assert ask(reader, "/auth/new-device/end", tokens[key]) == {"state": "gone", "device": None}
     assert listing(stranger)
+
+
+def test_the_link_ends_a_device_that_the_list_files_under_another_id_by_now(install, monkeypatch):
+    app = new_browser()
+    sign_in(monkeypatch, install, app)
+    assert report(app, "installation-1").status_code == 200  # As an app does right after its sign-in; push does the same.
+    token = owed()["token"]
+    assert ask(new_browser(), "/auth/new-device", token)["device"]["name"] == "Work device"
+    assert ask(new_browser(), "/auth/new-device/end", token)["state"] == "done"
+    assert app.get("/api/devices", base_url=ORIGIN).status_code in (401, 403) and not rows(remote_device_sessions)
 
 
 def test_a_link_says_nothing_to_whoever_guesses_and_ends_after_seven_days(install, monkeypatch):

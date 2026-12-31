@@ -1,0 +1,35 @@
+// @vitest-environment jsdom
+import { act, cleanup, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+import './i18n';
+
+vi.hoisted(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addEventListener: () => {}, removeEventListener: () => {} }));
+});
+
+const asked: string[] = [];
+beforeEach(() => {
+  asked.length = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
+    asked.push(path);
+    if (path === '/api/csrf-token') return Response.json({ csrf_token: 'c' });
+    if (path === '/auth/new-device') {
+      return Response.json({ state: 'ask', device: { name: 'Safari · iPhone', kind: 'browser', account: 'max@example.test', at: 1_798_704_000, ip: null, country: null, via: null } });
+    }
+    // What an instance answers whoever is not signed in: any of it would send this reader to the sign-in.
+    return Response.json({ error: 'remote_access_login_required' }, { status: 401 });
+  }));
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it('the page behind the link in the mail asks for nothing that needs a sign-in, in the whole app', async () => {
+  window.history.replaceState(null, '', `/new-device#${'T'.repeat(43)}`);
+  const { default: App } = await import('./App');
+  asked.length = 0;
+  await act(async () => { render(<App />); });
+  expect(await screen.findByText('Safari · iPhone', {}, { timeout: 10_000 })).toBeTruthy();
+  expect(new Set(asked)).toEqual(new Set(['/api/csrf-token', '/auth/new-device']));
+  expect(window.location.pathname + window.location.hash).toBe('/new-device');
+}, 30_000);

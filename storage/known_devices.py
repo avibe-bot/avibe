@@ -108,6 +108,11 @@ def touch(conn, session_id: str, now: int) -> None:
     conn.execute(known.update().where(known.c.session_id == session_id, known.c.last_seen < now - _TOUCH_SECONDS).values(last_seen=now))
 
 
+def renamed(conn, session_id: str, **values) -> None:
+    """The list files this session's device under another id, or by the name the app gives itself."""
+    conn.execute(known.update().where(known.c.session_id == session_id).values(**values))
+
+
 def signed_out_itself(conn, session_id: str) -> None:
     """Signed out on the device itself: the session ends, the device was here all the same."""
     conn.execute(known.update().where(known.c.session_id == session_id).values(session_id=None))
