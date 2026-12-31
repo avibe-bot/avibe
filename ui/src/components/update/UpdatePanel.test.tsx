@@ -664,7 +664,6 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     active: null,
     sealed_version: '3.3.0rc11',
     ready: null,
-    back: null,
     left: null,
     change: null,
     ...patch,
@@ -673,7 +672,6 @@ it('renders all program layer states in en and zh, and changes nothing when prog
   const view = (patch: Partial<{
     layerOffered: boolean;
     requesting: boolean;
-    action: 'update' | 'back' | null;
     error: string | null;
     waiting: boolean;
     fromVersion: string | null;
@@ -682,7 +680,6 @@ it('renders all program layer states in en and zh, and changes nothing when prog
   }> = {}) => ({
     layerOffered: false,
     requesting: false,
-    action: null,
     error: null,
     waiting: false,
     fromVersion: null,
@@ -700,32 +697,29 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       view(),
     );
     render(<I18nextProvider i18n={i18n}>
-      <UpdatePanel model={withoutLayer} actions={{ update: { run: () => {} }, back: { run: () => {} } }} />
+      <UpdatePanel model={withoutLayer} actions={{ update: { run: () => {} } }} />
     </I18nextProvider>);
     expect(screen.getByText('3.3.0rc11')).toBeTruthy();
     expect(screen.getByText(en.update.status.availableDetail)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /Back to/ })).toBeNull();
     const nonLayerOfferedRow = screen.getByText(en.update.row.offered).parentElement!;
     expect(nonLayerOfferedRow.className).toContain('items-center');
     expect(nonLayerOfferedRow.className).not.toContain('items-start');
     expect(nonLayerOfferedRow.lastElementChild?.className).not.toContain('flex-wrap');
     cleanup();
 
-    // Points 1, 2, 3: running a layer with a newer ready layer (singular 1 change + touches) and back button.
+    // Points 1 & 2: running a layer with a newer ready layer (singular 1 change + touches).
     const update = vi.fn();
-    const back = vi.fn();
     const readyOne = withProgramLayer(
       relay({ current: '3.3.0rc11.post7301' }),
       layer({
         active: '7301-aaaa11112222',
         ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['database', 'vault', 'sign-in'], changes: 1 },
-        back: { name: '7298-bbbb33334444', version: '3.3.0rc11.post7298' },
       }),
       '3.3.0rc11.post7301',
       view({ layerOffered: true }),
     );
     render(<I18nextProvider i18n={i18n}>
-      <UpdatePanel model={readyOne} actions={{ update: { run: update }, back: { run: back } }} />
+      <UpdatePanel model={readyOne} actions={{ update: { run: update } }} />
     </I18nextProvider>);
     expect(screen.getByText('3.3.0rc11 · 7301')).toBeTruthy();
     const layerOfferedRow = screen.getByText(en.update.row.offered).parentElement!;
@@ -735,22 +729,16 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     expect(compareLink.getAttribute('href')).toBe('https://github.com/avibe-bot/avibe/compare/aaaa11112222...ecea7b1e0362');
     expect(screen.getByText(en.update.status.available)).toBeTruthy();
     expect(screen.getByText(
-      '1 change since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. You can switch back. It changes the database, the Vault, and sign-in. The database is backed up first.',
+      '1 change since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. It changes the database, the Vault, and sign-in. The database is backed up first.',
     )).toBeTruthy();
-    const backButton = screen.getByRole('button', { name: 'Back to 3.3.0rc11 · 7298' });
-    expect(backButton.className).toContain('mr-auto');
-    expect(backButton.className).toContain('-ml-2');
-    fireEvent.click(backButton);
-    expect(back).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole('button', { name: en.update.action.update }));
     expect(update).toHaveBeenCalledOnce();
     cleanup();
 
-    // Non-manager (no actions.back / actions.update): neither footer button appears.
+    // Non-manager (no actions.update): no Update button appears.
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel model={readyOne} actions={{}} />
     </I18nextProvider>);
-    expect(screen.queryByRole('button', { name: /Back to/ })).toBeNull();
     expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
     cleanup();
 
@@ -767,7 +755,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     expect(screen.getByRole('link', { name: /3\.3\.0rc11 · 7305/ }).getAttribute('href'))
       .toBe('https://github.com/avibe-bot/avibe/compare/gh-v3.3.0rc11...ecea7b1e0362');
     expect(screen.getByText(
-      '4 changes since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. You can switch back. It changes the database and sign-in. The database is backed up first.',
+      '4 changes since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. It changes the database and sign-in. The database is backed up first.',
     )).toBeTruthy();
     cleanup();
 
@@ -776,7 +764,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       <UpdatePanel model={readyFour} actions={{ update: { run: () => {} } }} />
     </I18nextProvider>);
     expect(screen.getByText(
-      '比现在多 4 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断；不满意可以换回来。这次改到了数据库和登录，更新前会先备份数据库。',
+      '比现在多 4 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。这次改到了数据库和登录，更新前会先备份数据库。',
     )).toBeTruthy();
     cleanup();
 
@@ -785,62 +773,47 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       <UpdatePanel model={readyOne} actions={{ update: { run: () => {} } }} />
     </I18nextProvider>);
     expect(screen.getByText(
-      '比现在多 1 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断；不满意可以换回来。这次改到了数据库、保险库和登录，更新前会先备份数据库。',
+      '比现在多 1 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。这次改到了数据库、保险库和登录，更新前会先备份数据库。',
     )).toBeTruthy();
     cleanup();
 
-    // Point 3: back button alone (without Update button) in zh.
-    const onlyBack = withProgramLayer(
+    // Running a layer with nothing newer shows up to date and no footer buttons.
+    const runningCurrent = withProgramLayer(
       relay({ current: '3.3.0rc11.post7301' }),
-      layer({ active: '7301-aaaa11112222', back: { name: 'sealed', version: '3.3.0rc11' } }),
+      layer({ active: '7301-aaaa11112222' }),
       '3.3.0rc11.post7301',
       view(),
     );
-    render(<I18nextProvider i18n={i18n}><UpdatePanel model={onlyBack} actions={{ back: { run: () => {} } }} /></I18nextProvider>);
-    expect(screen.getByRole('button', { name: '换回 3.3.0rc11' })).toBeTruthy();
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={runningCurrent} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText('3.3.0rc11 · 7301')).toBeTruthy();
+    expect(screen.getByText(zh.update.status.current)).toBeTruthy();
     expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
     cleanup();
 
-    // Point 4: restarting hides both buttons; updated and went-back copy in zh and en.
+    // Point 4: restarting hides Update; updated copy renders formatted version.
     const restarting = withProgramLayer(
       relay({ current: '3.3.0rc11.post7301' }),
       layer({
         active: '7301-aaaa11112222',
         ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: [], changes: 4 },
-        back: { name: 'sealed', version: '3.3.0rc11' },
         change: 'changing',
       }),
       '3.3.0rc11.post7301',
       view({ layerOffered: true }),
     );
     render(<I18nextProvider i18n={i18n}>
-      <UpdatePanel model={restarting} actions={{ update: { run: () => {} }, back: { run: () => {} } }} />
+      <UpdatePanel model={restarting} actions={{ update: { run: () => {} } }} />
     </I18nextProvider>);
     expect(screen.getByText(zh.update.status.restarting)).toBeTruthy();
     expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
-    expect(screen.queryByRole('button', { name: /换回/ })).toBeNull();
-    cleanup();
-
-    const wentBackZh = withProgramLayer(
-      relay({ current: '3.3.0rc11' }),
-      layer({ active: null }),
-      '3.3.0rc11',
-      view({ action: 'back', fromVersion: '3.3.0rc11.post7301' }),
-    );
-    render(<I18nextProvider i18n={i18n}><UpdatePanel model={wentBackZh} actions={{}} /></I18nextProvider>);
-    expect(screen.getByText('已换回 3.3.0rc11')).toBeTruthy();
     cleanup();
 
     await i18n.changeLanguage('en');
-    render(<I18nextProvider i18n={i18n}><UpdatePanel model={wentBackZh} actions={{}} /></I18nextProvider>);
-    expect(screen.getByText('Back on 3.3.0rc11')).toBeTruthy();
-    cleanup();
-
     const updatedLayer = withProgramLayer(
       relay({ current: '3.3.0rc11.post7305' }),
       layer({ active: '7305-ecea7b1e0362' }),
       '3.3.0rc11.post7305',
-      view({ action: 'update', fromVersion: '3.3.0rc11' }),
+      view({ fromVersion: '3.3.0rc11' }),
     );
     render(<I18nextProvider i18n={i18n}><UpdatePanel model={updatedLayer} actions={{}} /></I18nextProvider>);
     expect(screen.getByText('Updated to 3.3.0rc11 · 7305')).toBeTruthy();
@@ -851,7 +824,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       relay(),
       layer({ ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: [], changes: 2 } }),
       '3.3.0rc11',
-      view({ layerOffered: true, action: 'update', error: 'no_update_available', fromVersion: '3.3.0rc11' }),
+      view({ layerOffered: true, error: 'no_update_available', fromVersion: '3.3.0rc11' }),
     );
     render(<I18nextProvider i18n={i18n}><UpdatePanel model={gone} actions={{}} /></I18nextProvider>);
     expect(screen.getByText(en.update.failure.gone.title)).toBeTruthy();
@@ -861,7 +834,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       relay(),
       layer({ ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: [], changes: 2 } }),
       '3.3.0rc11',
-      view({ layerOffered: true, action: 'update', error: 'disk_full', fromVersion: '3.3.0rc11' }),
+      view({ layerOffered: true, error: 'disk_full', fromVersion: '3.3.0rc11' }),
     );
     const retryAfterFreeSpace = vi.fn();
     render(<I18nextProvider i18n={i18n}>
@@ -903,26 +876,24 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       cleanup();
     }
 
-    // Point 7 & 3-button footer: newer desktop app beats ready layer and pairs Skip + Update beside Back.
+    // Point 7: newer desktop app beats ready layer and keeps release-notes link + app detail + Skip.
     await i18n.changeLanguage('en');
     const appNewer = withProgramLayer(
       relay({ current: '3.3.0rc11.post7301', phase: 'available', latest: '3.3.0rc12', has_update: true }),
       layer({
         active: '7301-aaaa11112222',
         ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['database'], changes: 4 },
-        back: { name: 'sealed', version: '3.3.0rc11' },
       }),
       '3.3.0rc11.post7301',
       view({ layerOffered: false }),
     );
     const skip = vi.fn();
     render(<I18nextProvider i18n={i18n}>
-      <UpdatePanel model={appNewer} actions={{ update: { run: () => {} }, skip: { run: skip }, back: { run: () => {} } }} />
+      <UpdatePanel model={appNewer} actions={{ update: { run: () => {} }, skip: { run: skip } }} />
     </I18nextProvider>);
     expect(screen.getByText(en.update.status.availableDetail)).toBeTruthy();
     expect(screen.getByRole('link', { name: /3\.3\.0rc12/ }).getAttribute('href'))
       .toBe('https://github.com/avibe-bot/avibe/releases/tag/gh-v3.3.0rc12');
-    expect(screen.getByRole('button', { name: 'Back to 3.3.0rc11' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: en.dashboard.skipUpdate }));
     expect(skip).toHaveBeenCalledOnce();
   } finally {

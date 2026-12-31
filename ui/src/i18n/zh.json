@@ -9918,8 +9918,8 @@
       "availableDetail": "更新后 Avibe 会重新启动，对话和设置都会保留。",
       "availableInstanceDetail": "更新时 {{name}} 会重新启动，通常一两分钟，正在进行的工作可能中断。",
       "availableAppDetail": "更新时这台电脑上的 Avibe 会重新启动，{{name}} 不受影响。",
-      "layerAvailableDetail_one": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断；不满意可以换回来。",
-      "layerAvailableDetail_other": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断；不满意可以换回来。",
+      "layerAvailableDetail_one": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。",
+      "layerAvailableDetail_other": "比现在多 {{count}} 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。",
       "layerTouches": "{{detail}}这次改到了{{what}}，更新前会先备份数据库。",
       "instanceUnauthorized": "这里读不到 {{name}} 的更新状态。",
       "notChecked": "还没有检查过更新",
@@ -9946,7 +9946,6 @@
       "withdrawnNoVersion": "新版本被撤回了，已自动换回现在这个版本，没有删除任何数据。",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",
-      "wentBackTo": "已换回 {{version}}",
       "updatedNamed": "{{name}} 已更新",
       "updatedNamedTo": "{{name}} 已更新到 {{version}}"
     },
@@ -10010,8 +10009,7 @@
       "check": "检查更新",
       "refreshBuild": "刷新构建信息",
       "updateNamed": "更新 {{name}}",
-      "updateApp": "更新桌面应用",
-      "backTo": "换回 {{version}}"
+      "updateApp": "更新桌面应用"
     },
     "layerTouch": {
       "database": "数据库",

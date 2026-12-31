@@ -37,8 +37,6 @@ export type UpdatePanelActions = {
   check?: { run: () => void; disabled?: boolean };
   /** Install the offered version (from a browser: ask the host to install it). */
   update?: { run: () => void; disabled?: boolean };
-  /** Switch back to the previous program layer (or sealed app). */
-  back?: { run: () => void; disabled?: boolean };
   /** Restart the standalone Runtime when an installed update could not restart automatically. */
   restart?: { run: () => void; disabled?: boolean };
   /** The desktop app's own prompt: skip this version, or ignore a remote request. */
@@ -240,11 +238,6 @@ function useStatusCopy(
         detail: status.restarting ? t('update.status.restarting') : undefined,
       };
     }
-    case 'went-back':
-      return {
-        tone: 'success',
-        title: t('update.status.wentBackTo', { version: formatVersion(status.version) }),
-      };
     case 'update-failed': {
       const reason = status.reason ?? 'failed';
       return {
@@ -497,14 +490,6 @@ export function UpdatePanel({ model, actions, extra, title }: {
         }
         : null;
 
-  const back = model.programBack && actions.back
-    ? {
-      label: t('update.action.backTo', { version: formatVersion(model.programBack.version) }),
-      run: actions.back.run,
-      disabled: actions.back.disabled,
-    }
-    : null;
-
   return (
     <div data-update-panel data-update-status={status?.kind ?? 'none'} className="text-popover-foreground">
       <Header title={title ?? t('dashboard.versionAndUpdate')} check={actions.check} checking={checking} checkLabel={checkLabel} close={actions.close} />
@@ -540,34 +525,18 @@ export function UpdatePanel({ model, actions, extra, title }: {
         {extra}
       </div>
 
-      {(back || lead || actions.skip) && (
-        <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1.5 border-t border-border px-4 py-3">
-          {back && (
-            <Button
-              variant="ghost"
-              size="xs"
-              className="mr-auto -ml-2 max-w-full min-w-0 px-2 text-muted hover:text-foreground"
-              onClick={back.run}
-              disabled={back.disabled}
-              title={back.label}
-            >
-              <span className="truncate">{back.label}</span>
+      {(lead || actions.skip) && (
+        <div className="flex items-center justify-end gap-2 border-t border-border px-4 py-3">
+          {actions.skip && (
+            <Button variant="ghost" size="xs" onClick={actions.skip.run} disabled={actions.skip.disabled}>
+              {t(actions.skip.ignoreRequest ? 'dashboard.desktopRemoteUpdateIgnore' : 'dashboard.skipUpdate')}
             </Button>
           )}
-          {(actions.skip || lead) && (
-            <div className="flex shrink-0 items-center gap-2">
-              {actions.skip && (
-                <Button variant="ghost" size="xs" onClick={actions.skip.run} disabled={actions.skip.disabled}>
-                  {t(actions.skip.ignoreRequest ? 'dashboard.desktopRemoteUpdateIgnore' : 'dashboard.skipUpdate')}
-                </Button>
-              )}
-              {lead && (
-                <Button variant="brand" size="xs" className="shrink-0" onClick={lead.run} disabled={lead.disabled}>
-                  {lead.icon}
-                  {lead.label}
-                </Button>
-              )}
-            </div>
+          {lead && (
+            <Button variant="brand" size="xs" onClick={lead.run} disabled={lead.disabled}>
+              {lead.icon}
+              {lead.label}
+            </Button>
           )}
         </div>
       )}

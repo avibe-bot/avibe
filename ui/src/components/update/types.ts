@@ -80,11 +80,6 @@ export type ProgramLayerReady = {
   changes: number;
 };
 
-export type ProgramLayerBack = {
-  name: string;
-  version: string | null;
-};
-
 export type ProgramLayerLeft = {
   version: string | null;
   why: 'failed' | 'withdrawn';
@@ -96,7 +91,6 @@ export type ProgramLayerStatus = {
   active: string | null;
   sealed_version: string;
   ready: ProgramLayerReady | null;
-  back: ProgramLayerBack | null;
   left: ProgramLayerLeft | null;
   change?: ProgramLayerChange | null;
 };

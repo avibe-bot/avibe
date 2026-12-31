@@ -2754,7 +2754,6 @@ describe('program layer updates in VersionBadge', () => {
         active: '7301-aaaa11112222',
         sealed_version: '3.3.0rc11',
         ready,
-        back: { name: 'sealed', version: '3.3.0rc11' },
         left: null,
         change: null,
       },
@@ -2771,7 +2770,6 @@ describe('program layer updates in VersionBadge', () => {
 
     fireEvent.click(chip);
     await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-    expect(screen.getByRole('button', { name: i18n.t('update.action.backTo', { version: '3.3.0rc11' }) })).toBeTruthy();
 
     // Host answers `change: "changing"` for 2.5 minutes (e.g. fetching engine), then drops for 4s, then returns on 7305.
     const changing: VersionInfo = { ...initial, program_layer: { ...initial.program_layer!, change: 'changing' } };
@@ -2782,7 +2780,6 @@ describe('program layer updates in VersionBadge', () => {
         active: ready.name,
         sealed_version: '3.3.0rc11',
         ready: null,
-        back: { name: '7301-aaaa11112222', version: '3.3.0rc11.post7301' },
         left: null,
         change: null,
       },
@@ -2795,7 +2792,6 @@ describe('program layer updates in VersionBadge', () => {
     expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_install', expect.anything());
     expect(screen.getByText(i18n.t('update.status.restarting'))).toBeTruthy();
     expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
-    expect(screen.queryByRole('button', { name: /Back to|换回/ })).toBeNull();
 
     // 150 s while answering `changing`: still restarting, never times out.
     await act(async () => { await vi.advanceTimersByTimeAsync(150_000); });
@@ -2813,11 +2809,8 @@ describe('program layer updates in VersionBadge', () => {
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it('sends back on Back button press and shows Back on {{version}} + reloads when current changes', async () => {
+  it('shows the active layer version in the browser chip and panel instead of desktop_version', async () => {
     vi.useFakeTimers();
-    const reload = vi.fn();
-    vi.stubGlobal('location', { ...window.location, reload });
-
     const running: VersionInfo = {
       current: '3.3.0rc11.post7301',
       latest: null,
@@ -2833,7 +2826,6 @@ describe('program layer updates in VersionBadge', () => {
         active: '7301-aaaa11112222',
         sealed_version: '3.3.0rc11',
         ready: null,
-        back: { name: 'sealed', version: '3.3.0rc11' },
         left: null,
         change: null,
       },
@@ -2847,19 +2839,8 @@ describe('program layer updates in VersionBadge', () => {
 
     fireEvent.click(chip);
     await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-
-    api.getVersion.mockResolvedValue({
-      ...running,
-      current: '3.3.0rc11',
-      program_layer: { active: null, sealed_version: '3.3.0rc11', ready, back: null, left: null, change: null },
-    });
-    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.backTo', { version: '3.3.0rc11' }) }));
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    expect(api.requestProgramUpdate).toHaveBeenCalledExactlyOnceWith('back');
-
-    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
-    expect(screen.getByText(i18n.t('update.status.wentBackTo', { version: '3.3.0rc11' }))).toBeTruthy();
-    expect(reload).toHaveBeenCalledOnce();
+    expect(screen.getByText('3.3.0rc11 · 7301')).toBeTruthy();
+    expect(screen.getByText(i18n.t('update.status.current'))).toBeTruthy();
   });
 
   it('handles refusal, change=failed, 2-minute outage timeout, post-restart left, and non-manager hiding', async () => {
@@ -2879,13 +2860,12 @@ describe('program layer updates in VersionBadge', () => {
         active: null,
         sealed_version: '3.3.0rc11',
         ready,
-        back: { name: '7298-bbbb33334444', version: '3.3.0rc11.post7298' },
         left: null,
         change: null,
       },
     };
 
-    // Non-manager sees neither Update nor Back.
+    // Non-manager sees no Update button.
     authorization.capabilities.can_manage_instance = false;
     api.getVersion.mockResolvedValue(base);
     render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
@@ -2893,7 +2873,6 @@ describe('program layer updates in VersionBadge', () => {
     fireEvent.click(document.querySelector<HTMLButtonElement>('[data-version-chip]')!);
     await act(async () => { await vi.advanceTimersByTimeAsync(10); });
     expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
-    expect(screen.queryByRole('button', { name: /Back to|换回/ })).toBeNull();
     cleanup();
 
     // Refusal `no_update_available` -> gone.
@@ -2949,7 +2928,6 @@ describe('program layer updates in VersionBadge', () => {
         active: null,
         sealed_version: '3.3.0rc11',
         ready: null,
-        back: null,
         left: { version: ready.version, why: 'failed' },
         change: null,
       },
@@ -2986,7 +2964,6 @@ describe('program layer updates in VersionBadge', () => {
         active: '7400-aaaa11112222',
         sealed_version: '3.3.0rc12',
         ready: null,
-        back: { name: 'sealed', version: '3.3.0rc12' },
         left: null,
         change: null,
       },
@@ -2998,7 +2975,7 @@ describe('program layer updates in VersionBadge', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(10); });
     expect(screen.queryByText(i18n.t('update.status.verifying'))).toBeNull();
     expect(screen.getByText(i18n.t('update.status.current'))).toBeTruthy();
-    expect(screen.getByRole('button', { name: i18n.t('update.action.backTo', { version: '3.3.0rc12' }) })).toBeTruthy();
+    expect(screen.getByText('3.3.0rc12 · 7400')).toBeTruthy();
   });
 
   it('ends on timeout when cut while last answer said change=changing, unlocks Check, and recovers via idle poll (finding 2)', async () => {
@@ -3021,7 +2998,6 @@ describe('program layer updates in VersionBadge', () => {
         active: null,
         sealed_version: '3.3.0rc11',
         ready,
-        back: null,
         left: null,
         change: null,
       },
@@ -3049,7 +3025,7 @@ describe('program layer updates in VersionBadge', () => {
     api.getVersion.mockResolvedValue({
       ...base,
       current: '3.3.0rc11.post7305',
-      program_layer: { active: ready.name, sealed_version: '3.3.0rc11', ready: null, back: { name: 'sealed', version: '3.3.0rc11' }, left: null, change: null },
+      program_layer: { active: ready.name, sealed_version: '3.3.0rc11', ready: null, left: null, change: null },
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
     expect(reload).toHaveBeenCalledOnce();
@@ -3069,7 +3045,7 @@ describe('program layer updates in VersionBadge', () => {
 
     api.getVersion.mockResolvedValue({
       ...base,
-      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, back: null, left: { version: ready.version, why: 'failed' }, change: null },
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, left: { version: ready.version, why: 'failed' }, change: null },
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
     expect(screen.getByText(i18n.t('update.status.layerFailed', { version: '3.3.0rc11 · 7305' }))).toBeTruthy();
@@ -3093,7 +3069,6 @@ describe('program layer updates in VersionBadge', () => {
         active: null,
         sealed_version: '3.3.0rc11',
         ready,
-        back: null,
         left: null,
         change: null,
       },
@@ -3174,7 +3149,7 @@ describe('program layer updates in VersionBadge', () => {
     const newerLayer = { ...ready, name: '7400-ecea7b1e0362', version: '3.3.0rc12.post7400' };
     const hostInfo: VersionInfo = {
       ...base,
-      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: newerLayer, back: null, left: null, change: null },
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: newerLayer, left: null, change: null },
     };
     api.getVersion.mockResolvedValue(hostInfo);
     renderInShell('3.3.0-rc.11', '3.3.0rc11', '3.3.0-rc.12', true, hostInfo);
@@ -3201,7 +3176,7 @@ describe('program layer updates in VersionBadge', () => {
       prereleases: true,
       auto_update: false,
       host_actions: ['check', 'prereleases', 'auto_update', 'install'],
-      program_layer: { active: null, sealed_version: '3.3.0rc11', ready, back: null, left: null, change: null },
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready, left: null, change: null },
     };
 
     // 6a: POST throws 502 (code: null) -> enters waiting (Restarting), then switches and reloads when host answers new current.
@@ -3215,7 +3190,7 @@ describe('program layer updates in VersionBadge', () => {
     api.getVersion.mockResolvedValue({
       ...base,
       current: '3.3.0rc11.post7305',
-      program_layer: { active: ready.name, sealed_version: '3.3.0rc11', ready: null, back: { name: 'sealed', version: '3.3.0rc11' }, left: null, change: null },
+      program_layer: { active: ready.name, sealed_version: '3.3.0rc11', ready: null, left: null, change: null },
     });
     fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
@@ -3235,7 +3210,7 @@ describe('program layer updates in VersionBadge', () => {
     const changing: VersionInfo = { ...base, program_layer: { ...base.program_layer!, change: 'changing' } };
     const failedLeft: VersionInfo = {
       ...base,
-      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, back: null, left: { version: ready.version, why: 'failed' }, change: null },
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, left: { version: ready.version, why: 'failed' }, change: null },
     };
     api.getVersion.mockResolvedValueOnce(changing).mockResolvedValue(failedLeft);
     fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
@@ -3267,7 +3242,6 @@ describe('program layer updates in VersionBadge', () => {
         active: null,
         sealed_version: '3.3.0rc11',
         ready,
-        back: null,
         left: null,
         change: 'changing',
       },
@@ -3283,7 +3257,7 @@ describe('program layer updates in VersionBadge', () => {
     api.getVersion.mockResolvedValue({
       ...changing,
       current: '3.3.0rc11.post7305',
-      program_layer: { active: ready.name, sealed_version: '3.3.0rc11', ready: null, back: { name: 'sealed', version: '3.3.0rc11' }, left: null, change: null },
+      program_layer: { active: ready.name, sealed_version: '3.3.0rc11', ready: null, left: null, change: null },
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
     expect(reload).toHaveBeenCalledOnce();

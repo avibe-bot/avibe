@@ -57,15 +57,15 @@ describe('program layer version helpers', () => {
     const base: UpdateSnapshot = { current: '3.3.0rc11', latest: null, has_update: false, error: null, managed_by: 'desktop' };
     expect(installRunning({
       ...base,
-      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, back: null, left: null, change: 'changing' },
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, left: null, change: 'changing' },
     })).toBe(true);
     expect(installRunning({
       ...base,
-      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, back: null, left: null, change: 'failed' },
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, left: null, change: 'failed' },
     })).toBe(false);
     expect(installRunning({
       ...base,
-      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, back: null, left: null, change: null },
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, left: null, change: null },
     })).toBe(false);
   });
 
@@ -90,7 +90,6 @@ describe('program layer version helpers', () => {
         active: '7400-aaaa11112222',
         sealed_version: '3.3.0rc12',
         ready: null,
-        back: { name: 'sealed', version: '3.3.0rc12' },
         left: null,
         change: null,
       },

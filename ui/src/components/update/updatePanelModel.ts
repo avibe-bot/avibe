@@ -60,7 +60,6 @@ export type UpdatePanelStatus =
   | { kind: 'layer-failed'; version: string | null }
   | { kind: 'withdrawn'; version: string | null }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
-  | { kind: 'went-back'; version: string }
   | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean };
 
 export type UpdatePanelModel = {
@@ -73,8 +72,6 @@ export type UpdatePanelModel = {
   latestIsStable?: boolean;
   /** The newer version cannot be installed in place (`status.kind === 'self-update-blocked'`). */
   latestIsBlocked?: boolean;
-  /** The previous program a desktop-managed host can switch back to immediately. */
-  programBack?: { name: string; version: string } | null;
   /** The ready program layer offered by this model (absent when the desktop app's own update is offered). */
   programOffer?: ProgramLayerReady | null;
   prereleases: { enabled: boolean } | null;
@@ -381,14 +378,11 @@ export function modelFromRuntime(info: VersionInfo, {
   };
 }
 
-export type ProgramLayerAction = 'update' | 'back';
-
 /** Container view state for a program layer switch started on this page. */
 export type ProgramLayerView = {
   /** Single container decision on whether `program_layer.ready` is offered over the desktop app's state. */
   layerOffered: boolean;
   requesting: boolean;
-  action?: ProgramLayerAction | null;
   error: string | null;
   waiting: boolean;
   fromVersion?: string | null;
@@ -451,26 +445,15 @@ export function withProgramLayer(
   const offerLayer = Boolean(ready && readyVersion && view.layerOffered);
   const layerUrl = offerLayer && ready ? programLayerCompareUrl(programLayer, ready) : null;
 
-  const rawBack = programLayer.back;
-  const resolvedBackVersion = rawBack
-    ? normalizeVersion(rawBack.version ?? (rawBack.name === 'sealed' ? programLayer.sealed_version : rawBack.name))
-    : null;
-  const programBack = rawBack && resolvedBackVersion && !appInFlight
-    ? { name: rawBack.name, version: resolvedBackVersion }
-    : null;
-
   // Completed change initiated on this page: `/api/version` answered with another `current` than before.
-  if (view.action && view.fromVersion && normalizedCurrent && normalizeVersion(view.fromVersion) !== normalizedCurrent) {
+  if (view.fromVersion && normalizedCurrent && normalizeVersion(view.fromVersion) !== normalizedCurrent) {
     return {
       ...model,
       current: shownCurrent,
       latest: null,
       latestUrl: null,
-      programBack: null,
       programOffer: null,
-      status: view.action === 'back'
-        ? { kind: 'went-back', version: normalizedCurrent }
-        : { kind: 'updated', version: normalizedCurrent },
+      status: { kind: 'updated', version: normalizedCurrent },
     };
   }
 
@@ -483,7 +466,6 @@ export function withProgramLayer(
       current: shownCurrent,
       latest: null,
       latestUrl: null,
-      programBack: null,
       programOffer: null,
       status: { kind: 'restarting' },
     };
@@ -492,12 +474,11 @@ export function withProgramLayer(
   // Refusal returned by `POST /api/update/program`.
   if (view.error) {
     const reason: UpdateFailure = PROGRAM_ERRORS[view.error] ?? 'failed';
-    const retry = reason === 'failed' && view.action === 'update' && offerLayer;
+    const retry = reason === 'failed' && offerLayer;
     return {
       ...model,
       current: shownCurrent,
       ...(offerLayer ? { latest: readyVersion, latestUrl: layerUrl, programOffer: ready } : {}),
-      programBack,
       status: { kind: 'update-failed', reason, ...(retry ? { retry: true } : {}) },
     };
   }
@@ -507,34 +488,31 @@ export function withProgramLayer(
   if (
     view.timedOut
     || (Boolean(view.followTimedOut) && programLayer.change === 'changing')
-    || (Boolean(view.action) && programLayer.change === 'failed')
+    || (Boolean(view.fromVersion) && programLayer.change === 'failed')
   ) {
-    const retry = view.action === 'update' && offerLayer;
+    const retry = Boolean(view.fromVersion) && offerLayer;
     return {
       ...model,
       current: shownCurrent,
       ...(offerLayer ? { latest: readyVersion, latestUrl: layerUrl, programOffer: ready } : {}),
-      programBack,
       status: { kind: 'update-failed', reason: 'failed', ...(retry ? { retry: true } : {}) },
     };
   }
 
-  // An in-flight desktop app install keeps control and hides Back.
+  // An in-flight desktop app install keeps control.
   if (appInFlight) {
     return {
       ...model,
       current: shownCurrent,
-      programBack: null,
       programOffer: null,
     };
   }
 
-  // Explicit check in progress: show the checking spinner while preserving current layer version and Back.
+  // Explicit check in progress: show the checking spinner while preserving current layer version.
   if (model.status?.kind === 'checking') {
     return {
       ...model,
       current: shownCurrent,
-      programBack,
       programOffer: offerLayer ? ready : null,
     };
   }
@@ -548,7 +526,6 @@ export function withProgramLayer(
       latestUrl: layerUrl,
       latestIsStable: false,
       latestIsBlocked: false,
-      programBack,
       programOffer: ready,
       status: {
         kind: 'available',
@@ -571,7 +548,6 @@ export function withProgramLayer(
       current: shownCurrent,
       latest: null,
       latestUrl: null,
-      programBack,
       programOffer: null,
       status: leftStatus,
     };
@@ -581,7 +557,6 @@ export function withProgramLayer(
   return {
     ...model,
     current: shownCurrent,
-    programBack,
     programOffer: null,
   };
 }

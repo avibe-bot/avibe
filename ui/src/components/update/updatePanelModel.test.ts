@@ -317,7 +317,6 @@ describe('program layers (withProgramLayer)', () => {
     active: null,
     sealed_version: '3.3.0rc11',
     ready: null,
-    back: null,
     left: null,
     change: null,
     ...patch,
@@ -332,7 +331,6 @@ describe('program layers (withProgramLayer)', () => {
   const view = (patch: Partial<{
     layerOffered: boolean;
     requesting: boolean;
-    action: 'update' | 'back' | null;
     error: string | null;
     waiting: boolean;
     fromVersion: string | null;
@@ -341,7 +339,6 @@ describe('program layers (withProgramLayer)', () => {
   }> = {}) => ({
     layerOffered: false,
     requesting: false,
-    action: null,
     error: null,
     waiting: false,
     fromVersion: null,
@@ -385,18 +382,18 @@ describe('program layers (withProgramLayer)', () => {
       program_layer: layer({
         active: '7400-aaaa11112222',
         sealed_version: '3.3.0rc12',
-        back: { name: 'sealed', version: '3.3.0rc12' },
       }),
     }), quiet);
     // Settled and superseded by the later check -> `current`, NOT `verifying`.
     expect(withCompletedApp.status).toEqual({ kind: 'current' });
     const layered = withProgramLayer(
       withCompletedApp,
-      layer({ active: '7400-aaaa11112222', sealed_version: '3.3.0rc12', back: { name: 'sealed', version: '3.3.0rc12' } }),
+      layer({ active: '7400-aaaa11112222', sealed_version: '3.3.0rc12' }),
       '3.3.0rc12.post7400',
       view(),
     );
-    expect(layered.programBack).toEqual({ name: 'sealed', version: '3.3.0rc12' });
+    expect(layered.current).toBe('3.3.0rc12.post7400');
+    expect(layered.status).toEqual({ kind: 'current' });
   });
 
   it('offers a ready layer with compare link from sealed release tag or active layer hash (point 2)', () => {
@@ -420,84 +417,41 @@ describe('program layers (withProgramLayer)', () => {
       .toBe('https://github.com/avibe-bot/avibe/compare/v3.3.0...ecea7b1e0362');
   });
 
-  it('exposes back with or without an offered layer (point 3)', () => {
-    const onlyBack = withProgramLayer(
-      baseRelay({ current: '3.3.0rc11.post7301' }),
-      layer({ active: '7301-aaaa11112222', back: { name: 'sealed', version: '3.3.0rc11' } }),
-      '3.3.0rc11.post7301',
-      view(),
-    );
-    expect(onlyBack.status).toEqual({ kind: 'current' });
-    expect(onlyBack.programBack).toEqual({ name: 'sealed', version: '3.3.0rc11' });
-
-    const withUpdate = withProgramLayer(
-      baseRelay({ current: '3.3.0rc11.post7301' }),
-      layer({ active: '7301-aaaa11112222', ready, back: { name: '7298-bbbb33334444', version: '3.3.0rc11.post7298' } }),
-      '3.3.0rc11.post7301',
-      view({ layerOffered: true }),
-    );
-    expect(withUpdate.status?.kind).toBe('available');
-    expect(withUpdate.programBack).toEqual({ name: '7298-bbbb33334444', version: '3.3.0rc11.post7298' });
-  });
-
-  it('handles changing, completion after update or back, failure, and timeout on changing (point 4 & finding 2)', () => {
+  it('handles changing, completion after update, failure, and timeout on changing (point 4 & finding 2)', () => {
     const fullLayer = layer({
       active: '7301-aaaa11112222',
       ready,
-      back: { name: 'sealed', version: '3.3.0rc11' },
     });
 
     // Requesting, waiting, or server-reported `change === "changing"` (while not timed out):
-    // restarting state with both buttons hidden.
+    // restarting state with Update hidden.
     for (const [patch, v] of [
-      [{}, view({ layerOffered: true, requesting: true, action: 'update', fromVersion: '3.3.0rc11.post7301' })],
-      [{}, view({ layerOffered: true, waiting: true, action: 'back', fromVersion: '3.3.0rc11.post7301' })],
+      [{}, view({ layerOffered: true, requesting: true, fromVersion: '3.3.0rc11.post7301' })],
+      [{}, view({ layerOffered: true, waiting: true, fromVersion: '3.3.0rc11.post7301' })],
       [{ change: 'changing' as const }, view({ layerOffered: true })],
     ] as const) {
       const m = withProgramLayer(baseRelay({ current: '3.3.0rc11.post7301' }), { ...fullLayer, ...patch }, '3.3.0rc11.post7301', v);
       expect(m.status).toEqual({ kind: 'restarting' });
-      expect(m.programBack).toBeNull();
       expect(m.latest).toBeNull();
     }
 
     // Updated to a new layer.
     const updated = withProgramLayer(
       baseRelay({ current: '3.3.0rc11.post7305' }),
-      layer({ active: ready.name, back: { name: '7301-aaaa11112222', version: '3.3.0rc11.post7301' } }),
+      layer({ active: ready.name }),
       '3.3.0rc11.post7305',
-      view({ action: 'update', fromVersion: '3.3.0rc11.post7301' }),
+      view({ fromVersion: '3.3.0rc11.post7301' }),
     );
     expect(updated.status).toEqual({ kind: 'updated', version: '3.3.0rc11.post7305' });
-    expect(updated.programBack).toBeNull();
-
-    // Went back to sealed.
-    const wentBack = withProgramLayer(
-      baseRelay({ current: '3.3.0rc11' }),
-      layer({ active: null, ready }),
-      '3.3.0rc11',
-      view({ layerOffered: true, action: 'back', fromVersion: '3.3.0rc11.post7301' }),
-    );
-    expect(wentBack.status).toEqual({ kind: 'went-back', version: '3.3.0rc11' });
-    expect(wentBack.programBack).toBeNull();
 
     // Host reports `change === "failed"` after a press on this page -> update-failed.
     const failedUpdate = withProgramLayer(
       baseRelay({ current: '3.3.0rc11.post7301' }),
       { ...fullLayer, change: 'failed' },
       '3.3.0rc11.post7301',
-      view({ layerOffered: true, action: 'update', fromVersion: '3.3.0rc11.post7301' }),
+      view({ layerOffered: true, fromVersion: '3.3.0rc11.post7301' }),
     );
     expect(failedUpdate.status).toEqual({ kind: 'update-failed', reason: 'failed', retry: true });
-
-    // `action: "back"` never sets `retry: true` (Retry would trigger Update instead of Back).
-    const failedBack = withProgramLayer(
-      baseRelay({ current: '3.3.0rc11.post7301' }),
-      { ...fullLayer, change: 'failed' },
-      '3.3.0rc11.post7301',
-      view({ layerOffered: true, action: 'back', fromVersion: '3.3.0rc11.post7301' }),
-    );
-    expect(failedBack.status).toEqual({ kind: 'update-failed', reason: 'failed' });
-    expect(failedBack.programBack).toEqual({ name: 'sealed', version: '3.3.0rc11' });
 
     // Stale `change === "failed"` without a press on this page does not hijack the panel.
     const unpressedFailed = withProgramLayer(
@@ -513,7 +467,7 @@ describe('program layers (withProgramLayer)', () => {
       baseRelay({ current: '3.3.0rc11.post7301' }),
       { ...fullLayer, change: 'changing' },
       '3.3.0rc11.post7301',
-      view({ layerOffered: true, action: 'update', fromVersion: '3.3.0rc11.post7301', timedOut: true }),
+      view({ layerOffered: true, fromVersion: '3.3.0rc11.post7301', timedOut: true }),
     );
     expect(timedOutPressing.status).toEqual({ kind: 'update-failed', reason: 'failed', retry: true });
 
@@ -532,7 +486,6 @@ describe('program layers (withProgramLayer)', () => {
       ['no_update_available', 'gone'],
       ['not_desktop_managed', 'not-managed'],
       ['disk_full', 'disk-full'],
-      ['nothing_before', 'failed'],
       ['not_available', 'failed'],
       ['unexpected_error', 'failed'],
     ];
@@ -541,7 +494,7 @@ describe('program layers (withProgramLayer)', () => {
         baseRelay(),
         layer({ ready }),
         '3.3.0rc11',
-        view({ layerOffered: true, action: 'update', error, fromVersion: '3.3.0rc11' }),
+        view({ layerOffered: true, error, fromVersion: '3.3.0rc11' }),
       );
       expect(m.status).toMatchObject({ kind: 'update-failed', reason: expected });
     }
@@ -592,10 +545,10 @@ describe('program layers (withProgramLayer)', () => {
   });
 
   it('obeys the container layerOffered decision so app offer or app update-failed stands before ready layer (point 7 & finding 3)', () => {
-    // Container decided layerOffered=false (newer app RC): app update offered exactly as today, while back stays available.
+    // Container decided layerOffered=false (newer app RC): app update offered exactly as today.
     const appNewer = withProgramLayer(
       baseRelay({ current: '3.3.0rc11.post7301', phase: 'available', latest: '3.3.0rc12', has_update: true }),
-      layer({ active: '7301-aaaa11112222', ready, back: { name: 'sealed', version: '3.3.0rc11' } }),
+      layer({ active: '7301-aaaa11112222', ready }),
       '3.3.0rc11.post7301',
       view({ layerOffered: false }),
     );
@@ -603,7 +556,6 @@ describe('program layers (withProgramLayer)', () => {
     expect(appNewer.latest).toBe('3.3.0rc12');
     expect(appNewer.latestUrl).toBeUndefined();
     expect(appNewer.programOffer).toBeNull();
-    expect(appNewer.programBack).toEqual({ name: 'sealed', version: '3.3.0rc11' });
 
     // Container decided layerOffered=false because app status is `update-failed`: app failure stands before ready layer.
     const appFailed = withProgramLayer(

@@ -30,7 +30,7 @@ import { useInstanceAuthorization } from '../context/InstanceAuthorizationContex
 import type { PanelModels, UpdatePanelActions } from './update/UpdatePanel';
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
-import type { ProgramLayerAction, ProgramLayerView, UpdatePanelModel } from './update/updatePanelModel';
+import type { ProgramLayerView, UpdatePanelModel } from './update/updatePanelModel';
 import type { ProgramLayerLeft } from './update/types';
 import {
   activeSelfUpdateBlock,
@@ -100,7 +100,6 @@ type LocalProgramView = Omit<ProgramLayerView, 'layerOffered' | 'followTimedOut'
 
 const IDLE_PROGRAM_VIEW: LocalProgramView = {
   requesting: false,
-  action: null,
   error: null,
   waiting: false,
   fromVersion: null,
@@ -852,19 +851,18 @@ export const VersionBadge: React.FC<{
     }
   };
 
-  const handleProgramChange = async (action: ProgramLayerAction, program: string) => {
+  const handleProgramChange = async (program: string) => {
     if (!versionInfo || programView.requesting || programView.waiting) return;
     const fromVersion = versionInfo.current;
     programInitialLeftRef.current = versionInfo.program_layer?.left ?? null;
     setRemoteRequestError(null);
-    setProgramView({ requesting: true, action, error: null, waiting: false, fromVersion, timedOut: false });
+    setProgramView({ requesting: true, error: null, waiting: false, fromVersion, timedOut: false });
     try {
       const result = await api.requestProgramUpdate(program);
       if (unmountedRef.current) return;
       if (!result.ok) {
         setProgramView({
           requesting: false,
-          action,
           error: result.error || 'failed',
           waiting: false,
           fromVersion,
@@ -874,7 +872,7 @@ export const VersionBadge: React.FC<{
         return;
       }
       statusContext?.notifyRestarting?.();
-      setProgramView({ requesting: false, action, error: null, waiting: true, fromVersion, timedOut: false });
+      setProgramView({ requesting: false, error: null, waiting: true, fromVersion, timedOut: false });
     } catch (error) {
       if (unmountedRef.current) return;
       // A lost answer (cut connection, 502/504, or a body that is not Avibe's) may still have started
@@ -882,9 +880,9 @@ export const VersionBadge: React.FC<{
       const withoutAnswer = !(error instanceof ApiError) || error.code === null;
       if (withoutAnswer) {
         statusContext?.notifyRestarting?.();
-        setProgramView({ requesting: false, action, error: null, waiting: true, fromVersion, timedOut: false });
+        setProgramView({ requesting: false, error: null, waiting: true, fromVersion, timedOut: false });
       } else {
-        setProgramView({ requesting: false, action, error: 'failed', waiting: false, fromVersion, timedOut: false });
+        setProgramView({ requesting: false, error: 'failed', waiting: false, fromVersion, timedOut: false });
       }
     }
   };
@@ -1370,7 +1368,7 @@ export const VersionBadge: React.FC<{
     const actions = nativeState.hostActions;
     panelActions.check = { run: refresh, disabled: checkDisabled };
     if (layerOffered && readyLayer) {
-      panelActions.update = { run: () => void handleProgramChange('update', readyLayer.name), disabled: programBusy };
+      panelActions.update = { run: () => void handleProgramChange(readyLayer.name), disabled: programBusy };
     } else if (nativeState.phase === 'available') {
       panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading || programChanging };
       panelActions.skip = { run: () => void handleSkipDesktopUpdate(), ignoreRequest: Boolean(localRemoteRequest), disabled: upgrading || programChanging };
@@ -1383,7 +1381,7 @@ export const VersionBadge: React.FC<{
       panelActions.check = { run: () => { window.location.href = 'avibe://updates'; } };
     }
     if (layerOffered && readyLayer && canManageProgram) {
-      panelActions.update = { run: () => void handleProgramChange('update', readyLayer.name), disabled: programBusy };
+      panelActions.update = { run: () => void handleProgramChange(readyLayer.name), disabled: programBusy };
     }
   } else if (!versionInfo) {
     // Ownership is unknown until `/api/version` answers: allow retrying the read, never mutating actions.
@@ -1402,7 +1400,7 @@ export const VersionBadge: React.FC<{
     if (manager && actions.includes('prereleases')) panelActions.setPrereleases = (enabled) => void sendControl('prereleases', enabled);
     if (manager && actions.includes('auto_update')) panelActions.setAutoUpdate = (enabled) => void sendControl('auto_update', enabled);
     if (layerOffered && readyLayer && canManageProgram) {
-      panelActions.update = { run: () => void handleProgramChange('update', readyLayer.name), disabled: programBusy };
+      panelActions.update = { run: () => void handleProgramChange(readyLayer.name), disabled: programBusy };
     } else if (canRequestRemoteUpdate) {
       panelActions.update = {
         run: () => void handleUpgrade(),
@@ -1422,9 +1420,6 @@ export const VersionBadge: React.FC<{
       if (prereleases !== null) panelActions.setPrereleases = (enabled) => void handlePrereleasesToggle(enabled);
       if (autoUpdate !== null && !activeBlock) panelActions.setAutoUpdate = (enabled) => void handleAutoUpdateToggle(enabled);
     }
-  }
-  if (programLayer?.back && canManageProgram) {
-    panelActions.back = { run: () => void handleProgramChange('back', 'back'), disabled: programBusy };
   }
 
   // On another computer's instance the shell owns the panel; this page keeps no popover and no updater IPC.

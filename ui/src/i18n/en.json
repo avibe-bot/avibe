@@ -9918,8 +9918,8 @@
       "availableDetail": "Avibe restarts to finish. Your conversations and settings are kept.",
       "availableInstanceDetail": "{{name}} restarts to finish, usually within a minute or two. Running work may be interrupted.",
       "availableAppDetail": "Avibe on this computer restarts to finish. {{name}} is not affected.",
-      "layerAvailableDetail_one": "{{count}} change since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. You can switch back.",
-      "layerAvailableDetail_other": "{{count}} changes since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. You can switch back.",
+      "layerAvailableDetail_one": "{{count}} change since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted.",
+      "layerAvailableDetail_other": "{{count}} changes since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted.",
       "layerTouches": "{{detail}} It changes {{what}}. The database is backed up first.",
       "instanceUnauthorized": "Can't read {{name}}'s update status here.",
       "notChecked": "Not checked for updates yet",
@@ -9946,7 +9946,6 @@
       "withdrawnNoVersion": "The new version was withdrawn, so Avibe went back to this version. No data was deleted.",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",
-      "wentBackTo": "Back on {{version}}",
       "updatedNamed": "{{name}} updated",
       "updatedNamedTo": "{{name}} updated to {{version}}"
     },
@@ -10010,8 +10009,7 @@
       "check": "Check for updates",
       "refreshBuild": "Refresh build information",
       "updateNamed": "Update {{name}}",
-      "updateApp": "Update this app",
-      "backTo": "Back to {{version}}"
+      "updateApp": "Update this app"
     },
     "layerTouch": {
       "database": "the database",

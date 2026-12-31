@@ -313,31 +313,28 @@ export function ProgramLayerFrame({
   info,
   programLayer,
   layerOffered = Boolean(programLayer.ready),
-  desktop,
   phone = false,
 }: {
   info: VersionInfo;
   programLayer: ProgramLayerStatus;
   layerOffered?: boolean;
-  /** Desktop app's own updater state, when drawing the app's own window (with Skip). */
-  desktop?: DesktopUpdateState;
   phone?: boolean;
 }) {
-  const base = desktop
-    ? modelFromDesktopState(desktop, { current: info.current, checkedAt: desktop.checkedAt })
-    : modelFromDesktopRelay(info, quiet, 'this-desktop');
-  const model = withProgramLayer(base, programLayer, info.current, {
-    layerOffered,
-    requesting: false,
-    error: null,
-    waiting: false,
-  });
+  const model = withProgramLayer(
+    modelFromDesktopRelay(info, quiet, 'this-desktop'),
+    programLayer,
+    info.current,
+    {
+      layerOffered,
+      requesting: false,
+      error: null,
+      waiting: false,
+    },
+  );
   const changing = model.status?.kind === 'restarting';
   const actions: UpdatePanelActions = {
     check: { run: () => {}, disabled: changing },
     ...(model.status?.kind === 'available' ? { update: { run: () => {} } } : {}),
-    ...(desktop?.phase === 'available' && !layerOffered ? { skip: { run: () => {} } } : {}),
-    ...(model.programBack ? { back: { run: () => {} } } : {}),
     setPrereleases: () => {},
     setAutoUpdate: () => {},
     settingsBusy: changing,

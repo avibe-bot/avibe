@@ -416,7 +416,6 @@ describe('every combination of what the shell can report', () => {
           active: '7400-aaaa11112222',
           sealed_version: '3.3.0rc12',
           ready: null,
-          back: { name: 'sealed', version: '3.3.0rc12' },
           left: null,
           change: null,
         },
