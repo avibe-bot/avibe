@@ -864,19 +864,21 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
 def _never_ran(conn: Connection, session_id: str, turn_id: str, place: int | None) -> Unsaid | None:
     """All of speaking hangs on one command. On a machine where none can start (a broken installation, a folder that is gone) a careful
     model writes nothing beside its slip, for nobody reads it: he was left without a word, 3 times of 3 (Opus 5.6, 2026-12-31). So he
-    is shown what the last of its commands to this room would have said, once the line has come. Not where one of them ran: what
-    Avibe has refused was heard, and its reason too. One of these that cannot be read (``core.words_of_a_command``) counts as well."""
+    is shown what the last of its commands to this room would have said, once the line has come. The same where they ran and Avibe was not
+    there, as in a restart: nothing was taken in, and the line hung on the model's saying it again. Not where one was heard: what
+    Avibe has refused was, and its reason too. One of these that cannot be read (``core.words_of_a_command``) counts as well."""
     from core.agent_core.messages import message_from_dict
-    from core.words_of_a_command import said_in
+    from core.words_of_a_command import NOBODY_THERE, said_in
     from storage.message_revisions import work_of
     from storage.rooms import address_of
 
     if place is None:
         return None
     results = conn.execute(sql(  # By the Turn: most have none that never ran, and that is one short look.
-        "SELECT context_seq, json_extract(content_json, '$.message.tool_call_id') AS call, json_extract(content_json, '$.details.never_ran') AS never FROM agent_events "
+        "SELECT context_seq, json_extract(content_json, '$.message.tool_call_id') AS call, "
+        "json_extract(content_json, '$.details.never_ran') OR instr(content_json, :away) > 0 AS never FROM agent_events "
         "WHERE turn_id = :turn AND +session_id = :sid AND +event_type = 'tool_result' AND context_seq IS NOT NULL ORDER BY context_seq"),
-        {"turn": turn_id, "sid": session_id}).all()
+        {"turn": turn_id, "sid": session_id, "away": NOBODY_THERE}).all()
     if not any(row.never for row in results):
         return None
     gone, heard = lost(conn, turn_id, 0)
