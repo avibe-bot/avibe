@@ -481,10 +481,11 @@ def test_many_correspondents_make_one_order_and_a_page_asks_few_of_them(homes, m
     assert [row["id"] for row in _all(homes, bot="carol")] == [want[-1], want[0]] and len(asked) == 2
 
 
-def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):  # noqa: F811
+def test_only_who_manages_the_instance_in_his_own_browser(management_http, monkeypatch):  # noqa: F811
     path = "/api/mail/letters"
-    for role, source in (("viewer", None), ("member", None), ("owner", "organization_group")):
+    for role, source in (("viewer", None), ("owner", "organization_group")):
         assert management_http(role, access_source=source)("GET", path).status_code == 403
+    assert management_http("member")("GET", path).get_json().get("available") is not True  # Organization.
     client = ui_server.app.test_client()
     csrf_headers(client)
     config = V2Config.load()

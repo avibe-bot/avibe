@@ -296,11 +296,11 @@ describe('PermissionsPage state model', () => {
     // Only a Viewer is held back by a restricted Project; a Member gets the one-sentence rule covering Projects and Show Pages.
     expect(en.permissions.access.reads.viewer).toContain("you haven't restricted");
     expect(en.permissions.access.memberDoes).toBe(
-      'Can do what you can: read every Project, every Show Page and every word you and your Bots have exchanged, and have Agents run commands on the computer Avibe runs on. Cannot add or remove people, or unlink or transfer this Avibe.',
+      "Can do what you can: read every Project, every Show Page and every word you and your Bots have exchanged and their letters, send letters and mail in a Bot's name, and have Agents run commands on the computer Avibe runs on. Cannot add or remove people, or unlink or transfer this Avibe.",
     );
     expect(zh.permissions.access.reads.viewer).toContain('没有单独限制');
     expect(zh.permissions.access.memberDoes).toBe(
-      '能做的和你一样：看所有项目、展示页面，还有你和伙伴说过的每一句话，让 Agent 在运行 Avibe 的电脑上执行命令。不能加减成员、解绑或转让这台 Avibe。',
+      '能做的和你一样：能看所有项目、展示页面、你和伙伴说过的每一句话，还有伙伴往来的信；能以伙伴的名义寄信和邮件；能让 Agent 在运行 Avibe 的电脑上执行命令。不能加减成员，也不能解绑或转让这台 Avibe。',
     );
     for (const help of [en.permissions.projects.modeHelp.restricted, en.permissions.projects.modeHelp.owner_only]) expect(help).toContain('Members');
     for (const help of [zh.permissions.projects.modeHelp.restricted, zh.permissions.projects.modeHelp.owner_only]) expect(help).toContain('管理者');

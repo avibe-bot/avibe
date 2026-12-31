@@ -431,8 +431,9 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["resume", "refusal", "other", "model", "new"])
+@pytest.mark.parametrize("case", ["resume", "refusal", "other", "model", "new", "auth_scope", "wrong_reply"])
 async def test_acp_reopen_writes_only_once_to_same_session(tmp_path, case):
+    import json
     from types import SimpleNamespace
 
     async with make_agent_harness(tmp_path, record_rpc=True) as h:
@@ -446,6 +447,15 @@ async def test_acp_reopen_writes_only_once_to_same_session(tmp_path, case):
             route["thread_id"] = "other"
         if case == "model":
             route["model"] = "model-beta"
+        if case == "auth_scope":
+            # The saved route predates a sign-in change, not a change of Agent or model.
+            route["auth_scope"] = "personal:previous-generation"
+        if case == "wrong_reply":
+            # Unlike a stale local binding, this reaches session/resume with the
+            # right id. The peer answers that request with a different id.
+            state = json.loads(h.state_file.read_text(encoding="utf-8"))
+            state["sessions"]["sess-1"]["sessionId"] = "sess-2"
+            h.state_file.write_text(json.dumps(state), encoding="utf-8")
         fence = AsyncMock()
         h.agent.controller.session_turns = SimpleNamespace(fence_native_restart=fence)
         request = make_request(
@@ -464,6 +474,11 @@ async def test_acp_reopen_writes_only_once_to_same_session(tmp_path, case):
         await h.agent.handle_message(request)
         prompts = h.rpcs("session/prompt")
         assert len(h.rpcs("session/new")) == 1
+        if case == "auth_scope":
+            assert not h.rpcs("session/resume") and len(h.launches()) == 1
+        if case == "wrong_reply":
+            assert [r["params"]["sessionId"] for r in h.rpcs("session/resume")] == ["sess-1"]
+            assert not h.agent._sessions  # Do not retain the peer's other chat, even without a prompt.
         if case in {"resume", "refusal"}:
             fence.assert_awaited_once()
             assert len(prompts) == 2

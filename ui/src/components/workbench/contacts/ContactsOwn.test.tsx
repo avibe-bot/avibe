@@ -142,7 +142,7 @@ function renderContacts(options: {
             value={{
               remote: false,
               instanceKind: 'personal',
-              instanceRole: capabilities.is_instance_owner ? 'owner' : 'viewer',
+              instanceRole: capabilities.is_instance_owner ? 'owner' : capabilities.can_manage_instance ? 'member' : 'viewer',
               capabilities,
               letters,
             }}
@@ -198,7 +198,10 @@ const STUDIO: OwnAvibe = {
 };
 const ASK: OwnAvibeAsk = { id: 'ask-attic', avibe: 'attic', at: '2026-12-24T14:00:00Z', said_by: null, new_key: false, friend: false };
 
-function start(initial: { own?: OwnAvibe[]; own_asks?: OwnAvibeAsk[] }, options: Parameters<typeof renderContacts>[0] = {}) {
+function start(
+  initial: Parameters<typeof createFakeFriendsServer>[0] extends { initial?: infer I } ? I : never,
+  options: Parameters<typeof renderContacts>[0] = {},
+) {
   const server = createFakeFriendsServer({ initial });
   wireServers(server, createFakePartnerMailboxServer());
   renderContacts(options);
@@ -359,5 +362,73 @@ describe('「我的实例」', () => {
     start({});
     await screen.findByText('奶酪包');
     expect(document.querySelector('[data-contacts-kind="own"]')).toBeNull();
+  });
+
+  it('shows the owner other Avibes read-only to a Manager without answer buttons or account link, and renders Manager same_owner row/card copy', async () => {
+    const managerCaps = { ...OWNER_INSTANCE_CAPABILITIES, is_instance_owner: false, can_manage_instance: true };
+    const sameOwnerFriend = {
+      id: 'f-same',
+      address: 'helper@loft',
+      avibe: 'loft',
+      name: '小帮手',
+      named: true,
+      remark: null,
+      since: '2026-12-20T09:00:00Z',
+      last: null,
+      state: 'friend' as const,
+      key_changed: null,
+      same_owner: true,
+      same_owner_claim: false,
+      added_by: { kind: 'owner' as const, bot: null },
+      key_since: '2026-12-20T09:00:00Z',
+      with: [],
+    };
+    const repudiatedOwn = {
+      id: 'out-attic',
+      avibe: 'attic',
+      address: 'main@attic',
+      name: null,
+      at: '2026-12-24T14:00:00Z',
+      was: 'own' as const,
+      quiet: 0,
+    };
+    start(
+      {
+        own: [{ ...STUDIO, state: 'stopped', key_changed: { on: '2026-12-24', ask_at: null } }],
+        own_asks: [ASK],
+        friends: [sameOwnerFriend],
+        blocked: [repudiatedOwn],
+      },
+      { capabilities: managerCaps },
+    );
+
+    const ownSection = await found('[data-contacts-kind="own"]');
+    expect(within(ownSection).getByText('所有者的其他 Avibe')).toBeTruthy();
+    expect(within(ownSection).getByText('它是不是所有者的，要由所有者自己确认。')).toBeTruthy();
+    expect(within(ownSection).queryByRole('button', { name: '是我的' })).toBeNull();
+    expect(within(ownSection).queryByRole('button', { name: '不是我的' })).toBeNull();
+    // own_asks must not create an un-clearable waiting badge for a Manager.
+    expect(document.body.textContent).not.toContain('待你确认');
+
+    // same_owner friend row shows 「所有者的另一台」 (not 「我的另一台」) and its card uses kindOwnManager.
+    const friendRow = await found('[data-contact-handle="friend:f-same"]');
+    expect(friendRow.textContent).toContain('所有者的另一台');
+    expect(friendRow.textContent).not.toContain('我的另一台');
+    fireEvent.click(friendRow.closest('button')!);
+    expect(await screen.findByText('所有者另一台 Avibe 上的伙伴')).toBeTruthy();
+
+    // Stopped own card shows Manager copy + read-only line with zero answer buttons.
+    fireEvent.click((await found('[data-contact-handle="own-studio:main"]')).closest('button')!);
+    expect(await screen.findByText('所有者另一台 Avibe 上的伙伴 · studio')).toBeTruthy();
+    expect(screen.getAllByText('它是不是所有者的，要由所有者自己确认。').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByRole('button', { name: '是我的' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /不是我的/ })).toBeNull();
+
+    // Repudiated own blocked card shows Manager warning without avibe.bot account button or undo button.
+    fireEvent.click((await found('[data-contact-handle="blocked:out-attic"]')).closest('button')!);
+    expect(await screen.findByText('所有者说过，这台不是自己的。')).toBeTruthy();
+    expect(screen.getByText('它在所有者的账号里，可能有别人登录了那个账号。请告诉所有者。')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: '去看账号里的 Avibe' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '弄错了，是我的' })).toBeNull();
   });
 });

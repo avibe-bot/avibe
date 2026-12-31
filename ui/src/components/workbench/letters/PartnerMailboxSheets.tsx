@@ -193,10 +193,11 @@ export interface OpenMailboxSheetProps {
   onSubmit: (name: string) => Promise<MailboxActionResult>;
   onCompleted?: () => void;
   onNavigate?: (href: string) => void;
+  isOwner?: boolean;
 }
 
 function OpenMailboxSheetBody({
-  onOpenChange, bot, partnerName, snapshot, first, uncertainPending = false, resolveBotName, suggestName, onSubmit, onCompleted, onNavigate,
+  onOpenChange, bot, partnerName, snapshot, first, uncertainPending = false, resolveBotName, suggestName, onSubmit, onCompleted, onNavigate, isOwner = true,
 }: Omit<OpenMailboxSheetProps, 'open'>) {
   const { t } = useTranslation();
   const [name, setName] = useState('');
@@ -299,7 +300,7 @@ function OpenMailboxSheetBody({
                   : avibeBlock === 'not_offered' ? t('letters.mailbox.open.notOffered')
                     : t('letters.mailbox.open.unpaired')}
               </p>
-              {avibeBlock !== 'not_offered' ? (
+              {avibeBlock !== 'not_offered' && isOwner ? (
                 <Button variant="secondary" size="sm" className="self-start" asChild>
                   <SheetLink href={PAIR_AVIBE_HREF} onNavigate={onNavigate}>{t('letters.mailbox.open.goPair')}</SheetLink>
                 </Button>
@@ -309,13 +310,15 @@ function OpenMailboxSheetBody({
             <>
               <div className="flex h-11 items-center justify-between gap-2 rounded-lg border border-edge bg-field px-3">
                 <span className="min-w-0 truncate font-mono text-base text-foreground">{avibe}</span>
-                <SheetLink
-                  href={RENAME_AVIBE_HREF}
-                  onNavigate={onNavigate}
-                  className="shrink-0 text-xs text-muted underline underline-offset-4 transition-colors hover:text-foreground focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  {t('letters.mailbox.open.renameAvibe')}
-                </SheetLink>
+                {isOwner ? (
+                  <SheetLink
+                    href={RENAME_AVIBE_HREF}
+                    onNavigate={onNavigate}
+                    className="shrink-0 text-xs text-muted underline underline-offset-4 transition-colors hover:text-foreground focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {t('letters.mailbox.open.renameAvibe')}
+                  </SheetLink>
+                ) : null}
               </div>
               <p className="text-xs leading-relaxed text-muted">{t('letters.mailbox.open.avibeHint')}</p>
             </>

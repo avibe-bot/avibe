@@ -608,11 +608,14 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
             with invocation_authority(authority):
                 try:
                     cli._require_command_path_admission(path)
-                    if request.operation in ("letter.send", "letter.retract", "mail.propose"):
-                        from core.mail_box import owner
+                    if request.operation in ("letter.send", "letter.retract", "mail.propose", "mail.log", "mail.purge"):
+                        from core.mail_box import history_manager, manager
                         from vibe.authorization import InstanceAuthorizationError
                         try:
-                            owner()
+                            if request.operation in ("mail.log", "mail.purge"):
+                                history_manager()
+                            else:
+                                manager()
                         except InstanceAuthorizationError as exc:
                             raise cli.TaskCliError(str(exc), code=exc.code) from exc
                 except cli.TaskCliError as exc:

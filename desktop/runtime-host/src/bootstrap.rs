@@ -1276,6 +1276,24 @@ impl RuntimeHost {
         (status.phase == BootstrapPhase::Ready).then_some(status)
     }
 
+    /// Freeze the already-owned local launcher for a forward update only. This
+    /// neither changes adoption nor retires its live claim or Web listener.
+    pub fn update_drain(&self) -> Result<Option<crate::update_drain::UpdateDrain>, String> {
+        let state = self.launched_runtime();
+        if state.stopping || state.launch_pending() {
+            return Err("runtime_lifecycle_busy".into());
+        }
+        let Some(owner) = state.owner.clone() else {
+            return Ok(None);
+        };
+        let runtime_id = owner
+            .expected_runtime_id()
+            .ok_or("runtime_identity_unavailable")?
+            .to_owned();
+        let home = owner.runtime_home().ok_or("runtime_home_unavailable")?;
+        Ok(Some(crate::update_drain::UpdateDrain::new(owner, runtime_id, home)))
+    }
+
     /// Stops this shell's Runtime, scoped to its identity, for Stop and Quit.
     ///
     /// `Refused` with `not_owned` means the shell has no Runtime to stop, and
@@ -2639,6 +2657,25 @@ mod tests {
             self.stops.fetch_add(1, Ordering::SeqCst);
             CliOutcome::Completed
         }
+    }
+
+    #[test]
+    fn update_drain_never_resolves_an_unowned_runtime_or_changes_host_lifecycle() {
+        let counting = Arc::new(CountingLauncher::default());
+        let host = RuntimeHost::new(Arc::new(MineProbe), counting.clone(), RuntimeHostSettings::default());
+        assert!(host.update_drain().unwrap().is_none());
+        {
+            let mut state = host.launched_runtime();
+            state.owner = Some(Arc::new(counting.clone()));
+        }
+        // This test owner lacks a home; do not fall back to ambient discovery.
+        assert_eq!(host.update_drain().err().as_deref(), Some("runtime_home_unavailable"));
+        assert!(host.has_owned_runtime());
+        assert!(!host.launched_runtime().stopping);
+        host.launched_runtime().stopping = true;
+        assert_eq!(host.update_drain().err().as_deref(), Some("runtime_lifecycle_busy"));
+        assert_eq!(counting.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(counting.launches.load(Ordering::SeqCst), 0);
     }
 
     /// While a Stop, Quit, or uninstall is running, nothing starts a Runtime,

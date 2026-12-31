@@ -351,6 +351,32 @@ def test_admission_expires_and_is_bounded_per_subject():
     assert not rendezvous.is_admitted(CLIENT_ENDPOINT)
 
 
+def test_moving_the_retirement_keeps_the_endpoint_and_its_admissions(monkeypatch):
+    """While avibe.bot is silent the lifecycle lifts the key's daily limit (remote-direct-lifecycle.md)."""
+    elapsed = [100.0]
+    monkeypatch.setattr(direct_rendezvous, "suspend_elapsed", lambda: elapsed[0])
+    rendezvous = DirectRendezvous(clock=_Clock())
+    publisher = rendezvous.claim_publisher()
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)), retire_at=160.0, publisher=publisher)
+    first = _offer(rendezvous)
+    assert first["status"] == "ready" and rendezvous.is_admitted(CLIENT_ENDPOINT)
+    elapsed[0] = 161.0
+    assert not rendezvous.is_admitted(CLIENT_ENDPOINT) and _offer(rendezvous)["status"] == "unavailable"
+    rendezvous.set_retirement(None, publisher=object())  # not this lifecycle's endpoint
+    assert not rendezvous.is_admitted(CLIENT_ENDPOINT)
+    rendezvous.set_retirement(None, publisher=publisher)
+    again = _offer(rendezvous)
+    assert rendezvous.is_admitted(CLIENT_ENDPOINT)
+    assert again["status"] == "ready" and again["generation"] == first["generation"]
+    assert again["endpoint"] == first["endpoint"]
+    rendezvous.set_retirement(160.0, publisher=publisher)
+    assert not rendezvous.is_admitted(CLIENT_ENDPOINT)
+    # Nothing is published: there is nothing to move.
+    rendezvous.publish(None, publisher=publisher)
+    rendezvous.set_retirement(None, publisher=publisher)
+    assert _offer(rendezvous)["status"] == "unavailable"
+
+
 def test_publish_refuses_anything_but_a_public_endpoint_id():
     rendezvous = DirectRendezvous(_Clock())
 
@@ -1043,6 +1069,32 @@ def test_path_guard_batch_is_independent_of_path_use_and_the_offer(instance, cap
                         ("age_min", True), ("age_min", -1), ("age_min", 1441),
                         ("held", False), ("held", 1.0), ("held", -1), ("held", 2**31)))):
         assert ask(invalid) == []
+
+
+def test_dial_faults_log_one_fixed_word_and_source_each_and_change_nothing(instance, caplog):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    client = _signed_in(config)
+    plain = _post(client, _body()).get_json()
+    caplog.set_level("INFO", logger="vibe.direct_rendezvous")
+    caplog.clear()
+    rows = [{"word": "key_changed", "from": "memory", "count": 1}, {"word": "no_answer", "from": "answer", "count": 15},
+            {"word": "no_answer", "from": "memory", "count": 2}]
+    answer = _post(client, {**_body(), "dial_faults": rows}).get_json()
+    assert {k: v for k, v in answer.items() if k not in ("issued_at", "expires_at", "client")} == {
+        k: v for k, v in plain.items() if k not in ("issued_at", "expires_at", "client")}
+    lines = [r.getMessage() for r in caplog.records if "dial_fault" in r.getMessage()]
+    assert lines == [
+        "direct rendezvous dial_fault word=key_changed from=memory count=1 client=ios",
+        "direct rendezvous dial_fault word=no_answer from=answer count=15 client=ios",
+        "direct rendezvous dial_fault word=no_answer from=memory count=2 client=ios",
+    ]
+    for bad in ([], rows * 3, [{"word": "192.168.1.20", "from": "memory", "count": 1}], [{**rows[0], "from": "page"}],
+                [{**rows[0], "count": 0}], [{**rows[0], "count": True}], [{**rows[0], "host": "x"}], [rows[0], rows[0]],
+                "no_answer", [rows[0], {"word": "no_answer"}]):
+        caplog.clear()
+        assert _post(client, {**_body(), "dial_faults": bad}).get_json()["status"] == "ready"
+        assert [r for r in caplog.records if "dial_fault" in r.getMessage()] == []
 
 
 def test_startup_is_bounded_and_independent_of_the_offer_and_path_use(instance, caplog):

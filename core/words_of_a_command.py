@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 import shlex
 
+#: What ``vibe send`` says to an Agent when nobody was there to take it in. By the time that is read the service is back.
+NOBODY_THERE = "Not sent: Avibe was not there at that moment, it may have been restarting. Send it again."
 #: A text as it stands, whatever the shell: in single quotes, or in double ones without a sign that a shell replaces.
 _PLAIN = r"""'[^'\n]*'|"[^"$`\\\n]*\""""
 _STATEMENT = re.compile(rf"""\s*(?:

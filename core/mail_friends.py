@@ -56,6 +56,17 @@ class Contact:
         return self.nickname or self.display_name
 
 
+def require_may_lift_instance_block(conn, scope: dict, instance_id: str | None, *, is_owner: bool) -> None:
+    """Only the Owner may lift or overwrite a whole-instance block placed by his own 'not mine'."""
+    if is_owner or not instance_id or "@" in instance_id:
+        return
+    from core import mail_own
+    from vibe.authorization import InstanceAuthorizationError
+
+    if _entry(conn, scope, mail_own.NO, instance_id) is not None and _entry(conn, scope, "blocked", instance_id) is not None:
+        raise InstanceAuthorizationError("owner")
+
+
 def _entry(conn, scope, kind, slot):
     return conn.execute(select(work).filter_by(**scope, kind=kind, slot=slot)).first()
 
@@ -386,7 +397,7 @@ class Friends:
             _put(conn, self.scope, "list", "", state, mail._now())
             return True
 
-    def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, remark=None, same_owner=None, by=None, wrote=None) -> None:
+    def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, remark=None, same_owner=None, by=None, wrote=None, is_owner: bool = True) -> None:
         """The first address of an Avibe, or of one whose key changed the first that he adds again, with the pair of keys that avibe.bot has for it now.
         It counts at once. ``by``: the partner that proposed it. ``wrote``: the Avibe whose letter he adds it from,
         and with a stranger's its key (`stranger_scope`)."""
@@ -394,6 +405,7 @@ class Friends:
             raise MailError("self")
         mail_pins.validate_peer(peer, self.binding, self.label)
         mail_names.check_name(name)
+        require_may_lift_instance_block(conn, self.scope, peer.instance_id, is_owner=is_owner)
         existing = _friend(conn, self.scope, peer.instance_id)
         again = existing and _again(existing)
         if existing and existing.state in _ACTIVE and not again:
@@ -472,12 +484,16 @@ class Friends:
         with self.store._connection(write=True, history=True) as conn:
             self.unblock_in(conn, entry_id)
 
-    def unblock_in(self, conn, entry_id):
-        row = conn.execute(work.delete().filter_by(**self.scope, kind="blocked", id=entry_id).returning(work.c.slot, work.c.payload_json)).first()
+    def unblock_in(self, conn, entry_id, *, is_owner: bool = True):
+        row = conn.execute(select(work.c.slot, work.c.payload_json).filter_by(**self.scope, kind="blocked", id=entry_id)).first()
         if not row:
             raise MailError("changed")
-        name, _, instance = row.slot.rpartition("@")
-        friend, was = _friend(conn, self.scope, instance), json.loads(row.payload_json).get("was")
+        require_may_lift_instance_block(conn, self.scope, row.slot, is_owner=is_owner)
+        deleted = conn.execute(work.delete().filter_by(**self.scope, kind="blocked", id=entry_id).returning(work.c.slot, work.c.payload_json)).first()
+        if not deleted:
+            raise MailError("changed")
+        name, _, instance = deleted.slot.rpartition("@")
+        friend, was = _friend(conn, self.scope, instance), json.loads(deleted.payload_json).get("was")
         if was is not None and friend and friend.state in ("friend", "stopped") and not stands(conn, self.scope, friend, name):
             also(conn, self.scope, friend, name, mail._now(), uid=entry_id, **was)  # It stood in Contacts beside somebody else of its Avibe, and does again.
         changed(conn)

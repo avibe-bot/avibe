@@ -72,10 +72,11 @@ Updates:
 Remote access:
 
 - `vibe remote login` — bind this computer to an avibe.bot account by signing in at a link; no key. The user runs it by hand in a terminal on that computer; it refuses whatever Avibe started: a Session, a Task, a Watch. `vibe remote` alone does the same on an unbound computer. See [Remote access](remote-access.md).
-- `vibe remote pair <key>` — only for a key avibe.bot already gave the user; otherwise `vibe remote login`
+- `vibe remote pair` — for a key avibe.bot already gave the user. He runs it by hand in a terminal on that computer, or turns on remote access in Devices; it refuses whatever Avibe started, as `vibe remote login` does
 - `vibe remote status [--json]` — show tunnel + OIDC state
 - `vibe remote start` / `vibe remote stop` — manage the cloudflared tunnel after binding
 - `vibe remote rebind` — bind this computer again. The user runs it by hand in a terminal on that computer; it refuses an Agent, a Task, a script or a pipe. See [Remote access](remote-access.md).
+- `vibe remote allow` — let in a new device that waits to be confirmed. By hand only, like `rebind`.
 
 Screenshots:
 

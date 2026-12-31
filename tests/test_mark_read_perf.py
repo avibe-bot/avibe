@@ -1200,6 +1200,8 @@ def test_unauthorized_mark_read_returns_404_without_write_lock_or_unread_scan(
         domain="member.avibe.bot",
     )
     headers = csrf_headers(client, remote_origin)
+    # Its first request writes the device down, once and never waiting for the store: tests/test_known_devices.py.
+    assert client.get("/api/devices", base_url=remote_origin, environ_base=remote_peer).status_code in (200, 403)
 
     unread_summary_calls = 0
     real_unread_summary = messages_service.unread_summary

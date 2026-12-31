@@ -44,6 +44,7 @@ from core.process_isolation import (
     processes_carrying_marker,
     stamp_process_home,
 )
+from vibe import switch_proof
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
 from vibe.service_prewarm import ACK_FD_ENV, GO_FD_ENV, ServicePrewarm
@@ -107,6 +108,7 @@ class ProcessStartInfo:
     pid: int | None = None
     reused: bool = False
     launch: ServiceLaunch | None = None
+    answers: bool | None = None
 
     def capture(self, pid: int, *, reused: bool) -> int:
         self.pid = pid
@@ -1997,14 +1999,23 @@ def _owned_python_options(argv, env):
         return {'env': env}
     if not (python.parent.parent / 'pyvenv.cfg').is_file():
         return {'env': env}
-    if os.path.normcase(str(python)) == os.path.normcase(sys.executable):
-        base = getattr(sys, '_base_executable', None)
-    else:
-        base = _windows_venv_base(python)
+    current = os.path.normcase(str(python)) == os.path.normcase(sys.executable)
+    base = getattr(sys, '_base_executable', None) if current else _windows_venv_base(python)
     if not base or not Path(base).is_absolute() or not Path(base).is_file():
         raise OSError('Cannot locate the selected virtual environment’s base Python')
     if python.samefile(base):
-        return {'env': env}
+        if not current or sys.prefix == sys.base_prefix:
+            return {'env': env}
+        # A directly launched service can report the redirector as its own base.
+        # Bypass it again so the worker sees the service as parent. Only this
+        # running generation already has a launcher to fall back to.
+        try:
+            base = _windows_venv_base(python)
+            if not base.is_file() or python.samefile(base):
+                raise OSError('No distinct base Python')
+        except OSError:
+            logger.warning('Cannot locate the Python behind %s; keeping the venv launcher', python)
+            return {'env': env}
     # As in multiprocessing on Windows: lpApplicationName is the base image,
     # argv[0] identifies the requested generation and CPython opens that venv.
     return {'executable': str(base), 'env': {**(os.environ if env is None else env), '__PYVENV_LAUNCHER__': str(python)}}
@@ -2461,7 +2472,12 @@ class _RuntimePidRecord:
 
 
 def recorded_ui_matches(pid: int, *, timeout_seconds: float = 0.5) -> bool:
-    """Whether ``pid`` is the UI process currently recorded for this home, by its start token.
+    """Whether ``pid`` is the UI process currently recorded for this home (``recorded_pid_matches``)."""
+    return recorded_pid_matches(paths.get_runtime_ui_pid_path(), pid, timeout_seconds=timeout_seconds)
+
+
+def recorded_pid_matches(path: Path, pid: int, *, timeout_seconds: float = 0.5) -> bool:
+    """Whether ``pid`` is the process recorded at ``path``, of the service or the UI, by its start token.
 
     The kernel-resolved peer PID must equal the recorded PID and the live process
     must carry the recorded start token. A released numeric-only record, a numeric
@@ -2477,7 +2493,7 @@ def recorded_ui_matches(pid: int, *, timeout_seconds: float = 0.5) -> bool:
     from storage.lock import MigrationLockTimeout
 
     try:
-        record = _RuntimePidRecord.read(paths.get_runtime_ui_pid_path(), timeout_seconds=timeout_seconds)
+        record = _RuntimePidRecord.read(path, timeout_seconds=timeout_seconds)
     except MigrationLockTimeout:
         raise
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
@@ -3307,13 +3323,13 @@ def maybe_systemd_scope_prefix() -> list[str]:
     if governance_mode == "disabled":
         return []
     if not _ensure_linger_enabled(allow_enable=governance_mode == "enabled"):
-        logger.warning(
+        logger.info(
             "cgroup scope bootstrap: could not confirm user linger; "
             "starting service without a delegated user scope"
         )
         return []
     if not _systemd_run_self_test_ok():
-        logger.warning(
+        logger.info(
             "cgroup scope bootstrap: systemd-run self-test failed; "
             "starting service without a delegated user scope"
         )
@@ -3482,6 +3498,7 @@ def service_environment(base: Mapping[str, str]) -> dict[str, str]:
     env = {**base, "VIBE_DISABLE_STDOUT_LOGGING": "1", SHUTDOWN_INTENT_ENV: "1"}
     env.pop(GO_FD_ENV, None)
     env.pop(ACK_FD_ENV, None)
+    env.pop(switch_proof.SECRET_ENV, None)  # Only the Web UI answers with it, and only it removes it.
     return env
 
 
@@ -3830,6 +3847,16 @@ def wait_for_ui_server(host: str, port: int, timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.1)
     return ui_server_healthy(host, port)
+
+
+def _wait_for_ui_and_service(ui_pid: int, service_pid: int, host: str, port: int, timeout: float = 30.0) -> bool:
+    """Whether the UI answers with the service behind it. Neither is waited for once it has ended."""
+    deadline = time.monotonic() + timeout
+    while not (healthy := ui_server_healthy(host, port)) and time.monotonic() < deadline:
+        if not pid_alive(ui_pid) or not pid_alive(service_pid):
+            break
+        time.sleep(0.1)
+    return healthy
 
 
 def wait_for_desktop_startup_ready(
@@ -4305,7 +4332,10 @@ def start_ui(
     require_bind: bool = False,
     start_info: ProcessStartInfo | None = None,
     launcher: ServiceLauncher | None = None,
+    service_pid: int | None = None,
 ):
+    """``service_pid``: the service was started just before, and the UI is ready only with it. ``start_info`` then says
+    whether both answer, for the caller to tell the person."""
     from vibe.desktop_runtime import normalize_desktop_port
 
     port = normalize_desktop_port(port)
@@ -4323,14 +4353,15 @@ def start_ui(
                 existing_pid = None
         if existing_pid and pid_alive(existing_pid):
             is_ui_server = _claim_recorded_ui(existing_pid)
-            if is_ui_server and ui_server_compatible(host, port):
+            foreign = is_ui_server and _ui_of_another_program(existing_pid)
+            if is_ui_server and not foreign and ui_server_compatible(host, port):
                 if start_info is not None:
                     start_info.capture(existing_pid, reused=True)
                 return existing_pid
             if is_ui_server:
                 # Let the original launcher finish binding. Take no admission lock
                 # here: the child needs it. Re-read and reclaim after every wait.
-                remaining = _ui_start_remaining(existing_pid) if record.start_token is not None else 0.0
+                remaining = _ui_start_remaining(existing_pid) if record.start_token is not None and not foreign else 0.0
                 now = time.monotonic()
                 deadline = min(deadline, now + remaining)
                 if now < deadline:
@@ -4381,7 +4412,9 @@ def start_ui(
         pid = spawn_background(argv, pid_path, "ui_stdout.log", "ui_stderr.log", env=env, **spawn_kwargs)
         if require_bind:
             _wait_for_ui_bind(pid, port, result_path)
-    if wait_for_ready and not wait_for_ui_server(host, port):
+    if wait_for_ready and service_pid is not None and start_info is not None:
+        start_info.answers = _wait_for_ui_and_service(pid, service_pid, host, port)
+    elif wait_for_ready and not wait_for_ui_server(host, port):
         logger.warning(
             "Started UI pid=%s but required health checks did not pass for %s",
             pid,
@@ -4953,6 +4986,26 @@ def _claim_recorded_ui(pid: int) -> bool:
     return is_ui_server
 
 
+def _ui_of_another_program(pid: int) -> bool:
+    """Whether this UI was started for a change of program that never came to its end.
+
+    Every program layer of one app has the same Runtime id. A change starts its
+    UI with the layer's name (`vibe/program_layer_switch.py`); one that was cut
+    off can leave that UI serving while the program before is started again.
+    """
+
+    from core.program_layer import SEALED, sealed_loader
+
+    loader = sealed_loader()
+    if loader is None:
+        return False
+    try:
+        started_for = psutil.Process(pid).environ().get(loader.TRY_ENV)
+    except (psutil.Error, OSError):
+        return False
+    return bool(started_for) and started_for != (os.environ.get(loader.TRY_ENV) or loader.active or SEALED)
+
+
 def claim_desktop_runtime_start(*, include_ui: bool = True) -> None:
     """Raise ``DesktopRuntimeClaimRefused`` unless what a desktop start would reuse or replace is its Runtime's.
 
@@ -5185,7 +5238,46 @@ def _settle_desktop_roles(
     return list(survivors.values())
 
 
-def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
+def desktop_update_controller_owner(runtime_id: str) -> tuple[int, str] | None:
+    """Pin the lock owner independently of when its control endpoint is published."""
+    from vibe.desktop_runtime import desktop_runtime_id
+
+    try:
+        available, pid = service_instance_lock_available()
+        if available or pid is None:
+            return None
+        process = psutil.Process(pid)
+        if desktop_runtime_id(process.environ()) != runtime_id:
+            return None
+        start = process_start_token(pid)
+        if start is not None and process.is_running():
+            return pid, start
+    except (psutil.Error, OSError):
+        pass
+    return None
+
+
+def desktop_update_cut_matches_owner(
+    owner: tuple[int, str] | None, targets: list[psutil.Process],
+) -> bool:
+    """The stop snapshot and any service lock occupant must agree with the pin."""
+    if owner is None:
+        return False
+    pid, start = owner
+    try:
+        if any(p.pid != pid or (p.is_running() and process_start_token(pid) != start) for p in targets):
+            return False
+        available, holder = service_instance_lock_available()
+        # An exited predecessor is fine if the lock is still empty: the stop
+        # will only use its previously captured process handles.
+        return available or (holder == pid and process_start_token(pid) == start)
+    except (psutil.Error, OSError):
+        return False
+
+
+def stop_desktop_runtime(
+    runtime_id: str, *, before_signal: Callable[[list[psutil.Process]], None] | None = None,
+) -> DesktopRuntimeStopResult:
     """Stop only what the desktop Runtime ``runtime_id`` started.
 
     Discovery is one scan of this user's processes for the id they inherited
@@ -5229,8 +5321,13 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     def targets(role: str) -> list[psutil.Process]:
         return [entry.process for entry in found if entry.report.role == role and not entry.lineage]
 
+    # Forward updates bind the handoff to this snapshot, before any signal.
+    # Use the captured process handles even if the owner changes after proof.
+    service_targets = targets("service")
+    if before_signal is not None:
+        before_signal(service_targets)
     with _SERVICE_LOCK:
-        _stop_desktop_processes(targets("service"))
+        _stop_desktop_processes(service_targets)
     _stop_desktop_processes(targets("ui"))
     from vibe.desktop_backends import reap_abandoned_desktop_backend_installs
 

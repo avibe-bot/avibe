@@ -11,12 +11,12 @@ export type BotRuntimeStatus = 'idle' | 'running' | 'failed';
 
 // The instance's visible Bots (docs/plans/bots.md D1, D5) and the live state
 // the avatar strip draws from. `BotsProvider.tsx` splits the readable roster
-// (everyone who can read the instance) from owner-only management state; this
+// (everyone who can read the instance) from the managers' state; this
 // module is the component-free handle consumers import.
 export interface BotsState {
   /** Readable Bot roster is enabled for this reader (`can_read_instance`). */
   enabled: boolean;
-  /** Owner-only Bot management (add, edit profile, remove, reset, hide details, limit). */
+  /** Bot management, for who manages the instance (add, edit profile, remove, reset, hide details, limit). */
   canManage: boolean;
   /** In display order, the server's (docs/plans/bots.md D13): the main Bot first, then by
    *  when the user last wrote to each. While a list is held (`holdOrder`) it keeps the order

@@ -108,6 +108,96 @@ chmod 755 "$HOME/.opencode/bin/opencode"
     )
 
 
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_native_codex_existing_target_refuses_before_download(native_case, monkeypatch, language):
+    target = native_case["home"] / ".local/bin/codex"
+    target.parent.mkdir(parents=True)
+    target.symlink_to("missing")
+    monkeypatch.setattr(api, "_configured_backend_language", lambda: language)
+    result = api._install_native_codex(str, mode="install", version=None)
+    assert not result["ok"] and result["code"] == "repair_path_conflict"
+    assert "Codex" in result["message"] and "OpenCode" not in result["message"]
+    assert target.is_symlink() and not native_case["network"].exists()
+
+
+def test_native_codex_windows_uses_only_process_policy_and_explicit_release(tmp_path, monkeypatch):
+    target = tmp_path / "bin/codex.exe"
+    guards = {"CODEX_INSTALL_DAEMON_ONLY", "CODEX_INSTALL_DEFER_SELECTION", "CODEX_INSTALL_IF_LATEST",
+              "CODEX_INSTALL_IF_CURRENT", "CODEX_UPDATE_FROM_RELEASE"}
+    monkeypatch.setattr(api, "os", SimpleNamespace(name="nt", path=os.path))
+    monkeypatch.setattr(api, "native_vendor_install_target", lambda _: target)
+    monkeypatch.setattr(api, "_command_env_for", lambda _: dict.fromkeys(guards, "1"))
+    monkeypatch.setattr(api, "resolve_cli_path", lambda name: name + ".exe")
+    monkeypatch.setattr(api, "_run_install_command", lambda name, cmd, truncate, **kw: (cmd, kw))
+    cmd, kwargs = api._install_native_codex(str, mode="install", version="0.180.0")
+    assert cmd == ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                   "irm https://chatgpt.com/codex/install.ps1 -ErrorAction Stop | iex"]
+    assert guards.isdisjoint(kwargs["env"])
+    assert kwargs["env"]["CODEX_RELEASE"] == kwargs["expected_version"] == "0.180.0"
+    assert kwargs["expected_path"] == str(target)
+
+
+def test_native_codex_fresh_install_verifies_launcher_not_internal_layout(native_case):
+    case = native_case
+    launcher = case["home"] / ".local/bin/codex"
+    case["script"].write_text('''set -eu
+mkdir -p "$CODEX_INSTALL_DIR"
+printf '#!/bin/sh\\necho codex-cli 0.180.0\\n' > "$CODEX_INSTALL_DIR/codex"
+chmod +x "$CODEX_INSTALL_DIR/codex"
+''')
+    result = api._install_native_codex(str, mode="install", version="0.180.0")
+    assert result["ok"] and result["path"] == str(launcher), result
+    assert case["persist"] == [("codex", str(launcher))]
+    assert identify_repair_source("codex", str(launcher)) is None
+
+
+def test_native_codex_install_upgrade_and_repair_keep_the_vendor_launcher(native_case, monkeypatch):
+    case = native_case
+    launcher = case["home"] / ".local/bin/codex"
+    monkeypatch.setattr(api, "_configured_agent_cli_path", lambda _: "codex")
+    monkeypatch.setenv("CODEX_HOME", case["env"]["CODEX_HOME"])
+    case["env"].update(NPM_CONFIG_PREFIX="/unrelated", CODEX_INSTALL_DIR="/unrelated", CODEX_RELEASE="bad")
+    # Stream the actual standalone layout from a local curl fixture. Neither
+    # the service PATH nor the command discovers the newly created directory.
+    case["script"].write_text('''set -eu
+[ "$CODEX_NON_INTERACTIVE" = 1 ]
+[ "$CODEX_INSTALL_DIR" = "$HOME/.local/bin" ]
+root="$CODEX_HOME/packages/standalone"
+version="$CODEX_RELEASE"
+if [ "$version" = latest ]; then version=0.180.0; fi
+mkdir -p "$root/releases/$version/bin" "$CODEX_INSTALL_DIR"
+printf '#!/bin/sh\\necho codex-cli %s\\n' "$version" > "$root/releases/$version/bin/codex"
+chmod +x "$root/releases/$version/bin/codex"
+ln -sfn "$root/releases/$version" "$root/current"
+ln -sf "$root/current/bin/codex" "$CODEX_INSTALL_DIR/codex"
+''')
+    previous = api.resolve_cli_path
+
+    def resolve(name, **kwargs):
+        if name in {"codex", str(launcher)}:
+            return str(launcher) if launcher.is_file() else None
+        return previous(name, **kwargs)
+
+    monkeypatch.setattr(api, "resolve_cli_path", resolve)
+    first = api.install_agent("codex")
+    assert first["ok"] and first["path"] == str(launcher), first
+    assert case["observations"][-1]["version"] == "0.180.0"
+    monkeypatch.setattr(api, "_is_npm_codex_install", lambda _: pytest.fail("native switched to npm"))
+    assert api.install_agent("codex", version="0.181.0")["ok"]
+    assert case["observations"][-1]["version"] == "0.181.0"
+    launcher.resolve().write_text("#!/bin/sh\nexit 1\n")
+    assert api.install_agent("codex", version="0.182.0")["ok"]
+    assert case["observations"][-1]["version"] == "0.182.0"
+    assert case["persist"] and all(path == str(launcher) for _, path in case["persist"])
+    # A successful vendor exit with a stale release must not certify the pin.
+    case["persist"].clear()
+    case["script"].write_text("exit 0\n")
+    mismatch = api.install_agent("codex", version="0.183.0")
+    assert not mismatch["ok"] and mismatch["code"] == "version_mismatch"
+    assert "Codex" in mismatch["message"] and "OpenCode" not in mismatch["message"]
+    assert not case["persist"]
+
+
 def old_cli(case, *, hang=False, misleading=False):
     body = f'from pathlib import Path\nimport time,sys\nwith Path({str(case["old"])!r}).open("a") as log:log.write("version probe\\n")\n'
     body += "time.sleep(60)\n" if hang else f"print({'1.2.15' if misleading else 'broken'!r})\nsys.exit(1)\n"

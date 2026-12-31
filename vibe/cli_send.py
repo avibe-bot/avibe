@@ -126,7 +126,7 @@ def caller_has_mailbox(env: Mapping[str, str] | None = None) -> bool:
         from vibe.authorization import (
             AuthorizationContext,
             current_invocation_authority,
-            require_room_owner,
+            require_manager,
         )
 
         capture = cli._PARSER_CAPTURE.get() if env is None else None
@@ -145,7 +145,7 @@ def caller_has_mailbox(env: Mapping[str, str] | None = None) -> bool:
         if not session:
             return False
         if authority is not None:
-            require_room_owner(authority)
+            require_manager(authority)
         config = V2Config.load(recover=False, persist_migrations=False)
         cloud = config.remote_access.vibe_cloud
         ctx = authority or AuthorizationContext()
@@ -446,6 +446,13 @@ def _has_caller() -> bool:
     return caller_context_from_env() is not None
 
 
+def _nobody_there() -> int:
+    """The command of an Agent runs on while Avibe stops and starts. In a terminal the service is simply not running."""
+    from core.words_of_a_command import NOBODY_THERE
+
+    return _error(NOBODY_THERE if _has_caller() else "Not sent: the Avibe service is not running.")
+
+
 def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
     if room_address:
         return _error(ROOM_UNCERTAIN.format(address=room_address), code="execution_unknown")
@@ -470,8 +477,10 @@ def _read_words(text_file: str | None) -> tuple[str, str | None]:
                 data = ""
         else:
             data = Path(text_file).read_bytes() if text_file else ""
-        from vibe.cli_text import closed, file_text
+        from vibe.cli_text import closed, file_text, lost_on_the_way
         typed = text_file in (None, "-", "/dev/stdin")
+        if typed and (lost := lost_on_the_way(data)):
+            return "", lost
         text = file_text(data, "stdin" if typed else "--text-file")
         if typed:
             text, broken = closed(text)
@@ -745,7 +754,7 @@ def _send_letter(args: argparse.Namespace) -> int:
     try:
         response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS + wait)
     except internal_client.InternalServerUnavailable:
-        return _error("Not sent: the Avibe service is not running.")
+        return _nobody_there()
     except internal_client.InternalServerTimeout:
         return _uncertain()
     if response["execution"] == "execution_unknown":
@@ -889,7 +898,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         except internal_client.InternalServerUnavailable:
             if attempt > 0:
                 return _uncertain(later=later, room_address=room_target)
-            return _error("Not sent: the Avibe service is not running.")
+            return _nobody_there()
         except internal_client.InternalServerTimeout:
             if attempt + 1 < attempts:
                 continue

@@ -3,15 +3,19 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
-import { desktopEn as en } from '../i18n/desktop';
+import { desktopEn as en, desktopZh as zh } from '../i18n/desktop';
 import { AccountApp } from './AccountApp';
-import type { InstanceSwitch } from './bridge';
+import type { DesktopClientState, InstanceSwitch } from './bridge';
 
 const send = vi.hoisted(() => vi.fn(async () => null));
 const update = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 const bridge = vi.hoisted(() => ({ failed: false, error: null as string | null }));
 // What the shell reports for the selected instance; absent from a shell that predates it.
-const shown = vi.hoisted(() => ({ instance: undefined as unknown, switching: undefined as InstanceSwitch | undefined }));
+const shown = vi.hoisted(() => ({
+  instance: undefined as unknown,
+  switching: undefined as InstanceSwitch | undefined,
+  stateOverride: null as Partial<DesktopClientState> | null,
+}));
 vi.mock('./useAccountClient', () => ({
   useAccountClient: () => bridge.failed ? { error: 'bridge_unavailable', send, state: null } : ({
     error: bridge.error,
@@ -31,10 +35,11 @@ vi.mock('./useAccountClient', () => ({
       remote_auxiliary: 'disabled_incomplete',
       ...(shown.instance === undefined ? {} : { instance_update: shown.instance }),
       instance_switch: shown.switching,
+      ...shown.stateOverride,
     },
   }),
 }));
-afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); update.value = {}; bridge.failed = false; bridge.error = null; shown.instance = undefined; shown.switching = undefined; window.history.replaceState(null, '', '/'); });
+afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); update.value = {}; bridge.failed = false; bridge.error = null; shown.instance = undefined; shown.switching = undefined; shown.stateOverride = null; window.history.replaceState(null, '', '/'); });
 
 // ui/design: update/panel/trusted-view
 it('AUTH-SETUP-178 the trusted update view acts on this computer\'s desktop app with the same panel', async () => {
@@ -362,3 +367,198 @@ it('shows Opening on This device while returning local and reports failure on it
   expect(localRow.querySelector('[role="alert"]')!.textContent).toBe(en.desktopAccount.errors.request);
   expect(within(localRow as HTMLElement).getByRole('button', { name: en.common.retry })).toBeTruthy();
 });
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable when this sign-in could not be saved says signed in but not remembered, not a network error (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    shown.stateOverride = {
+      account: { status: 'verifying', identity: null, email: 'max@example.test', gate: null, methods: [] },
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: null },
+    };
+    const signedInUnsaved: Partial<DesktopClientState> = {
+      generation: 5,
+      account: { status: 'signed_in', identity: { id: 'fixture', email: 'max@example.test' }, email: 'max@example.test', gate: null, methods: [] },
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    send.mockImplementation(async (action: { type: string }) => {
+      if (action.type === 'verify_otp') {
+        shown.stateOverride = signedInUnsaved;
+        bridge.error = 'credentials_unavailable';
+        return { version: 1, request_id: 'r1', ok: false, state: signedInUnsaved, error: { code: 'credentials_unavailable' } };
+      }
+      return null;
+    });
+    const view = render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    await act(async () => {
+      fireEvent.change(document.querySelector('#mobile-login-code')!, { target: { value: '123456' } });
+    });
+    await act(async () => {
+      view.rerender(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    });
+    expect(screen.getByRole('alert').textContent).toBe(copy.desktopAccount.errors.credentialsNotSaved);
+    expect(screen.queryByText(copy.desktopAccount.errors.request)).toBeNull();
+  },
+);
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'stale credentials_unavailable from launch restore does not say not remembered after a successful saved sign-in (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    shown.stateOverride = {
+      account: { status: 'verifying', identity: null, email: 'max@example.test', gate: null, methods: [] },
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const signedInSaved: Partial<DesktopClientState> = {
+      generation: 5,
+      account: { status: 'signed_in', identity: { id: 'fixture', email: 'max@example.test' }, email: 'max@example.test', gate: null, methods: [] },
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      // Native keeps enrollment.error_code across persist; the page must not show "not remembered" or a network error.
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    send.mockImplementation(async (action: { type: string }) => {
+      if (action.type === 'verify_otp') {
+        shown.stateOverride = signedInSaved;
+        bridge.error = null;
+        return { version: 1, request_id: 'r1', ok: true, state: signedInSaved };
+      }
+      return null;
+    });
+    const view = render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    await act(async () => {
+      fireEvent.change(document.querySelector('#mobile-login-code')!, { target: { value: '123456' } });
+    });
+    await act(async () => {
+      view.rerender(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    });
+    expect(document.querySelector('[data-account-details]')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(copy.desktopAccount.errors.credentialsNotSaved)).toBeNull();
+    expect(screen.queryByText(copy.desktopAccount.errors.request)).toBeNull();
+  },
+);
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable from an earlier instance switch does not say not remembered on the Account page (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    shown.stateOverride = {
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    expect(document.querySelector('[data-account-details]')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(copy.desktopAccount.errors.credentialsNotSaved)).toBeNull();
+    expect(screen.queryByText(copy.desktopAccount.errors.request)).toBeNull();
+  },
+);
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable newly set during TOTP enrollment shows signed in but not remembered on recovery codes (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    shown.stateOverride = {
+      account: { status: 'second_factor_required', identity: null, email: 'max@example.test', gate: 'enroll', methods: [] },
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: null },
+    };
+    const enrolledUnsaved: Partial<DesktopClientState> = {
+      generation: 4,
+      account: { status: 'signed_in', identity: { id: 'fixture', email: 'max@example.test' }, email: 'max@example.test', gate: null, methods: [] },
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    send.mockImplementation(async (action: { type: string }) => {
+      if (action.type === 'begin_totp_enrollment') {
+        return { version: 1, request_id: 'r0', ok: true, state: { generation: 4 }, result: { type: 'totp_enrollment', uri: 'otpauth://totp/test', qrSvg: '<svg/>', secret: 'SECRET' } };
+      }
+      if (action.type === 'finish_totp_enrollment') {
+        shown.stateOverride = enrolledUnsaved;
+        return {
+          version: 1, request_id: 'r1', ok: true, state: enrolledUnsaved,
+          result: { type: 'totp_enrolled', method: { id: 'm1', kind: 'totp', name: 'Auth', createdAt: '2026-12-31T00:00:00Z', lastUsedAt: null }, recoveryCodes: ['ABCD-1234'] },
+        };
+      }
+      return null;
+    });
+    const view = render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    fireEvent.click(screen.getByRole('button', { name: copy.desktopAccount.addAuthenticator }));
+    await waitFor(() => expect(document.querySelector('#factor-code')).toBeTruthy());
+    fireEvent.change(document.querySelector('#factor-code')!, { target: { value: '123456' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: copy.desktopAccount.finishFactor }));
+    });
+    await act(async () => {
+      view.rerender(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    });
+    expect(screen.getByText('ABCD-1234')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toBe(copy.desktopAccount.errors.credentialsNotSaved);
+  },
+);
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable when opening another instance says not opened on that instance row, not a network error (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=instances');
+    shown.stateOverride = {
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: null },
+      catalog: {
+        status: 'ready',
+        instances: [{
+          id: 'studio', name: 'Studio', host: 'studio.avibe.bot', url: 'https://studio.avibe.bot',
+          relationship: 'owner', owner_email: null, available: true,
+        }],
+      },
+    };
+    let finish!: (value: unknown) => void;
+    send.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as never);
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+
+    const studioRow = document.querySelector('[data-instance-id="studio"]')!;
+    fireEvent.click(studioRow.querySelector('button')!);
+    await act(async () => { finish({ ok: false, error: { code: 'credentials_unavailable' }, state: { generation: 4 } }); });
+    expect(studioRow.querySelector('[role="alert"]')!.textContent).toBe(copy.desktopAccount.errors.credentialsSwitchNotSaved);
+    expect(screen.queryByText(copy.desktopAccount.errors.request)).toBeNull();
+  },
+);
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable on switch recovery view (signed in) says not opened, not a network error (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=sign-out');
+    shown.stateOverride = {
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    expect(screen.getByRole('alert').textContent).toBe(copy.desktopAccount.errors.credentialsSwitchNotSaved);
+  },
+);
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable when sign-out could not clear says signed out and press Retry, not a network error (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=sign-out');
+    shown.stateOverride = {
+      account: { status: 'signed_out', identity: null, email: null, gate: null, methods: [] },
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    expect(screen.getByRole('alert').textContent).toBe(copy.desktopAccount.errors.credentialsNotCleared);
+    expect(screen.getByRole('button', { name: copy.common.retry })).toBeTruthy();
+    expect(screen.queryByText(copy.desktopAccount.errors.request)).toBeNull();
+  },
+);

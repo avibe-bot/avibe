@@ -43,14 +43,36 @@ class DelegationSafetyNet:
         #: else: somebody who is never at rest would never be told of. After a restart the time begins anew.
         self._since: dict[str, float] = {}
         self._met: set[str] = set()
+        # No lock, writer query, or timer: only the serial scanner mutates
+        # the builder. Fall back to a wake until we have a full pass.
+        self._recipients: frozenset[str] | None = None
+        self._collecting: set[str] | None = None
+
+    def concerns_session(self, session_id: str | None, source_session_id: str | None = None) -> bool:
+        recipients = self._recipients
+        # Another Run in the same Session, or a letter it sent which never
+        # reached its destination, can be the last thing holding a notice back.
+        if recipients is None:
+            return True
+        if not session_id:
+            return bool(recipients)
+        return session_id in recipients or source_session_id in recipients
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         store = self.service.request_store.sqlite_backend
         if store is None:
             return [], False
+        if cursor is None:
+            self._collecting = set()
+            self._recipients = None
+        if occupied:
+            # Excluded rows can be anywhere, including an earlier page.
+            self._collecting = None
         with store.engine.connect() as conn:
             rows = list(conn.execute(candidate_query(limit=limit + 1, cursor=cursor, occupied=occupied)).mappings())
             page = rows[:limit]
+            if self._collecting is not None:
+                self._collecting.update(row["recipient_session_id"] for row in page)
             cache = _ScanCache()
             sids_to_prefetch = [
                 sid
@@ -71,6 +93,9 @@ class DelegationSafetyNet:
         if len(rows) <= limit:  # Through all that are open: the others have been answered or told.
             self._since = {run: at for run, at in self._since.items() if run in self._met or run in occupied}
             self._met = set()
+            if self._collecting is not None:
+                self._recipients = frozenset(self._collecting)
+                self._collecting = None
         return items, len(rows) > limit
 
     def _may_still_answer(self, run_id: str) -> bool:

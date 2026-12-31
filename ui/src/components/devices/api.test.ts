@@ -90,6 +90,17 @@ describe('devicesApi', () => {
     await expect(devicesApi.changeConnection('direct', true)).resolves.toEqual({ operationId: null });
   });
 
+  it('says how many devices count as confirmed once the switch for new ones is on', async () => {
+    fetched.mockResolvedValue(answer(200, { guard: { on: true, can_change: true }, known: 3 }));
+    await expect(devicesApi.setGuard(true)).resolves.toBe(3);
+    expect([fetched.mock.calls[0][0], fetched.mock.calls[0][1].method, fetched.mock.calls[0][1].body]).toEqual(['/api/devices/guard', 'PUT', '{"on":true}']);
+    fetched.mockResolvedValue(answer(200, { guard: { on: false, can_change: true } }));
+    await expect(devicesApi.setGuard(false)).resolves.toBe(0);
+    fetched.mockResolvedValue(answer(200, { state: 'gone' }));
+    await expect(devicesApi.answerWaiting('k 1', true)).resolves.toBe('gone');
+    expect(fetched.mock.calls[2][0]).toBe('/api/devices/waiting/k%201');
+  });
+
   it('keeps the activity cursor, and asks for the next page with it', async () => {
     fetched.mockResolvedValue(answer(200, { items: [{ id: 'e1', at: '2026-11-21T01:00:00Z', kind: 'signedIn', device_id: 'd1' }], next_cursor: 'c/2 ' }));
     const page = await devicesApi.activity(() => 'Chrome', 'c 1');
