@@ -217,7 +217,9 @@ program being left (`vibe/program_layer_switch.py`):
    the program it left, and that layer is not offered on this computer again.
 
 A layer that is withdrawn, or whose key the root no longer names, is left within
-a minute. A pointer to a layer that no longer may run is dropped when the
+a minute. A program on trial whose restart job was cut off before it could
+accept it gives way to the accepted one in one to two minutes. A pointer to a
+layer that no longer may run is dropped when the
 service starts, so every `vibe` command runs the program the service runs.
 `history.jsonl` keeps one line for every change, with its reason.
 
