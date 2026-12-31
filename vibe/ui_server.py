@@ -18146,7 +18146,11 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             )
             if event_type == 'session.activity' and fields:
                 from storage import room_journal
-                room_journal.stamp_activity(conn, data['session_id'], fields)
+                try:
+                    room_journal.stamp_activity(conn, data['session_id'], fields)
+                except Exception:
+                    # A failed hint is never a reason to lose a live list update.
+                    logger.debug('Room sequence unavailable', exc_info=True)
     except Exception:
         logger.warning('List projection unavailable', exc_info=True)
         # Placement is optional; a failed list read must not swallow a

@@ -1966,19 +1966,20 @@ def changed_transcript_rows(conn: Connection, *, session_id: str, ids: list[str]
 
     if not ids:
         return {}
-    changes = {mid: None for mid in ids if not mid.startswith(TOPIC_INPUT)}
-    in_room = messages.c.session_id == session_id
-    query = select(messages).where(messages.c.id.in_(changes), in_room, messages.c.type.in_(types))
+    changes = {mid: None for mid in ids if not mid.lower().startswith(TOPIC_INPUT)}
+    query = select(messages).where(messages.c.id.in_(changes), messages.c.session_id == session_id)
     if _mask:
-        visible = and_(*_history_membership(_mask))
+        # Test membership even if a row since the cut also changed type.
+        # Never name a hidden historical id, not even as a removal.
+        visible = and_(*context_visibility.visible(_mask, messages))
         records = []
-        for row in conn.execute(query.add_columns(visible.label("_shown"))).mappings():
-            if row["_shown"]:
+        for row in conn.execute(query.add_columns(visible.label('_shown'))).mappings():
+            if not row['_shown']:
+                changes.pop(row['id'], None)
+            elif row['type'] in types:
                 records.append(row)
-            else:
-                changes.pop(row["id"], None)
     else:
-        records = conn.execute(query.where(*_history_membership(None))).mappings().all()
+        records = conn.execute(query.where(messages.c.type.in_(types), *_history_membership(None))).mappings().all()
     payloads = _transcript_payloads(
         conn, records, authorization_context, revisions=revision_display.Projection(conn, authorization_context),
         include_local_error_detail=authorization_context.can_manage_instance,

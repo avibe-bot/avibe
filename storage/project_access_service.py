@@ -410,8 +410,6 @@ def chat_visibility_role(
     - When `bot_conversation=True`, live visible partner main chats delegate to `bot_conversation_roles`
       (read-only `"viewer"` for 查看者; `"owner"`/`"member"` for managers).
     """
-    from storage import empty_topic
-
     if not context or not context.can_read_instance or not session_id:
         return None
     if bot_conversation and is_bot_session(conn, session_id):
@@ -427,21 +425,23 @@ def chat_visibility_role(
     ).first()
     if row is None:
         return None
+    return _chat_role(context, session_id, row, lambda pid: get_effective_project_role(conn, context, pid))
+
+
+def _chat_role(context, session_id, row, project_role):
+    """One decision, whether a single room or its whole page supplied the facts."""
+    from storage import empty_topic
+
     if not empty_topic.visible_to_context(row.metadata_json, context):
         return None
-
-    if is_partner_topic(session_id) or row.visibility == "topic":
+    pid = project_id_from_scope_id(row.scope_id)
+    if is_partner_topic(session_id) or row.visibility == 'topic':
         if manages(context):
             return context.instance_role
-        pid = project_id_from_scope_id(row.scope_id)
-        if pid and is_active_project(conn, pid) and can_read_project(conn, context, pid):
-            return "viewer"
-        return None
-
-    pid = project_id_from_scope_id(row.scope_id)
+        return 'viewer' if pid and role_allows(project_role(pid), 'viewer') else None
     if pid is None:
         return context.instance_role if manages(context) else None
-    return get_effective_project_role(conn, context, pid)
+    return project_role(pid)
 
 
 def chat_visibility_sql(context: AuthorizationContext | None, *, archived: bool = False):
@@ -538,6 +538,62 @@ def _digest_projects(conn: Connection, context: AuthorizationContext):
             if role_allows(role, 'viewer')}
 
 
+class ReaderAccess:
+    """Project and roster facts shared by the digest and the current page. Never cached across reads."""
+
+    def __init__(self, conn: Connection, context: AuthorizationContext):
+        from storage.agent_session_rows import visible_bot_details
+
+        self.context = context
+        self.partners = visible_bot_details(conn, can_manage=context.can_manage_instance)
+        self.projects = {} if manages(context) else _digest_projects(conn, context)
+
+    def digest(self) -> str:
+        basis = dict(role=self.context.instance_role or '', projects=self.projects, partners=self.partners)
+        encoded = json.dumps(basis, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        return hashlib.sha256(encoded).hexdigest()[:32]
+
+    def rooms(self, conn: Connection, rows):
+        from storage import empty_topic
+        from storage.agent_session_rows import reserved_chat_ids
+
+        context = self.context
+        if not context.can_read_instance:
+            return
+        reserved = reserved_chat_ids(conn)
+        hidden_by_agent = dict(self.partners.values())
+        projects = self.projects
+        if manages(context) and not context.is_instance_owner:
+            # A manager can also read an archived Project, but not a dangling scope.
+            wanted = {row.scope_id for row in rows if project_id_from_scope_id(row.scope_id)}
+            if wanted:
+                projects = {project_id_from_scope_id(scope): context.instance_role for scope in conn.scalars(
+                    select(scopes.c.id).where(scopes.c.id.in_(wanted), scopes.c.platform == 'avibe', scopes.c.scope_type == 'project'))}
+
+        def project_role(pid):
+            return 'owner' if context.is_instance_owner else projects.get(pid)
+
+        for row in rows:
+            if row.visibility not in ('foreground', 'topic'):
+                continue
+            if row.id in reserved:
+                # Removed partners cannot fall through to the manager's root-chat rule.
+                if row.id not in self.partners or not empty_topic.visible_to_context(row.metadata_json, context):
+                    continue
+                role, hidden = context.instance_role, self.partners[row.id][1]
+            else:
+                role = _chat_role(context, row.id, row, project_role)
+                if not role_allows(role, 'viewer'):
+                    continue
+                hidden = False
+                if is_partner_topic(row.id):
+                    # A removed partner's topics are readable, but never their details.
+                    meta = empty_topic._parse_metadata(row.metadata_json)
+                    agent = meta.get('partner_agent_id') if row.visibility == 'topic' else None
+                    hidden = hidden_by_agent.get(agent, True) if isinstance(agent, str) else True
+            yield row, {'role': role, 'details_hidden': hidden}
+
+
 def reader_access_digest(conn: Connection, context: AuthorizationContext) -> str:
     """A digest of what ``context`` may read.
 
@@ -551,13 +607,4 @@ def reader_access_digest(conn: Connection, context: AuthorizationContext) -> str
     one changes the digest, as gaining one does.
     """
 
-    basis: dict[str, Any] = {"role": context.instance_role or ""}
-    # A partner may be hidden or change its detail policy without touching
-    # any room. Use the same roster projection as the conversation reader;
-    # never hash (or return) the ids of another reader's private rooms.
-    from storage.agent_session_rows import visible_bot_details
-    basis['partners'] = visible_bot_details(conn, can_manage=context.can_manage_instance)
-    if not (context.can_manage_projects and context.can_manage_instance):
-        basis["projects"] = _digest_projects(conn, context)
-    encoded = json.dumps(basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:32]
+    return ReaderAccess(conn, context).digest()

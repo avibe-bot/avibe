@@ -24,24 +24,6 @@ class UnreadableRoom(Exception):
     """A missing room and a room outside the reader's scope have one refusal."""
 
 
-def _access(conn, context, sid):
-    role = project_access_service.chat_visibility_role(conn, context, sid, bot_conversation=True)
-    if not project_access_service.role_allows(role, "viewer"):
-        return None
-    return {"role": role, "details_hidden": messages_service.details_hidden(conn, sid, context)}
-
-
-def _listed(conn, context, rows):
-    # Private empty rooms remain private even from a manager, and a hidden
-    # partner must not fall through to the manager's ordinary root-chat rule.
-    from storage import empty_topic
-    for row in rows:
-        if row.visibility not in ("foreground", "topic") or not empty_topic.visible_to_context(row.metadata_json, context):
-            continue
-        if access := _access(conn, context, row.id):
-            yield row, access
-
-
 _GLOBAL = "SELECT session_id, seq FROM sync_changes WHERE seq>? ORDER BY seq LIMIT ?"
 _SCOPED = ("SELECT entity_id, message_type, seq FROM sync_changes "
            "WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?")
@@ -53,8 +35,9 @@ class Pull:
         self.conn = conn
         self.context = context
         self.position = room_journal.position(conn)
+        self.access = project_access_service.ReaderAccess(conn, context)
         self.meta = dict(reader=reader, instance_role=context.instance_role, incarnation=self.position.incarnation,
-                         floor_seq=self.position.floor, access_digest=project_access_service.reader_access_digest(conn, context))
+                         floor_seq=self.position.floor, access_digest=self.access.digest())
 
     def _page(self, rows, limit):
         # Only a full page might have more. Never derive progress from the
@@ -65,8 +48,8 @@ class Pull:
     def _rooms(self, ids):
         if not ids:
             return []
-        rows = self.conn.execute(select(agent_sessions).where(agent_sessions.c.id.in_(list(ids))))
-        return list(_listed(self.conn, self.context, rows))
+        rows = self.conn.execute(select(agent_sessions).where(agent_sessions.c.id.in_(list(ids)))).all()
+        return list(self.access.rooms(self.conn, rows))
 
     def visible(self, ids: list[str]) -> dict:
         access = {row.id: access for row, access in self._rooms(ids)}

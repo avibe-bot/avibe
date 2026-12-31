@@ -188,7 +188,7 @@ def test_LSYNC_004_partner_rooms_private_empty_and_an_offline_downgrade(rooms):
         assert main not in {c['session_id'] for c in _pull(reader)['changes']}
 
 
-def test_LSYNC_011_events_keep_the_sequence_of_their_own_words_and_projection(rooms):
+def test_LSYNC_011_events_keep_the_sequence_of_their_own_words_and_projection(rooms, monkeypatch):
     from vibe import ui_server
     from vibe.authorization import instance_owner_context
 
@@ -211,6 +211,51 @@ def test_LSYNC_011_events_keep_the_sequence_of_their_own_words_and_projection(ro
         payload = json.dumps({'type': name, 'data': data})
         delivered = json.loads(ui_server._workbench_payload_for_delivery(context, name, payload))['data']
         assert delivered['seq'] == (original if name == 'message.new' else changed)['seq']
+
+    def unavailable(*_):
+        raise RuntimeError('No sequence hint')
+
+    monkeypatch.setattr('storage.room_journal.stamp_activity', unavailable)
+    ordinary = json.loads(ui_server._workbench_payload_for_delivery(context, name, payload))['data']
+    assert ordinary['project_id'] == ids['project_a'] and ordinary['sorted_at']
+    assert ordinary == {key: value for key, value in delivered.items() if key != 'seq'}
+
+
+def test_LSYNC_004_page_access_has_no_per_room_queries(rooms):
+    """A page shares a single roster and policy projection, even across many topics."""
+    from sqlalchemy import event
+    from storage.room_sync import Pull
+    from tests.two_rooms import open_conversation, open_topic
+    from vibe.authorization import AuthorizationContext
+
+    _, ids, engine, _ = rooms
+    main = open_conversation('main')
+    topic = open_topic(main, project_id=ids['project_a'])
+    with engine.begin() as conn:
+        held = [main]
+        for n in range(8):
+            for sid, source in [(f'top{n:010d}', topic), (f'ses{n:010d}', ids['session_a'])]:
+                held.append(sid)
+                conn.exec_driver_sql('''INSERT INTO agent_sessions
+                    (id, scope_id, agent_backend, agent_variant, session_anchor, native_session_id,
+                     status, visibility, metadata_json, created_at, updated_at)
+                    SELECT ?, scope_id, agent_backend, agent_variant, ?, ?, status, visibility,
+                           metadata_json, created_at, updated_at FROM agent_sessions WHERE id=?''', (sid, sid, sid, source))
+    for role in ('owner', 'member', 'viewer'):
+        context = AuthorizationContext(is_remote=True, instance_role=role, subject='alice', email='alice@example.com')
+        with engine.connect() as conn:
+            expected = {sid: dict(role=project_access_service.chat_visibility_role(conn, context, sid, bot_conversation=True),
+                                  details_hidden=messages_service.details_hidden(conn, sid, context)) for sid in held}
+            assert all(entry['role'] for entry in expected.values())
+            queries = []
+            event.listen(conn, 'before_cursor_execute', lambda *args: queries.append(args[2]))
+            page = Pull(conn, context, 'reader').visible(held)
+            assert page['room_access'] == expected
+            assert len(queries) <= 9, len(queries)
+            queries.clear()
+            snapshot = Pull(conn, context, 'reader').sessions(None, None, 200)
+            assert set(held).issubset(c['session_id'] for c in snapshot['changes'])
+            assert len(queries) <= 23, len(queries)
 
 
 def test_LSYNC_017_pages_and_event_tags_seek_by_their_own_key(rooms):
