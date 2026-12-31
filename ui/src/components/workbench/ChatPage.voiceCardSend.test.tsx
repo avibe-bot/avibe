@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import type {
@@ -280,6 +280,35 @@ vi.mock('../../context/InstanceAuthorizationContext', () => ({
   }),
 }));
 
+const partnerBot = {
+  handle: 'cso',
+  display_name: 'Security',
+  avatar: null,
+  role: '',
+  session_id: 'ses_cso',
+  agent_name: 'claude',
+  agent_backend: 'claude',
+  model: 'claude-opus',
+  reasoning_effort: 'medium',
+  status: 'active',
+};
+
+vi.mock('../../context/BotsContext', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../context/BotsContext')>();
+  return {
+    ...actual,
+    useBots: () => ({
+      ...actual.useBots(),
+      enabled: true,
+      loaded: true,
+      listed: true,
+      bots: [partnerBot],
+      botForSession: (id: string | null | undefined) => (id === partnerBot.session_id ? partnerBot : undefined),
+      botForHandle: (handle: string | null | undefined) => (handle === partnerBot.handle ? partnerBot : undefined),
+    }),
+  };
+});
+
 vi.mock('../../context/ComposerBridgeContext', () => ({
   useRegisterComposerTarget: () => undefined,
 }));
@@ -340,8 +369,10 @@ vi.mock('./useShowPageAnnotation', () => ({
 import { ChatPage } from './ChatPage';
 import { DeferredMentionEditor } from './deferredMentionEditor';
 import { PendingVoiceTakes } from '../voice/PendingVoiceTakes';
+import { describeInRooms, testRoom } from './rooms.testkit';
 
-const SESSION = 'ses_voice_card_503';
+let room = testRoom('ordinary', 'ses_cso', 'ses_voice_card_503');
+let SESSION = room.id;
 
 const defaultAgents: VibeAgentBrief[] = [
   {
@@ -386,6 +417,7 @@ const makeSession = (): WorkbenchSession => ({
   updated_at: '2026-12-31T05:00:00Z',
   last_active_at: '2026-12-31T05:00:00Z',
   metadata: {},
+  ...room.fields,
 });
 
 const makeMsg = (id: string, text: string, extra: Partial<WorkbenchMessage> = {}): WorkbenchMessage => ({
@@ -434,12 +466,18 @@ const ownBubblesWith = (text: string) =>
     (el) => !el.closest('[aria-hidden="true"]') && (el.textContent ?? '').includes(text),
   );
 
+const queueRowsWith = (text: string) =>
+  Array.from(document.querySelectorAll<HTMLElement>('[data-queue-row]')).filter(
+    (el) => !el.closest('[aria-hidden="true"]') && (el.textContent ?? '').includes(text),
+  );
+
 const keptCardsWith = (text: string) =>
   Array.from(document.querySelectorAll<HTMLElement>('[role="status"]')).filter(
     (el) => (el.textContent ?? '').includes('voice.pending.ready') && (el.textContent ?? '').includes(text),
   );
 
-const visibleCopiesOf = (text: string) => ownBubblesWith(text).length + keptCardsWith(text).length;
+const visibleCopiesOf = (text: string) =>
+  ownBubblesWith(text).length + queueRowsWith(text).length + keptCardsWith(text).length;
 
 const clickCardSend = (text: string) => {
   const card = keptCardsWith(text)[0];
@@ -492,7 +530,15 @@ const holdAndSpeak = async (spoken: string, pointerId = 1) => {
   return fake;
 };
 
-describe('ChatPage spoken message failure and kept-card Send', () => {
+describeInRooms(
+  'ChatPage spoken message failure and kept-card Send',
+  ['ordinary', 'main', 'topic'],
+  'ses_cso',
+  (nextRoom) => {
+    room = nextRoom;
+    SESSION = nextRoom.id;
+  },
+  (roomKind) => {
   beforeAll(async () => {
     await DeferredMentionEditor.preload();
     await loadVoiceRuntime();
@@ -516,25 +562,27 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
       await deleteVoiceTake(take.id);
     }
 
-    mocks.api.getSessionBootstrap.mockImplementation(async () => ({
-      session: makeSession(),
+    mocks.api.getSessionBootstrap.mockImplementation(async (requestedSessionId: string) => ({
+      session: { ...makeSession(), id: requestedSessionId },
       capabilities: { can_chat: true },
       agents: defaultAgents,
       default_agent_name: 'claude',
       config: { ui: {} },
-      messages: [...serverMessages],
+      messages: requestedSessionId === SESSION ? [...serverMessages] : [],
       next_after_id: null,
       next_before_id: null,
       turn_state: idleTurnState,
-      queued: [...serverQueue],
+      queued: requestedSessionId === SESSION ? [...serverQueue] : [],
       draft: { text: '', updated_at: null },
     }));
-    mocks.api.listSessionMessages.mockImplementation(async () => ({
-      messages: [...serverMessages],
+    mocks.api.listSessionMessages.mockImplementation(async (requestedSessionId: string) => ({
+      messages: requestedSessionId === SESSION ? [...serverMessages] : [],
       next_after_id: null,
       next_before_id: null,
     }));
-    mocks.api.listSessionQueue.mockImplementation(async () => ({ queued: [...serverQueue] }));
+    mocks.api.listSessionQueue.mockImplementation(async (requestedSessionId: string) => ({
+      queued: requestedSessionId === SESSION || requestedSessionId === room.person ? [...serverQueue] : [],
+    }));
     mocks.api.getTurnState.mockResolvedValue(idleTurnState);
     mocks.api.getWorkbenchPrefs.mockResolvedValue({ steer_messages: false });
     mocks.api.getSessionActivity.mockResolvedValue({ groups: [] });
@@ -554,7 +602,7 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
       if (path.includes('/api/asr/status')) {
         return Promise.resolve(Response.json({ available: true, consent: 'granted', app_hold: false }));
       }
-      if (path.endsWith('/messages') && init?.method === 'POST') {
+      if (path.endsWith(`/sessions/${SESSION}/messages`) && init?.method === 'POST') {
         const reply = deferred<Response>();
         posts.push({ body: JSON.parse(String(init.body)), reply });
         return reply.promise;
@@ -566,6 +614,7 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
   afterEach(async () => {
     cleanup();
     forgetSessionUnacknowledgedSends(SESSION);
+    if (room.person !== SESSION) forgetSessionUnacknowledgedSends(room.person);
     const existing = await readVoiceTakes();
     for (const take of existing) {
       setVoiceTakeLive(take.id, false);
@@ -623,9 +672,17 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
 
     await waitFor(() => expect(posts).toHaveLength(3));
     expect(posts[2]!.body.metadata.client_message_id).toBe(firstClientId);
-    expect(visibleCopiesOf('first spoken take')).toBe(1);
-    expect(ownBubblesWith('first spoken take')).toHaveLength(1);
+    // In partner rooms (main/topic), steering lands directly in the transcript; in an ordinary chat
+    // whose turn just started on POST #2, the in-flight retry stands once in the queue strip.
+    if (roomKind === 'ordinary') {
+      await waitFor(() => expect(queueRowsWith('first spoken take')).toHaveLength(1));
+      expect(ownBubblesWith('first spoken take')).toHaveLength(0);
+    } else {
+      await waitFor(() => expect(ownBubblesWith('first spoken take')).toHaveLength(1));
+      expect(queueRowsWith('first spoken take')).toHaveLength(0);
+    }
     expect(keptCardsWith('first spoken take')).toHaveLength(0);
+    expect(visibleCopiesOf('first spoken take')).toBe(1);
 
     // Server answers 201 (deduplicated): single solid bubble, card gone, zero undelivered marks.
     const row1 = serverRow(posts[2]!, 'm-first');
@@ -822,7 +879,9 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
     await openChat();
 
     await waitFor(() => expect(ownBubblesWith('already stored before 503')).toHaveLength(1));
+    await waitFor(async () => expect(await readVoiceTakes(SESSION)).toHaveLength(0));
     await waitFor(() => expect(keptCardsWith('already stored before 503')).toHaveLength(0));
+    expect(ownBubblesWith('already stored before 503')).toHaveLength(1);
     expect(visibleCopiesOf('already stored before 503')).toBe(1);
   });
 
@@ -903,7 +962,7 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
       act(() => mocks.events?.onMessageNew?.(incoming));
     }
     await act(async () => {
-      mocks.events?.onQueueUpdated?.({ session_id: SESSION });
+      mocks.events?.onQueueUpdated?.({ session_id: room.person });
       await new Promise((r) => setTimeout(r, 30));
     });
     expect(mocks.events?.onMessageNew).toBeTypeOf('function');
