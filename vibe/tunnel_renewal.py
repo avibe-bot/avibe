@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import lru_cache
 import hashlib
@@ -27,7 +27,7 @@ from config.v2_config import V2Config, try_config_file_lock
 from vibe import binding_admission, binding_health, runtime, system_secrets as system
 from vibe.account_session_revoke import pairing_epoch
 
-ENABLED = False
+ENABLED = True
 _BEFORE = 'open_before_token'
 _AFTER = 'open_after_token'
 _OPERATION = 'sys.remote.vibe_cloud.default.renewal'
@@ -62,10 +62,15 @@ def _attempt_path():
     return paths.get_runtime_dir() / 'remote-access-renewal.lock'
 
 
-def attempt_busy() -> bool:
+def _lane_path():
+    # Separate from attempt ownership: a token request names no survivor.
+    return paths.get_runtime_dir() / 'remote-access-renewal-lane.lock'
+
+
+def lane_busy() -> bool:
     """Under L, another UI may own a trial or a completion in flight."""
     from storage.lock import probe_lock_holder
-    return probe_lock_holder(_attempt_path()) == 'held'
+    return probe_lock_holder(_lane_path()) == 'held'
 
 
 def retire() -> None:
@@ -134,8 +139,10 @@ def _write(doc, step, *, terminal=False):
 
 def status(config) -> dict:
     try:
-        doc = _read(pairing_epoch(config))
+        doc = _read(pairing_epoch(config)) if _path().is_file() else None
         step = _step(doc, config)
+        if step in (_BEFORE, _AFTER) and doc['step'].get('asleep') is True:
+            return {'renewal': 'asleep'}
         if step == 'refused' and doc['step'].get('reason') in ('closed', 'renewed_elsewhere'):
             return {'renewal': step, 'renewal_reason': doc['step']['reason']}
         return {'renewal': step}
@@ -149,7 +156,10 @@ def reporting(config, current, error=None):
         return error
     try:
         doc = _read(pairing_epoch(config))
-        if _step(doc, config) not in (_BEFORE, _AFTER) or (_step(doc, config) == _AFTER and _matches_stored_token(config)):
+        if not doc or doc['step'].get('asleep') is True:
+            return error
+        step = _step(doc, config)
+        if step not in (_BEFORE, _AFTER) or (step == _AFTER and _matches_stored_token(config)):
             return error
         if _grace and _grace[:2] == (doc['epoch'], doc['started_at']):
             age = time.monotonic() - _grace[2]
@@ -165,9 +175,23 @@ def reporting(config, current, error=None):
         return error
 
 
+def _courtesy(doc, config):
+    if _step(doc, config) != _BEFORE or doc['step'].get('asleep') is True:
+        return False
+    # Same monotonic clock across local processes. Unlike reporting grace,
+    # the courtesy window never restarts on wake or on a new monitor.
+    started = doc.get('started_monotonic')
+    if _timestamp(started) and (age := time.monotonic() - started) >= 0:
+        return age < _HOUR
+    return 0 <= time.time() - doc['started_at'] < _HOUR  # legacy record or reboot
+
+
 def _before_token():
     try:
-        return _path().is_file() and status(V2Config.read_network())['renewal'] == _BEFORE
+        if not _path().is_file():
+            return False
+        config = V2Config.read_network()
+        return _courtesy(_read(pairing_epoch(config)), config)
     except Exception:
         return False
 
@@ -261,17 +285,19 @@ def _admit(config, epoch, doc, request):
 
 @contextmanager
 def _lane(config, doc, request):
+    from storage.lock import MigrationFileLock
     from vibe import remote_access as remote
     thread = threading.current_thread()
-    with _admit(config, doc['epoch'], doc, request):
-        if remote._reserve_recovery(thread, manual=False, emergency=True, now=time.time(), renewal=True):
-            raise _Retry
-    try:
-        yield
-    finally:
-        with remote._RECOVERY_LOCK:
-            if remote._RECOVERY_THREAD is thread:
-                remote._RECOVERY_THREAD = None
+    with MigrationFileLock(_lane_path(), timeout_seconds=0):
+        with _admit(config, doc['epoch'], doc, request):
+            if remote._reserve_recovery(thread, manual=False, emergency=True, now=time.time(), renewal=True):
+                raise _Retry
+        try:
+            yield
+        finally:
+            with remote._RECOVERY_LOCK:
+                if remote._RECOVERY_THREAD is thread:
+                    remote._RECOVERY_THREAD = None
 
 
 def _begin(config, epoch, request):
@@ -284,10 +310,9 @@ def _begin(config, epoch, request):
         raise _Retry
     _checked(secrets.token_bytes(32))
     sealed = _checked(f'{epoch}:{secrets.token_urlsafe(32)}'.encode())
-    with _admit(config, epoch, None, request):
-        if not _confirmed() or not _matches_stored_token(config) or not _serving(remote._state_connector('active')):
-            raise _Retry
-        return _write({'epoch': epoch, 'started_at': time.time(), 'operation': sealed}, {'name': _BEFORE})
+    # Until a validated connection is ready, even a very long outage leaves
+    # no journal. The dispatch admission publishes the ID before sending.
+    return {'epoch': epoch, 'operation': sealed, 'step': {'name': _BEFORE}}
 
 
 def _commit(config, doc, request, token):
@@ -354,6 +379,9 @@ def _exchange(config, operation, survivor, end, check, *, replay=False):
     body = {'step': 'renew', 'operation_id': operation}
     if survivor:
         body.update(step='done', connector_id=survivor)
+    body = json.dumps(body).encode()
+    headers = {'Host': target.host_header, 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+               'X-Vibe-Device-Secret': secret}
     for conn in remote._validated_backend_connections(target, min(8, max(.1, end - time.monotonic())), proxy):
         try:
             if time.monotonic() >= end:
@@ -364,37 +392,47 @@ def _exchange(config, operation, survivor, end, check, *, replay=False):
                 continue
             # A slow DNS lookup or handshake can span Stop, a pairing, or
             # replacement of the named survivor. Recheck before sending bytes.
-            check()
+            check(end)
             remaining = end - time.monotonic()
             if remaining <= 0 or ((survivor or not replay) and remaining < _SEND_MARGIN):
-                raise _Retry
-            conn.request('POST', path, body=json.dumps(body).encode(), headers={
-                'Host': target.host_header, 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
-                'X-Vibe-Device-Secret': secret})
+                if survivor:
+                    raise _Retry
+                return 'unsent', None
+            conn.request('POST', path, body=body, headers=headers)
             response = conn.getresponse()
             if response.status == 404:
                 return 'disabled', None
-            if ((response.getheader('Content-Type') or '').split(';')[0].strip().lower() != 'application/json'
-                    or (response.getheader('Age') or '0').strip() != '0'):
-                raise _Retry
-            raw = response.read(9217)
-            if len(raw) > 9216 or response.length:
-                raise _Retry
-            data = json.loads(raw, object_pairs_hook=remote._unique_pairing_object)
-            if not isinstance(data, dict) or len(data) != 1:
-                raise _Retry
-            if response.status == 409 and data.get('error') in ('renewal_closed', 'renewed_elsewhere'):
-                return data['error'], None
-            if response.status == 401 and data.get('error') == 'invalid_device_secret':
-                return 'slow', None
-            if response.status == 200:
-                if survivor and type(data.get('finished')) is bool:
-                    return ('finished' if data['finished'] else 'waiting'), None
-                if not survivor and _validated_token(data.get('tunnel_token'), cloud.tunnel_token):
-                    return 'token', data['tunnel_token']
-            raise _Retry
+            try:
+                return _answer(response, cloud, survivor)
+            except Exception:
+                # A non-404 answer wakes a dormant operation, even when its
+                # body is unusable. No answer at all must not wake it.
+                return 'retry', None
         finally:
             conn.close()
+    raise _Retry
+
+
+def _answer(response, cloud, survivor):
+    from vibe import remote_access as remote
+    if ((response.getheader('Content-Type') or '').split(';')[0].strip().lower() != 'application/json'
+            or (response.getheader('Age') or '0').strip() != '0'):
+        raise _Retry
+    raw = response.read(9217)
+    if len(raw) > 9216 or response.length:
+        raise _Retry
+    data = json.loads(raw, object_pairs_hook=remote._unique_pairing_object)
+    if not isinstance(data, dict) or len(data) != 1:
+        raise _Retry
+    if response.status == 409 and data.get('error') in ('renewal_closed', 'renewed_elsewhere'):
+        return data['error'], None
+    if response.status == 401 and data.get('error') == 'invalid_device_secret':
+        return 'slow', None
+    if response.status == 200:
+        if survivor and type(data.get('finished')) is bool:
+            return ('finished' if data['finished'] else 'waiting'), None
+        if not survivor and _validated_token(data.get('tunnel_token'), cloud.tunnel_token):
+            return 'token', data['tunnel_token']
     raise _Retry
 
 
@@ -506,7 +544,7 @@ def candidate_hash(config, *, renewal: bool) -> str:
     live = V2Config.load()
     if live.remote_access.vibe_cloud.tunnel_token_generation != config.remote_access.vibe_cloud.tunnel_token_generation:
         raise RuntimeError('remote_access_settings_changed')
-    if not renewal and attempt_busy():
+    if not renewal and lane_busy():
         raise RuntimeError('remote_access_busy')
     digest = _token_hash(config)
     if not renewal and (remote._read_state() or {}).get(_HASH) != digest:
@@ -676,11 +714,11 @@ class Monitor:
 
     def _observe(self, config, active, sample):
         from vibe.connection_settings import suspend_elapsed
-        if not system.REMOTE_ACCESS_SEALING_ENABLED:
+        if not system.REMOTE_ACCESS_SEALING_ENABLED or os.getenv('AVIBE_REMOTE_RENEWAL', '').lower() == 'off':
             return
         now = suspend_elapsed()
         binding = config.remote_access.vibe_cloud.instance_secret_generation if config else None
-        if self.last_tick and now - self.last_tick > 45 and self.due - time.monotonic() <= 600:
+        if self.last_tick and now - self.last_tick > 45 and self.due - time.monotonic() <= 600 and _path().is_file():
             self.attempt = self.due = 0
             self.waking = True
             self.wake.set()
@@ -725,7 +763,7 @@ class Monitor:
                         raise _Retry
                     self.attempt = 0
                 self.waking = False
-                if self.awake_from is None or not doc:
+                if self.awake_from is None or (not doc and not self.attempt):
                     elapsed = max(0, time.time() - doc['started_at']) if doc else 0
                     self.awake_from = time.monotonic() - elapsed
                 if doc:
@@ -772,22 +810,51 @@ class Monitor:
             raise _Retry
         survivor = _ready(active) if after else None
         operation = _id(doc)
-        replay = self.first and not new and not after
+        replay = self.first and not new and _courtesy(doc, config)
         self.first = False
 
-        def check():
-            with _admit(config, epoch, doc, request):
+        def check(end):
+            nonlocal doc
+            with _admit(config, epoch, None if new else doc, request):
                 if self.stop.is_set() or (after and (remote._state_connector('active') != active or _ready(active) != survivor)):
                     raise _Retry
+                if new:
+                    if not _confirmed() or not _matches_stored_token(config) or not _serving(remote._state_connector('active')):
+                        raise _Retry
+                    if end - time.monotonic() < _SEND_MARGIN:
+                        raise _Retry
+                    doc = _write({**doc, 'started_at': time.time(), 'started_monotonic': time.monotonic()}, doc['step'])
+                    if end - time.monotonic() < _SEND_MARGIN:
+                        retire()
+                        raise _Retry
 
-        with _lane(config, doc, request):
+        # Recovery may replace the old connector while renew waits. Publication
+        # rechecks the lane. Only done needs its named survivor to stay put.
+        with _lane(config, doc, request) if after else nullcontext():
             # Startup replay is only a five-second head start for renew, never done.
             answer, token = _bounded(
                 _RESTORE_SECONDS if replay else _CALL_SECONDS,
                 lambda end: _exchange(config, operation, survivor, end, check, replay=replay),
                 lease=0 if replay else _LEASE_SECONDS,
             )
+        if answer == 'unsent':
+            if new:
+                with _admit(config, epoch, doc, request):
+                    retire()
+            raise _Retry
         if self.stop.is_set():
+            raise _Retry
+        if answer == 'disabled' or doc['step'].get('asleep') is True:
+            with _admit(config, epoch, doc, request):
+                if answer == 'disabled':
+                    if new:
+                        retire()
+                        return _DAY
+                    if not doc['step'].get('asleep'):
+                        _write(doc, {**doc['step'], 'asleep': True})
+                    return 600
+                doc = _write(doc, {k: v for k, v in doc['step'].items() if k != 'asleep'})
+        if answer == 'retry':
             raise _Retry
         if answer == 'token':
             _commit(config, doc, request, token)
@@ -797,11 +864,6 @@ class Monitor:
         if answer == 'waiting':
             return 60
         with _admit(config, epoch, doc, request):
-            if answer == 'disabled':
-                if new:
-                    retire()
-                    return _DAY
-                return 600
             if after and remote._state_connector('active') != active:
                 raise _Retry
             if answer == 'finished' or (after and answer == 'renewal_closed'):

@@ -5175,7 +5175,7 @@ def _reconcile_orphan_candidate_when_free(*, before_listen: bool = False) -> boo
         with _connector_lifecycle(timeout=0):
             with _RECOVERY_LOCK:
                 recovery_running = _RECOVERY_THREAD is not None
-            if recovery_running or (tunnel_renewal.ENABLED and tunnel_renewal.attempt_busy()):
+            if recovery_running or (tunnel_renewal.ENABLED and tunnel_renewal.lane_busy()):
                 return False
             if before_listen and (_state_connector('candidate') or {}).get('pin_attempt'):
                 # A registered comparison may carry streams. Preserve the full
@@ -7820,10 +7820,13 @@ def _persist_pairing_impl(
         from vibe.binding_health import clear_after_publication
         from vibe.binding_unbind import clear_result
         _check_pairing_home()
+        if tunnel_renewal.ENABLED:
+            try:
+                tunnel_renewal.retire()
+            except OSError:
+                pass  # A leftover from the previous pairing is fenced by its epoch.
         try:
             clear_after_publication()
-            if tunnel_renewal.ENABLED:
-                tunnel_renewal.retire()
             clear_result()  # A later local-only reset must not revive the old unbind result.
         except OSError:
             return {"ok": False, "error": "pairing_retirement_failed", "pairing": {"recoverable": True}}

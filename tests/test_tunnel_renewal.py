@@ -103,9 +103,16 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
             assert len(base64.urlsafe_b64decode(body['operation_id'] + '=')) == 32
             peer.requests.append(body)
             name = peer.responses.pop(0)
+            if name == 'by_step':
+                name = {'renew': 'token', 'done': 'finished'}[body['step']]
             if peer.callback:
                 peer.callback()
             if name == 'lost':
+                return
+            if name == 'missing_route':
+                # Serve the captured 404 as the HTTP server's own HTML error page.
+                missing = json.loads((FIXTURES / 'tunnel-token-renewal' / 'not_enabled.json').read_bytes())
+                self.send_error(missing['status'])
                 return
             data = json.loads((FIXTURES / 'tunnel-token-renewal' / (name + '.json')).read_bytes())
             payload = json.dumps(data['body']).replace('<tunnel_token>', new).encode()
@@ -157,8 +164,8 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
 
 
 @pytest.fixture
-def live(home, monkeypatch):
-    monkeypatch.setattr(renew, 'ENABLED', True)
+def live(home):
+    assert renew.ENABLED
     home.monitor = renew.Monitor()
     return home
 
@@ -251,7 +258,7 @@ def test_two_live_children_then_only_the_verified_one_and_repeated_done(live):
 
 
 def test_monitor_off_does_not_enter_the_worker_or_touch_the_journal(home, monkeypatch):
-    assert not renew.ENABLED
+    monkeypatch.setattr(renew, 'ENABLED', False)
     before = paths.get_config_path().read_bytes()
     started = []
     start = threading.Thread.start
@@ -282,9 +289,11 @@ def test_monitor_off_does_not_enter_the_worker_or_touch_the_journal(home, monkey
 
 
 def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
-    live.responses.extend(['token', 'finished'])
+    # A real monitor tick can win the lifecycle try-lock. Replay the same
+    # fixture on an idempotent retry instead of consuming the next step's reply.
+    live.responses.extend(['by_step'] * 5)
     quality = remote._quality_state_path()
-    end = time.monotonic() + 10
+    end = time.monotonic() + 24
 
     def path():
         if time.monotonic() >= end or status() == 'renewed':
@@ -301,13 +310,14 @@ def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
     monkeypatch.setattr(renew, 'Monitor', lambda: live.monitor)
     assert status() == 'none'
     try:
-        remote._quality_monitor_loop(.2, quality)
+        remote._quality_monitor_loop(1, quality)
     finally:
         if live.monitor.worker:
             live.monitor.worker.join(5)
     assert live.monitor.stop.is_set() and not live.monitor.worker.is_alive()
-    assert status() == 'renewed' and live.probes == 1 and not runtime.pid_alive(live.pid)
-    assert [r['step'] for r in live.requests] == ['renew', 'done']
+    assert status() == 'renewed' and live.probes >= 1 and not runtime.pid_alive(live.pid)
+    assert [live.requests[i]['step'] for i in (0, -1)] == ['renew', 'done']
+    assert len({r['operation_id'] for r in live.requests}) == 1
     assert live.requests[-1]['connector_id'] == get('active', '/ready').json()['connectorId']
     assert get('active', '/digest').text == digest(live.new)
 
@@ -329,8 +339,7 @@ def test_monitor_owns_attempts_and_a_lost_reply_never_changes_the_id(live, monke
     try:
         monkeypatch.setenv('AVIBE_REMOTE_RENEWAL', 'off')
         monitor.tick(V2Config.load(), live.active, sample)
-        monitor.worker.join(2)
-        assert not live.requests and not renew._path().exists()
+        assert monitor.worker is None and not live.requests and not renew._path().exists()
         monkeypatch.delenv('AVIBE_REMOTE_RENEWAL')
         monitor.tick(V2Config.load(), live.active, sample)
         wait_for(lambda: monitor.attempt == 1)
@@ -341,7 +350,8 @@ def test_monitor_owns_attempts_and_a_lost_reply_never_changes_the_id(live, monke
         assert len(live.requests) == 3 and len({r['operation_id'] for r in live.requests}) == 1
     finally:
         monitor.close()
-        monitor.worker.join(5)
+        if monitor.worker:
+            monitor.worker.join(5)
 
 
 def test_service_confirmation_restart_install_binding_and_own_key_gates(live, monkeypatch):
@@ -373,6 +383,54 @@ def test_service_confirmation_restart_install_binding_and_own_key_gates(live, mo
     assert renew._sealed(config) and not live.requests and not renew._path().exists()
 
 
+def assert_no_courtesy_wait(monkeypatch):
+    sleeps = []
+
+    def unexpected(seconds):
+        sleeps.append(seconds)
+        raise AssertionError('unexpected restore delay')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renew, 'time', SimpleNamespace(time=renew.time.time, monotonic=renew.time.monotonic, sleep=unexpected))
+        renew.wait_before_restore()
+        assert not sleeps
+        asyncio.run(asyncio.wait_for(renew.wait_before_update(), timeout=2))
+
+
+def test_missing_html_route_is_quiet_for_a_day_and_restart_asks_once(live, monkeypatch):
+    from vibe import cli
+    before = paths.get_config_path().read_bytes()
+    now = time.monotonic()
+    monkeypatch.setattr(renew, 'time', SimpleNamespace(time=time.time, monotonic=lambda: now, sleep=time.sleep))
+    live.responses.extend(['missing_route', 'missing_route'])
+    config = V2Config.load()
+    sample = remote.tunnel_quality.scrape_metrics(live.active['metrics_url'])
+    for count, monitor in enumerate((live.monitor, renew.Monitor()), 1):
+        try:
+            monitor.tick(config, live.active, sample)
+            monitor.worker.join(4)
+            assert not monitor.worker.is_alive() and monitor.due == now + 86400
+            assert len(live.requests) == count and not renew._path().exists()
+            assert not live.probes and status() == 'none' and paths.get_config_path().read_bytes() == before
+            assert remote._read_pid() == live.pid and get('active', '/digest').text == digest(live.old)
+            assert_no_courtesy_wait(monkeypatch)
+            worker = monitor.worker
+            now += 86399
+            monitor.last_tick -= 90  # waking just before the next check must not cancel the day
+            monitor.tick(config, live.active, sample)
+            assert monitor.worker is worker and len(live.requests) == count
+        finally:
+            monitor.close()
+            if monitor.worker:
+                monitor.worker.join(3)
+        if count == 1:
+            assert remote.restore_connector()['ok'] and remote._read_pid() == live.pid
+    args = SimpleNamespace(json=True)
+    assert cli.cmd_remote_stop(args) == 0 and not remote.connector_requested() and not runtime.pid_alive(live.pid)
+    assert cli.cmd_remote_start(args) == 0 and remote.connector_requested()
+    assert get('active', '/digest').text == digest(live.old) and len(live.requests) == 2
+
+
 def test_first_404_is_quiet_but_later_404_keeps_an_uncertain_operation(live):
     assert advance(live, 'not_enabled') == 86400 and status() == 'none'
     assert not renew._path().exists()
@@ -380,8 +438,9 @@ def test_first_404_is_quiet_but_later_404_keeps_an_uncertain_operation(live):
         with pytest.raises(renew._Retry):
             advance(live, answer)
         assert status() == 'open_before_token' and remote._RECOVERY_THREAD is None
-    assert advance(live, 'not_enabled') == 600 and status() == 'open_before_token'
+    assert advance(live, 'not_enabled') == 600 and status() == 'asleep'
     assert advance(live, 'invalid_device_secret') == 600 and binding_health.rejected_at(V2Config.load()) is None
+    assert status() == 'open_before_token' and renew._before_token()
     assert advance(live, 'token') == 0 and len({r['operation_id'] for r in live.requests[1:]}) == 1
     assert live.requests[0]['operation_id'] != live.requests[1]['operation_id']
 
@@ -479,6 +538,36 @@ def test_dead_bridge_needs_no_public_probe(live, monkeypatch, lines):
     assert get('active', '/digest').text == digest(live.new)
     advance(live, 'finished')
     assert status() == 'renewed'
+
+
+def test_one_zero_sample_does_not_promote_a_single_registration(live, monkeypatch):
+    advance(live, 'token')
+    monkeypatch.setenv('TEST_CONNECTOR_LINES', '1')
+    observations = []
+    down = renew._down
+
+    def registered():
+        try:
+            return get('candidate', '/ready').json()['readyConnections'] == 1
+        except requests.ConnectionError:
+            return False
+
+    def sample(active):
+        if not observations:
+            wait_for(registered)
+            live.lines.write_text('0')
+        try:
+            observations.append(down(active))
+            return observations[-1]
+        finally:
+            live.lines.write_text('4')  # Back before the admission for promotion.
+
+    monkeypatch.setattr(renew, '_down', sample)
+    with pytest.raises(renew._Retry):
+        advance(live)
+    assert observations == [True, False] and not live.probes
+    assert not remote._state_connector('candidate') and remote._read_pid() == live.pid
+    assert get('active', '/ready').json()['readyConnections'] == 4
 
 
 @pytest.mark.parametrize('shape', ['truncated', 'missing_generation', 'bad_misses', 'operation'])
@@ -689,13 +778,64 @@ def test_stored_token_survives_another_save_torn_settings_and_an_ordinary_start(
     assert status() == 'renewed' and live.probes == 0
 
 
+def test_availability_recovery_starts_while_renew_waits_for_the_issuer(live, monkeypatch):
+    sent, release = threading.Event(), threading.Event()
+    evaluating, finish = threading.Event(), threading.Event()
+    deferred = []
+
+    def stall():
+        sent.set()
+        release.wait(10)
+
+    def renew_once():
+        try:
+            advance(live, 'token')
+        except renew._Retry:
+            deferred.append(True)
+
+    def evaluate(url):
+        # Only pause the comparison after ordinary recovery started a real child.
+        evaluating.set()
+        finish.wait(10)
+        return None
+
+    live.callback = stall
+    monkeypatch.setattr(remote, '_validated_backend_connection', lambda *a: http.client.HTTPConnection(*live.address, timeout=12))
+    monkeypatch.setattr(remote, '_candidate_average_snapshot', evaluate)
+    worker = threading.Thread(target=renew_once)
+    worker.start()
+    recovery = None
+    try:
+        assert sent.wait(3)
+        live.lines.write_text('0')
+        sample = remote.tunnel_quality.scrape_metrics(live.active['metrics_url'])
+        assert sample.registered_connections == 0
+        result = remote.optimize_route(V2Config.load(), trigger='availability', automatic_snapshot={'ha_connections': 0})
+        assert result.get('optimization_started')
+        recovery = remote._RECOVERY_THREAD
+        assert evaluating.wait(5) and worker.is_alive()
+        assert get('candidate', '/digest').text == digest(live.old)
+        release.set()
+        worker.join(3)
+        assert deferred == [True] and status() == 'open_before_token'
+    finally:
+        release.set()
+        finish.set()
+        worker.join(3)
+        if recovery:
+            recovery.join(5)
+    assert remote._RECOVERY_THREAD is None and not remote._state_connector('candidate')
+    live.callback = None
+    assert advance(live, 'token') == 0 and live.requests[0] == live.requests[1]
+
+
 def test_waits_release_the_lane_without_accepting_a_late_token(live, monkeypatch):
     release = threading.Event()
     returned = threading.Event()
 
     def stall():
         with binding_admission.admitted('reset'), remote._connector_lifecycle(timeout=0):
-            assert remote._RECOVERY_THREAD is not None
+            assert remote._RECOVERY_THREAD is None
         release.wait(2)
         returned.set()
     with pytest.raises(renew._Retry):
@@ -725,8 +865,8 @@ def test_no_done_sent_if_final_check_leaves_less_than_ten_seconds(live, monkeypa
     clock = SimpleNamespace(monotonic=lambda: 0)
     monkeypatch.setattr(renew, 'time', clock)
 
-    def slow_check():
-        clock.monotonic = lambda: 21
+    def slow_check(end):
+        clock.monotonic = lambda: end - 9
     with pytest.raises(renew._Retry):
         renew._exchange(config, operation, survivor, 30, slow_check)
     assert len(live.requests) == 1 and clock.monotonic() == 21
@@ -751,6 +891,7 @@ def test_late_done_holds_lane_until_worker_exit_or_lease(live, monkeypatch, leas
             expired.append(True)
 
     live.callback = stall
+    assert (renew._CALL_SECONDS, renew._LEASE_SECONDS) == (30, 20)
     monkeypatch.setattr(renew, '_CALL_SECONDS', .4)
     monkeypatch.setattr(renew, '_SEND_MARGIN', .05)
     monkeypatch.setattr(renew, '_LEASE_SECONDS', .8 if lease_expires else 10)
@@ -842,14 +983,89 @@ def test_reply_cannot_overwrite_a_competing_generation_or_operation(live, change
     assert live.pid == remote._read_pid()
 
 
-def test_offline_cannot_pass_the_sealed_operation(live, monkeypatch):
+@pytest.mark.parametrize('failure', ['offline', 'connect', 'journal'])
+def test_unsent_operation_does_not_delay_restore_or_update_and_first_404_retires_it(live, monkeypatch, failure):
     def offline(*_):
         raise OSError('offline')
-    monkeypatch.setattr(remote, '_validated_backend_connection', offline)
-    with pytest.raises(renew._Retry):
-        advance(live)
-    assert status() == 'open_before_token' and not live.requests and remote._RECOVERY_THREAD is None
+
+    write = renew.write_atomic
+
+    def refuse_dispatch(path, text):
+        if path == renew._path():
+            raise OSError('disk full')
+        return write(path, text)
+
+    with monkeypatch.context() as patch:
+        if failure == 'journal':
+            patch.setattr(renew, 'write_atomic', refuse_dispatch)
+        elif failure == 'connect':
+            create = remote._validated_backend_connection
+
+            def disconnected(*args):
+                connection = create(*args)
+                connection.connect = offline
+                return connection
+            patch.setattr(remote, '_validated_backend_connection', disconnected)
+        else:
+            patch.setattr(remote, '_validated_backend_connection', offline)
+        with pytest.raises(renew._Retry):
+            advance(live, 'missing_route')
+    assert status() == 'none' and not renew._path().exists()
+    assert not live.requests and remote._RECOVERY_THREAD is None
     assert system.require_remote_access(V2Config.load()).tunnel_token == live.old
+    assert_no_courtesy_wait(monkeypatch)
+    live.monitor = renew.Monitor()
+    assert advance(live) == 86400 and len(live.requests) == 1
+    assert not renew._path().exists() and remote._read_pid() == live.pid
+
+
+def test_possible_dispatch_survives_restart_and_legacy_journals_wait(live, monkeypatch, capfd):
+    from vibe import cli
+    observed = []
+    live.callback = lambda: observed.append(renew._before_token())
+    with pytest.raises(renew._Retry):
+        advance(live, 'lost')
+    assert observed == [True]
+    doc = json.loads(renew._path().read_bytes())
+    doc['step'] = {'name': 'open_before_token'}  # Older journal: cannot prove the operation was never sent.
+    renew._path().write_text(json.dumps(doc))
+    live.monitor = renew.Monitor()
+    assert renew._before_token() and advance(live, 'missing_route') == 600
+    assert status() == 'asleep' and json.loads(renew._path().read_bytes())['step']['asleep'] is True
+    monkeypatch.setattr(remote, 'live_direct_status', lambda *_: None)
+    assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
+    assert json.loads(capfd.readouterr().out)['renewal'] == 'asleep'
+    assert renew.reporting(V2Config.load(), {}, 'cloudflared_exited') == 'cloudflared_exited'
+    assert_no_courtesy_wait(monkeypatch)
+    assert advance(live, 'token') == 0 and status() == 'open_after_token'
+    assert live.requests[0] == live.requests[1] == live.requests[2]
+
+
+def test_issuer_silent_past_the_first_awake_hour_no_longer_delays_anything(live, monkeypatch):
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr(renew, 'time', clock)
+    with pytest.raises(renew._Retry):
+        advance(live, 'lost')
+    now += 3599
+    assert renew._before_token()
+    now += 2
+    assert status() == 'open_before_token' and not renew._before_token()
+    assert_no_courtesy_wait(monkeypatch)
+    live.monitor = renew.Monitor()
+    assert advance(live, 'token') == 0 and live.requests[0] == live.requests[1]
+
+
+def test_asleep_survives_network_failure_but_not_a_non_404_answer(live):
+    with pytest.raises(renew._Retry):
+        advance(live, 'lost')
+    assert advance(live, 'not_enabled') == 600 and status() == 'asleep'
+    with pytest.raises(renew._Retry):
+        advance(live, 'lost')
+    assert status() == 'asleep' and not renew._before_token()
+    with pytest.raises(renew._Retry):
+        advance(live, 'unavailable')
+    assert status() == 'open_before_token' and renew._before_token()
 
 
 def test_candidate_slot_write_failure_does_not_strand_a_child_or_lane(live, monkeypatch):
@@ -884,6 +1100,7 @@ def test_interrupted_pid_publication_never_stops_the_promoted_child(live, monkey
         patch.setattr(Path, 'write_text', fail)
         with pytest.raises(OSError):
             advance(live)
+    assert remote._state_connector('draining')['pid'] == live.pid
     remote._reconcile_connector_lifecycle()
     assert get('active', '/digest').text == digest(live.new)
     assert remote._read_pid() != live.pid and not runtime.pid_alive(live.pid)
@@ -980,7 +1197,8 @@ async def test_candidate_is_remote_to_the_actual_origin_check(live, monkeypatch)
     assert code == 503 and json.loads(text)['error'] == 'remote_access_host_mismatch'
 
 
-def test_another_pairing_retires_an_open_operation_and_fences_its_late_reply(live, monkeypatch):
+@pytest.mark.parametrize('leftover', [False, True])
+def test_another_pairing_retires_an_open_operation_and_fences_its_late_reply(live, monkeypatch, leftover):
     from tests.test_remote_access_vibe_cloud import _pair_redeem_response
     import ipaddress
     monkeypatch.setattr(remote, '_resolve_pairing_backend_addresses', lambda *a: (ipaddress.ip_address('93.184.216.34'),))
@@ -988,6 +1206,14 @@ def test_another_pairing_retires_an_open_operation_and_fences_its_late_reply(liv
     monkeypatch.setattr(remote, '_stop_direct_lifecycle_before_pairing_discard', lambda *a: None)
     system.note_new_home()
     results = []
+    if leftover:
+        unlink = Path.unlink
+
+        def refuse(path, *args, **kwargs):
+            if path == renew._path():
+                raise PermissionError
+            return unlink(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'unlink', refuse)
 
     def pair():
         remote.stop()
@@ -995,7 +1221,8 @@ def test_another_pairing_retires_an_open_operation_and_fences_its_late_reply(liv
     live.callback = pair
     with pytest.raises(renew._Retry):
         advance(live, 'token')
-    assert results == [True] and not renew._path().exists()
+    assert results == [True] and renew._path().exists() is leftover
+    assert status() == 'none' and not renew._before_token()
     assert system.require_remote_access(V2Config.load()).instance_secret == 'new-instance-secret'
 
 
