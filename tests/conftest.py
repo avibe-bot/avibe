@@ -826,6 +826,13 @@ def _remote_access_moves_at_once(request: pytest.FixtureRequest, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _whoever_runs_the_tests_is_a_person(request: pytest.FixtureRequest, monkeypatch):
+    """An Agent that runs them is found above them although its marks are taken off, and tests that play a person would fail."""
+    if not request.node.get_closest_marker("asks_who_runs_it"):
+        monkeypatch.setattr("vibe.local_caller.an_agent_runs_this", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def _reset_latest_version_cache():
     """Keep the process-lifetime version cache from crossing test boundaries.
 

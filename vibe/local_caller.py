@@ -119,15 +119,43 @@ def _is_his_ssh(process: psutil.Process) -> bool:
         return False
 
 
+def an_agent_runs_this() -> bool:
+    """Whether this very program descends from an Agent, also in a terminal that one opened for itself, with its marks taken off.
+
+    The terminal of the pages is a person's: what comes first on the way up decides, the pages or the service with its Agents.
+    What cannot be read is no Agent.
+    """
+    service, pages = _pid(paths.get_runtime_pid_path()), _pid(paths.get_runtime_ui_pid_path())
+
+    def from_one(line: list[psutil.Process]) -> bool:
+        for each in line:
+            if each.pid == pages:
+                return False
+            if each.pid == service or _session(each):
+                return True
+        return False
+
+    try:
+        line = psutil.Process().parents()
+        if from_one(line) or os.name != "posix":
+            return from_one(line)
+        # Cut loose from its parents it still belongs to the terminal session of the shell that started it.
+        leader = psutil.Process(os.getsid(0))
+        return leader.pid != os.getpid() and leader not in line and from_one([leader, *leader.parents()])
+    except (psutil.Error, OSError):
+        return False
+
+
+def _pid(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
 def _roots() -> set[int]:
     """Whatever Avibe starts descends from one of these: the service with its Agents, and the pages with their terminal."""
-    found = {os.getpid()}
-    for path in (paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()):
-        try:
-            found.add(int(path.read_text(encoding="utf-8").strip()))
-        except (OSError, ValueError):
-            pass
-    return found
+    return {os.getpid(), *filter(None, map(_pid, (paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path())))}
 
 
 def _session(process: psutil.Process) -> str | None:
