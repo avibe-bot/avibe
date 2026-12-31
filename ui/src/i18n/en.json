@@ -10714,7 +10714,7 @@
       "waiting": "Waiting for you",
       "card": {
         "title": "A new device is waiting for you to confirm it",
-        "titleOther": "A new device of {{account}} is waiting for you to confirm it",
+        "titleOther": "A new device signed in as {{account}} is waiting for you to confirm it",
         "yes": "It’s me",
         "no": "Not me",
         "yesOther": "Allow",
@@ -10778,7 +10778,7 @@
         "gone": "This device is no longer there.",
         "failed": "That did not work. Try again.",
         "titleWaiting": "Refuse this device?",
-        "leadWaiting": "It is not in yet. Once refused, this sign-in of it is void.",
+        "leadWaiting": "It is not in yet. If you refuse, this sign-in stops working.",
         "actionWaiting": "Refuse it",
         "doneWaiting": "Refused."
       },
