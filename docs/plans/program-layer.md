@@ -88,8 +88,9 @@ alters or drops a table, index, trigger or view: some stores do that when they
 are opened. The statements are compared, not their files. Of 721 merges in five
 days 18 changed one. `admit` and `sign` each compare for themselves, and `check`
 looks at a real database before and after the change. What this does not see: a
-statement put together from pieces in another file, and rows rewritten without
-a change of form.
+statement put together from pieces in another file, one that breaks between
+its first two words in a file that holds no other, and rows rewritten without a
+change of form.
 
 **What needs a person's yes.** `KINDS` in the script names, by path, what counts
 as Vault and sign-in; the settings file is asked about too. For each
@@ -139,8 +140,10 @@ it names are carried over.
 
 **Limits, stated.** Whoever can merge a change to this workflow can use the
 layer key; what stops them is the reading of CODEOWNERS files, the steward's
-comparison of every signature with its pull request, and the root key. The
-consent comments can be written by anyone who can merge. A file on the mirror
+comparison of every signature with its pull request, and the root key. The key
+that writes to the mirror covers the whole bucket, the installers too, and not
+only `program/`; the same reading stands against its misuse. The consent
+comments can be written by anyone who can merge. A file on the mirror
 can be deleted by whoever holds the mirror's key; then nothing new comes.
 
 ## The loader
@@ -242,7 +245,9 @@ no way back by hand (owner, 1 January 2027): whoever updates goes forward.
 `vibe desktop program --back` stays for us.
 
 The previous layer stays installed, and the sealed program is always there: a
-layer that is gone or damaged gives way to it. Going back selects a program
+layer that is gone or damaged gives way to it. When it vanishes while a change
+runs, the restart job cannot start it again, and starts Avibe from a new
+interpreter instead. Going back selects a program
 only, never a database, whose form is the same in both. A settings file in a
 new form does not travel by layer.
 

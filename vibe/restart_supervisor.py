@@ -1478,14 +1478,41 @@ def main(argv: list[str] | None = None) -> int:
     # This job runs the program that is being left, and stays that program to
     # its end: whatever the new one turns out to be, the way back is known code.
     switch = ProgramSwitch(args.program, why=args.trigger)
-    code = _run_restart_job(**run_kwargs, switch=switch)
+    code = _or_failed(_run_restart_job, **run_kwargs, switch=switch)
     if code == 0:
         return 0
     if not switch.go_back():
         return code  # Nothing had been stopped; the program that ran still does.
     # The pointer never left that program, so an ordinary restart brings it back.
     back = {**run_kwargs, "delay_seconds": 0.0, "trigger": "program-layer-back", "back_to": switch.came_from}
-    return _run_restart_job(**back) or code
+    if _or_failed(_run_restart_job, **back):
+        _start_afresh()
+    return code
+
+
+def _or_failed(job: Callable[..., int], **arguments: object) -> int:
+    """The job's code; one that breaks down has failed, and Avibe still has to be started again."""
+
+    try:
+        return job(**arguments)
+    except Exception:  # noqa: BLE001
+        logger.exception("A change of program broke down")
+        return 1
+
+
+def _start_afresh() -> None:
+    """The last way back, when this job could not start its own program again.
+
+    That program's files may be what is missing, and then this process cannot
+    even import what a start needs. A new interpreter gets a program that is
+    whole from the loader, at worst the sealed one.
+    """
+
+    command = [sys.executable, "-I", "-B", "-m", "vibe", "start", "--no-open-browser"]
+    try:
+        subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600, check=False)
+    except (OSError, subprocess.SubprocessError):
+        logger.exception("Avibe could not be started afresh")
 
 
 if __name__ == "__main__":
