@@ -7,7 +7,8 @@ import { useTranslation } from 'react-i18next';
 import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { devicesApi } from './api';
 import { deviceName } from './format';
-import { KnockCard, KnockPlace, knockTitle, type KnockAnswer } from './NewDevice';
+import { KnockCard, KnockPlace, type KnockAnswer } from './NewDevice';
+import { knockTitle } from './rules';
 import type { Device } from './types';
 
 /** How long 「已确认。」 stands before the card leaves by itself. What was refused stays until it is read. */
@@ -25,19 +26,15 @@ export function NewDeviceAsk() {
   const [putAway, setPutAway] = useState<readonly string[]>([]);
   const read = useRef(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(() => {
     const mine = ++read.current;
-    try {
-      const next = await devicesApi.waiting();
-      if (mine === read.current) setWaiting(next);
-    } catch {
-      // The next word of the stream, or the next look at the page, asks again.
-    }
+    // Unanswered, the next word of the stream, or the next look at the page, asks again.
+    devicesApi.waiting().then((next) => { if (mine === read.current) setWaiting(next); }, () => undefined);
   }, []);
 
   useEffect(() => {
-    const again = () => { if (document.visibilityState === 'visible') void load(); };
-    void load();
+    const again = () => { if (document.visibilityState === 'visible') load(); };
+    load();
     window.addEventListener(DEVICES_WAITING_EVENT, load);
     document.addEventListener('visibilitychange', again);
     return () => {
@@ -78,7 +75,7 @@ export function NewDeviceAsk() {
       setBusy(false);
     }
     // The next one is not kept waiting by this read.
-    await load();
+    load();
   };
 
   // The card takes no focus, so this line, there before it, is what a screen reader hears of it and of its answer.

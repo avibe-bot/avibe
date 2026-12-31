@@ -1,7 +1,7 @@
 // The page the link in the mail about a new device opens (`StrikePage`). No sign-in: the secret behind the `#` is the
 // right to end that one device, and to nothing else. It leaves the address bar before anything is sent, so that no
 // history, log or report keeps it; a reload finds it in the tab's own history entry.
-import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { LoaderCircle } from 'lucide-react';
 
@@ -34,6 +34,21 @@ async function ask(path: string, token: string, unnamed: string): Promise<Answer
   };
 }
 
+/** Empty at first; that something is still coming is shown only when it takes a while. */
+function Loading() {
+  const { t } = useTranslation();
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSlow(true), 1_000);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return (
+    <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background">
+      {slow && <span role="status" aria-label={t('common.loading')}><LoaderCircle className="size-5 text-muted motion-safe:animate-spin" /></span>}
+    </main>
+  );
+}
+
 const kept = () => (window.history.state ?? {}) as Kept;
 const keep = (what: Kept) => window.history.replaceState({ ...window.history.state, ...what }, '', window.location.pathname);
 
@@ -51,32 +66,23 @@ export function NewDeviceLinkPage() {
 function LinkPage() {
   const { t } = useTranslation();
   const [token] = useState<string>(() => window.location.hash.slice(1) || kept().newDevice || '');
-  const [answer, setAnswer] = useState<Answer | null>(null);
+  // Without a secret there is nothing to ask: the link is over.
+  const [answer, setAnswer] = useState<Answer | null>(() => (token ? null : { state: 'gone', waiting: false, device: null }));
   const [unread, setUnread] = useState(false);
+  const [asked, setAsked] = useState(0);
   const [pressed, setPressed] = useState<'busy' | 'failed' | null>(null);
-  const [slow, setSlow] = useState(false);
   const unnamed = t('devices.kindName.other');
-
-  const look = useCallback(async () => {
-    setUnread(false);
-    try {
-      setAnswer(token ? await ask('/auth/new-device', token, unnamed) : { state: 'gone', waiting: false, device: null });
-    } catch {
-      setUnread(true);
-    }
-  }, [token, unnamed]);
 
   // Before the effect that asks.
   useLayoutEffect(() => {
     if (window.location.hash) keep({ newDevice: token, pressed: false });
   }, [token]);
-  useEffect(() => { void look(); }, [look]);
   useEffect(() => {
-    if (answer || unread) return undefined;
-    setSlow(false);
-    const timer = window.setTimeout(() => setSlow(true), 1_000);
-    return () => window.clearTimeout(timer);
-  }, [answer, unread]);
+    if (!token) return undefined;
+    let over = false;
+    ask('/auth/new-device', token, unnamed).then((said) => { if (!over) setAnswer(said); }, () => { if (!over) setUnread(true); });
+    return () => { over = true; };
+  }, [asked, token, unnamed]);
 
   const strike = async () => {
     setPressed('busy');
@@ -94,18 +100,12 @@ function LinkPage() {
       <main className="flex min-h-screen items-center justify-center bg-background px-5 py-8 text-foreground">
         <div className="w-full max-w-md">
           <p role="alert" className="text-[15px] leading-relaxed">{t('devices.guard.strike.unread')}</p>
-          <Button variant="secondary" className="mt-6" onClick={() => void look()}>{t('common.retry')}</Button>
+          <Button variant="secondary" className="mt-6" onClick={() => { setUnread(false); setAsked((before) => before + 1); }}>{t('common.retry')}</Button>
         </div>
       </main>
     );
   }
-  if (!answer) {
-    return (
-      <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background">
-        {slow && <span role="status" aria-label={t('common.loading')}><LoaderCircle className="size-5 text-muted motion-safe:animate-spin" /></span>}
-      </main>
-    );
-  }
+  if (!answer) return <Loading />;
   // Pressed here before, and the answer was lost on its way: it is out, and he reads that.
   const lost = answer.state === 'used' && kept().pressed === true;
   const state = lost ? 'done' : answer.state;

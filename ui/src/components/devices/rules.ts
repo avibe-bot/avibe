@@ -3,9 +3,9 @@
 import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
-import { dayText, healthText, recordFrom } from './format';
+import { dayText, healthText, recordFrom, timeParts } from './format';
 import { instanceUrl } from './paths';
-import type { Device, DeviceActivity, DeviceFunction, RenameDevice, TunnelSetting } from './types';
+import type { Device, DeviceActivity, DeviceFunction, DeviceRecord, RenameDevice, TunnelSetting } from './types';
 
 /** The Avibe App's TestFlight invitation; TestFlight lists the App as 「Avibe OS」. */
 export const TESTFLIGHT_INVITE_URL = 'https://testflight.apple.com/join/HXqwMqeX';
@@ -158,3 +158,23 @@ export const renameDevices = (devices: Device[]): RenameDevice[] => devices
   }));
 
 export { instanceUrl };
+
+/** Who said yes. */
+export const recordYes = (t: TFunction, record: DeviceRecord): string | null => {
+  const { yes } = record;
+  if (!yes) return null;
+  if (yes.by === 'device') return t('devices.guard.yesBy.device', { device: yes.device ?? t('devices.kindName.other') });
+  return t(yes.by === 'host' ? 'devices.guard.yesBy.host' : 'devices.guard.yesBy.guardOn');
+};
+
+/** A time that is still to come: today's by its hour, a later day's with its date. */
+export const untilText = (t: TFunction, language: string, iso: string): string => {
+  const parts = timeParts(iso, language);
+  if (!parts) return iso;
+  const sameDay = new Date(parts.at).toDateString() === new Date(Date.now()).toDateString();
+  return sameDay ? t('devices.time.today', { time: parts.time }) : t('devices.time.dated', { date: parts.date, time: parts.time });
+};
+
+/** What the question about a new device is headed with. */
+export const knockTitle = (t: TFunction, account: string, other: boolean) =>
+  other ? t('devices.guard.card.titleOther', { account }) : t('devices.guard.card.title');

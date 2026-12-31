@@ -10,8 +10,9 @@ import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
 import { KeptTail } from '../ui/kept-tail';
-import { deviceTime, recordFrom, regionName, timeParts } from './format';
+import { deviceTime, recordFrom, recordSeen, regionName, timeParts } from './format';
 import { IconTile } from './parts';
+import { knockTitle, untilText } from './rules';
 import type { DeviceKind, DeviceRecord, GuardState } from './types';
 
 /** A device as it is spoken of everywhere. */
@@ -26,29 +27,12 @@ export type NewDevice = {
 const SECURITY_URL = 'https://avibe.bot/app/account/security';
 const kindIcon = { host: Laptop, iphone: Smartphone, desktop: Monitor, browser: Globe, other: MonitorSmartphone } as const;
 
-/** Who said yes. */
-export const recordYes = (t: TFunction, record: DeviceRecord): string | null => {
-  const { yes } = record;
-  if (!yes) return null;
-  if (yes.by === 'device') return t('devices.guard.yesBy.device', { device: yes.device ?? t('devices.kindName.other') });
-  return t(yes.by === 'host' ? 'devices.guard.yesBy.host' : 'devices.guard.yesBy.guardOn');
-};
-/** How this Avibe knows the address. */
-export const recordSeen = (t: TFunction, record: DeviceRecord): string | null =>
-  record.seen ? t(record.seen === 'direct' ? 'devices.guard.seen.direct' : 'devices.guard.seen.tunnel') : null;
 /** A time with its date, for what is read on another day than it was written. */
 const datedTime = (t: TFunction, language: string, iso: string): string => {
   const parts = timeParts(iso, language);
   return parts ? t('devices.time.dated', { date: parts.date, time: parts.time }) : iso;
 };
 
-/** A time that is still to come: today's by its hour, a later day's with its date. */
-export const untilText = (t: TFunction, language: string, iso: string): string => {
-  const parts = timeParts(iso, language);
-  if (!parts) return iso;
-  const sameDay = new Date(parts.at).toDateString() === new Date(Date.now()).toDateString();
-  return sameDay ? t('devices.time.today', { time: parts.time }) : t('devices.time.dated', { date: parts.date, time: parts.time });
-};
 /** The record, row by row, as the mail says it. */
 export function RecordFacts({ device, className = '' }: { device: NewDevice; className?: string }) {
   const { t, i18n } = useTranslation();
@@ -146,9 +130,6 @@ export function AfterNo({ said, other = false }: { said: string; other?: boolean
     </div>
   );
 }
-
-export const knockTitle = (t: TFunction, account: string, other: boolean) =>
-  other ? t('devices.guard.card.titleOther', { account }) : t('devices.guard.card.title');
 
 /** The question, on top of whatever page a known device has open, and on the computer that runs Avibe. It
  *  stays until it is answered or put away; put away, the device still waits in 设置 › 设备. */

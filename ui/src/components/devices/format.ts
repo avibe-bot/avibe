@@ -62,6 +62,10 @@ export function regionName(code: string, language: string): string | null {
 export const recordFrom = (t: TFunction, language: string, record: Pick<DeviceRecord, 'country' | 'ip'>): string | null =>
   [record.country && regionName(record.country, language), record.ip].filter(Boolean).join(t('devices.partSeparator')) || null;
 
+/** How this Avibe knows the address. */
+export const recordSeen = (t: TFunction, record: DeviceRecord): string | null =>
+  record.seen ? t(record.seen === 'direct' ? 'devices.guard.seen.direct' : 'devices.guard.seen.tunnel') : null;
+
 const clientKeys = {
   runtime: 'devices.client.runtime',
   app: 'devices.client.app',

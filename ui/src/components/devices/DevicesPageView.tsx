@@ -22,8 +22,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { KeptTail } from '../ui/kept-tail';
 import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
-import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, signedInText, timeParts, unrecognized, upperFirst } from './format';
-import { AfterNo, GuardRow, KnockAnswers, recordSeen, recordYes } from './NewDevice';
+import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, recordSeen, signedInText, timeParts, unrecognized, upperFirst } from './format';
+import { AfterNo, GuardRow, KnockAnswers } from './NewDevice';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
 import { RebindDialogs } from './RebindViews';
 import { ThisDeviceRouteBand, ThisDeviceRouteSkeleton } from './ThisDeviceRouteBand';
@@ -31,7 +31,7 @@ import { SUPPORT_EMAIL } from '@/lib/support';
 import { claimProblemText, rebindRefusalText, unbindNameKeptText } from './texts';
 import { sanitizeDeviceChannelWaitLabel } from './wire';
 import {
-  desktopTooOld,
+  desktopTooOld, recordYes,
   RECENT_ACTIVITY_LIMIT, TESTFLIGHT_INVITE_URL, activityText, functionControl, instanceUrl, lockedOutCount,
   newestFirst, othersSignedIn, remoteDevices,
 } from './rules';

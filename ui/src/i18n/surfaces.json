@@ -949,7 +949,21 @@
     "devices.unbind.done",
     "devices.unbind.notChanged",
     "devices.unbind.thatComputer",
-    "devices.guard",
+    "devices.guard.title",
+    "devices.guard.lead",
+    "devices.guard.desktopFirst",
+    "devices.guard.justOn_one",
+    "devices.guard.justOn_other",
+    "devices.guard.justOnDismiss",
+    "devices.guard.failed",
+    "devices.guard.waiting",
+    "devices.guard.card",
+    "devices.guard.facts",
+    "devices.guard.yesBy",
+    "devices.guard.wait",
+    "devices.guard.strike",
+    "devices.guard.activity",
+    "devices.guard.detail",
     "domainField"
   ],
   "agents": [
@@ -2051,7 +2065,9 @@
     "devices.unbind.nameKeptNamed",
     "devices.unbind.nameKeptDaysNamed_one",
     "devices.unbind.nameKeptDaysNamed_other",
-    "devices.unbind.nameKeptPlainNamed"
+    "devices.unbind.nameKeptPlainNamed",
+    "devices.guard.seen.direct",
+    "devices.guard.seen.tunnel"
   ],
   "agentsHarness": [
     "agents.graph.status.active",
