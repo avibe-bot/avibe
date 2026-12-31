@@ -214,30 +214,6 @@ def resolve_agent_run_target(
                 ),
             )
 
-        if not scope_id:
-            agent_target = _resolve_agent_target(
-                context,
-                conn=conn,
-                controller=controller,
-                scope_row=None,
-                platform=platform,
-                settings_key=settings_key,
-            )
-            return _cache_target(
-                context,
-                _unpersisted_target(
-                    None,
-                    controller=controller,
-                    platform=platform,
-                    settings_key=settings_key,
-                    session_key=session_key,
-                    anchor=anchor,
-                    source=source,
-                    workdir_source="no_scope",
-                    agent_target=agent_target,
-                ),
-            )
-
         agent_target = _resolve_agent_target(
             context,
             conn=conn,
@@ -252,21 +228,20 @@ def resolve_agent_run_target(
             platform=platform,
             settings_key=settings_key,
             session_key=session_key,
-            source="new_session",
+            source="new_session" if scope_id else "no_scope",
+            defer=defer_workdir,
         )
-        if not create_session:
+        if not scope_id or not create_session:
             return _cache_target(
                 context,
                 _unpersisted_target(
                     scope_row,
-                    controller=controller,
                     platform=platform,
                     settings_key=settings_key,
                     session_key=session_key,
                     anchor=anchor,
                     source=source,
                     workdir=resolved_new_workdir,
-                    workdir_source="scope_read",
                     agent_target=agent_target,
                 ),
             )
@@ -286,6 +261,7 @@ def resolve_agent_run_target(
             model=agent_target.model,
             reasoning_effort=agent_target.reasoning_effort,
             workdir=resolved_new_workdir,
+            defer_workdir=defer_workdir,
             metadata={"created_via": "agent_run_target", "source": source, "legacy_scope_key": session_key},
         )
         if new_session_id is None:
@@ -306,14 +282,12 @@ def resolve_agent_run_target(
                 context,
                 _unpersisted_target(
                     scope_row,
-                    controller=controller,
                     platform=platform,
                     settings_key=settings_key,
                     session_key=session_key,
                     anchor=anchor,
                     source=source,
                     workdir=resolved_new_workdir,
-                    workdir_source="scope_read",
                     agent_target=agent_target,
                 ),
             )
@@ -788,9 +762,8 @@ def _authoritative_session_workdir(
         raise RuntimeError(f"agent session {session_id} is missing workdir")
     # A lookup (including Stop and recovery) must not even stat a person's
     # folder. The backend prepares this exact directory at launch.
-    from config.home_record import rebase_into_home
-    usable = rebase_into_home(stored) is None if defer else _ensure_workdir(
-        stored, platform=platform, settings_key=settings_key, session_key=session_key, source=source,
+    usable = _ensure_workdir(
+        stored, platform=platform, settings_key=settings_key, session_key=session_key, source=source, defer=defer,
     )
     if not usable:
         raise RuntimeError(f"agent session {session_id} workdir is not usable: {stored}")
@@ -832,33 +805,23 @@ def _target_from_session_row(
 def _unpersisted_target(
     scope_row: Optional[dict[str, Any]],
     *,
-    controller: Any,
     platform: str,
     settings_key: str,
     session_key: str,
     anchor: str,
     source: str,
-    workdir_source: str,
-    workdir: Optional[str] = None,
+    workdir: str,
     agent_target: Optional[ResolvedAgentTarget] = None,
 ) -> AgentRunTarget:
-    resolved_workdir = workdir or _resolve_workdir(
-        _normalize_workdir(scope_row.get("workdir")) if scope_row else None,
-        controller=controller,
-        platform=platform,
-        settings_key=settings_key,
-        session_key=session_key,
-        source=workdir_source,
-    )
     return AgentRunTarget(
         platform=platform,
         settings_key=settings_key,
         session_key=session_key,
         session_anchor=anchor,
-        workdir=resolved_workdir,
+        workdir=workdir,
         source=source,
         project_base=_project_base_for_workdir(
-            resolved_workdir,
+            workdir,
             scope_row.get("workdir") if scope_row else None,
         ),
         scope_id=_optional_str(scope_row.get("scope_id")) if scope_row else None,
@@ -908,10 +871,12 @@ def _resolve_workdir(
     settings_key: str,
     session_key: str,
     source: str,
+    defer: bool,
 ) -> str:
     if candidate:
         ensured_candidate = _ensure_workdir(
             candidate,
+            defer=defer,
             platform=platform,
             settings_key=settings_key,
             session_key=session_key,
@@ -921,6 +886,7 @@ def _resolve_workdir(
             return ensured_candidate
     return resolve_default_agent_workdir(
         controller,
+        defer=defer,
         platform=platform,
         settings_key=settings_key,
         session_key=session_key,
@@ -935,6 +901,7 @@ def resolve_default_agent_workdir(
     settings_key: str,
     session_key: str,
     source: str = "config_default",
+    defer: bool = False,
 ) -> str:
     """Resolve the cwd that seeds an Agent Session when no scope overrides it."""
 
@@ -944,6 +911,7 @@ def resolve_default_agent_workdir(
         resolved_default = os.path.abspath(os.path.expanduser(str(default_cwd)))
         ensured_default = _ensure_workdir(
             resolved_default,
+            defer=defer,
             platform=platform,
             settings_key=settings_key,
             session_key=session_key,
@@ -971,7 +939,14 @@ def _ensure_workdir(
     settings_key: str,
     session_key: str,
     source: str,
+    defer: bool,
 ) -> Optional[str]:
+    if defer:
+        # The backend prepares this exact path at launch. The same rule applies
+        # to the first message, an existing Session, Stop and recovery.
+        from config.home_record import rebase_into_home
+
+        return path if rebase_into_home(path) is None else None
     try:
         ensure_workdir(path, refuse_former=True)
     except OSError as exc:
