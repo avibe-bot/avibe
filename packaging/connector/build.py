@@ -130,6 +130,9 @@ def build(src: Path, target: str, output: Path) -> None:
     if included - admitted or 'cmd/avibe' not in included:
         raise ValueError(f'unexpected source packages: {sorted(included - admitted)}')
     run(src, 'go', 'test', '-tags=avibe', '-count=1', '-timeout=90s', package)
+    from notices import inventory, render
+
+    linked = inventory(src, TARGETS, PIN['go_version'])
     run(src, 'go', 'mod', 'verify')
     filename = 'cloudflared-' + target + ('.exe' if goos == 'windows' else '')
     binary = output / filename
@@ -144,7 +147,7 @@ def build(src: Path, target: str, output: Path) -> None:
     (output / (filename + '.sha256')).write_bytes(f'{sha}  {filename}\n'.encode('ascii'))
     notices = output / 'connector-notices.txt'
     notices.write_bytes((f'Avibe connector {version}\nModified by Avibe from cloudflared {PIN["upstream_version"]}\n'
-                         f'{UPSTREAM} at {PIN["upstream_ref"]}\n\n').encode() + run_license(src))
+                         f'{UPSTREAM} at {PIN["upstream_ref"]}\n\n').encode() + run_license(src) + render(linked))
     info = {
         'schema_version': 1, 'version': version, 'upstream_version': PIN['upstream_version'],
         'upstream_ref': PIN['upstream_ref'], 'upstream_tree': PIN['upstream_tree'],
