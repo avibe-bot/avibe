@@ -139,6 +139,7 @@ from vibe.upgrade import (
     is_desktop_managed_runtime,
     launcher_is_current_process,
     restart_is_pending,
+    RUNTIME_PREPARE_AUTOMATIC_ENV,
     should_skip_show_runtime_prepare,
     upgrade_download_help,
     UPGRADE_INSTALL_TIMEOUT_SECONDS,
@@ -10044,6 +10045,8 @@ def _prepare_show_runtime_after_upgrade(vibe_path: str | None, cwd: str) -> str 
     if not vibe_path:
         return "Show Runtime was not prepared because the vibe executable path was not available."
     try:
+        env = os.environ.copy()
+        env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
         result = subprocess.run(
             [vibe_path, "runtime", "prepare", "--strict"],
             capture_output=True,
@@ -10052,6 +10055,7 @@ def _prepare_show_runtime_after_upgrade(vibe_path: str | None, cwd: str) -> str 
             # askill, so budget for two installers nested in this one call.
             timeout=600,
             cwd=cwd,
+            env=env,
             check=False,
         )
     except Exception as exc:
@@ -15400,7 +15404,14 @@ def _show_runtime_dependencies_status(*, offline: bool) -> tuple[dict, dict]:
     srt_installed = True if install_state == "installed" else False if install_state == "absent" else None
     installed_matches_manifest = install.get("matches_manifest")
     recovery_action = install.get("recovery_action")
-    srt_status = "ready" if srt_installed is True else "missing" if srt_installed is False else "error"
+    platform_unsupported = srt.get("reason") == "runtime_platform_unsupported"
+    srt_status = (
+        "ready"
+        if srt_installed is True
+        else ("unsupported" if platform_unsupported else "missing")
+        if srt_installed is False
+        else "error"
+    )
     action_class = (
         "repairable"
         if srt_status in {"ready", "missing"} or recovery_action == "repair"
@@ -15432,13 +15443,25 @@ def _show_runtime_dependencies_status(*, offline: bool) -> tuple[dict, dict]:
         if node_inspection_failed
         else bool(srt.get("node_available")) and srt.get("node_supported") is not False
     )
+    node_managed_available = bool(srt.get("node_managed_available"))
+    if node_ok is None:
+        node_status = "error"
+    elif node_ok:
+        node_status = "ready"
+    elif node_managed_available:
+        node_status = "not_required"
+    elif platform_unsupported:
+        node_status = "unsupported"
+    else:
+        node_status = "missing"
     node = {
         "id": "node",
         "kind": "node",
-        "required": True,
+        "required": node_ok is None or not node_managed_available,
         "installed": node_ok,
         "version": srt.get("node_version"),
-        "status": "error" if node_ok is None else "ready" if node_ok else "missing",
+        "status": node_status,
+        **({"reason": "runtime_platform_unsupported"} if node_status == "unsupported" else {}),
     }
     return runtime, node
 
@@ -15720,18 +15743,29 @@ def reconcile_startup_dependencies() -> dict:
         result["model_hub_engine"] = model_hub_engine
 
         try:
-            from core.show_runtime import ShowRuntimeAvailability, get_show_runtime_manager
+            from core.show_runtime import (
+                ShowRuntimeAvailability,
+                deferred_show_preparation,
+                get_show_runtime_manager,
+            )
 
             manager = get_show_runtime_manager()
             status = manager.status(offline=True)
             node_available = bool(status.get("node_available"))
             node_supported = status.get("node_supported") is not False
             node_ok = node_available and node_supported
-            node_status = "ready" if node_ok else "missing"
-            if node_available and not node_supported:
+            deferred = None if node_ok else deferred_show_preparation(status)
+            platform_unsupported = status.get("reason") == "runtime_platform_unsupported"
+            if node_ok:
+                node_status = "ready"
+            elif deferred is not None:
+                node_status = "not_required"
+            elif platform_unsupported or (node_available and not node_supported):
                 node_status = "unsupported"
+            else:
+                node_status = "missing"
             result["node"] = {
-                "ok": node_ok,
+                "ok": node_ok or deferred is not None,
                 "status": node_status,
                 "version": status.get("node_version"),
             }
@@ -15742,8 +15776,14 @@ def reconcile_startup_dependencies() -> dict:
                 finally:
                     _set_startup_dependency_reconciling("show-runtime", False)
                 status = prepared.get("status") if isinstance(prepared.get("status"), dict) else status
+            elif deferred is not None:
+                prepared = deferred
             else:
-                reason = "runtime_node_unsupported" if node_available else "runtime_node_missing"
+                reason = (
+                    "runtime_platform_unsupported"
+                    if platform_unsupported
+                    else ("runtime_node_unsupported" if node_available else "runtime_node_missing")
+                )
                 prepared = ShowRuntimeAvailability.from_install(install_reason=reason).as_payload()
                 prepared["status"] = status
 

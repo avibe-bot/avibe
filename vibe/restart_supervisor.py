@@ -41,6 +41,7 @@ from vibe.launcher_path import cache_running_vibe_path, get_running_vibe_path
 from vibe.program_layer_switch import ProgramSwitch
 from vibe.upgrade import (
     DESKTOP_MANAGED_RUNTIME_ENV,
+    RUNTIME_PREPARE_AUTOMATIC_ENV,
     RestartState,
     _generation_for_path,
     _launcher_generation,
@@ -993,7 +994,9 @@ def _run_restart_job(
             collect_install_generations(vibe_path)
 
         if prepare_show_runtime:
-            env = get_restart_environment(vibe_path=vibe_path)
+            base_env = get_restart_environment(vibe_path=vibe_path)
+            env = base_env.copy() if base_env is not None else os.environ.copy()
+            env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
             prepare_command = [
                 *get_restart_command(vibe_path=vibe_path),
                 "runtime",
