@@ -595,9 +595,11 @@ def _run_alembic_upgrade(cfg: Config, revision: str) -> None:
         destination_rev=revision,
         tag=None,
     ), warnings.catch_warnings():
-        # Released rebuilds put these indexes back themselves. Whoever runs the first command of a new home would
-        # otherwise read a technical line for each of them in his terminal.
-        warnings.filterwarnings("ignore", message="Skipped unsupported reflection of expression-based index")
+        # Released rebuilds put these seven back themselves. Whoever runs the first command of a new home would
+        # otherwise read a technical line for each of them in his terminal. Any other index still warns.
+        warnings.filterwarnings("ignore", message="Skipped unsupported reflection of expression-based index ix_("
+                                "agent_runs_(owed_notice|definition_settled)|messages_(inbox_(user_send|agent_reply|"
+                                "activity)|mark_read|session_transcript_id))$")
         script.run_env()
 
 

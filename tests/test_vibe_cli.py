@@ -5418,14 +5418,16 @@ def test_cmd_remote_direct_on_writes_setting_without_restart(monkeypatch, capsys
         assert "Direct paths enabled." in output
 
 
-@pytest.mark.parametrize("runs,connected,closed", [
-    (True, True, None), (True, False, "tunnel_not_connected"), (False, True, "avibe_not_running")])
-def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, runs, connected, closed):
+@pytest.mark.parametrize("avibe,connected,closed,opens", [
+    ("running", True, None, "Open:"), ("running", False, "tunnel_not_connected", "Once it is connected, open:"),
+    ("not_running", True, "avibe_not_running", "Once Avibe runs, open:"),
+    ("not_answering", True, "avibe_not_answering", "Once Avibe answers, open:")])
+def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, avibe, connected, closed, opens):
     captured = {}
 
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: "vrp_prompt")
     monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: connected)
-    monkeypatch.setattr(remote_access, "avibe_answers", lambda **_how: runs)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: avibe)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound", True, None))
 
     def fake_pair(pairing_key: str, backend_url: str, device_name: str):
@@ -5464,8 +5466,8 @@ def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, runs, 
     # The connector's process runs in all of them. The address opens only once Avibe answers behind it and Cloudflare
     # has registered a connection.
     assert ("Remote access is ready" in output) is ("Tunnel: connected" in output) is (closed is None)
-    assert [key for key in ("tunnel_not_connected", "avibe_not_running") if remote_rebind.TEXT[key] in output] == ([closed] if closed else [])
-    assert ("Once it is connected, open:" in output, "Once it runs, open:" in output) == (runs and not connected, not runs)
+    assert [key for key in ("tunnel_not_connected", "avibe_not_running", "avibe_not_answering") if remote_rebind.TEXT[key] in output] == ([closed] if closed else [])
+    assert f"\n{opens}\n" in output
     assert "https://alex.avibe.bot" in output
     assert "vibe remote status" in output
 
@@ -5485,7 +5487,7 @@ def test_a_running_tunnel_is_not_called_connected_before_it_is(monkeypatch, caps
         return SimpleNamespace(registered_connections=connections)
 
     monkeypatch.setattr(remote_access.tunnel_quality, "scrape_metrics", scrape)
-    monkeypatch.setattr(remote_access, "avibe_answers", lambda **_how: True)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: "running")
     if command == "status":
         assert cli.cmd_remote_status(SimpleNamespace(json=False)) == 0
     else:
@@ -5495,21 +5497,34 @@ def test_a_running_tunnel_is_not_called_connected_before_it_is(monkeypatch, caps
     assert ("Once it is connected, open:" in out) is (command == "again" and connections != 1)
 
 
-@pytest.mark.parametrize("answers,gone,missing", [(True, False, False), (False, True, True), (False, False, False)])
-def test_the_status_says_when_avibe_itself_does_not_run_behind_the_tunnel(monkeypatch, capsys, answers, gone, missing):
-    bound = {"ok": True, "paired": True, "enabled": True, "running": True, "public_url": "https://alex.avibe.bot"}
+@pytest.mark.parametrize("state", ["running", "not_answering", "not_running"])
+@pytest.mark.parametrize("tunnel", [True, False])
+def test_every_remote_command_says_when_avibe_itself_keeps_the_address_closed(monkeypatch, capsys, state, tunnel):
+    bound = {"ok": True, "paired": True, "enabled": True, "running": tunnel, "public_url": "https://alex.avibe.bot"}
     monkeypatch.setattr(remote_access, "status", lambda config: dict(bound))
+    monkeypatch.setattr(remote_access, "start", lambda: dict(bound))
     monkeypatch.setattr(remote_access, "live_direct_status", lambda config: None)
-    monkeypatch.setattr(remote_access, "avibe_answers", lambda **_how: answers)
-    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda *_args, **_how: gone)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: state)
+
+    for command in (lambda: cli.cmd_remote_status(SimpleNamespace(json=False)), lambda: cli._print_remote_already_configured(bound),
+                    lambda: cli.cmd_remote_start(SimpleNamespace(json=False))):
+        assert not command()
+        out = capsys.readouterr().out
+        assert [key for key, line in cli._AVIBE_BEHIND.items() if line in out] == ([state] if state != "running" else [])
+    cli._print_remote_already_configured(bound)
+    assert ("\nOpen:\n" in capsys.readouterr().out) is (state == "running")
+    assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["avibe"] == state
+
+
+@pytest.mark.parametrize("missing", ["paired", "enabled"])
+def test_the_status_asks_for_avibe_only_where_an_address_hangs_on_it(monkeypatch, capsys, missing):
+    status = {"ok": True, "paired": True, "enabled": True, "running": False, missing: False}
+    monkeypatch.setattr(remote_access, "status", lambda config: dict(status))
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: pytest.fail("asked"))
 
     assert cli.cmd_remote_status(SimpleNamespace(json=False)) == 0
-    assert ("Avibe: not running, so the address does not open. Start it: vibe start" in capsys.readouterr().out) is missing
-    cli._print_remote_already_configured(bound)
-    again = capsys.readouterr().out
-    assert (cli._AVIBE_MISSING in again, "Once it runs, open:" in again) == (missing, missing)
-    assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
-    assert (json.loads(capsys.readouterr().out).get("avibe_running") is False) is missing
+    assert "Avibe:" not in capsys.readouterr().out
 
 
 def test_the_connector_is_asked_directly_although_the_network_has_a_proxy(monkeypatch):

@@ -52,23 +52,23 @@ def test_the_connector_names_its_edges_behind_a_proxy(listener):
     assert cloudflare_network.tunnel_edge_ips(listener) == ["198.41.192.47"]
 
 
-@pytest.mark.parametrize("gone", [True, False])
-def test_an_avibe_that_does_not_answer_is_waited_for_only_while_it_starts(listener, monkeypatch, gone):
-    asked = []
+def test_an_avibe_that_is_starting_is_waited_for(listener, monkeypatch):
+    addresses = iter(["http://127.0.0.1:9", "http://127.0.0.1:9", listener])
+    monkeypatch.setattr(remote_access, "origin_service_for_pairing", lambda _config: next(addresses))
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: False)
 
-    def address(_config):
-        asked.append(1)
-        return listener if len(asked) > 2 else "http://127.0.0.1:9"
-
-    monkeypatch.setattr(remote_access, "origin_service_for_pairing", address)
-    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: gone)
-
-    assert remote_access.avibe_answers() is not gone
-    assert len(asked) == (1 if gone else 3)
+    assert remote_access.avibe_state(within=10) == "running"
 
 
-def test_an_avibe_that_never_answers_is_not_waited_for_without_end(monkeypatch):
+def test_an_avibe_that_does_not_answer_is_not_waited_for_without_end(monkeypatch):
     monkeypatch.setattr(remote_access, "origin_service_for_pairing", lambda _config: "http://127.0.0.1:9")
     monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: False)
 
-    assert remote_access.avibe_answers(within=0.6) is False
+    assert remote_access.avibe_state(within=0.6) == "not_answering"
+
+
+def test_another_program_on_the_port_is_not_this_avibe(listener, monkeypatch):
+    monkeypatch.setattr(remote_access, "origin_service_for_pairing", lambda _config: listener)
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: True)
+
+    assert remote_access.avibe_state(within=10) == "not_running"

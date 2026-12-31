@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import os
 import re
 import sys
+import time
 from textwrap import indent
 from urllib.parse import urlsplit
 
@@ -239,6 +240,11 @@ TEXT = {
         "This computer is bound, but Avibe is not running yet, so the address does not\n"
         "open. Start it with:\n"
         "  vibe start"
+    ),
+    "avibe_not_answering": (
+        "This computer is bound and Avibe is running, but it has not answered yet, so the\n"
+        "address may not open. To look again, run:\n"
+        "  vibe remote status"
     ),
     "tunnel_not_running": (
         "This computer is bound, but its tunnel is not running, so the address does not open.\n"
@@ -670,22 +676,31 @@ def read_state() -> tuple[str, bool, str | None]:
 def what_keeps_it_closed() -> str | None:
     """Why the address of this bound computer does not open, as a key of TEXT. None once Avibe answers here and
     Cloudflare has a connection to it."""
-    from vibe.remote_access import avibe_answers, connector_connects
+    from vibe.remote_access import avibe_state, connector_connects, connector_requested
 
-    if not read_state()[1]:
-        return "tunnel_not_running"  # `vibe start` does not bring it up, so this is said first.
-    if not avibe_answers():
-        return "avibe_not_running"
-    if connector_connects(within=1.0):
-        return None
+    def look(*, avibe: float, connection: float) -> str | None:
+        end = time.monotonic() + connection
+        state, tunnel = avibe_state(within=avibe), read_state()[1]
+        if state == "not_running" and (tunnel or connector_requested()):
+            return "avibe_not_running"  # Its start brings a tunnel up that was asked for.
+        if not tunnel:
+            return "tunnel_not_running"
+        if state != "running":
+            return "avibe_not_answering"
+        if connector_connects(within=max(1.0, end - time.monotonic())):
+            return None
+        # One that has ended meanwhile does not go on trying.
+        return "tunnel_not_connected" if read_state()[1] else "tunnel_not_running"
+
+    closed = look(avibe=0, connection=1)
+    if closed not in ("avibe_not_answering", "tunnel_not_connected"):
+        return closed
     print(TEXT["tunnel_wait"], flush=True)
     try:
-        if connector_connects():
-            return None
+        return look(avibe=10, connection=20)
     except KeyboardInterrupt:  # He need not wait: the binding stands.
         print()
-    # One that has ended meanwhile does not go on trying.
-    return "tunnel_not_connected" if read_state()[1] else "tunnel_not_running"
+        return closed
 
 
 def _print_state(state: str, tunnel: bool, ctx: _Context, reason: str | None = None) -> None:

@@ -1512,18 +1512,21 @@ def connector_connects(*, within: float = 20.0) -> bool:
         time.sleep(0.5)
 
 
-def avibe_answers(*, within: float = 10.0) -> bool:
-    """Whether this computer's own Avibe answers behind the tunnel, waiting for one that is starting ``within`` seconds.
+def avibe_state(*, within: float = 0.0) -> str:
+    """How this computer's own Avibe is: ``running``, ``not_answering`` or ``not_running``.
 
-    A connected tunnel in front of an Avibe that does not run opens an error page."""
+    Behind a connected tunnel only the first opens. One that starts is waited for ``within`` seconds. The process
+    record decides whether it runs, for another program may answer on its port."""
     from vibe import runtime
 
     deadline = time.monotonic() + within
-    while not _local_ui_healthy(None):
-        if runtime.recorded_ui_is_gone() or time.monotonic() >= deadline:
-            return False
+    while not runtime.recorded_ui_is_gone():
+        if _local_ui_healthy(None):
+            return "running"
+        if time.monotonic() >= deadline:
+            return "not_answering"
         time.sleep(0.5)
-    return True
+    return "not_running"
 
 
 def _discard_exited_connector_records(pid: int) -> None:
