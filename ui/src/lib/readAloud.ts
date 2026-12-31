@@ -18,7 +18,7 @@ import {
   voiceConsentAsking,
 } from './voiceConsent';
 
-/** Between the tap and the first sound, and while it sounds. */
+/** Between the tap and the first sound, or where the next sound is late, and while it sounds. */
 export type AloudPhase = 'waiting' | 'speaking';
 /** Why it could not: this month's part is used up (until `again`, a day), he is speaking himself, nothing in it can
  *  be said, or it did not come. */
@@ -29,6 +29,8 @@ const SAID_MS = 4000;
 /** With so much of the message left to sound, the next piece is asked for: soon enough to be there in time, and late enough
  *  that a stop has not asked for much that nobody hears. */
 const AHEAD_SECONDS = 5;
+/** A silence longer than this, because the voice is still being made, is shown as the waiting it is. */
+const SILENCE_MS = 500;
 
 let reading: { id: string; phase: AloudPhase } | null = null;
 let said: { id: string; trouble: AloudTrouble } | null = null;
@@ -151,6 +153,8 @@ export function stopAloud(): void {
     player.onended = null;
     player.onpause = null;
     player.onerror = null;
+    player.onwaiting = null;
+    player.onplaying = null;
     player.pause();
   }
   endPiece?.();
@@ -220,9 +224,9 @@ export function readAloud(room: string, message: WorkbenchMessage): void {
   void (flow ? readFlowing(room, message, mine, flow) : read(room, message, mine, first));
 }
 
-function sounding(id: string): void {
-  if (reading?.phase === 'speaking') return;
-  reading = { id, phase: 'speaking' };
+function inPhase(id: string, phase: AloudPhase): void {
+  if (reading?.phase === phase) return;
+  reading = { id, phase };
   told();
 }
 
@@ -251,11 +255,24 @@ async function readFlowing(room: string, message: WorkbenchMessage, mine: number
     if (flow.left() > 0) await downTo(0);
   };
   let n = 0;
+  let heard = false;
   /** What the player itself cannot do, as far as it shows before the first sound. */
   let unplayable = false;
   flow.began.then(() => {
     if (over()) return;
-    sounding(id);
+    heard = true;
+    inPhase(id, 'speaking');
+    let late: number | undefined;
+    sound.onwaiting = () => {
+      window.clearTimeout(late);
+      late = window.setTimeout(() => {
+        if (!over()) inPhase(id, 'waiting');
+      }, SILENCE_MS);
+    };
+    sound.onplaying = () => {
+      window.clearTimeout(late);
+      if (!over()) inPhase(id, 'speaking');
+    };
     sound.onpause = () => {
       if (!sound.ended) stopAloud();
     };
@@ -288,7 +305,7 @@ async function readFlowing(room: string, message: WorkbenchMessage, mine: number
     stopAloud();
   } catch (error) {
     if (over()) return;
-    if (unplayable && reading?.phase === 'waiting') {
+    if (unplayable && !heard) {
       // The other way then, now and for as long as this page stands. The tap has opened the player for that one too.
       flows = false;
       playNothing();
@@ -333,7 +350,7 @@ async function read(room: string, message: WorkbenchMessage, mine: number, first
       next = null;
       await playPiece(piece, () => {
         if (n + 1 < count) next = askNext(n + 1);
-        sounding(id);
+        inPhase(id, 'speaking');
       });
       if (over()) return;
       piece = null;

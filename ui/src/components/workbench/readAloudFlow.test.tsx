@@ -47,6 +47,8 @@ class Player extends EventTarget {
   onended: (() => void) | null = null;
   onpause: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  onwaiting: (() => void) | null = null;
+  onplaying: (() => void) | null = null;
   begin = () => {};
   constructor() { super(); Player.all.push(this); }
   get buffered() { const { length } = source().got; return { length: length ? 1 : 0, end: () => length }; }
@@ -175,6 +177,25 @@ describe('from the first bit of sound on', () => {
     await first.send(sound(4));
     await heardTo(3);
     expect([phase(), player().paused, cut, source().got.length, asked.length, first.state.left]).toEqual([null, true, 1, 3, 1, true]);
+  });
+
+  it('where the next sound is late, the sign waits again, but not for a breath', async () => {
+    const first = flowing();
+    answers = [first.answer];
+    await press();
+    await first.send(sound(1, 2, 3));
+    player().begin();
+    await settle();
+    vi.useFakeTimers();
+    act(() => { player().onwaiting?.(); vi.advanceTimersByTime(400); player().onplaying?.(); vi.advanceTimersByTime(1000); });
+    expect(phase()).toBe('speaking');
+    act(() => { player().onwaiting?.(); vi.advanceTimersByTime(600); });
+    expect(phase()).toBe('waiting');
+    act(() => player().onplaying?.());
+    expect(phase()).toBe('speaking');
+    act(() => { player().onwaiting?.(); aloud.stopAloud(); vi.advanceTimersByTime(1000); });
+    vi.useRealTimers();
+    expect([phase(), asked.length]).toEqual([null, 1]);
   });
 
   it('a call, or the button of a headset, ends it', async () => {
