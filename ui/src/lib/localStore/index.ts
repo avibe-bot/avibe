@@ -1984,6 +1984,168 @@ export function readLocalStoreAround(
   });
 }
 
+/** Freshness of one stored conversation, for deciding whether idle warming
+ *  needs to fetch or refresh its bootstrap without polluting the hot set. */
+export type LocalStoreWarmState = {
+  /** Whether the store holds paintable chrome and contiguous tail coverage. */
+  paintable: boolean;
+  /** The newest activity timestamp the store holds for this session. */
+  lastActiveAt: string;
+  /** When the newest bootstrap chrome was observed (ms since epoch). */
+  chromeObservedAt: number;
+};
+
+/** One non-archived conversation held on the device, for offline Inbox and
+ *  sidebar fallbacks (docs/plans/local-sync-store.md section 4.3). */
+export type LocalStoreStoredSession = {
+  session: WorkbenchSession;
+  lastActiveAt: string;
+  canChat: boolean;
+  latestMessage: WorkbenchMessage | null;
+};
+
+function isStoredSessionActive(stored: StoredSession, rangeRecord: StoredRanges | undefined): boolean {
+  if (!stored.row || stored.row.status === 'archived') return false;
+  if (rangeRecord?.forgottenAt != null && rangeRecord.forgottenAt >= stored.observedAt) return false;
+  return true;
+}
+
+/** Whether ``sessionId`` can paint from the store right now and how fresh it is,
+ *  without touching or evicting the in-memory hot set. */
+export function readLocalStoreWarmState(sessionId: string): Promise<LocalStoreWarmState | null> {
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    const stored = await settle(tx.objectStore(SESSIONS).get(sessionId) as IDBRequest<StoredSession | undefined>);
+    const rangeRecord = await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>);
+    if (!stored || !isStoredSessionActive(stored, rangeRecord)) return null;
+    if (!stored.chrome || !rangeRecord || rangeRecord.ranges.length === 0) return null;
+    const chat = await chatIn(tx, sessionId);
+    if (!chat) return null;
+    const newest = chat.messages.at(-1);
+    const newestAt = newest ? (newest.delivered_at || newest.created_at || '') : '';
+    const lastActiveAt = laterTime(
+      stored.lastActiveAt,
+      laterTime(stored.row!.last_active_at || stored.row!.updated_at || '', newestAt),
+    );
+    return {
+      paintable: true,
+      lastActiveAt,
+      chromeObservedAt: stored.chromeObservedAt ?? stored.observedAt,
+    };
+  });
+}
+
+/** Fast metadata index of stored active sessions for ranking warm candidates
+ *  (unstored first, then stale), in one readonly transaction without scanning
+ *  message rows or touching the hot set. */
+export function readLocalStoreWarmIndex(): Promise<Map<string, LocalStoreWarmState>> {
+  return readAsReader([SESSIONS, RANGES], async (tx) => {
+    const [sessions, rangeRecords] = await Promise.all([
+      settle(tx.objectStore(SESSIONS).getAll() as IDBRequest<StoredSession[]>),
+      settle(tx.objectStore(RANGES).getAll() as IDBRequest<StoredRanges[]>),
+    ]);
+    const rangesBySession = new Map(rangeRecords.map((record) => [record.sessionId, record]));
+    const index = new Map<string, LocalStoreWarmState>();
+    for (const stored of sessions) {
+      const rangeRecord = rangesBySession.get(stored.id);
+      if (!isStoredSessionActive(stored, rangeRecord)) continue;
+      const paintable = Boolean(stored.chrome && rangeRecord && rangeRecord.ranges.length > 0);
+      const lastActiveAt = laterTime(
+        stored.lastActiveAt,
+        stored.row!.last_active_at || stored.row!.updated_at || '',
+      );
+      index.set(stored.id, {
+        paintable,
+        lastActiveAt,
+        chromeObservedAt: stored.chromeObservedAt ?? stored.observedAt,
+      });
+    }
+    return index;
+  }).then((map) => map ?? new Map<string, LocalStoreWarmState>());
+}
+
+async function latestDrawnMessageIn(
+  tx: IDBTransaction,
+  sessionId: string,
+  chrome: LocalStoreChatChrome | undefined,
+): Promise<WorkbenchMessage | null> {
+  const drawn = drawnIn(chrome);
+  const range = IDBKeyRange.bound([sessionId], [sessionId, []]);
+  return new Promise((resolve, reject) => {
+    const cursor = tx.objectStore(MESSAGES).index(BY_SESSION).openCursor(range, 'prev');
+    cursor.onsuccess = () => {
+      const current = cursor.result;
+      if (!current) {
+        resolve(null);
+        return;
+      }
+      const { row } = current.value as StoredMessage;
+      if (drawn(row)) {
+        resolve(row);
+        return;
+      }
+      current.continue();
+    };
+    cursor.onerror = () => reject(cursor.error);
+  });
+}
+
+function compareStoredSessionsDesc(a: { lastActiveAt: string; id: string }, b: { lastActiveAt: string; id: string }): number {
+  const ta = Date.parse(a.lastActiveAt);
+  const tb = Date.parse(b.lastActiveAt);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+  if (a.lastActiveAt !== b.lastActiveAt) return a.lastActiveAt < b.lastActiveAt ? 1 : -1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? 1 : -1;
+}
+
+/** Stored non-archived conversations for the current reader, newest activity
+ *  first. Used for offline Inbox and sidebar fallbacks without widening access
+ *  beyond what this reader has already stored. */
+export function listLocalStoreSessions(options: {
+  /** When given (including ``null`` for root), keep only sessions in that place. */
+  projectId?: string | null;
+  /** Exclude Bot main chats (the topic list does not show them). */
+  excludeBots?: boolean;
+  /** Include background/system sessions (default false: user lists only). */
+  includeBackground?: boolean;
+  limit?: number;
+} = {}): Promise<LocalStoreStoredSession[]> {
+  const filterProject = Object.prototype.hasOwnProperty.call(options, 'projectId');
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    const [sessions, rangeRecords] = await Promise.all([
+      settle(tx.objectStore(SESSIONS).getAll() as IDBRequest<StoredSession[]>),
+      settle(tx.objectStore(RANGES).getAll() as IDBRequest<StoredRanges[]>),
+    ]);
+    const rangesBySession = new Map(rangeRecords.map((record) => [record.sessionId, record]));
+    const matched: Array<{ stored: StoredSession; session: WorkbenchSession; lastActiveAt: string; id: string }> = [];
+    for (const stored of sessions) {
+      const rangeRecord = rangesBySession.get(stored.id);
+      if (!isStoredSessionActive(stored, rangeRecord)) continue;
+      const session = stored.row!;
+      const visibility = session.visibility;
+      if (!options.includeBackground && (visibility === 'background' || visibility === 'system')) continue;
+      if (options.excludeBots && isBotSessionId(session.id)) continue;
+      if (filterProject && (session.project_id ?? null) !== (options.projectId ?? null)) continue;
+      const lastActiveAt = laterTime(stored.lastActiveAt, session.last_active_at || session.updated_at || '');
+      matched.push({ stored, session, lastActiveAt, id: session.id });
+    }
+    matched.sort(compareStoredSessionsDesc);
+    const bounded = typeof options.limit === 'number' && options.limit >= 0 ? matched.slice(0, options.limit) : matched;
+    const out: LocalStoreStoredSession[] = [];
+    for (const entry of bounded) {
+      const latestMessage = await latestDrawnMessageIn(tx, entry.id, entry.stored.chrome);
+      const latestAt = latestMessage ? (latestMessage.delivered_at || latestMessage.created_at || '') : '';
+      out.push({
+        session: entry.session,
+        lastActiveAt: laterTime(entry.lastActiveAt, latestAt),
+        canChat: entry.stored.chrome?.can_chat === true,
+        latestMessage,
+      });
+    }
+    return out;
+  }).then((rows) => rows ?? []);
+}
+
 /** Run a read for the reader this document names, and only while the store is
  *  theirs and no sign-out has happened since; null otherwise. An answer that
  *  lands after the reader changed is dropped too. */

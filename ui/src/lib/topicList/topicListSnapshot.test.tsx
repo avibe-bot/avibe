@@ -11,6 +11,8 @@ import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
 
 import { at, projectOf, sessionOf, topicServer } from '../__fixtures__/topicServer';
 import { clearLocalSnapshots, forgetLocalSnapshots, readLocalSnapshot, setLocalSnapshotPrincipal, writeLocalSnapshot } from '../localSnapshots';
+import { beginLocalStoreRead, recordLocalStorePage } from '../localStore';
+import type { WorkbenchMessage, WorkbenchSession } from '@/context/ApiContext';
 import { readExpandedProjects, rememberExpandedProjects } from '../projectExpansionSnapshot';
 import type { TopicList } from './types';
 import { useTopicList } from './useTopicList';
@@ -321,4 +323,74 @@ it('is gone after a sign-out, with what was still waiting to be stored', async (
   setLocalSnapshotPrincipal('local');
   expect(await readLocalSnapshot('topics:list', 1, (value) => value)).toBeNull();
   expect(await readExpandedProjects()).toEqual([]);
+});
+
+it('falls back to localStore offline for root and uncached expanded projects, without polluting topics:list or leaking on 403/reader switch', async () => {
+  const storeTopic = async (id: string, projectId: string | null, minutes: number, visibility: WorkbenchSession['visibility'] = 'foreground') => {
+    const ts = at(minutes);
+    await recordLocalStorePage(
+      beginLocalStoreRead(id),
+      { kind: 'tail' },
+      {
+        messages: [{
+          id: `msg_${id}`, session_id: id, type: 'result', author: 'agent', text: `Stored ${id}`,
+          content: {}, metadata: {}, created_at: ts, updated_at: ts, delivered_at: null,
+        } as WorkbenchMessage],
+        next_before_id: null,
+      },
+      { id, project_id: projectId, scope_id: projectId, title: `Title ${id}`, visibility, pinned: false, agent_status: 'idle', last_active_at: ts, updated_at: ts, created_at: ts } as WorkbenchSession,
+      { agents: [], default_agent_name: null, can_chat: true, chat_message_font_size: null },
+    );
+  };
+
+  // First visit stores projects ['a', 'b'] with only root and 'a' opened; 'b' has no stored topics:list page.
+  const server = await visit();
+
+  // Seed localStore with a project 'b' chat, a Bot main chat (`ses_main`), and a background session.
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesboffline1', 'b', 50);
+  await storeTopic('ses_main', null, 60);
+  await storeTopic('sesbgoffline1', 'b', 70, 'background');
+  setLocalSnapshotPrincipal(null);
+
+  // Offline: list and page reads fail with a network error.
+  server.api.readTopicList = vi.fn().mockRejectedValue(new Error('offline'));
+  server.api.readTopicPage = vi.fn().mockRejectedValue(new Error('offline'));
+
+  const page = open(server);
+  await settle();
+  // Expanding project 'b' (which was never in topics:list) falls back to localStore.
+  act(() => page.list.toggle('b'));
+  await settle();
+  const groupB = page.list.group('b');
+  expect(groupB.rows?.map((row) => row.id)).toEqual(['sesboffline1']);
+  expect(groupB.rows?.[0].capabilities).toEqual({ can_chat: true, can_move: false, can_edit: false });
+  expect(groupB.error).toBe(false);
+
+  // Hiding the page never writes synthetic offline rows into topics:list.
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+  vi.restoreAllMocks();
+  await settle();
+  const saved = await readLocalSnapshot('topics:list', 1, (value) => value as { pages: Record<string, unknown> });
+  expect(saved?.pages?.b).toBeUndefined();
+
+  // Switching to another reader never shows local's stored sessions offline.
+  page.as('remote:bob');
+  await settle();
+  expect(page.list.group(null).rows).toBeNull();
+  expect(page.list.group('b').rows).toBeNull();
+  cleanup();
+
+  // Without topics:list at all, root sessions stored in localStore still open offline (excluding Bots/background).
+  await clearLocalSnapshots();
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesrootoffline1', null, 80);
+  await storeTopic('ses_main', null, 90);
+  await storeTopic('sesrootbg1', null, 95, 'background');
+  setLocalSnapshotPrincipal(null);
+  const rootOnly = open(server);
+  await settle();
+  expect(rootOnly.list.group(null).rows?.map((row) => row.id)).toEqual(['sesrootoffline1']);
+  expect(rootOnly.list.group(null).error).toBe(false);
 });

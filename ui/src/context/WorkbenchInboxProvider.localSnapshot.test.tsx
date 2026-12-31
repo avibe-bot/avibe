@@ -5,7 +5,7 @@ import { act, cleanup, render } from '@testing-library/react';
 import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { InboxFeedResult, InboxSession, WorkbenchEventHandlers } from './ApiContext';
+import { ApiError, type InboxFeedResult, type InboxSession, type WorkbenchEventHandlers, type WorkbenchMessage, type WorkbenchSession } from './ApiContext';
 import { BotRosterContext } from './BotRosterContext';
 import { InstanceAuthorizationProvider } from './InstanceAuthorizationProvider';
 import { NotificationPreferencesContext } from './NotificationPreferencesContext';
@@ -17,6 +17,7 @@ import {
   setLocalSnapshotPrincipal,
   writeLocalSnapshot,
 } from '../lib/localSnapshots';
+import { beginLocalStoreRead, recordLocalStorePage } from '../lib/localStore';
 import { DEFAULT_NOTIFICATION_PREFERENCES as preferences } from '../lib/notificationPreferences';
 
 // A cold start paints the Inbox from the last snapshot (docs/plans/
@@ -228,5 +229,83 @@ describe('the Inbox local snapshot', () => {
     await settle();
     await hide();
     expect((await stored())?.sessions.map((s) => s.session_id)).toEqual(['ses_bob']);
+  });
+
+  it('opens and pages Inbox offline from localStore, yields to live server on reconnect, and never leaks across 401/403 or readers', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const storeSession = async (id: string, minutesAgo: number, visibility: WorkbenchSession['visibility'] = 'foreground') => {
+      const ts = new Date(Date.UTC(2026, 11, 31, 8, 0) - minutesAgo * 60_000).toISOString();
+      await recordLocalStorePage(
+        beginLocalStoreRead(id),
+        { kind: 'tail' },
+        {
+          messages: [{
+            id: `msg_${id}`, session_id: id, type: 'result', author: 'agent', text: `Stored ${id}`,
+            content: {}, metadata: {}, created_at: ts, updated_at: ts, delivered_at: null,
+          } as WorkbenchMessage],
+          next_before_id: null,
+        },
+        { id, title: `Title ${id}`, visibility, last_active_at: ts, updated_at: ts, created_at: ts } as WorkbenchSession,
+        { agents: [], default_agent_name: null, can_chat: true, chat_message_font_size: null },
+      );
+    };
+
+    // Seed 33 foreground sessions + 1 background session in localStore for Alice (no inbox:first-page snapshot).
+    setLocalSnapshotPrincipal('remote:alice');
+    for (let i = 0; i < 33; i += 1) await storeSession(`ses_${String(i).padStart(2, '0')}`, i);
+    await storeSession('ses_background', 0, 'background');
+    setLocalSnapshotPrincipal(null);
+
+    const handlers: WorkbenchEventHandlers[] = [];
+    const listInbox = vi.fn().mockRejectedValueOnce(new Error('offline'));
+    apiRef.current = {
+      listInbox,
+      markSessionRead: vi.fn(async () => ({ updated: 0 })),
+      connectWorkbenchEvents: (next: WorkbenchEventHandlers) => {
+        handlers.push(next);
+        return () => undefined;
+      },
+    };
+
+    const state = mount('remote:alice');
+    await settle();
+
+    // First 30 foreground sessions appear from localStore (never background), with offline loadMore available.
+    expect(state.current!.inboxSessions).toHaveLength(30);
+    expect(state.current!.inboxSessions.some((s) => s.session_id === 'ses_background')).toBe(false);
+    expect(state.current!.inboxSessions[0].session_id).toBe('ses_00');
+    expect(state.current!.inboxSessions[0].preview_text).toBe('Stored ses_00');
+    expect(state.current!.feedStatus).toBe('failed');
+    expect(state.current!.nextCursor).not.toBeNull();
+
+    // Offline "Load more" appends the remaining 3 sessions without touching /api/inbox.
+    const callsBeforeLoadMore = listInbox.mock.calls.length;
+    await act(async () => { await state.current!.loadMore('all'); });
+    await settle();
+    expect(listInbox).toHaveBeenCalledTimes(callsBeforeLoadMore);
+    expect(state.current!.inboxSessions).toHaveLength(33);
+    expect(state.current!.nextCursor).toBeNull();
+
+    // Reconnect replaces all offline fallback rows and adopts the real server cursor.
+    listInbox.mockResolvedValue({
+      sessions: [row('ses_live_only', 0, 1)],
+      next_cursor: 'srv_cursor_1',
+      unread_by_session: { ses_live_only: 1 },
+    });
+    await act(async () => { for (const handler of handlers) handler.onConnected?.(); });
+    await settle();
+    expect(state.current!.inboxSessions.map((s) => s.session_id)).toEqual(['ses_live_only']);
+    expect(state.current!.nextCursor).toBe('srv_cursor_1');
+    expect(state.current!.feedStatus).toBe('loaded');
+
+    // Reader switch drops Alice's rows and never falls back to Alice's localStore on Bob's offline error.
+    listInbox.mockRejectedValue(new ApiError('forbidden', 403, 'forbidden'));
+    state.switchReader('remote:bob');
+    await settle();
+    await act(async () => { await state.current!.refresh(); });
+    await settle();
+    expect(state.current!.inboxSessions).toEqual([]);
+    expect(state.current!.nextCursor).toBeNull();
+    consoleError.mockRestore();
   });
 });

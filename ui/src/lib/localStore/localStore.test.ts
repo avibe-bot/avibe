@@ -14,12 +14,16 @@ import {
   forgetLocalStoreSession,
   applyLocalStoreBotsChanged,
   applyLocalStoreSessionActivity,
+  knownLocalStoreChat,
+  listLocalStoreSessions,
   noteLocalStoreStreamGap,
   noteLocalStoreStreamState,
   readLocalStoreMediaMeta,
   readLocalStoreAround,
   readLocalStoreChat,
   readLocalStoreOlder,
+  readLocalStoreWarmIndex,
+  readLocalStoreWarmState,
   readLocalStoreWindow,
   recordLocalStoreMediaMeta,
   recordLocalStorePage,
@@ -869,5 +873,60 @@ describe('revision fence in local store', () => {
     await recordLocalStoreSession(beginLocalStoreRead('ses_a', start + 10), session()); // A session read says nothing of it.
     await page(beginLocalStoreRead('ses_a', start + 7), reports, false, 'msg_051');
     expect(await painted()).toEqual(numbers(1, 40));
+  });
+
+  it('lists active user sessions for offline fallbacks, respects visibility/bots/details_hidden/reader, and checks warm state without touching the hot set', async () => {
+    const storeChat = async (
+      id: string,
+      overrides: Partial<WorkbenchSession>,
+      messages: WorkbenchMessage[],
+      detailsHidden = false,
+    ) => {
+      await recordLocalStorePage(
+        beginLocalStoreRead(id),
+        { kind: 'tail' },
+        { messages, next_before_id: null, details_hidden: detailsHidden },
+        { ...session(id), ...overrides },
+        chrome(detailsHidden),
+      );
+    };
+
+    await storeChat('sesroot1', { project_id: null, visibility: 'foreground', last_active_at: at(10) }, [row(10, { session_id: 'sesroot1', text: 'root reply' })]);
+    await storeChat('sesproj1', { project_id: 'proj_a', visibility: 'foreground', last_active_at: at(20) }, [row(20, { session_id: 'sesproj1', text: 'project reply' })]);
+    await storeChat('ses_main', { project_id: null, visibility: 'foreground', last_active_at: at(30) }, [
+      row(28, { session_id: 'ses_main', text: 'visible words' }),
+      row(30, { session_id: 'ses_main', author: 'harness', source: 'harness', type: 'harness', text: 'hidden wake' }),
+    ], true);
+    await storeChat('toppartner1', { project_id: 'proj_a', visibility: 'topic', partner: 'main', last_active_at: at(25) }, [row(25, { session_id: 'toppartner1', text: 'topic reply' })]);
+    await storeChat('sesbg1', { project_id: null, visibility: 'background', last_active_at: at(40) }, [row(40, { session_id: 'sesbg1', text: 'bg work' })]);
+    await storeChat('sessys1', { project_id: null, visibility: 'system', last_active_at: at(41) }, [row(41, { session_id: 'sessys1', text: 'sys work' })]);
+    await storeChat('sesforgotten1', { project_id: null, visibility: 'foreground', last_active_at: at(35) }, [row(35, { session_id: 'sesforgotten1', text: 'gone' })]);
+    await forgetLocalStoreSession('sesforgotten1');
+
+    // Full user list excludes background, system, and forgotten sessions; newest first.
+    const all = await listLocalStoreSessions();
+    expect(all.map((entry) => entry.session.id)).toEqual(['ses_main', 'toppartner1', 'sesproj1', 'sesroot1']);
+    // Respects details_hidden when choosing preview message.
+    expect(all.find((entry) => entry.session.id === 'ses_main')?.latestMessage?.text).toBe('visible words');
+
+    // Topic list filters out Bot main chats (`ses_*`) while keeping partner topics and project filtering.
+    const topicsInProj = await listLocalStoreSessions({ projectId: 'proj_a', excludeBots: true });
+    expect(topicsInProj.map((entry) => entry.session.id)).toEqual(['toppartner1', 'sesproj1']);
+    const topicsAtRoot = await listLocalStoreSessions({ projectId: null, excludeBots: true });
+    expect(topicsAtRoot.map((entry) => entry.session.id)).toEqual(['sesroot1']);
+
+    // Warm index & warm state reflect active paintable chats.
+    const warmIndex = await readLocalStoreWarmIndex();
+    expect(warmIndex.get('sesproj1')?.paintable).toBe(true);
+    expect(warmIndex.has('sesforgotten1')).toBe(false);
+    expect((await readLocalStoreWarmState('sesproj1'))?.paintable).toBe(true);
+    expect(await readLocalStoreWarmState('sesforgotten1')).toBeNull();
+
+    // Reader switch isolates every new read helper immediately.
+    setLocalSnapshotPrincipal('remote:bob');
+    expect(await listLocalStoreSessions()).toEqual([]);
+    expect((await readLocalStoreWarmIndex()).size).toBe(0);
+    expect(await readLocalStoreWarmState('sesproj1')).toBeNull();
+    expect(knownLocalStoreChat('sesproj1')).toBeNull();
   });
 });

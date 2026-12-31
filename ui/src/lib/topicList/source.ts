@@ -2,13 +2,16 @@ import type { WorkbenchEventHandlers, WorkbenchProject, WorkbenchSession } from 
 import { errorMessage } from '@/lib/errorMessage';
 
 import { PROJECT_SHARED, type TopicListApi } from '../apiClient/domains/topicListApi';
+import { offerChatPrefetchSource } from '../chatPrefetch';
 import { getLocalSnapshotEpoch, getLocalSnapshotPrincipal } from '../localSnapshots';
+import { listLocalStoreSessions, type LocalStoreStoredSession } from '../localStore';
 import { sessionActivityInboxAction } from '../inboxActivity';
 import { STORED_PLACES, STORED_ROWS, writeStoredTopicList, type StoredTopicList, type StoredTopicPage } from './snapshot';
 import {
   answerTopic,
   applyTopicList,
   applyTopicPage,
+  compareTopicRows,
   dropTopic,
   EMPTY_TOPIC_STATE,
   expectTopic,
@@ -59,6 +62,28 @@ const LEFT_KEPT = 100;
 type SessionActivity = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
 type InboxRow = Parameters<NonNullable<WorkbenchEventHandlers['onInboxSessionUpdated']>>[0];
 type UnreadChange = Parameters<NonNullable<WorkbenchEventHandlers['onInboxUnreadChanged']>>[0];
+
+function isAuthError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return status === 401 || status === 403;
+}
+
+function topicRowFromLocalStore(stored: LocalStoreStoredSession): TopicRowData {
+  const { session, lastActiveAt, canChat, latestMessage } = stored;
+  const sortedAt = lastActiveAt || session.last_active_at || session.updated_at || session.created_at;
+  const base = topicRowFrom(session);
+  const messageAt = latestMessage ? (latestMessage.delivered_at || latestMessage.created_at || sortedAt) : sortedAt;
+  const sentence = latestMessage && latestMessage.text
+    ? { text: latestMessage.text, message_id: latestMessage.id, at: messageAt }
+    : null;
+  return {
+    ...base,
+    sorted_at: sortedAt,
+    sentence,
+    // Offline fallback never widens move/edit capabilities beyond what the server confirms.
+    capabilities: { can_chat: canChat, can_move: false, can_edit: false },
+  };
+}
 
 export interface TopicListHost {
   api(): TopicListApi;
@@ -138,9 +163,26 @@ export function createTopicListSource() {
   let list = freshList();
 
   // ── State ───────────────────────────────────────────────────────────────────
+  const offerLiveTopicsForWarming = (state: TopicState) => {
+    if (!state.live) return;
+    const candidates: Array<{ sessionId: string; lastActivityAt: string; visibility?: string | null }> = [];
+    for (const group of Object.values(state.groups)) {
+      if (!group.sessions || group.painted) continue;
+      for (const row of group.sessions) {
+        candidates.push({
+          sessionId: row.id,
+          lastActivityAt: row.sorted_at,
+          visibility: row.visibility,
+        });
+      }
+    }
+    offerChatPrefetchSource('topics', candidates);
+  };
+
   const show = (state: TopicState) => {
     list.state = state;
     host.publish(state, list.shownMoves);
+    offerLiveTopicsForWarming(state);
     storeSoon();
   };
 
@@ -282,8 +324,27 @@ export function createTopicListSource() {
       if (recount || isStaleOnScreen()) dueList();
     } catch (error) {
       if (mine !== list) return;
+      const fallbackByPlace = new Map<string, TopicRowData[]>();
+      const currentReader = getLocalSnapshotPrincipal();
+      if (!isAuthError(error) && currentReader) {
+        const stored = await listLocalStoreSessions({ excludeBots: true });
+        if (mine !== list || getLocalSnapshotPrincipal() !== currentReader) return;
+        for (const entry of stored) {
+          const placeKey = keyOf(entry.session.project_id ?? null);
+          const rows = fallbackByPlace.get(placeKey) ?? [];
+          rows.push(topicRowFromLocalStore(entry));
+          fallbackByPlace.set(placeKey, rows);
+        }
+      }
       for (const key of open) {
-        if (!list.state.groups[key]?.sessions) tell(setGroupFlags(key, { loading: false, error: true }));
+        if (list.state.groups[key]?.sessions) continue;
+        const rows = fallbackByPlace.get(key);
+        if (rows && rows.length > 0) {
+          rows.sort(compareTopicRows);
+          tell(paintTopicPage(key, { rows, more: false, total: rows.length }));
+        } else {
+          tell(setGroupFlags(key, { loading: false, error: true }));
+        }
       }
       host.listRead(errorMessage(error) ?? String(error));
     } finally {
@@ -351,8 +412,45 @@ export function createTopicListSource() {
       saysOf(read, append ? null : key, answer.rows.map((row) => row.id));
       show(sinceRead(read, applyTopicPage(key, answer, cursor))(list.state));
       if (recount || isStaleOnScreen(key)) dueList();
-    } catch {
+    } catch (error) {
       if (mine !== list) return;
+      const currentReader = getLocalSnapshotPrincipal();
+      if (!isAuthError(error) && currentReader && (key === ROOT || host.inTree(key))) {
+        const stored = await listLocalStoreSessions({ projectId: placeOfKey(key), excludeBots: true });
+        if (mine !== list || getLocalSnapshotPrincipal() !== currentReader || (key !== ROOT && !host.inTree(key))) return;
+        if (stored.length > 0) {
+          const localRows = stored.map(topicRowFromLocalStore).sort(compareTopicRows);
+          const currentGroup = list.state.groups[key];
+          if (!currentGroup?.sessions) {
+            tell(paintTopicPage(key, { rows: localRows, more: false, total: localRows.length }));
+            return;
+          }
+          if (more) {
+            const existingIds = new Set(currentGroup.sessions.map((row) => row.id));
+            const extra = localRows.filter((row) => !existingIds.has(row.id));
+            if (extra.length > 0) {
+              const merged = [...currentGroup.sessions, ...extra].sort(compareTopicRows);
+              tell((state) => ({
+                ...state,
+                groups: {
+                  ...state.groups,
+                  [key]: {
+                    ...currentGroup,
+                    sessions: merged,
+                    total: Math.max(currentGroup.total ?? 0, merged.length),
+                    cursor: null,
+                    loading: false,
+                    loadingMore: false,
+                    error: false,
+                    painted: true,
+                  },
+                },
+              }));
+              return;
+            }
+          }
+        }
+      }
       tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
     } finally {
       if (mine === list) {
@@ -677,7 +775,7 @@ export function createTopicListSource() {
     const { answered, state } = list;
     if (!answered || answered.reader !== getLocalSnapshotPrincipal() || answered.epoch !== getLocalSnapshotEpoch()) return;
     const pages: Record<string, StoredTopicPage> = {};
-    const held = Object.keys(state.groups).filter((key) => state.groups[key].sessions);
+    const held = Object.keys(state.groups).filter((key) => state.groups[key].sessions && !state.groups[key].painted);
     const first = [ROOT, ...held.filter((key) => key !== ROOT && host.isOpen(key)), ...held.filter((key) => !shows(key))];
     for (const key of first) {
       const { sessions, cursor, total } = state.groups[key] ?? {};
@@ -738,6 +836,7 @@ export function createTopicListSource() {
     clearDue();
     dropEchoes();
     if (list.storeTimer !== null) clearTimeout(list.storeTimer);
+    offerChatPrefetchSource('topics', []);
     const had = list;
     list = freshList();
     if (had.state !== list.state || had.moves.size > 0) host.publish(list.state, list.shownMoves);
@@ -818,6 +917,7 @@ export function createTopicListSource() {
     dispose() {
       clearDue();
       dropEchoes();
+      offerChatPrefetchSource('topics', []);
       if (list.storeTimer !== null) store();
     },
   };
