@@ -12,6 +12,8 @@ import type { InstanceCapabilities } from '../../../lib/sessionInfo';
 import { capabilitiesFor } from '../../../lib/testing/instanceRoleCapabilities';
 import { BotHoldProvider } from './BotHold';
 import { holdOwnsTouch, useBotHold } from './BotHoldContext';
+import { ApiError } from '../../../lib/apiClient/transport';
+import { consumeCertainSendRefusal } from '../../../lib/voiceSendIdentity';
 import { MOUSE_HOLD_GESTURE } from '../../voice/useHoldToTalk';
 import { noteVoiceStatus } from '../../../lib/voiceConsent';
 
@@ -474,5 +476,37 @@ describe('the hold every Bot avatar shares', () => {
     );
     await expect(sendPm('After removal', { input: 'voice' })).resolves.toBe(false);
     hold.acceptsPress = undefined;
+  });
+
+  it('marks certain send refusals on BotHold while preserving client_message_id after an uncertain 503', async () => {
+    const pm = bot('pm', 'PM');
+    const { getByText } = render(
+      <MemoryRouter>
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: capabilitiesFor('owner') }}
+        >
+          <BotsContext.Provider value={state([pm], true)}>
+            <BotHoldProvider>
+              <Avatar of={pm} />
+            </BotHoldProvider>
+          </BotsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'touch' });
+
+    hold.sendSessionMessage.mockRejectedValueOnce(new ApiError('Unavailable', 503, null, { error: 'proxy_503' }));
+    await expect(
+      hold.options!.send!('Uncertain bot send', { input: 'voice', client_message_id: 'cid-bot-503' }),
+    ).resolves.toBe(false);
+    expect(consumeCertainSendRefusal('cid-bot-503')).toBe(false);
+
+    hold.sendSessionMessage.mockRejectedValueOnce(
+      new ApiError('Retired', 502, null, { state: 'retired', dispatch_error: 'dispatch_failed' }),
+    );
+    await expect(
+      hold.options!.send!('Retired bot send', { input: 'voice', client_message_id: 'cid-bot-502' }),
+    ).resolves.toBe(false);
+    expect(consumeCertainSendRefusal('cid-bot-502')).toBe(true);
   });
 });

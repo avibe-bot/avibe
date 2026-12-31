@@ -12,6 +12,8 @@ import type { Bot } from '../lib/bots';
 import type { InstanceCapabilities } from '../lib/sessionInfo';
 import { capabilitiesFor } from '../lib/testing/instanceRoleCapabilities';
 import { FINGER_HELD_ATTRIBUTE } from '../lib/fingerHold';
+import { ApiError } from '../lib/apiClient/transport';
+import { consumeCertainSendRefusal } from '../lib/voiceSendIdentity';
 import { noteVoiceStatus } from '../lib/voiceConsent';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { noteAppVoice } from '../lib/appVoice';
@@ -402,5 +404,21 @@ describe('WorkbenchMobileTabBar', () => {
     const ctx = await hold.options?.context?.();
     expect(api.listSessionMessages).toHaveBeenCalledTimes(1);
     expect(ctx).toMatchObject({ reply: 'Prefetched reply' });
+  });
+
+  it('marks certain send refusals on the main Bot tab while keeping client_message_id on uncertain 503', async () => {
+    renderBar(bots({}), {}, vi.fn());
+
+    api.sendSessionMessage.mockRejectedValueOnce(new ApiError('Service Unavailable', 503, null, { error: 'proxy_503' }));
+    await expect(
+      hold.options!.send('Uncertain center send', { input: 'voice', client_message_id: 'cid-tab-503' }),
+    ).resolves.toBe(false);
+    expect(consumeCertainSendRefusal('cid-tab-503')).toBe(false);
+
+    api.sendSessionMessage.mockRejectedValueOnce(new ApiError('Conflict', 409, 'bot_unavailable', { code: 'bot_unavailable' }));
+    await expect(
+      hold.options!.send('Refused center send', { input: 'voice', client_message_id: 'cid-tab-409' }),
+    ).resolves.toBe(false);
+    expect(consumeCertainSendRefusal('cid-tab-409')).toBe(true);
   });
 });

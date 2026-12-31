@@ -7,14 +7,19 @@ import { useTranslation } from 'react-i18next';
 import {
   deleteVoiceTake,
   heldVoiceTakes,
+  isVoiceTakeDeleted,
+  isVoiceTakeLanding,
   isVoiceTakeLive,
   landVoiceTake,
   readVoiceTakes,
+  setVoiceTakeClientMessageId,
   subscribeVoiceTakes,
   voiceTakeDurationMs,
   voiceTakeFreed,
   type VoiceTake,
 } from '@/lib/voiceTakeStore';
+import { consumeCertainSendRefusal } from '@/lib/voiceSendIdentity';
+import { clientMessageMetadata, newClientMessageId } from '../workbench/usePendingSends';
 import {
   isRetryingVoiceTake,
   keptVoiceTakeHasAudio,
@@ -155,8 +160,12 @@ function useKeptVoiceTakes(target: string | null): VoiceTake[] {
         }
       });
     };
+    const onTakeChange = () => {
+      refresh();
+      read();
+    };
     read();
-    const offTakes = subscribeVoiceTakes(read);
+    const offTakes = subscribeVoiceTakes(onTakeChange);
     const offRetries = subscribeVoiceTakeRetries(refresh);
     // Back to the page: another document (the pet, another tab) may have kept a take meanwhile.
     const onVisible = () => {
@@ -174,7 +183,7 @@ function useKeptVoiceTakes(target: string | null): VoiceTake[] {
     };
   }, [target]);
   const takes = read && read.target === target ? read.takes : [];
-  return takes.filter((take) => !isVoiceTakeLive(take.id));
+  return takes.filter((take) => !isVoiceTakeLive(take.id) && !isVoiceTakeLanding(take.id) && !isVoiceTakeDeleted(take.id));
 }
 
 // Takes this document has already tried on its own once since it loaded.
@@ -278,11 +287,22 @@ export function PendingVoiceTakes({
               ? () => {
                   if (!desktopVoiceLock.allowed() || !text) return;
                   const extraMetadata = readSendMetadata?.() ?? null;
-                  void landVoiceTake(take.id, () =>
-                    desktopVoiceLock.allowed()
-                      ? (extraMetadata ? onSend(text, extraMetadata) : onSend(text))
-                      : Promise.resolve(false),
-                  );
+                  void landVoiceTake(take.id, async (stored) => {
+                    if (!desktopVoiceLock.allowed()) return false;
+                    const clientId = stored.clientMessageId || newClientMessageId();
+                    if (!stored.clientMessageId) {
+                      await setVoiceTakeClientMessageId(stored.id, clientId);
+                    }
+                    const metadata = {
+                      ...(extraMetadata ?? {}),
+                      ...clientMessageMetadata(clientId),
+                    };
+                    const sent = await onSend(text, metadata);
+                    if (!sent && consumeCertainSendRefusal(clientId)) {
+                      await setVoiceTakeClientMessageId(stored.id, undefined);
+                    }
+                    return sent;
+                  });
                 }
               : undefined}
           />

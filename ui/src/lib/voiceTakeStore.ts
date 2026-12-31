@@ -73,6 +73,10 @@ export type VoiceTake = {
    *  the pending voice items, in any document, do not try it on their own as they first show it.
    *  The page coming back online or to the front, or the reader, retries it. */
   setAside?: boolean;
+  /** The `client_message_id` of an in-flight or uncertain send (5xx / lost connection) of this
+   *  take, kept across detaches and reloads so Send from the card reuses the exact same delivery
+   *  identity and a server-confirmed row retires the card. Cleared on a certain refusal. */
+  clientMessageId?: string;
   segments: VoiceTakeSegmentInfo[];
   /** How many times its record was written; set by the store. A writer that is not the take's
    *  keeper (a retry from another surface) updates only the revision it read. */
@@ -223,7 +227,10 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
     takes.put({ ...take, principal: owner, generation, revision: (existing?.revision ?? 0) + 1 } satisfies StoredTake);
     return true;
   });
-  if (saved) notify();
+  if (saved) {
+    deletedTakes.delete(take.id);
+    notify();
+  }
   return saved === true;
 }
 
@@ -311,24 +318,94 @@ export async function readVoiceTakeAudio(id: string): Promise<Map<number, Blob |
   return audio;
 }
 
+/** Updates only a kept take's `clientMessageId` in place; one deleted meanwhile stays deleted. */
+export async function setVoiceTakeClientMessageId(
+  id: string,
+  clientMessageId: string | undefined,
+  fence?: VoiceTakeFence | null,
+): Promise<boolean> {
+  const owner = writer(fence === undefined ? voiceTakeFence() : fence);
+  if (!owner) return false;
+  const updated = await withStores('readwrite', async (takes) => {
+    const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
+    if (!owned(record, owner)) return false;
+    const next: StoredTake = {
+      ...record,
+      updatedAt: Date.now(),
+      revision: (record.revision ?? 0) + 1,
+    };
+    if (clientMessageId) next.clientMessageId = clientMessageId;
+    else delete next.clientMessageId;
+    takes.put(next);
+    return true;
+  });
+  if (updated) notify();
+  return updated === true;
+}
+
+/** Retires any kept take for `target` whose uncertain `clientMessageId` is already present on
+ *  the server, so a message that arrived before a 5xx or lost connection never stands twice as
+ *  both a chat row and a pending voice card. */
+export async function retireLandedVoiceTakes(
+  target: string,
+  confirmedClientIds: ReadonlySet<string>,
+): Promise<number> {
+  if (!target || confirmedClientIds.size === 0) return 0;
+  const owner = getLocalSnapshotPrincipal();
+  if (!owner) return 0;
+  const generation = readGeneration();
+  const removed = await withStores('readwrite', async (takes, segments) => {
+    if (!stillReading(owner, generation)) return 0;
+    const records = await settle(takes.getAll() as IDBRequest<StoredTake[]>);
+    let count = 0;
+    for (const record of records) {
+      if (!owned(record, owner) || record.target !== target) continue;
+      if (!record.clientMessageId || !confirmedClientIds.has(record.clientMessageId)) continue;
+      if (live.has(record.id) || inFlightLandings.has(record.id)) continue;
+      deleteTakeIn(takes, segments, record.id);
+      markDeleted(record.id);
+      count += 1;
+    }
+    return count;
+  });
+  if (removed && removed > 0) notify();
+  return removed ?? 0;
+}
+
 /**
  * Lands a kept take's words once, across documents: claims the take, checks the reader still
  * keeps it (another tab may have sent it already), runs `land` (into a draft, or as a message),
  * and deletes the take once it landed. Resolves false, without running `land`, while another
  * surface holds the take or once it is gone.
  */
-export async function landVoiceTake(id: string, land: () => boolean | Promise<boolean>): Promise<boolean> {
-  const claimed = await claimVoiceTake(id, async () => {
-    const owner = getLocalSnapshotPrincipal();
-    if (!owner) return false;
-    const generation = readGeneration();
-    const kept = await withStores('readonly', async (takes) => owned(await settle(takes.get(id) as IDBRequest<StoredTake | undefined>), owner));
-    // Checked again right before the words go anywhere: the reader may have changed meanwhile.
-    if (!kept || !stillReading(owner, generation) || !(await land())) return false;
-    await deleteVoiceTake(id);
-    return true;
-  });
-  return claimed?.value ?? false;
+export async function landVoiceTake(
+  id: string,
+  land: (take: VoiceTake) => boolean | Promise<boolean>,
+): Promise<boolean> {
+  if (inFlightClaims.has(id) || inFlightLandings.has(id)) return false;
+  inFlightLandings.add(id);
+  notifyHere();
+  try {
+    const claimed = await claimVoiceTake(id, async () => {
+      const owner = getLocalSnapshotPrincipal();
+      if (!owner) return false;
+      const generation = readGeneration();
+      const stored = await withStores('readonly', async (takes) => {
+        const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
+        if (!owned(record, owner)) return null;
+        const { principal: _principal, generation: _generation, ...take } = record;
+        return take;
+      });
+      // Checked again right before the words go anywhere: the reader may have changed meanwhile.
+      if (!stored || !stillReading(owner, generation) || !(await land(stored))) return false;
+      await deleteVoiceTake(id);
+      return true;
+    });
+    return claimed?.value ?? false;
+  } finally {
+    inFlightLandings.delete(id);
+    notifyHere();
+  }
 }
 
 /** Deletes a take and its audio: its words landed, or the reader discarded it. */
@@ -337,12 +414,34 @@ export async function deleteVoiceTake(id: string): Promise<void> {
     deleteTakeIn(takes, segments, id);
     return true;
   });
-  if (removed) notify();
+  if (removed) {
+    markDeleted(id);
+    notify();
+  }
 }
 
 // Takes a surface of this document holds in memory right now (a card shows it, a composer
 // retains it, a retry is sending it). The pending voice items leave these to their owner.
 const live = new Set<string>();
+// Synchronous same-document claim mutex so two rapid presses (or environments without Web Locks)
+// can never run two landings/retries on the same take concurrently.
+const inFlightClaims = new Set<string>();
+// Takes currently being landed into a draft or sent as a message from the pending card: hidden
+// immediately so the card never stands beside its optimistic bubble while the POST is in flight.
+const inFlightLandings = new Set<string>();
+// Takes already deleted in this document, so a synchronous re-render while IndexedDB re-reads
+// never flashes a just-landed or discarded card back on screen for a frame.
+const deletedTakes = new Set<string>();
+const MAX_DELETED_TAKES = 64;
+function markDeleted(id: string): void {
+  deletedTakes.delete(id);
+  deletedTakes.add(id);
+  while (deletedTakes.size > MAX_DELETED_TAKES) {
+    const oldest = deletedTakes.values().next().value;
+    if (oldest === undefined) break;
+    deletedTakes.delete(oldest);
+  }
+}
 
 // The same, across the documents of this origin: a surface holding a take also holds a Web Lock
 // named for it, so another tab, the pet window, or the Home Screen app sees the take is owned
@@ -439,10 +538,12 @@ export function voiceTakeFreed(id: string, signal: AbortSignal): Promise<void> {
  * always runs.
  */
 export async function claimVoiceTake<T>(id: string, work: () => Promise<T>): Promise<{ value: T } | null> {
+  if (inFlightClaims.has(id)) return null;
+  inFlightClaims.add(id);
   const manager = lockManager();
-  if (!manager) return { value: await work() };
   let claimed = false;
   try {
+    if (!manager) return { value: await work() };
     return await manager.request(LOCK_PREFIX + id, { ifAvailable: true }, async (lock) => {
       if (!lock) return null;
       claimed = true;
@@ -451,6 +552,7 @@ export async function claimVoiceTake<T>(id: string, work: () => Promise<T>): Pro
       return { value: await work() };
     });
   } finally {
+    inFlightClaims.delete(id);
     // Other documents left the take alone while it was claimed: they read it again now.
     if (claimed) notify();
   }
@@ -458,6 +560,17 @@ export async function claimVoiceTake<T>(id: string, work: () => Promise<T>): Pro
 
 export function isVoiceTakeLive(id: string): boolean {
   return live.has(id);
+}
+
+/** True while this document is actively landing a kept take (inserting or sending from its card). */
+export function isVoiceTakeLanding(id: string): boolean {
+  return inFlightLandings.has(id);
+}
+
+/** True once this document has deleted a take (landed, retired, or discarded), preventing a
+ *  one-frame re-appearance before the async IndexedDB re-read commits. */
+export function isVoiceTakeDeleted(id: string): boolean {
+  return deletedTakes.has(id);
 }
 
 /** Called whenever the kept takes change in this document. */
@@ -475,6 +588,7 @@ async function deleteWhere(keep: (record: StoredTake) => boolean): Promise<void>
     for (const record of records) {
       if (keep(record)) continue;
       deleteTakeIn(takes, segments, record.id);
+      markDeleted(record.id);
       count += 1;
     }
     return count;
@@ -492,6 +606,7 @@ function noteSignOut(): Promise<void> {
   const generation = readGeneration();
   if (generation !== wipedGeneration) {
     wipedGeneration = generation;
+    deletedTakes.clear();
     wipe = deleteWhere((record) => record.generation === generation);
   }
   return wipe;
