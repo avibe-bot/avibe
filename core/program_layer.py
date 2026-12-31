@@ -43,6 +43,8 @@ BASE_URL = "https://dl.avibe.bot/program"
 #: What a layer can touch that a person has to agree to: it never installs itself.
 TOUCHES = ("database", "vault", "sign-in")
 SEALED = "sealed"
+#: The reason recorded for a layer a person went back from, or that was withdrawn.
+GONE_BACK_FROM = "gone back from"
 
 _USER_AGENT = "avibe-program-layer"
 _FETCH_TIMEOUT_SECONDS = 15.0
@@ -302,7 +304,7 @@ class ProgramLayers:
     def must_leave(self) -> str | None:
         """Why the running layer may not stay: withdrawn, or signed by a key the root no longer names."""
 
-        if self.active is None:
+        if self.active is None or self._state().get("stays_until", 0) > time.time():
             return None
         try:
             if self.active in self.index()[1]:
@@ -441,30 +443,60 @@ class ProgramLayers:
 
     # ----- the pointer ------------------------------------------------------
 
-    def _pointed(self) -> str | None:
+    def _pointer(self) -> dict[str, Any]:
         try:
-            value = json.loads((self.home / "current.json").read_bytes()).get("layer")
-        except (OSError, ValueError, AttributeError):
-            return None
+            value = json.loads((self.home / "current.json").read_bytes())
+        except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def _pointed(self) -> str | None:
+        value = self._pointer().get("layer")
         return value if isinstance(value, str) else None
 
     def commit(self, name: str, *, came_from: str, why: str) -> None:
         """Name the program every later start runs. Called once that program is ready."""
 
+        left = self._left(came_from, "withdrawn") if why == "withdrawn" else None
         if name == SEALED:
             (self.home / "current.json").unlink(missing_ok=True)
         else:
-            write_atomic(self.home / "current.json", json.dumps({"schema_version": 1, "layer": name}))
+            pointer = {"schema_version": 1, "layer": name, "version": self._version_of(name)}
+            write_atomic(self.home / "current.json", json.dumps(pointer))
         self.started()
-        self._update(previous=came_from)
+        self._update(previous=came_from, left=left, stays_until=0)
         self.record(came_from, name, why)
 
     def reject(self, name: str, *, why: str) -> None:
         """Do not offer this layer again on this computer."""
 
         failed = [item for item in self._state().get("failed", []) if item != name]
-        self._update(failed=[*failed, name][-20:])
+        changes = {"failed": [*failed, name][-20:]}
+        if why != GONE_BACK_FROM:
+            changes["left"] = self._left(name, "failed")
+        self._update(**changes)
         self.record(name, None, why)
+
+    def _version_of(self, name: str) -> str | None:
+        """What a person calls this program."""
+
+        if name == SEALED:
+            return self.loader.sealed_version()
+        try:
+            return self._opened("layer", (self.home / "layers" / f"{name}.json").read_bytes()).get("version")
+        except (OSError, LayerError):
+            pointer = self._pointer()  # A layer whose key was thrown out can no longer be opened.
+            return pointer.get("version") if pointer.get("layer") == name else None
+
+    def stay(self, seconds: float) -> None:
+        """Leaving the running layer failed: do not restart again and again for it."""
+
+        self._update(stays_until=time.time() + seconds)
+
+    def _left(self, name: str, why: str) -> dict[str, Any]:
+        """The layer this computer left without being asked, for the panel to say so until the next change."""
+
+        return {"version": self._version_of(name), "why": why, "app": self.loader.sealed_version()}
 
     def started(self) -> None:
         """This program is ready: the loader's count of starts that were not begins again."""
@@ -525,11 +557,13 @@ class ProgramLayers:
             logger.debug("No program layer is ready: %s", exc)
             ready = None
         previous = self.previous()
+        left = self._state().get("left")
         return {
             "active": self.active,
             "sealed_version": self.loader.sealed_version(),
             "ready": ready,
-            "back": None if previous == (self.active or SEALED) else previous,
+            "back": None if previous == (self.active or SEALED) else {"name": previous, "version": self._version_of(previous)},
+            "left": {"version": left["version"], "why": left["why"]} if left and left["app"] == self.loader.sealed_version() else None,
         }
 
 

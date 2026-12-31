@@ -67,13 +67,14 @@ def channel(tmp_path, monkeypatch):
         }
         listed = {path: hashlib.sha256(data).hexdigest() for path, data in content.items()}
         about = {"over": {SEALED_VERSION: 7250}, "touched": {}} | about
-        listing = signer.seal("layer", {"name": name, "protocol": 1, "files": listed, **about})
+        version = f"{SEALED_VERSION}.post{number}"
+        listing = signer.seal("layer", {"name": name, "version": version, "protocol": 1, "files": listed, **about})
         packed = io.BytesIO()
         with zipfile.ZipFile(packed, "w") as archive:
             for path, data in (change or (lambda entries: entries))(list(content.items())):
                 archive.writestr(path, data)
         layer = {
-            "name": name, "version": f"{SEALED_VERSION}.post{number}", "source_sha": sha,
+            "name": name, "version": version, "source_sha": sha,
             "archive": {"size": len(packed.getvalue()), "sha256": hashlib.sha256(packed.getvalue()).hexdigest()},
             "list": {"sha256": hashlib.sha256(listing).hexdigest()}, **about,
         }
@@ -247,7 +248,7 @@ def test_changing_and_going_back_is_recorded_and_the_layer_left_is_not_offered_a
     channel.layers.commit(second, came_from=first, why="update")
     channel.running(second)
     assert channel.layers.previous() == first
-    assert channel.layers.status()["back"] == first
+    assert channel.layers.status()["back"]["name"] == first
     channel.layers.commit(first, came_from=second, why="back")
     channel.layers.reject(second, why="gone back from")
     channel.running(first)
@@ -323,6 +324,27 @@ def test_going_back_never_leads_to_a_layer_that_was_left(channel):
     assert channel.layers.previous() == SEALED
 
 
+def test_the_panel_is_told_where_back_leads_and_what_this_computer_left_by_itself(channel, monkeypatch):
+    first, second = install(channel, 7301), install(channel, 7302)
+    channel.layers.commit(first, came_from=SEALED, why="update")
+    channel.running(first)
+    assert channel.layers.status()["back"] == {"name": SEALED, "version": SEALED_VERSION}
+    channel.layers.reject(second, why="did not start")
+    assert channel.layers.status()["left"] == {"version": "3.3.0rc11.post7302", "why": "failed"}
+
+    third = install(channel, 7303)
+    channel.layers.commit(third, came_from=first, why="update")
+    channel.running(third)
+    status = channel.layers.status()
+    assert (status["back"], status["left"]) == ({"name": first, "version": "3.3.0rc11.post7301"}, None)
+    channel.layers.commit(first, came_from=third, why="withdrawn")
+    channel.layers.reject(third, why=program_layer.GONE_BACK_FROM)
+    channel.running(first)
+    assert channel.layers.status()["left"] == {"version": "3.3.0rc11.post7303", "why": "withdrawn"}
+    monkeypatch.setattr(channel.loader, "sealed_version", lambda: "3.3.0rc12")
+    assert channel.layers.status()["left"] is None  # Said about the app before.
+
+
 def test_a_start_that_was_told_what_to_run_settles_nothing(channel, monkeypatch):
     name = install(channel, 7301)
     channel.layers.commit(name, came_from=SEALED, why="update")
@@ -354,8 +376,11 @@ def test_old_layers_are_removed_but_never_one_that_can_run_or_is_running(channel
 
 
 class Changes(list):
+    ok = None  # Scheduled, as `schedule_restart` says it.
+
     def __call__(self, program, why):
         self.append((program, why))
+        return {"ok": self.ok}
 
 
 def service(channel, *, wanted=True):
@@ -379,6 +404,52 @@ def test_a_round_installs_what_is_offered_and_changes_nothing(channel, copies):
     layers.look()
     layers.look()
     assert channel.layers.ready() and changes == [] and len(copies) == 1
+
+
+def test_leaving_is_asked_for_again_after_a_refusal_but_not_while_it_is_under_way(channel, copies, monkeypatch):
+    from core import program_layer_service
+
+    clock = [1000.0]
+    monkeypatch.setattr(program_layer_service.time, "monotonic", lambda: clock[0])
+    name = install(channel, 7301)
+    channel.running(name)
+    channel.publish(7302, withdrawn=[name])
+    layers, changes = service(channel)
+    changes.ok = False
+    layers.look()
+    layers.look()
+    assert changes == [(SEALED, "withdrawn")]
+    clock[0] += 121
+    changes.ok = None
+    layers.look()
+    clock[0] += 121
+    layers.look()
+    assert len(changes) == 2
+    clock[0] += 600
+    layers.look()
+    assert len(changes) == 3
+
+
+def test_a_layer_that_could_not_be_left_at_all_stays_for_a_while(channel):
+    name = install(channel, 7301)
+    channel.layers.commit(name, came_from=SEALED, why="update")
+    channel.running(name)
+    channel.publish(7302, withdrawn=[name])
+    channel.layers.refresh()
+    channel.layers.stay(60)
+    assert channel.layers.must_leave() is None
+    channel.layers.stay(-1)
+    assert channel.layers.must_leave() == "withdrawn"
+
+
+def test_a_layer_whose_key_was_thrown_out_is_still_named(channel):
+    name = install(channel, 7301)
+    channel.layers.commit(name, came_from=SEALED, why="update")
+    channel.say_keys(Key("layer-2"), version=2)
+    with pytest.raises(LayerError):
+        channel.layers.refresh()
+    channel.layers.commit(SEALED, came_from=name, why="withdrawn")
+    assert channel.layers.status()["left"] == {"version": "3.3.0rc11.post7301", "why": "withdrawn"}
 
 
 def test_somebody_who_takes_no_prereleases_gets_no_layer(channel, copies):
