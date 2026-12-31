@@ -108,6 +108,46 @@ chmod 755 "$HOME/.opencode/bin/opencode"
     )
 
 
+def test_native_codex_install_upgrade_and_repair_keep_the_vendor_launcher(native_case, monkeypatch):
+    case = native_case
+    launcher = case["home"] / ".local/bin/codex"
+    monkeypatch.setattr(api, "_configured_agent_cli_path", lambda _: "codex")
+    monkeypatch.setenv("CODEX_HOME", case["env"]["CODEX_HOME"])
+    case["env"].update(NPM_CONFIG_PREFIX="/unrelated", CODEX_INSTALL_DIR="/unrelated", CODEX_RELEASE="bad")
+    # Stream the actual standalone layout from a local curl fixture. Neither
+    # the service PATH nor the command discovers the newly created directory.
+    case["script"].write_text('''set -eu
+[ "$CODEX_NON_INTERACTIVE" = 1 ]
+[ "$CODEX_INSTALL_DIR" = "$HOME/.local/bin" ]
+root="$CODEX_HOME/packages/standalone"
+version="$CODEX_RELEASE"
+if [ "$version" = latest ]; then version=0.180.0; fi
+mkdir -p "$root/releases/$version/bin" "$CODEX_INSTALL_DIR"
+printf '#!/bin/sh\\necho codex-cli %s\\n' "$version" > "$root/releases/$version/bin/codex"
+chmod +x "$root/releases/$version/bin/codex"
+ln -sfn "$root/releases/$version" "$root/current"
+ln -sf "$root/current/bin/codex" "$CODEX_INSTALL_DIR/codex"
+''')
+    previous = api.resolve_cli_path
+
+    def resolve(name, **kwargs):
+        if name in {"codex", str(launcher)}:
+            return str(launcher) if launcher.is_file() else None
+        return previous(name, **kwargs)
+
+    monkeypatch.setattr(api, "resolve_cli_path", resolve)
+    first = api.install_agent("codex")
+    assert first["ok"] and first["path"] == str(launcher), first
+    assert case["observations"][-1]["version"] == "0.180.0"
+    monkeypatch.setattr(api, "_is_npm_codex_install", lambda _: pytest.fail("native switched to npm"))
+    assert api.install_agent("codex", version="0.181.0")["ok"]
+    assert case["observations"][-1]["version"] == "0.181.0"
+    launcher.resolve().write_text("#!/bin/sh\nexit 1\n")
+    assert api.install_agent("codex", version="0.182.0")["ok"]
+    assert case["observations"][-1]["version"] == "0.182.0"
+    assert all(path == str(launcher) for _, path in case["persist"])
+
+
 def old_cli(case, *, hang=False, misleading=False):
     body = f'from pathlib import Path\nimport time,sys\nwith Path({str(case["old"])!r}).open("a") as log:log.write("version probe\\n")\n'
     body += "time.sleep(60)\n" if hang else f"print({'1.2.15' if misleading else 'broken'!r})\nsys.exit(1)\n"
