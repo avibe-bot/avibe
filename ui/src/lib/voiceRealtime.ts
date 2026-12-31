@@ -38,6 +38,9 @@ export type VoiceRealtimeOptions = {
   ) => Promise<AvibeWebSocketConnection>;
   onReady?: () => void;
   onPreview?: (preview: VoiceRealtimePreview) => void;
+  /** Called from `sendPcm` with whether outbound audio was already backed up *before* queuing
+   *  the new frame (socket not open/started, pending JS frames, or non-zero `bufferedAmount`). */
+  onWireSend?: (backedUp: boolean) => void;
   /** Called whenever a server frame proves the realtime wire answered (`ack`, `ready`, `preview`). */
   onWireEcho?: (kind: 'ack' | 'ready' | 'preview') => void;
   onError?: (error: Error) => void;
@@ -327,14 +330,20 @@ export class VoiceRealtimeSession {
       this.fail(asError('realtime_consent_withdrawn'));
       return false;
     }
+    // Measure backlog BEFORE queuing this frame: `WebSocket.send()` adds the new frame's bytes
+    // synchronously and only drains on a subsequent event-loop turn, so measuring after `send()`
+    // would falsely report a backlog on every healthy frame.
+    const backedUpBeforeSend = this.wireBackedUp();
     const audio = encodeVoiceRealtimePcm(samples);
     if (!this.startSent || this.socket?.readyState !== WebSocket.OPEN) {
       if (this.pendingAudio.length >= MAX_PENDING_AUDIO_FRAMES) return false;
       this.pendingAudio.push(audio);
+      this.options.onWireSend?.(backedUpBeforeSend);
       return true;
     }
     try {
       this.socket.send(JSON.stringify({ type: 'audio', audio }));
+      this.options.onWireSend?.(backedUpBeforeSend);
       return true;
     } catch {
       this.rejectFinal(asError('realtime_socket_error'));

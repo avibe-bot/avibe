@@ -1685,4 +1685,162 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
     await expect(dictation.done).resolves.toBe('第一句，继续说');
     expect(finalize).not.toHaveBeenCalled();
   });
+
+  it('keeps weak connection silent for 15 s on a healthy realistic WebSocket whose bufferedAmount jumps on send() and drains next turn, and trips/clears when draining stalls and resumes', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', { OPEN: 1, CLOSED: 3 });
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+
+    // Realistic WebSocket: send() increments bufferedAmount synchronously and drains on the next event-loop turn
+    // unless `stalled` is true (mirrors Chromium and WebKit behavior).
+    class DrainingSocket {
+      readyState = 0;
+      bufferedAmount = 0;
+      stalled = false;
+      private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+      addEventListener(type: string, fn: (event: unknown) => void) {
+        const set = this.listeners.get(type) ?? new Set();
+        set.add(fn);
+        this.listeners.set(type, set);
+      }
+      removeEventListener(type: string, fn: (event: unknown) => void) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      emit(type: string, event: unknown = {}) {
+        for (const fn of [...(this.listeners.get(type) ?? [])]) fn(event);
+      }
+      open() {
+        this.readyState = 1;
+        this.emit('open');
+      }
+      send(data: string) {
+        const bytes = data.length;
+        this.bufferedAmount += bytes;
+        setTimeout(() => {
+          if (!this.stalled) this.bufferedAmount = Math.max(0, this.bufferedAmount - bytes);
+        }, 0);
+        const parsed = JSON.parse(data) as { type?: string };
+        if (parsed.type === 'start') {
+          setTimeout(() => {
+            if (!this.stalled && this.readyState === 1) {
+              this.emit('message', { data: JSON.stringify({ type: 'ack' }) });
+              this.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
+            }
+          }, 0);
+        } else if (parsed.type === 'finish') {
+          setTimeout(() => {
+            if (this.readyState === 1) {
+              this.emit('message', { data: JSON.stringify({ type: 'final', text: '十五秒好线整句', cleanup: 'success' }) });
+            }
+          }, 20);
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    try {
+      // 1) Healthy line for 15 s (frames every 64 ms, bufferedAmount jumps on send and drains next turn, ack every 1 s):
+      //    must NEVER report weak connection and must NOT run HTTP fallback on release.
+      const healthySocket = new DrainingSocket();
+      const onWeakHealthy = vi.fn();
+      const finalizeHealthy = vi.fn(async () => ({ text: 'unused', cleanup: 'success' as const }));
+      let healthyPipeline!: VoiceRecordingPipelineOptions;
+      const d1 = new ShowPageVoiceDictation({
+        before: '',
+        after: '',
+        onWeakConnection: onWeakHealthy,
+      }, {
+        getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+        createRealtime: (options) => new VoiceRealtimeSession({
+          ...options,
+          openSocket: async () => ({ socket: healthySocket as unknown as AvibeWebSocket, capabilities: [] }),
+        }),
+        createQueue: () => ({ enqueue: async () => undefined }),
+        createPipeline: (options) => {
+          healthyPipeline = options;
+          return {
+            start: async () => true,
+            abort: vi.fn(),
+            finish: () => {
+              healthyPipeline.onSegment(new Blob(['15s']), { durationMs: 15_000, final: true });
+              healthyPipeline.onStopped('finish', { pendingSegmentCount: 1 });
+            },
+          };
+        },
+        finalize: finalizeHealthy,
+      });
+      testDictations.add(d1);
+      await d1.start();
+      healthySocket.open();
+      await vi.advanceTimersByTimeAsync(10);
+
+      let nextAckAt = 1_000;
+      for (let elapsed = 0; elapsed < 15_000; elapsed += 64) {
+        healthyPipeline.onLevel?.(0.05);
+        healthyPipeline.onPcm?.(new Int16Array(1_024).fill(1_600));
+        await vi.advanceTimersByTimeAsync(64);
+        if (elapsed + 64 >= nextAckAt) {
+          healthySocket.emit('message', { data: JSON.stringify({ type: 'ack' }) });
+          healthySocket.emit('message', { data: JSON.stringify({ type: 'preview', text: '一直在说', stash: '' }) });
+          nextAckAt += 1_000;
+        }
+      }
+      expect(onWeakHealthy).not.toHaveBeenCalled();
+
+      d1.finish();
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(d1.done).resolves.toBe('十五秒好线整句');
+      expect(finalizeHealthy).not.toHaveBeenCalled();
+
+      // 2) Stalled draining (bufferedAmount stays > 0 for 3 s even while acks are stopped/present):
+      //    weak connection fires at 3 s, then clears once bufferedAmount drains and ack resumes.
+      const stalledSocket = new DrainingSocket();
+      const onWeakStalled = vi.fn();
+      let stalledPipeline!: VoiceRecordingPipelineOptions;
+      const d2 = new ShowPageVoiceDictation({
+        before: '',
+        after: '',
+        onWeakConnection: onWeakStalled,
+      }, {
+        getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+        createRealtime: (options) => new VoiceRealtimeSession({
+          ...options,
+          openSocket: async () => ({ socket: stalledSocket as unknown as AvibeWebSocket, capabilities: [] }),
+        }),
+        createQueue: () => ({ enqueue: async () => undefined }),
+        createPipeline: (options) => {
+          stalledPipeline = options;
+          return { start: async () => true, abort: vi.fn(), finish: vi.fn() };
+        },
+      });
+      testDictations.add(d2);
+      await d2.start();
+      stalledSocket.open();
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Freeze draining: bufferedAmount climbs on every frame and never drains to 0.
+      stalledSocket.stalled = true;
+      for (let elapsed = 0; elapsed < 3_200; elapsed += 64) {
+        stalledPipeline.onLevel?.(0.05);
+        stalledPipeline.onPcm?.(new Int16Array(1_024).fill(1_600));
+        await vi.advanceTimersByTimeAsync(64);
+      }
+      expect(stalledSocket.bufferedAmount).toBeGreaterThan(0);
+      expect(onWeakStalled).toHaveBeenLastCalledWith(true);
+
+      // Unfreeze draining and deliver a fresh ack -> notice clears cleanly.
+      stalledSocket.stalled = false;
+      stalledSocket.bufferedAmount = 0;
+      stalledSocket.emit('message', { data: JSON.stringify({ type: 'ack' }) });
+      stalledPipeline.onPcm?.(new Int16Array(1_024).fill(1_600));
+      await vi.advanceTimersByTimeAsync(64);
+      expect(onWeakStalled).toHaveBeenLastCalledWith(false);
+      d2.abort();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

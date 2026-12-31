@@ -286,6 +286,7 @@ export class ShowPageVoiceDictation {
   private speechWithoutPreviewMs = 0;
   private live = true;
   private readonly liveness: VoiceLiveLiveness;
+  private wireSendReported = false;
   private readonly keeper: VoiceTakeKeeper | null;
   /** What the take's capture did, from the microphone request on (lib/voiceCaptureTrace). */
   private readonly trace: VoiceCaptureTrace;
@@ -441,6 +442,10 @@ export class ShowPageVoiceDictation {
             const realtime = this.realtime;
             if (realtime) {
               const generation = this.realtimeGeneration;
+              const backedUpBeforeSend = realtime.wireBackedUp
+                ? realtime.wireBackedUp()
+                : this.realtimeState === 'connecting';
+              this.wireSendReported = false;
               const accepted = realtime.sendPcm(samples);
               // A full pre-start queue (`sendPcm` returning false without raising an error)
               // would silently drop mid-take audio if the socket later opened and finished.
@@ -459,14 +464,13 @@ export class ShowPageVoiceDictation {
                 this.realtimeFailed();
               } else if (
                 accepted !== false
+                && !this.wireSendReported
                 && this.realtimeGeneration === generation
                 && !this.abortController.signal.aborted
                 && !this.stopped
                 && this.captureState === 'live'
               ) {
-                this.liveness.noteWireSend(
-                  realtime.wireBackedUp ? realtime.wireBackedUp() : this.realtimeState === 'connecting',
-                );
+                this.liveness.noteWireSend(backedUpBeforeSend);
               }
             }
           }
@@ -828,6 +832,17 @@ export class ShowPageVoiceDictation {
       after: this.input.after,
       context: this.context,
       signal: this.uploads.signal,
+      onWireSend: (backedUp) => {
+        if (
+          this.realtimeGeneration !== generation
+          || !desktopVoiceLock.current(this.lockToken)
+          || this.abortController.signal.aborted
+          || this.stopped
+          || this.captureState !== 'live'
+        ) return;
+        this.wireSendReported = true;
+        this.liveness.noteWireSend(backedUp);
+      },
       onWireEcho: (kind) => {
         if (
           this.realtimeGeneration !== generation

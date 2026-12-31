@@ -521,6 +521,42 @@ describe('voice realtime client protocol', () => {
     socket.bufferedAmount = 0;
     expect(session.wireBackedUp()).toBe(false);
     session.abort();
+
+    // Realistic draining socket: send() adds bytes synchronously, drains next turn;
+    // onWireSend must observe bufferedAmount BEFORE the newly sent frame is added.
+    const draining = new FakeSocket() as FakeSocket & { bufferedAmount: number };
+    draining.autoReady = false;
+    draining.bufferedAmount = 0;
+    const origSend = draining.send.bind(draining);
+    draining.send = (data: string) => {
+      draining.bufferedAmount += data.length;
+      origSend(data);
+    };
+    const sendBackedUp: boolean[] = [];
+    const s2 = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: connect(draining),
+      onWireSend: (backedUp) => sendBackedUp.push(backedUp),
+    });
+    const started2 = s2.start();
+    draining.open();
+    await vi.waitFor(() => expect(draining.sent).toHaveLength(1));
+    draining.bufferedAmount = 0;
+    // Frame 1: drained before send -> onWireSend(false), even though bufferedAmount > 0 right after send!
+    expect(s2.sendPcm(new Int16Array([1, 2]))).toBe(true);
+    expect(draining.bufferedAmount).toBeGreaterThan(0);
+    expect(sendBackedUp).toEqual([false]);
+    // Frame 2 without draining: previous frame still buffered -> onWireSend(true)!
+    expect(s2.sendPcm(new Int16Array([3, 4]))).toBe(true);
+    expect(sendBackedUp).toEqual([false, true]);
+    // Drain before frame 3 -> onWireSend(false) again!
+    draining.bufferedAmount = 0;
+    expect(s2.sendPcm(new Int16Array([5, 6]))).toBe(true);
+    expect(sendBackedUp).toEqual([false, true, false]);
+    draining.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
+    await started2;
+    s2.abort();
   });
 });
 
