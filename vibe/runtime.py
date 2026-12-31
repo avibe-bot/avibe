@@ -2461,7 +2461,12 @@ class _RuntimePidRecord:
 
 
 def recorded_ui_matches(pid: int, *, timeout_seconds: float = 0.5) -> bool:
-    """Whether ``pid`` is the UI process currently recorded for this home, by its start token.
+    """Whether ``pid`` is the UI process currently recorded for this home (``recorded_pid_matches``)."""
+    return recorded_pid_matches(paths.get_runtime_ui_pid_path(), pid, timeout_seconds=timeout_seconds)
+
+
+def recorded_pid_matches(path: Path, pid: int, *, timeout_seconds: float = 0.5) -> bool:
+    """Whether ``pid`` is the process recorded at ``path``, of the service or the UI, by its start token.
 
     The kernel-resolved peer PID must equal the recorded PID and the live process
     must carry the recorded start token. A released numeric-only record, a numeric
@@ -2477,7 +2482,7 @@ def recorded_ui_matches(pid: int, *, timeout_seconds: float = 0.5) -> bool:
     from storage.lock import MigrationLockTimeout
 
     try:
-        record = _RuntimePidRecord.read(paths.get_runtime_ui_pid_path(), timeout_seconds=timeout_seconds)
+        record = _RuntimePidRecord.read(path, timeout_seconds=timeout_seconds)
     except MigrationLockTimeout:
         raise
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):

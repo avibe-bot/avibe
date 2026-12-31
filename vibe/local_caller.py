@@ -123,15 +123,18 @@ def an_agent_runs_this() -> bool:
     """Whether this very program descends from an Agent, also in a terminal that one opened for itself, with its marks taken off.
 
     The terminal of the pages is a person's: what comes first on the way up decides, the pages or the service with its Agents.
-    What cannot be read is no Agent.
+    What cannot be read is no Agent, nor is a number that a former service had: after a restart of the computer it may be his shell's.
     """
-    service, pages = _pid(paths.get_runtime_pid_path()), _pid(paths.get_runtime_ui_pid_path())
+    from vibe.runtime import recorded_pid_matches
+
+    service, pages = paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()
+    numbers = {path: _pid(path) for path in (service, pages)}
 
     def from_one(line: list[psutil.Process]) -> bool:
         for each in line:
-            if each.pid == pages:
+            if each.pid == numbers[pages] and recorded_pid_matches(pages, each.pid):
                 return False
-            if each.pid == service or _session(each):
+            if each.pid == numbers[service] and recorded_pid_matches(service, each.pid) or _session(each):
                 return True
         return False
 
