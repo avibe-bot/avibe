@@ -289,8 +289,20 @@ async function fillCustomApiKeyInDialog(
   await expect(submitBtn, 'Add dialog submit button must be visible & enabled').toBeEnabled({ timeout: 12_000 });
   await submitBtn.click();
 
-  // Wait for dialog to close (proving real engine verification + source save succeeded!)
-  await expect(dlg, 'Add provider dialog must close after saving valid standin key').toHaveCount(0, { timeout: 90_000 });
+  // Wait for the Add API Key form itself (urlInput) to disappear — in Setup the dialog closes completely,
+  // while in Settings -> Models it closes and immediately opens the new Provider Detail dialog!
+  await expect(urlInput, 'Add API Key form must close after saving valid standin key').toHaveCount(0, { timeout: 90_000 });
+  await page.waitForTimeout(400);
+  if ((await page.locator('[role="dialog"]').count()) > 0) {
+    await captureScreen(page, outDir, `${prefix}-post-save-detail-dialog`);
+    const closeDetailBtn = page.locator('[role="dialog"] button[aria-label*="关闭"], [role="dialog"] button[aria-label*="Close"]').last();
+    if ((await closeDetailBtn.count()) > 0 && (await closeDetailBtn.isVisible())) {
+      await closeDetailBtn.click();
+    } else {
+      await page.keyboard.press('Escape');
+    }
+    await expect(page.locator('[role="dialog"]'), 'Post-save Provider Detail dialog must close cleanly').toHaveCount(0, { timeout: 10_000 });
+  }
 }
 
 async function sendComposerMessage(page: Page, text: string): Promise<void> {
@@ -625,17 +637,36 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       // Add loopback Anthropic API-key provider RIGHT THERE by clicks only!
       await addKeyInSettingsBtn.click();
       await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outSetUpLater, 'L06-settings');
-      await expect(page.getByText(/127\.0\.0\.1|claude-sonnet-4-5|Claude Sonnet 4\.5|已接入|Connected|In Model Hub/i).first()).toBeVisible({ timeout: 30_000 });
-      await captureScreen(page, outSetUpLater, 'L07-later-provider-added');
+      await expect(page.getByText(/127\.0\.0\.1|claude-sonnet-4-5|Claude Sonnet 4\.5|已接入|可用|Connected|In Model Hub|Ready/i).first()).toBeVisible({ timeout: 30_000 });
+      await captureScreen(page, outSetUpLater, 'L07a-later-provider-added');
+
+      // Check if Vibey's routing list still needs the model added (`添加模型` / `Add model`) and record that fact!
+      const addModelToVibeyBtn = page.getByRole('button', { name: lang === 'zh' ? /^添加模型$/ : /^Add model$/i }).first();
+      const vibeyNeededExplicitModelAdd = (await addModelToVibeyBtn.count()) > 0 && (await addModelToVibeyBtn.isVisible());
+      notes['vibeyNeededExplicitModelAddInSettings'] = vibeyNeededExplicitModelAdd;
+      if (vibeyNeededExplicitModelAdd) {
+        await addModelToVibeyBtn.click();
+        const modelDlg = page.locator('[role="dialog"]').last();
+        await expect(modelDlg, 'Add model dialog must open for Vibey').toBeVisible({ timeout: 12_000 });
+        await captureScreen(page, outSetUpLater, 'L07b-add-model-dialog');
+        const modelCb = modelDlg.getByRole('checkbox', { name: /claude-sonnet-4-5|Claude Sonnet 4\.5/i }).first();
+        await expect(modelCb, 'Add model dialog must list claude-sonnet-4-5 from standin provider').toBeVisible({ timeout: 15_000 });
+        await modelCb.click();
+        const saveModelBtn = modelDlg.locator('button').filter({ hasText: /^(添加|保存|确认|完成|Add|Save|Confirm|Done)/i }).last();
+        await expect(saveModelBtn).toBeEnabled({ timeout: 10_000 });
+        await saveModelBtn.click();
+        await expect(modelDlg, 'Add model dialog must close after assigning claude-sonnet-4-5 to Vibey').toHaveCount(0, { timeout: 20_000 });
+        await captureScreen(page, outSetUpLater, 'L07c-vibey-model-assigned');
+      }
 
       // Return to the SAME main chat by clicks only (NO page.goto!)
       if (device === 'desktop') {
-        // Close Settings back to workbench first if sidebar isn't visible, else click partner avatar directly
-        const partnerBtn = page.locator('aside button[aria-label="歪比"], aside button[aria-label="Vibey"], aside button[aria-label*="歪比"], aside button[aria-label*="Vibey"]').first();
-        if ((await partnerBtn.count()) === 0 || !(await partnerBtn.isVisible())) {
-          const backToWb = page.locator('button[aria-label*="返回"], button[aria-label*="Back"], a[href="/"], button').filter({ hasText: /返回|工作台|Back|Workbench|Avibe/i }).first();
-          if ((await backToWb.count()) > 0 && (await backToWb.isVisible())) await backToWb.click();
+        const backToApp = page.getByRole('button', { name: lang === 'zh' ? /返回应用|关闭设置/ : /Back to app|Close settings/i }).first();
+        if ((await backToApp.count()) > 0 && (await backToApp.isVisible())) {
+          await backToApp.click();
+          await page.waitForTimeout(400);
         }
+        const partnerBtn = page.locator('aside button[aria-label="歪比"], aside button[aria-label="Vibey"], aside button[aria-label*="歪比"], aside button[aria-label*="Vibey"]').first();
         await expect(partnerBtn, 'Desktop sidebar must offer main partner avatar button to return to same chat').toBeVisible({ timeout: 15_000 });
         await partnerBtn.click();
       } else {
