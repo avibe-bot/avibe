@@ -7,10 +7,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 import json
 
-from sqlalchemy import text as sql
+from sqlalchemy import select, text as sql
 from sqlalchemy.engine import Connection
 
-from storage.models import MESSAGE_TURN_ID_SQL
+from storage.models import MESSAGE_TURN_ID_SQL, message_deliveries
 from storage.rooms import heard_id, person_of, shown_id
 from storage.agent_session_rows import is_partner_topic
 
@@ -30,20 +30,38 @@ def attach(conn: Connection, rows: Sequence[dict], context=None) -> None:
             {"ids": json.dumps(list(asked))}).mappings().all()
         if not failed or (main := person_of(conn, topic)) is None or not _may_read(conn, context, main):
             continue
-        last: dict[str, dict] = {}
         for each in failed:
-            row = asked[each["message_id"]]
-            if (before := last.get(each["turn_id"])) is None or (before["created_at"], before["id"]) < (row["created_at"], row["id"]):
-                last[each["turn_id"]] = row
-        for turn_id, row in last.items():
-            if (card := _card(conn, main, turn_id)) and not _told_since(conn, topic, row["created_at"]):
+            row, turn_id = asked[each["message_id"]], each["turn_id"]
+            if _last_of(conn, turn_id).get(topic) == row["id"] and (card := _card(conn, main, turn_id)) and not _told_since(conn, topic, row["created_at"]):
                 row["unanswered"] = {"session_id": main, "message_id": card}
+
+
+def _last_of(conn: Connection, turn_id: str) -> dict[str, str]:
+    """The last message of his that this Turn took in, in each chat, whatever part of the chat is read."""
+    from storage.seen_messages import said
+
+    d = message_deliveries.c
+    return said(conn, conn.scalars(select(d.message_id).where(d.turn_id == turn_id, d.state == "accepted", d.message_id.is_not(None))).all())
+
+
+def about(conn: Connection, turn_id: str | None) -> list[str]:
+    """His words in topics that this Turn decides about: its own, and those of the failure it tries again. A page that stands open
+    is told of them anew."""
+    from storage.message_deliveries import failure_retry_binding, get_delivery, get_turn
+
+    found, seen = [], set()
+    while turn_id and turn_id not in seen and (turn := get_turn(conn, turn_id)):
+        seen.add(turn_id)
+        found += [mid for topic, mid in _last_of(conn, turn_id).items() if is_partner_topic(topic)]
+        first = get_delivery(conn, turn["initial_delivery_id"])
+        turn_id = first and (failure_retry_binding(first) or {}).get("source_turn_id")
+    return found
 
 
 def _may_read(conn: Connection, context, main: str) -> bool:
     from storage.project_access_service import chat_visibility_role
 
-    return context is None or chat_visibility_role(conn, context, main) is not None
+    return context is None or chat_visibility_role(conn, context, main, bot_conversation=True) is not None
 
 
 def _card(conn: Connection, main: str, turn_id: str) -> str | None:
