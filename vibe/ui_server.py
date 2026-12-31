@@ -11855,8 +11855,11 @@ def _guard_owner(conn, viewer) -> bool:
 
     if not viewer[3]:
         return bool(viewer[2])
-    context = _request_authorization_context()
-    return bool(viewer[2] and context.instance_access_source == 'owner' and device_guard.owner_of(conn) in (None, viewer[1]))
+    if not viewer[2] or _request_authorization_context().instance_access_source != 'owner':
+        return False
+    # On, and nobody could say who the owner is when it was turned on: then only the computer itself decides.
+    owner = device_guard.owner_of(conn)
+    return owner == viewer[1] or owner is None and not device_guard.is_on(conn)
 
 
 def _devices_waiting(conn, viewer, owner_email):
@@ -11927,18 +11930,21 @@ def devices_guard():
     if not _his_own_answer(viewer):
         return jsonify({'error': 'owner_required'}), 403
     ensure_sqlite_state()
-    owner = viewer[1]
+    owner, named = viewer[1], None
     if not viewer[3]:
         try:
-            owner = remembered_owner(_load_remote_access_config())[0].get('owner_subject')
+            named = remembered_owner(_load_remote_access_config())[0]
+            owner = named['owner_subject']
         except MobileError:
-            owner = None  # Nobody named him here yet: whoever comes as the owner still needs a yes first.
+            owner = None  # Nobody named him here yet.
     known = None
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if not _guard_owner(conn, viewer):
             return jsonify({'error': 'owner_required'}), 403
         actor, now = _caller_device(conn, viewer)[0], int(time.time())
+        if named and not owner:
+            owner = device_guard.account_of(conn, viewer[0], named['owner'], now)
         if body['on']:
             known = device_guard.turn_on(conn, binding=viewer[0], owner=owner, actor=actor, actor_subject=viewer[1], now=now)
         else:

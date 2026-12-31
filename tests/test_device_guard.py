@@ -304,6 +304,11 @@ def test_the_link_in_the_mail_refuses_who_still_waits(install, monkeypatch, his)
     done = ask(new_browser(), "/auth/new-device/end", token)
     assert (done["state"], done["waiting"]) == ("done", True)
     assert stands(stranger)["state"] == "refused" and not waiting(his) and kinds()[-1] == "keptOut"
+    # Refused on his phone, the link has nothing left to do and says so.
+    knock(install, monkeypatch)
+    token = rows(remote_new_device_mails)[-1]["token"]
+    answer(his, waiting(his)[0]["id"], False)
+    assert ask(new_browser(), "/auth/new-device", token)["state"] == "gone"
 
 
 def test_strangers_cannot_fill_the_list(install, monkeypatch, his):  # noqa: F811
@@ -408,12 +413,63 @@ def test_a_clock_that_was_wrong_locks_nobody_out(install, monkeypatch, his, year
         clock[0] = right()
 
 
-def test_the_session_check_stays_bounded(install):  # noqa: F811
+def test_the_session_check_stays_bounded(install, monkeypatch, his):  # noqa: F811
+    """What it asks, as SQLite plans it without statistics: the session's own row, never all confirmed devices."""
+    from sqlalchemy import Engine, event
+
+    asked = []
+
+    def hear(_conn, _cursor, sql, parameters, *_):
+        asked.append((sql, parameters))
+
+    sid = next(row["session_id"] for row in rows(remote_known_devices) if row["session_id"])
+    with get_cached_sqlite_engine().connect() as conn:
+        event.listen(Engine, "before_cursor_execute", hear)
+        try:
+            assert device_guard.holds(conn, sid) and not device_guard.holds(conn, "another")
+        finally:
+            event.remove(Engine, "before_cursor_execute", hear)
+        plans = {" ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters)) for sql, parameters in asked}
+    assert len(asked) == 4 and len(plans) == 2
+    assert all("SEARCH" in plan and ("ix_rkd_session" in plan or "state_meta" in plan) for plan in plans), plans
+
+
+def test_it_is_off_unless_he_turns_it_on(install):  # noqa: F811
     ensure_sqlite_state()
     with get_cached_sqlite_engine().connect() as conn:
-        plan = " ".join(row[3] for row in conn.exec_driver_sql(
-            "EXPLAIN QUERY PLAN SELECT 1 FROM state_meta WHERE key='x' AND NOT EXISTS "
-            "(SELECT 1 FROM remote_known_devices WHERE session_id='s' AND standing='known')"))
-        assert "SCAN" not in plan, plan
-        assert conn.scalar(select(state_meta.c.key).where(state_meta.c.key.like("remote_access.new_device_guard%"))) is None, "off unless he turns it on"
-        assert conn.execute(select(device_activity_events)).first() is None
+        assert not device_guard.is_on(conn) and conn.execute(select(device_activity_events)).first() is None
+
+
+@pytest.mark.parametrize("named", [None, {"owner_subject": None, "owner": "owner@test.invalid"}])
+def test_turned_on_at_the_computer_nobody_is_the_owner_because_avibe_bot_says_so_later(install, monkeypatch, named):  # noqa: F811
+    from core.handlers import mobile_health
+    from core.mobile_health_contract import MobileError
+    from vibe.local_caller import Caller
+
+    def remembered(_config):
+        if named is None:
+            raise MobileError("cloud_unavailable", 503)
+        return named, 0
+
+    monkeypatch.setattr("vibe.local_caller.local_caller", lambda *_a, **_k: Caller("Safari"))
+    monkeypatch.setattr(mobile_health, "remembered_owner", remembered)
+    phone, member, here = new_browser(), new_browser(), new_browser()
+    sign_in(monkeypatch, install, phone)
+    sign_in(monkeypatch, install, member, "member", role="member", source="email")
+    assert put_guard(here, True, HERE).status_code == 200
+    # Now avibe.bot calls the member the owner.
+    sign_in(monkeypatch, install, member, "member")
+    knock(install, monkeypatch)
+    waits, = waiting(here, HERE)
+    assert put_guard(member, False).status_code == 403 and answer(member, waits["id"], True).get_json() == {"state": "gone"}
+    # The one who was named by his address when it was turned on is still he; with nobody named, only this computer is.
+    assert put_guard(phone, False).status_code == (200 if named else 403)
+    assert put_guard(here, False, HERE).status_code == 200
+
+
+def test_somebody_who_was_invited_does_not_fill_the_owners_list(install, monkeypatch, his):  # noqa: F811
+    monkeypatch.setattr(ui_server, "_auth_rate_limited", lambda **_: False)
+    for _ in range(device_guard.MAX_WAITING):
+        knock(install, monkeypatch, "member", role="member", source="email")
+    assert "full=1" in sign_in(monkeypatch, install, new_browser(), "member", role="member", source="email").headers["Location"]
+    assert stands(knock(install, monkeypatch))["state"] == "waiting"

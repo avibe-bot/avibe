@@ -257,9 +257,9 @@ def prune(conn, now: int) -> None:
             conn.execute(known.delete().where(known.c.key.in_(keys)))
 
 
-def first_comings(conn, binding: str, session_ids) -> dict[str, dict[str, Any]]:
+def first_comings(conn, session_ids) -> dict[str, dict[str, Any]]:
     """What was written down when a device first came, by the session it holds now."""
-    rows = conn.execute(select(known).where(known.c.session_id.in_(session_ids), known.c.binding == binding,
+    rows = conn.execute(select(known).where(known.c.session_id.in_(session_ids),
                                             (known.c.recorded == 1) | known.c.yes_by.is_not(None))).mappings()
     said = {}
     for row in rows:
@@ -286,7 +286,7 @@ def link_state(row, now: int) -> str:
         return "gone"
     if row["link_used_at"]:
         return "used"
-    if row["standing"] == GONE:
+    if row["standing"] in (GONE, "refused"):
         return "gone"
     return "expired" if row["link_until"] <= now else "ask"
 

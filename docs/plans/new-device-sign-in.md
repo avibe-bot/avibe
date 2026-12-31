@@ -63,9 +63,11 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
   `holds` stands in the one check that requests, streams and sockets share, so it does not matter who wrote the session.
 - **Turning it on** makes every device that is signed in at that moment known, and nobody else. He is shown how many, and
   the list to look through. It pins the owner's account: an owner avibe.bot names later is not believed here.
+  Turned on at the computer before anybody could say who the owner is, only the computer itself may turn it or answer for
+  other accounts.
 - **A new device** that signs in correctly gets no session. It is written down as `waiting` for 24 hours, the notice and
   the mail go out, and it shows `/new-device/wait`, which knows its own request by the private cookie and nothing else.
-  At most ten wait at once.
+  At most ten of one account wait at once; the next one reads why it cannot come in.
 - **Who answers**: the owner (`vibe_instance_access_source = owner`, the account pinned above) or the person at the
   computer for any device; everybody else for the devices of his own account. Only a confirmed device has a session to
   answer with. An Agent never answers, at this computer neither; nothing that comes through the tunnel is the computer.

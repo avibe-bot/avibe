@@ -642,7 +642,7 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
             if path and (not current or (current["kind"] == "tunnel" and path["kind"] != "tunnel")):
                 item["current_path"] = path
         item["current"] |= row["session_id"] == caller
-    first = known_devices.first_comings(conn, binding, [row["session_id"] for row in rows]) if rows else {}
+    first = known_devices.first_comings(conn, [row["session_id"] for row in rows]) if rows else {}
     for row in rows:
         if row["session_id"] in first:
             grouped[row["device_id"]].setdefault("first_seen", first[row["session_id"]])

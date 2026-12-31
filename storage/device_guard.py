@@ -24,7 +24,7 @@ from storage.models import state_meta
 KNOWN, WAITING, REFUSED = "known", "waiting", "refused"
 WAIT_SECONDS = 86400
 YES_SECONDS = 3600  # A yes that nobody used by then is none.
-MAX_WAITING = 10
+MAX_WAITING = 10  # Of one account: nobody who was invited fills the owner's list.
 _KEY = "remote_access.new_device_guard.v1"  # There: on. Its value only says who the owner was.
 
 
@@ -46,10 +46,10 @@ def owner_of(conn) -> str | None:
 
 
 def holds(conn, session_id: str) -> bool:
-    """Whether this session may be used as far as the switch goes: it is off, or the device is confirmed."""
-    unconfirmed = select(literal(1)).where(
-        state_meta.c.key == _KEY, ~exists().where(known.c.session_id == session_id, known.c.standing == KNOWN))
-    return conn.scalar(unconfirmed) is None
+    """Whether this session may be used as far as the switch goes: it is off, or the device is confirmed.
+
+    Every request asks this. By the session alone: with the standing beside it SQLite walks all confirmed devices instead."""
+    return not is_on(conn) or KNOWN in conn.scalars(select(known.c.standing).where(known.c.session_id == session_id))
 
 
 def turn_on(conn, *, binding: str, owner: str | None, actor: str, actor_subject: str | None, now: int) -> int:
@@ -102,7 +102,7 @@ def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, devi
     if row and row["standing"] == WAITING and row["waits_until"] > now:
         return
     waiting = conn.scalar(select(func.count()).select_from(known).where(
-        known.c.binding == binding, known.c.standing == WAITING, known.c.waits_until > now))
+        known.c.binding == binding, known.c.standing == WAITING, known.c.waits_until > now, known.c.subject == subject))
     if waiting >= MAX_WAITING:
         raise TooManyWaiting
     if row:
@@ -172,6 +172,13 @@ def state_of(row, now: int) -> str:
     if row["standing"] == WAITING:
         return "waiting" if row["waits_until"] > now else "expired"
     return "refused" if row["standing"] == REFUSED else "in"
+
+
+def account_of(conn, binding: str, email: str, now: int) -> str | None:
+    """The account that is signed in here with this address, where it is one."""
+    found = set(conn.scalars(select(sessions.c.subject).where(
+        sessions.c.binding == binding, func.lower(sessions.c.email) == email, sessions.c.cookie_exp > now, sessions.c.expires_at > now)))
+    return found.pop() if email and len(found) == 1 else None
 
 
 def of_another(conn, subject: str) -> bool:
