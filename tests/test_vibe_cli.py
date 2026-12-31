@@ -1691,27 +1691,26 @@ def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
     )
 
 
-@pytest.mark.parametrize("answers,ready,later,said", [
-    (True, True, None, None), (False, True, "running", None), (False, True, "not_answering", "not_answering"),
-    (False, True, "not_running", "not_running"), (False, False, None, "still starting"), (None, False, None, "still starting")])
+@pytest.mark.parametrize("answers,ready,page,said", [
+    ([True], True, None, None), ([False, True], True, None, None), ([False, False], True, "not_answering", "not_answering"),
+    ([False, False], True, "not_running", "not_running"), ([False, False], True, "running", "still starting"),
+    ([False], False, None, "still starting"), ([None], False, None, "still starting")])
 @pytest.mark.parametrize("migrating", [True, False])
-def test_cmd_start_says_of_a_page_that_does_not_answer_what_it_is(
-    monkeypatch, capsys, start_runtime, answers, ready, later, said, migrating,
-):
-    waited = []
+def test_cmd_start_says_what_does_not_answer(monkeypatch, capsys, start_runtime, answers, ready, page, said, migrating):
+    left, waited = list(answers), []
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
     monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, timeout: pid if ready else None)
     monkeypatch.setattr(runtime, "service_instance_migrating", lambda _pid: migrating)
-    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *how: waited.append(how) or answers)
-    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: later)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *how, **_limit: waited.append(how) or left.pop(0))
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: page)
 
     assert cli.cmd_start(open_browser=False) == 0
 
-    assert waited == [(5678, 1234, "127.0.0.1", 5123)]  # It is ready only with the service behind it.
+    assert waited == [(5678, 1234, "127.0.0.1", 5123)] * len(answers) and not left  # The page is ready only with the service.
     shown = capsys.readouterr()
     still = {"still starting": "Avibe: still starting. If this lasts, run: vibe restart"}
     assert shown.err == ({**cli._AVIBE_BEHIND, **still}[said] + "\n" if said else "")
-    assert ("updating its database" in shown.out) is (migrating and answers is False)
+    assert ("updating its database" in shown.out) is (migrating and answers[0] is False)
 
 
 @pytest.mark.parametrize("ends", ["it answers", "the page", "the service", "neither"])

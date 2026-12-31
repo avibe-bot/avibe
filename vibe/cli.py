@@ -13764,14 +13764,14 @@ def cmd_start(
             runtime.write_status("error", detail, service_pid, ui_pid)
             raise _ServiceStartFailed(detail)
 
-        if not service_ready:  # Its own wait is over. `vibe start` would only find it running, and wait again.
-            print("Avibe: still starting. If this lasts, run: vibe restart", file=sys.stderr)
-        elif ui_start.answers is False:
+        # The service may have needed longer than the UI was waited for, so both are asked once more.
+        if not service_ready or ui_start.answers is False and not runtime._wait_for_ui_and_service(
+                ui_pid, service_pid, bind_host, config.ui.setup_port, timeout=5.0):
             from vibe import remote_access
 
-            # The service may have needed longer than the UI was waited for, so it is asked once more, as `vibe remote` asks.
-            if (behind := remote_access.avibe_state(within=5.0)) in _AVIBE_BEHIND:
-                print(_AVIBE_BEHIND[behind], file=sys.stderr)
+            # The page may answer while the service behind it does not. `vibe start` would only find it running.
+            starting = "Avibe: still starting. If this lasts, run: vibe restart"
+            print(_AVIBE_BEHIND.get(remote_access.avibe_state() if service_ready else "", starting), file=sys.stderr)
 
         ui_url = _local_ui_url(config)
         if show_local_address:
