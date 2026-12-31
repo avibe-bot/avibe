@@ -25,7 +25,24 @@ export type CoverageRange = {
   atTail: boolean;
   streamToken: string | null;
   verifiedAt: number;
+  /** True when the range predates the session's first sync cursor (LSYNC-016) or
+   *  survived a reset / incarnation change (LSYNC-010, LSYNC-015): still paints
+   *  immediately, but online reads revalidate it instead of trusting local-only. */
+  unverified?: boolean;
 };
+
+export const isRangeVerified = (range: CoverageRange): boolean => range.unverified !== true;
+
+/** Mark every range unverified and drop any live tail claim (used on reset,
+ *  incarnation rotation, and first-cursor adoption). */
+export function markRangesUnverified(ranges: readonly CoverageRange[]): CoverageRange[] {
+  return ranges.map((range) => ({
+    ...range,
+    atTail: false,
+    streamToken: null,
+    unverified: true,
+  }));
+}
 
 /** What a server page proved: the rows it returned, from where to where. */
 export type PageReach = {
@@ -87,7 +104,12 @@ function overlaps(range: CoverageRange, low: OrderKey | null, high: OrderKey | n
 export function mergePageCoverage(
   ranges: readonly CoverageRange[],
   reach: PageReach,
-  { streamToken, now, tailClaim = true }: { streamToken: string; now: number; tailClaim?: boolean },
+  {
+    streamToken,
+    now,
+    tailClaim = true,
+    markExistingUnverified = false,
+  }: { streamToken: string; now: number; tailClaim?: boolean; markExistingUnverified?: boolean },
 ): CoverageRange[] {
   const atTail = reach.high === null;
   let merged: CoverageRange = {
@@ -97,14 +119,25 @@ export function mergePageCoverage(
     streamToken: atTail && tailClaim ? streamToken : null,
     verifiedAt: now,
   };
+  let mergedUnverified = false;
   const kept: CoverageRange[] = [];
   for (const range of ranges) {
     if (!overlaps(range, reach.low, reach.high, streamToken)) {
-      kept.push(atTail ? { ...range, atTail: false, streamToken: null } : range);
+      const nextRange: CoverageRange = markExistingUnverified
+        ? { ...range, atTail: false, streamToken: null, unverified: true }
+        : atTail
+          ? { ...range, atTail: false, streamToken: null }
+          : range;
+      kept.push(nextRange);
       continue;
     }
+    const extendsBelow = reach.low !== null
+      && (range.from === null || compareKeys(range.from, reach.low) < 0);
     const extendsAbove = reach.high !== null
       && (tailHolds(range, streamToken) || (range.to !== null && compareKeys(range.to, reach.high) > 0));
+    if ((range.unverified === true || markExistingUnverified) && (extendsBelow || extendsAbove)) {
+      mergedUnverified = true;
+    }
     merged = {
       from: minFrom(merged.from, range.from),
       to: extendsAbove ? maxTo(merged.to, range.to) : merged.to,
@@ -113,6 +146,7 @@ export function mergePageCoverage(
       verifiedAt: Math.min(merged.verifiedAt, range.verifiedAt),
     };
   }
+  if (mergedUnverified) merged = { ...merged, unverified: true };
   return [...kept, merged].sort(compareRanges);
 }
 

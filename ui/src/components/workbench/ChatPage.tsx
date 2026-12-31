@@ -154,6 +154,7 @@ import { MediaSessionContext } from '../ui/media-session-context';
 import { ChatOfflineNotice } from './ChatOfflineState';
 import { useServiceReadiness } from '../../lib/useServiceReadiness';
 import { readLocalStoreAround, readLocalStoreOlder } from '../../lib/localStore';
+import { isLocalStoreSyncActive, syncLocalStoreRoom } from '../../lib/localStore/sync';
 import { VaultApprovalFloat, VaultChatRequests } from '../ui/vault-chat-requests';
 import { VaultProvisionDialogProvider } from '../ui/vault-request-card';
 import { usePendingVaultRequests } from '../../lib/usePendingVaultRequests';
@@ -2342,26 +2343,43 @@ export const ChatPage: React.FC = () => {
         return !replaced();
       };
       // Start the server page read immediately in parallel with IndexedDB and
-      // momentum-settle waits when online (not reading from an offline painted
-      // snapshot), so paging never pays a serial IDB + settle + network waterfall.
+      // Under Phase 2 sync, check the local store first: a verified full page
+      // (or verified start of history) answers locally with zero server traffic.
+      // Under Phase 1 (or when unverified / at a gap), overlap the IDB read
+      // with the server read so paging never pays a serial waterfall.
       type ServerPageResult =
         | { ok: true; value: Awaited<ReturnType<typeof api.listSessionMessages>> }
         | { ok: false; error: unknown };
-      const serverRead: Promise<ServerPageResult> | null = !painted
-        ? api.listSessionMessages(sessionId, { limit: OLDER_PAGE_SIZE, beforeId: olderCursor }).then(
-            (value) => ({ ok: true as const, value }),
-            (error: unknown) => ({ ok: false as const, error }),
-          )
-        : null;
+      const startServerRead = (): Promise<ServerPageResult> =>
+        api.listSessionMessages(sessionId, { limit: OLDER_PAGE_SIZE, beforeId: olderCursor }).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
+      const syncActive = !painted && isLocalStoreSyncActive();
+      let serverRead: Promise<ServerPageResult> | null = !painted && !syncActive ? startServerRead() : null;
       const local = head && head.id === olderCursor ? await readLocalStoreOlder(sessionId, head, OLDER_PAGE_SIZE) : null;
       // Switched chats mid-read, or a live window landed while the store answered (the bootstrap after a reconnect).
       if (replaced()) return true;
       const saved = (local?.messages ?? []).filter(isTranscriptMessage);
+      const localVerifiedComplete = Boolean(
+        syncActive
+        && local
+        && !local.unverified
+        && (saved.length >= OLDER_PAGE_SIZE || local.startReached),
+      );
       if (saved.length) {
         if (!(await settled())) return true;
         // While painted, they leave when its bootstrap lands.
         if (painted) for (const row of saved) savedRowsRef.current.add(row);
         prependOlder(saved);
+      }
+      if (localVerifiedComplete) {
+        setOlderCursor(local?.startReached ? null : (saved[0]?.id ?? null));
+        setHistoryGap(false);
+        return true;
+      }
+      if (!painted && !serverRead) {
+        serverRead = startServerRead();
       }
       // What the device can say when the server cannot: more saved rows to page
       // through, the start of history, or a gap the marker shows.
@@ -3367,6 +3385,12 @@ export const ChatPage: React.FC = () => {
         return;
       }
       activityRecoverySeqRef.current += 1;
+      if (sessionIdRef.current && isLocalStoreSyncActive()) {
+        // Pull room changes first so gaps larger than one 50-row tail are
+        // recovered in full inside `localStore`; tail reconcile still runs to
+        // reconcile any live claimed-input projection.
+        void syncLocalStoreRoom(sessionIdRef.current);
+      }
       void cb.reconcile({ force: true });
       void cb.refreshQueue();
       void cb.syncTurnState();

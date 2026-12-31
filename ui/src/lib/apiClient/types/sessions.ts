@@ -581,6 +581,12 @@ export type WorkbenchSessionBootstrap = {
   details_hidden?: boolean;
   /** When the last one left out came: what failed before it can no longer be tried again. */
   last_detail_at?: string | null;
+  /** Phase 2 opaque sealed cursor stamped when this read ran. */
+  sync_cursor?: string | null;
+  /** Phase 2 server change-log incarnation when this read ran. */
+  incarnation?: string | null;
+  /** Phase 2 authoritative reader id for this payload (LSYNC-009). */
+  reader?: string | null;
   next_after_id: string | null;
   next_before_id?: string | null;
   queued: WorkbenchMessage[];

@@ -2,6 +2,7 @@ import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressR
 import { clearLocalSnapshots, forgetLocalSnapshots } from './localSnapshots';
 import { forgetBootSession } from './bootSession';
 import { wipeLocalStore } from './localStore';
+import { hideLocalStoreForExpiryIfAvailable } from './localStore/sync';
 import { isNativeShell, reportNativePageReloadReason } from './native';
 import { isIosDevice, isStandalonePwa } from './platform';
 
@@ -162,15 +163,14 @@ export function reportRemoteAuthorizationState(state: RemoteAuthorizationState):
   // outcome the server has just contradicted.
   if (state === 'login_required' || state === 'revoked') forgetBootSession();
   if (state === 'login_required') {
-    // The reader's session ended. Phase 1 cannot recheck what they may see when
-    // they sign back in, so their stored history goes (local-sync-store.md D7),
-    // before the redirect can unload the page. The wait is bounded: the wipe
-    // marks itself pending first, so one the page does not outlive is finished
-    // at the next open.
-    const wiped = wipeLocalStore();
+    // The reader's session ended (local-sync-store.md D7 / LSYNC-012).
+    // Phase 1 wipes before the redirect; Phase 2 hides at once and keeps the
+    // store for the same reader until `/api/sync/visible` confirms access on
+    // sign-in (a different reader wipes in `claimReader`).
+    const settled = hideLocalStoreForExpiryIfAvailable(() => wipeLocalStore());
     clearAuthorizationRetry();
     dispatchRemoteAuthorizationState(state);
-    void Promise.race([wiped, new Promise((resolve) => setTimeout(resolve, LOGIN_WIPE_WAIT_MS))])
+    void Promise.race([settled, new Promise((resolve) => setTimeout(resolve, LOGIN_WIPE_WAIT_MS))])
       .finally(beginRemoteAuthRecovery);
     return;
   }

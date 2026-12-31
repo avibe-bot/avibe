@@ -2,6 +2,7 @@ import { ADDRESS_RETIRED_EVENT, handleAddressRetiredFrame } from '../addressReti
 import { announceExperimentsChanged } from '../experimentsChanged';
 import { setLiveSessionTitle } from '../liveSessionTitles';
 import { applyLocalStoreBotsChanged, applyLocalStoreSessionActivity, recordLocalStoreStreamRow } from '../localStore';
+import { isLocalStoreSyncActive, runLocalStoreVisibilityCheck, syncLocalStoreRoom } from '../localStore/sync';
 import { reportRemoteAuthorizationState, type RemoteAuthorizationState } from '../remoteAuth';
 import { rereadVoiceConsent } from '../voiceConsent';
 import type { ApiTransport } from './transport';
@@ -172,6 +173,9 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
         transport.clearReadCacheMatching((path) => path.startsWith('/api/archived-chats'));
       }
       applyLocalStoreSessionActivity(envelope.data);
+      if (envelope.data.event === 'moved' && isLocalStoreSyncActive()) {
+        void runLocalStoreVisibilityCheck({ sessionIds: [envelope.data.session_id] });
+      }
     } else {
       transport.clearReadCacheMatching((path) => path.startsWith('/api/inbox') || path.startsWith('/api/sessions'));
     }
@@ -218,6 +222,9 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
     const envelope = parseEnvelope<{ session_id: string }>(e.data);
     if (!envelope) return;
     transport.clearSessionReadCache(envelope.data.session_id, 'session-and-projects');
+    if (envelope.data.session_id && isLocalStoreSyncActive()) {
+      void syncLocalStoreRoom(envelope.data.session_id);
+    }
     dispatch((handlers) => {
       handlers.onAny?.(envelope);
       handlers.onTurnEnd?.(envelope.data);

@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
-import { type CoverageRange, type OrderKey, extendTailCoverage, isCovered, mergePageCoverage } from './ranges';
+import {
+  type CoverageRange,
+  type OrderKey,
+  extendTailCoverage,
+  isCovered,
+  isRangeVerified,
+  markRangesUnverified,
+  mergePageCoverage,
+} from './ranges';
 
 // What the device may later present as a complete stretch of history rests on
 // these rules alone: a range that claims rows it never saw makes an offline
@@ -82,5 +90,25 @@ describe('local store coverage ranges', () => {
     const empty = mergePageCoverage([], { low: null, high: null, first: null, last: null }, opts);
     expect(isCovered(empty, key(1), STREAM)).toBe(true);
     expect(isCovered(empty, key(1), LATER_STREAM)).toBe(false);
+  });
+
+  it('marks pre-existing ranges outside a first-cursor page unverified and clears unverified once re-covered', () => {
+    // Disjoint older range 1-30 and tail range 51-100.
+    const older = mergePageCoverage([], olderPage(1, 30), opts);
+    const withFirstCursor = mergePageCoverage(older, tailPage(51, 100), {
+      ...opts,
+      markExistingUnverified: true,
+    });
+    expect(withFirstCursor).toHaveLength(2);
+    expect(isRangeVerified(withFirstCursor[0])).toBe(false);
+    expect(isRangeVerified(withFirstCursor[1])).toBe(true);
+
+    // An overlapping older page that extends below an unverified range stays unverified until the lower part is covered.
+    const unverifiedAll = markRangesUnverified(mergePageCoverage([], tailPage(1, 100), opts));
+    expect(isRangeVerified(unverifiedAll[0])).toBe(false);
+    const partialRevalidate = mergePageCoverage(unverifiedAll, tailPage(51, 100), opts);
+    expect(isRangeVerified(partialRevalidate[0])).toBe(false);
+    const fullRevalidate = mergePageCoverage(unverifiedAll, tailPage(1, 100, true), opts);
+    expect(isRangeVerified(fullRevalidate[0])).toBe(true);
   });
 });

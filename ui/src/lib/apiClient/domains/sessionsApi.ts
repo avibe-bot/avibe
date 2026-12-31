@@ -407,12 +407,20 @@ export function createSessionsApi(deps: SessionsApiDeps) {
           next_after_id: string | null;
           next_before_id?: string | null;
           anchor_id?: string | null;
+          details_hidden?: boolean;
+          sync_cursor?: string | null;
+          incarnation?: string | null;
+          reader?: string | null;
         }>(path)
         : getCachedJson<{
           messages: WorkbenchMessage[];
           next_after_id: string | null;
           next_before_id?: string | null;
           anchor_id?: string | null;
+          details_hidden?: boolean;
+          sync_cursor?: string | null;
+          incarnation?: string | null;
+          reader?: string | null;
         }>(path);
       const kind: LocalStorePageRequest['kind'] | null =
         params?.aroundId || params?.aroundNativeId || params?.aroundTurnId || params?.aroundRunId

@@ -44,11 +44,21 @@ import {
   compareKeys,
   extendTailCoverage,
   isCovered,
+  isRangeVerified,
+  markRangesUnverified,
   mergePageCoverage,
   orderKeyOf,
   tailHolds,
   withinReach,
 } from './ranges';
+import {
+  getLocalStoreAuthCheckHook,
+  isLocalStoreHidden,
+  isLocalStoreSyncEnabledMirrored,
+  setLocalStoreHiddenMirror,
+  setLocalStoreSyncEnabledMirror,
+} from './syncBridge';
+export { isLocalStoreHidden } from './syncBridge';
 
 const DB_NAME = 'avibe-local-store';
 const DB_VERSION = 1;
@@ -86,6 +96,22 @@ type Meta = {
   epoch: number;
   signOutGeneration: number;
   persisted: boolean | null;
+  /** True once this reader has successfully spoken to Phase 2 sync endpoints. */
+  syncEnabled?: boolean;
+  /** Server change-log incarnation; a change rotates all cursors and marks ranges unverified. */
+  incarnation?: string | null;
+  /** Reader's last confirmed instance role; any change wipes the whole store before showing data. */
+  instanceRole?: string | null;
+  /** Last sync `access_digest`; a change re-enumerates readable sessions in snapshot mode. */
+  accessDigest?: string | null;
+  /** Opaque sealed cursor for incremental `GET /api/sync/sessions`. */
+  sessionsCursor?: string | null;
+  /** Opaque continuation token while a multi-page snapshot is in progress. */
+  snapshotAfter?: string | null;
+  /** Pinned opaque `resume_cursor` for the in-progress snapshot. */
+  snapshotResumeCursor?: string | null;
+  /** True while the store is hidden pending `POST /api/sync/visible` (D7 expiry or D8 auth change). */
+  hiddenUntilVerified?: boolean;
 };
 type StoredSession = {
   id: string;
@@ -108,6 +134,12 @@ type StoredSession = {
   chromeObservedAt?: number;
   /** When the newest answer that says ``chrome.details_hidden`` went out: every page of history says it, not the bootstrap alone. */
   detailsObservedAt?: number;
+  /** Opaque sealed cursor for `GET /api/sessions/:id/changes?since=...`. */
+  syncCursor?: string | null;
+  /** Last confirmed per-room visibility role; any change purges cached rows before showing. */
+  roomRole?: string | null;
+  /** Last confirmed per-room `details_hidden` policy from sync; any change purges cached rows. */
+  detailsHidden?: boolean;
 };
 type StoredMessage = {
   id: string;
@@ -335,19 +367,24 @@ let claim: { reader: string; promise: Promise<Claimed | null> } | null = null;
 /** Claim the store for ``reader``: empty it first when it belongs to no one or
  *  someone else, was written under another schema, or predates a newer sign-out. */
 function claimReader(reader: string): Promise<Claimed | null> {
-  const promise = transact('readwrite', ALL_STORES, async (tx): Promise<Claimed> => {
+  const promise = transact('readwrite', ALL_STORES, async (tx): Promise<Claimed & { hidden: boolean }> => {
     const generation = readSignOutGeneration();
     const meta = await getMeta(tx);
     // What reads this document started before the claim noted.
     const from = readStoreEpoch();
     const unfinishedWipe = wipePending();
     if (!unfinishedWipe && meta && meta.reader === reader && meta.schema === STORE_SCHEMA && meta.signOutGeneration >= generation) {
-      return { from, epoch: meta.epoch };
+      const hidden = meta.hiddenUntilVerified === true || isLocalStoreHidden(reader);
+      if (meta.syncEnabled) setLocalStoreSyncEnabledMirror(reader);
+      if (hidden) setLocalStoreHiddenMirror(reader);
+      return { from, epoch: meta.epoch, hidden };
     }
     for (const store of ALL_STORES) tx.objectStore(store).clear();
+    setLocalStoreHiddenMirror(null);
+    setLocalStoreSyncEnabledMirror(null);
     const epoch = nextStoreEpoch(meta);
     putMeta(tx, { reader, epoch, signOutGeneration: generation, persisted: null });
-    return { from, epoch };
+    return { from, epoch, hidden: false };
   });
   // A wipe left unfinished is finished once this claim has emptied the store.
   void promise.then((claimed) => {
@@ -358,7 +395,7 @@ function claimReader(reader: string): Promise<Claimed | null> {
     if (claimed) void requestPersistence();
   });
   void promise.then((claimed) => {
-    if (claimed) void fillHot(reader);
+    if (claimed && !claimed.hidden) void fillHot(reader);
   });
   return promise;
 }
@@ -378,6 +415,8 @@ async function wipe(keepReader: string | null): Promise<void> {
   pendingReads.clear();
   dropPendingStreamRows();
   clearHot();
+  setLocalStoreHiddenMirror(null);
+  setLocalStoreSyncEnabledMirror(null);
   const pending = markWipePending();
   // A wipe that runs out of space gives up rather than wiping again. It stays
   // pending, and the next claim finishes it.
@@ -401,6 +440,44 @@ export function wipeLocalStore(): Promise<void> {
   return wipe(null);
 }
 
+/** Decision D7 (LSYNC-012): when a remote session expires (`login_required`),
+ *  Phase 2 hides the store immediately and keeps it for the same reader until
+ *  `POST /api/sync/visible` confirms access on sign-in (a different reader
+ *  wipes it in `claimReader`). On Phase 1 / older servers, wipes immediately. */
+export async function hideLocalStoreForExpiry(): Promise<void> {
+  const reader = getLocalSnapshotPrincipal();
+  pendingReads.clear();
+  dropPendingStreamRows();
+  clearHot();
+  if (!reader || !isLocalStoreSyncEnabledMirrored(reader)) {
+    await wipe(null);
+    return;
+  }
+  setLocalStoreHiddenMirror(reader);
+  const kept = await transact('readwrite', [META], async (tx) => {
+    const meta = await getMeta(tx);
+    if (!meta || meta.reader !== reader || meta.syncEnabled !== true) return false;
+    putMeta(tx, { ...meta, hiddenUntilVerified: true });
+    return true;
+  }, { onQuota: 'none' });
+  if (!kept) await wipe(null);
+}
+
+/** Hide the store for an active reader pending a Phase 2 visibility check (D8). */
+async function hideForAuthCheck(reader: string): Promise<boolean> {
+  pendingReads.clear();
+  dropPendingStreamRows();
+  clearHot();
+  setLocalStoreHiddenMirror(reader);
+  const hidden = await transact('readwrite', [META], async (tx) => {
+    const meta = await getMeta(tx);
+    if (!meta || meta.reader !== reader || meta.syncEnabled !== true) return false;
+    putMeta(tx, { ...meta, hiddenUntilVerified: true });
+    return true;
+  }, { onQuota: 'none' });
+  return Boolean(hidden);
+}
+
 subscribeLocalSnapshotPrincipal((next) => {
   claim = null;
   dropPendingStreamRows();
@@ -411,8 +488,20 @@ if (getLocalSnapshotPrincipal()) void claimReader(getLocalSnapshotPrincipal()!);
 // Every whole-store clear of the snapshots is a clear of this store too, awaited
 // by whoever cleared, so sign-out does not navigate away before it lands. A
 // sign-out or revocation unnames the reader first, so the store is left
-// unclaimed; an authorization change or a quota failure keeps the reader.
-registerLocalSnapshotClearHook(() => wipe(keepableReader()));
+// unclaimed; an authorization change keeps the reader and (under Phase 2, D8)
+// hides + runs a visibility check instead of wiping all message history.
+registerLocalSnapshotClearHook(async () => {
+  const reader = keepableReader();
+  const hook = getLocalStoreAuthCheckHook();
+  if (reader && hook && isLocalStoreSyncEnabledMirrored(reader)) {
+    const hid = await hideForAuthCheck(reader);
+    if (hid) {
+      void hook().catch(() => wipe(keepableReader()));
+      return;
+    }
+  }
+  await wipe(reader);
+});
 // A sign-out in another tab, including one running an older build that does not
 // know this store exists, bumps the shared generation. Empty the store now
 // rather than at the next open.
@@ -620,6 +709,12 @@ export type LocalStorePageAnswer = {
   anchor_id?: string | null;
   /** ``messages`` leaves out what this chat does not draw. */
   details_hidden?: boolean;
+  /** Opaque sealed cursor stamped when the read ran (Phase 2). */
+  sync_cursor?: string | null;
+  /** Server change-log incarnation when the read ran (Phase 2). */
+  incarnation?: string | null;
+  /** Authoritative reader identity for the response (Phase 2, LSYNC-009). */
+  reader?: string | null;
 };
 
 /** What ``answer`` proves, or null when it proves nothing it may be applied
@@ -657,22 +752,45 @@ export async function recordLocalStorePage(
   if (!reach && !session) return;
   const writer = await writerFor(ticket);
   if (!writer) return;
+  // LSYNC-009: refuse a response naming another reader.
+  if (typeof answer.reader === 'string' && answer.reader && answer.reader !== writer.reader) return;
   if (pendingStreamRows.size > 0 || inFlightStreamFlush) await flushStreamRows();
   const { sessionId, observedAt } = ticket;
   const now = Date.now();
   await transact('readwrite', [META, SESSIONS, MESSAGES, RANGES, TOMBSTONES], async (tx) => {
     if (!(await metaAdmits(tx, writer.reader, writer.epoch))) return;
+    const meta = (await getMeta(tx))!;
+    // LSYNC-015: if the server incarnation rotated (backup restore / table recreate),
+    // invalidate all existing cursors and mark all ranges unverified before applying.
+    const incomingIncarnation = typeof answer.incarnation === 'string' && answer.incarnation ? answer.incarnation : null;
+    if (incomingIncarnation && meta.incarnation && meta.incarnation !== incomingIncarnation) {
+      await resetAllCursorsAndRanges(tx, meta, incomingIncarnation);
+    } else if (incomingIncarnation && !meta.incarnation) {
+      putMeta(tx, { ...meta, incarnation: incomingIncarnation });
+    }
     const rangesStore = tx.objectStore(RANGES);
     const current = await settle(rangesStore.get(sessionId) as IDBRequest<StoredRanges | undefined>);
     // Forgotten, in this tab or another, after this answer was read.
     if (current?.forgottenAt != null && current.forgottenAt >= observedAt) return;
     const sessions = tx.objectStore(SESSIONS);
     const held = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
+    const incomingCursor = typeof answer.sync_cursor === 'string' && answer.sync_cursor ? answer.sync_cursor : null;
+    const adoptedFirstCursor = Boolean(incomingCursor && !held?.syncCursor);
     if (session && session.id === sessionId) {
       const tailTranscriptAt = reach?.high === null
         ? laterTime(reach.last?.at ?? '', session.last_active_at || session.updated_at || '')
         : undefined;
-      await putSession(tx, session, observedAt, now, chrome, tailTranscriptAt);
+      await putSession(
+        tx,
+        session,
+        observedAt,
+        now,
+        chrome,
+        tailTranscriptAt,
+        adoptedFirstCursor ? incomingCursor : undefined,
+      );
+    } else if (adoptedFirstCursor && held) {
+      sessions.put({ ...held, syncCursor: incomingCursor } satisfies StoredSession);
     }
     // "Hide details" was turned between this answer and the last one kept: the newer of the two says how the chat is
     // drawn, and what the older one covered was counted the other way.
@@ -743,7 +861,13 @@ export async function recordLocalStorePage(
     const tailClaim = streamLive && ticket.streamToken === streamToken;
     // A forget emptied the ranges, so what is here was written since.
     // Where details show again, no stretch read without them is held in full.
-    let ranges = mergePageCoverage(turned && !answer.details_hidden ? [] : current?.ranges ?? [], reach, { streamToken, now, tailClaim });
+    // LSYNC-016: when this page establishes the session's first sync cursor,
+    // mark pre-existing ranges outside this page's reach unverified.
+    let ranges = mergePageCoverage(
+      turned && !answer.details_hidden ? [] : current?.ranges ?? [],
+      reach,
+      { streamToken, now, tailClaim, markExistingUnverified: adoptedFirstCursor },
+    );
     if (streamedAbove && tailClaim) ranges = extendTailCoverage(ranges, streamedAbove, streamToken);
     // Preserve tailGap if this tail response could not cover newer retained rows
     // above it (streamedAbove without a continuous tailClaim), or on non-tail pages.
@@ -774,6 +898,8 @@ async function putSession(
   now: number,
   chrome?: LocalStoreChatChrome,
   transcriptAt?: string,
+  syncCursor?: string | null,
+  policy?: { roomRole?: string | null; detailsHidden?: boolean },
 ): Promise<void> {
   const sessions = tx.objectStore(SESSIONS);
   const existing = await settle(sessions.get(session.id) as IDBRequest<StoredSession | undefined>);
@@ -784,7 +910,13 @@ async function putSession(
     ? laterTime(existing?.transcriptActiveAt ?? '', transcriptAt)
     : existing?.transcriptActiveAt;
   const transcriptFresh = nextTranscriptAt !== existing?.transcriptActiveAt;
-  if (!rowFresh && !chromeFresh && !transcriptFresh) return;
+  const nextSyncCursor = syncCursor !== undefined ? syncCursor : existing?.syncCursor;
+  const nextRoomRole = policy && 'roomRole' in policy ? policy.roomRole : existing?.roomRole;
+  const nextDetailsHidden = policy && 'detailsHidden' in policy ? policy.detailsHidden : existing?.detailsHidden;
+  const metaFresh = nextSyncCursor !== existing?.syncCursor
+    || nextRoomRole !== existing?.roomRole
+    || nextDetailsHidden !== existing?.detailsHidden;
+  if (!rowFresh && !chromeFresh && !transcriptFresh && !metaFresh) return;
   const row: StoredSession = rowFresh
     ? {
       id: session.id,
@@ -797,10 +929,16 @@ async function putSession(
       bytes: existing?.bytes ?? 0,
       ...(existing?.media ? { media: existing.media } : {}),
       ...(existing?.detailsObservedAt !== undefined ? { detailsObservedAt: existing.detailsObservedAt } : {}),
+      ...(nextSyncCursor !== undefined ? { syncCursor: nextSyncCursor } : {}),
+      ...(nextRoomRole !== undefined ? { roomRole: nextRoomRole } : {}),
+      ...(nextDetailsHidden !== undefined ? { detailsHidden: nextDetailsHidden } : {}),
     }
     : {
       ...existing!,
       ...(nextTranscriptAt !== undefined ? { transcriptActiveAt: nextTranscriptAt } : {}),
+      ...(nextSyncCursor !== undefined ? { syncCursor: nextSyncCursor } : {}),
+      ...(nextRoomRole !== undefined ? { roomRole: nextRoomRole } : {}),
+      ...(nextDetailsHidden !== undefined ? { detailsHidden: nextDetailsHidden } : {}),
       chrome: undefined,
       chromeObservedAt: undefined,
     };
@@ -1270,6 +1408,8 @@ type SessionActivity = {
   session_id?: string | null;
   event?: string;
   visibility?: string;
+  project_id?: string | null;
+  scope_id?: string | null;
   title?: string | null;
   pinned?: boolean;
   model?: string | null;
@@ -1279,14 +1419,24 @@ type SessionActivity = {
 
 /** A ``session.activity`` event. One that takes the Session out of the
  *  reader's Inbox (archived, or moved to the background) deletes it from the
- *  store. A restore clears its empty forget tombstone so fresh reads can land.
- *  An update patches the stored row's title, pin, and route fields; if a
- *  Bot update omits route fields, clear stale cached route fields so opening
- *  the chat never paints the old model first. */
+ *  store. A move into an unreadable project (``project_id`` omitted) forgets
+ *  it; a readable move updates stored ``project_id``/``scope_id``. A restore
+ *  clears its empty forget tombstone so fresh reads can land. An update patches
+ *  the stored row's title, pin, and route fields; if a Bot update omits route
+ *  fields, clear stale cached route fields so opening the chat never paints the
+ *  old model first. */
 export function applyLocalStoreSessionActivity(data: SessionActivity): void {
   if (!data.session_id) return;
   if (data.event === 'archived' || data.visibility === 'background') {
     void forgetLocalStoreSession(data.session_id);
+    return;
+  }
+  if (data.event === 'moved') {
+    if (!('project_id' in data)) {
+      void forgetLocalStoreSession(data.session_id);
+    } else {
+      void applyLocalStoreSessionMoved(data.session_id, data.project_id ?? null, data.scope_id ?? null);
+    }
     return;
   }
   if (data.event === 'restored') {
@@ -1921,13 +2071,14 @@ async function fillHot(reader: string): Promise<void> {
  *  document names: synchronous, so a chat can paint it in the commit that opens
  *  it. Null when this document does not hold it. */
 export function knownLocalStoreChat(sessionId: string): LocalStoreChat | null {
+  if (isLocalStoreHidden()) return null;
   return hot.get(sessionId) ?? null;
 }
 
 /** The conversation as its chat paints it, from IndexedDB; held in memory too. */
 export async function readLocalStoreChat(sessionId: string): Promise<LocalStoreChat | null> {
   const reader = getLocalSnapshotPrincipal();
-  if (!reader) return null;
+  if (!reader || isLocalStoreHidden(reader)) return null;
   return (await loadHot(reader, [sessionId])).get(sessionId) ?? null;
 }
 
@@ -1940,6 +2091,9 @@ export type LocalStoreHistory = {
   moreStored: boolean;
   /** Nothing older exists: the stretch reaches the start of history. */
   startReached: boolean;
+  /** Present and true only when the stretch is unverified under the Phase 2
+   *  change log (after a reset, incarnation rotation, or pre-cursor history). */
+  unverified?: true;
 };
 
 /** The stretch the store holds in full that ``key`` lies on, or null. */
@@ -2003,7 +2157,12 @@ export function readLocalStoreOlder(sessionId: string, row: WorkbenchMessage, li
     const { rows, more } = await rowsBetween(tx, sessionId, {
       low: range.from, high: orderKeyOf(row), highExclusive: true, newestFirst: true, limit, drawn,
     });
-    return { messages: rows, moreStored: more, startReached: !more && range.from === null };
+    return {
+      messages: rows,
+      moreStored: more,
+      startReached: !more && range.from === null,
+      ...(!isRangeVerified(range) ? { unverified: true as const } : {}),
+    };
   });
 }
 
@@ -2033,6 +2192,7 @@ export function readLocalStoreAround(
       moreStored: older.more,
       startReached: !older.more && range.from === null,
       reachesTail: toTail && !newer.more,
+      ...(!isRangeVerified(range) ? { unverified: true as const } : {}),
     };
   });
 }
@@ -2265,20 +2425,692 @@ export function listLocalStoreSessions(options: {
 }
 
 /** Run a read for the reader this document names, and only while the store is
- *  theirs and no sign-out has happened since; null otherwise. An answer that
- *  lands after the reader changed is dropped too. */
+ *  theirs, not hidden pending visibility verification, and no sign-out has
+ *  happened since; null otherwise. An answer that lands after the reader
+ *  changed is dropped too. */
 async function readAsReader<T>(
   stores: readonly string[],
   work: (tx: IDBTransaction, meta: Meta) => Promise<T | null>,
 ): Promise<T | null> {
   const reader = getLocalSnapshotPrincipal();
-  if (!reader || !(await claimFor(reader))) return null;
+  if (!reader || isLocalStoreHidden(reader) || !(await claimFor(reader))) return null;
   if (pendingStreamRows.size > 0 || inFlightStreamFlush) await flushStreamRows();
   const result = await transact('readonly', [META, ...stores], async (tx) => {
     const meta = await getMeta(tx);
-    if (!meta || meta.reader !== reader || meta.signOutGeneration !== readSignOutGeneration()) return null;
+    if (
+      !meta
+      || meta.reader !== reader
+      || meta.hiddenUntilVerified === true
+      || meta.signOutGeneration !== readSignOutGeneration()
+    ) {
+      return null;
+    }
     return work(tx, meta);
+  });
+  if (result == null || getLocalSnapshotPrincipal() !== reader || isLocalStoreHidden(reader)) return null;
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 sync store primitives (sealed cursors, visibility & policy checks)
+
+export type SyncEnvelope = {
+  reader: string;
+  instance_role?: string | null;
+  incarnation: string;
+  access_digest?: string | null;
+};
+
+export type SyncSessionChange =
+  | {
+    session_id: string;
+    op: 'upsert';
+    session: WorkbenchSession;
+    role?: string | null;
+    details_hidden?: boolean;
+  }
+  | {
+    session_id: string;
+    op: 'remove';
+    reason?: string;
+  };
+
+export type SyncSessionsPayload = SyncEnvelope & {
+  reset?: boolean;
+  has_more?: boolean;
+  next_cursor?: string | null;
+  resume_cursor?: string | null;
+  snapshot_after?: string | null;
+  changes?: SyncSessionChange[];
+};
+
+export type SyncMessageChange =
+  | { message_id: string; op: 'upsert'; message: WorkbenchMessage }
+  | { message_id: string; op: 'remove' };
+
+export type SyncRoomChangesPayload = SyncEnvelope & {
+  session_id?: string;
+  reset?: boolean;
+  details_hidden?: boolean;
+  has_more?: boolean;
+  next_cursor?: string | null;
+  changes?: SyncMessageChange[];
+};
+
+export type SyncRoomAccessPolicy = {
+  role: string;
+  details_hidden: boolean;
+};
+
+export type SyncVisiblePayload = SyncEnvelope & {
+  session_ids: string[];
+  room_access?: Record<string, SyncRoomAccessPolicy>;
+};
+
+export type LocalStoreSyncState = {
+  reader: string;
+  syncEnabled: boolean;
+  hiddenUntilVerified: boolean;
+  incarnation: string | null;
+  instanceRole: string | null | undefined;
+  accessDigest: string | null;
+  sessionsCursor: string | null;
+  snapshotAfter: string | null;
+  snapshotResumeCursor: string | null;
+  heldSessionIds: string[];
+  sessionCursors: Record<string, string | null>;
+};
+
+/** Delete a single room's stored transcript rows, ranges, and cursor inside an
+ *  already-open readwrite transaction (used when per-room role or detail policy
+ *  changes, so no previously privileged row can ever paint before re-fetch). */
+async function purgeRoomTranscriptInTx(
+  tx: IDBTransaction,
+  sessionId: string,
+): Promise<void> {
+  const messages = tx.objectStore(MESSAGES);
+  const keys = await settle(messages.index(BY_SESSION).getAllKeys(sessionKeyRange(sessionId, null, null)));
+  for (const key of keys) messages.delete(key);
+  const tombstones = tx.objectStore(TOMBSTONES);
+  const tombstoneKeys = await settle(tombstones.index(BY_SESSION).getAllKeys(IDBKeyRange.only(sessionId)));
+  for (const key of tombstoneKeys) tombstones.delete(key);
+  const rangesStore = tx.objectStore(RANGES);
+  const current = await settle(rangesStore.get(sessionId) as IDBRequest<StoredRanges | undefined>);
+  if (current) {
+    rangesStore.put({
+      sessionId,
+      ranges: [],
+      ...(current.forgottenAt != null ? { forgottenAt: current.forgottenAt } : {}),
+    } satisfies StoredRanges);
+  }
+}
+
+/** Forget a session completely inside an already-open readwrite transaction. */
+async function forgetSessionInTx(
+  tx: IDBTransaction,
+  sessionId: string,
+  observedAt: number,
+  now: number,
+): Promise<boolean> {
+  const sessions = tx.objectStore(SESSIONS);
+  const existing = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
+  if (existing && existing.observedAt > observedAt) return false;
+  const messages = tx.objectStore(MESSAGES);
+  const keys = await settle(messages.index(BY_SESSION).getAllKeys(sessionKeyRange(sessionId, null, null)));
+  for (const key of keys) messages.delete(key);
+  const tombstones = tx.objectStore(TOMBSTONES);
+  const tombstoneKeys = await settle(tombstones.index(BY_SESSION).getAllKeys(IDBKeyRange.only(sessionId)));
+  for (const key of tombstoneKeys) tombstones.delete(key);
+  tx.objectStore(RANGES).put({ sessionId, ranges: [], forgottenAt: now } satisfies StoredRanges);
+  sessions.delete(sessionId);
+  return true;
+}
+
+/** Reset every cursor and mark every range unverified inside an open readwrite
+ *  transaction (LSYNC-015: incarnation rotation or backup restore). */
+async function resetAllCursorsAndRanges(
+  tx: IDBTransaction,
+  meta: Meta,
+  nextIncarnation: string | null,
+): Promise<void> {
+  const [sessions, rangeRecords] = await Promise.all([
+    settle(tx.objectStore(SESSIONS).getAll() as IDBRequest<StoredSession[]>),
+    settle(tx.objectStore(RANGES).getAll() as IDBRequest<StoredRanges[]>),
+  ]);
+  const sessionsStore = tx.objectStore(SESSIONS);
+  for (const stored of sessions) {
+    if (stored.syncCursor != null) {
+      sessionsStore.put({ ...stored, syncCursor: null } satisfies StoredSession);
+    }
+  }
+  const rangesStore = tx.objectStore(RANGES);
+  for (const record of rangeRecords) {
+    if (record.ranges.length > 0) {
+      rangesStore.put({
+        ...record,
+        ranges: markRangesUnverified(record.ranges),
+      } satisfies StoredRanges);
+    }
+  }
+  putMeta(tx, {
+    ...meta,
+    incarnation: nextIncarnation,
+    sessionsCursor: null,
+    snapshotAfter: null,
+    snapshotResumeCursor: null,
+  });
+}
+
+function instanceRoleChanged(stored: string | null | undefined, incoming: string | null | undefined): boolean {
+  if (stored === undefined || incoming === undefined) return false;
+  return stored !== incoming;
+}
+
+/** Read current sync cursors and held session IDs for the active reader, even
+ *  while the store is hidden pending visibility verification (D7/D8). */
+export async function readLocalStoreSyncState(): Promise<LocalStoreSyncState | null> {
+  const reader = getLocalSnapshotPrincipal();
+  if (!reader || !(await claimFor(reader))) return null;
+  if (pendingStreamRows.size > 0 || inFlightStreamFlush) await flushStreamRows();
+  const result = await transact('readonly', [META, SESSIONS, RANGES], async (tx): Promise<LocalStoreSyncState | null> => {
+    const meta = await getMeta(tx);
+    if (!meta || meta.reader !== reader || meta.signOutGeneration !== readSignOutGeneration()) return null;
+    const [sessions, rangeRecords] = await Promise.all([
+      settle(tx.objectStore(SESSIONS).getAll() as IDBRequest<StoredSession[]>),
+      settle(tx.objectStore(RANGES).getAll() as IDBRequest<StoredRanges[]>),
+    ]);
+    const rangesBySession = new Map(rangeRecords.map((record) => [record.sessionId, record]));
+    const heldSessionIds: string[] = [];
+    const sessionCursors: Record<string, string | null> = {};
+    for (const stored of sessions) {
+      const rangeRecord = rangesBySession.get(stored.id);
+      if (rangeRecord?.forgottenAt != null && rangeRecord.forgottenAt >= stored.observedAt) continue;
+      heldSessionIds.push(stored.id);
+      sessionCursors[stored.id] = stored.syncCursor ?? null;
+    }
+    return {
+      reader,
+      syncEnabled: meta.syncEnabled === true,
+      hiddenUntilVerified: meta.hiddenUntilVerified === true || isLocalStoreHidden(reader),
+      incarnation: meta.incarnation ?? null,
+      instanceRole: meta.instanceRole,
+      accessDigest: meta.accessDigest ?? null,
+      sessionsCursor: meta.sessionsCursor ?? null,
+      snapshotAfter: meta.snapshotAfter ?? null,
+      snapshotResumeCursor: meta.snapshotResumeCursor ?? null,
+      heldSessionIds,
+      sessionCursors,
+    };
   });
   if (result == null || getLocalSnapshotPrincipal() !== reader) return null;
   return result;
+}
+
+export type ApplySyncSessionsResult = {
+  wiped: boolean;
+  reset: boolean;
+  accessDigestChanged: boolean;
+  upsertedIds: string[];
+  removedIds: string[];
+};
+
+/** Apply one `GET /api/sync/sessions` response under reader, role, and incarnation fences. */
+export async function applyLocalStoreSyncSessions(
+  ticket: LocalStoreTicket,
+  payload: SyncSessionsPayload,
+): Promise<ApplySyncSessionsResult | null> {
+  const writer = await writerFor(ticket);
+  if (!writer) return null;
+  // LSYNC-009: refuse any sync response naming another reader.
+  if (!payload.reader || payload.reader !== writer.reader) return null;
+  if (pendingStreamRows.size > 0 || inFlightStreamFlush) await flushStreamRows();
+  const now = Date.now();
+  const droppedIds: string[] = [];
+  const touchedIds: string[] = [];
+  let needWipe = false;
+
+  const outcome = await transact('readwrite', ALL_STORES, async (tx): Promise<ApplySyncSessionsResult | null> => {
+    if (!(await metaAdmits(tx, writer.reader, writer.epoch))) return null;
+    const meta = (await getMeta(tx))!;
+    if (instanceRoleChanged(meta.instanceRole, payload.instance_role)) {
+      needWipe = true;
+      return { wiped: true, reset: false, accessDigestChanged: true, upsertedIds: [], removedIds: [] };
+    }
+    const incarnationChanged = Boolean(
+      meta.incarnation && payload.incarnation && meta.incarnation !== payload.incarnation,
+    );
+    const digestChanged = Boolean(
+      meta.accessDigest && payload.access_digest && meta.accessDigest !== payload.access_digest,
+    );
+    if (payload.reset === true || incarnationChanged) {
+      await resetAllCursorsAndRanges(tx, meta, payload.incarnation || meta.incarnation || null);
+      const updatedMeta = (await getMeta(tx))!;
+      putMeta(tx, {
+        ...updatedMeta,
+        syncEnabled: true,
+        ...(payload.instance_role !== undefined ? { instanceRole: payload.instance_role } : {}),
+        ...(payload.access_digest !== undefined ? { accessDigest: payload.access_digest } : {}),
+      });
+      return { wiped: false, reset: true, accessDigestChanged: digestChanged, upsertedIds: [], removedIds: [] };
+    }
+
+    const upsertedIds: string[] = [];
+    const removedIds: string[] = [];
+    const sessionsStore = tx.objectStore(SESSIONS);
+    for (const change of payload.changes ?? []) {
+      if (change.op === 'remove') {
+        const forgot = await forgetSessionInTx(tx, change.session_id, ticket.observedAt, now);
+        if (forgot) {
+          removedIds.push(change.session_id);
+          droppedIds.push(change.session_id);
+        }
+        continue;
+      }
+      if (change.op === 'upsert' && change.session) {
+        const sid = change.session_id;
+        const rangeRecord = await settle(tx.objectStore(RANGES).get(sid) as IDBRequest<StoredRanges | undefined>);
+        if (rangeRecord?.forgottenAt != null && rangeRecord.forgottenAt >= ticket.observedAt) continue;
+        const existing = await settle(sessionsStore.get(sid) as IDBRequest<StoredSession | undefined>);
+        const roleFlipped = existing?.roomRole != null && change.role != null && existing.roomRole !== change.role;
+        const detailsFlipped = existing?.detailsHidden !== undefined
+          && change.details_hidden !== undefined
+          && existing.detailsHidden !== change.details_hidden;
+        if (roleFlipped || detailsFlipped) {
+          await purgeRoomTranscriptInTx(tx, sid);
+          if (existing) {
+            sessionsStore.put({ ...existing, bytes: 0, syncCursor: null } satisfies StoredSession);
+          }
+          droppedIds.push(sid);
+        }
+        await putSession(
+          tx,
+          change.session,
+          ticket.observedAt,
+          now,
+          undefined,
+          undefined,
+          roleFlipped || detailsFlipped ? null : undefined,
+          {
+            ...(change.role !== undefined ? { roomRole: change.role } : {}),
+            ...(change.details_hidden !== undefined ? { detailsHidden: change.details_hidden } : {}),
+          },
+        );
+        upsertedIds.push(sid);
+        touchedIds.push(sid);
+      }
+    }
+
+    const isSnapshot = 'snapshot_after' in payload || 'resume_cursor' in payload;
+    let sessionsCursor = meta.sessionsCursor ?? null;
+    let snapshotAfter = meta.snapshotAfter ?? null;
+    let snapshotResumeCursor = meta.snapshotResumeCursor ?? null;
+    if (isSnapshot) {
+      if (payload.has_more) {
+        snapshotAfter = payload.snapshot_after ?? null;
+        snapshotResumeCursor = payload.resume_cursor ?? snapshotResumeCursor;
+      } else {
+        sessionsCursor = payload.next_cursor ?? payload.resume_cursor ?? sessionsCursor;
+        snapshotAfter = null;
+        snapshotResumeCursor = null;
+      }
+    } else if (typeof payload.next_cursor === 'string' && payload.next_cursor) {
+      sessionsCursor = payload.next_cursor;
+    }
+
+    putMeta(tx, {
+      ...meta,
+      syncEnabled: true,
+      incarnation: payload.incarnation || meta.incarnation || null,
+      ...(payload.instance_role !== undefined ? { instanceRole: payload.instance_role } : {}),
+      ...(payload.access_digest !== undefined ? { accessDigest: payload.access_digest } : {}),
+      sessionsCursor,
+      snapshotAfter,
+      snapshotResumeCursor,
+    });
+    return { wiped: false, reset: false, accessDigestChanged: digestChanged, upsertedIds, removedIds };
+  });
+
+  if (needWipe) {
+    await wipe(writer.reader);
+    return { wiped: true, reset: false, accessDigestChanged: true, upsertedIds: [], removedIds: [] };
+  }
+  if (!outcome) return null;
+  setLocalStoreSyncEnabledMirror(writer.reader);
+  for (const id of droppedIds) dropHot(id);
+  for (const id of touchedIds) refreshHot(id);
+  return outcome;
+}
+
+export type ApplyRoomChangesResult = {
+  wiped: boolean;
+  reset: boolean;
+  accessDigestChanged: boolean;
+  changedIds: string[];
+};
+
+/** Apply one `GET /api/sessions/:id/changes` response under P1, reader, role,
+ *  and per-room `details_hidden` fences. */
+export async function applyLocalStoreRoomChanges(
+  ticket: LocalStoreTicket,
+  sessionId: string,
+  payload: SyncRoomChangesPayload,
+): Promise<ApplyRoomChangesResult | null> {
+  const writer = await writerFor(ticket);
+  if (!writer) return null;
+  // LSYNC-009: refuse any sync response naming another reader.
+  if (!payload.reader || payload.reader !== writer.reader) return null;
+  if (payload.session_id && payload.session_id !== sessionId) return null;
+  if (pendingStreamRows.size > 0 || inFlightStreamFlush) await flushStreamRows();
+  const now = Date.now();
+  let needWipe = false;
+  let dropFromHot = false;
+
+  const outcome = await transact('readwrite', ALL_STORES, async (tx): Promise<ApplyRoomChangesResult | null> => {
+    if (!(await metaAdmits(tx, writer.reader, writer.epoch))) return null;
+    const meta = (await getMeta(tx))!;
+    if (instanceRoleChanged(meta.instanceRole, payload.instance_role)) {
+      needWipe = true;
+      return { wiped: true, reset: false, accessDigestChanged: true, changedIds: [] };
+    }
+    const incarnationChanged = Boolean(
+      meta.incarnation && payload.incarnation && meta.incarnation !== payload.incarnation,
+    );
+    const digestChanged = Boolean(
+      meta.accessDigest && payload.access_digest && meta.accessDigest !== payload.access_digest,
+    );
+    if (incarnationChanged) {
+      await resetAllCursorsAndRanges(tx, meta, payload.incarnation || meta.incarnation || null);
+      const updatedMeta = (await getMeta(tx))!;
+      putMeta(tx, {
+        ...updatedMeta,
+        syncEnabled: true,
+        ...(payload.instance_role !== undefined ? { instanceRole: payload.instance_role } : {}),
+        ...(payload.access_digest !== undefined ? { accessDigest: payload.access_digest } : {}),
+      });
+      return { wiped: false, reset: true, accessDigestChanged: digestChanged, changedIds: [] };
+    }
+
+    const rangesStore = tx.objectStore(RANGES);
+    const currentRanges = await settle(rangesStore.get(sessionId) as IDBRequest<StoredRanges | undefined>);
+    if (currentRanges?.forgottenAt != null && currentRanges.forgottenAt >= ticket.observedAt) {
+      return { wiped: false, reset: false, accessDigestChanged: digestChanged, changedIds: [] };
+    }
+
+    const sessionsStore = tx.objectStore(SESSIONS);
+    const storedSession = await settle(sessionsStore.get(sessionId) as IDBRequest<StoredSession | undefined>);
+    const detailsFlipped = storedSession?.detailsHidden !== undefined
+      && payload.details_hidden !== undefined
+      && storedSession.detailsHidden !== payload.details_hidden;
+
+    if (detailsFlipped) {
+      await purgeRoomTranscriptInTx(tx, sessionId);
+      if (storedSession) {
+        sessionsStore.put({
+          ...storedSession,
+          bytes: 0,
+          syncCursor: null,
+          detailsHidden: payload.details_hidden,
+          ...(storedSession.chrome ? { chrome: { ...storedSession.chrome, details_hidden: payload.details_hidden } } : {}),
+        } satisfies StoredSession);
+      }
+      dropFromHot = true;
+      putMeta(tx, {
+        ...meta,
+        syncEnabled: true,
+        incarnation: payload.incarnation || meta.incarnation || null,
+        ...(payload.instance_role !== undefined ? { instanceRole: payload.instance_role } : {}),
+        ...(payload.access_digest !== undefined ? { accessDigest: payload.access_digest } : {}),
+      });
+      return { wiped: false, reset: true, accessDigestChanged: digestChanged, changedIds: [] };
+    }
+
+    if (payload.reset === true) {
+      // LSYNC-010: cursor below retention floor or history rewrite -> mark ranges
+      // unverified and drop room cursor without wiping the whole store.
+      if (currentRanges && currentRanges.ranges.length > 0) {
+        rangesStore.put({
+          ...currentRanges,
+          ranges: markRangesUnverified(currentRanges.ranges),
+        } satisfies StoredRanges);
+      }
+      if (storedSession) {
+        sessionsStore.put({ ...storedSession, syncCursor: null } satisfies StoredSession);
+      }
+      putMeta(tx, {
+        ...meta,
+        syncEnabled: true,
+        incarnation: payload.incarnation || meta.incarnation || null,
+        ...(payload.instance_role !== undefined ? { instanceRole: payload.instance_role } : {}),
+        ...(payload.access_digest !== undefined ? { accessDigest: payload.access_digest } : {}),
+      });
+      return { wiped: false, reset: true, accessDigestChanged: digestChanged, changedIds: [] };
+    }
+
+    const write: RowWrite = { tx, sessionDelta: new Map(), activeAt: new Map() };
+    const messagesStore = tx.objectStore(MESSAGES);
+    const tombstonesStore = tx.objectStore(TOMBSTONES);
+    const watermarks = (currentRanges?.watermarks ?? []).filter(
+      (mark) => now - mark.observedAt <= LOCAL_STORE_MAX_ANSWER_AGE_MS,
+    );
+    const changedIds: string[] = [];
+
+    for (const change of payload.changes ?? []) {
+      if (change.op === 'remove') {
+        const existing = await settle(messagesStore.get(change.message_id) as IDBRequest<StoredMessage | undefined>);
+        if (existing && existing.observedAt > ticket.observedAt) continue;
+        if (existing) {
+          messagesStore.delete(change.message_id);
+          write.sessionDelta.set(existing.sessionId, (write.sessionDelta.get(existing.sessionId) ?? 0) - existing.bytes);
+        }
+        tombstonesStore.put({ id: change.message_id, sessionId, observedAt: ticket.observedAt } satisfies Tombstone);
+        changedIds.push(change.message_id);
+        continue;
+      }
+      if (change.op === 'upsert' && isRow(change.message) && isStoredTranscriptRow(change.message)) {
+        const [existing, tombstone] = await Promise.all([
+          settle(messagesStore.get(change.message.id) as IDBRequest<StoredMessage | undefined>),
+          settle(tombstonesStore.get(change.message.id) as IDBRequest<Tombstone | undefined>),
+        ]);
+        const applied = applyPutRow(
+          write,
+          change.message,
+          sessionId,
+          ticket.observedAt,
+          watermarks,
+          existing,
+          tombstone,
+        );
+        if (applied.written) changedIds.push(change.message.id);
+      }
+    }
+
+    await applySessionDelta(tx, write, now);
+    const afterDelta = await settle(sessionsStore.get(sessionId) as IDBRequest<StoredSession | undefined>);
+    if (afterDelta) {
+      sessionsStore.put({
+        ...afterDelta,
+        ...(typeof payload.next_cursor === 'string' && payload.next_cursor ? { syncCursor: payload.next_cursor } : {}),
+        ...(payload.details_hidden !== undefined ? { detailsHidden: payload.details_hidden } : {}),
+      } satisfies StoredSession);
+    }
+    putMeta(tx, {
+      ...meta,
+      syncEnabled: true,
+      incarnation: payload.incarnation || meta.incarnation || null,
+      ...(payload.instance_role !== undefined ? { instanceRole: payload.instance_role } : {}),
+      ...(payload.access_digest !== undefined ? { accessDigest: payload.access_digest } : {}),
+    });
+    return { wiped: false, reset: false, accessDigestChanged: digestChanged, changedIds };
+  });
+
+  if (needWipe) {
+    await wipe(writer.reader);
+    return { wiped: true, reset: false, accessDigestChanged: true, changedIds: [] };
+  }
+  if (!outcome) return null;
+  setLocalStoreSyncEnabledMirror(writer.reader);
+  if (dropFromHot) dropHot(sessionId);
+  else refreshHot(sessionId);
+  scheduleBudgetCheck();
+  return outcome;
+}
+
+export type ApplyVisibilityResult = {
+  wiped: boolean;
+  incarnationChanged: boolean;
+  accessDigestChanged: boolean;
+  removedIds: string[];
+  invalidatedIds: string[];
+};
+
+/** Apply one `POST /api/sync/visible` batch response:
+ *  - Refuses mismatched `reader` (LSYNC-009).
+ *  - Wipes whole store if `instance_role` changed in either direction.
+ *  - Deletes every held session in `checkedIds` omitted from `session_ids` (LSYNC-002/003/004).
+ *  - Purges transcript rows for any visible room whose `role` or `details_hidden` changed.
+ *  - When `finalize` is true, clears `hiddenUntilVerified` and refills `hot` (D7/D8). */
+export async function applyLocalStoreVisibility(
+  ticket: LocalStoreTicket,
+  checkedIds: readonly string[],
+  payload: SyncVisiblePayload,
+  { finalize = true }: { finalize?: boolean } = {},
+): Promise<ApplyVisibilityResult | null> {
+  const writer = await writerFor(ticket);
+  if (!writer) return null;
+  // LSYNC-009: refuse any sync response naming another reader.
+  if (!payload.reader || payload.reader !== writer.reader) return null;
+  if (pendingStreamRows.size > 0 || inFlightStreamFlush) await flushStreamRows();
+  const now = Date.now();
+  const visibleSet = new Set(Array.isArray(payload.session_ids) ? payload.session_ids : []);
+  const roomAccess = payload.room_access ?? {};
+  const droppedIds: string[] = [];
+  let needWipe = false;
+
+  const outcome = await transact('readwrite', ALL_STORES, async (tx): Promise<ApplyVisibilityResult | null> => {
+    if (!(await metaAdmits(tx, writer.reader, writer.epoch))) return null;
+    const meta = (await getMeta(tx))!;
+    if (instanceRoleChanged(meta.instanceRole, payload.instance_role)) {
+      needWipe = true;
+      return {
+        wiped: true,
+        incarnationChanged: false,
+        accessDigestChanged: true,
+        removedIds: [],
+        invalidatedIds: [],
+      };
+    }
+
+    const incarnationChanged = Boolean(
+      meta.incarnation && payload.incarnation && meta.incarnation !== payload.incarnation,
+    );
+    if (incarnationChanged) {
+      await resetAllCursorsAndRanges(tx, meta, payload.incarnation || meta.incarnation || null);
+    }
+
+    const digestChanged = Boolean(
+      meta.accessDigest && payload.access_digest && meta.accessDigest !== payload.access_digest,
+    );
+    const removedIds: string[] = [];
+    const invalidatedIds: string[] = [];
+    const sessionsStore = tx.objectStore(SESSIONS);
+
+    for (const sid of checkedIds) {
+      if (!visibleSet.has(sid)) {
+        const forgot = await forgetSessionInTx(tx, sid, ticket.observedAt, now);
+        if (forgot) {
+          removedIds.push(sid);
+          droppedIds.push(sid);
+        }
+        continue;
+      }
+      const policy = roomAccess[sid];
+      if (!policy) continue;
+      const existing = await settle(sessionsStore.get(sid) as IDBRequest<StoredSession | undefined>);
+      if (!existing) continue;
+      const roleFlipped = existing.roomRole != null && existing.roomRole !== policy.role;
+      const detailsFlipped = existing.detailsHidden !== undefined && existing.detailsHidden !== policy.details_hidden;
+      if (roleFlipped || detailsFlipped) {
+        await purgeRoomTranscriptInTx(tx, sid);
+        sessionsStore.put({
+          ...existing,
+          bytes: 0,
+          syncCursor: null,
+          roomRole: policy.role,
+          detailsHidden: policy.details_hidden,
+          ...(existing.chrome ? { chrome: { ...existing.chrome, details_hidden: policy.details_hidden } } : {}),
+        } satisfies StoredSession);
+        invalidatedIds.push(sid);
+        droppedIds.push(sid);
+      } else if (existing.roomRole !== policy.role || existing.detailsHidden !== policy.details_hidden) {
+        sessionsStore.put({
+          ...existing,
+          roomRole: policy.role,
+          detailsHidden: policy.details_hidden,
+        } satisfies StoredSession);
+      }
+    }
+
+    const currentMeta = (await getMeta(tx))!;
+    const nextMeta: Meta = {
+      ...currentMeta,
+      syncEnabled: true,
+      incarnation: payload.incarnation || currentMeta.incarnation || null,
+      ...(payload.instance_role !== undefined ? { instanceRole: payload.instance_role } : {}),
+      ...(payload.access_digest !== undefined ? { accessDigest: payload.access_digest } : {}),
+      // On digest change, clear session cursor so snapshot re-enumeration picks up newly granted rooms (LSYNC-014).
+      ...(digestChanged ? { sessionsCursor: null, snapshotAfter: null, snapshotResumeCursor: null } : {}),
+      ...(finalize ? { hiddenUntilVerified: false } : {}),
+    };
+    putMeta(tx, nextMeta);
+    return {
+      wiped: false,
+      incarnationChanged,
+      accessDigestChanged: digestChanged,
+      removedIds,
+      invalidatedIds,
+    };
+  });
+
+  if (needWipe) {
+    await wipe(writer.reader);
+    return {
+      wiped: true,
+      incarnationChanged: false,
+      accessDigestChanged: true,
+      removedIds: [],
+      invalidatedIds: [],
+    };
+  }
+  if (!outcome) return null;
+  setLocalStoreSyncEnabledMirror(writer.reader);
+  for (const id of droppedIds) dropHot(id);
+  if (finalize) {
+    setLocalStoreHiddenMirror(null);
+    if (getLocalSnapshotPrincipal() === writer.reader) void fillHot(writer.reader);
+  }
+  return outcome;
+}
+
+/** Update stored project membership when a live `moved` event confirms the chat
+ *  moved to another readable project (or null for root). */
+export async function applyLocalStoreSessionMoved(
+  sessionId: string,
+  projectId: string | null,
+  scopeId: string | null,
+): Promise<void> {
+  const ticket = beginLocalStoreRead(sessionId);
+  const writer = await writerFor(ticket);
+  if (!writer) return;
+  await transact('readwrite', [META, SESSIONS], async (tx) => {
+    if (!(await metaAdmits(tx, writer.reader, writer.epoch))) return;
+    const sessions = tx.objectStore(SESSIONS);
+    const existing = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
+    if (!existing?.row || existing.observedAt > ticket.observedAt) return;
+    sessions.put({
+      ...existing,
+      row: { ...existing.row, project_id: projectId, scope_id: scopeId },
+      observedAt: ticket.observedAt,
+    } satisfies StoredSession);
+  });
+  refreshHot(sessionId);
 }

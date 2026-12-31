@@ -18,6 +18,12 @@ import {
   wipeLocalStore,
 } from '../localStore';
 import {
+  hideLocalStoreForExpiryIfAvailable,
+  isLocalStoreSyncActive,
+  startLocalStoreSync,
+  syncLocalStoreNow,
+} from '../localStore/sync';
+import {
   hasNativeDeviceLinkV1,
   nativeDirectBaselineState,
   nativeDirectPageHidden,
@@ -161,7 +167,7 @@ export function createWorkbenchEventsController(
     }
     if (session.remote && !session.authenticated) {
       clearLiveSessionTitles();
-      void wipeLocalStore();
+      void hideLocalStoreForExpiryIfAvailable(() => wipeLocalStore());
     }
     void checkAccessDigest(session);
     return session;
@@ -171,6 +177,9 @@ export function createWorkbenchEventsController(
     if (evictInFlight) invalidateInFlightGets();
     noteLocalStoreStreamGap();
     clearLiveSessionTitles();
+    if (isLocalStoreSyncActive()) {
+      void syncLocalStoreNow();
+    }
     if (remoteReader || getShownExperiments() !== null) {
       void readAuthSession({ quiet: true }).catch(() => undefined);
     }
@@ -742,6 +751,7 @@ export function createWorkbenchEventsController(
     const stopDirectBaseline = subscribeNativeDirectBaseline(() => {
       if (nativeDirectBaselineState() === 'ready') ensureWorkbenchEventSource();
     });
+    const stopLocalStoreSync = startLocalStoreSync();
     if (document.visibilityState === 'visible') syncSessionDrafts();
 
     return () => {
@@ -750,6 +760,7 @@ export function createWorkbenchEventsController(
       stopDirectClosures();
       stopDirectHandover();
       stopDirectBaseline();
+      stopLocalStoreSync();
       document.removeEventListener('visibilitychange', clearWakeProofOnHide);
       window.removeEventListener('online', wakeFromNetwork);
       window.removeEventListener('offline', resetWakeCoalesce);
