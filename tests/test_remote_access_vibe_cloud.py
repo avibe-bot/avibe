@@ -2986,6 +2986,48 @@ def test_cloudflared_pid_detection_rejects_non_cloudflared_paths(monkeypatch) ->
     assert remote_access._cloudflared_pid_state(fake_pid(123)) == "other"
 
 
+@pytest.mark.parametrize('case', ['empty', 'whitespace', 'malformed', 'unreadable', 'unlocked', 'unknown', 'active'])
+def test_ra_tq_034_stop_only_discards_a_confirmed_invalid_connector_pid(monkeypatch, tmp_path, case):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    config = _config()
+    path = remote_access._pid_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pid = fake_pid(42)
+    contents = {'whitespace': ' \n', 'malformed': 'not a pid', 'unknown': str(pid), 'unreadable': str(pid)}.get(case, '')
+    path.write_text(contents, encoding='utf-8')
+    monkeypatch.setattr(remote_access, '_report_runtime_status_async', lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, 'stop_pid', lambda *a, **kw: pytest.fail('no identified process to signal'))
+    monkeypatch.setattr(runtime, 'pid_alive', lambda value: value == pid)
+    monkeypatch.setattr(runtime, 'get_process_command', lambda value: 'cloudflared tunnel run' if case == 'active' else None)
+    monkeypatch.setattr(remote_access, 'pid_belongs_to_another_home', lambda value: False)
+    if case == 'unlocked':
+        remote_access._connector_lifecycle_lock_path().mkdir()
+    elif case == 'unreadable':
+        read = type(path).read_text
+
+        def deny_marker(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError
+            return read(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(path), 'read_text', deny_marker)
+    elif case == 'active':
+        runtime.write_json(remote_access._state_path(), {'pid': pid, 'active': {'pid': pid}})
+
+    assert remote_access.status(config)['connector_presence'] == 'unknown'
+    assert path.read_bytes() == contents.encode()
+    result = remote_access.stop(config)
+    assert result['ok'] is (case != 'unknown')
+    assert result['stopped'] is False
+    if case in {'unreadable', 'unlocked', 'unknown'}:
+        assert path.read_bytes() == contents.encode()
+        expected = 'unknown'
+    else:
+        assert not path.exists()
+        expected = 'running' if case == 'active' else 'stopped'
+    assert result['connector_presence'] == remote_access.status(config)['connector_presence'] == expected
+
+
 def test_stop_preserves_pid_file_when_process_stop_fails(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     pid = fake_pid(123)
