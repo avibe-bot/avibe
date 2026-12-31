@@ -367,8 +367,8 @@ class _OpenCodeSteerState:
     # (accepted or timed-out ACK) so an in-flight off-lock poll read discards
     # any pre-steer idle snapshot on re-entry.
     steer_epoch: int = 0
-    # What was put into the running turn and not yet seen in it: the ids there were before, its text, its inputs (``core.seen``).
-    steered: list[tuple[set[str], str, tuple[str, ...]]] = field(default_factory=list)
+    # What was put into the running turn and not yet seen in it: the name of its text part there, and its inputs (``core.seen``).
+    steered: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
     # The generation whose process runs this native turn.
     generation: Any = None
     binding_token: str | None = None
@@ -489,13 +489,13 @@ class _SteeringAwareOpenCodeServer:
             -1,
         )
 
-    @classmethod
-    def _taken_in(cls, messages: list[Dict[str, Any]], excluded_message_ids: set[str], inserted_user_text: str) -> bool:
+    @staticmethod
+    def _taken_in(messages: list[Dict[str, Any]], part_id: str) -> bool:
         """Whether a step began with this message in it. OpenCode shows the message at once; the step that runs has not got it.
         A step names the last message of a person it began with, and may stand below a newer one. One that names none and is an
         error may be no step at all: so the end of a turn is written that was stopped or failed."""
-        at = cls._inserted_user_index(messages, excluded_message_ids, inserted_user_text)
-        if at < 0:
+        at = next((index for index, message in enumerate(messages) if any(part.get("id") == part_id for part in message.get("parts") or [])), None)
+        if at is None:
             return False
         infos = [message.get("info", {}) for message in messages]
         since = {info.get("id") for info in infos[at:] if info.get("role") == "user"}
@@ -504,9 +504,9 @@ class _SteeringAwareOpenCodeServer:
 
     def _note_taken_in(self, messages: list[Dict[str, Any]]) -> None:
         for each in list(self._state.steered):
-            if self._taken_in(messages, each[0], each[1]):
+            if self._taken_in(messages, each[0]):
                 self._state.steered.remove(each)
-                taken_into_the_turn(each[2])
+                taken_into_the_turn(each[1])
 
     @classmethod
     def _has_final_assistant_after(
@@ -2864,8 +2864,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         | _SteeringAwareOpenCodeServer._message_ids(messages)
                     )
                     prompt_text = self.render_input(steer_text, request.input_metadata)
-                    if request.input_ids:  # Before the write: whether it arrived may stay unknown.
-                        state.steered.append((before_insert, prompt_text, request.input_ids))
+                    if request.input_ids and request.attempt_id:  # Before the write: whether it arrived may stay unknown.
+                        state.steered.append((native_part_id_for_attempt(request.attempt_id), request.input_ids))
                     try:
                         prompt_kwargs = {
                             "session_id": native_session_id,
