@@ -276,7 +276,17 @@ stage verified files only:** no pointer change, process start or activation. The
 report `staged / waiting_for_controller`, not applied; starting Avibe is not an
 implicit side effect. Controller startup acquires the same mutation fence,
 recovers pending transactions and selects a verified generation before spawning
-CPA. Initial prepare/repair follows this ownership rule too. Network, hashes,
+CPA. Initial prepare/repair follows this ownership rule too. When a new Avibe
+package starts and its own engine is neither installed nor on the disk, the committed
+engine of the package before serves on, still subject to integrity, quarantine and
+withdrawal. The scheduler fetches the packaged one beside it and activates it (reason
+`package`) in the next moment without a running request, after four minutes at the
+latest by an ordinary drain. The update lock is free while it fetches and waits, and no
+channel update is offered or adopted meanwhile. The journal names the package only once
+its engine is activated, so a takeover that was cut short stays due over a restart; a
+packaged engine that failed here or was withdrawn leaves its predecessor serving. A repair
+or a check by hand tries one that failed again. Code that sends an
+engine something its predecessor refuses asks `predecessor_serves` first. Network, hashes,
 filesystem work and process waits stay off the controller loop.
 
 Automatic checks run after startup and every **15 minutes ±20% jitter**, with

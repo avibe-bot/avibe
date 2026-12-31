@@ -18,6 +18,41 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn catalog_version_is_optional_display_metadata_even_for_offline_instances() {
+    let states: Value = serde_json::from_str(include_str!("../../contracts/instance-client-v1/states.json")).unwrap();
+    let original = &states["signed_in"]["catalog"]["instances"][0];
+    for available in [true, false] {
+        for (input, expected) in [
+            (None, None),
+            (Some(serde_json::json!(null)), None),
+            (Some(serde_json::json!(" \u{FEFF}3.2.15rc45 ")), Some("3.2.15rc45")),
+            (Some(serde_json::json!("3.2.15-rc.45")), Some("3.2.15-rc.45")),
+            (Some(serde_json::json!("  ")), None),
+            (Some(serde_json::json!("3.2.\u{001b}15")), None),
+            (Some(serde_json::json!("3.2.\u{200b}15")), None),
+            (Some(serde_json::json!("3.2.15\u{0085}")), None),
+            (Some(serde_json::json!("3".repeat(81))), None),
+            (Some(serde_json::json!(42)), None),
+        ] {
+            let mut sample = original.clone();
+            sample["available"] = serde_json::json!(available);
+            if let Some(value) = input {
+                sample["version"] = value;
+            } else {
+                sample.as_object_mut().unwrap().remove("version");
+            }
+            let instance: Instance = serde_json::from_value(sample).unwrap();
+            assert_eq!(instance.available, available);
+            assert_eq!(instance.version.as_deref(), expected);
+            assert_eq!(
+                serde_json::to_value(&instance).unwrap()["version"],
+                serde_json::json!(expected)
+            );
+        }
+    }
+}
+
+#[test]
 fn shared_protocol_fixtures_roundtrip_and_keep_private_results_out_of_state() {
     let requests: Value =
         serde_json::from_str(include_str!("../../contracts/instance-client-v1/requests.json")).unwrap();

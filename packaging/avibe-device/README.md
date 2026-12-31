@@ -1,9 +1,9 @@
 # Vibey LAN device plugin
 
-`avibe-device` is an optional process for one CoreS3 named **Vibey**. Its
-conversation uses a configured Bot's identity, defaulting to **Vibey**
-(handle `main`). A realtime voice model handles everyday replies in that Bot's
-name; consultations use the Bot's configured model through a chat-only path. This package ships inside
+`avibe-device` is an optional process for a CoreS3 bound to an Avibe partner.
+With a current host, the Controller manages the listener and submits voice
+input into that partner's real Session, including its normal tools and Web
+replies. Closing audio does not cancel accepted work. This package ships inside
 Avibe (the avibe-os wheel and the Desktop Runtime) but does nothing until the
 Owner turns voice hardware on and installs it in **Settings › Experimental ›
 Voice hardware**. It does not run an Avachan Core service.
@@ -19,6 +19,17 @@ Linux and CLI installs download it from a pinned release asset (sha256 and size
 checked, placed atomically). It is never searched for on the system.
 
 The host provides the lazy `vibe device voicebox` entry.
+
+The current managed flow is documented in
+[CoreS3 voice](../../docs/cores3-voice.md). It uses existing recognition and
+synthesis, one short envelope per capture, and matching drain receipts.
+`SESSION_BINDING_VERSION=1` negotiates the managed launch capability
+independently of management `API_VERSION=2`. The listener negotiates
+`device_voice_session_v1` before sending binding fields; a released host's
+`device_voice_chat_v2` retains its isolated behavior. A current host never
+falls back to isolated chat when managed identity or binding verification
+fails. Direct legacy `serve` or `serve-v2` is not a substitute for a
+Controller-managed Session listener.
 
 ## Listener diagnostics (code pairing)
 
@@ -40,9 +51,40 @@ first-token latency; `realtime_fallback=1` marks a fallback attempt. Phase inter
 overlap work: `answer_ms` ends when the first sentence is available,
 `tts_ms` when its audio is ready, and `playback_ms` includes later sentence waits.
 
-## Spoken responses
+For managed voice failures, look at `host_reason` in a `turn` or `notify` record.
+`voice_not_configured` means recognition or synthesis is not set up for this Avibe.
+`voice_quota_exhausted` means the voice quota for this month is used up. Other
+upstream failures stay generic. These are host diagnostics, not messages on the
+board. A failed background announcement does not mark the result as heard.
 
-A completed recording first goes to a host-owned Cloud WebSocket. The Cloud fixes
+## Managed local controls
+
+Managed Session mode also supports the negotiated local controls described
+below, using the same connection-local helper before partner submission.
+It validates transcription against the current managed conversation/capture
+and creates only an in-memory playback envelope for the confirmation.
+It creates no partner Delivery or persistent control history; muted
+confirmations are therefore inaudible and are not recorded in managed Web
+history. Local envelopes use the same matching start/drain receipt checks as
+partner replies. Unmatched speech and older firmware retain Session routing.
+
+## Released-host spoken responses
+
+This section describes the compatibility path selected by an older host's
+`device_voice_chat_v2` policy. It does not describe managed Session execution.
+
+On paired boards with both `features.mcp: true` and integer `features.avibe_voice_mcp: 1`,
+and a host advertising `device_control: true` at conversation open, Avibe transcribes first. Say “声音大一点”, “音量调到 60”, “屏幕暗一点”, “还有多少电”
+or “查看设备状态”. Relative changes use 15 points. Volume accepts 0–100 and brightness
+accepts 10–100. “静音” sets volume to zero, so the confirmation appears in history
+but is inaudible. The board restores zero volume to 10 on reboot. Brightness below
+10 and theme changes get a local explanation without a device write.
+Commands run on the current device before playback, with a shared 1.2-second limit.
+The device voice history stores the command and spoken response separately from Bot
+context. Other requests use the text chat
+and speech path. An older board advertising only `mcp` keeps its existing routing.
+
+By default a completed recording first goes to a host-owned Cloud WebSocket. The Cloud fixes
 its realtime model, voice, routing instructions and sole internal function,
 `ask_vibey`. Returned PCM is sent to the shared player in 600-ms segments as it
 arrives; a shorter final segment is sent at response completion. Playback starts
@@ -75,7 +117,10 @@ already spoken sentence cannot be recalled. Failed synthesis is never partially 
 or retried. A failure may interrupt preceding playback. Capture resumes only after a
 successful final drain. Device voice still cannot execute tools or authorize actions.
 
-## Local lifecycle
+## Legacy CLI lifecycle
+
+These commands manage the original bearer pairing with a released compatible
+host. Current Session pairing uses the code-pairing Settings flow below.
 
 Pairing and diagnostics work without cloud pairing. Pairing uses local host
 authority and creates a **device-only** credential. It starts disabled and
@@ -162,8 +207,9 @@ connection within the bounded shutdown path while preserving pairing and alias.
 SIGTERM disposes the running process without changing its enabled preference.
 After `enable`, explicitly run `serve` again. There is no hidden daemon,
 autostart integration, automatic host restart, subscription, or durable speech
-outbox. `status` describes the configured pairing; `doctor` checks the codec
-and host capability separately. TTS availability is authoritative only when
+outbox. `status` describes the configured pairing; `doctor` reads the pairing
+snapshot and checks the codec and host target availability without repairing
+pairing state or requesting managed Session status. TTS availability is authoritative only when
 the cloud accepts a synthesis request, not inferred from an ASR-ready flag.
 Each listener is bound to a lifecycle generation. Even an immediate
 `stop`/`disable` followed by `enable` invalidates the old listener, connections
@@ -193,8 +239,14 @@ match (a file was deleted or replaced), everything refuses until the Owner press
 in Settings. Restoring a backup of that directory restores the pairing it recorded: afterwards,
 review the paired device in Settings and Unpair it if needed.
 
-Hosts call `avibe_device.v2_service` (`status`, `start`, `stop`, `bind`, `target`, `unpair`, `reset`)
-only after verifying instance-Owner admission; results never include keys, counters or codes.
+Owner management calls `avibe_device.v2_service` (`status`, `stop`, `bind`,
+`target`, `unpair`, `reset`) after verifying instance-Owner admission; results
+never include keys, counters or codes. The current Controller launches the
+fixed program through `launch` and verifies its own child and lease.
+The released `start` API remains for older hosts. Current manual Start records
+intent in Settings, then requests the same Controller ensure path used by
+startup restore. Only startup can cooperatively replace a verified old
+listener; ordinary ensure never adopts or takes over a listener.
 `avibe-device --state-dir <dir> v2-status` and `stop-v2` are the CLI views. Contract and evidence:
 [`docs/plans/voicebox-pairing-v2.md`](../../docs/plans/voicebox-pairing-v2.md).
 
@@ -206,7 +258,12 @@ The original `pair`, `serve --provision-file`, and `status` commands are unchang
 
 `window-status` exposes only the attempt ID, open flag, expiry (Unix seconds while open), confirmation time, and bound host/port. `close-window --attempt-id <observed-id>` closes only that window. Cancellation or timeout before any possible delivery discards the unused pairing; once delivery was possible the binding remains, including when the response was lost. An authenticated WebSocket upgrade or authenticated OTA recheck confirms use of the current credential, not possession of a particular physical board or durable device storage. Confirmation may arrive later. A closed window without confirmation means **connection not confirmed**, not pairing failure. A crashed listener never resumes its window; use an explicit conditional close to discard a demonstrably unoffered attempt, or an explicit Unpair (`revoke`) to remove a retained binding. After possible delivery the existing listener can continue to serve the paired device; ending the window is not a Stop or Unpair.
 
-## Conversation target
+## Legacy conversation target
+
+The following CLI and isolated-context behavior applies to released hosts.
+Current managed Session targets are selected in Settings and validated from
+the confirmed binding on every effect boundary; no missing-target fallback
+is allowed.
 
 Pairing stores a Bot handle in the local device record. `pair --bot <handle>`
 sets it; omitting the option selects `main` (Vibey). Existing records without
@@ -244,7 +301,7 @@ document, `littlevibey-wire-v1.json` fixture, `xiaowai-xiaowai`, `hi-xiaowai` an
 route revision 4 fields. Wake IDs select this device conversation; they do not
 select a Bot. Hardware display names and existing pairing aliases are preserved.
 
-## Conversation and failure behavior
+## Released-host conversation and failure behavior
 
 The firmware must negotiate local voice v1 and wake route revision 4, as in
 [`littlevibey-wire-v1.md`](../../docs/plans/littlevibey-wire-v1.md).
@@ -295,13 +352,27 @@ Only matching `playback/drained` with the negotiated boundary and tail guard
 allows the next capture, after an additional 200 ms settling interval.
 This is half duplex. It does not support spoken barge-in.
 
-“先不聊了”, configured inactivity (default 20 seconds, maximum 25), a socket
-loss, malformed control, overflow, failed dependency or mismatched receipt
-closes the connection and discards pending speech. A new connection begins
-idle with new identities; there is no replay. The initial VAD threshold and
-settling interval require later acoustic validation on a real device.
+A recognized whole-utterance farewell (such as “先不聊了”) ends the conversation.
+If transcription comes first, the farewell produces no reply. A negotiated
+idle link returns to standby on the same connection after the matching
+`conversation/end` acknowledgment; other links close.
+Legacy realtime recognizes it only at final transcription, after audio may
+already have played. Configured inactivity (default 20 seconds, maximum 25),
+a socket loss, malformed control, overflow, failed dependency or mismatched
+receipt also closes the connection and discards pending speech. A new
+connection begins idle with new identities; there is no replay. The initial
+VAD threshold and settling interval require later acoustic validation on a
+real device.
 
 ## Validation
+
+Current managed behavior is covered by `tests/test_device_listener.py`,
+`tests/test_device_session_e2e.py`, `tests/test_device_session_receipts.py`
+and `tests/test_device_slow_budget.py`. Listener identity is real in the
+process/IPC tests; receipt-owner tests explicitly double that boundary.
+The E2E uses the actual shared Delivery and Vibey tool loop with scripted
+providers, not a live account or physical device. The suites described below
+also retain released-host compatibility and codec/wire checks.
 
 `tests/test_device_voice.py` and `tests/test_device_chat.py` use isolated HOME/state,
 real loopback WebSockets, the production FastAPI Unix IPC server, real Opus/WAV

@@ -283,7 +283,7 @@ async def test_prior_steps_are_session_local_and_not_kept_across_reset(engine, s
     with engine.begin() as conn:
         _insert_session(conn, "ses_main", _SCOPES["avibe"])
     harness = _Harness(engine, tmp_path, "avibe", [
-        [Done(assistant("noted"))], [Done(assistant("not a checkpoint"))], boundary.stream,
+        [Done(assistant("noted"))], [Done(assistant(""))], [Done(assistant("not a checkpoint"))], boundary.stream,
     ], session_id="ses_main")
     harness.controller.hub_limits = {"context_window": 64_000, "max_output_tokens": 4_096}
     await interrupt(harness, boundary)

@@ -58,7 +58,16 @@ const mocks = vi.hoisted(() => ({
     onConnected: () => void;
   },
   composer: null as ComposerProps | null,
-  bot: null as Bot | null,
+  bot: {
+    handle: 'cso',
+    display_name: 'Security',
+    avatar: null,
+    role: '',
+    agent_name: 'cso',
+    session_id: 'ses_cso',
+    builtin: false,
+    hide_details: false,
+  } as Bot | null,
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
 }));
 
@@ -70,7 +79,8 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('../../lib/apiFetch', () => ({
-  apiFetch: (...args: unknown[]) => mocks.apiFetch(...args),
+  // The chat also asks whether voice is there (lib/voiceConsent); what is counted here are sends.
+  apiFetch: (...args: unknown[]) => (args[0] === '/api/asr/status' ? Promise.reject(new Error('no voice here')) : mocks.apiFetch(...args)),
 }));
 
 vi.mock('../../context/ApiContext', () => ({
@@ -109,6 +119,7 @@ vi.mock('../../context/BotsContext', async (importOriginal) => {
       listed: true,
       bots: mocks.bot ? [mocks.bot] : [],
       botForSession: (id: string | null | undefined) => (mocks.bot && id === mocks.bot.session_id ? mocks.bot : undefined),
+      botForHandle: (handle: string | null | undefined) => (mocks.bot && handle === mocks.bot.handle ? mocks.bot : undefined),
     }),
   };
 });

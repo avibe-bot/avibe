@@ -146,6 +146,7 @@ def test_task_resume_rejects_retired_one_shot_until_schedule_changes(
 
 @pytest.mark.parametrize(("state", "flag", "value", "armed"), [
     ("fired_zone_edit", "--at", "2090-01-01T00:00:00Z", True),
+    ("fired_zone_edit", "--at", "2090-01-01T00:00:00+0000", True),
     ("fired", "--at", "2090-01-01T00:00:00Z", True),
     ("fired", "--cron", "0 9 * * *", True),
     ("paused", "--at", "2090-01-01T00:00:00Z", False),
@@ -1539,7 +1540,6 @@ def test_task_update_modifies_existing_task_without_changing_id(tmp_path: Path, 
         schedule_type="cron",
         cron="0 * * * *",
         timezone_name="Asia/Shanghai",
-        metadata={"plan": {"name": "x"}},
     )
     parser = cli.build_parser()
     args = parser.parse_args(
@@ -1561,8 +1561,6 @@ def test_task_update_modifies_existing_task_without_changing_id(tmp_path: Path, 
     # Whose words these are now, for the line they come back under (``whose_note``); at a terminal, nobody's by name.
     metadata = store.get_task(task.id).metadata
     words = metadata["words"]
-    # A plan stays one, and says that its words are no longer what its Session told itself.
-    assert metadata["plan"]["writer"] is None and metadata["plan"]["written_at"] == words["at"]
     assert words["by"] is None and words["at"][:19] >= task.created_at[:19]
 
 

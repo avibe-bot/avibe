@@ -236,6 +236,9 @@ pub fn run_rollback_if_eligible(
     else {
         return D::NotPending;
     };
+    if status.notice.code == BootstrapNoticeCode::RuntimeStopFailed && status.attempt > 0 {
+        return D::RetryBeforeRollback;
+    }
     if !is_version_failure_eligible_for_rollback(status) {
         return D::NotEligible;
     }
@@ -676,9 +679,112 @@ mod tests {
                 Some(&app_parent),
                 &ops,
             ),
-            RollbackDecision::NotEligible
+            RollbackDecision::RetryBeforeRollback
+        );
+        // Handover code 2 NEVER rolls back and NEVER modifies failed_starts or state.
+        assert!(ops.events.borrow().is_empty());
+        let rec = store.read().unwrap().unwrap();
+        assert_eq!(rec.state, UpdateRollbackState::PendingVerification);
+        assert_eq!(rec.failed_starts, 1);
+    }
+
+    #[test]
+    fn handover_code2_retries_in_memory_without_writing_failed_starts_or_rolling_back() {
+        let root = tempfile::tempdir().unwrap();
+        let app_parent = root.path().join("Applications");
+        fs::create_dir_all(&app_parent).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        seed_pending(&store, 0);
+
+        // Handover code 2 returns RetryBeforeRollback immediately (the 30 s pause
+        // gives both the helper and any stopping predecessor time to exit) and leaves
+        // failed_starts == 0, while ordinary failures still take WaitPendingLaunch first.
+        let pending_ops = FakeRollbackOps {
+            uncollected_launch: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeSpawnFailed),
+                Some(&app_parent),
+                &pending_ops,
+            ),
+            RollbackDecision::WaitPendingLaunch
+        );
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        let ops = FakeRollbackOps::default();
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &pending_ops,
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert!(pending_ops.events.borrow().is_empty());
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        // Code 2 -> pause -> ordinary failure: failed_starts becomes 1 (not 2) and nothing is exchanged.
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeSpawnFailed),
+                Some(&app_parent),
+                &ops,
+            ),
+            RollbackDecision::RetryBeforeRollback
         );
         assert!(ops.events.borrow().is_empty());
+        let after = store.read().unwrap().unwrap();
+        assert_eq!(after.state, UpdateRollbackState::PendingVerification);
+        assert_eq!(after.failed_starts, 1);
+
+        // User-requested stop (attempt == 0), RuntimeStopped, and exiting stay out.
+        let mut rejected_stop = BootstrapStatus::rejected(BootstrapNoticeCode::RuntimeStopFailed, true);
+        rejected_stop.origin = sample_origin().as_str().to_owned();
+        for status in [
+            BootstrapStatus::rejected(BootstrapNoticeCode::RuntimeStopFailed, true),
+            rejected_stop,
+            failed_status(BootstrapNoticeCode::RuntimeStopped),
+            BootstrapStatus::rejected(BootstrapNoticeCode::RuntimeStopped, true),
+        ] {
+            assert_eq!(
+                run_rollback_if_eligible(
+                    &store,
+                    "3.2.16",
+                    BootstrapTrigger::Launch,
+                    &status,
+                    Some(&app_parent),
+                    &ops,
+                ),
+                RollbackDecision::NotEligible
+            );
+        }
+
+        let exiting_ops = FakeRollbackOps {
+            exiting: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &exiting_ops,
+            ),
+            RollbackDecision::Exiting
+        );
     }
 
     #[test]

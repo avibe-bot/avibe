@@ -236,6 +236,7 @@ scenarios:
     related_tests:
       - tests/test_claude_session_recovery.py::test_missing_session_gives_the_input_back_and_never_replays_it
       - tests/test_unopened_chats.py::test_a_letter_that_meets_it_fails_once_for_its_sender
+      - tests/test_antigravity_agent.py::test_a_refused_resume_says_whether_the_conversation_is_gone
   - id: MESSAGE-DELIVERY-030
     name: Restart interruption retains its failed Turn binding through delivery and one Web continuation
     status: covered
@@ -653,16 +654,122 @@ scenarios:
       - tests/test_rooms.py::test_a_stop_puts_back_unread_words_in_their_room
       - tests/test_bot_conversation_reset.py::test_unread_words_run_once_after_a_stop_and_a_reset
   - id: MESSAGE-DELIVERY-347
-    name: The last message of a chat that went out to the model wears the "seen" sign, from the moment the request leaves; one that is only accepted into a running Turn has none yet, and a page puts the sign into the face of what is answered after it
+    name: The last message of a person in a chat wears the eyes from the moment this instance has it, on every backend; nothing the Agent says takes them before the message was taken in, then they go into the face of what answers it, and a Turn that ends without an answer takes them away
     status: covered
     kind: contract
     layer: contract
     test:
-      - tests/test_seen_sign.py::test_the_sign_comes_when_the_request_leaves_and_a_busy_partner_has_none_before
+      - tests/test_seen_sign.py::test_they_come_with_the_message_and_it_is_read_when_the_request_leaves
+      - tests/test_seen_sign.py::test_words_about_something_else_leave_the_eyes_of_a_message_that_waits
+      - tests/test_seen_sign.py::test_a_backend_that_does_not_tell_when_it_reads
+      - tests/test_seen_sign.py::test_a_message_he_takes_back_gives_the_eyes_to_the_one_before
+      - tests/test_seen_sign.py::test_in_a_list_they_stand_an_hour_where_nobody_is_at_work
+      - tests/test_seen_sign.py::test_the_answer_to_his_send_and_the_queue_say_it
       - tests/test_seen_sign.py::test_no_answer_is_older_than_the_sign_of_its_message
       - tests/test_seen_sign.py::test_what_a_stop_puts_back_is_seen_on_the_message_he_wrote
       - tests/test_seen_sign.py::test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back
       - tests/test_seen_sign.py::test_reading_and_moving_the_pointer_use_keys
       - "ui/src/components/workbench/SeenSign.test.tsx::MESSAGE-DELIVERY-347 comes to a message sent while the partner wrote an answer to an older one, though that answer stands below it"
+      - "ui/src/components/workbench/SeenSign.test.tsx::MESSAGE-DELIVERY-347 stands from the start on a message that waits, and no words of the partner take it before the message was taken in"
+  - id: MESSAGE-DELIVERY-349
+    name: After a Runtime restart while an OpenCode tool is running, a surviving generation keeps the exact tool-call owner and continues the same Turn without replaying the prompt or effect
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_v2_recovery_f3_f6.py::test_surviving_generation_resumes_same_turn_at_all_cut_points[tool-running]
+  - id: MESSAGE-DELIVERY-350
+    name: After an OpenCode tool result is committed but before the model continues, restart recovery records that exact effect as committed, polls the surviving generation, delivers one final result, and removes the checkpoint only when the Turn ends
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_v2_recovery_f3_f6.py::test_surviving_generation_resumes_same_turn_at_all_cut_points[tool-result-committed]
+  - id: MESSAGE-DELIVERY-352
+    name: Restart checkpoints keep one restart budget and a bounded effect tail; hundreds of tool calls cannot grow the SQLite payload without limit, while aggregate counts and a digest retain the full projection shape
+    status: covered
+    kind: recovery
+    layer: contract
+    test:
+      - tests/test_turn_resume_checkpoints.py::test_checkpoint_bounds_a_long_tool_history_before_its_sqlite_write
+      - tests/test_turn_resume_checkpoints.py::test_restart_budget_has_one_authoritative_record_after_upgrade
+  - id: MESSAGE-DELIVERY-353
+    name: An unrecognised OpenCode owner waits read-only across restarts and releases the queue when the run and inbox are clear
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_owner_wait.py::test_wait_observes_only_and_resumes_on_empty_inbox_after_restart
+      - tests/test_opencode_owner_wait.py::test_stop_wins_over_read_only_observation_without_waiting_for_it
+      - tests/test_opencode_owner_wait.py::test_lost_generation_does_not_prove_a_shared_v2_inbox_empty
+      - tests/test_opencode_owner_wait.py::test_stop_joins_observer_already_committing_and_preserves_successor
+      - tests/test_opencode_owner_wait.py::test_slow_notice_does_not_block_restore_or_stop
+      - tests/test_opencode_owner_wait.py::test_shutdown_proof_is_generation_specific_and_crash_waits_for_stop
+      - tests/test_opencode_owner_wait.py::test_cold_controller_observes_recorded_server_without_adoption
+      - tests/test_opencode_owner_wait.py::test_inbox_drains_into_busy_session_before_proof
+      - tests/test_opencode_owner_wait.py::test_matching_restore_needs_no_writer_or_wait_for_legacy_task_identity
+      - tests/test_opencode_owner_wait.py::test_restart_retries_wait_notice_interrupted_before_delivery
+      - tests/test_opencode_owner_wait.py::test_proven_exit_reads_shared_v2_inbox_without_starting_a_server
+      - tests/test_opencode_owner_wait.py::test_proven_end_without_replay_fails_old_turn_and_releases_successor
+      - tests/test_opencode_owner_wait.py::test_observer_wait_check_is_off_controller_loop
+      - tests/test_opencode_owner_wait.py::test_owner_notices_follow_original_room_on_send_and_retry
+      - tests/test_opencode_owner_wait.py::test_confirmed_owner_drains_before_successor_can_reuse_session
+  - id: MESSAGE-DELIVERY-354
+    name: One Stop isolates unconfirmed OpenCode work, including a legacy poll, so the next prompt runs alone
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_owner_wait.py::test_stop_isolates_pending_work_and_next_prompt_runs_alone
+      - tests/test_opencode_owner_wait.py::test_refused_start_cannot_replay_before_stop
+      - tests/test_opencode_owner_wait.py::test_disable_is_explicit_release_while_refresh_keeps_waiting
+      - tests/test_opencode_owner_wait.py::test_explicit_archive_and_owned_run_cancel_release_wait
+      - tests/test_opencode_owner_wait.py::test_persisted_person_stop_precedes_passive_observation
+      - tests/test_opencode_owner_wait.py::test_first_stop_in_owner_wait_reaches_history_and_next_turn
+      - tests/test_opencode_owner_wait.py::test_isolation_notice_explains_lost_native_context
+  - id: MESSAGE-DELIVERY-355
+    name: After a Runtime restart during model output, a surviving OpenCode generation continues the same Turn by polling its original native work; the prompt is not submitted again and recovery sends no chat notice
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_v2_recovery_f3_f6.py::test_surviving_generation_resumes_same_turn_at_all_cut_points[model-output]
+  - id: MESSAGE-DELIVERY-356
+    name: A surviving OpenCode Turn whose model requests go to the Model Hub gateway of an Avibe that crashed finishes its running command and then ends once as interrupted, without the connection error; the present gateway, an unknown address and an own provider keep OpenCode's retries
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_opencode_v2_recovery_f3_f6.py::test_a_survivor_that_asks_a_dead_gateway_ends_at_its_first_failed_attempt
+  - id: MESSAGE-DELIVERY-357
+    name: After a crash, a person's Stop on a Turn that outlived its Avibe ends it once as stopped, leaves the history mark and sends the waiting message
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_stop_after_restart.py::test_stop_ends_a_turn_that_outlived_its_avibe_and_the_next_message_goes
+  - id: MESSAGE-DELIVERY-358
+    name: A partner hears a person's Web, Surface and chat-app inputs in reservation order even when a later lookup finishes first
+    status: covered
+    kind: behavior
+    layer: contract
+    test: tests/test_person_input_order.py::test_lookup_finishes_out_of_order
+  - id: MESSAGE-DELIVERY-359
+    name: During managed restart grace, Web reads and sends succeed and new messages stay in FIFO until the successor service takes over
+    status: covered
+    kind: concurrency
+    layer: contract
+    test:
+      - tests/test_managed_restart.py::test_web_stays_online_and_durable_until_managed_supervisor_handoff
+      - tests/test_managed_restart.py::test_a_queued_start_held_at_startup_does_not_dispatch_after_drain
+      - tests/test_restart_supervisor.py::test_restart_job_service_scope_keeps_ui
+      - tests/test_restart_supervisor.py::test_restart_job_without_confirmed_handoff
+  - id: MESSAGE-DELIVERY-360
+    name: A managed restart continues Vibey work and fences an old process from recommitting a delayed continuation
+    status: covered
+    kind: recovery
+    layer: contract
+    test:
+      - tests/test_managed_restart.py::test_vacant_resume_can_retry_until_a_runner_takes_over
+      - tests/test_managed_restart.py::test_second_restart_fences_a_resume_before_it_can_dispatch
+      - tests/test_managed_restart.py::test_managed_restart_uses_the_existing_shell_recovery
 next_priority:
   - MESSAGE-DELIVERY-342

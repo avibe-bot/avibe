@@ -175,7 +175,7 @@ def _running(record: Path) -> list[int]:
     return running
 
 
-def test_a_failed_test_leaves_nothing_it_started_running(tmp_path):
+async def test_a_failed_test_leaves_nothing_it_started_running(tmp_path):
     result, record = _run_inner(tmp_path, "failing_body or nothing_it_started")
 
     output = result.stdout + result.stderr
@@ -185,7 +185,9 @@ def test_a_failed_test_leaves_nothing_it_started_running(tmp_path):
     assert "test_a_failing_body" in reported
     # A report names the process, never its arguments, which can carry a credential.
     assert "time.sleep" not in reported and "sleep 600" not in reported
-    assert _running(record) == []
+    # A killed child reparented on inner-pytest exit can briefly outlive `_run_inner`
+    # while init finishes reaping it.
+    await hang_guard.until(lambda: _running(record) == [], "reaped processes from the failed test to exit")
 
 
 async def test_a_killed_run_leaves_nothing_it_started_running(tmp_path):
@@ -213,7 +215,7 @@ def _reported(output: str, after: str) -> str:
     return output.split(after)[1].splitlines()[0]
 
 
-def test_a_recorded_spawn_is_killed_by_identity_and_fails_its_test(tmp_path):
+async def test_a_recorded_spawn_is_killed_by_identity_and_fails_its_test(tmp_path):
     result, record = _run_inner(tmp_path, "test_a_recorded_spawn", DETACHING)
 
     output = result.stdout + result.stderr
@@ -224,27 +226,30 @@ def test_a_recorded_spawn_is_killed_by_identity_and_fails_its_test(tmp_path):
     reported = _reported(output, "were still running and were killed: ")
     # A report names the process, never its arguments, which can carry a credential.
     assert reported.startswith(f"{pid} (") and "/" not in reported
-    assert _running(record) == []
+    await hang_guard.until(lambda: _running(record) == [], "the reaped recorded spawn to exit")
 
 
-def test_a_spawn_a_helper_records_during_teardown_is_reaped(tmp_path):
+async def test_a_spawn_a_helper_records_during_teardown_is_reaped(tmp_path):
     result, record = _run_inner(tmp_path, "recorded_after_the_test_returned", DETACHING)
 
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     pid = record.read_text().split()[0]
     assert f"were still running and were killed: {pid} (" in output, output
-    assert _running(record) == []
+    await hang_guard.until(lambda: _running(record) == [], "the reaped late spawn to exit")
 
 
-def test_a_group_member_a_recorded_leader_left_is_killed_and_fails_its_test(tmp_path):
+async def test_a_group_member_a_recorded_leader_left_is_killed_and_fails_its_test(tmp_path):
     result, record = _run_inner(tmp_path, "group_member_left", DETACHING)
 
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     assert "(sleep)" in _reported(output, "were still running and were killed: "), output
     leader = int(record.read_text().split()[0])
-    assert [process.pid for process in psutil.process_iter() if _group_of(process.pid) == leader] == []
+    await hang_guard.until(
+        lambda: [process.pid for process in psutil.process_iter() if _group_of(process.pid) == leader] == [],
+        "the reaped group member to exit",
+    )
 
 
 @pytest.mark.allow_foreign_signals(reason="ends the orphan the inner run deliberately left unrecorded")

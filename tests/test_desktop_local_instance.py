@@ -446,6 +446,9 @@ def test_only_a_completely_received_reply_classifies_the_saved_desktop_request(d
             return body
 
     class Connection:
+        def connect(self):
+            pass
+
         def request(self, method, path, *, body, headers):
             assert (method, path) == ('POST', '/api/v1/pairing/redeem')
             wire_requests.append(json.loads(body))

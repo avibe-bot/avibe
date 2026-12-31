@@ -13,8 +13,9 @@ const agent = (supply_status: AgentSupply['supply_status']): AgentSupply => ({
 });
 
 describe('orderSufficiency', () => {
-  it('distinguishes empty configuration from configured-but-blocked supply', () => {
+  it('distinguishes empty configuration from set-aside and configured-but-blocked supply', () => {
     expect(orderSufficiency([], [], agent(null))).toEqual({ kind: 'adopted_none' });
+    expect(orderSufficiency([], [], { sources: { order: [], set_aside_order: ['src_future01'] } })).toEqual({ kind: 'set_aside' });
     expect(orderSufficiency(['src_a'], [source('needs_action')], agent('interrupted'))).toEqual({ kind: 'nothing_runnable' });
   });
 });
@@ -23,5 +24,13 @@ describe('connectOutcome', () => {
   it('uses the server rollup rather than recomputing routing', () => {
     expect(connectOutcome(agent('degraded'), [source('active')])).toBe('degraded');
     expect(connectOutcome(agent('waiting'), [source('cooldown')])).toBe('waiting');
+  });
+
+  it('reports setAside rather than noSources when the whole default order is set aside', () => {
+    const setAsideAgent: AgentSupply = {
+      ...agent('interrupted'),
+      sources: { order: [], set_aside_order: ['src_future01'], eligibility: [] },
+    };
+    expect(connectOutcome(setAsideAgent, null)).toBe('setAside');
   });
 });

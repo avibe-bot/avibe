@@ -104,6 +104,7 @@ class OwnerAuthorizationDecision:
 class _PendingBadgeReconciliation:
     revision: int
     context: AuthorizationContext | None
+    expand_owner: bool
     retry_attempts: int = 0
     delay_seconds: float = BADGE_RECONCILIATION_DELAY_SECONDS
     wakeup: threading.Event = field(default_factory=threading.Event)
@@ -925,11 +926,22 @@ def _inbox_payload(message: dict[str, Any], inbox_row: dict[str, Any]) -> dict[s
     return {
         "title": inbox_row.get("title") or inbox_row.get("project_name") or "avibe",
         "body": (message.get("text") or inbox_row.get("preview_text") or "").strip()[:240],
-        "url": _notification_url(session_id, message.get("id")),
+        "url": _contact_request_url(message) or _notification_url(session_id, message.get("id")),
         "tag": f"session:{session_id}" if session_id else "harness:failure",
         "message_id": message.get("id"),
         "session_id": session_id,
     }
+
+
+def _contact_request_url(message: dict[str, Any]) -> str | None:
+    """What is for the owner alone: the tap opens that very question. ``msg`` says which message has been read by it. Where the notice counts several
+    it opens where they all stand."""
+
+    metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else _parse_metadata(message.get("metadata_json"))
+    if message.get("type") != "notify" or metadata.get("event") != "contact_request":
+        return None
+    query = {"ask": metadata["contact_request"]} if metadata.get("contact_request") else {}
+    return "/contacts?" + urllib.parse.urlencode({**query, "msg": message.get("id")})
 
 
 def _notification_url(session_id: Any, message_id: Any) -> str:
@@ -1043,9 +1055,9 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
 
     config, _ = _load_notification_config()
     state = binding_state(config)
-    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure') or route.get('auth_expired')):
+    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure') or route.get('auth_expired') or route.get('asks')):
         return config, "local"
-    if not (route.get('folder_alert') or route.get('last_resort') or route.get('auth_expired')):
+    if not (route.get('folder_alert') or route.get('last_resort') or route.get('auth_expired') or route.get('asks')):
         raise _WorkspaceSkip("workspace_not_last_resort")
     if state is not BindingState.BOUND:
         raise _WorkspaceSkip("workspace_binding_unavailable")
@@ -1063,20 +1075,12 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
     return config, f"remote:{subject}"
 
 
-def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
-    """Only local reads, including after waiting for another delivery or the issuer."""
+def _stored_remote_owner(conn, config, key: str) -> tuple[AuthorizationContext, str, int]:
+    """Current local evidence only, never the subscription or a previous request."""
     from storage import device_registry, remote_access_authorization_service as grants
     from vibe import remote_access
-    from vibe.network_position import BindingState, binding_state
 
-    config, key = principal
-    latest, _ = _load_notification_config()
-    state = binding_state(latest)
-    if key == "local" and state is BindingState.UNBOUND:
-        return {WEB_PUSH_USER_KEY_METADATA: key}
     cloud = config.remote_access.vibe_cloud
-    if key == "local" or state is not BindingState.BOUND or latest.remote_access.vibe_cloud != cloud:
-        raise _WorkspaceSkip("workspace_binding_changed")
     subject = key.removeprefix("remote:")
     binding = remote_access.device_binding(config)
     generation = grants.instance_binding_generation(
@@ -1093,6 +1097,22 @@ def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
     if not (context.is_remote and context.is_instance_owner
             and context.instance_access_source == "owner" and context.subject == subject):
         raise _WorkspaceSkip("workspace_not_owner")
+    return context, binding, generation
+
+
+def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
+    """Only local reads, including after waiting for another delivery or the issuer."""
+    from vibe.network_position import BindingState, binding_state
+
+    config, key = principal
+    latest, _ = _load_notification_config()
+    state = binding_state(latest)
+    if key == "local" and state is BindingState.UNBOUND:
+        return {WEB_PUSH_USER_KEY_METADATA: key}
+    cloud = config.remote_access.vibe_cloud
+    if key == "local" or state is not BindingState.BOUND or latest.remote_access.vibe_cloud != cloud:
+        raise _WorkspaceSkip("workspace_binding_changed")
+    context, binding, generation = _stored_remote_owner(conn, config, key)
     record = web_push_authorization_context_record(key, context)
     if not record:
         raise _WorkspaceSkip("workspace_incomplete_grant")
@@ -1162,7 +1182,9 @@ def _web_push_owner_metadata_for_message(
         failure = agent_row[2] == "notify" and metadata.get("event") == "backend_failure"
         marked = metadata.get("replayed") is True and isinstance(metadata.get("workspace_creator_session_id"), str)
         auth_expired = agent_row[2] == "notify" and metadata.get("event") == "model_auth_expired"
-        return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired}
+        # A question about his Contacts: the owner's alone.
+        asks = agent_row[2] == "notify" and metadata.get("event") == "contact_request"
+        return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired, **({"asks": True} if asks else {})}
 
     user_rows = conn.execute(
         select(messages.c.metadata_json)
@@ -1199,22 +1221,25 @@ def _web_push_owner_metadata_for_message(
     return str(session_id), metadata if isinstance(metadata, dict) else {}
 
 
-def _check_workspace_grant(conn, message_id, route, principal, metadata, subscription, expected_device) -> None:
+def _check_workspace_grant(engine, message_id, route, principal, metadata, subscription, expected_device) -> None:
     """Revalidate this grant; never reroute an in-flight payload."""
-    if not route.get('folder_alert') and _web_push_owner_metadata_for_message(conn, message_id) != (
-        WORKSPACE_NOTICE_SESSION_ID, route,
-    ):
-        raise _WorkspaceSkip("workspace_route_changed")
-    if _workspace_owner_metadata(conn, principal) != metadata:
-        raise _WorkspaceSkip("workspace_grant_changed")
+    with engine.connect() as conn:
+        if not route.get('folder_alert') and _web_push_owner_metadata_for_message(conn, message_id) != (
+            WORKSPACE_NOTICE_SESSION_ID, route,
+        ):
+            raise _WorkspaceSkip("workspace_route_changed")
+        if _workspace_owner_metadata(conn, principal) != metadata:
+            raise _WorkspaceSkip("workspace_grant_changed")
     key = subscription["user_key"]
     if key == "local":
         return  # may_dispatch checks the endpoint and keys just before I/O.
+    # Even without a sync retry, binding bootstrap can need a writable connection.
     decision = _resolve_owner_authorization_decisions(metadata, allow_sync_retry=False).get(key)
     if not decision or not decision.authorized:
         raise _WorkspaceSkip("workspace_authorization_changed")
-    if not expected_device or linked_push_device(conn, subscription, metadata["binding"]) != expected_device:
-        raise _WorkspaceSkip("workspace_device_changed")
+    with engine.connect() as conn:
+        if not expected_device or linked_push_device(conn, subscription, metadata["binding"]) != expected_device:
+            raise _WorkspaceSkip("workspace_device_changed")
 
 
 def _web_push_user_keys_for_message(conn: Any, message_id: str | None) -> list[str]:
@@ -1276,8 +1301,7 @@ def _owners_hidden_from_session(
     contexts: dict[str, AuthorizationContext],
 ) -> list[str]:
     """Subscription owners who cannot read this Bot conversation."""
-    from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
-    from storage.agent_session_rows import is_partner_topic
+    from storage.agent_session_rows import is_bot_session, is_partner_topic, visible_bot_session_agent_id
 
     if is_partner_topic(session_id):
         from storage.project_access_service import can_read_partner_topic
@@ -1285,7 +1309,7 @@ def _owners_hidden_from_session(
         return [key for key in user_keys if not can_read_partner_topic(
             conn, instance_owner_context() if key == 'local' else contexts.get(key))]
 
-    if not session_id or not is_bot_session_id(session_id) or not is_bot_session(conn, session_id):
+    if not session_id or not is_bot_session(conn, session_id):
         return []
     if visible_bot_session_agent_id(conn, session_id) is None:
         return list(user_keys)
@@ -1300,12 +1324,12 @@ def _badge_count_for_user_key(
     *,
     user_key: str,
     contexts: dict[str, AuthorizationContext],
-    preferences: dict[str, Any] | None = None,
+    preferences: dict[str, Any],
 ) -> int:
-    """Return the loud unread count visible to one Push subscription owner."""
+    """Count loud unreads with preferences fetched before checking out conn."""
 
     from core.notification_categories import current_bot_session_ids, split_unread_counts
-    from core.notification_preferences import badge_total, get_notification_preferences
+    from core.notification_preferences import badge_total
     from core.bots import hidden_bot_session_ids
 
     hidden_session_ids = hidden_bot_session_ids(
@@ -1343,9 +1367,14 @@ def _badge_count_for_user_key(
         per_session,
         bot_session_ids=current_bot_session_ids(conn),
     )
-    if preferences is None:
-        preferences = get_notification_preferences(user_key)
-    return badge_total(category_counts, preferences)
+    return badge_total(category_counts, preferences, first_letters(conn, None if user_key == "local" else contexts[user_key]))
+
+
+def first_letters(conn, context: AuthorizationContext | None) -> int:
+    """How many of them stand in his Inbox. They are the owner's alone; no context is this computer."""
+    from core import mail_key_notices
+
+    return len(mail_key_notices.rows(conn)) if context is None or context.is_instance_owner else 0
 
 
 def _owner_delivery_lock(user_key: str):
@@ -1397,12 +1426,48 @@ def _badge_retry_delay(exc: Exception) -> float | None:
     )
 
 
+def _other_owner_badges(reader: str) -> dict[str, AuthorizationContext | None]:
+    from core.web_push import is_native_relay_subscription
+    from storage.db import sqlite_engine_scope
+    from vibe.network_position import BindingState, binding_state
+
+    config, _ = _load_notification_config()
+    if (not _paired_instance_id(config) or binding_state(config) is not BindingState.BOUND
+            or not config.remote_access.vibe_cloud.has_credential("session_secret")):
+        return {}
+    targets: dict[str, AuthorizationContext | None] = {}
+    with sqlite_engine_scope() as engine, engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        if reader != "local":
+            if not reader.startswith("remote:"):
+                return {}
+            try:
+                _stored_remote_owner(conn, config, reader)
+            except _WorkspaceSkip:
+                return {}
+        keys = {sub["user_key"] for sub in web_push_service.list_enabled(conn) if is_native_relay_subscription(sub)}
+        for key in keys - {reader}:
+            if key == "local":
+                targets[key] = None
+            elif key.startswith("remote:"):
+                try:
+                    targets[key] = _stored_remote_owner(conn, config, key)[0]
+                except _WorkspaceSkip:
+                    continue
+                except Exception:
+                    logger.warning("web push badge: could not verify a remote owner")
+    return targets
+
+
 def schedule_badge_reconciliation(
     user_key: str,
     context: AuthorizationContext | None,
 ) -> None:
     """Coalesce owner badge changes and reconcile them off the request path."""
+    _queue_badge_reconciliation(user_key, context, expand_owner=True)
 
+
+def _queue_badge_reconciliation(user_key: str, context: AuthorizationContext | None, *, expand_owner: bool) -> None:
     user_key = user_key.strip() if isinstance(user_key, str) else ""
     if not user_key:
         return
@@ -1413,11 +1478,13 @@ def schedule_badge_reconciliation(
             _BADGE_RECONCILIATIONS[user_key] = _PendingBadgeReconciliation(
                 revision=1,
                 context=context,
+                expand_owner=expand_owner,
             )
             start_worker = True
         else:
             pending.revision += 1
             pending.context = context
+            pending.expand_owner |= expand_owner
             pending.retry_attempts = 0
             pending.delay_seconds = BADGE_RECONCILIATION_DELAY_SECONDS
             pending.wakeup.set()
@@ -1455,6 +1522,15 @@ def _badge_reconciliation_worker(user_key: str) -> None:
             if pending.revision != revision:
                 continue
             context = pending.context
+            # Consume only the coalesced read. A retry or a sibling wake must not bounce back.
+            expand_owner = pending.expand_owner
+            pending.expand_owner = False
+        if expand_owner:
+            try:
+                for key, owner in _other_owner_badges(user_key).items():
+                    _queue_badge_reconciliation(key, owner, expand_owner=False)
+            except Exception:
+                logger.warning("web push badge: could not find other owner subscriptions")
         retry_after = None
         try:
             retry_after = _reconcile_badge_for_owner(user_key, context)
@@ -1714,10 +1790,15 @@ def record_on_screen(conn, session_id: str, owner: str, ids: Any) -> None:
     """A cross-process hint, never a read or a request to send."""
     if not isinstance(ids, list) or not 0 < len(ids) <= 20 or not all(isinstance(i, str) for i in ids):
         return
+    from storage.agent_session_rows import is_bot_session
+
     m, r = messages.c, runtime_records.c
     # Evaluate eligibility in the projection so only the supplied IDs drive the lookup.
     eligible = (m.session_id == session_id) & (m.platform == 'avibe') & or_(
-        *messages_service.unread_message_predicates(session_id))
+        *messages_service.unread_message_predicates(
+            session_id, only_session_is_bot=is_bot_session(conn, session_id)
+        )
+    )
     rows = conn.execute(select(m.id, eligible, func.json_extract(m.content_json, '$.revision')).where(m.id.in_(ids)))
     keys = [_screen_key(session_id, mid, who, revision) for mid, unread, revision in rows if unread for who in (owner, None)]
     if not keys:
@@ -1755,6 +1836,14 @@ def _on_screen(conn, session_id, message_id, owners, cutoff):
     except Exception:
         logger.warning('web push: screen hints unavailable')
         return set()
+
+
+def push_first_letter(text, letter, pending) -> None:
+    """The first letter of somebody nobody here knows, to the owner alone. It is no message in any chat. ``letter``: a tap opens it; None: the page
+    where they all lie. ``pending``: he has not seen it meanwhile."""
+    url = "/contacts?" + urllib.parse.urlencode({"view": "mail", "tab": "strangers", **({"open": letter, "from": "inbox"} if letter else {})})  # Back leads to the row's place.
+    payload = dict(title="Avibe", body=text, tag=f"letter:{letter or 'first'}", url=url, session_id=WORKSPACE_NOTICE_SESSION_ID)
+    threading.Thread(target=_send_to_enabled_subscriptions, args=(payload, pending), daemon=True).start()
 
 
 def push_folder_alert(text, pending):
@@ -1804,62 +1893,70 @@ def _record_workspace_skip(attempt, reason):
 
 
 def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None, time_unread=0):
+    disposition = _try_inbox_push(payload, attempt, deferred, cutoff, folder_pending, time_unread)
+    # The disposition ring uses the same pool. Unwind all selection and delivery
+    # contexts first. Deferred or quiet no-ops deliberately leave no entry.
+    if disposition is not None:
+        _finish_delivery_attempt(attempt, disposition)
+
+
+def _try_inbox_push(payload, attempt, deferred, cutoff, folder_pending, time_unread) -> str | None:
     from config.json_time import utc_now_iso_z
     from core.web_push import is_native_relay_subscription, send_web_push, takes_quiet_words
     from storage.models import web_push_subscriptions
     from storage.db import sqlite_engine_scope
 
-    def outstanding(conn):
+    message_id = payload.get("message_id")
+
+    def outstanding() -> bool:
+        # First-letter notifications check the Inbox on their own connection.
         if folder_pending is not None:
             return folder_pending()
-        return _unread_again.get(str(payload.get("message_id")), 0) == time_unread and _message_still_unread(conn, payload.get("message_id"))
+        with engine.connect() as conn:
+            return _unread_again.get(str(message_id), 0) == time_unread and _message_still_unread(conn, message_id)
 
     with sqlite_engine_scope() as engine:
-        with engine.connect() as conn:
-            if folder_pending is not None:
-                session_id = WORKSPACE_NOTICE_SESSION_ID
-                owner_metadata = dict(folder_alert=True)
-            else:
-                session_id, owner_metadata = _web_push_owner_metadata_for_message(conn, payload.get("message_id"))
-            if cutoff is None and session_id != payload.get('session_id'):
-                return
-            workspace = session_id == WORKSPACE_NOTICE_SESSION_ID
-            if workspace:
-                attempt["session_id"] = session_id
-                if not outstanding(conn):
-                    _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_SUPPRESSED_READ)
-                    return
+        if folder_pending is not None:
+            session_id = WORKSPACE_NOTICE_SESSION_ID
+            owner_metadata = dict(folder_alert=True)
+        else:
+            with engine.connect() as conn:
+                session_id, owner_metadata = _web_push_owner_metadata_for_message(conn, message_id)
+        if cutoff is None and session_id != payload.get('session_id'):
+            return None
+        workspace = session_id == WORKSPACE_NOTICE_SESSION_ID
         if workspace:
+            attempt["session_id"] = session_id
+            if not outstanding():
+                return WEB_PUSH_DISPOSITION_SUPPRESSED_READ
             route = owner_metadata
             principal = _workspace_principal(route)
             # One issuer answer per notice, not a grant that can be reused
             # indefinitely as earlier endpoints stall. Local has no issuer.
             issuer_deadline = time.monotonic() + 15.0 if principal[1] != "local" else None
-        with engine.connect() as conn:
-            if workspace:
+            with engine.connect() as conn:
                 owner_metadata = _workspace_owner_metadata(conn, principal)
 
-            def _finish_suppressed_read() -> None:
-                # Attribute the suppression to the resolved owners so the
-                # scoped status surface can still explain this outcome.
-                logger.debug("web push: skip notification for message already read or missing")
-                for user_key in deferred if cutoff is None else _metadata_user_keys(owner_metadata):
-                    attempt["owners"][user_key] = {
-                        "policy": "local" if user_key == "local" else "unknown",
-                        "disposition": WEB_PUSH_DISPOSITION_SUPPRESSED_READ,
-                        "reason": "message was read or missing before the delivery delay elapsed",
-                    }
-                _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_SUPPRESSED_READ)
+        def _suppressed_read() -> str:
+            # Attribute the suppression to the resolved owners so the
+            # scoped status surface can still explain this outcome.
+            logger.debug("web push: skip notification for message already read or missing")
+            for user_key in deferred if cutoff is None else _metadata_user_keys(owner_metadata):
+                attempt["owners"][user_key] = {
+                    "policy": "local" if user_key == "local" else "unknown",
+                    "disposition": WEB_PUSH_DISPOSITION_SUPPRESSED_READ,
+                    "reason": "message was read or missing before the delivery delay elapsed",
+                }
+            return WEB_PUSH_DISPOSITION_SUPPRESSED_READ
 
-            if not outstanding(conn):
-                _finish_suppressed_read()
-                return
-            decisions = _resolve_owner_authorization_decisions(owner_metadata)
-            if not outstanding(conn):
-                # The authorization resolution may block for a bounded sync
-                # retry; a message opened meanwhile must not still notify.
-                _finish_suppressed_read()
-                return
+        if not outstanding():
+            return _suppressed_read()
+        # Authorization can write binding state and wait for a bounded sync.
+        # A message opened meanwhile must not still notify.
+        decisions = _resolve_owner_authorization_decisions(owner_metadata)
+        if not outstanding():
+            return _suppressed_read()
+        with engine.connect() as conn:
             user_keys = _metadata_user_keys(owner_metadata)
             for user_key in user_keys:
                 decision = decisions.get(user_key)
@@ -1984,7 +2081,7 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None,
                 owners = attempt['owners']
                 keep = owners.keys() - deferred if cutoff is not None else owners.keys() & deferred
                 if not keep:
-                    return
+                    return None
                 attempt['owners'] = {key: owners[key] for key in keep}
                 authorized_keys = [key for key in authorized_keys if key in keep]
             if not authorized_keys:
@@ -1996,13 +2093,12 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None,
                     ),
                     WEB_PUSH_DISPOSITION_NO_OWNER,
                 )
-                _finish_delivery_attempt(attempt, disposition)
                 logger.info(
                     "web push: notification for message %s skipped: %s",
                     payload.get("message_id"),
                     disposition,
                 )
-                return
+                return disposition
             deliveries = []
             linked_devices = {}
             seen_endpoints: set[str] = set()
@@ -2029,17 +2125,15 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None,
                     deliveries.append((subscription, user_key))
         if not deliveries:
             if quiet:
-                return  # The one that rang stands in the record.
+                return None  # The one that rang stands in the record.
             _mark_owners_without_delivery(attempt, [])
             if workspace and attempt.get("reason"):
-                _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED)
-                return
-            _finish_delivery_attempt(attempt, WEB_PUSH_DISPOSITION_NO_SUBSCRIPTION)
+                return WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED
             logger.info(
                 "web push: notification for message %s skipped: no enabled subscription",
                 payload.get("message_id"),
             )
-            return
+            return WEB_PUSH_DISPOSITION_NO_SUBSCRIPTION
         sent_count = 0
         failed_count = 0
         suppressed_read_count = 0
@@ -2051,13 +2145,13 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None,
                 if not workspace:
                     delivery.enter_context(_owner_delivery_lock(delivery_owner))
                 preferences = get_notification_preferences(delivery_owner)
+                if not outstanding():
+                    suppressed_read_count += 1
+                    owner_suppressed_read_counts[delivery_owner] = (
+                        owner_suppressed_read_counts.get(delivery_owner, 0) + 1
+                    )
+                    continue
                 with engine.connect() as conn:
-                    if not outstanding(conn):
-                        suppressed_read_count += 1
-                        owner_suppressed_read_counts[delivery_owner] = (
-                            owner_suppressed_read_counts.get(delivery_owner, 0) + 1
-                        )
-                        continue
                     badge_count = _badge_count_for_user_key(
                         conn,
                         user_key=delivery_owner,
@@ -2099,10 +2193,10 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None,
                     # waiters must leave a connection for the holder to finish.
                     # Keep issuer and workspace provider I/O outside this lock.
                     try:
-                        with _owner_delivery_lock(delivery_owner), engine.connect() as conn:
-                            _check_workspace_grant(conn, payload.get("message_id"), route, principal, owner_metadata,
+                        with _owner_delivery_lock(delivery_owner):
+                            _check_workspace_grant(engine, message_id, route, principal, owner_metadata,
                                                    subscription, linked_devices.get(subscription["endpoint"]))
-                            if not outstanding(conn):
+                            if not outstanding():
                                 suppressed_read_count += 1
                                 owner_suppressed_read_counts[delivery_owner] = suppressed_read_count
                                 continue
@@ -2189,7 +2283,7 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff, folder_pending=None,
             disposition = WEB_PUSH_DISPOSITION_AUTHORIZATION_REFRESH_REQUIRED
         else:
             disposition = WEB_PUSH_DISPOSITION_NO_SUBSCRIPTION
-        _finish_delivery_attempt(attempt, disposition)
+        return disposition
 
 
 def _mark_owners_without_delivery(attempt: dict[str, Any], delivered_owners: list[str]) -> None:

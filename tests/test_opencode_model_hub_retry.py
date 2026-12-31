@@ -307,7 +307,7 @@ async def test_restored_poll_hub_terminal_emits_recovery_ended(monkeypatch, lang
     server.list_messages.assert_awaited_once()
     agent.record_model_hub_native_failure.assert_awaited_once()
     calls = controller.emit_agent_message.await_args_list
-    assert [call.args[1] for call in calls] == ["notify", "notify", "result"]
-    assert calls[1].args[2] == t("modelHub.recovery.ended", language)
-    assert "APIError" not in calls[1].args[2]
+    assert [call.args[1] for call in calls] == ["notify", "result"]
+    assert calls[0].args[2] == t("modelHub.recovery.ended", language)
+    assert "APIError" not in calls[0].args[2]
     assert "APIError" in calls[-1].kwargs["terminal_error"]

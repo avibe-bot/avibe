@@ -8,12 +8,14 @@ import json
 import logging
 import os
 import secrets
+import stat
 import sys
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -22,12 +24,22 @@ from config.atomic_io import read_snapshot, write_atomic
 from config.credential_fields import BY_KEY, FIELDS, CredentialField, mask_secret_value, valid_generation
 from config.v2_config import (
     AntigravityConfig, V2Config, VibeCloudRemoteAccessConfig, config_file_lock, config_file_locked,
-    config_recovery_refusal, try_config_file_lock,
+    config_recovery_refusal, own_config_copies, try_config_file_lock,
 )
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
 logger = logging.getLogger(__name__)
-REMOTE_ACCESS_SEALING_ENABLED = False
+
+
+def _remote_access_moves_on(platform: str) -> bool:
+    # Windows waits: a damaged binding cannot be cleared there yet.
+    return platform != "win32"
+
+
+REMOTE_ACCESS_SEALING_ENABLED = _remote_access_moves_on(sys.platform)
+# A version older than this form starts on a moved binding and keeps it, but remote access stays closed there. So
+# whoever may still go back to one is moved later.
+REMOTE_ACCESS_MOVE_WAIT_SECONDS = 7 * 24 * 3600
 REMOTE_FIELDS = tuple(item for item in FIELDS if item.group == 'remote.vibe_cloud')
 ACTIVE_FIELDS = tuple(item for item in FIELDS if item.group != "remote.vibe_cloud")
 
@@ -64,6 +76,31 @@ def _error_code(exc: Exception) -> str:
     return 'avault_unavailable'
 
 
+def remote_key_home() -> Path:
+    """avault store of the Remote Access credentials: a key file of their own.
+
+    They never ask the Keychain or a TPM, so a locked or ended login session,
+    or a computer nobody has signed in to, cannot stop Remote Access.
+    """
+    return paths.get_remote_access_key_dir()
+
+
+def _drop_unusable_key() -> None:
+    """A key file cut short opens nothing, and avault neither uses nor replaces it."""
+    key = remote_key_home() / "machine.key"
+    try:
+        found = key.lstat()
+        if stat.S_ISREG(found.st_mode) and found.st_size != 32:
+            key.unlink()
+            logger.warning("Removed the damaged Remote Access key file: all its credentials are sealed anew")
+    except FileNotFoundError:
+        pass
+
+
+def _store_of(key: str) -> dict[str, Path]:
+    return {"home": remote_key_home()} if BY_KEY.get(key) in REMOTE_FIELDS else {}
+
+
 def _unseal(items: list[dict], *, bypass_agent: bool = False) -> list[dict]:
     from vibe import api
 
@@ -73,7 +110,8 @@ def _unseal(items: list[dict], *, bypass_agent: bool = False) -> list[dict]:
         raise RuntimeError('unseal under config lock')
     if not api.avault_supports_system_secrets():
         return [{"key": item["key"], "ok": False, "code": "avault_unavailable"} for item in items]
-    if not bypass_agent and os.name != 'nt':
+    # The resident agent holds this host's default key only.
+    if not bypass_agent and os.name != 'nt' and not any(_store_of(item["key"]) for item in items):
         manager = api._avault_agent_manager()
         try:
             manager.ensure_running()
@@ -90,7 +128,7 @@ def _unseal(items: list[dict], *, bypass_agent: bool = False) -> list[dict]:
     for item in items:
         key = item["key"]
         try:
-            value = api.avault_system_unseal(key, item["envelope"])
+            value = api.avault_system_unseal(key, item["envelope"], **_store_of(key))
             results.append({"key": key, "ok": True, "plaintext_bytes": value})
         except api.AvaultError as exc:
             results.append({"key": key, "ok": False, "code": _error_code(exc)})
@@ -102,8 +140,9 @@ def _verify(key: str, value: bytes) -> dict:
 
     if config_file_locked():
         raise RuntimeError('seal under config lock')
-    envelope = api.avault_system_seal(key, value)
-    if not hmac.compare_digest(value, api.avault_system_unseal(key, envelope)):
+    store = _store_of(key)
+    envelope = api.avault_system_seal(key, value, **store)
+    if not hmac.compare_digest(value, api.avault_system_unseal(key, envelope, **store)):
         raise ValueError("system credential verification failed")
     return envelope
 
@@ -117,12 +156,63 @@ def _section(doc: dict, item: CredentialField) -> dict:
     return node if isinstance(node, dict) else {}
 
 
+def _move_from() -> int | None:
+    """From when on a plaintext binding of this home may move; None while no valid note says it."""
+    try:
+        start = json.loads(read_snapshot(paths.get_remote_access_move_path(), encoding="utf-8"))["from"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return start if type(start) is int and start <= time.time() + REMOTE_ACCESS_MOVE_WAIT_SECONDS else None
+
+
+def _write_move_note(start: int, **more: bool) -> None:
+    write_atomic(paths.get_remote_access_move_path(), json.dumps({"from": start, **more}))
+
+
+def note_new_home() -> None:
+    """This version has just made the home's database: no earlier one has run here, so nobody goes back to one."""
+    from vibe.runtime import read_service_instance_lock_record
+
+    try:
+        # A command may do it before any service has run: the installer with a pairing key does.
+        _write_move_note(0, **({} if read_service_instance_lock_record() else {"before_first_start": True}))
+    except OSError:
+        logger.info("The note of a new home was not written; its remote access moves after the usual wait")
+
+
+def begin_move_wait_anew() -> None:
+    """The version that ran last cannot open the moved form, and somebody who went back to it may do it again.
+
+    A home that a command of this version has made, and in which no service has run yet, looks the same and does not wait.
+    """
+    note = paths.get_remote_access_move_path()
+    try:
+        made_here = json.loads(read_snapshot(note, encoding="utf-8")).get("before_first_start") is True
+    except (OSError, ValueError, AttributeError, RecursionError):
+        made_here = False
+    try:
+        if made_here:
+            _write_move_note(0)
+        else:
+            note.unlink(missing_ok=True)
+    except OSError:  # Never in the way of a start. A folder that refuses this refuses the move as well.
+        logger.warning("The date of the remote access move could not be taken back", exc_info=True)
+
+
+def _move_is_due() -> bool:
+    start = _move_from()
+    return start is not None and start <= time.time()
+
+
 class SystemSecretStore:
     def __init__(self, config_path: Path | None = None, *, allow_remote_access_sealing: bool | None = None):
         self.config_path = config_path or paths.get_config_path()
         self.root = paths.get_state_dir() / "vault" / "system"
-        self.allow_remote_access_sealing = (REMOTE_ACCESS_SEALING_ENABLED if allow_remote_access_sealing is None
-                                            else allow_remote_access_sealing)
+        self._allowed = allow_remote_access_sealing
+
+    @cached_property
+    def allow_remote_access_sealing(self) -> bool:
+        return REMOTE_ACCESS_SEALING_ENABLED and _move_is_due() if self._allowed is None else self._allowed
 
     def path(self, key: str, generation: str) -> Path:
         item = BY_KEY[key]
@@ -134,6 +224,8 @@ class SystemSecretStore:
         """No lock and no published envelope until every replacement verifies."""
         from config.platform_registry import get_platform_descriptor
 
+        if all(updates.get(item.key) for item in REMOTE_FIELDS) and self.allow_remote_access_sealing:
+            _drop_unusable_key()
         result = {}
         for key, value in updates.items():
             item = BY_KEY[key]
@@ -152,12 +244,14 @@ class SystemSecretStore:
 
     def prepare_live(self, updates: Mapping[str, str | None]) -> dict[str, Prepared | None]:
         """Only new explicit edits are eligible; never migrate a settings snapshot."""
-        replacements = {
-            key: value for key, value in updates.items() if value and (
-                BY_KEY[key].group != 'remote.vibe_cloud' or self.allow_remote_access_sealing and not headless_marker_active()
-            )
-        }
+        from vibe import api
+
+        remote = {item.key for item in REMOTE_FIELDS}
         prepared = {key: None for key, value in updates.items() if value is None or value == ""}
+        own = {key: value for key, value in updates.items() if value and key in remote}
+        if own and self.allow_remote_access_sealing and api.avault_supports_system_secrets():
+            prepared.update(self.prepare(own))
+        replacements = {key: value for key, value in updates.items() if value and key not in remote}
         if replacements and live_sealing_enabled():
             # Verify access before replacing any credential, and fail closed if
             # this compatible installation can't access its custody backing.
@@ -221,31 +315,40 @@ class SystemSecretStore:
                 setattr(target, item.field + "_masked", update.masked if update else None)
             yield
         except BaseException:
-            for path in published:
-                path.unlink(missing_ok=True)
+            # The settings file is the commit point. An interruption after it was
+            # replaced must not take back what it names; unsure, garbage
+            # collection decides later.
+            if published and not self._names_any(prepared):
+                for path in published:
+                    path.unlink(missing_ok=True)
             raise
         for path in deleted:
             path.unlink(missing_ok=True)
 
+    def _names_any(self, prepared: Mapping[str, Prepared | None]) -> bool:
+        """Whether the settings file on disk names one of these generations, or cannot say."""
+        try:
+            live = json.loads(read_snapshot(self.config_path))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, RecursionError):
+            return True
+        return any(update and _section(live, BY_KEY[key]).get(BY_KEY[key].field + "_generation") == update.generation
+                   for key, update in prepared.items())
+
     def put_and_commit(
         self, updates: Mapping[str, str | None], *, expected_plaintext: Mapping[str, str] | None = None
     ) -> set[str]:
+        if expected_plaintext is not None and any(item.key in updates for item in REMOTE_FIELDS):
+            raise ValueError('Remote Access migration requires the complete binding')
         prepared = self.prepare(updates)
-        migrating_remote = bool(expected_plaintext and any(item.key in prepared for item in REMOTE_FIELDS))
-        if migrating_remote:
-            from vibe import binding_admission, remote_access
         with config_file_lock(self.config_path):
             config = V2Config.load(self.config_path, recover=expected_plaintext is None)
-            if migrating_remote and (remote_access._pending_pairing_path().exists() or binding_admission.reset_in_progress()
-                                     or headless_marker_active()):
-                return set()
             for key, expected in (expected_plaintext or {}).items():
                 item = BY_KEY[key]
                 owner = item.owner(config)
                 if getattr(owner, item.field, None) != expected or getattr(owner, item.field + "_ref", None):
                     prepared.pop(key, None)
-            if migrating_remote and not all(item.key in prepared and item.key in expected_plaintext for item in REMOTE_FIELDS):
-                return set()
             if prepared:
                 gemini = "sys.agent.antigravity.default.api_key"
                 binding = None
@@ -380,7 +483,10 @@ class SystemSecretStore:
             # A partially unreadable config can have its own recoverable refs.
             # Validate under the writer lock without making recovery backups,
             # then index the raw bytes (not normalized/defaulted sections).
-            V2Config.load(self.config_path, recover=False)
+            config = V2Config.load(self.config_path, recover=False)
+            if config.has_saved_binding:
+                return 0  # The file does not name what is in force.
+            config.refresh_saved_binding(self.config_path)
             live = json.loads(read_snapshot(self.config_path))
             if not isinstance(live, dict):
                 raise ValueError("invalid live config for garbage collection")
@@ -457,9 +563,30 @@ def _remote_key(cloud, config_path=None):
     return os.getpid(), Path(path).absolute(), refs
 
 
+_SESSION_KEY = 'sys.remote.vibe_cloud.default.session_secret'
+_SIGNING = 'session_signing'
+
+
+def _split_session_keys(values: dict) -> None:
+    """A session credential is one secret, or a document with a signing key of its own.
+
+    The document keeps the first secret as the name this pairing's devices are
+    filed under. What this version cannot read is never called damage: that
+    would offer to bind the computer again.
+    """
+    if not (value := values.get(_SESSION_KEY, '')).startswith('{'):
+        return
+    doc = json.loads(value)
+    signing, filing, until = doc['signing_key'], doc['filing_key'], doc['filing_key_verifies_until']
+    if (type(doc['v']) is not int or doc['v'] != 1 or type(until) is not int
+            or not all(isinstance(secret, str) and secret.strip() for secret in (signing, filing))):
+        raise ValueError('unsupported session credential')
+    values[_SESSION_KEY] = filing
+    values[_SIGNING] = signing, until
+
+
 def _open_remote(cloud, key, *, bypass_agent=False):
     from types import SimpleNamespace
-    from vibe import avault_authorization
 
     config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=cloud))
     result = SystemSecretStore(key[1]).resolve(config, fields=REMOTE_FIELDS, bypass_agent=bypass_agent)
@@ -470,12 +597,14 @@ def _open_remote(cloud, key, *, bypass_agent=False):
             result.errors[item.key] = 'corrupt_envelope'
         elif not result.values.get(item.key, '').strip():
             result.errors.setdefault(item.key, 'corrupt_envelope' if item.key in result.values else 'avault_unavailable')
+    try:
+        _split_session_keys(result.values)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        result.errors.setdefault(_SESSION_KEY, 'unsupported_credential')
     if not result.errors:
         return result.values, RemoteAccessCredentialStatus()
     reason = max(result.errors.values(), key=lambda r: CREDENTIAL_PRIORITY.index(_state(r)))
     state = _state(reason)
-    if state == 'needs_mac_approval' and not bypass_agent:
-        avault_authorization.record_authorization_required()
     with _metadata:
         old = _incidents.get(key)
     since = old.since if old and old.state == state else datetime.now(timezone.utc).isoformat()
@@ -540,6 +669,7 @@ def resolve_remote_access(config, *, fresh=False, bypass_agent=False) -> tuple[V
                 setattr(runtime, item.field, values.get(item.key, ''))
                 setattr(runtime, item.field + '_ref', None)
                 setattr(runtime, item.field + '_generation', None)
+        runtime._session_signing = values.get(_SIGNING)
     return runtime, status
 
 
@@ -660,8 +790,7 @@ def remote_health(controller: dict) -> dict:
     worst = max(states, key=CREDENTIAL_PRIORITY.index)
     since = min((s for state, s in zip(states, (controller.get('remote_access_since'), observed.since))
                  if state == worst and s), default=None)
-    storage = ('sealed' if cloud.has_sealed_credentials() else
-               'plain_headless' if REMOTE_ACCESS_SEALING_ENABLED and cloud.has_any_credential() and headless_marker_active() else 'plain')
+    storage = 'sealed' if cloud.has_sealed_credentials() else 'plain'
     controller_state = _legacy_state(controller.get('state', 'ok'), for_platform=bool(controller.get('affected_platforms')))
     overall = max(controller_state, _legacy_state(worst), key=CREDENTIAL_PRIORITY.index)
     platform_state = controller.get('platform_state', controller.get('state', 'ok') if controller.get('affected_platforms') else 'ok')
@@ -698,49 +827,6 @@ def wake_after_authorization() -> None:
         logger.info('Remote credential refresh deferred')
 
 
-def _headless_path():
-    return paths.get_state_dir() / 'remote-headless.json'
-
-
-def headless_marker_active() -> bool:
-    return sys.platform == 'darwin' and _headless_path().exists()
-
-
-def record_remote_startup(*, serving: bool) -> None:
-    if sys.platform != 'darwin':
-        return
-    from vibe import api
-    from vibe.macos_session_diagnostics import read_console_user
-
-    user, error = read_console_user()
-    if error:
-        return  # Inconclusive observation; do not discard a run of GUI starts.
-    headless = user in (None, 'root', 'loginwindow', '_mbsetupuser')
-    path = _headless_path()
-    if not path.exists() and not (headless and serving):
-        return
-    gui = not headless and not error and api.macos_login_session_state() == 'healthy'
-    now = time.time()
-    try:
-        with config_file_lock():
-            if not path.exists() and not (headless and serving):
-                return
-            try:
-                since = json.loads(read_snapshot(path)).get('gui_since') if gui else None
-            except (OSError, ValueError, AttributeError):
-                since = None
-            if gui:
-                if type(since) not in (int, float) or since > now:
-                    since = now
-                if now - since >= 30 * 86400:
-                    path.unlink(missing_ok=True)
-                    return
-            path.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(path, json.dumps({'last_start': now, 'gui_since': since}))
-    except OSError:
-        logger.warning('Could not update remote startup history')
-
-
 def resolve_config_secrets(config: V2Config) -> Resolution:
     return SystemSecretStore().resolve(config)
 
@@ -757,7 +843,7 @@ def _resolved_runtime(config: V2Config, selected) -> tuple[V2Config, dict[str, s
         "Resolved %d runtime credentials in %.1f ms; failures: %s",
         len(resolved.values),
         resolved.elapsed_ms,
-        resolved.errors,
+        len(resolved.errors),
     )
     runtime = copy.deepcopy(config)
     runtime._runtime_only = True
@@ -860,7 +946,7 @@ def live_sealing_enabled() -> bool:
     return _automatic_sealing_allowed() and api.avault_supports_system_secrets()
 
 
-def _migration_preflight() -> bool:
+def _custody_installed() -> bool:
     from vibe import api
 
     if not api.avault_supports_system_secrets():
@@ -871,8 +957,107 @@ def _migration_preflight() -> bool:
         api.ensure_avault_installed(force=True)
         if not api.avault_supports_system_secrets():
             return False
+    return True
+
+
+def _migration_preflight() -> bool:
+    if not _custody_installed():
+        return False
     _verify("sys.internal.preflight.default.probe", secrets.token_bytes(32))
     return True
+
+
+def _session_document(cloud: VibeCloudRemoteAccessConfig) -> str:
+    """Copies of a settings file hold ``session_secret``, so another key signs from here on.
+
+    A device that has not come back yet stays signed in for as long as an unused
+    sign-in lasts anyway; its next ordinary renewal is signed with the new key.
+    """
+    from vibe.remote_access import PERSONAL_SESSION_TTL_SECONDS
+
+    signing, until = cloud._session_signing or (
+        secrets.token_urlsafe(32), int(time.time()) + PERSONAL_SESSION_TTL_SECONDS)
+    return json.dumps({"v": 1, "signing_key": signing, "filing_key": cloud.session_secret,
+                       "filing_key_verifies_until": until})
+
+
+def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig, cancel_event) -> None:
+    from vibe import binding_admission, remote_access
+    from vibe.runtime import service_credential_migration_ready
+
+    def blocked():
+        return (os.path.lexists(remote_access._pending_pairing_path())
+                or binding_admission.reset_in_progress() or (cancel_event and cancel_event.is_set())
+                or not service_credential_migration_ready())
+
+    # Don't contact custody for a binding that is already changing. Drop
+    # admission over IPC and take it again for the actual publication.
+    with binding_admission.admitted('credential_migration'):
+        if blocked():
+            return
+    if not _custody_installed() or blocked():
+        return
+    # Release N can rotate just the session back to plaintext. Reverify the
+    # other generations directly; never replace a missing or locked reference.
+    resolved = cloud
+    if cloud.has_sealed_credentials():
+        resolved, status = resolve_remote_access(cloud, bypass_agent=True)
+        if status.error:
+            return
+    prepared = store.prepare({**{item.key: getattr(resolved, item.field) for item in REMOTE_FIELDS},
+                              _SESSION_KEY: _session_document(resolved)})
+    if not all(prepared.get(item.key) for item in REMOTE_FIELDS):
+        return
+    # Recheck the full snapshot with exclusive binding admission held.
+    with binding_admission.admitted('credential_migration'), config_file_lock(store.config_path):
+        config = V2Config.load(store.config_path, recover=False)
+        if config.remote_access.vibe_cloud != cloud or blocked():
+            return
+        with store.publishing(config, config, prepared):
+            config.save(store.config_path)
+
+
+_old_copies_blanked = False
+
+
+def _blank_old_copies(config: V2Config, path: Path) -> None:
+    """Take the moved values out of the older copies of ``config.json`` that Avibe itself wrote; the rest of a copy stays.
+
+    Only once a later start has opened them: on the day of the move a copy may still be the way back.
+    """
+    global _old_copies_blanked
+    from vibe.runtime import process_create_time
+
+    started, sealed = process_create_time(os.getpid()), config.remote_access.vibe_cloud
+    if _old_copies_blanked or not started or not sealed.has_sealed_credentials():
+        return
+    store = SystemSecretStore(path)
+    if any(store.path(item.key, getattr(sealed, item.field + "_generation")).stat().st_mtime >= started for item in REMOTE_FIELDS):
+        return  # Sealed by this very run of the service, whatever the age of the key.
+    cloud, status = resolve_remote_access(config, bypass_agent=True)
+    if status.error:
+        return
+    # From the opening quote on: a damaged file may end before the closing one.
+    values = [json.dumps(value, ensure_ascii=ascii)[:-1].encode()
+              for item in REMOTE_FIELDS if (value := getattr(cloud, item.field)) for ascii in (True, False)]
+    blanked = kept = 0
+    for copy_path in own_config_copies(path):
+        try:
+            info = copy_path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                continue
+            old = new = copy_path.read_bytes()  # As bytes: a copy of a damaged file is not JSON, and holds them all the same.
+            for value in values:
+                new = new.replace(value, b'"')
+            if new != old:
+                write_atomic(copy_path, new, mode=stat.S_IMODE(info.st_mode))
+                os.utime(copy_path, ns=(info.st_atime_ns, info.st_mtime_ns))
+                blanked += 1
+        except OSError:  # One that refuses keeps its own values only; the next start tries it again.
+            kept += 1
+    _old_copies_blanked = True
+    if blanked or kept:
+        logger.info("Remote access credentials blanked in older copies of the settings: %d, not possible in %d", blanked, kept)
 
 
 def maintain_config_credentials(cancel_event=None) -> bool:
@@ -883,30 +1068,37 @@ def maintain_config_credentials(cancel_event=None) -> bool:
         return False
     store = SystemSecretStore()
     try:
+        # Recovery normally secures a copy of the original config. A
+        # migrator must not make plaintext backups, even on a bad read.
+        config = V2Config.load(store.config_path, recover=False)
+        if config.has_saved_binding:  # An older copy was put back whose credentials had been blanked.
+            with config_file_lock(store.config_path):
+                config = V2Config.load(store.config_path, recover=False)
+                config.save(store.config_path)
+        cloud = config.remote_access.vibe_cloud
+        if REMOTE_ACCESS_SEALING_ENABLED:
+            start = _move_from()
+            if cloud.has_sealed_credentials():
+                if start != 0:  # It has moved: no clock set back makes it wait again.
+                    _write_move_note(0)
+            elif start is None:  # The first confirmed start of a version that moves.
+                _write_move_note(int(time.time()) + REMOTE_ACCESS_MOVE_WAIT_SECONDS)
+        if (store.allow_remote_access_sealing and any(getattr(cloud, item.field) for item in REMOTE_FIELDS)
+                and all(cloud.has_credential(item.field) for item in REMOTE_FIELDS)):
+            try:
+                _migrate_remote(store, cloud, cancel_event)
+            except Exception:
+                logger.info('plaintext_deferred reason=remote_group_not_committed')
         if _automatic_sealing_allowed():
-            # Recovery normally secures a copy of the original config. A
-            # migrator must not make plaintext backups, even on a bad read.
-            config = V2Config.load(store.config_path, recover=False)
             plaintext = {
                 item.key: value for item in ACTIVE_FIELDS
                 if (value := getattr(item.owner(config), item.field, None))
                 and not getattr(item.owner(config), item.field + "_ref", None)
             }
-            remote_ready = (store.allow_remote_access_sealing and not headless_marker_active()
-                            and all(getattr(item.owner(config), item.field, None) for item in REMOTE_FIELDS))
-            if plaintext or remote_ready:
+            if plaintext:
                 if not _migration_preflight():
                     logger.info("plaintext_deferred reason=dependency_unavailable")
                 else:
-                    if remote_ready:
-                        from vibe import binding_admission, remote_access
-                        remote = {item.key: getattr(item.owner(config), item.field) for item in REMOTE_FIELDS}
-                        if (not remote_access._pending_pairing_path().exists() and not binding_admission.reset_in_progress()
-                                and service_credential_migration_ready() and not (cancel_event and cancel_event.is_set())):
-                            try:
-                                store.put_and_commit(remote, expected_plaintext=remote)
-                            except Exception:
-                                logger.info('plaintext_deferred reason=remote_group_not_committed')
                     for key, value in plaintext.items():
                         if (cancel_event and cancel_event.is_set()) or not service_credential_migration_ready():
                             return False
@@ -932,4 +1124,8 @@ def maintain_config_credentials(cancel_event=None) -> bool:
             store.gc_unreferenced_envelopes(grace_seconds=600)
         except Exception:
             logger.info("System credential cleanup deferred")
+        try:
+            _blank_old_copies(V2Config.load(store.config_path, recover=False), store.config_path)
+        except Exception:
+            logger.info("Older copies of the settings keep their remote access credentials for now")
     return True

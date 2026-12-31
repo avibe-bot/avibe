@@ -278,6 +278,11 @@ async def test_return_dispatch_busy_and_stale(engine, session, transcript, manag
     async def back():
         return await service._return_to_point(manager, session, pid, save_present=True)
 
+    from storage import seen_messages
+
+    with engine.begin() as conn:
+        # The eyes of a message that a crash left open: nobody is at it any more.
+        seen_messages._hold(conn, session, session, {"message_id": "msg_left", "at": "2026-12-30T06:00:00.000000Z", "read": True}, "2026-12-30T06:00:00.000000Z")
     owner = manager.in_flight[session] = object()
     assert (await service.handle(manager, data))["code"] == "busy"
     with pytest.raises(PointError, match="busy"):
@@ -300,6 +305,11 @@ async def test_return_dispatch_busy_and_stale(engine, session, transcript, manag
             await back()
     assert not manager._resetting_conversations and not manager._point_writers
     assert not (await transcript.load(session))
+    with engine.connect() as conn:
+        assert not seen_messages._held(conn, session).get("over")
+    await back()
+    with engine.connect() as conn:
+        assert seen_messages._held(conn, session)["over"]
     await _turn(engine, transcript, session, "one")
     await transcript.append_response(session, assistant("", calls=(ToolCallBlock("id", "read"),)), final=False)
     with pytest.raises(PointError, match="busy"):
@@ -553,7 +563,7 @@ async def test_permanent_bot_next_request_after_return(engine, session, tmp_path
     with engine.begin() as conn:
         _insert_session(conn, sid, _SCOPES["avibe"])
         store.set_enabled(conn, True)
-    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(s))] for s in ("kept", "lost", "new")], session_id=sid)
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(s))] for s in ("kept", "", "lost", "", "new", "")], session_id=sid)
     controller = _Controller()
     controller.agent_service.agents["vibey"] = harness.agent
     turns = SessionTurnManager(controller, build_context=_context)
@@ -569,7 +579,7 @@ async def test_permanent_bot_next_request_after_return(engine, session, tmp_path
     await send("second turn")
     await service._return_to_point(turns, sid, pid, save_present=True)
     await send(AgentInputMetadata(harness_source=source).render("after return", harness.controller.config))
-    first, _, new = harness.provider.requests
+    first, _, _, _, new, *_ = harness.provider.requests  # Each answer nobody was told is asked for once more.
     assert new.system == first.system
     body = _wire_bytes(new)
     assert b"first turn" in body and source.encode() in body and b"after return" in body

@@ -1941,6 +1941,35 @@ mod windows_probe {
             }),
         );
 
+        // Use a fresh InPrivate view and make the instance its first navigation.
+        // The creation-time PAC and the already registered challenge must work
+        // before any page or previous auth cache has primed this environment.
+        let first = Proxy::start(format!("{ROUTED}:443"), None);
+        let first_listener = SocketAddrV4::new(Ipv4Addr::LOCALHOST, first.port);
+        let first_folder = std::env::temp_dir().join(format!("avibe-direct-first-view-{}", std::process::id()));
+        let first_args = route_argument(ROUTED, first_listener, true).expect("first-visit route");
+        let first_connected = match new_webview(&first_folder, first_args, true) {
+            Ok((controller, view)) => {
+                let installed = answer_listener_challenge(&view, first_listener, USERNAME, PASSWORD).is_ok();
+                let navigated = installed && navigate(&view, &format!("https://{ROUTED}/first-workbench"));
+                let connected = navigated && pump_until(WAIT, || first.asked().contains(&right));
+                // SAFETY: A single-threaded apartment; done with this WebView.
+                let _ = unsafe { controller.Close() };
+                connected
+            }
+            Err(_) => false,
+        };
+        let _ = std::fs::remove_dir_all(&first_folder);
+        report.case(
+            "windows_first_navigation_uses_the_installed_proxy_challenge",
+            first_connected
+                && first
+                    .asked()
+                    .iter()
+                    .all(|ask| ask.target == right.target && ask.credential != "wrong"),
+            json!({ "first_connect_authenticated": first_connected }),
+        );
+
         // The windows of one instance, as the app makes them: each an
         // InPrivate WebView on a user-data folder of its own, routed to one
         // listener. Each answers the listener's challenge with a credential

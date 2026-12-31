@@ -124,6 +124,12 @@ function installSources(frames: boolean) {
   };
 }
 
+/** How the frame's stream handshake says the page came in, if it says so. */
+function requestVia(): string | null {
+  const via = (stream.find(({ event, raw }) => raw && event === 'connected')?.data as { via?: unknown } | undefined)?.via;
+  return via === 'direct' || via === 'other' ? via : null;
+}
+
 export function installDesignNetwork() {
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     inflight += 1;
@@ -141,7 +147,10 @@ export function installDesignNetwork() {
       // Settled for the frame's quiet check at once: the page is waiting, not the shot.
       if (body === UNANSWERED) return new Promise<Response>(() => {});
       if (body instanceof Response) return body.clone();
-      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      // The page's requests reach the instance the way its stream does: the instance says so on its
+      // answers (`X-Avibe-Via`), as on the stream's own handshake (`src/lib/liveStreamVia.ts`).
+      const via = requestVia();
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json', ...(via ? { 'X-Avibe-Via': via } : {}) } });
     } finally {
       // Let the caller's continuation run before the request counts as settled.
       setTimeout(() => {

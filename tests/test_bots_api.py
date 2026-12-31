@@ -37,6 +37,7 @@ def test_readers_see_the_roster_and_managers_change_it():
     for method, path in (
         ("POST", "/api/bots"),
         ("POST", "/api/bots/set"),
+        ("POST", "/api/bots/from-chat"),
         ("POST", "/api/bots/handle-suggestion"),
         ("PATCH", "/api/bots/cso"),
         ("GET", "/api/bots/cso/remove-preview"),
@@ -47,11 +48,9 @@ def test_readers_see_the_roster_and_managers_change_it():
 
 
 def test_chat_and_agent_writes_share_settings_and_notify_both_readers(client, monkeypatch):
-    from core import inbox_events
     from vibe import internal_client
     from vibe.sse_broker import broker
 
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
     monkeypatch.setattr(internal_client, "publish_event_sync", lambda *a, **kw: None)
     client.get("/api/bots")
     created = client.post("/api/bots", json={"display_name": "Other", "model": "other"}, headers=csrf_headers(client))
@@ -96,12 +95,10 @@ def test_chat_and_agent_writes_share_settings_and_notify_both_readers(client, mo
 
 
 def test_bot_before_chat_keeps_model_and_can_save_only_agent_settings(client, monkeypatch):
-    from core import inbox_events
     from core.vibe_agents import VibeAgentStore
     from vibe import internal_client
     from vibe.sse_broker import broker
 
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
     monkeypatch.setattr(internal_client, "publish_event_sync", lambda *a, **kw: None)
     store = VibeAgentStore()
     try:
@@ -227,9 +224,10 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
         "role": "The user's main Bot and first point of contact.",
         "agent_name": "main",
         "hide_details": True,
+        "voice": "longanlingxin_v3.1",
         "created_at": main["created_at"],
         "last_user_message_at": None,
-        "line": None, "line_set_at": None, "last_turn_failed": False, "last_turn_error": None,
+        "line": None, "line_set_at": None, "matters": [], "last_turn_failed": False, "last_turn_error": None,
         "rooms": {"groups": 0, "direct": 0},
     }
     assert main == expected_main
@@ -264,6 +262,15 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
     }
     invalid = client.patch("/api/bots/cso", json={"hide_details": "no"}, headers=csrf_headers(client))
     assert (invalid.status_code, invalid.get_json()["error"]["code"]) == (400, "bot_hide_details_invalid")
+
+    spoken = client.patch("/api/bots/cso", json={"voice": "xunanchuan_v3.1"}, headers=csrf_headers(client))
+    assert spoken.get_json()["bot"]["voice"] == "xunanchuan_v3.1"
+    assert {row["handle"]: row["voice"] for row in client.get("/api/bots").get_json()["bots"]} == {
+        "main": "longanlingxin_v3.1",
+        "cso": "xunanchuan_v3.1",
+    }
+    unknown = client.patch("/api/bots/cso", json={"voice": "nobody"}, headers=csrf_headers(client))
+    assert (unknown.status_code, unknown.get_json()["error"]["code"]) == (400, "bot_voice_invalid")
 
     retired = client.patch("/api/bots/cso", json={"reply_while_working": True}, headers=csrf_headers(client))
     assert (retired.status_code, retired.get_json()["error"]["code"]) == (400, "bot_update_invalid")

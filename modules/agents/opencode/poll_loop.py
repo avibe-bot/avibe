@@ -13,18 +13,19 @@ from core.backend_failure import emit_backend_failure
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.handlers.model_hub.retry import RECOVERY_EXHAUSTED_CODE
 from core.message_context import build_context_session_key
-from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
+from core.agent_output import Narration, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.reply_enhancer import process_reply
 from storage import turn_speech
 from storage.db import get_cached_sqlite_engine
 from modules.agents.base import AgentRequest
-from modules.agents.model_hub import ModelSupplyRefusal, bind_persisted_launch, launch_for_context
+from modules.agents.model_hub import ModelSupplyRefusal, bind_persisted_launch, gateway_left_behind, launch_for_context
 from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
 from .message_processor import is_empty_terminal_opencode_message
+from .restart_resume import agent_session_id, checkpoint as project_resume_checkpoint, logical_turn_id
 from .server import OpenCodeGeneration, list_session_messages
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,12 @@ def _model_hub_supply_refusal(context: MessageContext, error: object) -> ModelSu
     if detail.get("code") != "mapping_target_unavailable" or not isinstance(message, str) or not message:
         return None
     return ModelSupplyRefusal(message, fixed_in_models=True)
+
+
+def _was_never_answered(error: object) -> bool:
+    """A model request that got no answer at all: OpenCode names no HTTP status for it."""
+    data = error.get("data") if isinstance(error, dict) and error.get("name") == "APIError" else None
+    return isinstance(data, dict) and data.get("statusCode") is None
 
 
 def _message_info(message: Dict[str, Any]) -> Dict[str, Any]:
@@ -201,8 +208,12 @@ def restored_platform_from_poll_info(poll_info) -> str:
 
 
 def _speaks(turn_id: str) -> bool:
+    return _began_with(turn_id, "speaks_by_send")
+
+
+def _began_with(turn_id: str, fact: str) -> bool:
     try:
-        return turn_speech.read(get_cached_sqlite_engine(), turn_id, "speaks_by_send")
+        return turn_speech.read(get_cached_sqlite_engine(), turn_id, fact)
     except Exception:
         # Without the record its texts are shown, as they always were: twice is better than not at all.
         logger.warning("The way of Turn=%s could not be read", turn_id, exc_info=True)
@@ -230,6 +241,8 @@ def _attach_restored_session_identity(
         if _speaks(logical_turn_id):
             # The Turn goes on as it began, whatever the switch says by now: its texts are steps, and its shell speaks.
             platform_specific["speaks_by_send"] = True
+            if _began_with(logical_turn_id, "slip"):
+                platform_specific["slip"] = True
             platform_specific.setdefault("vibe_agent_backend", "opencode")
 
 
@@ -335,6 +348,7 @@ def restored_request_from_poll_info(agent, poll_info) -> AgentRequest:
 class OpenCodePollLoop:
     def __init__(self, agent):
         self._agent = agent
+        self._resuming: set[asyncio.Task] = set()
 
     def _t(self, key: str, **kwargs) -> str:
         controller = getattr(self._agent, "controller", None)
@@ -415,6 +429,72 @@ class OpenCodePollLoop:
             ),
             request=request,
         )
+
+    async def _waits_for_its_model(
+        self, server: OpenCodeGeneration, session_id: str, directory: str, messages: list[Dict[str, Any]],
+    ) -> bool:
+        """Whether the last model request failed and OpenCode waits to repeat it, so that no command of the Turn runs.
+
+        A subagent asks in a session of its own while its parent's tool call goes on; it counts once nothing else runs.
+        """
+        running = [
+            part for message in messages for part in message.get("parts") or []
+            if part.get("type") == "tool" and (part.get("state") or {}).get("status") in {"pending", "running"}
+        ]
+        children = [((part.get("state") or {}).get("metadata") or {}).get("sessionId") for part in running]
+        try:
+            for waiting in children or [session_id]:
+                status = await server.get_session_status(waiting, directory) if waiting else None
+                if not isinstance(status, dict) or status.get("type") != "retry":
+                    return False
+        except Exception as err:
+            logger.debug("OpenCode session status unavailable for %s: %s", session_id, err)
+            return False
+        return True
+
+    async def _settle_lost_gateway(
+        self, request: AgentRequest, server: OpenCodeGeneration, session_id: str, working_path: str, poll_info: Any,
+    ) -> None:
+        logger.warning("OpenCode session %s asks the Model Hub gateway of an earlier start; ending its turn", session_id)
+        try:
+            await asyncio.wait_for(server.abort_session(session_id, working_path), timeout=_TIMEOUT_ABORT_GRACE_SECONDS)
+        except Exception as err:
+            logger.warning("Failed to abort OpenCode session %s: %s", session_id, err)
+        turns = self._agent.controller.session_turns
+
+        def end():
+            return turns.fail_restored_backend_turn_async(
+                logical_turn_id(poll_info), backend="opencode", reason="gateway_left_behind", notify_interrupted=True,
+                resume_successors=False,
+            )
+
+        async def end_surely() -> bool:
+            try:
+                return await end()
+            except Exception:
+                logger.warning("OpenCode session %s: its turn could not be ended yet; once more", session_id, exc_info=True)
+            try:
+                await end()
+            except Exception:
+                logger.exception("OpenCode session %s: the end of its turn stays owed", session_id)
+            return True  # Whatever is owed, the waiting message goes: nobody else would let it go.
+
+        ending = asyncio.ensure_future(end_surely())
+
+        async def resume() -> None:
+            if await ending and not turns._shutting_down:
+                await turns._resume_post_terminal(agent_session_id(poll_info))
+
+        def released(_poll: asyncio.Task) -> None:
+            waiting = asyncio.create_task(resume())
+            self._resuming.add(waiting)
+            waiting.add_done_callback(self._resuming.discard)
+
+        # The next message starts once the Turn has ended and this poll has let go of the session: earlier it would cancel
+        # this poll, and the line for the person with it. One that comes in just now cannot cancel that line either.
+        asyncio.current_task().add_done_callback(released)
+        await asyncio.shield(ending)
+        await self.remove_restored_ack(poll_info)
 
     def _build_restored_handle(self, poll_info):
         return restored_request_from_poll_info(self._agent, poll_info).processing_indicator
@@ -611,11 +691,17 @@ class OpenCodePollLoop:
         seen_tool_calls: set[str],
         emitted_assistant_messages: set[str],
         poll_info: Any = None,
+        resume_poll_info: Any = None,
     ) -> tuple[Optional[Dict[str, Any]], list[Dict[str, Any]]]:
         restored = poll_info is not None
+        checkpoint_owner = poll_info or resume_poll_info
+        last_resume_progress_mark: str | None = None
         context = request.context
         poll_iter = 0
         poll_failures = 0
+        # Taken over from an Avibe that is gone, and asking for its model there: no answer can come any more.
+        gateway_lost = restored and bool(logical_turn_id(poll_info)) and gateway_left_behind(
+            self._agent.controller, launch_for_context(context))
 
         while True:
             poll_iter += 1
@@ -627,6 +713,42 @@ class OpenCodePollLoop:
                     stop_at_ids=baseline_message_ids or None,
                 )
                 poll_failures = 0
+                if checkpoint_owner is not None:
+                    try:
+                        projected = await run_owned_in_thread(
+                            project_resume_checkpoint,
+                            checkpoint_owner,
+                            messages,
+                            baseline_message_ids=baseline_message_ids,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to project OpenCode resume progress for %s",
+                            session_id,
+                            exc_info=True,
+                        )
+                        projected = None
+                    progress_mark = (
+                        str(projected.get("progress_mark") or "")
+                        if projected is not None
+                        else ""
+                    )
+                    if projected is not None and progress_mark != last_resume_progress_mark:
+                        writer = getattr(
+                            getattr(self._agent.controller, "session_turns", None),
+                            "record_turn_resume_checkpoint",
+                            None,
+                        )
+                        if callable(writer):
+                            try:
+                                await writer(projected)
+                                last_resume_progress_mark = progress_mark
+                            except Exception:
+                                logger.warning(
+                                    "Failed to persist OpenCode resume progress for %s",
+                                    session_id,
+                                    exc_info=True,
+                                )
                 if poll_iter % 5 == 0:
                     last_info = messages[-1].get("info", {}) if messages else {}
                     logger.info(
@@ -711,6 +833,11 @@ class OpenCodePollLoop:
                             await self.remove_restored_ack(poll_info)
                         return None, []
 
+                    if not isinstance(tool_input, dict):
+                        # OpenCode 2 streams a partial JSON string while a tool
+                        # call is still being written. Wait for the normalized
+                        # object so the complete activity can be emitted once.
+                        continue
                     seen_tool_calls.add(call_key)
                     await self._emit_tool_activity(
                         context=context,
@@ -765,8 +892,17 @@ class OpenCodePollLoop:
                     and (last_info.get("time") or {}).get("completed")
                     and (last_info.get("error") or last_info.get("finish") != "tool-calls")
                 ):
+                    if gateway_lost and _was_never_answered(last_info.get("error")):
+                        await self._settle_lost_gateway(request, server, session_id, working_path, poll_info)
+                        return None, []
                     return last_message, messages
 
+            if gateway_lost and await self._waits_for_its_model(
+                server, session_id, working_path,
+                [message for message in messages if _message_info(message).get("id") not in baseline_message_ids],
+            ):
+                await self._settle_lost_gateway(request, server, session_id, working_path, poll_info)
+                return None, []
             await asyncio.sleep(_POLL_INTERVAL_SECONDS)
 
     async def _emit_terminal_message_error(
@@ -863,6 +999,7 @@ class OpenCodePollLoop:
         model_dict: Optional[Dict[str, str]],
         reasoning_effort: Optional[str],
         baseline_message_ids: set[str],
+        poll_info: Any = None,
     ) -> tuple[Optional[str], bool]:
         emitted_assistant_messages: set[str] = set()
         last_message, messages = await self._poll_until_terminal(
@@ -873,6 +1010,7 @@ class OpenCodePollLoop:
             baseline_message_ids=baseline_message_ids,
             seen_tool_calls=set(),
             emitted_assistant_messages=emitted_assistant_messages,
+            resume_poll_info=poll_info,
         )
         if last_message is None:
             return None, False
@@ -907,10 +1045,6 @@ class OpenCodePollLoop:
             poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
         )
         bind_persisted_launch(context, processing_snapshot.get("model_hub_launch"))
-
-        await emit_output(
-            self._agent.controller, context, Notice("Resuming interrupted OpenCode session after restart...")
-        )
 
         baseline_message_ids = set(poll_info.baseline_message_ids)
         seen_tool_calls = set(poll_info.seen_tool_calls)

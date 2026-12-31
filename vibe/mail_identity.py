@@ -378,6 +378,32 @@ def seal_letter(
         return sealed
 
 
+def seal_piece(
+    expected: MailKeySnapshot, *, recipient: custody.MailRecipient, piece, data: bytes, config: V2Config | None = None,
+) -> bytes:
+    """One piece of a file (``vibe.mail_pieces``), by the same rule as a letter: the active key, before and after."""
+    from vibe import mail_pieces
+
+    with _checked(config, expected, active_only=True) as (saved, helper, _):
+        slot = saved.current
+    sealed = mail_pieces.seal(helper, slot=slot, recipient=recipient, piece=piece, data=data)
+    with _checked(config, expected, active_only=True):
+        return sealed
+
+
+def open_piece(
+    expected: MailKeySnapshot, *, sender: custody.MailRecipient, piece, sealed: bytes, config: V2Config | None = None,
+) -> bytes | None:
+    """One piece of a file that came, only from the very pair that signed its letter. None: it is not that piece."""
+    from vibe import mail_pieces
+
+    with _checked(config, expected, active_only=True) as (saved, helper, _):
+        slot = saved.current
+    data = mail_pieces.open_piece(helper, slot=slot, sender=sender, piece=piece, sealed=sealed)
+    with _checked(config, expected, active_only=True):
+        return data
+
+
 def open_letter(
     expected: MailKeySnapshot, *, addressed_key_id: object, letter: object = custody._UNSET,
     raw_letter_json: str | bytes | None = None, config: V2Config | None = None,

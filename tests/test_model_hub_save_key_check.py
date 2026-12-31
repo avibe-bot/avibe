@@ -43,6 +43,7 @@ def test_save_time_models_witness(tmp_path, monkeypatch, operation, outcome):
         response_headers = []
         witness = None
         probe_started = 0.0
+        release_slow = asyncio.Event()
         loop = asyncio.get_running_loop()
         mode = "public"
         expected_key = "unverified-test-key"
@@ -50,8 +51,10 @@ def test_save_time_models_witness(tmp_path, monkeypatch, operation, outcome):
         async def check_api_key_models(*args, **kwargs):
             nonlocal witness, probe_started
             # Keep the normal budget except when the fixture deliberately delays a response.
+            # Held responses wait for teardown; 0.5s keeps the fast keyed probe from expiring
+            # under CI scheduling load while still expiring before a deliberate stall.
             if mode in {"timeout", "keyless_timeout", "rejected_401_slow_body", "keyless_slow_401"}:
-                kwargs["timeout"] = 0.1
+                kwargs["timeout"] = 0.5
             probe_started = loop.time()
             witness = await runtime.check_api_key_models(*args, **kwargs)
             return witness
@@ -70,14 +73,14 @@ def test_save_time_models_witness(tmp_path, monkeypatch, operation, outcome):
             if mode == "rejected_401_slow_body" or (mode == "keyless_slow_401" and not has_key):
                 response = web.StreamResponse(status=401)
                 await response.prepare(request)
-                await asyncio.sleep(0.3)
+                await release_slow.wait()
                 return response
             if mode.startswith("rejected"):
                 return web.Response(status=int(mode.split("_")[1]))
             if mode == "unreachable" or (mode == "keyless_unreachable" and not has_key):
                 return web.Response(status=503)
             if mode == "timeout" or (mode == "keyless_timeout" and not has_key):
-                await asyncio.sleep(0.3)
+                await release_slow.wait()
             if mode in {"confirmed", "empty_confirmed"} and not has_key:
                 return web.Response(status=401)
             return web.json_response({"data": [] if mode == "empty_confirmed" else [
@@ -176,6 +179,7 @@ def test_save_time_models_witness(tmp_path, monkeypatch, operation, outcome):
                     assert requests[1][2] is False
             assert all(method == "GET" for method, _, _ in requests)
         finally:
+            release_slow.set()
             await runner.cleanup()
 
     asyncio.run(scenario())

@@ -104,6 +104,7 @@ describe('gatewayRouteStatus', () => {
   it.each([
     [[], 'empty'],
     [[model('one', 0, false)], 'unconfigured'],
+    [[{ ...model('one', 0, false), route_reason: 'set_aside' as const }], 'set_aside'],
     [[model('one', 1, true), model('two', 2, true)], 'available'],
     // An unsupplied model is stated on its own row, not in the backend's status.
     [[model('one', 1, true), model('two', 0, false)], 'available'],

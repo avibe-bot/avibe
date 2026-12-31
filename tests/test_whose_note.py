@@ -41,7 +41,6 @@ def by(session_id):
     ({**by(SID), "words": {"by": "ses_product", "at": "2026-11-29T04:15:00+00:00"}}, "written by product 11-29 10:00, not by the user"),
     # Set or changed at a terminal: that can be the user himself, so nothing is said.
     ({}, None), ({**by(SID), "words": {"by": None, "at": SET}}, None),
-    ({**by(SID), "plan": {"name": "x"}}, None),  # Its own header says it.
 ])
 def test_who_wrote_a_task_is_on_record(managers, metadata, says):  # noqa: F811
     engine = managers[2]

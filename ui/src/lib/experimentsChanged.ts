@@ -6,7 +6,6 @@ export const EXPERIMENTS_CHANGED_EVENT = 'avibe.experiments-changed';
 
 export type ShownExperiments = {
   revise_latest: boolean;
-  topic_list: boolean;
 };
 
 let shown: ShownExperiments | null = null;

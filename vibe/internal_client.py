@@ -31,6 +31,7 @@ from typing import Any, AsyncIterator, Optional
 import httpx
 
 from core import control_ipc, unix_control
+from vibe import ui_liveness
 from core.mobile_health_contract import MobileError
 from vibe.health_refusal_log import log_device_cause
 
@@ -219,7 +220,7 @@ async def _unary_get(path: str, socket_path: Optional[Path], timeout: httpx.Time
     """Only health and turn-state GETs share transport. Revalidate on every attempt."""
     loop = asyncio.get_running_loop()
     for attempt in range(2):
-        key = await asyncio.to_thread(_resolve_generation, socket_path)
+        key = await ui_liveness.offload(_resolve_generation, socket_path)
         endpoint, _ = key
         holder = _unary_clients.get(id(loop))
         previous = None
@@ -605,7 +606,7 @@ async def mcp_request(
 
 
 @asynccontextmanager
-async def device_voice_stream(action: str, arguments: dict[str, Any]):
+async def device_voice_stream(action: str, arguments: dict[str, Any], *, admission_deadline: float | None = None):
     """Expose only the named voice operation and its response stream to the plugin."""
     import aiohttp
     from core.control_requests import new_request
@@ -613,6 +614,9 @@ async def device_voice_stream(action: str, arguments: dict[str, Any]):
     if os.name == "nt":
         raise ValueError("unix_host_required")
     request = new_request("device.voice", {"action": action, **arguments})
+    if admission_deadline is not None:
+        from dataclasses import replace
+        request = replace(request, deadline=min(request.deadline, admission_deadline))
     writers = set()
 
     class OwnedRequest(aiohttp.ClientRequest):
@@ -1752,17 +1756,32 @@ def health_identity_sync(socket_path: Optional[Path] = None) -> dict[str, Any] |
         return None
 
 
-def restart_ready_sync(generation: str) -> bool:
-    """Require a live proof, not just a health capability bit, before upgrading."""
+def managed_restart_drain_sync(
+    operation: str,
+    token: str,
+    *,
+    expected_pid: int,
+) -> bool | None:
+    """Use the owner-private control channel. None means no compatible listener."""
     try:
         endpoint = _resolve_endpoint(None)
+    except (InternalServerUnavailable, OSError):
+        return None
+    if endpoint.descriptor is None:
+        return None  # An earlier controller cannot acknowledge an instance-bound drain.
+    try:
         with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
-                          headers=endpoint.headers, timeout=httpx.Timeout(7.0, connect=2.0)) as client:
-            response = client.post('/internal/restart/readiness', json={'generation': generation})
+                          headers=endpoint.headers, timeout=httpx.Timeout(34.0, connect=1.0)) as client:
+            response = client.post('/internal/restart/drain', json={
+                'operation': operation, 'token': token,
+                'expected_pid': expected_pid,
+            }, timeout=3.0 if operation == 'abort' else httpx.Timeout(34.0, connect=1.0))
             _validate_response(response, endpoint)
-            return response.status_code == 200 and response.json().get('ready') is True
+            if response.status_code == 404:
+                return None
+            return response.status_code == 200 and response.json().get('ok') is True
     except Exception:
-        return False
+        return False  # The request may have reached the old service. Do not assert it drained.
 
 
 def schedule_restart_sync(

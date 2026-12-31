@@ -101,19 +101,18 @@ def resolve_run_address(args) -> SendAddress | None:
 
 def sender_address(conn: Connection, session_id: str) -> str:
     """Use a handle only when replying to it would reach this very Session."""
-    from core.bots import bot_handle_for_session_id
-    from storage.agent_session_rows import visible_bot_session_agent_id
+    from storage.agent_session_rows import bot_handle_for_session, visible_bot_session_agent_id
 
-    handle = bot_handle_for_session_id(session_id)
+    handle = bot_handle_for_session(conn, session_id)
     if handle and visible_bot_session_agent_id(conn, session_id) and "bot" in SendAddress(handle).target(conn):
         return handle
     return session_id
 
 
 #: ``vibe agent run --bot X`` and ``--session-id X``, with ``--queue`` or without: a script can call them once a year, on the day
-#: something is on fire. Through 3.2.15 and 3.2.16 their words arrive by ``vibe send``, and who reads them is told. Then this
+#: something is on fire. Through 3.3.0 and 3.3.1 their words arrive by ``vibe send``, and who reads them is told. Then this
 #: goes out, and they are refused like the other old forms (Product, 2026-12-28).
-OLD_SEND_GONE_FROM = "3.2.17"
+OLD_SEND_GONE_FROM = "3.3.2"
 
 
 def old_send_fact(command: str) -> str:

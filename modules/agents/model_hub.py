@@ -91,6 +91,21 @@ TurnMode = Literal["direct", "hub"]
 _TURN_MODE_WRITER = OrderedWorker("model-hub-turn-mode")
 
 
+def _replayed_reasoning(source: ModelHubSourceConfig, *, to_relays: bool) -> Literal["part", "parts"] | None:
+    """How a Responses key gets its own clear thoughts back: as its vendor declares, a relay as a list.
+
+    A relay passes on what the model behind it said. DeepSeek and GLM return their thoughts
+    as ``reasoning_text`` and can refuse the next step of a tool loop without them. Nothing is
+    sent to a relay that returned none, and never another Source's or model's thoughts.
+    The engine of an Avibe before this one refuses the list: ``to_relays`` is false while it still serves.
+    """
+    declared = responses_reasoning_shape(source.vendor, source.base_url)
+    if declared:
+        return declared
+    relay = to_relays and HopOrigin.classify_source(source.kind, source.vendor, source.base_url) == "relay_key"
+    return "parts" if relay else None
+
+
 def _log_turn_mode_failure(stamp: Future[None]) -> None:
     if stamp.cancelled():
         return
@@ -306,7 +321,22 @@ def persisted_launch_identity(launch: ModelHubLaunch | None) -> dict[str, str] |
         "channel": launch.channel,
         "source_id": launch.source_id,
         "target_model": launch.target_model,
+        # Where the attempt asks for its model: ``gateway_left_behind`` compares it after a restart.
+        **({"gateway": launch.gateway_base_url} if launch.channel == "hub" and launch.gateway_base_url else {}),
     }
+
+
+def gateway_left_behind(controller: Any, launch: ModelHubLaunch | None) -> bool:
+    """Whether a taken-over attempt asks for its model at the gateway of an Avibe that is gone.
+
+    Each start takes a new port and new tokens, so nothing at the old address answers it again. An attempt whose record
+    names no address, and a runtime without a gateway of its own, prove nothing.
+    """
+
+    gateway = getattr(getattr(controller, "model_hub_runtime", None), "turn_gateway", None)
+    if gateway is None or launch is None or launch.channel != "hub" or not launch.gateway_base_url:
+        return False
+    return gateway.base_url is None or launch.gateway_base_url != f"{gateway.base_url}/{launch.backend}"
 
 
 def bind_persisted_launch(context: Any, payload: object) -> ModelHubLaunch | None:
@@ -333,6 +363,7 @@ def bind_persisted_launch(context: Any, payload: object) -> ModelHubLaunch | Non
         target_model=target_model,
         runtime_model=target_model,
         source_id=source_id,
+        gateway_base_url=gateway if channel == "hub" and isinstance(gateway := payload.get("gateway"), str) else None,
         # Restoring an identity means the attempt outlived the runtime that
         # started it, so every attempt this runtime starts is newer. The
         # pre-attempt generation states exactly that: a later attempt on this
@@ -501,7 +532,8 @@ _HUB_SUPPLY_REFUSALS = {
 # The turn-outcome copy whose fix is in Models: it sends its reader there, or names a backend's
 # model list, which Models keeps (a model the person removed from the list, even its last one).
 _MODELS_ROUTE_REFUSALS = frozenset(
-    {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.model_unlisted",
+    {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.route_set_aside",
+     "modelHub.launch.route_set_aside_many", "modelHub.launch.model_unlisted",
      "modelHub.launch.credential_unreadable"}
 )
 MODELS_PAGE_PATH = "/settings/models"
@@ -577,7 +609,7 @@ def hub_supply_refusal(
 
     store = getattr(getattr(controller, "model_hub_service", None), "store", None)
     block = hub_supply_block(backend, store.load() if store is not None else None)
-    if block is None:
+    if block is None or block == "set_aside":
         return None
     subject = refusal_subject_name(controller, backend, language, agent_id=agent_id, agent_name=agent_name)
     return ModelSupplyRefusal(
@@ -1510,7 +1542,7 @@ class ModelHubRuntimeRouter:
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
             developer_instructions_wire=resolution.developer_instructions_wire if hub else False,
             responses_reasoning=(
-                responses_reasoning_shape(source.vendor, source.base_url)
+                _replayed_reasoning(source, to_relays=not getattr(self.service.adapter, "predecessor_serves", False))
                 if backend == "vibey" and source.kind == "api_key" and source.protocol == "openai_responses" else None
             ),
             supports_images=(

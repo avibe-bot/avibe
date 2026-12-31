@@ -15,12 +15,16 @@ import { cn } from '@/lib/utils';
 
 import {
   activeMailboxNames,
+  addressHost,
   canReopenWithoutName,
   formatFullAddress,
   primaryMailboxName,
   recoverableMailboxNames,
 } from './partnerMailboxApi';
+import { AddressText } from './AddressText';
+import { ShortAddressLine } from './ShortAddressLine';
 import { AddNameSheet, CloseMailboxSheet, NameDetailSheet, OpenMailboxSheet } from './PartnerMailboxSheets';
+import { notOpenedText, unreachedText } from './mailboxWaits';
 import { useMountedRef } from './useLettersResource';
 import { useCopyAddressFeedback, usePartnerMailbox } from './usePartnerMailbox';
 
@@ -29,7 +33,7 @@ export interface PartnerMailboxProps {
   bot: string;
   /** Optional display name; falls back to `useBots()` and then `bot`. */
   partnerName?: string;
-  /** Optional SPA navigator for settings links ("改名字", "去配对"). */
+  /** Optional SPA navigator for settings links ("改名字", "去绑定"). */
   onNavigate?: (href: string) => void;
 }
 
@@ -46,7 +50,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
 
   const [activeSheet, setActiveSheet] = useState<ActiveSheet | null>(null);
   const [reopening, setReopening] = useState(false);
-  const [reopenError, setReopenError] = useState<{ message: string; fallback?: string } | null>(null);
+  const [reopenError, setReopenError] = useState<{ message: string; fallback?: string; keep?: true } | null>(null);
   const [restoringName, setRestoringName] = useState<string | null>(null);
   const [restoreError, setRestoreError] = useState<{ message: string; fallback?: string } | null>(null);
 
@@ -54,23 +58,29 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
   const headingRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusHeadingRef = useRef(false);
 
-  const avibe = mailbox.snapshot?.avibe ?? null;
+  const avibe = addressHost(mailbox.snapshot);
   const activeNames = useMemo(() => activeMailboxNames(mailbox.entry), [mailbox.entry]);
   const recoverableNames = useMemo(() => recoverableMailboxNames(mailbox.entry), [mailbox.entry]);
-  const isOpen = mailbox.entry?.open === true && activeNames.length > 0;
+  // An address is shown only when it works: until avibe.bot knows it, it is no open mailbox.
+  const opening = mailbox.registering && mailbox.entry?.open === true;
+  // One that an earlier version has left like that does not open by itself any more. After a minute it says so, and why.
+  const stuck = opening ? mailbox.snapshot?.waits : undefined;
+  const isOpen = !opening && mailbox.entry?.open === true && activeNames.length > 0;
 
   // Clear transient card errors only when this partner's entry genuinely differs in content.
   const entrySignature = useMemo(() => JSON.stringify(mailbox.entry), [mailbox.entry]);
   const [prevEntrySignature, setPrevEntrySignature] = useState<string>(entrySignature);
   if (prevEntrySignature !== entrySignature) {
     setPrevEntrySignature(entrySignature);
-    if (reopenError !== null) setReopenError(null);
+    // Why it did not open stays until the next press: the entry changes with that very press, opened while he waited and taken back after.
+    if (reopenError !== null && !reopenError.keep) setReopenError(null);
     if (restoreError !== null) setRestoreError(null);
   }
 
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
   if (prevIsOpen !== isOpen) {
     setPrevIsOpen(isOpen);
+    if (isOpen && reopenError !== null) setReopenError(null);
     if (!isOpen && activeSheet && activeSheet.kind !== 'open') setActiveSheet(null);
     else if (isOpen && activeSheet?.kind === 'open') setActiveSheet(null);
   }
@@ -154,8 +164,8 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       (result.refusal.error === 'name_taken' && result.refusal.bot === bot)
     ) {
       setReopenError({ message: t('contacts.mailFriends.refusal.changed') });
-    } else if (result.refusal.error === 'allow') {
-      setReopenError({ message: t('letters.mailbox.open.allowKeychain') });
+    } else if (result.refusal.error === 'not_registered') {
+      setReopenError({ message: notOpenedText(result.refusal.why, t), keep: true });
     } else if (result.refusal.error === 'not_paired') {
       setReopenError({ message: t('letters.mailbox.open.unpaired') });
     } else if (result.refusal.error === 'pair_again') {
@@ -239,18 +249,21 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
       <section aria-labelledby={sectionHeadingId} className="flex flex-col gap-1.5">
         {heading}
         <div className="flex flex-col gap-3 rounded-xl border border-dashed border-border-strong px-4 py-4 text-sm leading-relaxed text-muted">
-          <p>{isPreviouslyClosed ? t('letters.mailbox.closed.body') : t('letters.mailbox.empty.body')}</p>
+          <p data-mailbox-waits={stuck}>
+            {stuck ? notOpenedText(stuck, t) : opening ? t('letters.mailbox.card.opening') : isPreviouslyClosed ? t('letters.mailbox.closed.body') : t('letters.mailbox.empty.body')}
+          </p>
           {visibleReopenError ? <p role="alert" className="text-xs text-destructive-ink">{visibleReopenError}</p> : null}
-          <Button
+          {opening && !reopening && (!stuck || stuck === 'other_computer') ? null : <Button
             type="button"
             variant="secondary"
             size="sm"
             className={cn(CARD_BUTTON, 'self-start')}
-            disabled={canDirectReopen && reopening}
-            onClick={() => (canDirectReopen ? void handleReopen() : setActiveSheet({ kind: 'open' }))}
+            disabled={reopening}
+            onClick={() => (stuck || canDirectReopen ? void handleReopen() : setActiveSheet({ kind: 'open' }))}
           >
-            {isPreviouslyClosed ? t('letters.mailbox.closed.reopenAction') : t('letters.mailbox.empty.openAction')}
-          </Button>
+            {t(reopening ? 'letters.mailbox.open.submitting' : stuck ? 'letters.mailbox.open.tryAgain'
+              : isPreviouslyClosed ? 'letters.mailbox.closed.reopenAction' : 'letters.mailbox.empty.openAction')}
+          </Button>}
         </div>
         <OpenMailboxSheet
           open={activeSheet?.kind === 'open'}
@@ -285,39 +298,41 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
           const fullAddress = formatFullAddress(item.name, avibe);
           const isCopied = copyFeedback.copiedKey === item.name;
           return (
-            <div key={item.name} className="flex items-center gap-2 pr-2">
-              <button
-                type="button"
-                onClick={() => setActiveSheet({ kind: 'detail', name: item.name })}
-                className="flex min-w-0 flex-1 items-center rounded-tl-[inherit] px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              >
-                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <span
-                      ref={(node) => {
-                        if (node) addressNodeRefs.current.set(item.name, node);
-                        else addressNodeRefs.current.delete(item.name);
-                      }}
-                      className="min-w-0 break-all font-mono text-sm font-semibold text-foreground"
-                    >
-                      {fullAddress}
+            <div key={item.name}>
+              <div className="flex items-center gap-2 pr-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveSheet({ kind: 'detail', name: item.name })}
+                  className="flex min-w-0 flex-1 items-center rounded-tl-[inherit] px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span
+                        ref={(node) => {
+                          if (node) addressNodeRefs.current.set(item.name, node);
+                          else addressNodeRefs.current.delete(item.name);
+                        }}
+                        className="min-w-0 font-mono text-sm font-semibold text-foreground [overflow-wrap:anywhere]"
+                      >
+                        <AddressText value={fullAddress} />
+                      </span>
+                      {item.writes_from && activeNames.length > 1 ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.writesFrom')}</span> : null}
                     </span>
-                    {item.writes_from ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.writesFrom')}</span> : null}
-                    {mailbox.registering ? <span className="shrink-0 text-xs text-muted">{t('letters.mailbox.card.registering')}</span> : null}
+                    {item.note ? <span className="break-words text-xs text-muted">{item.note}</span> : null}
                   </span>
-                  {item.note ? <span className="break-words text-xs text-muted">{item.note}</span> : null}
-                </span>
-              </button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className={cn('size-8 shrink-0 text-muted hover:text-foreground', isCopied && 'text-mint-ink')}
-                aria-label={isCopied ? t('letters.mailbox.card.copiedAddressAria', { address: fullAddress }) : t('letters.mailbox.card.copyAddressAria', { address: fullAddress })}
-                onClick={() => void copyFeedback.copy(fullAddress, item.name, addressNodeRefs.current.get(item.name) ?? null)}
-              >
-                {isCopied ? <Check aria-hidden="true" className="size-4" /> : <Copy aria-hidden="true" className="size-4" />}
-              </Button>
+                </button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className={cn('size-8 shrink-0 text-muted hover:text-foreground', isCopied && 'text-mint-ink')}
+                  aria-label={isCopied ? t('letters.mailbox.card.copiedAddressAria', { address: fullAddress }) : t('letters.mailbox.card.copyAddressAria', { address: fullAddress })}
+                  onClick={() => void copyFeedback.copy(fullAddress, item.name, addressNodeRefs.current.get(item.name) ?? null)}
+                >
+                  {isCopied ? <Check aria-hidden="true" className="size-4" /> : <Copy aria-hidden="true" className="size-4" />}
+                </Button>
+              </div>
+              <ShortAddressLine address={fullAddress} feedback={copyFeedback} className="-mt-1 pb-1.5 pl-3.5 pr-2" />
             </div>
           );
         })}
@@ -327,7 +342,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
           return (
             <div key={`gone:${item.name}`} className="flex items-center gap-2 px-3.5 py-2.5">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span className="min-w-0 break-all font-mono text-sm font-semibold text-muted line-through">{fullAddress}</span>
+                <span className="min-w-0 font-mono text-sm font-semibold text-muted line-through [overflow-wrap:anywhere]"><AddressText value={fullAddress} /></span>
                 <span className="text-xs text-muted">{t('letters.mailbox.card.deletedNote')}</span>
               </div>
               <Button type="button" variant="secondary" size="xs" className="shrink-0" disabled={restoringName !== null} onClick={() => void handleRestoreName(item.name)}>
@@ -347,6 +362,11 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
         </button>
       </div>
 
+      {mailbox.snapshot?.waits ? (
+        <p data-mailbox-waits={mailbox.snapshot.waits} className="px-1 text-xs leading-relaxed text-foreground">
+          {unreachedText(mailbox.snapshot.waits, t)}
+        </p>
+      ) : null}
       {visibleRestoreError ? <p role="alert" className="px-1 text-xs text-destructive-ink">{visibleRestoreError}</p> : null}
       <p className="px-1 pt-0.5 text-xs leading-relaxed text-muted">
         {t(

@@ -168,6 +168,7 @@ class SlackBot(BaseIMClient):
         self._bot_user_id: Optional[str] = None
         self._bot_id: Optional[str] = None
         self._bot_identity_lookup_attempted = False
+        self._bot_team_id: str | None = None
         self._stop_event: Optional[asyncio.Event] = None
         self._socket_connected = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -425,8 +426,9 @@ class SlackBot(BaseIMClient):
         if self._socket_connected != connected:
             self._socket_connected = connected
             logger.info("Slack Socket Mode: %s", "connected (new session)" if connected else "disconnected")
+        self._bot_team_id = None
         if connected:
-            self._account.refresh("slack", self._fetch_bot_identity)
+            self._account.refresh("slack", self._fetch_bot_identity, missing_identity=lambda: not self._bot_team_id)
         else:
             self._account.clear()
 
@@ -446,6 +448,7 @@ class SlackBot(BaseIMClient):
         if self._slack_response_get(response, "ok") is False:
             raise ValueError("Slack auth.test failed")
         self._bot_identity_lookup_attempted = True
+        self._bot_team_id = self._slack_response_get(response, "team_id")
         user_id = self._slack_response_get(response, "user_id")
         if isinstance(user_id, str) and user_id:
             self._bot_user_id = user_id
@@ -2052,12 +2055,13 @@ class SlackBot(BaseIMClient):
     async def _handle_socket_mode_request(self, client: SocketModeClient, req: SocketModeRequest):
         """Handle incoming Socket Mode requests"""
         try:
-            if req.type == "events_api":
-                # Acknowledge Events API immediately; file downloads, ASR, and
-                # agent turns can exceed Slack's Socket Mode ack deadline.
+            if req.type == "events_api" or (req.type == "slash_commands" and req.payload.get("command") == "/stop"):
+                # Queue in receipt order, before even the ack can yield to the next envelope.
+                # The listener never waits for identity lookups, response_url or the Turn.
+                handler = self._handle_event if req.type == "events_api" else self._handle_slash_command
+                self._create_event_task(handler(req.payload))
                 response = SocketModeResponse(envelope_id=req.envelope_id)
                 await client.send_socket_mode_response(response)
-                self._create_event_task(req.payload)
             elif req.type == "slash_commands":
                 # Handle slash commands
                 await self._handle_slash_command(req.payload)
@@ -2085,8 +2089,8 @@ class SlackBot(BaseIMClient):
             except Exception:
                 pass  # Already acknowledged or connection issue
 
-    def _create_event_task(self, payload: Dict[str, Any]) -> None:
-        task = asyncio.create_task(self._handle_event(payload))
+    def _create_event_task(self, coro) -> None:
+        task = asyncio.create_task(coro)
         self._event_tasks.add(task)
         task.add_done_callback(self._handle_event_task_done)
 
@@ -2133,6 +2137,23 @@ class SlackBot(BaseIMClient):
         if self._is_duplicate_event(event_id, payload.get("team_id")):
             return
 
+        if event_type not in {"message", "app_mention"}:
+            return
+        # A top-level message's ts starts a reply thread but is not its inbound scope.
+        scope_key = f"{event.get('channel')}:{event.get('thread_ts') or ''}:{event.get('user')}"
+        text = (event.get("text") or "").strip()
+        bot_id = self._extract_bot_user_id_from_payload(payload) or self._bot_user_id
+        is_dm = self._channel_looks_like_dm(event.get("channel"))
+        if bot_id:
+            text = self._strip_specific_mention(text, bot_id, anywhere=not is_dm)
+        else:
+            # A cold identity lookup must not let the next input through first.
+            # This hint only orders events; dispatch still verifies the real mention.
+            text = re.sub(r"^<@[^>]+>\s*" if is_dm else r"<@[^>]+>\s*", "", text, count=1).strip()
+        await self._order_inbound(scope_key, text, self._dispatch_event, payload, event)
+
+    async def _dispatch_event(self, payload: Dict[str, Any], event: Dict[str, Any]):
+        event_type = event.get("type")
         if event_type == "message":
             # Hot-reload config BEFORE reading any config values (require_mention, etc.)
             if self._controller and hasattr(self._controller, "_refresh_config_from_disk"):
@@ -2254,7 +2275,8 @@ class SlackBot(BaseIMClient):
                         logger.debug("No settings_manager, ignoring thread message")
                         return
 
-            auth = self.check_authorization(
+            auth = await self.authorize_message(
+                message_id=event.get("ts"), reply_thread=event.get("thread_ts") or event.get("ts"),
                 user_id=user_id,
                 channel_id=channel_id,
                 is_dm=is_dm,
@@ -2294,6 +2316,7 @@ class SlackBot(BaseIMClient):
                 platform_specific={
                     "platform": "slack",
                     "team_id": payload.get("team_id"),
+                    "verified_sender_team": await self._sender_team_matches(payload, event, route_text),
                     "event": event,
                     "is_dm": is_dm,
                     "bot_user_id": bot_user_id,
@@ -2341,8 +2364,7 @@ class SlackBot(BaseIMClient):
                     agent_text = shared_text
 
             # Handle as regular message
-            if self.on_message_callback:
-                await self.on_message_callback(context, agent_text)
+            await self._dispatch_message(context, agent_text)
 
         elif event_type == "app_mention":
             # Handle @mentions
@@ -2366,7 +2388,8 @@ class SlackBot(BaseIMClient):
             auth_action = parsed_command[0] if parsed_command else ""
 
             # Centralized auth gate (app_mention is always in a channel, not DM)
-            auth = self.check_authorization(
+            auth = await self.authorize_message(
+                message_id=event.get("ts"), reply_thread=event.get("thread_ts") or event.get("ts"), stop_text=route_text,
                 user_id=user_id_mention or "",
                 channel_id=channel_id,
                 is_dm=False,
@@ -2403,6 +2426,7 @@ class SlackBot(BaseIMClient):
                 platform_specific={
                     "platform": "slack",
                     "team_id": payload.get("team_id"),
+                    "verified_sender_team": await self._sender_team_matches(payload, event, route_text),
                     "event": event,
                     "is_dm": channel_id.startswith("D"),
                     "bot_user_id": bot_user_id,
@@ -2434,11 +2458,7 @@ class SlackBot(BaseIMClient):
 
             # Check if this is a command after mention (command already parsed above for auth)
             if parsed_command:
-                command, args = parsed_command
-                handler = self.on_command_callbacks.get(command)
-                if handler:
-                    logger.info(f"Executing command handler for: {command}")
-                    await handler(context, args)
+                if await self.dispatch_text_command(context, route_text):
                     return
                 logger.warning("Unrecognized command in Slack app mention")
 
@@ -2451,11 +2471,21 @@ class SlackBot(BaseIMClient):
                     agent_text = shared_text
 
             # Handle as regular message
-            if self.on_message_callback:
-                await self.on_message_callback(context, agent_text)
+            await self._dispatch_message(context, agent_text)
+
+    async def _sender_team_matches(self, payload: dict, event: dict, text: str) -> bool:
+        if not self._bot_team_id and (self.extract_command_action(text) == "stop" or text.lower() in {"stop", "/stop"}):
+            await self._account.wait_for_identity()
+        team = self._bot_team_id
+        return bool(team and payload.get("team_id") == team
+                    and all(event.get(key, team) == team for key in ("user_team", "source_team", "team")))
 
     async def _handle_slash_command(self, payload: Dict[str, Any]):
         """Handle native Slack slash commands"""
+        scope_key = f"{payload.get('channel_id')}::{payload.get('user_id')}"
+        await self._order_inbound(scope_key, payload.get("command", ""), self._dispatch_slash_command, payload)
+
+    async def _dispatch_slash_command(self, payload: Dict[str, Any]):
         command = payload.get("command", "").lstrip("/")
         channel_id = payload.get("channel_id")
         user_id = payload.get("user_id", "")
@@ -2463,7 +2493,8 @@ class SlackBot(BaseIMClient):
 
         # Centralized auth gate
         is_dm = isinstance(channel_id, str) and channel_id.startswith("D")
-        auth = self.check_authorization(
+        auth = await self.authorize_message(
+            message_id=payload.get("trigger_id"),
             user_id=user_id,
             channel_id=channel_id,
             is_dm=is_dm,
@@ -2488,6 +2519,7 @@ class SlackBot(BaseIMClient):
             message_id=payload.get("trigger_id"),
             platform_specific={
                 "platform": "slack",
+                "verified_sender_team": await self._sender_team_matches(payload, {}, command),
                 "trigger_id": payload.get("trigger_id"),
                 "response_url": payload.get("response_url"),
                 "command": command,
@@ -2517,7 +2549,10 @@ class SlackBot(BaseIMClient):
                     response_url, f"⏳ {self._t('common.processing', channel_id, command=command)}"
                 )
 
-            await handler(context, payload.get("text", ""))
+            if actual_command == "stop":
+                await self._run_stop(context, handler, payload.get("text", ""))
+            else:
+                await handler(context, payload.get("text", ""))
         elif actual_command in self.slash_command_handlers:
             handler = self.slash_command_handlers[actual_command]
             await handler(context, payload.get("text", ""))

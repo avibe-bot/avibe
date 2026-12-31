@@ -705,7 +705,7 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
         bind(engine, room)
         yield Done(assistant("", calls=(ToolCallBlock("call1", "echo", {}),)))
 
-    h = _Harness(engine, tmp_path, "avibe", [bind_during_turn, *[[Done(assistant("ok"))] for _ in range(6)]],
+    h = _Harness(engine, tmp_path, "avibe", [bind_during_turn, *[[Done(assistant("ok"))] for _ in range(12)]],
                  session_id=sid)
     h.controller.vibe_agent_store = store
 
@@ -716,7 +716,8 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
         return h.agent.prompt_snapshots.load(sid).snapshot.prefix.revision
 
     off = await run()
-    assert len(h.provider.requests) == 2  # Both requests keep the prompt from Turn start.
+    # Its step, its last words, and once more for them because nobody was told: all keep the prompt from Turn start.
+    assert len(h.provider.requests) == 3
     on = await run()
     assert on != off
     bind(engine, "telegram::thread::G/7")
@@ -728,7 +729,8 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
         conn.execute(scope_settings.update().where(scope_settings.c.scope_id == "telegram::thread::G/7").values(enabled=False))
     assert await run() == off
     assert await run() == off
-    for sent, enabled in zip(h.provider.requests, (False, False, True, True, True, False, False), strict=True):
+    # The first Turn has made three requests, every later one two.
+    for sent, enabled in zip(h.provider.requests, (*[False] * 3, *[True] * 6, *[False] * 4), strict=True):
         assert (f"- {APP_ROOMS}" in sent.system.splitlines()) is enabled
     with engine.connect() as conn:
         events = conn.scalars(select(agent_events.c.content_json).where(
@@ -752,7 +754,7 @@ async def test_only_a_room_needs_a_turn_whose_prompt_knows_them(engine, bot, tmp
         await release.wait()
         return ToolResult((text("done"),))
 
-    h = _Harness(engine, tmp_path, "avibe", [*_tool_turn(), [Done(assistant("done"))]],
+    h = _Harness(engine, tmp_path, "avibe", [*_tool_turn(), [Done(assistant(""))], [Done(assistant("done"))]],
                  tools=[FakeTool(execute=wait_for_steer)], session_id=sid)
     h.controller.vibe_agent_store = store
     owner = SessionTurnManager(h.controller)
@@ -798,8 +800,8 @@ async def test_only_a_room_needs_a_turn_whose_prompt_knows_them(engine, bot, tmp
     queued = _as_agent(h.request(body, queued_id=delivery), research.agent)
     queued.working_path = str(research.directory)
     await h.agent.handle_message(queued)
-    first, second, fresh = h.provider.requests
-    assert all(APP_ROOMS not in req.system for req in (first, second)) and APP_ROOMS in fresh.system
+    first, second, again, fresh = h.provider.requests  # Its answer to the Web question is asked for once more.
+    assert all(APP_ROOMS not in req.system for req in (first, second, again)) and APP_ROOMS in fresh.system
     assert [row.row_id for row in await h.context_rows() if row.kind == "input"].count(delivery) == 1
 
 

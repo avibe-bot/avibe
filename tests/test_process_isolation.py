@@ -211,7 +211,7 @@ def test_identity_keeps_an_unreadable_environment_distinct_from_an_exit(
 
     assert probe_process_liveness(12345) == "alive"
     assert inspect_process_identity(12345) == ProcessIdentity(
-        pid=12345, create_time=123.0, worker_fingerprint=None, marker_readable=False,
+        pid=12345, create_time=123.0, worker_fingerprint=None, marker_readable=False, home_readable=False,
     )
 
 
@@ -314,7 +314,10 @@ def test_reaping_an_orphan_keeps_a_group_it_cannot_identify() -> None:
         return True
 
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr("core.process_isolation.probe_process_liveness", lambda _pid, **kw: "gone")
+        def no_leader(pid):
+            raise psutil.NoSuchProcess(pid)
+
+        patched.setattr(process_isolation, "_open_process_identity", no_leader)
         patched.setattr("core.process_isolation.process_group_exists", lambda *_a, **_k: True)
         patched.setattr(
             "core.process_isolation.process_group_identity_status",
@@ -581,6 +584,125 @@ def test_terminate_process_tree_by_pid_revalidates_before_group_signal(
     )
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group signal revalidation")
+@pytest.mark.parametrize("leaderless", [False, True])
+@pytest.mark.parametrize("reason", ["unreadable", "another marker", "another home", "missing marker"])
+def test_unreadable_signal_check_never_borrows_earlier_proof(monkeypatch, caplog, leaderless, reason):
+    expected = _persisted_identity()
+    member = 54321 if leaderless else expected.pid
+    reads = []
+    waits = []
+
+    def open_identity(pid):
+        if pid != member:
+            raise psutil.NoSuchProcess(pid)
+        reads.append(pid)
+        if len(reads) == 1:
+            return None, _live_identity(pid=pid)
+        if len(reads) == 2 or reason == "unreadable":
+            return None, ProcessIdentity(pid, 456.0, None, marker_readable=False)
+        marker = {"another home": TEST_FINGERPRINT, "another marker": fingerprint_process_marker("other")}.get(reason)
+        return None, ProcessIdentity(pid, 123.0, marker, other_home=reason == "another home")
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", open_identity)
+    monkeypatch.setattr(psutil, "process_iter", lambda _: [SimpleNamespace(info={"pid": member})])
+    monkeypatch.setattr(os, "getpgid", lambda _: expected.pid)
+    monkeypatch.setattr(os, "getpgrp", lambda: 99999)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: pytest.fail("signal without proof") if sig else None)
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=lambda: sum(waits)))
+    logger = logging.getLogger(__name__)
+    if leaderless:
+        assert process_group_identity_status(expected.pid, expected, logger, "test") == "match"
+        terminate = terminate_process_group_by_pgid
+    else:
+        terminate = terminate_process_tree_by_pid
+    assert not terminate(expected.pid, logger, "test", expected_identity=expected)
+    assert reason in caplog.text
+    assert 0 < sum(waits) <= 1
+    assert len(reads) == (5 if reason == "unreadable" else 3)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group signal revalidation")
+def test_unreadable_sibling_cannot_spend_the_anchors_retry_budget(monkeypatch):
+    # A protected command is permanently unreadable. Its anchor suffers one
+    # denied look before TERM and another after the entire grace period.
+    command, anchor = 54321, 54322
+    members = [SimpleNamespace(info={"pid": pid}) for pid in (command, anchor)]
+    monkeypatch.setattr(psutil, "process_iter", lambda _: members)
+    monkeypatch.setattr(os, "getpgrp", lambda: 99999)
+    monkeypatch.setattr(os, "getpgid", lambda pid: 12345)
+    signals, waits, reads = [], [], []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append(sig) if sig else None)
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=lambda: sum(waits)))
+
+    def open_identity(pid):
+        if pid == 12345:
+            raise psutil.NoSuchProcess(pid)
+        reads.append(pid)
+        if pid == command or reads.count(anchor) in (2, 4):
+            raise psutil.AccessDenied(pid)
+        return None, _live_identity(pid=pid)
+
+    def wait_for_exit(*args, timeout):
+        waits.append(timeout)
+        return len(signals) == 2
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", open_identity)
+    monkeypatch.setattr(process_isolation, "_wait_for_process_group_exit", wait_for_exit)
+    assert reap_orphaned_process_tree(logging.getLogger(__name__), "group", expected_identity=_persisted_identity()) == "reaped"
+    assert signals == [signal.SIGTERM, KILL_SIGNAL]
+    assert reads == [command, anchor] * 5
+    assert sum(delay for delay in waits if delay < 1) <= 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group signal revalidation")
+def test_member_that_left_during_a_retry_no_longer_vouches_for_the_group(monkeypatch):
+    member = SimpleNamespace(info={"pid": 54321})
+    monkeypatch.setattr(psutil, "process_iter", lambda _: [member])
+    monkeypatch.setattr(os, "getpgrp", lambda: 99999)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: pytest.fail("lost the member") if sig else None)
+    reads = []
+
+    def open_identity(pid):
+        reads.append(pid)
+        if len(reads) == 1:
+            raise psutil.AccessDenied(pid)
+        return None, _live_identity(pid=pid)
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", open_identity)
+    monkeypatch.setattr(os, "getpgid", lambda pid: 12345 if len(reads) < 2 else 23456)
+    assert not terminate_process_group_by_pgid(
+        12345, logging.getLogger(__name__), "stale group", expected_identity=_persisted_identity(),
+    )
+    assert reads == [54321, 54321]
+
+
+def test_denied_home_check_is_not_a_move(tmp_path, monkeypatch):
+    original = tmp_path / "original"
+    original.mkdir()
+    here = tmp_path / "copy"
+    here.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(here))
+    env = {PROCESS_IDENTITY_ENV: TEST_MARKER, process_isolation.PROCESS_HOME_ENV: str(original)}
+    opened = []
+    stat = os.stat
+
+    def denied_once(path, *args, **kwargs):
+        if path == str(original) and len(opened) == 1:
+            raise PermissionError
+        return stat(path, *args, **kwargs)
+
+    def open_process(pid):
+        opened.append(pid)
+        return SimpleNamespace(create_time=lambda: 123.0, environ=lambda: env)
+
+    monkeypatch.setattr(psutil, "Process", open_process)
+    monkeypatch.setattr(os, "stat", denied_once)
+    monkeypatch.setattr(process_isolation, "terminate_process_tree_by_pid", lambda *a, **kw: pytest.fail("copy"))
+    assert reap_orphaned_process_tree(logging.getLogger(__name__), "copy", expected_identity=_persisted_identity()) == "foreign"
+    assert opened == [12345, 12345]
+
+
 @pytest.mark.parametrize(("birth", "outcome"), [(456.0, "reaped"), (123.0, "unconfirmed")])
 def test_a_different_worker_in_another_home_does_not_silence_a_local_loss(monkeypatch, birth, outcome):
     expected = _persisted_identity()
@@ -646,13 +768,107 @@ def test_process_identity_is_decided_by_marker_not_a_shifted_birth_time(
     assert process_identity_recycled(expected, live) is recycled
 
 
-def test_unreadable_marker_with_a_shifted_birth_time_is_not_recycled() -> None:
-    expected = PersistedProcessIdentity(pid=4321, create_time=123.0, worker_fingerprint=fingerprint_process_marker("m"))
-    unreadable = ProcessIdentity(pid=4321, create_time=456.0, worker_fingerprint=None, marker_readable=False)
-    stranger = ProcessIdentity(pid=4321, create_time=456.0, worker_fingerprint=None)
+@pytest.mark.parametrize(
+    ("platform", "uid", "birth", "reused"),
+    [
+        ("posix", 0, 123.0, True),
+        ("posix", 501, 456.0, False),  # POSIX clock shift
+        ("posix", 501, 123.0, False),
+        ("posix", None, 456.0, False),  # owner denied as well
+        ("nt", None, 456.0, True),
+        ("nt", None, 123.0, False),
+        ("nt", None, 123.4, False),
+        ("nt", None, 124.0, False),
+        ("nt", None, 0.0, False),
+    ],
+)
+def test_denied_marker_only_releases_a_proven_stranger(monkeypatch, platform, uid, birth, reused):
+    """SCT-040: a system process reusing the number must not pin a schedule or Watch."""
+    expected = _persisted_identity()
+    logger = logging.getLogger(__name__)
+    waits = []
 
-    assert process_identity_recycled(expected, unreadable) is False
-    assert process_identity_recycled(expected, stranger) is True
+    class Occupant:
+        def __init__(self, pid):
+            assert pid == expected.pid
+
+        def create_time(self):
+            return birth
+
+        def environ(self):
+            raise psutil.AccessDenied(expected.pid)
+
+        def uids(self):
+            assert platform == "posix"
+            if uid is None:
+                raise psutil.AccessDenied(expected.pid)
+            return SimpleNamespace(real=uid)
+
+    monkeypatch.setattr(psutil, "Process", Occupant)
+    monkeypatch.setattr(process_isolation, "os", SimpleNamespace(name=platform, getuid=lambda: 501))
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=time.monotonic))
+    monkeypatch.setattr(process_isolation, "process_group_exists", lambda *_: False)
+    monkeypatch.setattr(process_isolation, "terminate_process_tree_by_pid", lambda *a, **kw: pytest.fail("signal"))
+    presence = process_isolation.orphaned_process_tree_presence(logger, "task", expected_identity=expected)
+    outcome = reap_orphaned_process_tree(logger, "watch", expected_identity=expected)
+    assert (presence, outcome) == (("gone", "reaped") if reused else ("unknown", "unconfirmed"))
+    assert bool(waits) is not reused
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group signal revalidation")
+@pytest.mark.parametrize("case,expected_waits", [
+    ("ready", 1), ("still empty", 3), ("missing marker", 0), ("later scan", 0), ("changed", 1),
+])
+def test_linux_empty_environment_needs_fresh_worker_proof(monkeypatch, case, expected_waits):
+    """An empty exec-time read is not proof either way, even just before TERM."""
+    expected = _persisted_identity(pid=os.getpid() + 1)
+    reads, waits, signals = [], [], []
+
+    def environ():
+        reads.append(expected.pid)
+        if case == "missing marker":
+            return {"PATH": os.defpath}
+        if case == "changed" and len(reads) == 3:
+            return {PROCESS_IDENTITY_ENV: "replacement"}
+        if case == "still empty" or len(reads) == 1:
+            return {}
+        return {PROCESS_IDENTITY_ENV: TEST_MARKER}
+
+    def occupant(pid):
+        assert pid == expected.pid
+        return SimpleNamespace(create_time=lambda: expected.create_time, environ=environ,
+                               uids=lambda: SimpleNamespace(real=os.getuid()))
+
+    monkeypatch.setattr(psutil, "LINUX", True)
+    monkeypatch.setattr(psutil, "Process", occupant)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "getpgrp", lambda: 99999)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+    monkeypatch.setattr(process_isolation, "_wait_for_process_group_exit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=lambda: sum(waits)))
+    outcome = reap_orphaned_process_tree(logging.getLogger(__name__), "worker", expected_identity=expected,
+                                         retry_reads=case != "later scan")
+    assert len(waits) == expected_waits and sum(waits) <= 1
+    assert outcome == ("reaped" if case == "ready" else "unconfirmed")
+    assert signals == ([(expected.pid, signal.SIGTERM)] if case == "ready" else [])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX recycled pid")
+@pytest.mark.parametrize("retry_reads", [True, False])
+@pytest.mark.parametrize("born,outcome", [(86400, "reaped"), (0, "unconfirmed")])
+def test_linux_environment_erased_for_good_holds_no_recycled_pid(monkeypatch, retry_reads, born, outcome):
+    """A program that writes a title over its environment reads as empty until it exits."""
+    expected = _persisted_identity(pid=os.getpid() + 1)
+    waits, signals = [], []
+    monkeypatch.setattr(psutil, "LINUX", True)
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(
+        create_time=lambda: expected.create_time + born, environ=dict, uids=lambda: SimpleNamespace(real=os.getuid())))
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=lambda: sum(waits)))
+    assert reap_orphaned_process_tree(logging.getLogger(__name__), "worker", expected_identity=expected,
+                                      retry_reads=retry_reads) == outcome
+    assert len(waits) == (3 if retry_reads else 0) and not signals
 
 
 def test_open_process_identity_reports_an_unreadable_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -737,6 +953,45 @@ def test_marker_scan_skips_processes_it_cannot_inspect(monkeypatch: pytest.Monke
     )
 
 
+def test_marker_sweep_keeps_an_unverified_stamped_home(tmp_path, monkeypatch):
+    """A readable marker in a copied store does not override a denied home lookup."""
+    owner = tmp_path / "original"
+    copy = tmp_path / "copy"
+    owner.mkdir()
+    copy.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(copy))
+    env = {PROCESS_IDENTITY_ENV: TEST_MARKER, process_isolation.PROCESS_HOME_ENV: str(owner)}
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    user = psutil.Process().username()
+    signals = []
+    worker = SimpleNamespace(
+        pid=os.getpid() + 1,
+        info={"uids": SimpleNamespace(real=uid, effective=uid, saved=uid), "username": user},
+        environ=lambda: env,
+        terminate=lambda: signals.append("terminate"),
+        kill=lambda: signals.append("kill"),
+    )
+
+    def process_iter(_attrs):
+        return iter([worker])
+
+    process_iter.cache_clear = lambda: None
+    monkeypatch.setattr(psutil, "process_iter", process_iter)
+    monkeypatch.setattr(psutil, "wait_procs", lambda victims, timeout: (victims, []))
+    stat = os.stat
+
+    def deny(path, *args, **kwargs):
+        if path == str(owner):
+            raise PermissionError
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny)
+    assert processes_carrying_marker(TEST_FINGERPRINT) == [worker]  # Hub restoration is read-only.
+    outcome = reap_marked_processes(logging.getLogger(__name__), "copy", worker_fingerprint=TEST_FINGERPRINT)
+    assert signals == []
+    assert outcome == "unconfirmed"
+
+
 def test_terminate_process_tree_by_pid_refuses_changed_marker(monkeypatch: pytest.MonkeyPatch) -> None:
     expected_identity = _persisted_identity()
     changed_identity = _live_identity(
@@ -803,8 +1058,8 @@ def test_terminate_process_group_by_pgid_recovers_after_leader_exit(
     monkeypatch.setattr(os, "getpgrp", lambda: 99999)
     monkeypatch.setattr("core.process_isolation._process_group_exists", lambda *_args: True)
     monkeypatch.setattr(
-        "core.process_isolation.process_group_matches_identity",
-        lambda *_args: True,
+        "core.process_isolation.process_group_identity_status",
+        lambda *_args, **_kwargs: "match",
     )
     monkeypatch.setattr(os, "killpg", lambda _pgid, sig: signals.append(sig))
     monkeypatch.setattr(
@@ -833,8 +1088,8 @@ def test_terminate_process_group_by_pgid_refuses_unverified_group(
     monkeypatch.setattr(os, "getpgrp", lambda: 99999)
     monkeypatch.setattr("core.process_isolation._process_group_exists", lambda *_args: True)
     monkeypatch.setattr(
-        "core.process_isolation.process_group_matches_identity",
-        lambda *_args: False,
+        "core.process_isolation.process_group_identity_status",
+        lambda *_args, **_kwargs: "unknown",
     )
     monkeypatch.setattr(
         os,

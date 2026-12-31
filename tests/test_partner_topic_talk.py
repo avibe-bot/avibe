@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, select, text
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
 from modules.agents.base import AgentRequest
-from storage import message_deliveries as store, topic_list_setting
+from storage import message_deliveries as store
 from storage.background import run_update_event_transaction
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions, messages, message_deliveries
@@ -23,8 +23,6 @@ from vibe import internal_client
 def talk(partner, management_http, monkeypatch):
     engine = get_cached_sqlite_engine()
     owner = management_http('owner')
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
     wakes = []
 
     async def wake(payload, **kwargs):
@@ -321,7 +319,6 @@ def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
     engine, owner, wakes = talk
     main = 'ses_main'
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         letter = store.insert_delivery(conn, delivery_id='letter', session_id=main, priority='p3', state='queued',
             dispatch_text='letter', snapshot=store.message_snapshot(scope_id=None, session_id=main, platform='avibe',
                 author='harness', source='harness', message_type='harness', text='letter'))
@@ -540,8 +537,10 @@ async def test_main_steer_keeps_inflight_topic_response_private(
     assert seen.status_code == viewer_seen.status_code == acts.status_code == 200
     assert "private answer" not in seen.text and "confidential argument" not in seen.text and "Zebrafink" not in acts.text
     assert "Zebrafink" not in viewer_seen.text
-    # Final messages are shown nowhere. In the main chat, the owner sees every step of the Turn.
-    assert "Public answer" not in seen.text and history(engine, sid) == [("user", "Zebrafink question")]
+    # He was told nothing, and nothing came of the line about it, so he is shown the last words, and they alone. They can answer both
+    # rooms, so they stand in the topic (``core.closing_slip``). In the main chat, the owner sees every step of the Turn.
+    assert "Public answer" not in seen.text + viewer_seen.text
+    assert history(engine, sid) == [("user", "Zebrafink question"), ("result", "Public answer for the member")]
     groups = owner("GET", f"/api/sessions/{bot.session_id}/activity").get_json()["groups"]
     assert bool(groups) == bool(calls)
     # Live, too: in the main chat, for its owner alone.

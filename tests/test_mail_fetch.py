@@ -19,7 +19,7 @@ from core.mail_outside import parse_outside, parse_piece
 from core.mail_relay import Failure, RelayError
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from storage import models
-from tests.mail_relay_double import uid
+from tests.mail_relay_double import run_sync, uid
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
 from tests.test_mail_outside import KEY, LETTERS, _change, _contact, _last, post as post
@@ -38,7 +38,7 @@ def _b64(data: bytes) -> str:
 def lane(homes, monkeypatch):  # noqa: F811
     """The second lane of Two's service, driven by hand. A piece is a thousand bytes here."""
     monkeypatch.setattr(mail_outside, "PIECE", 1000)
-    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], supervisor=SimpleNamespace(run_sync=asyncio.to_thread))
+    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], supervisor=SimpleNamespace(run_sync=run_sync))
 
     def run(steps=50):
         work.service = homes.use("Two")
@@ -311,7 +311,7 @@ def test_off_costs_nothing(homes, post, large, lane):  # noqa: F811
     _contact(homes, "li@acme.example")
     large(("a.bin", _data(700)))
     with homes.use("Two").engine.begin() as conn:
-        conn.execute(models.state_meta.delete().where(models.state_meta.c.key == "letters.outside"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.outside").values(value_json="false"))
     assert lane.run() == 0 and _works(homes)  # The row away: nothing runs, nothing is lost.
 
 
@@ -319,7 +319,7 @@ def test_the_partner_is_told_and_brings_them(homes, shell, post, large, lane, mo
     row = large(("photo 1.jpg", _data(1500)), sender="x@other.example")
     said = shell("Two", "inbox", "read")[1]
     number = said.split("/")[1].split(",")[0]
-    assert 'larger files that are not here:\n  "photo 1.jpg"  1.5 KB  waits at avibe.bot\n' in said and f"`vibe inbox fetch {number}` brings them here, until " in said
+    assert 'files that are not here:\n  "photo 1.jpg"  1.5 KB  waits at avibe.bot\n' in said and f"`vibe inbox fetch {number}` brings what still waits, and shows how far the rest is. They can be had until " in said
     monkeypatch.setattr("vibe.cli_box._WAIT_SECONDS", 0)
     code, said = shell("Two", "inbox", "fetch", number)
     assert code == 75 and "on its way" in said and said.endswith("Not all of them yet.\n")
@@ -327,7 +327,7 @@ def test_the_partner_is_told_and_brings_them(homes, shell, post, large, lane, mo
     code, said = shell("Two", "inbox", "fetch", f"x@other.example/{number}")
     path = _facts(homes, row.id)["files"][0]["path"]
     assert code == 0 and said == f'files, as the sender named them; nobody has checked what is in them:\n  "photo 1.jpg"  1.5 KB  {path}\n'
-    assert "larger files" not in shell("Two", "inbox", "read", number)[1]
+    assert "files that are not here" not in shell("Two", "inbox", "read", number)[1]
     assert shell("Two", "inbox", "fetch", "999")[0] == 1
 
 

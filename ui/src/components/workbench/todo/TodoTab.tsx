@@ -2,7 +2,7 @@
 // Rows follow the shipped Inbox two-line surface (`ConversationRowBody`): first line what awaits
 // or was saved, second line the topic or chat; 急 and 不急 as quiet words at line 1 end.
 // ui/design: todo/states/*
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { BookmarkMinus, Check, ChevronRight, Ellipsis, RefreshCw } from 'lucide-react';
@@ -18,10 +18,10 @@ import { Dialog, DialogContent, DialogTitle } from '../../ui/dialog';
 import { FlipList } from '../../ui/flip-list';
 import { Popover, PopoverContent, PopoverTrigger } from '../../ui/popover';
 import { ConversationRowBody } from '../ConversationRowContent';
-import { swallowClickAfterLongPress } from '../topics/longPressGuard';
+import { selectNothingWhileHeld } from '../../../lib/fingerHold';
 import { TopicFace } from '../topics/TopicFace';
 import { TopicRowsSkeleton } from '../topics/TopicRowsSkeleton';
-import { TOPIC_LONG_PRESS_MS } from '../topics/topicMenuTypes';
+import { useRowLongPress } from '../topics/useRowLongPress';
 import { useCardOpen } from '../useCardOpen';
 import { useCardSwipe } from '../useCardSwipe';
 import { lightWhenThere } from './lightWhenThere';
@@ -67,34 +67,6 @@ function useTodoWho(todo: Pick<TodoItem, 'partner' | 'topic'>) {
   const bot = botForHandle(todo.partner);
   const name = bot ? displayName(bot) : todo.partner;
   return { bot, name, place: todo.topic ?? name };
-}
-
-/** A long press of a finger, as on a topic's row: it gives way to a scroll or a swipe. */
-function useLongPress(onLong: () => void) {
-  const timer = useRef<number | null>(null);
-  const start = useRef<{ x: number; y: number } | null>(null);
-  const clear = () => {
-    if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = null;
-    start.current = null;
-  };
-  useEffect(() => clear, []);
-  return {
-    onPointerDown: (event: PointerEvent<HTMLElement>) => {
-      if (event.pointerType !== 'touch') return;
-      start.current = { x: event.clientX, y: event.clientY };
-      timer.current = window.setTimeout(() => {
-        timer.current = null;
-        swallowClickAfterLongPress();
-        onLong();
-      }, TOPIC_LONG_PRESS_MS);
-    },
-    onPointerMove: (event: PointerEvent<HTMLElement>) => {
-      const from = start.current;
-      if (from && Math.hypot(event.clientX - from.x, event.clientY - from.y) > 8) clear();
-    },
-    clear,
-  };
 }
 
 /** Inline read-failure alert matching the shipped mail list (`LettersListView`). */
@@ -224,12 +196,14 @@ function TodoRow({
   const href = hrefOf(todo.session_id, todo.message_id);
   const opens = useCardOpen(href, () => onOpen(todo));
   const ending = todo.kind === 'ending';
-  const { row: swipeRow, sliderRef, actionRef, settling, cancel } = useCardSwipe({
+  const swipe = useCardSwipe({
     end: finePointer ? null : { mode: 'commit', onCommit: () => onStrike(todo, false) },
   });
-  const long = useLongPress(() => {
-    cancel();
-    setMenu('sheet');
+  const { row: swipeRow, sliderRef, actionRef, settling } = swipe;
+  const longPress = useRowLongPress({
+    onLongPress: () => setMenu('sheet'),
+    pointer: 'touch',
+    swipe,
   });
   const crossLabel = ending ? t('todo.stay') : t('todo.cross');
   const titleText = ending ? (folded ? place : t('todo.endOne', { topic: place })) : todo.line;
@@ -269,6 +243,7 @@ function TodoRow({
       {...swipeRow}
       onContextMenu={(event: MouseEvent<HTMLElement>) => {
         event.preventDefault();
+        if (longPress.shouldIgnoreContextMenu()) return;
         if (menu === null) {
           restoreFocusOnCloseRef.current = true;
           setMenu(finePointer ? 'popover' : 'sheet');
@@ -291,10 +266,7 @@ function TodoRow({
       )}
       <div
         ref={sliderRef}
-        onPointerDown={long.onPointerDown}
-        onPointerMove={long.onPointerMove}
-        onPointerUp={() => long.clear()}
-        onPointerCancel={() => long.clear()}
+        {...longPress.handlers}
         className="relative"
       >
         <article
@@ -586,25 +558,27 @@ function Folded({ name, label, count, children }: { name: string; label: string;
   );
 }
 
-function useOpenTodoItem() {
+/** `onLeave` runs before the page is left, so the Inbox can note the place a person comes back to. */
+function useOpenTodoItem(onLeave?: () => void) {
   const navigate = useNavigate();
   return (item: Pick<TodoItem, 'session_id' | 'message_id' | 'words'>) => {
     if (item.words && item.words.stands !== false && item.message_id) {
       lightWhenThere(item.message_id, item.words.text, { text: item.words.text, nth: item.words.nth });
     }
+    onLeave?.();
     void navigate(hrefOf(item.session_id, item.message_id));
   };
 }
 
 /** Counted waiting rows (waiting message to-dos + a lone topic-ending proposal; no pale rows,
  *  no folded 2+ endings, no crossed-off fold), reused under Unread when caught up. */
-export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
+export function TodoWaitingList({ finePointer, onLeave }: { finePointer: boolean; onLeave?: () => void }) {
   const { todos } = useTodos();
   const { strikeTodo, answerEnding } = useTodosContext();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const leavingTodoRef = useRef<{ id: string; next: string[] } | null>(null);
   const rows = useMemo(() => listedWaitingTodos(todos), [todos]);
-  const open = useOpenTodoItem();
+  const open = useOpenTodoItem(onLeave);
   const flipIds = useMemo(() => rows.map((each) => each.id), [rows]);
 
   useLayoutEffect(() => {
@@ -673,7 +647,7 @@ export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
   );
 }
 
-export function TodoTab({ finePointer }: { finePointer: boolean }) {
+export function TodoTab({ finePointer, onLeave }: { finePointer: boolean; onLeave?: () => void }) {
   const { t } = useTranslation();
   const { todos, struckToday, todosStatus, todosLoadedOnce, todosRefreshFailed } = useTodos();
   const { refreshTodos, strikeTodo, putBackTodo, answerEnding } = useTodosContext();
@@ -686,7 +660,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const pale = useMemo(() => answeredTodos(todos), [todos]);
   const proposals = useMemo(() => endingTodos(todos), [todos]);
   const single = proposals.length === 1 ? proposals[0] : null;
-  const open = useOpenTodoItem();
+  const open = useOpenTodoItem(onLeave);
 
   const flipIds = useMemo(
     () => [...rows.map((each) => each.id), ...(single ? [single.id] : []), ...pale.map((each) => each.id)],
@@ -1063,7 +1037,7 @@ export function KeptList({
   };
 
   return (
-    <section ref={sectionRef} data-kept-list="" className="flex flex-col gap-1.5 pt-2">
+    <section ref={sectionRef} data-kept-list="" onPointerDown={selectNothingWhileHeld} className="flex flex-col gap-1.5 pt-2">
       <h2 className="px-2.5 text-[12px] font-semibold text-muted">{t('todo.keptHeading')}</h2>
       {keepsRefreshFailed ? <ListLoadError message={t('todo.keepLoadError')} onRetry={refreshKeeps} /> : null}
       {keeps.length > 0 ? (

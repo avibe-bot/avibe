@@ -69,26 +69,26 @@ describe('the reads', () => {
     ]);
   });
 
-  it('take "not in this list" as an answer, and the switch being off as no incident', async () => {
+  it('treats "not in this list" as null and rejects initial reads quietly on 500', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const { api, showToast } = client();
     answers(404, { code: 'not_found' });
     expect(await api.readTopicRow('gone')).toBeNull();
-    answers(409, { code: 'topic_list_disabled' });
-    await expect(api.readTopicList([])).rejects.toMatchObject({ code: 'topic_list_disabled' });
-    answers(409, { code: 'topic_list_disabled' });
-    await expect(api.readPartnerTopicsPage({ partner: 'main' })).rejects.toMatchObject({
-      code: 'topic_list_disabled',
-      status: 409,
-    });
-    answers(409, { code: 'topic_list_disabled' });
-    await expect(api.searchTopicList({ q: 'a' })).rejects.toMatchObject({ code: 'topic_list_disabled', status: 409 });
-    answers(409, { code: 'topic_list_disabled' });
-    await expect(api.readTopicRow('s')).rejects.toMatchObject({ code: 'topic_list_disabled', status: 409 });
     expect(showToast).not.toHaveBeenCalled();
-    answers(500, {});
-    await expect(api.readTopicList([])).rejects.toThrow();
-    expect(showToast).toHaveBeenCalledTimes(1);
+    // Initial reads whose surfaces render failure in place reject quietly on 500 without a corner toast.
+    answers(500, { error: 'internal' });
+    await expect(api.readTopicList([])).rejects.toMatchObject({ status: 500 });
+    answers(500, { error: 'internal' });
+    await expect(api.readTopicPage({ place: null, limit: 30 })).rejects.toMatchObject({ status: 500 });
+    answers(500, { error: 'internal' });
+    await expect(api.readPartnerTopicsPage({ partner: 'main' })).rejects.toMatchObject({ status: 500 });
+    expect(showToast).not.toHaveBeenCalled();
+    // Cursor-based pagination still toasts on 500 because load-more appends have no inline error state.
+    answers(500, { error: 'internal' });
+    await expect(api.readTopicPage({ place: null, cursor: 'cur_1', limit: 30 })).rejects.toMatchObject({ status: 500 });
+    answers(500, { error: 'internal' });
+    await expect(api.readPartnerTopicsPage({ partner: 'main', cursor: 'cur_1' })).rejects.toMatchObject({ status: 500 });
+    expect(showToast).toHaveBeenCalledTimes(2);
   });
 });
 

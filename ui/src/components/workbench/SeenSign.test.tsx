@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { createRef, type ComponentProps, type MutableRefObject } from 'react';
-import { cleanup, render } from '@testing-library/react';
+import { cleanup, render, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
@@ -12,11 +12,17 @@ import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizati
 import { ToastProvider } from '../../context/ToastProvider';
 import { applyMessageUpdateById, fenceWindowAgainstHeld } from '../../lib/messageRevision';
 import { mergeById } from '../../lib/transcriptOrder';
+import { seenChats, useSeenChat } from '../../lib/seenChats';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
 
 vi.mock('../../context/ApiContext', () => ({ useApi: () => ({}) }));
+/** The dots on the partners' avatars. */
+const dots = vi.hoisted(() => ({} as Record<string, string>));
 vi.mock('../../context/BotsContext', () => ({
-  useBots: () => ({ botForSession: () => undefined, displayName: () => '' }),
+  useBots: () => ({
+    botForSession: () => undefined, botForHandle: (handle: string) => (handle === 'ada' ? { handle, session_id: 'ses_ada' } : undefined),
+    displayName: () => '', statusBySession: dots,
+  }),
 }));
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../context/WindowManagerContext')>()),
@@ -97,19 +103,23 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  seenChats.clear();
+  delete dots.ses_ada;
   vi.unstubAllGlobals();
   Element.prototype.animate = animate;
   Reflect.deleteProperty(Element.prototype, 'getAnimations');
   Reflect.deleteProperty(HTMLElement.prototype, 'offsetParent');
 });
 
-describe('the sign on the last message that went out to the model', () => {
+const waits = (id: string, second: number, since = second): WorkbenchMessage => ({ ...his(id, second, since), seen_waits: true });
+
+describe('the eyes on the last message of his that the instance has', () => {
   it('stands on that message alone, moves on with the next one, and says so to a screen reader', () => {
     const page = open([his('one', 1)]);
     expect(page.signed()).toEqual([]);
     page.show([his('one', 1, 2)]);
     expect(page.signed()).toEqual(['one']);
-    expect(document.querySelector('[data-seen-sign] [role="img"]')?.getAttribute('aria-label')).toBe('已看到');
+    expect(document.querySelector('[data-seen-sign] [role="img"]')?.getAttribute('aria-label')).toBe('已送达');
     // The page still holds the older row as it was.
     page.show([his('one', 1, 2), his('two', 3)]);
     expect(page.signed()).toEqual(['one']);
@@ -147,6 +157,122 @@ describe('the sign on the last message that went out to the model', () => {
     page.show([his('one', 1, 2), his('two', 3, 6), its('answer to one', 5), its('answer to two', 9)]);
     expect(page.signed()).toEqual([]);
     expect(page.travelling()).toBe(1);
+  });
+
+  it('MESSAGE-DELIVERY-347 stands from the start on a message that waits, and no words of the partner take it before the message was taken in', () => {
+    const page = open([his('one', 1, 2)]);
+    page.show([his('one', 1, 2), waits('two', 3)]);
+    expect(page.signed()).toEqual(['two']);
+    page.show([his('one', 1, 2), waits('two', 3), its('answer to one', 5)], { working: true });
+    expect([page.signed(), page.travelling()]).toEqual([['two'], 0]); // Nor does the working bubble.
+    page.show([his('one', 1, 2), { ...his('two', 3, 6), seen_read: true }, its('answer to one', 5)], { working: true });
+    expect([page.signed(), page.travelling()]).toEqual([['two'], 0]);
+    page.show([his('one', 1, 2), { ...his('two', 3, 6), seen_read: true }, its('answer to one', 5), its('answer to two', 9)]);
+    expect([page.signed(), page.travelling()]).toEqual([[], 1]);
+  });
+
+  it('blinks and goes when the Turn is over that it was put into, and not into words that were there before', () => {
+    const page = open([waits('one', 1), its('words', 5)]);
+    page.show([{ ...waits('one', 1), seen_over: true }, its('words', 5)]);
+    expect([page.signed(), page.travelling()]).toEqual([[], 1]);
+    const [ghost] = document.querySelectorAll<HTMLElement>('.z-20');
+    expect(vi.mocked(ghost.animate).mock.contexts.filter((each) => each === ghost)).toHaveLength(1);
+    expect(vi.mocked(ghost.animate).mock.calls.some(([frames]) => JSON.stringify(frames).includes('scale('))).toBe(false);
+  });
+
+  it('is on no message of the transcript while his last one waits outside it, and comes back when that is taken back', () => {
+    const page = open([his('one', 1, 2)], { seenLater: at(4) });
+    expect(page.signed()).toEqual([]);
+    page.show([his('one', 1, 2)], { seenLater: null });
+    expect(page.signed()).toEqual(['one']);
+  });
+
+  it('tells the row of its chat how it stands, once the messages are the instance’s own', () => {
+    const listed = () => renderHook(() => useSeenChat('ses_seen')).result.current;
+    const page = open([his('one', 1, 2)], { unreadHydrated: false, working: true });
+    expect(listed()).toBe(false);
+    page.show([his('one', 1, 2)], { unreadHydrated: true, working: true });
+    expect(listed()).toBe(true);
+    page.show([his('one', 1, 2)], { unreadHydrated: true, working: false }); // Taken in, and nobody is at it.
+    expect(listed()).toBe(false);
+    page.show([{ ...his('one', 1, 2), reactions: [{ emoji: '👌', by: 'agent' }] }], { unreadHydrated: true, working: true });
+    expect(listed()).toBe(false);
+    page.show([his('one', 1, 2), its('answer', 5)], { unreadHydrated: true, working: true, seenLater: new Date().toISOString() });
+    expect(listed()).toBe(true);
+    page.show([his('one', 1, 2), its('answer', 5)], { unreadHydrated: true, working: true, seenLater: null });
+    expect(listed()).toBe(false);
+    // A topic does not tell whether its partner works: that stands in the main chat, and on its avatar.
+    for (const [dot, stands] of [[undefined, false], ['running', true], ['idle', false], ['failed', false]] as const) {
+      if (dot) dots.ses_ada = dot;
+      const topic = { ...page.session, visibility: 'topic' as const, partner: 'ada' };
+      page.show([his('one', 1, 2)], { session: topic, unreadHydrated: true, working: false });
+      expect([dot, listed()]).toEqual([dot, stands]);
+    }
+  });
+
+  describe('its pupils', () => {
+    /** When they go round, by the clock of the page: each element that turned, and how far into it. */
+    let turned: { on: Element; from: number }[] = [];
+    beforeEach(() => {
+      turned = [];
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(18);
+      Element.prototype.animate = function animated(this: Element, _: unknown, timing: KeyframeAnimationOptions) {
+        if (this.matches('[data-pupils]')) turned.push({ on: this, from: -(timing.delay ?? 0) });
+        return { finished: new Promise(() => undefined), cancel: vi.fn(), id: '', playState: 'running' } as unknown as Animation;
+      } as typeof Element.prototype.animate;
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it('go round when any backend has taken it in, and again for as long as it is at it', () => {
+      const page = open([waits('one', 1)], { working: true });
+      vi.advanceTimersByTime(60_000);
+      expect(turned).toHaveLength(0);
+      page.show([his('one', 1, 2)], { working: true }); // As Claude Code, Codex and the others tell it: no `seen_read`.
+      expect(turned).toHaveLength(1);
+      vi.advanceTimersByTime(4300);
+      expect(turned).toHaveLength(2);
+      vi.advanceTimersByTime(60_000);
+      expect(turned.length).toBeGreaterThan(12);
+      const had = turned.length;
+      page.show([his('one', 1, 2)], { working: false });
+      vi.advanceTimersByTime(60_000);
+      expect(turned).toHaveLength(had);
+    });
+
+    it('go round in a topic for as long as its partner has the dot of one at work', () => {
+      const page = open([his('one', 1, 2)], { isLiveMessage: () => false });
+      vi.advanceTimersByTime(60_000);
+      expect(turned).toHaveLength(0);
+      const topic = () => page.show([his('one', 1, 2)], { session: { ...page.session, visibility: 'topic', partner: 'ada' } });
+      dots.ses_ada = 'running';
+      topic();
+      vi.advanceTimersByTime(3000);
+      expect(turned).toHaveLength(1);
+      dots.ses_ada = 'idle'; // As after a crash that took the Turn with it.
+      topic();
+      vi.advanceTimersByTime(60_000);
+      expect(turned).toHaveLength(1);
+    });
+
+    it('finish the turn they are in on the way into the answer', () => {
+      const page = open([waits('one', 1)], { working: true });
+      page.show([his('one', 1, 2)], { working: true });
+      vi.advanceTimersByTime(630);
+      page.show([his('one', 1, 2), its('answer', 5)], { working: true });
+      expect(turned).toHaveLength(2);
+      expect([turned[1].on.closest('.z-20') !== null, turned[1].from]).toEqual([true, 500]);
+      cleanup();
+      const other = open([waits('one', 1)], { working: true });
+      other.show([his('one', 1, 2)], { working: true });
+      vi.advanceTimersByTime(2000);
+      other.show([his('one', 1, 2), its('answer', 5)], { working: true });
+      expect([other.travelling(), turned.length]).toEqual([1, 3]); // At rest: only the one it began with.
+    });
   });
 
   it('stays under a failure notice, which is nobody’s face', () => {
@@ -246,5 +372,10 @@ describe('the sign on the last message that went out to the model', () => {
     expect(state(over, his('one', 1))).toMatchObject({ seen_at: at(2), seen_over: true });
     expect(state(over, his('one', 1, 7)).seen_over).toBeUndefined();
     expect(state(his('one', 1, 7), over)).toMatchObject({ seen_at: at(7) });
+    // From waiting to read, whichever copy comes last, and also within one moment.
+    const read = { ...his('one', 1, 2), seen_read: true };
+    for (const copy of [state(waits('one', 1), read), state(read, waits('one', 1)), state(waits('one', 1, 2), read), state(read, waits('one', 1, 2))]) {
+      expect([copy.seen_at, copy.seen_waits, copy.seen_read]).toEqual([at(2), undefined, true]);
+    }
   });
 });

@@ -34,11 +34,14 @@ import type {
   VaultPasskeyChangeBlockedReason,
   VaultPasskeyStatus,
 } from '@/context/ApiContext';
-import { isVaultPasskeyFallback } from './vaultBrowserHandoff';
+import { canRunDesktopVaultPasskey } from './desktopShell';
+import { isVaultPasskeyFallback, vaultPasskeyHandoff } from './vaultBrowserHandoff';
+import { isTwoPasskeysManagementEnabled } from './vaultTwoPasskeysGate';
 import { vaultErrorMessage } from './vaultErrors';
 import {
   isPasskeyRotateRevokeChosenResult,
   isPasskeyRotateRevokeResult,
+  normalizeExistingAaguid,
   samePasskeyRootWrapMeta,
   type PasskeyRotateAuthorizeContext,
   type PasskeyRotateAuthorizeResult,
@@ -76,6 +79,7 @@ export type StagedPasskeyChange = {
 export type PasskeyChangeFailureReason =
   | 'cancelled'
   | 'popup_blocked'
+  | 'verify_window_needed'
   | 'browser_fallback'
   | 'prf_unavailable'
   | 'sandbox_unavailable'
@@ -92,6 +96,7 @@ export type PasskeyChangeFailureReason =
   | 'same_store'
   | 'same_store_blocked'
   | 'legacy_apple_unconfirmed'
+  | 'unknown_store_unconfirmed'
   | 'state_changed'
   | 'root_mismatch'
   | 'proof_mismatch'
@@ -187,6 +192,7 @@ export type PasskeyChangeSandbox = {
       context: PasskeyRotateAuthorizeContext;
       wrapMeta: string;
       existingProviderId?: string | null;
+      existingAaguid?: string | null;
       uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
@@ -199,6 +205,7 @@ export type PasskeyChangeSandbox = {
       authzRegistrationOptions: Record<string, unknown>;
       records?: PasskeyRotateRecordInput[];
       existingProviderId?: string | null;
+      existingAaguid?: string | null;
       uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
@@ -231,6 +238,136 @@ export type PasskeyChangeDeps = {
   resetSandbox?: () => void;
   openAuthWindow?: (flow?: VaultPasskeyDiagnosticFlow) => VaultAuthorizationWindow | null;
 };
+
+const DESKTOP_WINDOW_CLOSE_WAIT_MS = 2_000;
+const DESKTOP_WINDOW_CLOSE_POLL_MS = 15;
+const DESKTOP_FOCUS_WAIT_MS = 1_500;
+const DESKTOP_FOCUS_POLL_MS = 50;
+const DESKTOP_WINDOW_CLOSE_WATCH_POLL_MS = 50;
+const DESKTOP_FOCUS_RECHECK_DELAY_MS = 300;
+
+function isDocumentActiveAndFocused(): boolean {
+  if (typeof document === 'undefined') return true;
+  return document.visibilityState === 'visible' && document.hasFocus();
+}
+
+type CloseFocusWatcher = {
+  /**
+   * Returns true if Avibe was unfocused ~300 ms after `win.windowClosed()` first turned true
+   * (captured right when the window closed rather than waiting 3+ s for `endWhenWindowCloses`).
+   */
+  wasFocusLostAtClose: () => Promise<boolean>;
+  stop: () => void;
+};
+
+function watchWindowCloseFocusLoss(win: VaultAuthorizationWindow): CloseFocusWatcher {
+  let samplePromise: Promise<boolean> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let sampleTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolveSample: ((lost: boolean) => void) | null = null;
+
+  const stopPolling = (): void => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const startSample = (): Promise<boolean> => {
+    if (samplePromise) return samplePromise;
+    stopPolling();
+    samplePromise = new Promise<boolean>((resolve) => {
+      resolveSample = resolve;
+      sampleTimer = setTimeout(() => {
+        sampleTimer = null;
+        resolveSample = null;
+        resolve(!isDocumentActiveAndFocused());
+      }, DESKTOP_FOCUS_RECHECK_DELAY_MS);
+    });
+    return samplePromise;
+  };
+
+  if (win.windowClosed) {
+    if (win.windowClosed()) {
+      void startSample();
+    } else {
+      pollTimer = setInterval(() => {
+        if (win.windowClosed?.()) void startSample();
+      }, DESKTOP_WINDOW_CLOSE_WATCH_POLL_MS);
+    }
+  }
+
+  return {
+    wasFocusLostAtClose: async () => {
+      if (samplePromise) return samplePromise;
+      if (win.windowClosed?.() === true) return startSample();
+      return false;
+    },
+    stop: () => {
+      stopPolling();
+      if (sampleTimer !== null) {
+        clearTimeout(sampleTimer);
+        sampleTimer = null;
+      }
+      if (resolveSample) {
+        const settle = resolveSample;
+        resolveSample = null;
+        settle(false);
+      }
+    },
+  };
+}
+
+async function waitForWindowClosed(win: VaultAuthorizationWindow, timeoutMs: number): Promise<void> {
+  if (!win.windowClosed || win.windowClosed() || timeoutMs <= 0) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer !== null) clearInterval(pollTimer);
+      if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+      resolve();
+    };
+    pollTimer = setInterval(() => {
+      if (win.windowClosed?.()) finish();
+    }, DESKTOP_WINDOW_CLOSE_POLL_MS);
+    deadlineTimer = setTimeout(finish, timeoutMs);
+  });
+}
+
+async function waitForDocumentFocus(timeoutMs: number): Promise<boolean> {
+  if (isDocumentActiveAndFocused()) return true;
+  if (timeoutMs <= 0 || typeof window === 'undefined' || typeof document === 'undefined') {
+    return isDocumentActiveAndFocused();
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = (): void => {
+      window.removeEventListener('focus', onCheck);
+      document.removeEventListener('visibilitychange', onCheck);
+      if (pollTimer !== null) clearInterval(pollTimer);
+      if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+    };
+    const finish = (focused: boolean): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(focused);
+    };
+    const onCheck = (): void => {
+      if (isDocumentActiveAndFocused()) finish(true);
+    };
+    window.addEventListener('focus', onCheck);
+    document.addEventListener('visibilitychange', onCheck);
+    pollTimer = setInterval(onCheck, DESKTOP_FOCUS_POLL_MS);
+    deadlineTimer = setTimeout(() => finish(isDocumentActiveAndFocused()), timeoutMs);
+  });
+}
 
 export type PasskeyChangeStep1Options = {
   mode?: PasskeyRotateMode;
@@ -267,6 +404,7 @@ const SERVER_REASONS: Record<string, PasskeyChangeFailureReason> = {
   passkey_same_store: 'same_store',
   passkey_same_store_blocked: 'same_store_blocked',
   passkey_legacy_apple_unconfirmed: 'legacy_apple_unconfirmed',
+  passkey_unknown_store_unconfirmed: 'unknown_store_unconfirmed',
   state_changed: 'state_changed',
   root_mismatch: 'root_mismatch',
   proof_mismatch: 'proof_mismatch',
@@ -286,6 +424,7 @@ const SANDBOX_REASONS: Record<string, PasskeyChangeFailureReason> = {
   passkey_same_store: 'same_store',
   passkey_same_store_blocked: 'same_store_blocked',
   passkey_legacy_apple_unconfirmed: 'legacy_apple_unconfirmed',
+  passkey_unknown_store_unconfirmed: 'unknown_store_unconfirmed',
   passkey_rotate_expired: 'expired',
   context_expired: 'expired',
   authorization_window_timeout: 'expired',
@@ -517,6 +656,9 @@ export async function runPasskeyChangeStep1(
     return { ok: false, stage: 'before-create', ...info };
   }
   if (!authWindow) {
+    if (vaultPasskeyHandoff() === 'fallback') {
+      return { ok: false, stage: 'before-create', reason: 'browser_fallback', code: 'authorization_popup_blocked' };
+    }
     return { ok: false, stage: 'before-create', reason: 'popup_blocked', code: 'authorization_popup_blocked' };
   }
 
@@ -538,6 +680,8 @@ export async function runPasskeyChangeStep1(
       target_factor_id: undefined,
       existing_provider_id: undefined,
       surviving_provider_id: undefined,
+      existing_aaguid: undefined,
+      surviving_aaguid: undefined,
       context: undefined,
       wrap_meta: undefined,
       code: errorCode(error),
@@ -551,6 +695,9 @@ export async function runPasskeyChangeStep1(
     const existingProviderId = explicitMode
       ? (explicitMode === 'add' ? (begin.existing_provider_id ?? null) : (begin.surviving_provider_id ?? null))
       : undefined;
+    const existingAaguid = explicitMode
+      ? normalizeExistingAaguid(explicitMode === 'add' ? begin.existing_aaguid : begin.surviving_aaguid)
+      : undefined;
 
     let tap1: PasskeyRotateAuthorizeResult;
     try {
@@ -560,6 +707,7 @@ export async function runPasskeyChangeStep1(
           context: begin.context,
           wrapMeta: oldWrapMeta,
           ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+          ...(existingAaguid !== undefined ? { existingAaguid } : {}),
         },
         authWindow.id,
       );
@@ -604,7 +752,7 @@ export async function runPasskeyChangeStep1(
     let tap2: PasskeyRotateCreateOrRevokeResult;
     try {
       // Option A: preserve authz_registration_options verbatim and NEVER pass rootMetadata
-      // or any legacy-Apple override flag from the Avibe page.
+      // or any store-override flag from the Avibe page.
       tap2 = await sandbox1.createReplacementPasskey({
         rotationId,
         serverNonce: authz.server_nonce,
@@ -612,6 +760,7 @@ export async function runPasskeyChangeStep1(
         authzRegistrationOptions: authz.authz_registration_options as Record<string, unknown>,
         ...(authz.records !== undefined ? { records: authz.records } : {}),
         ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+        ...(existingAaguid !== undefined ? { existingAaguid } : {}),
       });
     } catch (error) {
       if (errorCode(error) === 'passkey_rotate_expired') {
@@ -635,6 +784,7 @@ export async function runPasskeyChangeStep1(
         revokePayload = await sandbox1.revokePasskeyRotate({
           rotationId,
           records: authz.records ?? [],
+          ...(authz.sample_record !== undefined ? { sampleRecord: authz.sample_record } : {}),
           vaultUserHandle: authz.vault_user_handle,
         });
       } catch (error) {
@@ -684,6 +834,7 @@ export async function runPasskeyChangeStep1(
         tag1: tap2.tag1,
         ...(tap2.rewrappedRecords !== undefined ? { rewrapped_records: tap2.rewrappedRecords } : {}),
         ...(tap2.confirmLegacyNotApple === true ? { confirm_legacy_not_apple: true } : {}),
+        ...(tap2.confirmUnverifiedStore === true ? { confirm_unverified_store: true } : {}),
       })
       .catch((error) => ({
         ok: false as const,
@@ -816,11 +967,15 @@ export async function runPasskeyChangeStep2(
     return { ok: false, ...classifySandboxError(error) };
   }
   if (!authWindow) {
+    if (vaultPasskeyHandoff() === 'fallback') {
+      return { ok: false, reason: 'browser_fallback', code: 'authorization_popup_blocked' };
+    }
     return { ok: false, reason: 'popup_blocked', code: 'authorization_popup_blocked' };
   }
 
   let tap3: PasskeyRotateVerifyResult;
   let sandbox2: PasskeyChangeSandbox | null = null;
+  const desktopCloseWatch = canRunDesktopVaultPasskey() ? watchWindowCloseFocusLoss(authWindow) : null;
   try {
     sandbox2 = await getSandbox();
     tap3 = await sandbox2.verifyReplacementPasskey(
@@ -828,11 +983,21 @@ export async function runPasskeyChangeStep2(
         context: staged.verifyContext,
         stagedNewWrapMeta: staged.stagedNewWrapMeta,
         sampleRecord: staged.sampleRecord,
+        ...(staged.newProviderId !== undefined ? { uiContext: { newProviderId: staged.newProviderId } } : {}),
       },
       authWindow.id,
     );
   } catch (error) {
-    if (errorCode(error) === 'passkey_rotate_expired') {
+    const code = errorCode(error);
+    if (
+      desktopCloseWatch
+      && !isVaultPasskeyFallback(error)
+      && (code === 'authorization_window_closed' || code === 'sandbox_reset')
+      && await desktopCloseWatch.wasFocusLostAtClose()
+    ) {
+      return { ok: false, reason: 'verify_window_needed' };
+    }
+    if (code === 'passkey_rotate_expired') {
       const outcome = await resolvePasskeyRotateExpiry({
         api: deps.api,
         sandbox: sandbox2,
@@ -847,6 +1012,7 @@ export async function runPasskeyChangeStep2(
     }
     return { ok: false, ...classifySandboxError(error) };
   } finally {
+    desktopCloseWatch?.stop();
     authWindow.close();
   }
 
@@ -927,6 +1093,7 @@ export type TwoPasskeysSingleWindowOutcome =
       message?: string;
       passkey?: VaultPasskeyStatus;
       reconcile?: PendingPasskeyReconcile;
+      staged?: StagedPasskeyChange;
     };
 
 /** Outcome handed from the VaultsPage top banner into `VaultSettingsDialog` so both entrances share one finish path. */
@@ -968,6 +1135,9 @@ export async function runTwoPasskeysSingleWindowFlow(
     return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
   }
   if (!authWindow) {
+    if (vaultPasskeyHandoff() === 'fallback') {
+      return { ok: false, stage: 'before-create', reason: 'browser_fallback', code: 'authorization_popup_blocked' };
+    }
     return { ok: false, stage: 'before-create', reason: 'popup_blocked', code: 'authorization_popup_blocked' };
   }
 
@@ -987,6 +1157,8 @@ export async function runTwoPasskeysSingleWindowFlow(
       target_factor_id: undefined,
       existing_provider_id: undefined,
       surviving_provider_id: undefined,
+      existing_aaguid: undefined,
+      surviving_aaguid: undefined,
       context: undefined,
       wrap_meta: undefined,
       code: errorCode(error),
@@ -999,6 +1171,9 @@ export async function runTwoPasskeysSingleWindowFlow(
     const oldWrapMeta = begin.wrap_meta;
     const existingProviderId =
       options.mode === 'add' ? (begin.existing_provider_id ?? null) : (begin.surviving_provider_id ?? null);
+    const existingAaguid = normalizeExistingAaguid(
+      options.mode === 'add' ? begin.existing_aaguid : begin.surviving_aaguid,
+    );
 
     // Tap 1: authorize inside the top-level sandbox window (window stays open for Step 2).
     let tap1: PasskeyRotateAuthorizeResult;
@@ -1009,6 +1184,7 @@ export async function runTwoPasskeysSingleWindowFlow(
           context: begin.context,
           wrapMeta: oldWrapMeta,
           existingProviderId,
+          ...(existingAaguid !== undefined ? { existingAaguid } : {}),
           ...(options.uiContext ? { uiContext: options.uiContext } : {}),
         },
         authWindow.id,
@@ -1063,6 +1239,7 @@ export async function runTwoPasskeysSingleWindowFlow(
         authzRegistrationOptions: authz.authz_registration_options as Record<string, unknown>,
         ...(authz.records !== undefined ? { records: authz.records } : {}),
         existingProviderId,
+        ...(existingAaguid !== undefined ? { existingAaguid } : {}),
         ...(options.uiContext ? { uiContext: options.uiContext } : {}),
       });
     } catch (error) {
@@ -1096,6 +1273,7 @@ export async function runTwoPasskeysSingleWindowFlow(
           revokePayload = await sandbox1.revokePasskeyRotate({
             rotationId,
             records: authz.records ?? [],
+            ...(authz.sample_record !== undefined ? { sampleRecord: authz.sample_record } : {}),
             vaultUserHandle: authz.vault_user_handle,
           });
         } catch (error) {
@@ -1137,6 +1315,7 @@ export async function runTwoPasskeysSingleWindowFlow(
         tag1: tap2.tag1,
         ...(tap2.rewrappedRecords !== undefined ? { rewrapped_records: tap2.rewrappedRecords } : {}),
         ...(tap2.confirmLegacyNotApple === true ? { confirm_legacy_not_apple: true } : {}),
+        ...(tap2.confirmUnverifiedStore === true ? { confirm_unverified_store: true } : {}),
       })
       .catch((error) => ({
         ok: false as const,
@@ -1171,24 +1350,66 @@ export async function runTwoPasskeysSingleWindowFlow(
       newProviderId: tap2.providerId ?? null,
     };
 
-    // Detach the still-open popup BEFORE destroying Sandbox #1, then force a full cold document
-    // reload in that SAME window for brand-new Sandbox #2 (zero extra clicks, zero memory carryover).
-    const reloadSameWindow = authWindow.detachForColdReload?.() ?? null;
-    resetSandbox();
-    sandbox1 = null;
+    const desktopCloseAndReopen = canRunDesktopVaultPasskey();
+    if (desktopCloseAndReopen) {
+      // Signed macOS Desktop App: macos_vault_window.rs blocks `about:blank` once committed, so
+      // close Child #1, destroy Sandbox #1, wait for Child #1 to report closed (clearing
+      // sibling_on_screen), and wait briefly for Avibe to regain focus before opening Child #2.
+      authWindow.close();
+      resetSandbox();
+      sandbox1 = null;
 
-    verifyWindow = reloadSameWindow ? reloadSameWindow() : null;
-    if (!verifyWindow) {
-      return {
-        ok: false,
-        stage: 'after-create',
-        reason: 'cancelled',
-        code: 'authorization_window_closed',
-      };
+      await waitForWindowClosed(authWindow, DESKTOP_WINDOW_CLOSE_WAIT_MS);
+      const focused = await waitForDocumentFocus(DESKTOP_FOCUS_WAIT_MS);
+      if (!focused) {
+        skipFinallyCancel = true;
+        return {
+          ok: false,
+          stage: 'after-create',
+          reason: 'verify_window_needed',
+          staged: stagedInfo,
+        };
+      }
+
+      try {
+        verifyWindow = openAuthWindow('passkey_change');
+      } catch (error) {
+        return { ok: false, stage: 'after-create', ...classifySandboxError(error) };
+      }
+      if (!verifyWindow) {
+        if (vaultPasskeyHandoff() === 'fallback') {
+          return { ok: false, stage: 'after-create', reason: 'browser_fallback', code: 'authorization_popup_blocked' };
+        }
+        skipFinallyCancel = true;
+        return {
+          ok: false,
+          stage: 'after-create',
+          reason: 'verify_window_needed',
+          staged: stagedInfo,
+        };
+      }
+    } else {
+      // Ordinary browsers: detach the still-open popup BEFORE destroying Sandbox #1, then force a
+      // full cold document reload in that SAME window for brand-new Sandbox #2 (zero extra clicks,
+      // zero memory carryover, never triggers browser popup blockers).
+      const reloadSameWindow = authWindow.detachForColdReload?.() ?? null;
+      resetSandbox();
+      sandbox1 = null;
+
+      verifyWindow = reloadSameWindow ? reloadSameWindow() : null;
+      if (!verifyWindow) {
+        return {
+          ok: false,
+          stage: 'after-create',
+          reason: 'cancelled',
+          code: 'authorization_window_closed',
+        };
+      }
     }
 
     let tap3: PasskeyRotateVerifyResult;
     let sandbox2: PasskeyChangeSandbox | null = null;
+    const desktopCloseWatch = desktopCloseAndReopen ? watchWindowCloseFocusLoss(verifyWindow) : null;
     try {
       sandbox2 = await getSandbox();
       tap3 = await sandbox2.verifyReplacementPasskey(
@@ -1201,7 +1422,25 @@ export async function runTwoPasskeysSingleWindowFlow(
         verifyWindow.id,
       );
     } catch (error) {
-      if (errorCode(error) === 'passkey_rotate_expired') {
+      const code = errorCode(error);
+      if (
+        desktopCloseWatch
+        && !isVaultPasskeyFallback(error)
+        && (code === 'authorization_window_closed' || code === 'sandbox_reset')
+        && await desktopCloseWatch.wasFocusLostAtClose()
+      ) {
+        // Focus-race safety net: focus was sampled ~300 ms after Child #2 actually closed (not
+        // 3+ s later when `endWhenWindowCloses` rejected), so an active-window focus loss keeps
+        // `/stage` alive for a one-click verify resume.
+        skipFinallyCancel = true;
+        return {
+          ok: false,
+          stage: 'after-create',
+          reason: 'verify_window_needed',
+          staged: stagedInfo,
+        };
+      }
+      if (code === 'passkey_rotate_expired') {
         keepWindowOpenOnExpired = true;
         skipFinallyCancel = true;
         const outcome = await resolvePasskeyRotateExpiry({
@@ -1230,6 +1469,7 @@ export async function runTwoPasskeysSingleWindowFlow(
       }
       return { ok: false, stage: 'after-create', ...classifySandboxError(error) };
     } finally {
+      desktopCloseWatch?.stop();
       if (!keepWindowOpenOnExpired) verifyWindow.close();
     }
 
@@ -1320,6 +1560,7 @@ export async function runTwoPasskeysSingleWindowFlow(
 export function passkeyChangeBlockedMessage(
   t: TFunction,
   reason: VaultPasskeyChangeBlockedReason | VaultPasskeyAddBlockedReason | null | undefined,
+  twoPasskeysEnabled = isTwoPasskeysManagementEnabled(),
 ): string {
   switch (reason) {
     case 'conversion_in_flight':
@@ -1329,11 +1570,19 @@ export function passkeyChangeBlockedMessage(
     case 'legacy_registration_missing':
       return t('vaults.settings.passkey.changeBlocked.legacyRegistrationMissing');
     case 'revoke_rollback_pending':
-      return t('vaults.settings.passkey.changeBlocked.revokeRollbackPending');
+      return t(
+        twoPasskeysEnabled
+          ? 'vaults.settings.passkey.changeBlocked.revokeRollbackPending'
+          : 'vaults.settings.passkey.changeBlocked.revokeRollbackPendingStage1',
+      );
     case 'max_keys':
       return t('vaults.settings.passkey.changeBlocked.maxKeys');
     case 'not_owner':
-      return t('vaults.settings.passkey.noteMember');
+      return t(
+        twoPasskeysEnabled
+          ? 'vaults.settings.passkey.noteMember'
+          : 'vaults.settings.passkey.noteMemberStage1',
+      );
     case 'no_protected_items':
     case 'factor_unavailable':
     default:
@@ -1382,6 +1631,8 @@ export function passkeyChangeFailureMessage(
     case 'no_protected_items':
       return t('vaults.settings.passkey.changeBlocked.factorUnavailable');
     case 'invalid_request':
+    case 'legacy_apple_unconfirmed':
+    case 'unknown_store_unconfirmed':
       return t('vaults.settings.passkey.changeDialog.errors.failed');
     case 'cancelled':
     case 'commit_uncertain_unchanged':

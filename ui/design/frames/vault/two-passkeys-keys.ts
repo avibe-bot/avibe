@@ -17,6 +17,8 @@ const FIRST_CREATED = '2025-12-27T08:00:00Z';
 export const first: VaultKey = { id: 'first', createdAt: FIRST_CREATED, last: { kind: 'used', at: now } };
 /** The first one, when Avibe recorded that it is in Apple Passwords. */
 export const firstInApple: VaultKey = { ...first, place: APPLE_PASSWORDS };
+/** The first one, when its store did not say who it is: recorded as unknown, not as missing. */
+export const firstUnplaced: VaultKey = { ...first, place: null };
 export const second: VaultKey = { id: 'second', place: '1Password', createdAt: '2026-01-04T08:00:00Z', last: { kind: 'verified', at: '2026-03-12T08:00:00Z' } };
 export const secondJustNow: VaultKey = { ...second, createdAt: now, last: { kind: 'verified', at: now } };
 /** In Apple Passwords, beside a first one without a record, after its owner said the first is elsewhere. */

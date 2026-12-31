@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["computer-use-windows", "runtime-host", "src-tauri"]
+members = ["computer-use-windows", "runtime-host", "system-proxy", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

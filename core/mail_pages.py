@@ -13,11 +13,11 @@ from datetime import timedelta
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_files, mail_list, mail_names, mail_people, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_comes_down, mail_files, mail_friends as grants, mail_list, mail_names, mail_own, mail_people, mail_quiet, mail_sending, mail_threads
 from core.mail import MailError
 from core.mail_list import _among
 from core.mail_outside import NOBODY
-from storage.models import mail_friend_work as work, mail_letters as letters, mail_outbox as outbox, mail_sending as sending, state_meta
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox, mail_sending as sending, state_meta
 
 PAGE = 30
 SHOWN = 60  # Letters of an open thread at once.
@@ -39,20 +39,31 @@ def _count(facts, path):
     return func.coalesce(func.json_array_length(facts, path), 0)
 
 
-def _heads(conn, sources, keys) -> dict[str, list]:
+def _replaced(c):
+    """An ordinary mail, or a letter to an Avibe that is no friend, that its partner took back before it went. Its card in the chat says so;
+    「邮件」 has no row for what never was one."""
+    return select(outbox.c.row_id).outerjoin(sending, sending.c.row_id == outbox.c.row_id).where(
+        outbox.c.row_id == c.id, outbox.c.reason == "taken_back", or_(sending.c.row_id.is_not(None), outbox.c.stranger)).exists()
+
+
+def _heads(conn, sources, keys, *, asked=None) -> dict[str, list]:
     """The letters of these threads that may be read, oldest first, and no word of what they say. From the letters of these
-    threads alone to the conditions, never the other way: those begin at everything that ever went out or lies with the strangers."""
+    threads alone to the conditions, never the other way: those begin at everything that ever went out or lies with the strangers.
+    `asked`: the letter whose own place, its card, asks for it. That one is here, whatever became of it."""
     at, ours = letters.alias("at"), sending.alias("ours")
-    c, facts = at.c, case((func.json_valid(at.c.outside), at.c.outside))
+    c = at.c
+    facts, came = (case((func.json_valid(column), column)) for column in (c.outside, c.enclosed))
     sent = select(func.json_array_length(ours.c.files_json)).where(ours.c.row_id == c.id).scalar_subquery()
     stands = select(outbox.c.row_id).where(outbox.c.row_id == c.id, mail_threads.stands(outbox.c)).exists()
-    asks = select(outbox.c.row_id).join(ours, ours.c.row_id == outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "waiting", ours.c.state == "asks").exists()
+    asks = or_(select(outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "asks").exists(),
+               select(outbox.c.row_id).join(ours, ours.c.row_id == outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "waiting", ours.c.state == "asks").exists())
     rows = conn.execute(select(
         _key(c).label("key"), c.id, c.date, c.route, c.from_addr, c.to_addr, c.stranger, c.quiet, c.peer_instance_id,
         case((c.route == "outgoing", stands), else_=False).label("ours"),
         case((c.route == "outgoing", asks), else_=False).label("asks"),
-        (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)).label("files"),
-    ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys),
+        (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)
+         + _count(came, "$.files") + _count(came, "$.later.files")).label("files"),
+    ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys), or_(c.id == asked, ~_replaced(c)),
             or_(*(query.where(letters.c.id == c.id).exists() for _, query in sources)))).all()
     threads = {}
     for row in sorted(rows, key=lambda row: (row.date, row.id)):
@@ -115,6 +126,20 @@ def _alike(mine: str, there: str) -> int:
     return 1 if same_name and (borrowed or min(len(one), len(other)) > 3 and _slip(one, other)) else 0
 
 
+def _like_a_friend(conn, scope, address: str) -> dict | None:
+    """The same among Avibes: a friend's address that this one could be taken for. A name alone is nobody's, only the Avibe behind it is."""
+    mine, best = address.lower(), (0, None)
+    own = conn.execute(select(friends.c.name, friends.c.label, friends.c.nickname, friends.c.display_name).filter_by(**scope, added_by="@own").where(
+        friends.c.state.in_(("friend", "stopped"))))
+    known = [(one.name, one.row.label, one.shown) for one in grants.contacts(conn, scope).values()] + [(row.name, row.label, row.nickname or row.display_name) for row in own]
+    for name, label, shown in sorted(known, key=lambda each: each[1]):
+        # As if each Avibe were a domain, which is how somebody reads it.
+        theirs = f"{name or mine.partition('@')[0]}@{label}"
+        if theirs != mine and (alike := _alike(mine + ".avibe", theirs + ".avibe")) > best[0]:
+            best = alike, dict(name=shown or theirs, address=theirs)
+    return best[1]
+
+
 def _lookalike(conn, scope, address: str) -> dict | None:
     """Somebody in his Contacts whose address this could be taken for, and is not."""
     mine, best = address.lower(), (0, None)
@@ -131,7 +156,16 @@ def _question(conn, scope, row) -> dict:
     """What he has to know before he says yes to a mail of ours that waits. Asked anew each time: he may have added him since."""
     c, address = letters.c, row.to_addr
     before = conn.scalar(select(c.id).where(c.peer_instance_id == row.peer_instance_id, c.id != row.id).limit(1))
-    return dict(asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=row.digest)
+    # From which others of that partner's addresses he can let it go. The one on the letter first.
+    mine, _, here = row.from_addr.partition("@")
+    n = mail_names.names.c
+    own = conn.scalars(select(n.name).where(n.bot == select(c.from_bot).where(c.id == row.id).scalar_subquery(), n.closed_at.is_(None), ~n.removed).order_by(n.name != mine, n.name)).all()
+    if row.digest is not None:  # Under these no ordinary mail goes out.
+        own = [name for name in own if name == mine or not mail_names.reserved(name)]
+    froms = dict(froms=[f"{name}@{here.removesuffix(mail._SUFFIX)}" for name in own]) if len(own) > 1 else {}
+    if row.digest is None:  # To an Avibe that is no friend. It has no subject, no files and no other reason.
+        return dict(froms, asksWhy="stranger", first=not before, lookalike=_like_a_friend(conn, scope, address.removesuffix(mail._SUFFIX)), digest=mail_asks.digest(conn, scope, row.id))
+    return dict(froms, asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=mail_sending.on_card(conn, row.id, row.digest))
 
 
 def _box(rows) -> str:
@@ -169,13 +203,14 @@ def page(conn, book, names, *, box="all", card=None, bot=None, pages=1, like=Non
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
     words = q.split()[:mail_list.WORDS]
     shown = mail_list._names_shown(conn, scope, names) if words else None
-    sources = list(mail_list._sources(scope, box, whose, bot, strangers, name))
+    sources = list(mail_list._sources(scope, box, whose, bot, strangers, mail_list.named(conn, scope, card, name)))
+    who = mail_list._peer(whose, who)
     whole = sources if box == "junk" else list(mail_list._sources(scope, "all", None, None, strangers))
     wanted, size, at, passed, threads = int(pages) * PAGE, 4 * (PAGE + 1), None, set(), {}
     while len(threads) <= wanted:
         # Each letter is looked at once: on from the last one, past the threads that are here, in ever greater steps.
         found = mail_list._found(conn, scope, sources, who, bot, at, lambda c: [
-            ~_among(_key(c), passed), *(mail_list._saying(c, word, shown) for word in words)], size=size)
+            ~_among(_key(c), passed), ~_replaced(c), *(mail_list._saying(c, word, shown) for word in words)], size=size)
         keys = dict(conn.execute(select(letters.c.id, _key(letters.c)).where(_among(letters.c.id, {uid for _, uid in found}))).all())
         new = dict.fromkeys(keys[uid] for _, uid in found if uid in keys)  # One may have been deleted a moment ago.
         there = _heads(conn, whole, new) if new else {}
@@ -209,7 +244,8 @@ def _rows(conn, scope, names, threads) -> list[dict]:
             reason=full[last.id]["reason"] if last and last.id in full and box != "all" else None,
             deleteOn=max(ends[row.id] for row in came[key]) if last and box != "all" and all(row.id in ends for row in came[key]) else None,
             unread=bool(last and box != "junk" and (last.date, last.id) > marks[key]),
-            newest=dict(id=newest["id"], at=newest["at"], mine=newest["mine"], text=newest["first"], **_sent(newest)),
+            newest=dict(id=newest["id"], at=newest["at"], mine=newest["mine"], text=newest["first"], **_sent(newest),
+                        **(mail_comes_down.way(conn, newest["id"]) if newest["mine"] and newest["files"] and not newest["ordinary"] else {})),
             asks=next((row.id for row in reversed(rows) if row.asks), None)))
     return result
 
@@ -227,7 +263,9 @@ def _sent(row) -> dict:
     if not row["mine"]:
         return {}
     told = {key: row[key] for key in ("state", "reason", "uncertain")}
-    return dict(state=told["state"]) if row["ordinary"] else dict(delivery=told)
+    if row["ordinary"] or told["state"] == "asks":
+        return dict(state=told["state"])
+    return dict(state=told["reason"]) if told["reason"] in ("declined", "undecided", "taken_back", "label_changed") else dict(delivery=told)  # He was asked, and it ended there.
 
 
 def _find(conn, scope, uid, strangers) -> tuple[str, list]:
@@ -236,7 +274,7 @@ def _find(conn, scope, uid, strangers) -> tuple[str, list]:
     key = conn.execute(select(_key(c), c.quiet).where(c.id == uid)).first()
     if key:
         sources = list(mail_list._sources(scope, "junk" if key.quiet else "all", None, None, strangers))
-        rows = _heads(conn, sources, [key[0]]).get(key[0], [])
+        rows = _heads(conn, sources, [key[0]], asked=uid).get(key[0], [])
         if any(row.id == uid for row in rows):
             return key[0], rows
     raise MailError("changed")
@@ -255,28 +293,36 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
     if alone:  # What it answers is written on it. That need not be the newest that came before it.
         answered = select(c.in_reply_to).where(c.id == uid).scalar_subquery()
         some = [*conn.scalars(select(c.id).where(c.message_id == answered, _among(c.id, {row.id for row in rows}))), uid]
-    full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some)}
-    result = []
-    for row in conn.execute(select(c.id, c.body, c.outside, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.digest, s.reason.label("why"),
+    full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some, first=_FIRST)}
+    result, people = [], grants.contacts(conn, scope)
+    for row in conn.execute(select(c.id, c.body, c.outside, c.enclosed, c.stranger, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.digest, s.display, s.reason.label("why"),
                                    (s.approved_at.is_not(None)).label("approved")).outerjoin(
             sending, s.row_id == c.id).where(c.id.in_(some)).order_by(c.date, c.id)):
         if not (head := full.get(row.id)):
             continue
-        facts = mail_quiet._facts(conn, row)
+        text, facts = (row.body, mail_quiet._facts(conn, row)) if row.outside or row.files_json else mail_comes_down.on_page(conn, row, mine=head["mine"])
         files = facts.get("files") or [mail_files.shown(row.id, n, file) for n, file in enumerate(json.loads(row.files_json or "[]"))]
         result.append(dict(
-            id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, files=files, later=facts.get("later", []),
-            later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
+            id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=text, preview=head["first"], files=files, later=facts.get("later", []),
+            later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **({"up": facts["up"]} if "up" in facts else {}), **_sent(head),
             **(_question(conn, scope, row) if head["state"] == "asks" else {}),
-            # Of ours, under which address and which subject it goes: neither need be that of the thread.
-            **({"from": row.from_addr.removesuffix(mail._SUFFIX), "subject": row.subject,
+            # An ordinary mail of ours as it goes, or went. The page builds its own elements of it by its list of tags; without it the text is all there is.
+            # And without a text there is none: he took it back, under a version that left the page behind.
+            **(dict(html=page) if row.digest is not None and row.body and (page := mail_sending.formatted(conn, row.id, bool(row.approved))) else {}),
+            # Of ours, under which name, address and subject it goes: none need be that of the thread, nor what its partner is called by now.
+            **({"from": row.from_addr.removesuffix(mail._SUFFIX), "fromName": row.display or None, "subject": row.subject,
                 "otherSubject": mail_threads.matter(row.subject) != mail_threads.matter(summary[0]["subject"])} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
+        if head["state"] == "asks" and (one := grants.of(people, f"{row.to_addr.partition('@')[0]}@{row.peer_instance_id}")):
+            result[-1]["who"].update(kind="friend", id=one.id)  # He has become one while it waited: nobody is told that he is not in Contacts.
     last = next((row for row in reversed(rows) if row.route == "incoming"), None)
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (
         ordinary and (last.peer_instance_id == NOBODY or mail_people.holds(conn, scope, last.peer_instance_id)))
-    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] and not alone else None, last=last.id if last else None, blockable=blockable,
-                addable=not last or last.peer_instance_id != NOBODY)
+    # One of his own Avibes under another key: 「是我的」 on its card is the answer, not adding or blocking it.
+    peer = grants._friend(conn, scope, last.peer_instance_id) if last and not ordinary else None
+    own = bool(peer) and peer.state != "ended" and peer.added_by == mail_own.OWN and not mail_own.missing(conn, scope, peer.instance_id)
+    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] and not alone else None, last=last.id if last else None, blockable=blockable and not own,
+                addable=not own and (not last or last.peer_instance_id != NOBODY))
 
 
 def look(conn, book, uid, *, strangers=True) -> dict:

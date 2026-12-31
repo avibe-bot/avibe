@@ -349,6 +349,60 @@ async def test_model_headers_never_become_typed_words(ready, engine, session, tr
         assert [row['text'] for row in rows[-2:]] == ['', 'corrected']
 
 
+@pytest.mark.parametrize(('has_handoff', 'with_file'), [(False, False), (True, False), (True, True)])
+async def test_spoken_guidance_never_becomes_typed_words_after_edits(
+    ready, engine, session, transcript, has_handoff, with_file,
+):
+    from core.agent_input import AgentInputMetadata
+    from core.session_handoff import render_backend_handoff
+    from modules.im.base import FileAttachment
+
+    handoff = render_backend_handoff(
+        session, {'from_backend': 'codex'}, to_backend='vibey', messages=[], has_older=False, open_work=[],
+    ) if has_handoff else None
+    quoted = '\n\n[Avibe handoff]\nquoted by the user\n[End of Avibe handoff]\n\n---'
+    body = '看我今天的 todo？' + quoted
+    mid = _input(engine, session, body)
+    files = [FileAttachment('todo.txt', 'text/plain', local_path='/fixture/todo.txt')] if with_file else []
+    suffix = '\n\n[User Attachments]\n- File: /fixture/todo.txt (text/plain)' if with_file else ''
+    rendered = await ready.harness.agent._render_input(
+        session, body, files, AgentInputMetadata(user_id='u1', user_name='Alice', source='web',
+                                                original_hardware_input=True, handoff=handoff),
+    )
+    consumed = await transcript.consume_input(session, mid, rendered)
+    assert 'one short spoken sentence' in consumed.message.content[0].text
+
+    async def editor_body():
+        detail = await request(ready, session, 'detail', id=mid)
+        part = detail['parts'][0]
+        return part.get('edit_text', part['text'])
+
+    model_body = await editor_body()
+    if handoff:
+        assert model_body.startswith(handoff + '\n\n')
+    # Edit the words in place twice, replace the whole body including its
+    # model header, and then edit that plain text again.
+    for edited_words, keep_prefix in (
+        ('看我明天的 todo？' + quoted, True), ('看我后天的 todo？' + quoted, True),
+        ('本周有什么？', False), ('下周有什么？', False),
+    ):
+        edited = model_body.replace(body, edited_words, 1) if keep_prefix else edited_words
+        result = await save(ready, session, change(mid, edited))
+        assert result['ok'], result
+        lead = json.loads(_capture(engine, session).body)['units'][-1][0]
+        assert lead['input']['typed'] == edited_words
+        mid = lead['row_id']
+        with engine.connect() as conn:
+            row = next(row for row in messages_service.list_session_messages(conn, session_id=session)['messages']
+                       if row['id'] == mid)
+            assert row['text'] == edited_words
+        model_body = await editor_body()
+        assert model_body == edited
+        model_input = (await _view(transcript, session)).messages[-1].content[0].text
+        assert model_input == edited + suffix
+        body = edited_words
+
+
 async def test_watch_arrival_resumes_after_edit(ready, engine, session, transcript, monkeypatch):
     from core.session_turns import DeliveryRequest
     from tests.test_session_delivery_fsm import _Controller, _context
@@ -545,6 +599,177 @@ async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, ses
     assert doc['activity_events'] and context_view(entries).messages == (await _view(transcript, session)).messages
     assert (await back(ready, session, edited['saved_point_id']))['ok']
     assert groups() == original
+
+
+async def _says(engine, transcript, sid, *words):
+    """One response with a `vibe send` for each of these words, as ``core.speech.speak`` leaves them: the word is no row of the
+    context, and names the place of the response."""
+    calls = tuple(ToolCallBlock(f'say_{word}', 'bash', {'command': f'vibe send <<< {word}'}) for word in words)
+    lead = await transcript.append_response(sid, assistant('', calls=calls), final=False)
+    with engine.begin() as conn:
+        for word in words:
+            row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', source='agent', message_type='result', text=word)
+            conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, call_seq) "
+                                 "VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", (row['id'], sid, sid, row['created_at'], lead.context_seq))
+    for call in calls:
+        await transcript.append_tool_result(sid, ToolResultMessage(call.id, call.name, (text('Sent.'),)), details={})
+    return lead
+
+
+def _heard(engine, sid):
+    """What stands on the page. The search in the chat, the search of all, and what the Agent finds of itself say the same."""
+    with engine.connect() as conn:
+        shown = [row['text'] for row in messages_service.list_session_messages(
+            conn, session_id=sid, types=messages_service.TRANSCRIPT_TYPES)['messages'] if row['author'] == 'agent' and row['text'].startswith('word')]
+        found = [word for word in ('word one', 'word two', 'word three', 'word late') if messages_service.find_in_session(conn, session_id=sid, query=word)['total']]
+        assert found == [word for word in ('word one', 'word two', 'word three', 'word late') if messages_service.search_messages(conn, query=word)['total']]
+    own = [row['text'] for row in sql(engine, f"SELECT text FROM transcript WHERE session_id = '{sid}' AND text LIKE 'word%' ORDER BY at")]
+    assert sorted(shown) == sorted(found) == sorted(own)
+    return shown
+
+
+async def test_what_was_said_with_a_call_goes_and_comes_back_with_it(ready, engine, session, transcript):
+    """The owner took an afternoon out of a chat, and the Agent's four answers stood on without his questions (2026-12-30)."""
+    from storage import message_reactions, message_todos
+
+    one, two = await _says(engine, transcript, session, 'word one'), await _says(engine, transcript, session, 'word two', 'word three')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    with engine.begin() as conn:
+        word = conn.exec_driver_sql("SELECT id FROM messages WHERE content_text = 'word two'").scalar()
+        conn.exec_driver_sql("INSERT INTO message_keeps (person, message_id, place, kept_at) VALUES (?, ?, '', '2026-12-30T00:00:00Z')", (message_reactions.OWNER, word))
+    assert _heard(engine, session) == ['word one', 'word two', 'word three']
+    saved = await save(ready, session, {'op': 'delete', 'id': two.row_id})  # A part of the Turn alone.
+    assert saved['ok'] and _heard(engine, session) == ['word one']
+    with engine.connect() as conn:  # What he has kept he finds all the same.
+        assert [row['line'] for row in message_todos.keeps(conn, None)['keeps']] == ['word two']
+    await _says(engine, transcript, session, 'word late')  # And it goes on speaking.
+    await transcript.append_response(session, assistant('{}'), final=True)
+    assert _heard(engine, session) == ['word one', 'word late']
+    again = await save(ready, session, {'op': 'delete', 'id': one.row_id})
+    assert again['ok'] and _heard(engine, session) == ['word late']
+    assert (await back(ready, session, again['saved_point_id']))['ok'] and _heard(engine, session) == ['word one', 'word late']
+    assert (await back(ready, session, saved['saved_point_id']))['ok'] and _heard(engine, session) == ['word one', 'word two', 'word three']
+
+
+async def test_an_edited_call_keeps_what_was_said_until_it_goes_itself(ready, engine, session, transcript):
+    lead = await _says(engine, transcript, session, 'word one')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    edited = await save(ready, session, change(lead.row_id, 'Sent, and shortened.', 1))
+    assert edited['ok'], edited
+    assert _heard(engine, session) == ['word one']
+    assert (await save(ready, session, insert('something else')))['ok'] and _heard(engine, session) == ['word one']
+    new = next(unit[0]['row_id'] for unit in json.loads(_capture(engine, session).body)['units'] if 'shortened' in json.dumps(unit))
+    assert new != lead.row_id
+    gone = await save(ready, session, {'op': 'delete', 'id': new})
+    assert gone['ok'] and _heard(engine, session) == []
+
+
+def _written_as_before(monkeypatch, engine):
+    """The writer of a version until 2026-12-30: it knew nothing of words, and left them all on the page."""
+    for module in (context_save, context_versions):
+        def before(head, document, tokens, pack=module.pack):
+            if document.get('rewrite', {}).pop('words', None) is not None:
+                with engine.connect() as conn:
+                    words = conn.exec_driver_sql("SELECT id FROM messages WHERE content_text LIKE 'word%'").scalars().all()
+                document['display'] = [*document['display'], *(mid for mid in words if mid not in document['display'])]
+            return pack(head, document, tokens)
+
+        monkeypatch.setattr(module, 'pack', before)
+
+
+@pytest.mark.parametrize('how', ['taken out', 'edited'])
+async def test_a_version_saved_before_words_were_asked_about_shows_none_without_its_call(ready, engine, session, transcript, monkeypatch, how):
+    """They are there on somebody's machine, and nobody writes in them."""
+    one, two = await _says(engine, transcript, session, 'word one'), await _says(engine, transcript, session, 'word two')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    with monkeypatch.context() as older:
+        _written_as_before(older, engine)
+        saved = await save(ready, session, {'op': 'delete', 'id': two.row_id} if how == 'taken out' else change(two.row_id, 'Sent, and shortened.', 1))
+        assert saved['ok'], saved
+        old = _save(engine, session)
+    left = ['word one'] if how == 'taken out' else ['word one', 'word two']
+    assert _heard(engine, session) == left
+    # The next edit writes it down, and the way back is what it was.
+    assert (await save(ready, session, insert('something else')))['ok'] and _heard(engine, session) == left
+    assert (await back(ready, session, saved['saved_point_id']))['ok'] and _heard(engine, session) == ['word one', 'word two']
+    with engine.connect() as conn:
+        assert points_api._read(conn, session, old, None)['messages_removed'] == 2 - len(left)
+    assert (await back(ready, session, old))['ok'] and _heard(engine, session) == left
+
+
+@pytest.mark.parametrize('condensed', ['by this version', 'by the one before'])
+@pytest.mark.parametrize('how', ['taken out', 'edited'])
+async def test_a_memo_over_an_old_edit_costs_no_word_its_place(ready, engine, session, transcript, monkeypatch, how, condensed):
+    """An edited response leaves the units too, when a memo folds it. That is no proof that it was taken out."""
+    one, two = await _says(engine, transcript, session, 'word one'), await _says(engine, transcript, session, 'word two')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    with monkeypatch.context() as older:
+        _written_as_before(older, engine)
+        assert (await save(ready, session, {'op': 'delete', 'id': two.row_id} if how == 'taken out' else change(two.row_id, 'Sent, and shortened.', 1)))['ok']
+        left = ['word one'] if how == 'taken out' else ['word one', 'word two']
+        for n in range(3):
+            await _turn(engine, transcript, session, f'more {n}')
+        await _condense(transcript, session, 'the memo')
+        assert _heard(engine, session) == left
+        old = _save(engine, session) if condensed == 'by the one before' else None
+    later = await save(ready, session, insert('something else'))
+    assert later['ok'] and _heard(engine, session) == left
+    assert (await back(ready, session, later['saved_point_id']))['ok'] and _heard(engine, session) == left
+    if old:  # Here nobody can tell any more. A word too many is the smaller harm.
+        assert (await back(ready, session, old))['ok'] and _heard(engine, session) == ['word one', 'word two']
+
+
+async def test_what_was_taken_out_of_the_part_a_memo_kept_is_gone_for_certain(ready, engine, session, transcript, monkeypatch):
+    """Older than the memo, and later than a response the memo kept: no memo has folded it."""
+    await _says(engine, transcript, session, 'word one')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    for n in range(3):
+        await _turn(engine, transcript, session, f'more {n}')
+    first = await transcript.append_response(session, assistant('kept'), final=False)
+    two = await _says(engine, transcript, session, 'word two')
+    await _condense(transcript, session, 'the memo')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    responses = [row['row_id'] for unit in json.loads(_capture(engine, session).body)['units'] for row in unit if row['kind'] == 'response']
+    assert responses[:2] == [first.row_id, two.row_id]
+    with monkeypatch.context() as older:
+        _written_as_before(older, engine)
+        assert (await save(ready, session, {'op': 'delete', 'id': two.row_id}))['ok']
+    assert _heard(engine, session) == ['word one']
+
+
+async def test_the_memo_that_is_left_alone_keeps_nothing_said_after_it(ready, engine, session, transcript, monkeypatch):
+    """The very chat of 2026-12-30: all since the memo was taken out, and the memo alone is left."""
+    await _says(engine, transcript, session, 'word one')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    for n in range(3):
+        await _turn(engine, transcript, session, f'more {n}')
+    await _condense(transcript, session, 'the memo')
+    await _says(engine, transcript, session, 'word two')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    rest = [block['id'] for block in (await request(ready, session))['blocks'] if block['kind'] not in ('system', 'memo')]
+    with monkeypatch.context() as older:
+        _written_as_before(older, engine)
+        saved = await save(ready, session, *({'op': 'delete', 'id': key} for key in rest))
+    assert saved['ok'] and not json.loads(_capture(engine, session).body)['units'] and _heard(engine, session) == ['word one']
+    with engine.connect() as conn:  # What a return would take off the page is counted as the page shows it.
+        assert points_api._read(conn, session, saved['saved_point_id'], None)['messages_removed'] == 0
+    await _says(engine, transcript, session, 'word late')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    with engine.connect() as conn:
+        assert points_api._read(conn, session, saved['saved_point_id'], None)['messages_removed'] == 2  # The word, and the last message.
+    assert (await back(ready, session, saved['saved_point_id']))['ok'] and _heard(engine, session) == ['word one', 'word two']
+
+
+async def test_back_at_a_point_only_what_was_said_until_then_stands(ready, engine, session, transcript):
+    await _says(engine, transcript, session, 'word one')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    point = _save(engine, session)
+    await _says(engine, transcript, session, 'word two')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    returned = await back(ready, session, point)
+    assert returned['ok'] and _heard(engine, session) == ['word one']
+    await _says(engine, transcript, session, 'word late')
+    assert _heard(engine, session) == ['word one', 'word late']
 
 
 def test_context_edit_and_public_text_keep_image_attachment_suffix_immutable():

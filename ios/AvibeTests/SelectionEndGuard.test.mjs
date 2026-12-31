@@ -6,7 +6,6 @@ const require = createRequire(import.meta.url);
 const {
   isProtectedPunctuationBoundary,
   graphemeTokens,
-  isSingleWord,
   classifyTouchGesture,
   shouldTakeCandidateByRects,
   isPointNearSelectionHandle,
@@ -47,8 +46,11 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
     b.nodes = [];
     for (const seg of b.segments) {
       if (seg.br || seg.replacedTag) {
-        const el = { nodeType: 1, tagName: seg.br ? 'BR' : seg.replacedTag, parentElement: seg.blockEl || bubbleEl, _bubble: bubbleEl };
-        if (seg.blockEl && seg.blockEl.childNodes) seg.blockEl.childNodes.push(el);
+        const el = { nodeType: 1, tagName: seg.br ? 'BR' : seg.replacedTag, parentElement: seg.blockEl || bubbleEl, _bubble: bubbleEl, previousSibling: null };
+        if (seg.blockEl && seg.blockEl.childNodes) {
+          el.previousSibling = seg.blockEl.childNodes[seg.blockEl.childNodes.length - 1] || null;
+          seg.blockEl.childNodes.push(el);
+        }
         allWalkerNodes.push(el);
         continue;
       }
@@ -68,17 +70,23 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
             parentElement: blockEl,
             childNodes: [],
             closest: (sel) => bubbleEl.closest(sel),
+            _bubble: bubbleEl,
           }
         : blockEl;
+      if (seg.inlineTag) allWalkerNodes.push(parentEl);
       const node = {
         nodeType: 3,
         data: seg.text,
         parentElement: parentEl,
+        previousSibling: parentEl.childNodes[parentEl.childNodes.length - 1] || null,
         _bubble: bubbleEl,
         _rects: seg.rects,
       };
       parentEl.childNodes.push(node);
-      if (seg.inlineTag) blockEl.childNodes.push(parentEl);
+      if (seg.inlineTag) {
+        parentEl.previousSibling = blockEl.childNodes[blockEl.childNodes.length - 1] || null;
+        blockEl.childNodes.push(parentEl);
+      }
       b.nodes.push(node);
       allTextNodes.push(node);
       allWalkerNodes.push(node);
@@ -156,9 +164,15 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
   let lastWriteDir = null;
   const writes = [];
   const timers = [];
-  let followRequests = 0;
+  const followRequestsList = [];
   const followSeqs = [];
+  const dispatchedEvents = [];
   let now = 1000;
+
+  globalThis.document.dispatchEvent = (ev) => {
+    dispatchedEvents.push(ev);
+    return true;
+  };
 
   const sel = {
     get rangeCount() { return curRange ? 1 : 0; },
@@ -184,7 +198,7 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
     nowFn: () => now,
     setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length - 1; },
     clearTimer: (id) => { timers[id] = null; },
-    onRequestFollow: (seq) => { followRequests += 1; followSeqs.push(seq); },
+    onRequestFollow: (seq, mode) => { followRequestsList.push({ seq, mode: mode || 'coarse' }); followSeqs.push(seq); },
     postLiftMs: 35,
   });
 
@@ -198,7 +212,9 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
     controller,
     writes,
     touchStart,
-    get followRequests() { return followRequests; },
+    dispatchedEvents,
+    get followRequests() { return followRequestsList.length; },
+    get followCalls() { return followRequestsList; },
     get followSeqs() { return followSeqs; },
     get lastFollowSeq() { return followSeqs.length > 0 ? followSeqs[followSeqs.length - 1] : 0; },
     get lastWriteDir() { return lastWriteDir; },
@@ -254,7 +270,7 @@ test('isProtectedPunctuationBoundary table', () => {
   }
 });
 
-test('graphemeTokens & isSingleWord', () => {
+test('graphemeTokens', () => {
   assert.deepEqual(
     graphemeTokens('回😀晚').map((t) => [t.text, t.start, t.end]),
     [['回', 0, 1], ['😀', 1, 3], ['晚', 3, 4]],
@@ -263,12 +279,6 @@ test('graphemeTokens & isSingleWord', () => {
     graphemeTokens('好👍🏽？').map((t) => [t.text, t.start, t.end]),
     [['好', 0, 1], ['👍🏽', 1, 5], ['？', 5, 6]],
   );
-  assert.equal(isSingleWord('晚'), true);
-  assert.equal(isSingleWord('准备'), true);
-  assert.equal(isSingleWord('😀'), true);
-  assert.equal(isSingleWord('晚两天走'), false);
-  assert.equal(isSingleWord('好的我知道了'), false);
-  assert.equal(isSingleWord('3点半起飞'), false);
 });
 
 test('classifyTouchGesture & isPointNearSelectionHandle (dx/dy box 44 pt)', () => {
@@ -293,7 +303,7 @@ test('classifyTouchGesture & isPointNearSelectionHandle (dx/dy box 44 pt)', () =
 // Reader A P1-1 (A, B, C, C2) & Reader B P1-4 (line-2 jump)
 // ============================================================
 
-test('Reader A case A: overshoot right of short last line keeps last clause', () => {
+test('Reader A case A: overshoot right of short last line (at measured line-2 finger y=272 & all y=287) keeps last clause', () => {
   const l1 = '明天上午我们一起去机场确认一下，';
   const l2 = '好的我知道了';
   const text = l1 + l2;
@@ -304,19 +314,20 @@ test('Reader A case A: overshoot right of short last line keeps last clause', ()
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
   env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 215, 234);
+  // Real WebKit line-2 probe: fingerY=272 -> probeY=234 (l2 midY), x=215 right of short l2
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 215, 272);
   env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, text.length]);
 
-  // Also lower at x=250, y=262 and after lift:
-  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 250, 262);
-  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 250, 262);
+  // Also lower at x=250, y=287 (+42 pt below l2.bottom=245, where WebKit says "all") and after lift:
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 250, 287);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 250, 287);
   env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
   env.runTimers();
   assert.deepEqual(env.getOffsets(), [0, text.length]);
 });
 
-test('Reader A case B: below single line at left (x=60, y=245) keeps whole line', () => {
+test('Reader A case B: below single line at left (x=60, y=264 = +42 pt where WebKit says all) keeps whole line', () => {
   const text = '回程哪天？晚两天走';
   const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
   const n = env.bubbles[0].nodes[0];
@@ -324,7 +335,7 @@ test('Reader A case B: below single line at left (x=60, y=245) keeps whole line'
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
   env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 60, 245);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 60, 264);
   env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, text.length]);
 });
@@ -358,7 +369,7 @@ test('Reader A case C2: finger above first line keeps prefix before opening quot
   assert.deepEqual(env.getOffsets(), [0, 5]);
 });
 
-test('Reader B P1-4: finger right of short line 2 does NOT snap back up to line 1', () => {
+test('Reader B P1-4: finger right of short line 2 (at measured line-2 y=274) does NOT snap back up to line 1', () => {
   const l1 = '明天上午我们一起去机场，确认一下回程哪天？';
   const l2 = '晚两天走';
   const text = l1 + l2;
@@ -369,7 +380,7 @@ test('Reader B P1-4: finger right of short line 2 does NOT snap back up to line 
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
   env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 185, 234);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 320, 274);
   env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, text.length]);
 });
@@ -533,9 +544,9 @@ test('touchesCancelled clears drag & post-lift state so later system changes are
   assert.equal(env.writes.length, 0);
 });
 
-test('two blocks (<p> to <p>) and <br> stop the walk', () => {
-  // Two <p> blocks inside one bubble
-  {
+test('single <p> to <p> and <br> cross only for line-end far-right rule; double <br> and backwards stop', () => {
+  // Two <p> blocks: finger at ？ (x=99, far right of 晚 [30..44]) -> takes ？; finger near 晚 (x=40) -> keeps 晚
+  for (const [x, expNodeIdx, expOff] of [[99, 0, 5], [40, 1, 1]]) {
     const env = makeRectDOM({
       bubbles: [{
         id: 'b1',
@@ -549,11 +560,12 @@ test('two blocks (<p> to <p>) and <br> stop the walk', () => {
     env.touchStart(37, 211);
     env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
     env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', x, 211);
     env.setRange(n0, 0, n1, 1); env.controller.onSelectionChange(env.sel);
-    assert.equal(env.getNodes()[1], n1, 'must not walk across block boundary');
+    assert.equal(env.getNodes()[1], env.bubbles[0].nodes[expNodeIdx], `P->P x=${x}`);
+    assert.deepEqual(env.getOffsets(), [0, expOff], `P->P x=${x} off`);
   }
-  // <br> inside one <p>
+  // Double <br> stops the walk (at most ONE border)
   {
     const pBlock = { nodeType: 1, tagName: 'P', isContentEditable: false, parentElement: null, childNodes: [], closest: () => null };
     const env = makeRectDOM({
@@ -562,7 +574,8 @@ test('two blocks (<p> to <p>) and <br> stop the walk', () => {
         segments: [
           { text: '回程哪天？', rects: lineRects('回程哪天？', 30, 200), blockEl: pBlock },
           { br: true, blockEl: pBlock },
-          { text: '晚两天走', rects: lineRects('晚两天走', 30, 223), blockEl: pBlock },
+          { br: true, blockEl: pBlock },
+          { text: '晚两天走', rects: lineRects('晚两天走', 30, 246), blockEl: pBlock },
         ],
       }],
     });
@@ -574,7 +587,7 @@ test('two blocks (<p> to <p>) and <br> stop the walk', () => {
     env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
     env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
     env.setRange(n0, 0, n1, 1); env.controller.onSelectionChange(env.sel);
-    assert.equal(env.getNodes()[1], n1, 'must not walk across <br>');
+    assert.equal(env.getNodes()[1], n1, 'must not walk across double <br>');
   }
 });
 
@@ -593,7 +606,7 @@ test('data-own-bubble works identically to data-message-bubble', () => {
   assert.deepEqual(env.getOffsets(), [0, 5]);
 });
 
-test('handle drag with multiple changes across a mark is untouched and sends zero follow requests', () => {
+test('handle drag with multiple changes across a mark is untouched and sends one handle-mode follow', () => {
   const text = '回程哪天？晚两天走';
   const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
   const n = env.bubbles[0].nodes[0];
@@ -604,7 +617,8 @@ test('handle drag with multiple changes across a mark is untouched and sends zer
     env.setRange(n, 0, n, end);
     env.controller.onSelectionChange(env.sel);
   }
-  assert.equal(env.followRequests, 0, 'handle drag must never request follow');
+  assert.equal(env.followCalls.length, 1, 'handle drag sends exactly one follow');
+  assert.equal(env.followCalls[0].mode, 'handle', 'follow must be handle mode');
   assert.equal(env.writes.length, 0);
   assert.deepEqual(env.getOffsets(), [0, 8]);
 });
@@ -645,24 +659,24 @@ test('stop at initial anchor word, space stops walk, RTL skipped, multi-touch st
     env.setRange(n, 2, n, 5); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [2, 5], 'must not step forward across initial anchor start (3)');
   }
-  // Outer-mark x bound: finger far left of mark (x=60 < 86-14) on same line with single word -> rejected.
+  // Outer-mark x bound: finger far left of mark (x=60 < 86-14) on same line -> rejected.
   {
     const markRect = { left: 86, right: 100, top: 200, bottom: 222, width: 14, height: 22 };
     const wordRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 60, fingerY: 211 }), false);
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, fingerX: 60, fingerY: 211 }), false);
   }
-  // y-on-mark-line check: multi-word ("3点半起飞", isOneWord=false) at mark x=99 but y=245 below line -> rejected.
+  // y limit check: finger at y=262 (+40 pt below bottom=222, where WebKit says "all") -> rejected.
   {
     const markRect = { left: 86, right: 101, top: 200, bottom: 222, width: 15, height: 22 };
     const wordRect = { left: 100, right: 110, top: 200, bottom: 222, width: 10, height: 22 };
     const edgeRect = { left: 150, right: 164, top: 200, bottom: 222, width: 14, height: 22 };
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, isOneWord: false, fingerX: 99, fingerY: 245 }), false);
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, fingerX: 99, fingerY: 262 }), false);
   }
   // RTL (mark right of word on same line, fingerX inside [markLeft-markW, wordMidX]): only RTL guard rejects.
   {
     const markRect = { left: 120, right: 134, top: 200, bottom: 222, width: 14, height: 22 };
     const wordRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 106.5, fingerY: 211 }), false);
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, fingerX: 106.5, fingerY: 211 }), false);
   }
   // Multi-touch stands down until all fingers are up.
   {
@@ -841,9 +855,9 @@ test('autoscroll, emoji, two marks, split bold/link, end-of-message, 3点半起�
 // Round 3: P1/P2 repairs + 5 uncovered mutation guards
 // ============================================================
 
-test('Round 3 P1: rule (b) one-word requires sameLine and y in [top-tol, bottom+20]', () => {
-  // 1) 「好的，谢谢」 dragged below message: y=211, 231, 242 -> mark; y=262, 300 -> keeps 「好的，谢谢」!
-  for (const [y, expected] of [[211, [0, 3]], [231, [0, 3]], [242, [0, 3]], [262, [0, 5]], [300, [0, 5]]]) {
+test('Measured offset y bounds: same-line unified [top-tol, bottom+36], wrapped probeY, and backward +4.5', () => {
+  // 1) 「好的，谢谢」 ([200..222]): y=211, 231, 250, 258 (<= bottom+36) -> mark; y=262, 300 (>= bottom+40, "all") -> keeps 「好的，谢谢」!
+  for (const [y, expected] of [[211, [0, 3]], [231, [0, 3]], [250, [0, 3]], [258, [0, 3]], [262, [0, 5]], [300, [0, 5]]]) {
     const text = '好的，谢谢';
     const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
     const n = env.bubbles[0].nodes[0];
@@ -858,11 +872,12 @@ test('Round 3 P1: rule (b) one-word requires sameLine and y in [top-tol, bottom+
     assert.deepEqual(env.getOffsets(), expected, `好的，谢谢 y=${y}`);
   }
 
-  // 2) Full line 1 ending in 「，」, last line 「谢谢」: overshoot far right on line 2 (y=236, y=262) keeps 「谢谢」!
-  //    While thumb 20 pt under line 1 middle (y=231) still reaches the mark via rule (a)!
+  // 2) Full line 1 ([200..222]) ending in 「，」, last line 「谢谢」 ([223..245]):
+  //    finger at y=274 (probeY=236 on line 2) and y=287 (+42 pt below l2, "all") keeps 「谢谢」;
+  //    finger at y=231 (probeY=193) and y=252 (probeY=214 on line 1) takes 「，」!
   const l1 = '我们明天上午出发去上海开会讨论新的产品计划，';
   const l2 = '谢谢';
-  for (const [x, y, expected] of [[330, 236, [0, l1.length + l2.length]], [330, 262, [0, l1.length + l2.length]], [331, 231, [0, l1.length]]]) {
+  for (const [x, y, expected] of [[330, 274, [0, l1.length + l2.length]], [330, 287, [0, l1.length + l2.length]], [331, 231, [0, l1.length]], [331, 252, [0, l1.length]]]) {
     const text = l1 + l2;
     const rects = [...lineRects(l1, 30, 200), ...lineRects(l2, 30, 223)];
     const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
@@ -878,8 +893,9 @@ test('Round 3 P1: rule (b) one-word requires sameLine and y in [top-tol, bottom+
     assert.deepEqual(env.getOffsets(), expected, `wrapped 谢谢 (${x},${y})`);
   }
 
-  // 3) Mirrored 「明天「回程」」: finger above line (y=180, y=120) keeps 「明天」; on-line (y=211, 195) takes 「!
-  for (const [y, expected] of [[211, [2, 5]], [195, [2, 5]], [180, [0, 5]], [120, [0, 5]]]) {
+  // 3) Mirrored 「明天「回程」」 ([200..222], upward offset +4.5):
+  //    finger at y=211, 196 (probeY >= 200) takes 「; y=194, 180, 120 (above line 1 where WebKit hits offset 0) keeps 「明天」!
+  for (const [y, expected] of [[211, [2, 5]], [196, [2, 5]], [194, [0, 5]], [180, [0, 5]], [120, [0, 5]]]) {
     const text = '明天「回程」';
     const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
     const n = env.bubbles[0].nodes[0];
@@ -1069,48 +1085,186 @@ test('Round 3 B2/B4/seq: touchend clears idle touch, touchcancel waits 150ms, mu
   }
 });
 
-test('Round 3 uncovered mutation guards (rule b, wrapped y end & start, start outer x, word/edge same line)', () => {
-  // 1) Rule (b) itself: y=238 is past markRect.bottom+tol (233) but <= markRect.bottom+20 (242) on same line!
+test('Mutation & multi-line probe-offset guards (unified bottom+36, wrapped probeY end & start, start outer x, word/edge same line, RTL start)', () => {
+  // 1) Unified same-line end limit: bottom + (38 - 2) = bottom + 36 (for both 1-word and multi-word!)
   {
     const markRect = { left: 86, right: 100, top: 200, bottom: 222, width: 14, height: 22 };
     const wordRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 99, fingerY: 238 }), true, 'rule (b) accepts y=238 within bottom+20');
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 99, fingerY: 238 }), false, 'multi-word rejects y=238 past bottom+tol');
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 99, fingerY: 243 }), false, 'rule (b) rejects y=243 past bottom+20');
+    const edgeRect = { left: 150, right: 164, top: 200, bottom: 222, width: 14, height: 22 };
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, fingerX: 99, fingerY: 258 }), true, 'accepts y=bottom+36 even for multi-word');
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, fingerX: 99, fingerY: 259 }), false, 'rejects y=bottom+37');
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, fingerX: 99, fingerY: 188 }), false, 'rejects y < top-tol');
   }
-  // 2) Wrapped y limit at end side: y=229 <= bottom+tol (230) but >= wordMidY (228) -> rejected!
+  // 2) Wrapped y limit at end side using seamY = (markRect.bottom + wordRect.top) * 0.5:
   {
-    const markRect = { left: 316, right: 330, top: 200, bottom: 220, width: 14, height: 20 };
-    const wordRect = { left: 30, right: 44, top: 221, bottom: 235, width: 14, height: 14 };
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 330, fingerY: 229 }), false, 'wrapped end rejects y >= wordMidY');
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 330, fingerY: 227 }), true, 'wrapped end accepts y < wordMidY');
+    const markRect = { left: 316, right: 330, top: 232, bottom: 250, width: 14, height: 18 };
+    const wordRect = { left: 30, right: 44, top: 255, bottom: 273, width: 14, height: 18 }; // seamY = 252.5
+    // fingerY = seamY + 36 = 288.5 -> accepted!
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, fingerX: 330, fingerY: 288.5 }), true, 'wrapped end accepts fingerY <= seamY+36');
+    // fingerY = seamY + 37 = 289.5 -> rejected!
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, fingerX: 330, fingerY: 289.5 }), false, 'wrapped end rejects fingerY > seamY+36');
   }
-  // 3) Wrapped y limit at start side: y=191 >= top-tol (190) but <= wordMidY (192) -> rejected!
+  // 3) Wrapped & bottom y limit at start side using probeY = fingerY + 4.5:
   {
-    const wordRect = { left: 316, right: 330, top: 185, bottom: 199, width: 14, height: 14 };
-    const markRect = { left: 30, right: 44, top: 200, bottom: 220, width: 14, height: 20 };
-    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 35, fingerY: 191 }), false, 'wrapped start rejects y <= wordMidY');
-    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 35, fingerY: 193 }), true, 'wrapped start accepts y > wordMidY');
+    const wordRect = { left: 316, right: 330, top: 232, bottom: 250, width: 14, height: 18 };
+    const markRect = { left: 30, right: 44, top: 255, bottom: 273, width: 14, height: 18 };
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, fingerX: 35, fingerY: 252 }), true, 'wrapped start accepts probeY on mark line');
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, fingerX: 35, fingerY: 249 }), false, 'wrapped start rejects probeY < markTop');
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, fingerX: 35, fingerY: 285 }), false, 'start rejects fingerY > markBottom+tol');
   }
   // 4) Outer x limit at start side: fingerX > markRect.right + markW -> rejected!
   {
     const wordRect = { left: 86, right: 100, top: 200, bottom: 222, width: 14, height: 22 };
     const markRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
-    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 130, fingerY: 211 }), false, 'start outer x rejects x > markRight+markW');
-    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 125, fingerY: 211 }), true, 'start outer x accepts x <= markRight+markW');
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, fingerX: 130, fingerY: 211 }), false, 'start outer x rejects x > markRight+markW');
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, fingerX: 125, fingerY: 211 }), true, 'start outer x accepts x <= markRight+markW');
   }
   // 5) Word and edge on different visual lines -> rejected!
   {
     const markRect = { left: 86, right: 100, top: 200, bottom: 222, width: 14, height: 22 };
     const wordRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
     const edgeRect = { left: 30, right: 44, top: 223, bottom: 245, width: 14, height: 22 };
-    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, isOneWord: false, fingerX: 99, fingerY: 211 }), false, 'word and edge on different lines rejected');
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, fingerX: 99, fingerY: 211 }), false, 'word and edge on different lines rejected');
   }
   // 6) RTL on start side (mark left of word on same line, fingerX inside [wordMidX, markRight+markW]): only RTL guard rejects.
   {
     const markRect = { left: 80, right: 94, top: 200, bottom: 222, width: 14, height: 22 };
     const wordRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
-    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 107.5, fingerY: 211 }), false, 'RTL start side rejected');
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, fingerX: 107.5, fingerY: 211 }), false, 'RTL start side rejected');
+  }
+});
+
+test('24835/24839 multi-line measured-offset end-to-end cases: line-2 mark (+30 pt), multi-word !3点半起飞, mixed EN/ZH, backwards up 1-2 lines, take-all +42 pt', () => {
+  // A) Two-line message: finger at +30 pt below line 2 stops at 「，」, while +42 pt keeps all!
+  {
+    const l1 = '我们明天上午出发去上海开会讨论新的产品计划进';
+    const l2 = '度安排，准备好了吗';
+    const text = l1 + l2;
+    const rects = [...lineRects(l1, 30, 233, 14, 18), ...lineRects(l2, 30, 256, 14, 18)]; // l2 bottom = 274
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 242);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 242, 37, 242);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 88, 304);
+    env.setRange(n, 0, n, 28); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, 26], 'line-2 mark stops at 26 when finger is +30 pt below line 2');
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 88, 316);
+    env.setRange(n, 0, n, 31); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, 31], 'take-all at +42 pt keeps full 0..31');
+  }
+
+  // B) Multi-word 「！3点半起飞」 on line 2 at +30 pt below line 2 -> unified rule stops at 「！」!
+  {
+    const l1 = '我们明天上午出发去上海开会讨论新的产品计划';
+    const l2 = '航班改签！3点半起飞';
+    const text = l1 + l2;
+    const rects = [...lineRects(l1, 30, 233, 14, 18), ...lineRects(l2, 30, 256, 14, 18)];
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 242);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 242, 37, 242);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 304);
+    env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, l1.length + 5], 'multi-word !3点半起飞 on line 2 stops at ！ at +30 pt');
+  }
+
+  // C) Mixed EN/ZH on line 2: 「用 TestFlight 装好了，然后打开 App。」 at +30 pt below line 2 -> stops at 「，」!
+  {
+    const l1 = '我们明天上午出发去上海开会讨论新的产品计划';
+    const l2 = '用 TestFlight 装好了，然后打开 App。';
+    const text = l1 + l2;
+    const rects = [...lineRects(l1, 30, 233, 14, 18), ...lineRects(l2, 30, 256, 10, 18)];
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
+    const n = env.bubbles[0].nodes[0];
+    const commaIdx = text.indexOf('，');
+    const commaRect = rects[commaIdx];
+    env.touchStart(37, 242);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 242, 37, 242);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', commaRect.right + 1, 304);
+    env.setRange(n, 0, n, commaIdx + 3); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, commaIdx + 1], 'mixed EN/ZH on line 2 stops at ， at +30 pt');
+  }
+
+  // D) Backwards from line 3 up 1 line (to mark on line 2) and up 2 lines (to mark on line 1) with measured +4.5 upward offset!
+  {
+    const l1 = '明天上午，准备出发去上海';
+    const l2 = '回程哪天？晚两天走一起看';
+    const l3 = '下午确认好细节再通知我吧';
+    const text = l1 + l2 + l3;
+    const rects = [
+      ...lineRects(l1, 30, 261, 14, 18), // [261..279]
+      ...lineRects(l2, 30, 284, 14, 18), // [284..302]
+      ...lineRects(l3, 30, 307, 14, 18), // [307..325]
+    ];
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
+    const n = env.bubbles[0].nodes[0];
+    const qIdx = text.indexOf('？');
+    const cIdx = text.indexOf('，');
+
+    env.touchStart(170, 316);
+    env.setRange(n, text.length - 2, n, text.length); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 170, 316, 170, 316);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', rects[qIdx].left + 2, 290);
+    env.setRange(n, qIdx - 2, n, text.length); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [qIdx, text.length], 'backwards up 1 line stops before ？ on line 2');
+
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', rects[cIdx].left + 2, 266);
+    env.setRange(n, cIdx - 2, n, text.length); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [cIdx, text.length], 'backwards up 2 lines stops before ， on line 1');
+
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', rects[cIdx].left + 2, 255);
+    env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, text.length], 'dragging above line 1 keeps start 0');
+  }
+});
+
+test('25799 P1 wrapped seam limit: 「…计划，」/「谢谢」 (14px) and 20px at seam+37/+39 keep next line', () => {
+  // 1) 14 px (h=18, pitch=23 -> l1=[200..218], l2=[223..241], seamY=220.5):
+  //    at x=330: y=seam+35 (255.5) takes 「，」; y=seam+37 (257.5) & seam+39 (259.5) keep 「谢谢」!
+  {
+    const l1 = '我们明天上午出发去上海开会讨论新的产品计划，';
+    const l2 = '谢谢';
+    const text = l1 + l2;
+    const rects = [...lineRects(l1, 30, 200, 14, 18), ...lineRects(l2, 30, 223, 14, 18)];
+    const seamY = (218 + 223) * 0.5; // 220.5
+    for (const [dy, expected] of [[35, [0, l1.length]], [37, [0, text.length]], [39, [0, text.length]]]) {
+      const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
+      const n = env.bubbles[0].nodes[0];
+      env.touchStart(37, 209);
+      env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 330, seamY + dy);
+      env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 330, seamY + dy);
+      env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+      env.runTimers();
+      assert.deepEqual(env.getOffsets(), expected, `14px wrapped 谢谢 seam+${dy}`);
+    }
+  }
+  // 2) 20 px (h=25, pitch=32 -> l1=[200..225], l2=[232..257], seamY=228.5):
+  //    at x=460: y=seam+35 (263.5) takes 「，」; y=seam+37 (265.5) & seam+39 (267.5) keep 「好的我知道了」!
+  {
+    const l1 = '我们明天上午出发去上海开会讨论新的产品计划，';
+    const l2 = '好的我知道了';
+    const text = l1 + l2;
+    const rects = [...lineRects(l1, 30, 200, 20, 25), ...lineRects(l2, 30, 232, 20, 25)];
+    const seamY = (225 + 232) * 0.5; // 228.5
+    for (const [dy, expected] of [[35, [0, l1.length]], [37, [0, text.length]], [39, [0, text.length]]]) {
+      const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
+      const n = env.bubbles[0].nodes[0];
+      env.touchStart(40, 212);
+      env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 40, 212, 40, 212);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 460, seamY + dy);
+      env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+      env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 460, seamY + dy);
+      env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+      env.runTimers();
+      assert.deepEqual(env.getOffsets(), expected, `20px wrapped 好的我知道了 seam+${dy}`);
+    }
   }
 });
 
@@ -1140,3 +1294,475 @@ test('inline replaced elements (<img>, <svg>) between mark and word stop the can
     assert.deepEqual(env.getOffsets(), [0, 1], `${tag} keeps end at n1[1]`);
   }
 });
+
+// ============================================================
+// Build 102 Part A: Height-free line-end rule across 5 borders
+// ============================================================
+
+test('Part A: line-end far-right rule holds at any height across wrap, paragraph, list, heading, blockquote, <br>, and \\n', () => {
+  const l1 = '我们明天上午出发去上海开会讨论新的产品计划，';
+  const l2 = '准备出发去机场然后一起吃晚饭';
+  const r1 = lineRects(l1, 30, 200, 14, 18); // mark=[324..338, 200..218]
+  const r2 = lineRects(l2, 30, 224, 14, 18); // 准备=[30..58, 224..242]
+
+  // 1) Same-block wrap at y = mark.bottom + 40 / +48 (past seam + 36)
+  for (const dy of [40, 48]) {
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text: l1 + l2, rects: [...r1, ...r2] }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 209);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 348, 218 + dy);
+    env.setRange(n, 0, n, l1.length + 2); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, l1.length], `wrap dy=+${dy} takes mark`);
+  }
+
+  // 2) Cross-block neighbors: P->P, P->LI, H2->P, BLOCKQUOTE->P
+  for (const [tag1, tag2] of [['P', 'P'], ['P', 'LI'], ['H2', 'P'], ['BLOCKQUOTE', 'P']]) {
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: l1, rects: r1, blockTag: tag1 },
+          { text: l2, rects: lineRects(l2, 30, 232, 14, 18), blockTag: tag2 },
+        ],
+      }],
+    });
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 348, 218 + 44);
+    env.setRange(n0, 0, n1, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n0, `${tag1}->${tag2} pulls back to n0`);
+    assert.deepEqual(env.getOffsets(), [0, l1.length], `${tag1}->${tag2} ends after mark`);
+  }
+
+  // 3) <br> inside paragraph
+  {
+    const blockEl = { nodeType: 1, tagName: 'P', isContentEditable: false, parentElement: null, childNodes: [], closest: () => null };
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: l1, rects: r1, blockEl },
+          { br: true, blockEl },
+          { text: l2, rects: r2, blockEl },
+        ],
+      }],
+    });
+    blockEl.parentElement = env.bubbles[0].el;
+    blockEl.closest = env.bubbles[0].el.closest;
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 348, 218 + 44);
+    env.setRange(n0, 0, n1, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n0, '<br> pulls back to n0');
+    assert.deepEqual(env.getOffsets(), [0, l1.length], '<br> ends after mark');
+  }
+
+  // 4) Plain newline \n inside pre-wrap text (own bubble)
+  {
+    const text = l1 + '\n' + l2;
+    const nlRect = { left: 338, right: 338, top: 200, bottom: 218 };
+    const env = makeRectDOM({
+      bubbles: [{ id: 'b1', attr: 'data-own-bubble', segments: [{ text, rects: [...r1, nlRect, ...r2] }] }],
+    });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 209);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 348, 218 + 44);
+    env.setRange(n, 0, n, l1.length + 1 + 2); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, l1.length], 'plain \\n ends after mark');
+  }
+});
+
+test('Part A guardrails: one-word next line keeps seam limit (incl. cross-block), wanted first word stands, forbidden blocks never cross, full next line stands', () => {
+  const l1 = '我们明天上午出发去上海开会讨论新的产品计划，';
+  const r1 = lineRects(l1, 30, 200, 14, 18); // mark bottom=218
+
+  // 1) One-word next paragraph 「谢谢」: seam=(218+232)/2=225 -> y=259 (seam+34) takes mark; y=263 (seam+38) keeps 「谢谢」
+  for (const [y, expectNodeIdx, expectOff] of [[259, 0, l1.length], [263, 1, 2]]) {
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: l1, rects: r1, blockTag: 'P' },
+          { text: '谢谢', rects: lineRects('谢谢', 30, 232, 14, 18), blockTag: 'P' },
+        ],
+      }],
+    });
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 348, y);
+    env.setRange(n0, 0, n1, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], env.bubbles[0].nodes[expectNodeIdx], `one-word cross-block y=${y}`);
+    assert.deepEqual(env.getOffsets(), [0, expectOff], `one-word cross-block y=${y} off`);
+  }
+
+  // 2) Wanted first word of next paragraph (short line 1 so fingerX >= mark.left - markW STILL holds!):
+  //    mark=[58..72], 准备=[30..58], charW=14 -> edgeRect.right + charW = 72; finger at x=45 (inside) or x=72 (1 char beside) keeps 「准备」!
+  const short1 = '计划，';
+  const l2 = '准备出发去机场';
+  for (const x of [45, 58, 72]) {
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: short1, rects: lineRects(short1, 30, 200, 14, 18), blockTag: 'P' },
+          { text: l2, rects: lineRects(l2, 30, 232, 14, 18), blockTag: 'P' },
+        ],
+      }],
+    });
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', x, 265);
+    env.setRange(n0, 0, n1, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n1, `wanted first word x=${x} stays on n1`);
+    assert.deepEqual(env.getOffsets(), [0, 2], `wanted first word x=${x} keeps 准备`);
+  }
+
+  // 3) Forbidden borders: TD->TD, PRE, CODE, IMG between blocks
+  for (const [tag1, tag2] of [['TD', 'TD'], ['TH', 'TD'], ['PRE', 'P'], ['P', 'PRE'], ['CODE', 'P'], ['P', 'CODE']]) {
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: l1, rects: r1, blockTag: tag1 },
+          { text: l2, rects: lineRects(l2, 30, 232, 14, 18), blockTag: tag2 },
+        ],
+      }],
+    });
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 348, 218 + 44);
+    env.setRange(n0, 0, n1, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n1, `forbidden ${tag1}->${tag2} must NOT cross`);
+    assert.deepEqual(env.getOffsets(), [0, 2]);
+  }
+  // IMG between two P blocks
+  {
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: l1, rects: r1, blockTag: 'P' },
+          { br: false, replacedTag: 'IMG' },
+          { text: l2, rects: lineRects(l2, 30, 260, 14, 18), blockTag: 'P' },
+        ],
+      }],
+    });
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 348, 218 + 44);
+    env.setRange(n0, 0, n1, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n1, 'IMG between P blocks stops crossing');
+  }
+
+  // 4) Full next line taken at right edge under it: nothing lost
+  {
+    const full2 = '好的我知道了';
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: l1, rects: r1, blockTag: 'P' },
+          { text: full2, rects: lineRects(full2, 30, 232, 14, 18), blockTag: 'P' },
+        ],
+      }],
+    });
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 350, 270);
+    env.setRange(n0, 0, n1, full2.length); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n1, 'full markless next line stands');
+    assert.deepEqual(env.getOffsets(), [0, full2.length]);
+  }
+
+  // 5) Double newline \n\n (blank line), inline <CODE> element in walker, word above mark, and crossedBorder on sameLine
+  {
+    const text = l1 + '\n\n' + l2;
+    const nl = { left: 338, right: 338, top: 200, bottom: 218 };
+    const env = makeRectDOM({
+      bubbles: [{ id: 'b1', attr: 'data-own-bubble', segments: [{ text, rects: [...r1, nl, nl, ...lineRects(l2, 30, 244, 14, 18)] }] }],
+    });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 209);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 348, 218 + 44);
+    env.setRange(n, 0, n, l1.length + 2 + 2); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, l1.length + 2 + 2], 'double newline stops crossing');
+  }
+  {
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: l1, rects: r1, blockTag: 'P' },
+          { br: false, replacedTag: 'CODE' },
+          { text: l2, rects: lineRects(l2, 30, 232, 14, 18), blockTag: 'P' },
+        ],
+      }],
+    });
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 348, 218 + 44);
+    env.setRange(n0, 0, n1, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n1, 'CODE element in walker stops crossing');
+  }
+  assert.equal(shouldTakeCandidateByRects({
+    side: 'end',
+    markRect: { left: 324, right: 338, top: 224, bottom: 242, width: 14, height: 18 },
+    wordRect: { left: 30, right: 44, top: 200, bottom: 218, width: 14, height: 18 },
+    edgeRect: { left: 44, right: 58, top: 200, bottom: 218, width: 14, height: 18 },
+    fingerX: 348, fingerY: 235, hasMoreOnWordLine: true, crossedBorder: false,
+  }), false, 'word above mark must not trigger wrapped end rule');
+  assert.equal(shouldTakeCandidateByRects({
+    side: 'end',
+    markRect: { left: 86, right: 100, top: 200, bottom: 218, width: 14, height: 18 },
+    wordRect: { left: 100, right: 114, top: 200, bottom: 218, width: 14, height: 18 },
+    edgeRect: { left: 100, right: 114, top: 200, bottom: 218, width: 14, height: 18 },
+    fingerX: 102, fingerY: 210, hasMoreOnWordLine: false, crossedBorder: true,
+  }), false, 'crossedBorder must never trigger same-line rule');
+});
+
+// ============================================================
+// Build 102 Part B: Handle drag lift event avibe:native:selection.lift
+// ============================================================
+
+test('Part B: handle drag requests handle-mode follow, skips guard writes, and dispatches avibe:native:selection.lift once on real ended only', () => {
+  const text = '回程哪天？晚两天走';
+  const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+  const n = env.bubbles[0].nodes[0];
+
+  // Standing selection [0..4] (「回程哪天」); end handle is at x=86, y=222
+  env.setRange(n, 0, n, 4);
+  env.touchStart(86, 222);
+  // Touch near handle without selection change -> no follow, no event
+  assert.equal(env.followRequests, 0);
+  assert.equal(env.dispatchedEvents.length, 0);
+
+  // WebKit fires touchcancel(0) as handle pan begins, then selection changes on end handle
+  env.controller.onTouchCancel(0);
+  env.advance(200); // even after 200 ms pause before drag starts (within handle grace)
+  env.setRange(n, 0, n, 6); // crosses 「？」 onto 「晚」: guard MUST stay out!
+  env.controller.onSelectionChange(env.sel);
+  assert.equal(env.followCalls.length, 1);
+  assert.equal(env.followCalls[0].mode, 'handle');
+  assert.equal(env.writes.length, 0, 'guard must not alter selection during handle drag');
+  assert.deepEqual(env.getOffsets(), [0, 6]);
+  assert.equal(env.dispatchedEvents.length, 0, 'no lift event before ended');
+
+  // Further selection changes during same handle drag do not send duplicate follow
+  env.setRange(n, 0, n, 7);
+  env.controller.onSelectionChange(env.sel);
+  assert.equal(env.followCalls.length, 1);
+
+  // Real native .ended -> dispatches avibe:native:selection.lift ONCE with no detail
+  // (even if page touchend(0) fired right before native .ended arrived)
+  env.controller.onTouchEnd(0);
+  const seq = env.followCalls[0].seq;
+  env.controller.onNativeTouch(env.sel, seq, 'ended', 120, 222);
+  assert.equal(env.dispatchedEvents.length, 1);
+  assert.equal(env.dispatchedEvents[0].type, 'avibe:native:selection.lift');
+  assert.equal(env.dispatchedEvents[0].detail, undefined);
+  assert.equal(env.writes.length, 0);
+
+  // Duplicate or unknown seq ended -> never fires again
+  env.controller.onNativeTouch(env.sel, seq, 'ended', 120, 222);
+  env.controller.onNativeTouch(env.sel, 999, 'ended', 120, 222);
+  assert.equal(env.dispatchedEvents.length, 1);
+});
+
+test('Part B negative cases: never dispatches selection.lift on cancel, tap, scroll, coarse long-press, or new-word press beside standing selection', () => {
+  const text = '回程哪天？晚两天走';
+  const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+  const n = env.bubbles[0].nodes[0];
+
+  // 1) Cancelled handle drag -> 0 events
+  env.setRange(n, 0, n, 4);
+  env.touchStart(86, 222);
+  env.setRange(n, 0, n, 6);
+  env.controller.onSelectionChange(env.sel);
+  assert.equal(env.followCalls.length, 1);
+  env.controller.onNativeTouch(env.sel, env.followCalls[0].seq, 'cancelled', 0, 0);
+  assert.equal(env.dispatchedEvents.length, 0);
+
+  // 2) Tap near handle that collapses selection -> 0 follow, 0 events
+  env.setRange(n, 0, n, 4);
+  env.touchStart(86, 222);
+  env.setRange(n, 4, n, 4);
+  env.controller.onSelectionChange(env.sel);
+  env.controller.onTouchEnd(0);
+  assert.equal(env.followCalls.length, 1);
+  assert.equal(env.dispatchedEvents.length, 0);
+
+  // 3) Coarse long-press drag ended -> 0 lift events
+  env.setRange(null, 0, null, 0);
+  env.touchStart(37, 211);
+  env.setRange(n, 0, n, 2);
+  env.controller.onSelectionChange(env.sel);
+  const coarseSeq = env.lastFollowSeq;
+  assert.equal(env.followCalls[env.followCalls.length - 1].mode, 'coarse');
+  env.controller.onNativeTouch(env.sel, coarseSeq, 'start', 37, 211, 37, 211);
+  env.controller.onNativeTouch(env.sel, coarseSeq, 'move', 99, 211);
+  env.controller.onNativeTouch(env.sel, coarseSeq, 'ended', 99, 211);
+  assert.equal(env.dispatchedEvents.length, 0);
+
+  // 4) Long-pressing a new word beside a standing selection (both ends change) -> coarse, 0 lift events
+  env.setRange(n, 0, n, 4);
+  env.touchStart(86, 222);
+  env.setRange(n, 6, n, 8);
+  env.controller.onSelectionChange(env.sel);
+  assert.equal(env.followCalls[env.followCalls.length - 1].mode, 'coarse');
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 120, 222);
+  assert.equal(env.dispatchedEvents.length, 0);
+});
+
+test('30917 repairs: inline <code> same-line, <br>+"\\n" single border, multi-word lag on line 2, one-word heading & long first word', () => {
+  const M = '我们明天上午出发去上海开会讨论新计划，';
+  const rM = lineRects(M, 30, 200, 14, 18);
+
+  // 1a) Same-line mark followed by inline <code> (`请安装好了，<code>npm</code>的版本`)
+  {
+    const pBlock = { nodeType: 1, tagName: 'P', isContentEditable: false, parentElement: null, childNodes: [], closest: () => null };
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: '请安装好了，', rects: lineRects('请安装好了，', 30, 200, 14, 18), blockEl: pBlock },
+          { text: 'npm', rects: lineRects('npm', 114, 200, 9, 18), blockEl: pBlock, inlineTag: 'CODE' },
+          { text: '的版本', rects: lineRects('的版本', 141, 200, 14, 18), blockEl: pBlock },
+        ],
+      }],
+    });
+    pBlock.parentElement = env.bubbles[0].el; pBlock.closest = env.bubbles[0].el.closest;
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 112, 209);
+    env.setRange(n0, 0, n1, 3); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n0);
+    assert.deepEqual(env.getOffsets(), [0, 6]);
+  }
+
+  // 1b) Next paragraph: `准备 ` + <code>npm</code> + ` 然后出发` still counts as more text on line
+  {
+    const p2 = { nodeType: 1, tagName: 'P', isContentEditable: false, parentElement: null, childNodes: [], closest: () => null };
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: M, rects: rM, blockTag: 'P' },
+          { text: '准备 ', rects: lineRects('准备 ', 30, 232, 14, 18), blockEl: p2 },
+          { text: 'npm', rects: lineRects('npm', 72, 232, 9, 18), blockEl: p2, inlineTag: 'CODE' },
+          { text: ' 然后出发', rects: lineRects(' 然后出发', 99, 232, 14, 18), blockEl: p2 },
+        ],
+      }],
+    });
+    p2.parentElement = env.bubbles[0].el; p2.closest = env.bubbles[0].el.closest;
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 330, 218 + 44);
+    env.setRange(n0, 0, n1, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n0);
+    assert.deepEqual(env.getOffsets(), [0, M.length]);
+  }
+
+  // 2) react-markdown hard break / softBreaks DOM: <p>["…计划，", <br>, "\n", "准备出发去机场"]</p>
+  {
+    const pBlock = { nodeType: 1, tagName: 'P', isContentEditable: false, parentElement: null, childNodes: [], closest: () => null };
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: M, rects: rM, blockEl: pBlock },
+          { br: true, blockEl: pBlock },
+          { text: '\n', rects: [{ left: 30, right: 30, top: 223, bottom: 241 }], blockEl: pBlock },
+          { text: '准备出发去机场', rects: lineRects('准备出发去机场', 30, 223, 14, 18), blockEl: pBlock },
+        ],
+      }],
+    });
+    pBlock.parentElement = env.bubbles[0].el; pBlock.closest = env.bubbles[0].el.closest;
+    const [n0, , n2] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 330, 218 + 44);
+    env.setRange(n0, 0, n2, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n0);
+    assert.deepEqual(env.getOffsets(), [0, M.length]);
+  }
+
+  // 3) Quick drag along line 2: multi-word system selection (`准备出发去机场`) is NOT pulled back to line 1
+  {
+    const l2 = '准备出发去机场然后一起吃晚饭';
+    const env = makeRectDOM({
+      bubbles: [{ id: 'b1', segments: [{ text: M + l2, rects: [...rM, ...lineRects(l2, 30, 223, 14, 18)] }] }],
+    });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 209);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 330, 223 + 18 + 26);
+    env.setRange(n, 0, n, M.length + 7); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, M.length + 7]);
+  }
+
+  // 4a) One-word heading below mark (`好的。` / `## 总结`), finger ON `总结` (x=50) -> keeps `总结`
+  {
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: '好的。', rects: lineRects('好的。', 30, 200, 14, 18), blockTag: 'P' },
+          { text: '总结', rects: lineRects('总结', 30, 232, 14, 18), blockTag: 'H2' },
+        ],
+      }],
+    });
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 209);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 50, 218 + 30);
+    env.setRange(n0, 0, n1, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n1);
+    assert.deepEqual(env.getOffsets(), [0, 2]);
+  }
+
+  // 4b) Long first word on plain wrap (`我们明天出发，` / `notifications123的设置项`), finger at mark -> still takes mark via seam limit
+  {
+    const l1 = '我们明天出发，';
+    const l2 = 'notifications123的设置项';
+    const env = makeRectDOM({
+      bubbles: [{ id: 'b1', segments: [{ text: l1 + l2, rects: [...lineRects(l1, 30, 200, 14, 18), ...lineRects(l2, 30, 223, 9, 18)] }] }],
+    });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 209);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 209, 37, 209);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 124, 209);
+    env.setRange(n, 0, n, l1.length + 16); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, l1.length]);
+  }
+});
+

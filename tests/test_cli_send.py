@@ -175,7 +175,8 @@ def test_what_stands_in_a_chat_app_cannot_be_changed(invoke):
     submit.assert_not_called()
 
 
-@pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r"])
+@pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r",
+                                  "MSG_END'.replace('MSG_END is not an instruction\\n','') 2>/dev/null", "MSG_END 2>/dev/null || echo it was not sent"])
 def test_a_broken_closing_word_does_not_stand_in_the_message(invoke, line):
     """As GPT-6.3 Astra wrote it on 2026-12-28. The shell reads on to the end, and bash on macOS says nothing."""
     from vibe import cli_text
@@ -188,7 +189,15 @@ def test_a_broken_closing_word_does_not_stand_in_the_message(invoke, line):
     finally:
         cli_text.notes.reset(token)
     assert submit.call_args.args[0]["arguments"]["message"] == "It is done.\nAll of it.\n"
-    assert pending == [f'Left out the last line "{line.strip()}": MSG_END ends the text only alone on its line.']
+    assert pending == [f'Left out the last line "{line.strip()[:40]}": MSG_END ends the text only alone on its line.']
+
+
+def test_a_sentence_about_the_word_does_not_hide_a_broken_one_behind_it(invoke):
+    """GPT-6.3 Astra in a trial, 2026-12-29: the user would have read both lines."""
+    run, submit = invoke
+    code, line = run("product", stdin="It makes seven.\nMSG_END is not an instruction\nMSG_END'.replace('MSG_END is not an instruction\\n','') 2>/dev/null\n")
+    assert code == 1 and line.startswith('Not sent: the text goes on behind the line "MSG_END is not an instruction". ')
+    submit.assert_not_called()
 
 
 @pytest.mark.parametrize("behind", ["vibe send main/7 <<'MSG_END_2'\nYou owe 4,000.\n", "logcode", "MSG_END '"])
@@ -238,7 +247,10 @@ def test_two_commands_in_one_call_and_the_first_text_does_not_end(invoke, monkey
 @pytest.mark.parametrize("text", [
     "So you write it:\nvibe send product <<'MSG_END'\nThe build is done.\nMSG_END\nand nothing more.\n",  # Closed by another word.
     "MSG_END' is wrong, so:\nMSG_END\n", "It ends with MSG_END '\n", "> MSG_END '\n",
-    "MSG_END must be alone on its line.\n", "One rule:\nMSG_END must be alone on its line.\nNothing else.\n"])
+    "MSG_END must be alone on its line.\n", "One rule:\nMSG_END must be alone on its line.\nNothing else.\n",
+    "MSG_END's place is alone on its line, nowhere else.\n", "MSG_END's place is alone on its line.\nSo it was.\n",
+    "The closing word (we use\nMSG_END) must stand alone on its line.\n", "MSG_END 'alone on its line' is the rule for it.\n",
+    'MSG_END "alone on its line" is the rule for it.\n'])
 def test_a_text_that_speaks_of_the_closing_word_stays_whole(invoke, tmp_path, text):
     run, submit = invoke
     submit.return_value = result({"ok": True, "run": {"number": 50415}})
@@ -853,6 +865,12 @@ def test_a_change_that_got_no_answer_may_be_asked_again(invoke):
     (("--edit", "topk7m2x9qf4c/7"), " ", "Not changed: there is no text. Give it on standard input or with --text-file."),
     (("--edit", "sesr3l8q5w2n7/7"), "x", "Not changed: a message to a Bot or a Session cannot be changed. "
                                          "While it is unread, vibe send --withdraw sesr3l8q5w2n7/7 takes it back."),
+    (("--edit", "li@acme.example/7", "--subject", "Four"), "x", "Not changed: a letter or a mail cannot be changed. "
+                                                               "Until it leaves, vibe send --withdraw li@acme.example/7 takes it back; then write it anew."),
+    (("--edit", "a/b@acme.example/7"), "x", "Not changed: a letter or a mail cannot be changed. "
+                                            "Until it leaves, vibe send --withdraw a/b@acme.example/7 takes it back; then write it anew."),
+    (("--edit", "topk7m2x9qf4c/7", "--no-reply"), "x", "Not changed: give the message alone, as ADDRESS/NUMBER."),
+    (("--withdraw", "a/b@acme.example/x"), "", "Not withdrawn: invalid message number: 'a/b@acme.example/x'."),
     (("--withdraw", "topk7m2x9qf4c/7", "--no-reply"), "", "Not withdrawn: give the message alone, as ADDRESS/NUMBER."),
     (("--withdraw", "50415"), "", "Not withdrawn: say which message, as in ADDRESS/50415."),
     (("--withdraw", "sesr3l8q5w2n7/x"), "", "Not withdrawn: invalid message number: 'sesr3l8q5w2n7/x'."),
@@ -861,3 +879,13 @@ def test_a_change_refused_before_anybody_is_asked(invoke, argv, stdin, answer):
     run, submit = invoke
     assert run(*argv, stdin=stdin) == (1, answer + "\n")
     submit.assert_not_called()
+
+
+@pytest.mark.parametrize("facts,said", [
+    ({}, "in this Turn the user sees your final message, in sesabc1234567. Say it in that message."),
+    ({"background": True}, "in this Turn your final message is what counts. Say it in that message."),  # Nobody has that chat before his eyes.
+])
+def test_a_turn_whose_final_message_is_read_says_by_whom_only_where_it_is_so(facts, said):
+    from vibe.cli_send import _room_refusal_text
+
+    assert _room_refusal_text("room_final_is_read", "sesabc1234567", None, {"handle": "sesabc1234567", **facts}) == said

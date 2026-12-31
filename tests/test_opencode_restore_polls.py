@@ -58,6 +58,8 @@ def _build_agent(active_polls: dict[str, ActivePollInfo], *, language: str = "en
     inactive_runs: list[str] = []
 
     class _Server:
+        generation_id = "ocg_restored"
+
         def __init__(self):
             self.messages = [{"info": {"role": "assistant", "time": {}}}]
             self.messages_error = None

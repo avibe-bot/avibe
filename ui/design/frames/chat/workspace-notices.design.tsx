@@ -38,6 +38,21 @@ const fixtures = chatFixtures({
   },
 });
 
+// What his Contacts have to say to him stands in the same place: somebody has written for the first time, a partner proposes one.
+const contact = (text: string, minutesAgo: number, metadata: Record<string, string>) =>
+  message('agent', 'notify', text, minutesAgo, { source: 'agent', read_at: null, metadata });
+const contactFixtures = {
+  ...chatFixtures({
+    session: { id: WORKSPACE, title: '工作区通知', visibility: 'system', project_id: null, scope_id: null },
+    messages: [
+      contact('4 位第一次写信给你。', 190, { event: 'first_letter', letter: '' }),
+      contact('产品经理想把 desk@atlas 加进通讯录，等你点头。', 40, { event: 'contact_request', contact_request: 'prop_1' }),
+      contact('pm@alex 第一次写信给你。', 3, { event: 'first_letter', letter: 'l_pm', address: 'pm@alex' }),
+    ],
+  }),
+  letters: true,
+};
+
 const desktop = () => withChatProviders(
   <DesktopScreen page={<Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>} />,
 );
@@ -87,6 +102,8 @@ const designFrames = frames([
     click: retry,
     render: chatPhone,
   },
+  { name: 'contacts-phone', title: '工作区通知 · 手机 · 第一次来信，伙伴提名', width: 390, height: 844, status: 'proposed', route, fixtures: contactFixtures, render: chatPhone },
+  { name: 'contacts-desktop', title: '工作区通知 · 第一次来信，伙伴提名', width: 1440, height: 900, status: 'proposed', route, fixtures: contactFixtures, render: desktop },
 ]);
 
 export default designFrames;

@@ -174,8 +174,32 @@ async def test_copied_job_watch_lets_go_without_stopping_or_reporting_the_origin
         shutil.copytree(original / "jobs", copy / "jobs")
         with monkeypatch.context() as m:
             m.setenv("AVIBE_HOME", str(copy))
+            from tests.process_helpers import deny_stamped_home
+
+            with m.context() as denied:
+                deny_stamped_home(denied, original)
+                for directory in (original, copy):
+                    observer = LocalJobHost(_jobs_dir(directory))
+                    await observer.kill(job)
+                    assert observer.stop_reason(job) is None
+                    assert observer.status(job).state == "running"
+                assert host.status(job).state == "running"
             # Before relocation the stored path still matches the live wrapper's argv.
-            await LocalJobHost(_jobs_dir(original)).kill(job)
+            observer = LocalJobHost(_jobs_dir(original))
+            wrapper = int(Path(host.job_dir(job), "pid").read_text())
+            environ = psutil.Process.environ
+
+            def deny_wrapper(process):
+                if process.pid == wrapper:
+                    raise psutil.AccessDenied(wrapper)
+                return environ(process)
+
+            with m.context() as denied:
+                denied.setattr(psutil.Process, "environ", deny_wrapper)
+                assert observer._verify_for_kill(job, "killed") is None
+                assert observer.stop_reason(job) is None
+                assert observer.status(job).state == "running"
+            await observer.kill(job)
             assert host.status(job).state == "running"
             # After relocation the copied group marker still matches.
             await LocalJobHost(_jobs_dir(copy)).kill(job)

@@ -858,6 +858,49 @@ async def test_anthropic_leaves_out_a_whitespace_only_reply() -> None:
     ]
 
 
+@pytest.mark.parametrize("cut", ["refusal", "partial", "compaction", "model_switch"])
+async def test_anthropic_checks_the_last_remaining_block_after_a_cut(cut):
+    """The last stored block need not be the last one rendered, or even in the same message."""
+    origin = Origin("anthropic", "anthropic", "model-x")
+    signed = ThinkingBlock("", "sig")
+    hidden = ThinkingBlock("", "redacted", redacted=True)
+    question = UserMessage((TextBlock("question"),))
+    answer = AssistantMessage((signed, TextBlock("kept"), hidden, signed), origin, "length")
+    refusal = AssistantMessage((signed,), origin, "refusal")
+    history = (question, answer, refusal)
+    if cut == "partial":
+        history += (AssistantMessage((hidden, TextBlock(" \n")), origin, "stop"),)
+    elif cut == "model_switch":
+        history += (replace(refusal, origin=replace(origin, model="another")),)
+    elif cut == "compaction":
+        from core.agent_core.harness.context import compaction_payload
+        from core.agent_core.harness.projection import context_view
+        from tests.agent_core.fakes import InMemoryTranscriptStore
+
+        store = InMemoryTranscriptStore()
+        await store.consume_input("s", "old", UserMessage((TextBlock("old"),)))
+        await store.consume_input("s", "current", question)
+        for message in history[1:]:
+            await store.append_response("s", message, final=False)
+        checkpoint = compaction_payload(context_view(await store.load("s")), 1, mode="normal", reason="threshold",
+                                        checkpoint="summary", state=[], earlier_record=None, tokens_before=4000,
+                                        threshold=1000, window=32000, summarizer=None, usage=None)
+        await store.append_payload("s", "compaction", checkpoint)
+        history = tuple(context_view(await store.load("s")).messages)
+        assert "summary" in repr(history)
+
+    request = replace(_request("anthropic", messages=history), cache="none")
+    wire = await build_wire_request(request, gateway=False)
+    assert wire.body["messages"][-1] == {"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "", "signature": "sig"}, {"type": "text", "text": "kept"},
+    ]}
+    # This is an end-of-request rule: later input makes the same internal signed history replayable as served.
+    later = await build_wire_request(replace(request, messages=(*history, question)), gateway=False)
+    replies = [m["content"] for m in later.body["messages"] if m["role"] == "assistant"]
+    assert [b["type"] for b in replies[0]] == ["thinking", "text", "redacted_thinking", "thinking"]
+    assert replies[1] == [{"type": "thinking", "thinking": "", "signature": "sig"}]
+
+
 @pytest.mark.asyncio
 async def test_anthropic_ignores_unknown_content_block_types_like_pi() -> None:
     body = (

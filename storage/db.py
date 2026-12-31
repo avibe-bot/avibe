@@ -358,33 +358,94 @@ def get_cached_sqlite_engine(
         raise ValueError('Read-only SQLite engines cannot set synchronous_full=True')
     synchronous_full = bool(synchronous_full)
     key = (original if bound else resolve_sqlite_path(original), read_only, bound, binding_read, synchronous_full)
-    with _cached_engine_lock:
-        engine = _cached_engines.get(key)
-        if engine is None:
+    disposed_engines: list[Engine] = []
+    try:
+        with _cached_engine_lock:
             if bound:
                 other_key = (original, False, True, False, not synchronous_full)
-                binding = _cached_bindings.get(other_key)
-                if binding is not None:
-                    # Share one checked RegistryBinding across NORMAL and FULL writer
-                    # pools so an alias/inode swap raises instead of splitting databases.
-                    binding.check()
+                existing_binding = _cached_bindings.get(key) or _cached_bindings.get(other_key)
+                if existing_binding is not None:
+                    refresh_identity: tuple[int, int] | None = None
+                    with existing_binding._state_lock:
+                        if existing_binding.identity is None:
+                            observed_path, observed_info = existing_binding._inspect()
+                            if observed_path != existing_binding.path:
+                                raise IncompatibleDatabaseRevisionError(
+                                    'Registry path or identity changed since selection'
+                                )
+                            if observed_info is not None:
+                                refresh_identity = (observed_info.st_dev, observed_info.st_ino)
+                    if refresh_identity is not None:
+                        # Keep existing_binding in the cache until a candidate matching
+                        # the exact observed path and inode passes full admission.
+                        candidate = RegistryBinding(original)
+                        if (
+                            candidate.path != existing_binding.path
+                            or candidate.identity != refresh_identity
+                        ):
+                            raise IncompatibleDatabaseRevisionError(
+                                'Registry path or identity changed since selection'
+                            )
+                        new_engine = _create_sqlite_engine(
+                            original,
+                            read_only=False,
+                            binding=candidate,
+                            synchronous_full=synchronous_full,
+                        )
+                        try:
+                            with existing_binding._state_lock:
+                                if existing_binding.identity is not None:
+                                    disposed_engines.append(new_engine)
+                                    if existing_binding.identity != candidate.identity:
+                                        raise IncompatibleDatabaseRevisionError(
+                                            'Registry path or identity changed since selection'
+                                        )
+                                    existing_binding.check()
+                                else:
+                                    candidate.check()
+                                    existing_binding._retired = True
+                                    for stale_key in (key, other_key):
+                                        if _cached_bindings.get(stale_key) is existing_binding:
+                                            _cached_bindings.pop(stale_key, None)
+                                            stale_engine = _cached_engines.pop(stale_key, None)
+                                            if stale_engine is not None:
+                                                disposed_engines.append(stale_engine)
+                                    _cached_bindings[key] = candidate
+                                    _cached_engines[key] = new_engine
+                                    return new_engine
+                        except BaseException:
+                            if new_engine not in disposed_engines:
+                                disposed_engines.append(new_engine)
+                            raise
+            engine = _cached_engines.get(key)
+            if engine is None:
+                if bound:
+                    other_key = (original, False, True, False, not synchronous_full)
+                    binding = _cached_bindings.get(other_key)
+                    if binding is not None:
+                        # Share one checked RegistryBinding across NORMAL and FULL writer
+                        # pools so an alias/inode swap raises instead of splitting databases.
+                        binding.check()
+                    else:
+                        binding = RegistryBinding(original)
+                    engine = _create_sqlite_engine(
+                        original,
+                        read_only=False,
+                        binding=binding,
+                        synchronous_full=synchronous_full,
+                    )
+                    _cached_bindings[key] = binding
+                elif binding_read:
+                    engine = _create_sqlite_engine(key[0], read_only=True, binding_read=True)
                 else:
-                    binding = RegistryBinding(original)
-                engine = _create_sqlite_engine(
-                    original,
-                    read_only=False,
-                    binding=binding,
-                    synchronous_full=synchronous_full,
-                )
-                _cached_bindings[key] = binding
-            elif binding_read:
-                engine = _create_sqlite_engine(key[0], read_only=True, binding_read=True)
-            else:
-                engine = create_sqlite_engine(key[0], read_only=read_only, synchronous_full=synchronous_full)
-            _cached_engines[key] = engine
-        elif bound:
-            _cached_bindings[key].check()
-        return engine
+                    engine = create_sqlite_engine(key[0], read_only=read_only, synchronous_full=synchronous_full)
+                _cached_engines[key] = engine
+            elif bound:
+                _cached_bindings[key].check()
+            return engine
+    finally:
+        for stale_engine in disposed_engines:
+            stale_engine.dispose()
 
 
 @contextmanager
@@ -655,6 +716,12 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
                 _checked_sqlite_paths.pop(target, None)
     for engine in engines:
         engine.dispose()
+    try:
+        from storage.agent_session_rows import invalidate_promoted_bot_cache
+
+        invalidate_promoted_bot_cache(db_path)
+    except Exception:
+        pass
 
 
 def _read_pool_metric(pool: object, method_name: str) -> int:

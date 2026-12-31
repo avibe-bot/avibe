@@ -12,7 +12,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { KeptTail } from '../ui/kept-tail';
 import { longDay } from './format';
 import { rebindRefusalText, unbindNameKeptText } from './texts';
-import type { RebindDialog, RebindState } from './types';
+import type { DamagedSignInView, RebindDialog, RebindState } from './types';
 import { UnbindConsequences } from './UnbindViews';
 
 export type RebindActions = {
@@ -27,6 +27,10 @@ export type RebindActions = {
   onRebindInBrowser?: () => void;
   /** After a reset: to the Devices page, where remote access is turned on. */
   onRebindTurnOn?: () => void;
+  /** Damaged binding sign-in recovery (`can_sign_in: true`). */
+  onSignInDamagedBinding?: () => void;
+  onOpenSignInAgain?: () => void;
+  onCancelSignIn?: () => void;
 };
 
 function Line({ children, tone = 'muted' }: { children: string; tone?: 'muted' | 'warning' }) {
@@ -38,7 +42,7 @@ function Line({ children, tone = 'muted' }: { children: string; tone?: 'muted' |
 }
 
 /** The row under 「更改域名」. What it says and offers follows the binding's state alone. */
-export function RebindRow({ state, canReset, needsBrowser, open, actions }: {
+export function RebindRow({ state, canReset, needsBrowser, open, damagedSignIn, actions }: {
   state: RebindState;
   /** This browser started the attempt avibe.bot refused, so it may confirm the reset. */
   canReset?: boolean;
@@ -48,6 +52,8 @@ export function RebindRow({ state, canReset, needsBrowser, open, actions }: {
   /** This tab's own request is open and not approved yet (or the instance is trying avibe.bot
    *  again): the row says so and offers the one thing to do, cancelling it. */
   open?: 'waiting' | 'retrying';
+  /** Active sign-in recovery state when `state.state === 'damaged'` and `state.canSignIn === true`. */
+  damagedSignIn?: DamagedSignInView;
   actions: RebindActions;
 }) {
   const { t } = useTranslation();
@@ -94,6 +100,93 @@ export function RebindRow({ state, canReset, needsBrowser, open, actions }: {
       break;
     case 'unknown':
       lines = <Line>{t('devices.rebind.unknown')}</Line>;
+      break;
+    case 'damaged':
+      if (state.canSignIn && damagedSignIn) {
+        const waiting = damagedSignIn.phase === 'waiting' || damagedSignIn.phase === 'retrying' || damagedSignIn.phase === 'cancelling';
+        const finishing = damagedSignIn.phase === 'finishing';
+        const activeRefusal = damagedSignIn.phase === 'idle' ? (damagedSignIn.refusal ?? state.refusal) : undefined;
+        lines = (
+          <>
+            <p className="mt-1 max-w-3xl text-pretty text-[11px] leading-relaxed text-foreground">
+              <KeptTail text={t(state.organization ? 'devices.reach.held.signInBodyOrganization' : 'devices.reach.held.signInBody')} />
+            </p>
+            {(waiting || finishing) && (
+              <p role="status" className="mt-1.5 flex items-center gap-1.5 text-[11px] leading-relaxed text-foreground">
+                <LoaderCircle className="size-3.5 shrink-0 text-muted motion-safe:animate-spin" />
+                <span>
+                  {t(finishing
+                    ? 'devices.reach.held.signInFinishing'
+                    : damagedSignIn.phase === 'retrying' ? 'devices.reach.retrying' : 'devices.reach.waiting')}
+                </span>
+              </p>
+            )}
+            {activeRefusal && <Line tone="warning">{rebindRefusalText(t, activeRefusal)}</Line>}
+            {(damagedSignIn.phase === 'idle' || damagedSignIn.phase === 'starting') && (
+              <button
+                type="button"
+                disabled={state.busy || damagedSignIn.phase === 'starting'}
+                onClick={actions.onRebindAsNew}
+                className="mt-1.5 inline-block rounded-sm py-0.5 text-left text-[11px] leading-relaxed text-muted underline decoration-border-strong underline-offset-4 transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {t('devices.reach.held.signInClearAction')}
+              </button>
+            )}
+          </>
+        );
+        control = finishing ? null : waiting ? (
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {damagedSignIn.userUrl && (
+              <Button type="button" variant="secondary" size="compact" onClick={actions.onOpenSignInAgain}>
+                <ExternalLink />{t('devices.reach.held.signInOpenAgain')}
+              </Button>
+            )}
+            <Button type="button" variant="ghost" size="compact" disabled={damagedSignIn.phase === 'cancelling'} onClick={actions.onCancelSignIn}>
+              {t('common.cancel')}
+            </Button>
+          </div>
+        ) : (
+          <Button
+            type="button"
+            variant="default"
+            size="compact"
+            className="shrink-0"
+            disabled={state.busy || damagedSignIn.phase === 'starting'}
+            onClick={actions.onSignInDamagedBinding}
+          >
+            {damagedSignIn.phase === 'starting' && <LoaderCircle className="motion-safe:animate-spin" />}
+            {t('devices.reach.held.signInAction')}
+          </Button>
+        );
+        break;
+      }
+      // ui/design: remote-access/avault-recovery/connection-damaged.
+      // Fallback local-only recovery (`can_sign_in: false`): works directly here (including inside
+      // Avibe Desktop) with no terminal and no plain Bind again button.
+      lines = (
+        <>
+          <p role="alert" className="mt-1 max-w-3xl text-pretty text-[11px] leading-relaxed text-gold-ink">
+            <KeptTail text={t('devices.rebind.damagedReason')} />
+          </p>
+          <p className="mt-1 max-w-3xl text-pretty text-[11px] leading-relaxed text-foreground">
+            <KeptTail text={t(state.organization ? 'devices.rebind.damagedBeforeActionOrganization' : 'devices.rebind.damagedBeforeAction')} />
+          </p>
+          {state.refusal && <Line tone="warning">{rebindRefusalText(t, state.refusal)}</Line>}
+        </>
+      );
+      control = (
+        <Button
+          type="button"
+          variant="ghost"
+          size="compact"
+          className="shrink-0 text-destructive-ink"
+          disabled={state.busy}
+          onClick={actions.onRebindAsNew}
+        >
+          {state.busy && <LoaderCircle className="motion-safe:animate-spin" />}
+          {t('devices.rebind.asNewAction')}
+        </Button>
+      );
       break;
     case 'asNewOffered':
       lines = (
@@ -210,6 +303,7 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
   // or was taken over elsewhere). A separate question: clear this computer only, touching nothing at
   // avibe.bot, then bind as a new computer. Offered at the computer only, as binding again is.
   if (dialog.kind === 'asNewLocal') {
+    // ui/design: remote-access/avault-recovery/connection-damaged-confirm, connection-damaged-confirm-health
     return (
       <Dialog open onOpenChange={(open) => { if (!busy) close(open); }}>
         <DialogContent
@@ -220,9 +314,21 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
         >
           <DialogHeader>
             <DialogTitle className="text-balance">{t('devices.rebind.asNewLocal.title')}</DialogTitle>
-            <DialogDescription><KeptTail text={t('devices.rebind.asNew.refusedLead')} /></DialogDescription>
+            <DialogDescription>
+              <KeptTail
+                text={t(
+                  dialog.damaged
+                    ? (dialog.canSignIn ? 'devices.rebind.asNew.damagedSignInLead' : 'devices.rebind.asNew.damagedLead')
+                    : 'devices.rebind.asNew.refusedLead',
+                )}
+              />
+            </DialogDescription>
           </DialogHeader>
-          <UnbindConsequences healthConnected={dialog.healthConnected} hasOpenMailbox={dialog.hasOpenMailbox} />
+          <UnbindConsequences
+            healthConnected={dialog.healthConnected}
+            hasOpenMailbox={dialog.hasOpenMailbox}
+            lostHealthText={dialog.damaged ? t('devices.unbind.lostHealthDamaged') : undefined}
+          />
           <p className="text-[13px] font-medium leading-relaxed text-foreground"><KeptTail fill text={t('devices.rebind.asNewLocal.untouched')} /></p>
           <p className="rounded-lg bg-field/60 px-3.5 py-2.5 text-[12px] leading-relaxed text-muted">
             <KeptTail fill text={t('devices.rebind.asNewLocal.next')} />
@@ -236,6 +342,21 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
     );
   }
   if (dialog.kind === 'resetDone') {
+    if (dialog.organization) {
+      return (
+        <Dialog open onOpenChange={close}>
+          <DialogContent className="max-w-lg" closeLabel={t('common.close')}>
+            <DialogHeader>
+              <DialogTitle className="text-balance">{t('devices.rebind.resetDoneTitle')}</DialogTitle>
+              <DialogDescription><KeptTail text={t('devices.rebind.resetDone')} /></DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="default" onClick={actions.onRebindClose}>{t('common.close')}</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      );
+    }
     const old = dialog.oldHost ?? t('devices.rebind.oldName');
     return (
       <Dialog open onOpenChange={close}>

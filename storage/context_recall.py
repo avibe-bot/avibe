@@ -76,7 +76,7 @@ class Recall:
             # Parentage belongs to the Session. A creation Run may have no
             # Delivery. Expose its parent ID, never the raw Run or its text.
             self._view(name, select)
-        elif self.mask and name == 'tool_calls':
+        elif self.mask and name in ('tool_calls', 'tool_results'):
             # Blobs have no Session identity. Only the join from an admitted
             # tool result may hydrate them; never expose the entire blob store.
             self._view(name, select)
@@ -84,12 +84,11 @@ class Recall:
             self.db.execute(f'CREATE TEMP VIEW {name} AS {select}')
 
     def lookup(self, table, database, source):
-        if table in {'agent_messages', 'message_search_words'} and database == 'main':
-            # The public name could also be an untrusted CTE. Only the private
-            # projection created after the statement was supplied may read it.
-            return bool(source and source == self.sources.get('transcript'))
-        return (self.mask and self.mask.lookup and not source and database == 'main'
-                and table in {'agent_events', 'context_versions', 'context_message_epochs'})
+        if (self.mask and self.mask.lookup and not source and database == 'main'
+                and table in {'agent_events', 'context_versions', 'context_message_epochs', 'agent_messages', 'messages'}):
+            return True
+        # The public name could also be an untrusted CTE. Only the private projection created after the statement was supplied may read it.
+        return table in {'agent_messages', 'message_search_words'} and database == 'main' and bool(source and source == self.sources.get('transcript'))
 
     def denies_function(self, name, source):
         return (self.mask and name in ('visible_context', 'visible_suffix', 'returned', 'intact_turn', 'context_position')
@@ -105,7 +104,7 @@ class Recall:
         if table in _FILTERS:
             return source != self.sources[table]
         if table == 'payload_blobs':
-            return source != self.sources['tool_calls']
+            return source not in (self.sources['tool_calls'], self.sources['tool_results'])
         return table.startswith(('message_search_', 'sqlite_stat')) or table in {
             'sqlite_dbpage', 'sqlite_dbdata', 'sqlite_dbptr', 'sqlite_offset',
         }

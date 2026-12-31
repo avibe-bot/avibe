@@ -146,6 +146,7 @@ export function createVaultApi(transport: ApiTransport) {
       tag1: string;
       rewrapped_records?: PasskeyRotateRewrappedRecord[];
       confirm_legacy_not_apple?: boolean;
+      confirm_unverified_store?: boolean;
     }): Promise<VaultPasskeyChangeStageResult> =>
       postJson<VaultPasskeyChangeStageResult>('/api/vault/passkey/change/stage', payload, { handleError: false }),
     commitVaultPasskeyChange: (payload: {

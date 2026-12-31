@@ -114,6 +114,8 @@ async def test_bot_thread_recovery_never_reexecutes_committed_tool(
 
     async def handle(wire):
         body = json.loads(wire.content)
+        if "nobody reads the final message." in str(body["messages"][-1]):  # Said to nobody, so it is asked once more: not counted.
+            return httpx.Response(200, text=normal)
         sends.append(body)
         if len(sends) == 1:
             return httpx.Response(200, text=normal)

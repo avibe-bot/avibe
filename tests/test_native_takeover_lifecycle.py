@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
+import stat
 import subprocess
 import sys
 import threading
@@ -94,24 +96,119 @@ def test_partial_multi_backend_acquire_releases_earlier_locks(tmp_path):
             pass
 
 
-@pytest.mark.skipif(os.name != "posix", reason="the rejected half needs real POSIX permission bits")
-def test_lease_permission_mask_is_posix_only(tmp_path, monkeypatch):
-    """The 0o077 mask describes POSIX permissions; elsewhere it describes nothing.
+@pytest.mark.skipif(os.name != "posix", reason="real POSIX permission bits")
+@pytest.mark.parametrize("mode", [0o644, 0o660, 0o777, 0o444])
+def test_copied_lease_recovers_without_replacing_the_lock(tmp_path, mode):
+    path = tmp_path / "native-takeover" / "claude.lock"
+    path.parent.mkdir()
+    path.write_bytes(b"existing")
+    path.chmod(mode)
+    before = path.stat()
+    with NativeCredentialLease(("claude",), state_dir=tmp_path):
+        assert os.path.samestat(before, path.stat())
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert path.read_bytes() == b"existing"
+        with pytest.raises(NativeMigrationBlockedError, match="native_auth_in_progress"):
+            NativeCredentialLease(("claude",), state_dir=tmp_path).acquire()
 
-    Windows synthesizes st_mode from file attributes, so a lease file there
-    always reports 0o666 and the mask would reject every acquire rather than
-    describe one -- the failure that kept the Windows desktop package from
-    building (see issue #2132). Both directions are asserted: POSIX still
-    refuses a group-accessible lease file, and the identical file acquires once
-    os.name is not posix.
-    """
-    directory = tmp_path / "native-takeover"
-    directory.mkdir(mode=0o700)
-    (directory / "codex.lock").touch(mode=0o600)
-    (directory / "codex.lock").chmod(0o660)
 
-    with pytest.raises(OSError, match="Unsafe native lease file"):
-        NativeCredentialLease(("codex",), state_dir=tmp_path).acquire()
+@pytest.mark.skipif(os.name != "posix", reason="real POSIX permission bits")
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "foreign", "unchanged"])
+def test_unsafe_native_lease_names_path_without_granting_access(tmp_path, monkeypatch, kind):
+    path = tmp_path / "native-takeover" / "claude.lock"
+    path.parent.mkdir()
+    target = tmp_path / "target" if kind.endswith("link") else path
+    target.touch()
+    target.chmod(0o644)
+    if kind == "symlink":
+        path.symlink_to(target)
+    elif kind == "hardlink":
+        path.hardlink_to(target)
+    elif kind == "foreign":
+        real_fstat = os.fstat
+
+        def foreign(fd):
+            info = real_fstat(fd)
+            if os.path.samestat(info, target.stat()):
+                return os.stat_result((*info[:4], info.st_uid + 1, *info[5:]))
+            return info
+
+        monkeypatch.setattr(os, "fstat", foreign)
+    else:
+        monkeypatch.setattr(os, "fchmod", lambda fd, mode: None)
+    with pytest.raises(OSError) as error:
+        NativeCredentialLease(("claude",), state_dir=tmp_path).acquire()
+    assert str(path) in str(error.value)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX inspection command")
+def test_native_lease_refusal_reaches_start_with_one_literal_path(tmp_path, monkeypatch):
+    from vibe import runtime
+
+    state = tmp_path / "user's $HOME" / "state"
+    monkeypatch.setattr(runtime.paths, "get_state_dir", lambda: state)
+    monkeypatch.setattr(runtime.paths, "get_runtime_dir", lambda: tmp_path)
+    lock = state / "native-takeover" / "claude.lock"
+    runtime.record_service_start_failure("native_lease_unsafe", path=str(lock))
+    detail = runtime.service_exited_detail(os.getpid())
+    assert shlex.split(detail.splitlines()[-1]) == ["ls", "-ld", str(lock)]
+    runtime.record_service_start_failure("native_lease_unsafe", path="/unrelated/claude.lock")
+    assert runtime.service_start_failure() is None
+
+
+def test_native_lease_refusal_localizes_web_status_and_keeps_cli_english(tmp_path, monkeypatch):
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import runtime
+    from vibe.ui_server import app
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    state = tmp_path / "state"
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(runtime.paths, "get_state_dir", lambda: state)
+    monkeypatch.setattr(runtime.paths, "get_runtime_dir", lambda: runtime_dir)
+    monkeypatch.setattr(
+        runtime,
+        "resolve_service_state",
+        lambda **_: runtime.ServiceState("stopped", "", None, None, []),
+    )
+    lock = state / "native-takeover" / "claude.lock"
+    runtime.record_service_start_failure("native_lease_unsafe", path=str(lock))
+
+    cli_status = json.loads(runtime.render_status(detect_extra_processes=False))
+    assert cli_status["code"] == "native_lease_unsafe"
+    assert cli_status["detail"].startswith("Avibe cannot start because it cannot safely use the path below.")
+    assert "path" not in cli_status
+
+    client = app.test_client()
+    zh_headers = {**csrf_headers(client), "Accept-Language": "zh-CN"}
+    en = client.get("/status", headers={"Accept-Language": "en-US"}).get_json()
+    zh = client.get("/status", headers={"Accept-Language": "zh-CN"}).get_json()
+    assert en["detail"] == cli_status["detail"]
+    assert zh["detail"].startswith("Avibe 无法启动，因为无法安全使用下面的路径。")
+    assert zh["detail"].splitlines()[-1] == cli_status["detail"].splitlines()[-1]
+    assert "path" not in zh
+    assert client.post("/api/control", json={"action": "status"}, headers=zh_headers).get_json()["status"]["detail"] == zh["detail"]
+
+    monkeypatch.setattr(runtime, "ensure_config", lambda: None)
+
+    def refuse_start():
+        runtime.record_service_start_failure("native_lease_unsafe", path=str(lock))
+        raise RuntimeError("refused")
+
+    monkeypatch.setattr(runtime, "start_service", refuse_start)
+    response = client.post("/api/control", json={"action": "start"}, headers=zh_headers)
+    assert response.status_code == 409
+    assert response.get_json()["error"] == response.get_json()["status"]["detail"] == zh["detail"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="simulate Windows on a real POSIX filesystem")
+def test_lease_does_not_repair_synthetic_windows_modes(tmp_path, monkeypatch):
+    path = tmp_path / "native-takeover" / "codex.lock"
+    path.parent.mkdir()
+    path.touch()
+    path.chmod(0o666)
 
     class _NonPosixOs:
         """Scoped to the module under test, so storage.lock keeps using this
@@ -124,7 +221,7 @@ def test_lease_permission_mask_is_posix_only(tmp_path, monkeypatch):
 
     monkeypatch.setattr("core.backend_restart.os", _NonPosixOs())
     with NativeCredentialLease(("codex",), state_dir=tmp_path):
-        pass
+        assert stat.S_IMODE(path.stat().st_mode) == 0o666
 
 
 @pytest.mark.parametrize("data", [
@@ -921,18 +1018,22 @@ async def test_opencode_reused_pid_record_is_dropped_not_killed(tmp_path, monkey
 async def test_opencode_strict_stop_failure_retains_tracking(tmp_path, monkeypatch):
     from modules.agents.opencode import server as opencode_server
     from modules.agents.opencode.client_manager import OpenCodeRuntime
+    from tests.fake_pid_helpers import fake_pid
 
     monkeypatch.setattr(opencode_server, "generation_records_dir", lambda: tmp_path)
     generation = opencode_server.OpenCodeGeneration(
         generation_id="ocg_stuck",
-        pid=4321,
+        pid=fake_pid(1),
         port=4100,
         spec_digest="spec",
         process_created_at=1.0,
     )
     generation.write_record()
-    monkeypatch.setattr(generation, "process_alive", lambda: True)
-    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", Mock(return_value=False))
+    # Both the initial check and the failed stop's identity recheck see the same survivor.
+    monkeypatch.setattr(opencode_server.runtime, "pid_alive", lambda pid: pid == generation.pid)
+    monkeypatch.setattr(opencode_server.runtime, "process_create_time", lambda pid: 1.0)
+    terminate = Mock(return_value=False)
+    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", terminate)
     runtime = OpenCodeRuntime(SimpleNamespace(binary="opencode", request_timeout_seconds=60))
     runtime._adopted = True
     wrapper = await runtime._generations.adopt(SimpleNamespace(digest="spec"), generation, current=True)
@@ -942,6 +1043,7 @@ async def test_opencode_strict_stop_failure_retains_tracking(tmp_path, monkeypat
         await runtime.retire_all_strict()
 
     # The survivor stays tracked and recorded, never to serve again.
+    terminate.assert_called_once_with(generation.pid)
     assert runtime.generations() == (generation,)
     assert wrapper.closed
     assert generation.record_path.exists()

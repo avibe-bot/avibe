@@ -16,7 +16,7 @@ export interface Effect {
   } | null;
   evidence?: Array<{ kind: string; detail?: string | null }> | null;
   escalation?: { target: string; reason: string } | null;
-  error?: { code: string; hint?: string | null } | null;
+  error?: { code: string; hint?: string | null; characters_sent?: number } | null;
   [key: string]: unknown;
 }
 
@@ -221,7 +221,7 @@ export interface DesktopFrame {
     bounds: DesktopBounds;
   }>;
   focus: [pid: number, windowId: number] | null;
-  refusal?: { code: string; dispatched: false | null };
+  refusal?: { code: string; dispatched: false | null; characters_sent?: number };
 }
 
 export interface Computer {

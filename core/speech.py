@@ -17,7 +17,7 @@ from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import QuickReplyButton, process_reply, strip_silent_blocks
 from modules.im.one_try import ONE_TRY, OneTry
-from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms, topic_list_setting
+from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms
 from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
 from storage.room_numbers import WORD_TYPES, number_for
 from vibe.i18n import t
@@ -49,17 +49,17 @@ class Spoken:
     instead: int | None = None
 
 
-def _word(sid, mid, number, answers, app_room=None):
+def _word(sid, mid, number, answers, app_room=None, *, conn=None):
     kind = 'app' if app_room else 'room' if mid else 'session'
-    return Spoken(kind, sid, mid, number, answers, f'{app_room or rooms.address_of(sid)}/{number}')
+    return Spoken(kind, sid, mid, number, answers, f'{app_room or rooms.address_of(sid, conn=conn)}/{number}')
 
 
-def spoken(conn: Connection, turn_id: str) -> list[Spoken]:
-    """What it has said in this Turn. A word a chat app has refused was said to nobody."""
+def spoken(conn: Connection, turn_id: str, since: str | None = None) -> list[Spoken]:
+    """What it has said in this Turn, or only ``since`` then. A word a chat app has refused was said to nobody."""
     rows = conn.exec_driver_sql(f'''SELECT n.receiver_session_id, n.room_message_id, n.number, n.answers,
         json_extract(m.metadata_json, '$.{APP_ROOM}'), json_extract(m.metadata_json, '$.carried.code')
-        FROM agent_messages n LEFT JOIN messages m ON m.id=n.room_message_id WHERE n.sender_turn_id=? ORDER BY n.number''', (turn_id,)).all()
-    return [_word(*row[:5]) for row in rows if row[5] not in _NOT_THERE]
+        FROM agent_messages n LEFT JOIN messages m ON m.id=n.room_message_id WHERE n.sender_turn_id=? AND n.created_at > ? ORDER BY n.number''', (turn_id, since or '')).all()
+    return [_word(*row[:5], conn=conn) for row in rows if row[5] not in _NOT_THERE]
 
 
 class RoomRefused(Refused):
@@ -75,7 +75,7 @@ def _reference(conn, sid, target):
     if type(target) is int and 0 < target < 2**63:
         target = conn.exec_driver_sql('''SELECT room_message_id FROM agent_messages
             WHERE number=? AND receiver_session_id=? AND held_state='room' ''', (target, sid)).scalar()
-    error = RoomRefused('room_wrong_answer', address=rooms.address_of(sid), number=requested)
+    error = RoomRefused('room_wrong_answer', address=rooms.address_of(sid, conn=conn), number=requested)
     if not isinstance(target, str) or not target:
         raise error
     row = conn.exec_driver_sql('''SELECT id, type, context_seq FROM messages WHERE id=? AND session_id=?
@@ -117,7 +117,7 @@ def _live(conn, turn_id, call, *, marked=True):
         # A command of another backend has none of its own; that its Turn has begun was seen before (``speech_route._call_of``).
         if call.response_seq is None or turn_speech.live_call(turn_id, call):
             return
-    raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id))
+    raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id, conn=conn))
 
 
 def _keep(conn, sid, agent, text, turn, name, platform, app_room=None):
@@ -358,7 +358,7 @@ def prior(conn, caller, address, number, text, key) -> Spoken | None:
         return None
     if not saved.room_message_id or saved.fingerprint != _fingerprint(caller, address, number, text):
         raise RoomRefused('room_unavailable')
-    return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.answers, address if '::' in address else None)
+    return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.answers, address if '::' in address else None, conn=conn)
 
 
 def opened(conn, caller, text, key) -> Spoken | None:
@@ -388,6 +388,36 @@ def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: s
     line['_announce_created'] = True
     conn.info[SPOKEN].append(line)
     return speak(conn, caller, sid, None, text, key, **words)
+
+
+def bring_out(conn: Connection, source: str, turn: str, unsaid, *, prepared) -> dict:
+    """What a Session wrote for a person where nobody reads it, as a word of its own (``core.closing_slip.unsaid``). No command of it
+    asks, so nothing is refused to one here: a file that cannot be shown stays the link it was. Returns the row."""
+    from core.closing_slip import NET
+    from core.im_reply import answered, parse_room
+
+    agent, name = _agent_of(conn, source, None)
+    caller, key = CallInstance(source, turn, unsaid.place, NET), f'{NET}:{turn}'
+    fingerprint, answers = _fingerprint(caller, unsaid.address, unsaid.number, unsaid.words), unsaid.number
+    if unsaid.app:
+        sid, room = source, parse_room(unsaid.address)
+        native = answered(conn, source, unsaid.address, unsaid.number) if unsaid.number else None
+        row = _keep(conn, source, agent, unsaid.words, turn, name, room.platform, app_room=room)
+        row[TO_CARRY] = (turn, room, native)
+    else:
+        parsed = process_reply(without_citation_markers(unsaid.words), keep_file_links=True)
+        sid = rooms.spoken_in(source, unsaid.address, conn=conn)
+        if not sid or sid != source and conn.exec_driver_sql('SELECT status FROM agent_sessions WHERE id=?', (sid,)).scalar() != 'active':
+            raise RoomRefused('room_not_found', address=unsaid.address)  # He has ended the topic, or it is gone.
+        try:
+            parent, answers = _reference(conn, sid, unsaid.number)
+        except RoomRefused:
+            parent = answers = None
+        row = _say(conn, sid, source, agent, parsed, room_message_id(unsaid.place or 0), prepared, parent, turn, name)
+    if not row.get('number'):
+        raise RoomRefused('room_unavailable')
+    _stamp(conn, caller, turn, row, sid, key, fingerprint, answers)
+    return row
 
 
 def _turn_of(conn, caller):
@@ -438,14 +468,14 @@ def speak_in_app(conn: Connection, caller: CallInstance, room, number: int | Non
     _live(conn, turn, caller, marked=False)
     native = answered(conn, source, address, number) if number else None
     if _read(text, prepared, quick_replies=False).secret_requests:
-        raise RoomRefused('room_secret_request', address=address, handle=rooms.address_of(source))
+        raise RoomRefused('room_secret_request', address=address, handle=rooms.address_of(source, conn=conn))
     agent, name = _agent_of(conn, source, ran)
     row = _keep(conn, source, agent, text, turn, name, room.platform, app_room=room)
     if not row.get('number'):
         raise RoomRefused('room_unavailable')
     row[TO_CARRY] = (turn, room, native)
     _stamp(conn, caller, turn, row, source, key, _fingerprint(caller, address, number, text), number)
-    return _word(source, row['id'], row['number'], number, address)
+    return _word(source, row['id'], row['number'], number, address, conn=conn)
 
 
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
@@ -464,8 +494,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     if (saved := prior(conn, caller, address, number, text, key)):
         return saved
     turn, ran = _turn_of(conn, caller)
-    handle = rooms.address_of(source)
-    sid = rooms.spoken_in(source, address)
+    handle = rooms.address_of(source, conn=conn)
+    sid = rooms.spoken_in(source, address, conn=conn)
     main = sid == source
     app = main and turn_speech.chat_app(conn, sid) is not None
     if app and (not there or there[0] != turn):
@@ -495,8 +525,6 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
                 raise RoomRefused('room_archived', **(put_away_for(conn, reader, [sid]) or [{'address': address}])[0])
             conn.info[SPOKEN].append({'reopened': {'session_id': sid, 'event': 'restored', **{
                 key: back[key] for key in ('scope_id', 'project_id', 'visibility')}}})
-        if not topic_list_setting.enabled(conn) and sid not in rooms.topics_of_turn(conn, turn):
-            raise RoomRefused('room_not_found', address=address)
     parent, answers = _reference(conn, sid, number)
     parsed = _read(text, prepared, quick_replies=quick_replies)
     if todo and 'buttons' in todo:
@@ -511,7 +539,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         for link in process_reply(row['text'], keep_file_links=True).files:
             raise RoomRefused('room_file_refused', file=link.path, reason='not_registered')
     _stamp(conn, caller, turn, row, sid, key, fingerprint, answers)
-    word = _word(sid, row['id'], assigned, answers)
+    word = _word(sid, row['id'], assigned, answers, conn=conn)
     if todo:
         from core.todos import put_with
 

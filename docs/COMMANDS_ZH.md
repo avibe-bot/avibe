@@ -450,6 +450,7 @@ Avibe 当前有两套命令面：
 
 - 在支持线程的平台里，线程内直接发 `stop` 或 `/stop` 也可能被消息流识别。
 - 这个命令不会顺手改路由，也不会删除历史状态。
+- 在绑定了伙伴的聊天里，`/stop` 停的是伙伴本身，和页面上的「急停」一样，不管它手上的事来自哪个聊天。排在后面的会接着做。单聊和群里都一样，只有这台 Avibe 里标为管理员的人能停（所有者在「设置」的「私聊」里标）；其他人会收到一句说明。
 
 ### `/bind <绑定码>`
 
@@ -661,7 +662,7 @@ vibe remote
 - 启动 Avibe Cloud 远程访问的引导式配置
 - 先解释远程访问的作用，再请求 pairing key
 - 引导用户打开 `https://avibe.bot`，创建 remote-access bot，领取个人域名，并复制一次性 pairing key
-- 配对后保存远程访问凭证，并启动安全 tunnel
+- 绑定后保存远程访问凭证，并启动安全 tunnel
 
 常用后续命令：
 
@@ -927,7 +928,7 @@ Session 写给发送方的一条消息；没能启动、失败、取消或中断
 回答、又什么都不再做的 Session 会向发送方点名一次，怎样才算见
 [`vibe agent run`](CLI_ZH.md#vibe-agent-run)。
 
-`--bot` 和 `--session-id` 是旧写法，现在是 `vibe send`。到 3.2.16 为止话仍然会这样送到，
+`--bot` 和 `--session-id` 是旧写法，现在是 `vibe send`。到 3.3.1 为止话仍然会这样送到，
 两边都会看到现在该用的命令。`--sync` 和 `--wait-timeout` 会被拒绝；`--callback`、
 `--callback-session-id` 和 `--no-callback` 不起作用。见
 [`vibe agent run`](CLI_ZH.md#vibe-agent-run)。

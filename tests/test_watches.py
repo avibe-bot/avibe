@@ -17,7 +17,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import paths
-from core import command_runner, watch_worker, watches as watches_module
+from core import command_runner, process_isolation, watch_worker, watches as watches_module
 from core.process_isolation import (
     PersistedProcessIdentity,
     ProcessIdentity,
@@ -28,6 +28,8 @@ from core.scheduled_tasks import TaskExecutionStore
 from core.watches import (
     CIRCUIT_BREAKER_METADATA_KEY,
     DELIVERY_ACK_METADATA_KEY,
+    DONE_EXIT_CODE,
+    DONE_MARKER,
     FOLLOW_UP_RUN_ID_METADATA_KEY,
     LAST_DELIVERY_ENV,
     LIFETIME_STARTED_AT_METADATA_KEY,
@@ -36,6 +38,9 @@ from core.watches import (
     RECENT_EVENT_TIMESTAMPS_METADATA_KEY,
     WATCH_CIRCUIT_OUTPUT_LIMIT,
     WATCH_ID_ENV,
+    WATCH_TARGET_KIND_JOB,
+    WATCH_TARGET_METADATA_KEY,
+    ManagedWatch,
     ManagedWatchService,
     ManagedWatchStore,
     WatchRuntimeStateStore,
@@ -312,8 +317,7 @@ def test_watch_stamps_still_reach_clients_but_only_changes_wake_lanes(tmp_path, 
     loop = SimpleNamespace(is_closed=lambda: False, call_soon_threadsafe=lambda fn, lanes: wakes.append(lanes))
     monkeypatch.setattr(supervisor, "_loop", loop)
     monkeypatch.setattr(supervisor, "_active", True)
-    expected = (RuntimeWorkLane.TASK_DEFINITIONS, RuntimeWorkLane.WATCH_DEFINITIONS,
-                RuntimeWorkLane.DELEGATION_SAFETY_NET)
+    expected = (RuntimeWorkLane.WATCH_DEFINITIONS, RuntimeWorkLane.DELEGATION_SAFETY_NET)
     def observe(event, payload):
         if event == inbox_events.DEFINITIONS_UPDATED_EVENT:
             events.append(json.loads(json.dumps(payload)))
@@ -1171,6 +1175,7 @@ def test_waiter_sigterm_during_controller_shutdown_preserves_watch(
         ],
         shell_command=None,
         prefix=None,
+        message="Event fired on PR #493.",
         cwd=str(tmp_path),
         mode=mode,
         timeout_seconds=0,
@@ -1219,6 +1224,13 @@ def test_waiter_sigterm_during_controller_shutdown_preserves_watch(
             assert saved.retired_at is not None
             assert len(pending) == 1
             assert pending[0].metadata[WATCH_HOOK_OUTCOME_METADATA_KEY] == WATCH_HOOK_OUTCOME_WAITER_FAILURE
+            assert pending[0].prompt.splitlines()[0] == (
+                "Watch 'Interrupted waiter' ended without reporting its event: "
+                f"the waiter was stopped by signal {int(signal.SIGTERM)} (SIGTERM)."
+            )
+            assert pending[0].prompt.endswith(
+                "\n\nIts message, written for when it fires:\nEvent fired on PR #493."
+            )
             return
 
         assert saved.enabled, "service shutdown retired its own waiter"
@@ -1404,8 +1416,8 @@ def test_managed_watch_service_turns_spawn_error_into_failed_cycle(tmp_path: Pat
     assert saved.last_exit_code == 1
     assert saved.last_error
     assert len(pending) == 1
-    assert "stopped because the waiter exited with code 1" in pending[0].prompt
-    assert "fix the waiter or its dependencies" in pending[0].prompt
+    assert pending[0].prompt.startswith("Watch 'Broken waiter' failed: the waiter could not start.\nError: ")
+    assert "Fix the waiter and create it again." in pending[0].prompt
     assert (
         pending[0].metadata[WATCH_HOOK_OUTCOME_METADATA_KEY]
         == WATCH_HOOK_OUTCOME_WAITER_FAILURE
@@ -1482,7 +1494,9 @@ def test_managed_watch_service_handles_missing_cwd(
     assert pending[0].prompt == (
         "Watch 'PR review' stopped because its working directory is no longer available.\n"
         f"Working directory: {removed_cwd}\n"
-        "Update or recreate the watch with a valid cwd before monitoring continues."
+        "Update or recreate the watch with a valid cwd before monitoring continues.\n\n"
+        "Its message, written for when it fires:\n"
+        "PR review activity detected."
     )
 
 
@@ -1655,30 +1669,21 @@ def test_managed_watch_service_once_retries_until_first_success(
     assert pending[0].prompt.endswith("ready")
 
 
+@pytest.mark.parametrize("language", ["en", "zh"])
 @pytest.mark.parametrize(
-    ("language", "expected_prefix", "expected_body"),
+    ("mode", "code", "expected_first_line"),
     [
-        (
-            "en",
-            "Watch stopped after reaching its lifetime timeout.",
-            "Watch 'Bounded wait' reached its lifetime timeout after 0 second(s).",
-        ),
-        (
-            "zh",
-            "Watch 达到生命周期上限后已停止。",
-            "Watch「Bounded wait」已达到 0 秒的生命周期上限。",
-        ),
+        ("once", 75, "Watch 'Bounded wait' ended without reporting its event: it reached its lifetime of 0 s."),
+        ("forever", 126, "Watch 'Bounded wait' ended without reporting a new event: it reached its lifetime of 0 s."),
     ],
 )
-@pytest.mark.parametrize('mode,code', [('once', 75), ('forever', 126)])
 def test_retrying_once_watch_lifetime_bounds_a_long_retry_delay(
     tmp_path: Path,
     monkeypatch,
     mode: str,
     code: int,
     language: str,
-    expected_prefix: str,
-    expected_body: str,
+    expected_first_line: str,
 ) -> None:
     """HFR-470: lifetime truncates both a configured wait and a forever failure backoff."""
 
@@ -1722,8 +1727,8 @@ def test_retrying_once_watch_lifetime_bounds_a_long_retry_delay(
     assert saved.last_exit_code == 124
     pending = request_store.list_pending()
     assert len(pending) == 1
-    assert expected_prefix in pending[0].prompt
-    assert expected_body in pending[0].prompt
+    assert pending[0].prompt.splitlines()[0] == expected_first_line
+    assert "Its message, written for when it fires:" not in pending[0].prompt
 
 
 @pytest.mark.parametrize("mode", ["once", "forever"])
@@ -2574,7 +2579,12 @@ def test_managed_watch_service_once_non_retry_error_disables_and_enqueues_failur
     assert saved.last_exit_code == 1
     assert saved.last_error
     assert len(pending) == 1
-    assert pending[0].prompt.startswith("Investigate the failure.\n\nWatch 'Broken once waiter' stopped because the waiter exited with code 1.")
+    assert pending[0].prompt == (
+        "Watch 'Broken once waiter' failed: the waiter exited with code 1.\n"
+        "Nothing is known of the event. Fix the waiter and create it again.\n\n"
+        "Its message, written for when it fires:\n"
+        "Investigate the failure."
+    )
 
 
 def test_managed_watch_service_backs_off_one_watch_after_its_store_error(
@@ -2851,6 +2861,18 @@ def test_managed_watch_service_idle_tick_does_not_write_runtime_state(tmp_path: 
     assert runtime_store.writes == 0
 
 
+def _mock_recorded_worker(monkeypatch, inspect):
+    def open_identity(pid):
+        assert pid == _WORKER_PID
+        live = inspect(pid)
+        if live is None:
+            raise ProcessLookupError
+        return None, live
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", open_identity)
+    monkeypatch.setattr(process_isolation, "process_group_exists", lambda *_args: False)
+
+
 def test_managed_watch_service_start_reaps_stale_worker_for_deleted_watch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2866,10 +2888,9 @@ def test_managed_watch_service_start_reaps_stale_worker_for_deleted_watch(
         runtime_store=runtime_store,
     )
     terminated: list[int] = []
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr("core.watches.inspect_process_identity", lambda pid: _live_identity(pid=pid))
+    _mock_recorded_worker(monkeypatch, lambda pid: _live_identity(pid=pid))
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda pid, *_args, **_kwargs: terminated.append(pid) or True,
     )
 
@@ -2912,13 +2933,12 @@ def test_managed_watch_service_start_reaps_matching_stale_worker_before_reconcil
     )
     events: list[tuple[str, int | None]] = []
 
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
+    _mock_recorded_worker(
+        monkeypatch,
         lambda pid: _live_identity(pid=pid),
     )
 
-    def fake_terminate(pid, _logger, _label, *, expected_identity):
+    def fake_terminate(pid, _logger, _label, *, expected_identity, **kwargs):
         assert expected_identity == identity
         events.append(("terminate", pid))
         return True
@@ -2927,7 +2947,7 @@ def test_managed_watch_service_start_reaps_matching_stale_worker_before_reconcil
         events.append(("reconcile", None))
         return False
 
-    monkeypatch.setattr("core.watches.terminate_process_tree_by_pid", fake_terminate)
+    monkeypatch.setattr("core.process_isolation.terminate_process_tree_by_pid", fake_terminate)
     monkeypatch.setattr(service, "reconcile_watches", fake_reconcile)
 
     async def _run() -> None:
@@ -2958,13 +2978,12 @@ def test_managed_watch_service_start_does_not_reap_reused_pid(
     )
     reconciles = 0
 
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
+    _mock_recorded_worker(
+        monkeypatch,
         lambda pid: _live_identity(pid=pid, create_time=456.0, worker_fingerprint=None),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a reused pid must not be terminated"),
     )
 
@@ -3012,13 +3031,15 @@ def test_blocked_watch_recheck_decides_by_marker_not_a_shifted_birth_time(
             "worker_fingerprint": identity.worker_fingerprint,
         },
     }
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: True)
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
+    _mock_recorded_worker(
+        monkeypatch,
         lambda pid: _live_identity(pid=pid, create_time=456.0, worker_fingerprint=live_fingerprint),
     )
 
+    attempts = []
+    monkeypatch.setattr(process_isolation, "terminate_process_tree_by_pid", lambda pid, *a, **kw: attempts.append(pid) or False)
     assert service._inspect_recovery_blocked_watches({"watch-a": entry}) == unblocked
+    assert attempts == ([_WORKER_PID] if live_fingerprint else [])
 
 
 def test_managed_watch_service_start_blocks_respawn_when_worker_marker_changed(
@@ -3038,16 +3059,15 @@ def test_managed_watch_service_start_blocks_respawn_when_worker_marker_changed(
         runtime_store=runtime_store,
     )
 
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
+    _mock_recorded_worker(
+        monkeypatch,
         lambda pid: _live_identity(
             pid=pid,
             worker_fingerprint=fingerprint_process_marker("other-watch-worker"),
         ),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a changed worker marker must not be terminated"),
     )
 
@@ -3084,7 +3104,7 @@ def test_managed_watch_service_start_blocks_legacy_live_worker_without_identity(
         lambda _pid: _live_identity(),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a legacy entry must not cause termination"),
     )
 
@@ -3136,7 +3156,7 @@ def test_managed_watch_service_start_rejects_overflowing_process_identity(
         lambda pid: _live_identity(pid=pid),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a malformed identity must not cause termination"),
     )
 
@@ -3173,7 +3193,7 @@ def test_managed_watch_service_start_ignores_dead_recorded_pid(
         lambda _pid: pytest.fail("a dead pid must not have its identity inspected"),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("a dead pid must not be terminated"),
     )
 
@@ -3210,17 +3230,13 @@ def test_managed_watch_service_start_reaps_group_after_leader_exit(
     )
     events: list[str] = []
 
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda _pid: False)
-    monkeypatch.setattr("core.watches.process_group_exists", lambda *_args: True)
+    _mock_recorded_worker(monkeypatch, lambda pid: None)
+    monkeypatch.setattr(process_isolation, "process_group_exists", lambda *_args: True)
+    monkeypatch.setattr(process_isolation, "process_group_identity_status", lambda *a, **kw: "match")
     monkeypatch.setattr(
-        "core.watches.terminate_process_group_by_pgid",
+        "core.process_isolation.terminate_process_group_by_pgid",
         lambda *_args, **_kwargs: events.append("terminate-group") or True,
     )
-    monkeypatch.setattr(
-        "core.watches.inspect_process_identity",
-        lambda _pid: pytest.fail("an exited leader must not have its identity inspected"),
-    )
-
     def fake_reconcile() -> bool:
         events.append("reconcile")
         return False
@@ -3255,7 +3271,7 @@ def test_managed_watch_service_does_not_reap_unverified_group_after_leader_exit(
     monkeypatch.setattr("core.watches.runtime.pid_alive", lambda _pid: False)
     monkeypatch.setattr("core.watches.process_group_exists", lambda *_args: True)
     monkeypatch.setattr(
-        "core.watches.terminate_process_group_by_pgid",
+        "core.process_isolation.terminate_process_group_by_pgid",
         lambda *_args, **_kwargs: pytest.fail("an unverified process group must not be terminated"),
     )
 
@@ -3639,6 +3655,76 @@ def test_hfr_179_watch_wake_during_reconcile_replays_after_owner_release(
     asyncio.run(_run())
 
 
+def test_blocked_watch_recovery_does_not_hold_other_cycles_out_of_the_store(tmp_path, monkeypatch):
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    runtime_store = WatchRuntimeStateStore(tmp_path / "watch_runtime.json")
+    _record_watch_pid(runtime_store, "watch-a", _WORKER_PID, identity=_persisted_identity())
+    service = ManagedWatchService(
+        controller=SimpleNamespace(), store=store, runtime_store=runtime_store,
+        request_store=TaskExecutionStore(tmp_path / "task_requests"),
+    )
+    locks = []
+
+    def recover(*args, **kwargs):
+        locks.append(service._store_worker_lock.locked())
+        return "unconfirmed" if len(locks) == 1 else "reaped"
+
+    monkeypatch.setattr(watches_module, "reap_orphaned_process_tree", recover)
+    handler = _ManagedWatchRuntimeWorkHandler(service)
+
+    def scan():
+        items, _ = handler.scan(limit=1, occupied=frozenset(), cursor=None)
+        return items[0].observation
+
+    service._apply_stale_worker_recovery(scan()["recovery"])
+    service._recovery_pending = False
+    assert not scan()["unblocked"]  # an immediate wake is not a second budget
+    service._recheck_after = 0
+    assert scan()["unblocked"] == ("watch-a",)
+    assert locks == [False, False]
+
+
+async def test_blocked_watch_recheck_does_not_sleep_before_starting_a_new_watch(tmp_path, monkeypatch):
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    service = ManagedWatchService(
+        controller=SimpleNamespace(), store=store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+        request_store=TaskExecutionStore(tmp_path / "task_requests"),
+    )
+    service._recovery_pending = False
+    pids = [fake_pid(i) for i in range(1, 5)]
+    for pid in pids:
+        service._block_watch_after_failed_recovery(str(pid), {
+            "pid": pid, "running": True,
+            "process_identity": process_isolation.serialize_process_identity(_persisted_identity(pid=pid)),
+        })
+    reads, waits, new, started = [], [], [], []
+
+    def denied(pid):
+        reads.append(pid)
+        if not new:
+            new.append(_add_recovery_watch(store, command=[sys.executable, "wait.py"]).id)
+        raise PermissionError
+
+    async def run(watch_id):
+        started.append(watch_id)
+        await asyncio.Future()
+
+    monkeypatch.setattr(process_isolation, "_open_process_identity", denied)
+    monkeypatch.setattr(process_isolation, "time", SimpleNamespace(sleep=waits.append, monotonic=time.monotonic))
+    monkeypatch.setattr(service, "_run_watch", run)
+    handler = _ManagedWatchRuntimeWorkHandler(service)
+    try:
+        items, _ = await asyncio.to_thread(handler.scan, limit=1, occupied=frozenset(), cursor=None)
+        await handler.process(items[0])
+        await asyncio.sleep(0)
+        assert new and started == new
+        assert service._recovery_blocked_watch_ids == {str(pid) for pid in pids}
+        assert not waits and reads == pids
+    finally:
+        await service.stop()
+
+
 def test_hfr_179_blocked_watch_recovery_arms_generation_scoped_recheck(
     tmp_path: Path,
 ) -> None:
@@ -3882,7 +3968,7 @@ def test_managed_watch_service_start_retries_unreadable_runtime_before_reconcile
     reconciles = 0
 
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("unreadable state must not cause termination"),
     )
 
@@ -3932,7 +4018,7 @@ def test_managed_watch_service_start_retries_malformed_runtime_before_reconcile(
     reconciles = 0
 
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("malformed state must not cause termination"),
     )
 
@@ -3989,7 +4075,7 @@ def test_managed_watch_service_start_retries_unavailable_watch_list_before_recon
 
     monkeypatch.setattr(store, "list_watches_for_recovery", failing_list)
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("an unavailable watch list must not cause termination"),
     )
 
@@ -4044,7 +4130,7 @@ def test_managed_watch_service_start_does_not_reap_with_malformed_watch_store(
             lambda _pid: pytest.fail("a malformed watch store must not cause pid inspection"),
         )
         monkeypatch.setattr(
-            "core.watches.terminate_process_tree_by_pid",
+            "core.process_isolation.terminate_process_tree_by_pid",
             lambda *_args, **_kwargs: pytest.fail("a malformed watch store must not cause termination"),
         )
 
@@ -4074,9 +4160,8 @@ def test_managed_watch_service_start_preserves_worker_state_when_reap_fails(
         request_store=TaskExecutionStore(tmp_path / "task_requests"),
         runtime_store=runtime_store,
     )
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda pid: pid == _WORKER_PID)
-    monkeypatch.setattr("core.watches.inspect_process_identity", lambda pid: _live_identity(pid=pid))
-    monkeypatch.setattr("core.watches.terminate_process_tree_by_pid", lambda *_args, **_kwargs: False)
+    _mock_recorded_worker(monkeypatch, lambda pid: _live_identity(pid=pid))
+    monkeypatch.setattr("core.process_isolation.terminate_process_tree_by_pid", lambda *_args, **_kwargs: False)
 
     async def _run() -> None:
         await _start_watch_service(service)
@@ -4109,10 +4194,8 @@ def test_managed_watch_service_periodically_unblocks_after_stale_worker_exits(
     worker = {"alive": True}
 
     monkeypatch.setattr("core.watches.WATCH_RECONCILE_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("core.watches.runtime.pid_alive", lambda _pid: worker["alive"])
-    monkeypatch.setattr("core.watches.process_group_exists", lambda *_args: False)
-    monkeypatch.setattr("core.watches.inspect_process_identity", lambda pid: _live_identity(pid=pid))
-    monkeypatch.setattr("core.watches.terminate_process_tree_by_pid", lambda *_args, **_kwargs: False)
+    _mock_recorded_worker(monkeypatch, lambda pid: _live_identity(pid=pid) if worker["alive"] else None)
+    monkeypatch.setattr("core.process_isolation.terminate_process_tree_by_pid", lambda *_args, **_kwargs: False)
 
     async def fake_run_watch(_watch_id: str) -> None:
         await asyncio.Future()
@@ -4166,7 +4249,7 @@ def test_managed_watch_service_start_without_prior_runtime_state_reconciles_norm
         lambda _pid: pytest.fail("empty runtime state must not inspect any processes"),
     )
     monkeypatch.setattr(
-        "core.watches.terminate_process_tree_by_pid",
+        "core.process_isolation.terminate_process_tree_by_pid",
         lambda *_args, **_kwargs: pytest.fail("empty runtime state must not cause termination"),
     )
 
@@ -4648,7 +4731,7 @@ _HOOK_BRANCHES: dict[str, dict] = {
         "overrides": {"mode": "once", "lifetime_timeout_seconds": 0},
         "cycles": [_CycleResult(exit_code=124, stdout="", stderr="", timed_out=True)],
         "occurrence": 2,
-        "expect_hook": "the waiter timed out",
+        "expect_hook": "the waiter ran out of time after 5 s.",
         "expect_exit_code": 124,
     },
     # the waiter exited non-zero with a code outside ``retry_exit_codes``.
@@ -4667,7 +4750,7 @@ _HOOK_BRANCHES: dict[str, dict] = {
         "overrides": {"mode": "forever", "lifetime_timeout_seconds": 0},
         "cycles": [_CycleResult(exit_code=75, stdout="", stderr="not yet", timed_out=False)],
         "occurrence": 3,
-        "expect_hook": "reached its lifetime timeout",
+        "expect_hook": "it reached its lifetime of 0 s.",
         "expect_exit_code": 124,
     },
     # the definition's working directory is gone (a deleted worktree). The check runs
@@ -6898,3 +6981,454 @@ async def test_stateless_poll_wait_eight_second_look_issues_zero_sqlite_commits_
     assert cycle_commit_deltas[2] == 2
     final_entry = runtime_store.load().get("watches", {}).get(watch.id)
     assert not (final_entry and final_entry.get("pid") is not None)
+
+
+@pytest.mark.parametrize(
+    ("case", "cycle", "timeout_seconds", "expected_first_line", "expected_error_line"),
+    [
+        (
+            "cycle_timeout",
+            _CycleResult(exit_code=124, stdout="dropped", stderr="ignored", timed_out=True),
+            259200.0,
+            "Watch '#493 anomaly' ended without reporting its event: the waiter ran out of time after 259200 s.",
+            None,
+        ),
+        (
+            "exit_124_without_supervisor_timeout",
+            _CycleResult(exit_code=124, stdout="", stderr="inner timeout 30s", timed_out=False),
+            0.0,
+            "Watch '#493 anomaly' ended without reporting its event: the waiter exited with timeout code 124.",
+            "Error: inner timeout 30s",
+        ),
+        (
+            "sigterm",
+            _CycleResult(exit_code=-15, stdout="partial", stderr="", timed_out=False),
+            259200.0,
+            "Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal 15 (SIGTERM).",
+            None,
+        ),
+        (
+            "sigkill_with_stderr",
+            _CycleResult(exit_code=-9, stdout="", stderr="oom", timed_out=False),
+            259200.0,
+            "Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal 9 (SIGKILL).",
+            "Error: oom",
+        ),
+        (
+            "unknown_signal",
+            _CycleResult(exit_code=-99, stdout="", stderr="", timed_out=False),
+            259200.0,
+            "Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal 99.",
+            None,
+        ),
+        (
+            "crash_sigsegv",
+            _CycleResult(exit_code=-int(signal.SIGSEGV), stdout="", stderr="", timed_out=False),
+            259200.0,
+            f"Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal {int(signal.SIGSEGV)} (SIGSEGV).",
+            None,
+        ),
+        (
+            "crash_sigabrt",
+            _CycleResult(exit_code=-int(signal.SIGABRT), stdout="", stderr="assertion failed", timed_out=False),
+            259200.0,
+            f"Watch '#493 anomaly' ended without reporting its event: the waiter was stopped by signal {int(signal.SIGABRT)} (SIGABRT).",
+            "Error: assertion failed",
+        ),
+        (
+            "exit_3_with_stderr",
+            _CycleResult(exit_code=3, stdout="partial", stderr="rate limit exceeded", timed_out=False),
+            259200.0,
+            "Watch '#493 anomaly' failed: the waiter exited with code 3.",
+            "Error: rate limit exceeded",
+        ),
+        (
+            "exit_3_empty_stderr",
+            _CycleResult(exit_code=3, stdout="", stderr="", timed_out=False),
+            259200.0,
+            "Watch '#493 anomaly' failed: the waiter exited with code 3.",
+            None,
+        ),
+        (
+            "exit_143_shell_signal_convention_not_guessed",
+            _CycleResult(exit_code=143, stdout="", stderr="", timed_out=False),
+            259200.0,
+            "Watch '#493 anomaly' failed: the waiter exited with code 143.",
+            None,
+        ),
+        (
+            "exit_255_not_guessed_as_signal",
+            _CycleResult(exit_code=255, stdout="", stderr="ssh closed", timed_out=False),
+            259200.0,
+            "Watch '#493 anomaly' failed: the waiter exited with code 255.",
+            "Error: ssh closed",
+        ),
+        (
+            "startup_failed",
+            _CycleResult(exit_code=1, stdout="", stderr="Watch worker supervisor failed: ENOENT", timed_out=False, startup_failed=True),
+            259200.0,
+            "Watch '#493 anomaly' failed: the waiter could not start.",
+            "Error: Watch worker supervisor failed: ENOENT",
+        ),
+    ],
+    ids=lambda item: item if isinstance(item, str) else "",
+)
+def test_once_watch_failure_puts_what_happened_first_and_marks_event_message_last(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    cycle: _CycleResult,
+    timeout_seconds: float,
+    expected_first_line: str,
+    expected_error_line: str | None,
+) -> None:
+    """A dead Watch must state what happened first and mark its event message last."""
+
+    event_message = (
+        "#493 is no longer an open draft at that head (line below).\n"
+        "Or 72 hours passed without one; then one line to Product and stop."
+    )
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    request_store = TaskExecutionStore(tmp_path / "task_requests")
+    watch = store.add_watch(
+        name="#493 anomaly",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait.py"],
+        shell_command=None,
+        prefix=None,
+        message=event_message,
+        cwd=None,
+        mode="once",
+        timeout_seconds=timeout_seconds,
+        lifetime_timeout_seconds=0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=0.01,
+        post_to=None,
+        deliver_key=None,
+    )
+    service = ManagedWatchService(
+        controller=SimpleNamespace(),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    async def fake_run_cycle(*_args, **_kwargs):
+        return cycle
+
+    monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
+    service._running = True
+    service._requires_service_lease = False
+    asyncio.run(service._run_watch(watch.id))
+
+    pending = request_store.list_pending()
+    assert len(pending) == 1
+    prompt = pending[0].prompt
+    lines = prompt.splitlines()
+    assert lines[0] == expected_first_line
+    assert not prompt.startswith("#493")
+    if expected_error_line is not None:
+        assert expected_error_line in lines
+    else:
+        assert not any(line.startswith("Error:") for line in lines)
+    assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+
+
+@pytest.mark.parametrize("exit_code", [-1, -1073741510, 143, 9009, 3221225786])
+def test_windows_watch_failure_never_calls_exit_codes_posix_signals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+) -> None:
+    """On Windows, negative and >128 exit codes are Win32/NTSTATUS codes, never POSIX signals."""
+
+    monkeypatch.setattr(watches_module.os, "name", "nt")
+    event_message = "#493 moved."
+    watch = ManagedWatch(
+        id="w-win",
+        name="win-watch",
+        session_key="slack::channel::C123",
+        message=event_message,
+    )
+    prompt = watches_module._failure_hook_body(watch, exit_code=exit_code, error_text="")
+    assert prompt.splitlines()[0] == f"Watch 'win-watch' failed: the waiter exited with code {exit_code}."
+    assert "signal" not in prompt.splitlines()[0].lower()
+    assert "without its event" not in prompt.splitlines()[0]
+    assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+
+
+@pytest.mark.parametrize("mode", ["once", "forever"])
+def test_lifetime_timeout_puts_reason_first_and_marks_event_message_last(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Lifetime expiry in once and forever modes must not lead with the event message."""
+
+    event_message = "#493 moved.\nOr 72 hours passed without one."
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    request_store = TaskExecutionStore(tmp_path / "task_requests")
+    watch = store.add_watch(
+        name="PR 493",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait.py"],
+        shell_command=None,
+        prefix=None,
+        message=event_message,
+        cwd=None,
+        mode=mode,
+        timeout_seconds=0,
+        lifetime_timeout_seconds=259200.0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=10,
+        post_to=None,
+        deliver_key=None,
+    )
+    service = ManagedWatchService(
+        controller=SimpleNamespace(config=SimpleNamespace(language="zh")),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    asyncio.run(service._commit_lifetime_timeout_async(watch))
+
+    pending = request_store.list_pending()
+    assert len(pending) == 1
+    prompt = pending[0].prompt
+    expected_phrase = "without reporting a new event" if mode == "forever" else "without reporting its event"
+    assert prompt.splitlines()[0] == (
+        f"Watch 'PR 493' ended {expected_phrase}: it reached its lifetime of 259200 s."
+    )
+    assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+
+
+@pytest.mark.parametrize(
+    ("timeout_seconds", "timed_out", "expected_first_line"),
+    [
+        (
+            0.0,
+            True,
+            "Watch 'PR 493' ended without reporting its event: it reached its lifetime of 259200 s.",
+        ),
+        (
+            21600.0,
+            True,
+            "Watch 'PR 493' ended without reporting its event: it reached its lifetime of 259200 s.",
+        ),
+        (
+            0.0,
+            False,
+            "Watch 'PR 493' ended without reporting its event: the waiter exited with timeout code 124.",
+        ),
+    ],
+    ids=["timeout_zero_mid_cycle_lifetime", "cycle_timeout_capped_by_lifetime", "self_exit_124_before_lifetime"],
+)
+def test_once_watch_lifetime_expiry_mid_cycle_reports_full_lifetime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_seconds: float,
+    timed_out: bool,
+    expected_first_line: str,
+) -> None:
+    """A once Watch whose remaining lifetime caps a cycle must report its full lifetime, not the few seconds left."""
+
+    event_message = "#493 moved (line below), or 72 hours passed without one; then one line to Product and stop."
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    request_store = TaskExecutionStore(tmp_path / "task_requests")
+    watch = store.add_watch(
+        name="PR 493",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait.py"],
+        shell_command=None,
+        prefix=None,
+        message=event_message,
+        cwd=None,
+        mode="once",
+        timeout_seconds=timeout_seconds,
+        lifetime_timeout_seconds=259200.0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=10,
+        post_to=None,
+        deliver_key=None,
+    )
+    # Activation stamp 259197 s in the past: only ~3 s of the 72 h lifetime remain.
+    watch.metadata[LIFETIME_STARTED_AT_METADATA_KEY] = (
+        datetime.now(timezone.utc) - timedelta(seconds=259197)
+    ).isoformat()
+    store.upsert_watch(watch)
+
+    service = ManagedWatchService(
+        controller=SimpleNamespace(),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    async def fake_run_cycle(_watch, *, timeout_seconds: float):
+        assert 0 < timeout_seconds < 10
+        return _CycleResult(exit_code=124, stdout="", stderr="", timed_out=timed_out)
+
+    monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
+    service._running = True
+    service._requires_service_lease = False
+    asyncio.run(service._run_watch(watch.id))
+
+    pending = request_store.list_pending()
+    assert len(pending) == 1
+    prompt = pending[0].prompt
+    assert prompt.splitlines()[0] == expected_first_line
+    assert "after 3 s" not in prompt
+    assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+
+
+def test_once_watch_startup_exception_and_legacy_prefix_preserve_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Startup exceptions in once mode lead with startup failure and preserve legacy prefix last."""
+
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    request_store = TaskExecutionStore(tmp_path / "task_requests")
+    watch = store.add_watch(
+        name="Legacy waiter",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait.py"],
+        shell_command=None,
+        prefix="Event happened on legacy watch.",
+        cwd=None,
+        mode="once",
+        timeout_seconds=5,
+        lifetime_timeout_seconds=0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=0.01,
+        post_to=None,
+        deliver_key=None,
+    )
+    service = ManagedWatchService(
+        controller=SimpleNamespace(),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    async def fail_start(*_args, **_kwargs):
+        raise RuntimeError("supervisor exited during startup")
+
+    monkeypatch.setattr(service, "_run_cycle", fail_start)
+    service._running = True
+    service._requires_service_lease = False
+    asyncio.run(service._run_watch(watch.id))
+
+    pending = request_store.list_pending()
+    assert len(pending) == 1
+    prompt = pending[0].prompt
+    assert prompt == (
+        "Watch 'Legacy waiter' failed: the waiter could not start.\n"
+        "Error: supervisor exited during startup\n"
+        "Nothing is known of the event. Fix the waiter and create it again.\n\n"
+        "Its message, written for when it fires:\n"
+        "Event happened on legacy watch."
+    )
+
+
+def test_job_watch_missing_record_puts_report_before_watch_message(tmp_path: Path) -> None:
+    """When a job Watch loses its job record, its saved message must not lead the report."""
+
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    request_store = TaskExecutionStore(tmp_path / "task_requests")
+    watch = ManagedWatch(
+        id="w-job-gone",
+        name="Build",
+        session_key="slack::channel::C123",
+        message="Build succeeded, deploy now.",
+        metadata={
+            WATCH_TARGET_METADATA_KEY: {
+                "kind": WATCH_TARGET_KIND_JOB,
+                "job_id": "job_missing123",
+                "state_dir": str(tmp_path / "jobs" / "job_missing123"),
+                "command": "make build",
+            }
+        },
+    )
+    store.upsert_watch(watch)
+    service = ManagedWatchService(
+        controller=SimpleNamespace(),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    asyncio.run(service._commit_job_result_async(watch))
+
+    pending = request_store.list_pending()
+    assert len(pending) == 1
+    prompt = pending[0].prompt
+    assert prompt.startswith("Watch w-job-gone finished.\nCommand: make build\n\n")
+    assert "job_missing123" in prompt
+    assert prompt.endswith(
+        "\n\nIts message, written for when it fires:\nBuild succeeded, deploy now."
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "cycle"),
+    [
+        ("once", _CycleResult(exit_code=0, stdout="head changed: abc123", stderr="", timed_out=False)),
+        (
+            "forever",
+            _CycleResult(
+                exit_code=DONE_EXIT_CODE,
+                stdout="head changed: abc123",
+                stderr=DONE_MARKER,
+                timed_out=False,
+            ),
+        ),
+    ],
+    ids=["event_exit_0", "forever_done_with_event"],
+)
+def test_real_watch_event_input_is_unchanged_byte_for_byte(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    cycle: _CycleResult,
+) -> None:
+    """Real Watch events keep the exact byte-for-byte prompt shape (<message>\\n\\n<stdout>)."""
+
+    event_message = "#493 is no longer an open draft at that head (line below)."
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    request_store = TaskExecutionStore(tmp_path / "task_requests")
+    watch = store.add_watch(
+        name="#493 anomaly",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait.py"],
+        shell_command=None,
+        prefix=None,
+        message=event_message,
+        cwd=None,
+        mode=mode,
+        timeout_seconds=60,
+        lifetime_timeout_seconds=0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=0.01,
+        post_to=None,
+        deliver_key=None,
+    )
+    service = ManagedWatchService(
+        controller=SimpleNamespace(),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    async def fake_run_cycle(*_args, **_kwargs):
+        return cycle
+
+    monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
+    service._running = True
+    service._requires_service_lease = False
+    asyncio.run(service._run_watch(watch.id))
+
+    pending = request_store.list_pending()
+    assert len(pending) == 1
+    assert pending[0].prompt == f"{event_message}\n\n{cycle.stdout}"

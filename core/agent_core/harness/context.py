@@ -27,7 +27,7 @@ from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protoc
 
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools
 from core.agent_core.ai.claude_thinking import is_claude_model
-from core.agent_core.ai.hosted import portable_sizes
+from core.agent_core.ai.hosted import SearchPassages, chain_passages, portable_sizes
 from core.agent_core.ai.transform import SYNTHETIC_TOOL_RESULT
 from core.agent_core.ai.provider import HostedToolRoute, ModelCapabilities, ModelEndpoint, ModelRequest
 from core.agent_core.cloning import clone_messages
@@ -138,7 +138,8 @@ TOOL_TRUNCATED = (
     "[Output truncated to fit the context window; re-run with offset/limit or a narrower command to see more.]"
 )
 MAX_ROLLS = 2
-MAX_OVERFLOWS = 4
+#: Only once nothing older can move out: halve the newest tool batch at most this many times.
+MAX_BATCH_HALVINGS = 3
 #: Unproductive checkpoint attempts (failed, or normal with a result still at least ``INEFFECTIVE_RATIO * T``) a run
 #: makes before it takes no more checkpoints for the rest of the run; the drop, which calls no model, still makes room.
 #: Held in memory, never persisted (section 10).
@@ -447,7 +448,7 @@ def _checkpoint_tokens(value: str) -> int:
     return math.ceil(_utf8(value) / 4)
 
 
-def message_tokens(message: Message, *, extra: float = _DEFAULT_EXTRA) -> int:
+def message_tokens(message: Message, *, extra: float = _DEFAULT_EXTRA, passages: SearchPassages | None = None) -> int:
     """``tokens()`` of a message as replayed (section 2): its text, its thinking text, and each tool
     call's name and JSON arguments, 1,600 per image, and, when it carries an opaque reasoning payload, its reasoning
     in place of the payload's size."""
@@ -479,7 +480,7 @@ def message_tokens(message: Message, *, extra: float = _DEFAULT_EXTRA) -> int:
             if hosted is None:
                 hosted = portable_sizes(
                     message,  # type: ignore[arg-type]
-                    interrupted=SYNTHETIC_TOOL_RESULT, measure=lambda s: _text_size(s, extra),
+                    interrupted=SYNTHETIC_TOOL_RESULT, measure=lambda s: _text_size(s, extra), passages=passages,
                 )
             native = json.dumps(list(block.native.payload), ensure_ascii=False, separators=(",", ":"))
             hosted_size += max(hosted[id(block)], _text_size(native, extra))
@@ -500,7 +501,8 @@ def _reasoning(message: Message, payload: int) -> int:
 
 
 def messages_tokens(messages: Sequence[Message], *, extra: float = _DEFAULT_EXTRA) -> int:
-    return sum(message_tokens(message, extra=extra) for message in messages)
+    passages = chain_passages(messages)
+    return sum(message_tokens(message, extra=extra, passages=passages.get(i)) for i, message in enumerate(messages))
 
 
 def request_image_tokens(messages: Sequence[Message]) -> tuple[str, ...]:
@@ -1127,19 +1129,24 @@ def normal_cut(
     return cut if _moves(counts, cut, pinned) else None
 
 
-def half_cut(units: Sequence[Unit], *, turn_inputs: Collection[int] = (), pinned: int = 0) -> Optional[int]:
+def half_cut(
+    units: Sequence[Unit], *, turn_inputs: Collection[int] = (), pinned: int = 0, movable: bool = False,
+) -> Optional[int]:
     """The cut nearest to half the tokens, never past the last unit nor inside the ``pinned`` kept inputs; None when
-    nothing but the Turn's kept inputs could move out."""
-    sizes = [unit_tokens(unit) for unit in units]
+    nothing but the Turn's kept inputs could move out. For repeated mechanical relief, a large kept input must not
+    force one upload per tool step: weigh only the other units, and prefer the later cut on a tie.
+    """
     counts, _ = _turn(units, turn_inputs)
+    sizes = [0 if movable and counts[i + 1] > counts[i] else unit_tokens(unit) for i, unit in enumerate(units)]
     half = sum(sizes) / 2
     best: Optional[int] = None
     best_distance = 0.0
     before = 0
     for cut in range(1, len(units)):
         before += sizes[cut - 1]
-        if _moves(counts, cut, pinned) and (best is None or abs(before - half) < best_distance):
-            best, best_distance = cut, abs(before - half)
+        distance = abs(before - half)
+        if _moves(counts, cut, pinned) and (best is None or distance < best_distance or movable and distance == best_distance):
+            best, best_distance = cut, distance
     return best
 
 

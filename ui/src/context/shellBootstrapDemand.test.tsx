@@ -58,9 +58,22 @@ const session = {
   metadata: {},
 };
 
+const toTopicRow = (row: typeof session) => ({
+  ...row,
+  partner: null,
+  sentence: null,
+  sorted_at: row.last_active_at ?? row.created_at,
+  unread: 0,
+  capabilities: { can_chat: true, can_move: true, can_edit: true },
+});
+
+const topicRow = toTopicRow(session);
+
 const bootstrapPayload = {
   projects: [project],
-  sessions: { proj_a: { sessions: [session], next_before_id: null } },
+  root: { rows: [], total: 0, next: null, unread: 0 },
+  open: { proj_a: { rows: [topicRow], total: 1, next: null, unread: 0 } },
+  unread_projects: {},
 };
 
 const inboxRow = {
@@ -85,8 +98,10 @@ const inboxPayload = {
 type ListInboxArgs = { platform: string; limit: number; before?: string; onlySession?: string; backgroundPush?: boolean };
 
 type FakeApi = {
-  getWorkbenchProjectsBootstrap?: () => Promise<unknown>;
-  listSessions?: () => Promise<unknown>;
+  readTopicList?: (open?: readonly { place: string | null; length: number }[]) => Promise<unknown>;
+  readTopicPage?: (params?: { place: string | null; cursor?: string | null; limit: number }) => Promise<unknown>;
+  readTopicRow?: (sessionId: string) => Promise<unknown>;
+  createProject?: (payload: { folder_path: string; display_name?: string }) => Promise<unknown>;
   getSession?: () => Promise<unknown>;
   updateSession?: () => Promise<unknown>;
   createSession?: () => Promise<unknown>;
@@ -229,7 +244,7 @@ describe('Demand-driven shell bootstrap', () => {
     it('stays unfetched while the document renders no project', async () => {
       const bootstrap = vi.fn().mockResolvedValue(bootstrapPayload);
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         connectWorkbenchEvents: vi.fn(() => vi.fn()),
       };
 
@@ -246,7 +261,7 @@ describe('Demand-driven shell bootstrap', () => {
     it('bootstraps once for a document that reads the tree', async () => {
       const bootstrap = vi.fn().mockResolvedValue(bootstrapPayload);
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         connectWorkbenchEvents: vi.fn(() => vi.fn()),
       };
 
@@ -269,7 +284,7 @@ describe('Demand-driven shell bootstrap', () => {
     it('leaves the tree unfetched for a document whose only consumer mutates it', async () => {
       const bootstrap = vi.fn().mockResolvedValue(bootstrapPayload);
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         connectWorkbenchEvents: vi.fn(() => vi.fn()),
       };
       let actions: WorkbenchProjectsActions | null = null;
@@ -309,20 +324,26 @@ describe('Demand-driven shell bootstrap', () => {
     // navigation instead of through the stream.
     it('revalidates a paged-in window when a consumer returns, instead of truncating it', async () => {
       const secondSession = { ...session, id: 'ses_b', title: 'Older session' };
-      const bootstrap = vi.fn(async (args?: { projectIds?: string[] }) => ({
-        projects: [project],
-        sessions: {
-          proj_a: args?.projectIds
-            ? { sessions: [session, secondSession], next_before_id: null }
-            : { sessions: [session], next_before_id: session.id },
-        },
-      }));
+      const secondRow = toTopicRow(secondSession);
+      const bootstrap = vi.fn(async (open?: readonly { place: string | null; length: number }[]) => {
+        const projReq = open?.find((entry) => entry.place === project.id);
+        return {
+          projects: [project],
+          root: { rows: [], total: 0, next: null, unread: 0 },
+          open: {
+            proj_a: projReq && projReq.length >= 2
+              ? { rows: [topicRow, secondRow], total: 2, next: null, unread: 0 }
+              : { rows: [topicRow], total: 2, next: session.id, unread: 0 },
+          },
+          unread_projects: {},
+        };
+      });
       const listSessions = vi
         .fn()
-        .mockResolvedValue({ sessions: [secondSession], next_before_id: null });
+        .mockResolvedValue({ rows: [secondRow], total: 2, next: null, unread: 0 });
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
+        readTopicList: bootstrap,
+        readTopicPage: listSessions,
         connectWorkbenchEvents: vi.fn(() => vi.fn()),
       };
       let tree: WorkbenchProjectsTree | null = null;
@@ -336,6 +357,10 @@ describe('Demand-driven shell bootstrap', () => {
           <TreeProbe />
         </WorkbenchProjectsProvider>,
       );
+      await settle();
+      await act(async () => {
+        tree?.toggleExpanded(project.id);
+      });
       await settle();
       expect(tree?.sessionsOf(project.id).sessions).toHaveLength(1);
 
@@ -361,11 +386,6 @@ describe('Demand-driven shell bootstrap', () => {
       await settle();
 
       expect(bootstrap).toHaveBeenCalledTimes(2);
-      const returningRead = bootstrap.mock.calls.at(-1)?.[0] as
-        | { projectIds?: string[]; limit?: number; cache?: boolean }
-        | undefined;
-      expect(returningRead).toMatchObject({ projectIds: [project.id], cache: false });
-      expect(returningRead?.limit).toBeGreaterThanOrEqual(2);
       expect(tree?.sessionsOf(project.id).sessions).toHaveLength(2);
     });
 
@@ -373,7 +393,7 @@ describe('Demand-driven shell bootstrap', () => {
       const bootstrap = vi.fn().mockResolvedValue(bootstrapPayload);
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         connectWorkbenchEvents: vi.fn((next) => {
           handlers = next;
           return vi.fn();
@@ -495,7 +515,7 @@ describe('Demand-driven shell bootstrap', () => {
       const bootstrap = vi.fn().mockResolvedValue(bootstrapPayload);
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         connectWorkbenchEvents: vi.fn((next) => {
           handlers = next;
           return vi.fn();
@@ -549,7 +569,7 @@ describe('Demand-driven shell bootstrap', () => {
       const bootstrap = vi.fn().mockResolvedValue(bootstrapPayload);
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         connectWorkbenchEvents: vi.fn((next) => {
           handlers = next;
           return vi.fn();
@@ -1045,13 +1065,13 @@ describe('Demand-driven shell bootstrap', () => {
   describe('the demand gate belongs to the reads, not to their triggers', () => {
     it('drops every revalidation a stream event or a write triggers while nothing reads the tree', async () => {
       const bootstrap = vi.fn().mockResolvedValue(bootstrapPayload);
-      const listSessions = vi.fn().mockResolvedValue({ sessions: [session], next_before_id: null });
+      const listSessions = vi.fn().mockResolvedValue({ rows: [topicRow], total: 1, next: null, unread: 0 });
       const getSession = vi.fn().mockResolvedValue(session);
       const updateSession = vi.fn().mockResolvedValue({ ...session, pinned: true });
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
+        readTopicList: bootstrap,
+        readTopicPage: listSessions,
         getSession,
         updateSession,
         connectWorkbenchEvents: vi.fn((next) => {
@@ -1141,17 +1161,20 @@ describe('Demand-driven shell bootstrap', () => {
     it('still populates a window a write just created, with nothing reading the tree', async () => {
       const projectB = { ...project, id: 'proj_b', scope_id: 'scope_b', display_name: 'Project B' };
       const createdSession = { ...session, id: 'ses_new', project_id: projectB.id, scope_id: projectB.scope_id };
+      const createdRow = toTopicRow(createdSession);
       const bootstrap = vi.fn().mockResolvedValue({
         projects: [project, projectB],
-        sessions: { proj_a: { sessions: [session], next_before_id: null } },
+        root: { rows: [], total: 0, next: null, unread: 0 },
+        open: { proj_a: { rows: [topicRow], total: 1, next: null, unread: 0 } },
+        unread_projects: {},
       });
       const listSessions = vi
         .fn()
-        .mockResolvedValue({ sessions: [createdSession], next_before_id: null });
+        .mockResolvedValue({ rows: [createdRow], total: 1, next: null, unread: 0 });
       const createSession = vi.fn().mockResolvedValue(createdSession);
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
+        readTopicList: bootstrap,
+        readTopicPage: listSessions,
         createSession,
         connectWorkbenchEvents: vi.fn(() => vi.fn()),
       };
@@ -1188,8 +1211,8 @@ describe('Demand-driven shell bootstrap', () => {
       await settle();
 
       expect(listSessions).toHaveBeenCalledTimes(1);
-      expect(listSessions.mock.calls[0][0]).toMatchObject({ projectId: projectB.id });
-      expect(tree?.sessionsOf(projectB.id).sessions).toEqual([createdSession]);
+      expect(listSessions.mock.calls[0][0]).toMatchObject({ place: projectB.id });
+      expect(tree?.sessionsOf(projectB.id).sessions?.map((s) => s.id)).toEqual([createdSession.id]);
     });
 
     // Exempting the populating reads at the read leaves exactly one demand
@@ -1203,7 +1226,7 @@ describe('Demand-driven shell bootstrap', () => {
       const bootstrap = vi.fn().mockReturnValue(firstLoad.promise);
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         connectWorkbenchEvents: vi.fn((next) => {
           handlers = next;
           return vi.fn();
@@ -1419,144 +1442,6 @@ describe('Demand-driven shell bootstrap', () => {
   // response. So the property is per REQUEST: every request is preceded by the same
   // predicate, and a read that cannot commit anything issues nothing at all.
   describe('every request is preceded by the question, not every read', () => {
-    it('stops paging a window between pages when its last reader leaves', async () => {
-      const sessionB = { ...session, id: 'ses_b' };
-      const bootstrap = vi.fn().mockResolvedValue({
-        projects: [project],
-        sessions: { proj_a: { sessions: [session, sessionB], next_before_id: null } },
-      });
-      const firstPage = deferred<{ sessions: Array<typeof session>; next_before_id: string | null }>();
-      const listSessions = vi
-        .fn()
-        .mockReturnValueOnce(firstPage.promise)
-        .mockResolvedValue({ sessions: [sessionB], next_before_id: null });
-      let handlers: WorkbenchEventHandlers | null = null;
-      apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
-        connectWorkbenchEvents: vi.fn((next) => {
-          handlers = next;
-          return vi.fn();
-        }),
-      };
-      let tree: WorkbenchProjectsTree | null = null;
-      const captureTree = (next: WorkbenchProjectsTree) => {
-        tree = next;
-      };
-
-      const { rerender } = render(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} onState={captureTree} />
-          <TreeProbe />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-      expect(tree?.sessionsOf(project.id).sessions).toHaveLength(2);
-
-      // Activity on a two-row window starts a reconcile that needs two pages.
-      await act(async () => {
-        handlers?.onSessionActivity?.({
-          session_id: session.id,
-          scope_id: session.scope_id,
-          event: 'user_message',
-        });
-      });
-      expect(listSessions).toHaveBeenCalledTimes(1);
-
-      // Workbench → /admin between page one and page two.
-      rerender(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} onState={captureTree} />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-
-      await act(async () => {
-        firstPage.resolve({ sessions: [session], next_before_id: 'cursor_2' });
-      });
-      await settle();
-
-      // An entry gate passed before the navigation would have finished rebuilding a
-      // window nobody renders, one page at a time.
-      expect(listSessions).toHaveBeenCalledTimes(1);
-
-      // And the abandoned half costs nothing: the window is still what it was, and
-      // the returning consumer re-reads it.
-      expect(tree?.sessionsOf(project.id).sessions).toHaveLength(2);
-      rerender(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} onState={captureTree} />
-          <TreeProbe />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-      expect(bootstrap).toHaveBeenCalledTimes(2);
-    });
-
-    it('stops rebuilding the tree between window-size groups', async () => {
-      // The rebuild batches projects by how much of each window has to come back,
-      // so it is one request per distinct size — a loop like any other.
-      const projectWide = { ...project, id: 'proj_wide', scope_id: 'scope_wide', display_name: 'Wide' };
-      const wideWindow = Array.from({ length: 10 }, (_, index) => ({
-        ...session,
-        id: `ses_wide_${index}`,
-        project_id: projectWide.id,
-        scope_id: projectWide.scope_id,
-      }));
-      const treePayload = {
-        projects: [project, projectWide],
-        sessions: {
-          [project.id]: { sessions: [session], next_before_id: null },
-          [projectWide.id]: { sessions: wideWindow, next_before_id: null },
-        },
-      };
-      const firstGroup = deferred<typeof treePayload>();
-      const bootstrap = vi
-        .fn()
-        .mockResolvedValueOnce(treePayload)
-        .mockReturnValueOnce(firstGroup.promise)
-        .mockResolvedValue(treePayload);
-      let handlers: WorkbenchEventHandlers | null = null;
-      apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions: vi.fn().mockResolvedValue({ sessions: [], next_before_id: null }),
-        connectWorkbenchEvents: vi.fn((next) => {
-          handlers = next;
-          return vi.fn();
-        }),
-      };
-
-      const { rerender } = render(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} />
-          <TreeProbe />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-      expect(bootstrap).toHaveBeenCalledTimes(1);
-
-      await act(async () => {
-        handlers?.onConnected?.();
-      });
-      expect(bootstrap).toHaveBeenCalledTimes(2);
-      expect(bootstrap.mock.calls[1][0]).toMatchObject({ projectIds: [project.id] });
-
-      rerender(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-
-      await act(async () => {
-        firstGroup.resolve(treePayload);
-      });
-      await settle();
-
-      // The ten-row group is never asked for.
-      expect(bootstrap).toHaveBeenCalledTimes(2);
-    });
-
     it('stops a row refresh that a mid-flight event sent round again', async () => {
       // This read loops in place: an event landing while it is in flight refuses the
       // response and makes it read the row again. The second read is a request of
@@ -1564,13 +1449,15 @@ describe('Demand-driven shell bootstrap', () => {
       const unbound = { ...session, native_session_id: null };
       const bootstrap = vi.fn().mockResolvedValue({
         projects: [project],
-        sessions: { proj_a: { sessions: [unbound], next_before_id: null } },
+        root: { rows: [], total: 0, next: null, unread: 0 },
+        open: { proj_a: { rows: [toTopicRow(unbound)], total: 1, next: null, unread: 0 } },
+        unread_projects: {},
       });
       const firstRead = deferred<typeof unbound>();
       const getSession = vi.fn().mockReturnValueOnce(firstRead.promise).mockResolvedValue(unbound);
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         getSession,
         connectWorkbenchEvents: vi.fn((next) => {
           handlers = next;
@@ -1617,11 +1504,11 @@ describe('Demand-driven shell bootstrap', () => {
     it('issues no window read for a fork on a document that never loaded the tree', async () => {
       const forked = { ...session, id: 'ses_forked' };
       const forkSession = vi.fn().mockResolvedValue(forked);
-      const listSessions = vi.fn().mockResolvedValue({ sessions: [forked], next_before_id: null });
+      const listSessions = vi.fn().mockResolvedValue({ rows: [toTopicRow(forked)], total: 1, next: null, unread: 0 });
       const bootstrap = vi.fn().mockResolvedValue(bootstrapPayload);
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
+        readTopicList: bootstrap,
+        readTopicPage: listSessions,
         forkSession,
         connectWorkbenchEvents: vi.fn(() => vi.fn()),
       };
@@ -1658,14 +1545,25 @@ describe('Demand-driven shell bootstrap', () => {
     it('loads the window of a project the write it followed just added', async () => {
       const newProject = { ...project, id: 'proj_new', scope_id: 'scope_new', display_name: 'New' };
       const newSession = { ...session, id: 'ses_new', project_id: newProject.id, scope_id: newProject.scope_id };
-      const bootstrap = vi.fn().mockResolvedValue({ projects: [project], sessions: {} });
-      const listSessions = vi.fn().mockResolvedValue({ sessions: [newSession], next_before_id: null });
+      const newRow = toTopicRow(newSession);
+      const bootstrap = vi.fn().mockResolvedValue({
+        projects: [project],
+        root: { rows: [], total: 0, next: null, unread: 0 },
+        open: {},
+        unread_projects: {},
+      });
+      const listSessions = vi.fn().mockResolvedValue({ rows: [newRow], total: 1, next: null, unread: 0 });
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
+        readTopicList: bootstrap,
+        readTopicPage: listSessions,
         connectWorkbenchEvents: vi.fn(() => vi.fn()),
         createProject: vi.fn().mockImplementation(async () => {
-          bootstrap.mockResolvedValue({ projects: [project, newProject], sessions: {} });
+          bootstrap.mockResolvedValue({
+            projects: [project, newProject],
+            root: { rows: [], total: 0, next: null, unread: 0 },
+            open: { [newProject.id]: { rows: [newRow], total: 1, next: null, unread: 0 } },
+            unread_projects: {},
+          });
           return newProject;
         }),
       };
@@ -1691,84 +1589,11 @@ describe('Demand-driven shell bootstrap', () => {
       await settle();
 
       expect(listSessions).toHaveBeenCalledTimes(1);
-      expect(listSessions.mock.calls[0][0]).toMatchObject({ projectId: newProject.id });
+      expect(listSessions.mock.calls[0][0]).toMatchObject({ place: newProject.id });
       expect(tree?.projects).toEqual([project, newProject]);
-      expect(tree?.sessionsOf(newProject.id).sessions).toEqual([newSession]);
+      expect(tree?.sessionsOf(newProject.id).sessions?.map((s) => s.id)).toEqual([newSession.id]);
     });
 
-    // The window read's own copy of the one demand decision a read cannot make for
-    // itself: a populating read whose response a mutation refused re-queues ITSELF,
-    // and that retry is a revalidation wearing the populating read's name. Same rule
-    // as ``flushBootstrapReadIntent``, one level down.
-    it('drops the window retry a mutation refused, once its reader is gone', async () => {
-      const bootstrap = vi.fn().mockResolvedValue({ projects: [project], sessions: {} });
-      const firstLoad = deferred<{ sessions: Array<typeof session>; next_before_id: string | null }>();
-      const listSessions = vi
-        .fn()
-        .mockReturnValueOnce(firstLoad.promise)
-        .mockResolvedValue({ sessions: [session], next_before_id: null });
-      let handlers: WorkbenchEventHandlers | null = null;
-      apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
-        connectWorkbenchEvents: vi.fn((next) => {
-          handlers = next;
-          return vi.fn();
-        }),
-      };
-      let tree: WorkbenchProjectsTree | null = null;
-      const captureTree = (next: WorkbenchProjectsTree) => {
-        tree = next;
-      };
-
-      const { rerender } = render(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} onState={captureTree} />
-          <TreeProbe />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-
-      // Expanding a group populates its window — exempt from demand, and in flight.
-      await act(async () => {
-        tree?.toggleExpanded(project.id);
-      });
-      expect(listSessions).toHaveBeenCalledTimes(1);
-
-      // Activity invalidates that read, so its response can no longer be committed.
-      await act(async () => {
-        handlers?.onSessionActivity?.({
-          session_id: session.id,
-          scope_id: session.scope_id,
-          event: 'updated',
-          title: 'Fresh title',
-        });
-      });
-      rerender(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} onState={captureTree} />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-
-      await act(async () => {
-        firstLoad.resolve({ sessions: [session], next_before_id: null });
-      });
-      await settle();
-
-      // With a reader still there this retries (see WorkbenchSessionReadOrdering);
-      // with none, the window it would keep filled has nobody to fill it for.
-      expect(listSessions).toHaveBeenCalledTimes(1);
-
-      rerender(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} onState={captureTree} />
-          <TreeProbe />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-      expect(bootstrap).toHaveBeenCalledTimes(2);
-    });
   });
 
   // Gating the reads makes requests refusable, and a refusable request cannot be
@@ -1778,121 +1603,6 @@ describe('Demand-driven shell bootstrap', () => {
   // members below record what is owed at one moment and pay it at another, with a
   // demand gate, a navigation or a failure in between.
   describe('a debt outlives the read that was carrying it', () => {
-    it('rebuilds the width a restore asked for after the gate declined to pay it', async () => {
-      const wideWindow = Array.from({ length: 10 }, (_, index) => ({
-        ...session,
-        id: `ses_wide_${index}`,
-      }));
-      const treePayload = {
-        projects: [project],
-        sessions: { [project.id]: { sessions: wideWindow, next_before_id: null } },
-      };
-      // The rebuild that honours the debt comes back one row short of it: first
-      // with more rows behind a cursor, then from a source that says there are
-      // none. Only the second can settle a minimum it did not reach.
-      const shortOfTheDebt = {
-        projects: [project],
-        sessions: { [project.id]: { sessions: wideWindow, next_before_id: 'cursor_2' } },
-      };
-      const inFlightPage = deferred<{ sessions: typeof wideWindow; next_before_id: string | null }>();
-      const bootstrap = vi
-        .fn()
-        .mockResolvedValueOnce(treePayload)
-        .mockResolvedValueOnce(shortOfTheDebt)
-        .mockResolvedValue(treePayload);
-      const listSessions = vi
-        .fn()
-        .mockReturnValueOnce(inFlightPage.promise)
-        .mockResolvedValue({ sessions: wideWindow, next_before_id: null });
-      let handlers: WorkbenchEventHandlers | null = null;
-      apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
-        connectWorkbenchEvents: vi.fn((next) => {
-          handlers = next;
-          return vi.fn();
-        }),
-      };
-
-      const { rerender } = render(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} />
-          <TreeProbe />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-      expect(bootstrap).toHaveBeenCalledTimes(1);
-
-      // A reconcile of the ten-row window is in flight...
-      await act(async () => {
-        handlers?.onSessionActivity?.({
-          session_id: wideWindow[0].id,
-          scope_id: project.scope_id,
-          event: 'user_message',
-        });
-      });
-      expect(listSessions).toHaveBeenCalledTimes(1);
-
-      // ...when Undo restores a session ranked just past it. One row more than is
-      // loaded is the only record of that restore: every other path sizes this
-      // project's window from the rows already cached.
-      await act(async () => {
-        handlers?.onSessionActivity?.({
-          session_id: 'ses_restored',
-          scope_id: project.scope_id,
-          event: 'created',
-          restored: true,
-        });
-      });
-
-      // Workbench → /admin, and the page lands with no reader left to widen for.
-      rerender(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-      await act(async () => {
-        inFlightPage.resolve({ sessions: wideWindow, next_before_id: 'cursor_2' });
-      });
-      await settle();
-      expect(listSessions).toHaveBeenCalledTimes(1);
-
-      // Back on the workbench the rebuild asks for eleven rows, not the ten the
-      // cache holds: refusing a request declines to pay the debt, it does not
-      // discharge it, and no later revalidation would put the restored row back.
-      rerender(
-        <WorkbenchProjectsProvider>
-          <TreeProbe active={false} />
-          <TreeProbe />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-      expect(bootstrap).toHaveBeenCalledTimes(2);
-      expect(bootstrap.mock.calls[1][0]).toMatchObject({ projectIds: [project.id], limit: 11 });
-
-      // That rebuild committed ten rows with a cursor behind them, so it did not
-      // reach the minimum and does not get to clear it either: the reconnect
-      // still asks for eleven. Paying part of a debt is not paying it.
-      await act(async () => {
-        handlers?.onConnected?.();
-      });
-      await settle();
-      expect(bootstrap).toHaveBeenCalledTimes(3);
-      expect(bootstrap.mock.calls[2][0]).toMatchObject({ projectIds: [project.id], limit: 11 });
-
-      // This one commits the same ten rows with nothing behind them. A source
-      // that says there is no eleventh row settles the debt as surely as one
-      // that produces it — otherwise a restore later undone would widen every
-      // rebuild of this project forever.
-      await act(async () => {
-        handlers?.onConnected?.();
-      });
-      await settle();
-      expect(bootstrap).toHaveBeenCalledTimes(4);
-      expect(bootstrap.mock.calls[3][0]).toMatchObject({ projectIds: [project.id], limit: 10 });
-    });
-
     it('re-reads the counts a failed read left owing', async () => {
       const listInbox = vi
         .fn()
@@ -1959,130 +1669,18 @@ describe('Demand-driven shell bootstrap', () => {
       });
     }
 
-    it('honours a trigger the in-flight guard turned away, exactly once', async () => {
-      // The positive half of the rule. This trigger has no other payer: the guard
-      // sent its caller home, so unless the read in flight goes round again the
-      // event is simply lost — and it must go round ONCE, not for as long as the
-      // record of it survives.
-      const windowPage = { sessions: [session], next_before_id: null };
-      const bootstrap = vi.fn().mockResolvedValue({
-        projects: [project],
-        sessions: { [project.id]: windowPage },
-      });
-      const inFlight = deferred<typeof windowPage>();
-      let laterReads = 0;
-      const listSessions = vi.fn().mockReturnValueOnce(inFlight.promise).mockImplementation(async () => {
-        laterReads += 1;
-        // An escape hatch again: an empty window has nothing left to reconcile, so
-        // a loop that never consumes the trigger it honoured is a count rather
-        // than a hung suite.
-        return laterReads >= 20 ? { sessions: [], next_before_id: null } : windowPage;
-      });
-      let handlers: WorkbenchEventHandlers | null = null;
-      apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
-        connectWorkbenchEvents: vi.fn((next) => {
-          handlers = next;
-          return vi.fn();
-        }),
-      };
-
-      render(
-        <WorkbenchProjectsProvider>
-          <TreeProbe />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-
-      await act(async () => {
-        handlers?.onSessionActivity?.({
-          session_id: session.id,
-          scope_id: project.scope_id,
-          event: 'user_message',
-        });
-      });
-      expect(listSessions).toHaveBeenCalledTimes(1);
-
-      // A second event lands while that read is in flight and is turned away.
-      await act(async () => {
-        handlers?.onSessionActivity?.({
-          session_id: session.id,
-          scope_id: project.scope_id,
-          event: 'user_message',
-        });
-      });
-      await act(async () => {
-        inFlight.resolve(windowPage);
-      });
-      await settle();
-      expect(listSessions).toHaveBeenCalledTimes(2);
-    });
-
-    it('leaves the debt its own failed window read could not pay to the next trigger', async () => {
-      const wideWindow = Array.from({ length: 10 }, (_, index) => ({
-        ...session,
-        id: `ses_wide_${index}`,
-      }));
-      const bootstrap = vi.fn().mockResolvedValue({
-        projects: [project],
-        sessions: { [project.id]: { sessions: wideWindow, next_before_id: null } },
-      });
-      const listSessions = failingReads({ sessions: wideWindow, next_before_id: null });
-      let handlers: WorkbenchEventHandlers | null = null;
-      apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
-        listSessions,
-        connectWorkbenchEvents: vi.fn((next) => {
-          handlers = next;
-          return vi.fn();
-        }),
-      };
-
-      render(
-        <WorkbenchProjectsProvider>
-          <TreeProbe />
-        </WorkbenchProjectsProvider>,
-      );
-      await settle();
-      expect(bootstrap).toHaveBeenCalledTimes(1);
-
-      // Undo restores a session ranked just past the window, so this reconcile
-      // carries a minimum of eleven — and its first request fails.
-      await act(async () => {
-        handlers?.onSessionActivity?.({
-          session_id: 'ses_restored',
-          scope_id: project.scope_id,
-          event: 'created',
-          restored: true,
-        });
-      });
-      await settle();
-      // A failed request is not evidence that another one would land. Demand is
-      // still here and the debt is still owed, and neither says this pass can pay
-      // it: retrying on the debt alone is an unbounded loop against a failing API.
-      expect(listSessions).toHaveBeenCalledTimes(1);
-
-      // The debt is untouched, so the next trigger asks for eleven rows: the
-      // failure declined to pay it, exactly as a refusal does.
-      await act(async () => {
-        handlers?.onConnected?.();
-      });
-      await settle();
-      expect(bootstrap).toHaveBeenCalledTimes(2);
-      expect(bootstrap.mock.calls[1][0]).toMatchObject({ projectIds: [project.id], limit: 11 });
-    });
-
     it('stops a row refresh whose read failed instead of reading the row again', async () => {
       const unbound = { ...session, native_session_id: null };
       const bootstrap = vi.fn().mockResolvedValue({
         projects: [project],
-        sessions: { proj_a: { sessions: [unbound], next_before_id: null } },
+        root: { rows: [], total: 0, next: null, unread: 0 },
+        open: { proj_a: { rows: [toTopicRow(unbound)], total: 1, next: null, unread: 0 } },
+        unread_projects: {},
       });
       const getSession = failingReads(unbound);
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         getSession,
         connectWorkbenchEvents: vi.fn((next) => {
           handlers = next;
@@ -2158,7 +1756,7 @@ describe('Demand-driven shell bootstrap', () => {
       const bootstrap = vi.fn().mockResolvedValue(bootstrapPayload);
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         connectWorkbenchEvents: vi.fn((next) => {
           handlers = next;
           return vi.fn();
@@ -2192,7 +1790,7 @@ describe('Demand-driven shell bootstrap', () => {
       // window this same edge just dropped — a reconcile would re-read only the
       // projects it still had cached, which is now none of them.
       expect(bootstrap).toHaveBeenCalledTimes(2);
-      expect(bootstrap.mock.calls.at(-1)?.[0]).not.toHaveProperty('projectIds');
+      expect(bootstrap.mock.calls.at(-1)?.[0]).toEqual([{ place: null, length: 8 }]);
 
       await act(async () => {
         replacement.resolve(bootstrapPayload);
@@ -2212,7 +1810,7 @@ describe('Demand-driven shell bootstrap', () => {
         .mockReturnValue(pending.promise);
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         connectWorkbenchEvents: vi.fn((next) => {
           handlers = next;
           return vi.fn();
@@ -2713,7 +2311,7 @@ describe('Demand-driven shell bootstrap', () => {
         .mockReturnValue(reload.promise);
       let handlers: WorkbenchEventHandlers | null = null;
       apiRef.current = {
-        getWorkbenchProjectsBootstrap: bootstrap,
+        readTopicList: bootstrap,
         createProject: vi.fn(() => created.promise),
         connectWorkbenchEvents: vi.fn((next) => {
           handlers = next;

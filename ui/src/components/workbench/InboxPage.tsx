@@ -20,9 +20,12 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useBots } from '../../context/BotsContext';
 import { useNotificationPreferences } from '../../context/NotificationPreferencesContext';
 import { useBotRoster } from '../../context/BotRosterContext';
+import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
-import type { InboxSession } from '../../context/ApiContext';
+import type { InboxFirstLetter, InboxSession } from '../../context/ApiContext';
 import { formatInboxTabCount } from '../../lib/conversationRowSummary';
+import { firstLetterFlipId, firstLetterHref, mergeInboxByTime } from '../../lib/inboxFirstLetter';
+import { FirstLetterRow } from './FirstLetterRow';
 import { InboxRow } from './InboxRow';
 import { TopicRowsSkeleton } from './topics/TopicRowsSkeleton';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
@@ -45,10 +48,12 @@ import { listedTodoCount, listedWaitingTodos } from './todo/todoStore';
 import { useChatPrefetch } from './useChatPrefetch';
 import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
+
+const EMPTY_FIRST_LETTERS: InboxFirstLetter[] = [];
 import { FlipList } from '../ui/flip-list';
 import {
-  readInboxFilter,
-  writeInboxFilter,
+  inboxTabOf,
+  keepInboxTab,
   type InboxFilter as FilterMode,
 } from '../../lib/inboxFilterMemory';
 
@@ -492,6 +497,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const { capabilities } = useInstanceAuthorization();
   const {
     inboxSessions,
+    firstLetters: rawFirstLetters,
     unreadBySession,
     categoryBySession,
     markedUnread,
@@ -508,26 +514,21 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     markUnread,
     markAllRead,
   } = useWorkbenchInbox();
+  const firstLetters = rawFirstLetters ?? EMPTY_FIRST_LETTERS;
   const countsKnown = unreadLoaded ?? feedStatus === 'loaded';
   // Warm the conversations the reader is most likely to open next.
   useChatPrefetch(inboxSessions, !loading);
 
   // The tab changes when a person taps it, and never otherwise (owner, 2026-12-27): with nothing
-  // unread, Unread stays open and says so.
-  const [filter, setFilterState] = useState<FilterMode>(readInboxFilter);
+  // unread, Unread stays open and says so. A visit opens on Unread, also one that comes to /inbox
+  // while it is open; going back to a visit finds its own tab (lib/inboxFilterMemory).
+  const entryKey = location.key;
+  const [chosen, setChosen] = useState(() => ({ entryKey, tab: inboxTabOf(entryKey) }));
+  const filter = chosen.entryKey === entryKey ? chosen.tab : inboxTabOf(entryKey);
   const setFilter = useCallback((next: FilterMode) => {
-    setFilterState(next);
-    writeInboxFilter(next);
-  }, []);
-
-  // Coming to /inbox while it is already open reads the tab again: the sidebar's list asks for
-  // Unread that way when a person presses its note about unread conversations further down.
-  const entryKeyRef = useRef(location.key);
-  useEffect(() => {
-    if (entryKeyRef.current === location.key) return;
-    entryKeyRef.current = location.key;
-    setFilterState(readInboxFilter());
-  }, [location.key]);
+    keepInboxTab(entryKey, next);
+    setChosen({ entryKey, tab: next });
+  }, [entryKey]);
 
   const { todos, todosStatus, todosLoadedOnce } = useTodos();
   const showTodoTab = Boolean(capabilities.can_manage_instance) && todosStatus !== 'forbidden';
@@ -543,7 +544,15 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     return inboxSessions.filter((s) => (unreadBySession[s.session_id] ?? 0) > 0);
   }, [activeFilter, inboxSessions, unreadBySession]);
 
-  const capturePosition = useInboxScrollRestoration(listRef, location.key, activeFilter, visible);
+  // Stranger first letters stand in their time order under 「未读」 only, never under 「全部」.
+  const visibleLetters = activeFilter === 'unread' ? firstLetters : EMPTY_FIRST_LETTERS;
+  const visibleItems = useMemo(
+    () => (activeFilter === 'unread' ? mergeInboxByTime(visible, visibleLetters) : visible.map((session) => ({ kind: 'session' as const, session }))),
+    [activeFilter, visible, visibleLetters],
+  );
+
+  const drawnFrom = useMemo(() => ({ visible, visibleLetters, todos }), [visible, visibleLetters, todos]);
+  const capturePosition = useInboxScrollRestoration(listRef, entryKey, activeFilter, drawnFrom);
 
   const leavingRef = useRef<{ id: string; next: string[] } | null>(null);
   const onListClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -585,6 +594,13 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     if (!authorization) return;
     capturePosition();
     authorization.runNavigation(() => navigate(`/chat/${encodeURIComponent(s.session_id)}`));
+  }, [capturePosition, navigate, unsavedChanges]);
+
+  const openFirstLetter = useCallback((letter: InboxFirstLetter) => {
+    const authorization = unsavedChanges ? unsavedChanges.authorizeRouteAction() : { runNavigation: (go: () => void) => go() };
+    if (!authorization) return;
+    capturePosition();
+    authorization.runNavigation(() => navigate(firstLetterHref(letter.letter), { state: { fromInboxRow: true } }));
   }, [capturePosition, navigate, unsavedChanges]);
 
   const onMarkAllRead = useCallback(() => {
@@ -650,18 +666,18 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     void loadMore(activeFilter === 'unread' ? 'unread' : 'any');
   }, [activeFilter, loadMore]);
 
-  const flipIds = useMemo(() => [
-    ...visible.map((row) => row.session_id),
-  ], [visible]);
+  const flipIds = useMemo(() => visibleItems.map((item) =>
+    item.kind === 'letter' ? firstLetterFlipId(item.letter) : item.session.session_id,
+  ), [visibleItems]);
 
   // Rows from the device's snapshot can stand here before the counts, and the counts before the
   // rows they count: "all caught up" is said only when both have answered and agree.
-  const nothingKnown = inboxSessions.length === 0
-    || (activeFilter === 'unread' && visible.length === 0 && (!countsKnown || unreadSessions > 0));
+  const nothingKnown = (inboxSessions.length === 0 && firstLetters.length === 0)
+    || (activeFilter === 'unread' && visibleItems.length === 0 && (!countsKnown || unreadSessions > 0));
   const showSkeleton = nothingKnown && feedStatus === 'pending';
   const showFailed = nothingKnown && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);
-  const showEmpty = !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
+  const showEmpty = !showSkeleton && !showFailed && visibleItems.length === 0 && !hasMore;
 
   // When Unread is caught up and waiting to-dos exist, show them right here. As soon as new
   // unread arrives, switch back to the normal Unread list — deferring only while a finger/pointer
@@ -735,7 +751,9 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         onDeviceRequestNotPending={onDeviceRequestNotPending}
       />
 
-      <div className="flex flex-col gap-1.5">
+      {/* A finger held anywhere on the lists selects nothing: iOS would take the text beside a row that is
+          not selectable itself. Here for all of them, so no row has to remember it. */}
+      <div className="flex flex-col gap-1.5" onPointerDown={selectNothingWhileHeld}>
         <InboxControlsRow
           filter={activeFilter}
           unreadSessions={unreadSessions}
@@ -748,7 +766,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         />
 
         {activeFilter === 'todo' ? (
-          <TodoTab finePointer={finePointer} />
+          <TodoTab finePointer={finePointer} onLeave={capturePosition} />
         ) : showWaitingUnderUnread ? (
           <section
             data-inbox-unread-waiting=""
@@ -764,7 +782,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
             <p data-inbox-empty="" className="px-4 pt-6 pb-3 text-center text-scope-lead leading-5 text-muted">
               {t('todo.unreadWaiting')}
             </p>
-            <TodoWaitingList finePointer={finePointer} />
+            <TodoWaitingList finePointer={finePointer} onLeave={capturePosition} />
           </section>
         ) : showSkeleton ? (
           <div className={PANEL_CLASS}>
@@ -789,14 +807,27 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
           </p>
         ) : (
           <div className="flex flex-col gap-3">
-            {visible.length === 0 ? (
+            {visibleItems.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border bg-surface px-4 py-6 text-center text-[12.5px] text-muted">
                 {t('workbench.inbox.moreUnreadBeyond')}
               </div>
             ) : (
               <div className={PANEL_CLASS}>
                 <FlipList ids={flipIds} group={activeFilter} className={clsx('flex flex-col gap-0.5 px-2 py-2', rowsHandover)}>
-                  {visible.map((session) => {
+                  {visibleItems.map((item) => {
+                    if (item.kind === 'letter') {
+                      return (
+                        <FirstLetterRow
+                          key={firstLetterFlipId(item.letter)}
+                          letter={item.letter}
+                          surface="page"
+                          minute={minute}
+                          t={t}
+                          onOpen={openFirstLetter}
+                        />
+                      );
+                    }
+                    const session = item.session;
                     const bot = botForSession(session.session_id);
                     const category = session.category ?? inboxCategory(session.session_id, roster.sessionIds, categoryBySession);
                     return (

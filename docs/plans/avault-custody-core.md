@@ -17,7 +17,11 @@ Live writes and post-readiness background migration require `avault >= 0.1.15` (
 
 A letter is not a Vault secret. The local Avibe mail service is the sole consuming principal for `avault mail provision|attest|seal|open`, first released in `avault 0.1.21`. These mail-only verbs use private pipes for one-shot requests and responses, never the resident `avault agent` socket. `open` returns plaintext only to that service, and only for a correctly signed letter addressed to the authenticated slot. Agents and User Vault callers cannot request the opener through Avibe. A Bot sees a letter only after admission, through a separately authorized mailbox read.
 
-Neither `sys.*` operations nor User Vault delivery, grants or signing accept mail slots or letters. Avibe stores the sealed slot and public metadata in `state/mail-key.json`; private keys stay in `avault`. There is no Python crypto fallback. The machine-rooted OS-account boundary and its same-UID limits apply. See `avault/docs/DESIGN.md` §10.3 and Appendix C for the `avault:mail:*:v1` slot domains and wire contract.
+File attachments require `avault 0.1.22` for `avault mail seal-piece|open-piece`. The same mail service alone sends and receives up to 16 MiB of plaintext per piece through one-shot binary pipes. Neither operation is exposed to Agents or User Vault callers. Letters without files still work with `0.1.21`.
+
+For the one-week offline rollback window, Avibe installs `0.1.22` under `~/.local/bin/avault-versions/0.1.22/` and sets `agents.avault.cli_path` to its `avault` executable (`avault.exe` on Windows). It leaves the verified `0.1.21` at `~/.local/bin/avault` untouched. An older Avibe skips the unknown digest without running the new binary and finds the old one even offline. Both versions must pass the launching Avibe's own digest check before each start. Moving the pin back to the unversioned location after the window is a separate change.
+
+Neither `sys.*` operations nor User Vault delivery, grants or signing accept mail slots, letters or attachment pieces. Avibe stores the sealed slot and public metadata in `state/mail-key.json`; private keys stay in `avault`. There is no Python crypto fallback. The machine-rooted OS-account boundary and its same-UID limits apply. See `avault/docs/DESIGN.md` §10.3 and Appendix C for the `avault:mail:*:v1` slot domains and wire contract.
 
 ---
 
@@ -47,9 +51,9 @@ Neither `sys.*` operations nor User Vault delivery, grants or signing accept mai
 
 Build **`avault`** — a small, hardened **Rust** key-custody core under the `avibe-bot` org — and make it the only component in Avibe that holds custody or mail private keys, or performs Vault or mail cryptography. We write it fresh (we do **not** fork `vt`), but we borrow `vt`'s proven ideas: a pure crypto core (`derive_dek` / AEAD-with-AAD / `Zeroizing`) and the "agent-as-DEK-broker" release protocol.
 
-For **User Vault**, Avibe (Python) handles metadata and orchestration. It relays ciphertext and sealed blobs ("blind boxes"); `avault` never returns User Vault plaintext or custody keys. Three separate local consumers receive only their own data: `system unseal` returns `sys.*` runtime credentials to the Avibe service, `browser-channel` returns ephemeral Noise session keys to the Avibe service, and `avault mail open` returns verified letter bytes to the Avibe mail service. None of them accepts User Vault records.
+For **User Vault**, Avibe (Python) handles metadata and orchestration. It relays ciphertext and sealed blobs ("blind boxes"); `avault` never returns User Vault plaintext or custody keys. Three separate local consumers receive only their own data: `system unseal` returns `sys.*` runtime credentials to the Avibe service, `browser-channel` returns ephemeral Noise session keys to the Avibe service, and `avault mail open` and `open-piece` return verified letter and attachment bytes to the Avibe mail service. None of them accepts User Vault records.
 
-`avault` integrates the same way `askill` does: a dependency that `vibe runtime prepare` ensures, resolved on `PATH`, surfaced in Settings · Dependencies.
+`avault` integrates the same way `askill` does: a dependency that `vibe runtime prepare` ensures, resolved by verified discovery, surfaced in Settings · Dependencies.
 
 Two **trust roots**, chosen per secret:
 

@@ -15,6 +15,12 @@
 //   restore one (src/lib/pwaRouteMemory.ts keeps the page it restores).
 //
 // A wrong guess only costs that download later, or one that goes unused.
+//
+// The script also undoes a preload that failed, these and the ones Vite adds for
+// a lazy page. WebKit keeps the failure for as long as the tab lives and answers
+// every later import of the file with it, across reloads, without asking the
+// server; fetching the file once, whatever comes back, clears it. Leaving the page
+// also ends its preloads with an error, right after `beforeunload`: nothing to undo.
 import type { Plugin, Rolldown } from 'vite';
 
 // The first screen's copy in each language (scripts/localeSurfaces.ts).
@@ -89,6 +95,8 @@ export function firstScreenPreload(): Plugin {
           zh: files(DESKTOP_LOCALES.zh, { optional: true }),
         });
         const script = `(function(){var L=${locales},C=${chat},d=document,D=${desktop},S=${desktopLocales},p=location.pathname,l='';`
+          + `var g=0;addEventListener('beforeunload',function(){g=Date.now()});`
+          + `addEventListener('error',function(e){var t=e.target;if(t&&t.rel==='modulepreload'&&Date.now()-g>1e3)fetch(t.href).catch(function(){})},true);`
           + `try{l=localStorage.getItem('i18nextLng')||'';`
           + `if(p==='/'&&navigator.standalone)p=localStorage.getItem(${JSON.stringify(PWA_LAST_ROUTE_KEY)})||p}catch(e){}`
           + `if(!l){var n=navigator.languages;l=(n&&n[0])||navigator.language||''}`

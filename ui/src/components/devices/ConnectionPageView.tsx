@@ -32,7 +32,7 @@ import { RenameDialogs, type RenameActions } from './RenameDialogs';
 import { settingName, settingValueText } from './rules';
 import { renameRefusalText } from './texts';
 import type {
-  AddressState, ConnectionSetting, ConnectionState, DeviceUsing, DirectPreference, DirectState, OptimizeState, RebindDialog, RebindState,
+  AddressState, ConnectionSetting, ConnectionState, DamagedSignInView, DeviceUsing, DirectPreference, DirectState, OptimizeState, RebindDialog, RebindState,
   RelayState, RenameDevice, RenameStep, RetiredName, SwitchRefusal, TunnelChange, TunnelSetting, TunnelStatus, UnbindConfirmState, UnbindState,
 } from './types';
 
@@ -101,6 +101,8 @@ export type ConnectionPageViewProps = ConnectionPageActions & {
   rebindNeedsBrowser?: boolean;
   /** This tab's own bind-again request is still open at avibe.bot: it can be cancelled. */
   rebindOpen?: 'waiting' | 'retrying';
+  /** Active sign-in recovery state when `rebind.state === 'damaged'` and `rebind.canSignIn === true`. */
+  damagedSignIn?: DamagedSignInView;
   /** A confirmed bind-again step is being carried out. */
   rebindBusy?: boolean;
 };
@@ -332,10 +334,11 @@ function RelayRow({ relay, direct, inUse, refused, busy, onChange }: {
 
 export function ConnectionPageView({
   load, connection, tunnel, remote, via, path, preference, unbind, unbindConfirm, choiceShell, directOnly, refused, sending, optimize, diagnostics, host, address, renameDevices = [],
-  rename, rebind, rebindDialog, canReset, rebindNeedsBrowser, rebindOpen, rebindBusy, ...actions
+  rename, rebind, rebindDialog, canReset, rebindNeedsBrowser, rebindOpen, damagedSignIn, rebindBusy, ...actions
 }: ConnectionPageViewProps) {
   const { t, i18n } = useTranslation();
   const unbindBusy = unbind?.state === 'unbinding' || unbind?.state === 'needsRepair';
+  const damagedRebind = rebind?.state === 'damaged';
   // While an unbinding runs or is left for this computer to sort out, the tunnel's own settings and
   // 「优化线路」 have nothing to act on.
   const unbinding = unbindBusy;
@@ -375,13 +378,13 @@ export function ConnectionPageView({
           {/* 「更改域名」 and 「解除绑定」: the same place and the same weight, the owner's. Neither while
               an unbinding runs or this computer has to sort its binding out. */}
           <div className="flex shrink-0 flex-wrap justify-end gap-1">
-            {address?.eligible && !unbindBusy && (
+            {address?.eligible && !unbindBusy && !damagedRebind && (
               <Button variant="ghost" size="compact" className="text-destructive-ink" onClick={actions.onChangeDomain}>
                 {t('devices.connection.changeDomain')}
               </Button>
             )}
             {/* Refused as not eligible, it is not offered again: nothing here would change that. */}
-            {(unbind?.state === 'ready' || unbind?.state === 'failed') && (
+            {!damagedRebind && (unbind?.state === 'ready' || unbind?.state === 'failed') && (
               <Button
                 variant="ghost"
                 size="compact"
@@ -409,7 +412,7 @@ export function ConnectionPageView({
         </div>
       ))}
       {/* Binding again waits while an unbinding runs or this computer has to sort it out. */}
-      {rebind && !unbindBusy && <RebindRow state={rebind} canReset={canReset} needsBrowser={rebindNeedsBrowser} open={rebindOpen} actions={actions} />}
+      {rebind && !unbindBusy && <RebindRow state={rebind} canReset={canReset} needsBrowser={rebindNeedsBrowser} open={rebindOpen} damagedSignIn={damagedSignIn} actions={actions} />}
     </SettingsPanel>
   ) : null;
   const dialogs = (

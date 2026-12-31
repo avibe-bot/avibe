@@ -648,6 +648,56 @@ scenarios:
       - tests/test_remote_rebind_cli.py
       - tests/test_binding_reset.py
       - tests/test_binding_recovery.py
+  - id: AUTH-SETUP-962
+    name: A fresh server is bound by signing in at a link, only after the account shown is accepted at its terminal, and Avibe then runs
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_terminal_login_binds_a_fresh_server_with_one_yes
+    reason: The command as typed, through the real parser, admission, link claim, guarded redemption and publication. A stranger who opened the link first is refused at the terminal; a second run on the bound computer changes nothing. Only avibe.bot, the connector and the service start are peers.
+    supporting_tests:
+      - tests/test_remote_login_cli.py
+  - id: AUTH-SETUP-963
+    name: An Agent outside Avibe gets a link at once, only the account it named can bind the server, and the owner is told in his main chat
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_remote_login_scenario.py::test_an_agent_outside_avibe_binds_a_server_for_the_account_it_named
+    reason: The commands and the waiting half run as processes of their own, through the real parser, claim, journal, publication and notice. A stranger's confirmation is declined and named nowhere. Peers are avibe.bot, the tunnel and the start of the service.
+    supporting_tests:
+      - tests/test_remote_login_agent.py
+  - id: AUTH-SETUP-964
+    name: A server goes into an organisation without a key, and a lost answer is followed by a new link
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_remote_login_scenario.py::test_a_server_goes_into_an_organisation_although_the_first_answer_is_lost
+    reason: Real processes, parser, claim, journal and publication as in AUTH-SETUP-963. avibe.bot answers with an ordinary pairing key; its first redemption is taken and never answered. The choice itself is made at avibe.bot and tested there.
+    supporting_tests:
+      - tests/test_remote_login_choices.py
+  - id: AUTH-SETUP-965
+    name: An Avibe that was moved to another computer comes back to the first one with the same command
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_remote_login_scenario.py::test_an_avibe_that_was_moved_away_comes_back_with_the_same_command
+    reason: The command runs as a process at a terminal of its own, through the real reset, claim, journal and publication. An Agent is refused. The move itself is made at avibe.bot and tested there.
+    supporting_tests:
+      - tests/test_remote_login_move.py
+  - id: AUTH-SETUP-966
+    name: A computer whose binding has lost its credentials gets the same Avibe back by signing in, and only that one
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_damaged_binding_gets_its_avibe_back_by_signing_in
+    reason: The page's own requests at the computer and those of a signed-in device at its address, through the real admission, claim, journal, publication and registry, on a home that knows its address. Another Avibe is declined and changes nothing. Only avibe.bot and avault are peers; the sign-in itself is made at avibe.bot and tested there.
+    supporting_tests:
+      - tests/test_remote_sign_in_again.py
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered
@@ -1295,6 +1345,27 @@ scenarios:
     supporting_tests:
       - tests/test_vault_passkey_change.py
       - tests/test_vault_two_passkeys.py
+  - id: AUTH-SETUP-961
+    name: Deferred Vault passkey verification resumes to commit or cancels cleanly while preserving the original key
+    status: covered
+    kind: recovery_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_vault_passkey_deferred_verification_resume_and_cancel
+    reason: >-
+      Real management HTTP, SQLite and synthetic WebAuthn proofs hold a staged
+      second-passkey rotation across a deferred verification boundary (such as a
+      desktop focus-loss pause between Step 2 and Step 3). While staged, Key 1
+      remains the sole active factor and Standard-to-Protected upgrades are
+      fenced with passkey_change_in_flight; resuming verification commits both
+      keys cleanly on live policy challenges, while cancelling releases the
+      staged slot immediately (unblocking upgrades) and leaves Key 1 and
+      existing Vault entries untouched.
+    supporting_tests:
+      - tests/test_vault_passkey_change.py
+      - tests/test_vault_two_passkeys.py
+      - ui/src/lib/vaultPasskeyChange.test.ts
+      - ui/src/components/ui/vault-settings-dialog.test.tsx
   - id: AUTH-SETUP-950
     name: Owner replaces a forgotten Vault Passkey after the last Protected item is removed
     status: covered
@@ -1892,7 +1963,7 @@ scenarios:
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 keeps a generic 503/network failure out of /setup when GET /health reports phase=database_migrating and rechecks when phase clears even if /ready is 401
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 still routes a truly unconfigured instance (setup_state.needs_setup=true) to /setup
   - id: AUTH-SETUP-942
-    name: OpenCode V2 OAuth propagates attemptID across code completion, cancellation, runtime apply, and Settings readback
+    name: OpenCode V2 OAuth applies the completed attempt and cancels a second submitted code before dispatch
     status: covered
     kind: happy_path
     layer: scenario

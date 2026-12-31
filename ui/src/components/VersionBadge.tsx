@@ -1192,11 +1192,12 @@ export const VersionBadge: React.FC<{
 
   return (
     <Popover open={isPopupOpen} onOpenChange={(open) => { if (open) setIsPopupOpen(true); else closePopup(); }}>
-      <div className="relative" ref={popupRef}>
+      <div className={cn('relative flex', size === 'row' && 'min-w-0 max-w-full')} ref={popupRef}>
         {/* Version Badge trigger */}
         <PopoverTrigger asChild>
           <VersionChip
             size={size}
+            className={size === 'row' ? 'min-w-0 max-w-full' : undefined}
             onClick={handleBadgeClick}
             // Fetch the panel's chunk as the pointer or focus arrives, before the click opens it.
             onPointerEnter={() => void UpdatePanel.preload()}
@@ -1206,10 +1207,10 @@ export const VersionBadge: React.FC<{
             title={badgeTitle}
             aria-controls={popupId}
           >
-            {badgeUpdating && <RefreshCw size={12} aria-hidden="true" className="animate-spin" />}
-            {hasVersionSkew && !badgeUpdating && <AlertCircle size={12} aria-hidden="true" />}
-            {isSourceBuild ? <GitCommitHorizontal size={12} /> : t('dashboard.versionPrefix')}
-            {displayVersion}
+            {badgeUpdating && <RefreshCw size={12} aria-hidden="true" className="shrink-0 animate-spin" />}
+            {hasVersionSkew && !badgeUpdating && <AlertCircle size={12} aria-hidden="true" className="shrink-0" />}
+            {isSourceBuild && <GitCommitHorizontal size={12} className="shrink-0" />}
+            <span className="min-w-0 truncate">{isSourceBuild ? '' : t('dashboard.versionPrefix')}{displayVersion}</span>
           </VersionChip>
         </PopoverTrigger>
 

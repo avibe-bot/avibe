@@ -55,6 +55,20 @@ androidComponents.onVariants { variant ->
     variant.packaging.resources.excludes.addAll("darwin-*/**", "linux-*/**", "win32-*/**")
 }
 
+// Filter only the direct-download APK. The bundle shares the release variant.
+val stageArmLibraries = tasks.register<Sync>("stageReleaseApkArmLibraries") {
+    from(tasks.named("stripReleaseDebugSymbols"))
+    include("lib/arm64-v8a/**", "lib/armeabi-v7a/**")
+    into(layout.buildDirectory.dir("releaseApkArmLibraries"))
+}
+android.applicationVariants.all {
+    if (name == "release") {
+        packageApplicationProvider.configure {
+            jniFolders.setFrom(stageArmLibraries)
+        }
+    }
+}
+
 val mobileUiDir = rootProject.file("../ui")
 val mobileAssets = layout.buildDirectory.dir("generated/mobileOnboarding/assets")
 val appLicensesScript = rootProject.file("scripts/generate_app_licenses.py")

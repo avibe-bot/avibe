@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email.utils
 import inspect
 import json
@@ -123,6 +124,9 @@ from vibe.model_hub_runtime.supervisor import (
 
 _T = TypeVar("_T")
 _ENGINE_ROUTINE_DRAIN_SECONDS = 30.0
+# How long the engine of the Avibe before serves on for a moment in which nobody speaks. A drain refuses new
+# requests until the running ones have ended; after an update that would be every conversation of everybody.
+_ENGINE_QUIET_MOMENT_SECONDS = 240.0
 _ENGINE_WITHDRAWAL_DRAIN_SECONDS = 300.0
 
 # The subscription vendors the engine can start an OAuth flow for, and the three
@@ -317,6 +321,8 @@ class _ProtocolEvidence:
     authentication: _AuthenticationEvidence
     shape: _ProtocolObservationShape = _ProtocolObservationShape.NONE
     status: int | None = field(default=None, compare=False)
+    # The error names a field of the request, whichever: the path has read the body.
+    names_field: bool = field(default=False, compare=False)
 
 
 # What a finished hub subscription grant establishes on its own.
@@ -776,8 +782,10 @@ def _parse_protocol_authenticated_evidence(
             authentication=authentication,
             shape=shape,
             status=status,
+            names_field=names_field,
         )
 
+    names_field = False
     try:
         payload = json.loads(body)
     except (TypeError, UnicodeDecodeError, ValueError):
@@ -813,6 +821,7 @@ def _parse_protocol_authenticated_evidence(
             authentication=_AuthenticationEvidence.REJECTED,
         )
     error = payload.get("error")
+    names_field = isinstance(error, dict) and _error_param_name(error) is not None
     if not oauth and _request_error_rejects_credential(status, error):
         return evidence(
             protocol=_ProtocolProof.UNPROVEN,
@@ -1058,10 +1067,11 @@ def _format_answered(evidence: _ProtocolEvidence) -> bool:
     )
 
 
-# What Auto settles on when the endpoint parses several formats, Chat
-# Completions among them, and its models do not point at a native one: any of
-# them serves, and this is the one the add form starts on.
-_MULTI_FORMAT_PREFERENCE = "openai_chat"
+# What Auto settles on when the endpoint parses several formats and its models do
+# not point at a native one, in this order (owner, 2026-12-25). Responses keeps
+# what Chat Completions has no place for: encrypted thoughts, OpenAI's own tools,
+# a conversation continued with only what is new.
+_MULTI_FORMAT_PREFERENCE = ("openai_responses", "openai_chat")
 
 # The format a model family is native to, which keeps that provider's own
 # features (thinking, caching, Responses tools) that a translation would lose.
@@ -1076,7 +1086,7 @@ def _native_format(answered: Sequence[str], models: Sequence[DiscoveredModel]) -
 
     Only a format the relay itself answered on is named, and only when more than
     half of the listed models belong to its family; mixed or other lists keep
-    Chat Completions.
+    the general preference.
     """
 
     for protocol, family in _NATIVE_FORMAT_FAMILIES:
@@ -1092,15 +1102,17 @@ def _answered_format(
 ) -> str | None:
     """The one format Auto can name from the paths that answered, if any.
 
-    Chat Completions answering is enough on its own: whatever else the endpoint
-    also speaks, that format serves. Any other format is the endpoint's only when
-    it alone answered and every other candidate was ruled out -- a candidate that
-    timed out or answered something unrecognised might be the one it speaks.
+    Either OpenAI format answering is enough on its own: whatever else the
+    endpoint also speaks, that format serves, Responses before Chat Completions.
+    Any other format is the endpoint's only when it alone answered and every other
+    candidate was ruled out -- a candidate that timed out or answered something
+    unrecognised might be the one it speaks.
     """
 
     answered = [protocol for protocol in dict.fromkeys(answering) if protocol not in ruled_out]
-    if _MULTI_FORMAT_PREFERENCE in answered:
-        return _MULTI_FORMAT_PREFERENCE
+    for protocol in _MULTI_FORMAT_PREFERENCE:
+        if protocol in answered:
+            return protocol
     undecided = [protocol for protocol in considered if protocol not in ruled_out and protocol not in answered]
     if len(answered) == 1 and not undecided:
         return answered[0]
@@ -1832,6 +1844,11 @@ class CLIProxyEngineAdapter:
                 self._reopen_routine_admission_if_ready()
                 raise
 
+    @property
+    def predecessor_serves(self) -> bool:
+        """Whether the engine of the Avibe before this one still answers, because this one's is not here yet."""
+        return self.lifecycle is not None and self.lifecycle.predecessor is not None
+
     def start_lifecycle_scheduler(self) -> None:
         if self.lifecycle is not None and self._lifecycle_task is None:
             self._lifecycle_task = asyncio.create_task(self._run_lifecycle_scheduler(), name="model-hub-engine-channel")
@@ -1843,19 +1860,24 @@ class CLIProxyEngineAdapter:
                 try:
                     await asyncio.wait_for(self._lifecycle_stop.wait(), timeout=delay)
                     return
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     pass
             try:
                 await self.recover_lifecycle()
                 await self._reconcile_engine(explicit=False)
+                if self.predecessor_serves:
+                    await self._succeed_predecessor()
                 delay = random.uniform(720, 1080)
                 if self.lifecycle._status.get("state") == "deferred":
                     delay = 300
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("Model Hub engine lifecycle check failed; retrying without changing other backends")
+            except Exception as exc:
                 delay = min(900, max(30, delay * 2))
+                if INSTALL_ALREADY_RUNNING_REASON in (getattr(exc, "reason", None), *exc.args):
+                    logger.info("Model Hub engine lifecycle check waits for another installation")  # Nothing is wrong.
+                else:
+                    logger.exception("Model Hub engine lifecycle check failed; retrying without changing other backends")
 
     async def engine_status(self) -> dict[str, Any]:
         if self.lifecycle is None:
@@ -1963,7 +1985,7 @@ class CLIProxyEngineAdapter:
                 return False
             try:
                 await asyncio.wait_for(self._engine_admission.idle.wait(), min(1, remaining))
-            except TimeoutError:
+            except asyncio.TimeoutError:
                 pass
         return True
 
@@ -2068,12 +2090,36 @@ class CLIProxyEngineAdapter:
                         await run_owned_in_thread(self.lifecycle.block, "engine_withdrawn")
                     raise
             elif await run_owned_in_thread(self.lifecycle.package_transition_required):
+                if self.predecessor_serves and not explicit:
+                    return  # ``_succeed_predecessor`` does it, without holding this lock for minutes.
                 generation = await run_owned_in_thread(self.lifecycle.stage_package_baseline)
                 await self._select_staged(generation, reason="package")
             else:
                 await self._ensure_installed_lifecycle()
             value = await run_owned_in_thread(self.lifecycle.journal.load)
             await run_owned_in_thread(self.lifecycle.project_legacy, value)
+
+    async def _succeed_predecessor(self) -> None:
+        """Fetch the packaged engine and let it take over in a moment in which nobody speaks.
+
+        Fetching and waiting take minutes. Neither holds the update lock: switching the Model Hub off, a
+        repair and a withdrawal all need it, the first of them with the lock of every conversation in hand.
+        """
+        if not await run_owned_in_thread(self.lifecycle.packaged_engine_is_due):
+            return
+        fetched = await run_owned_in_thread(self.supervisor.installer.fetch_packaged_archive)
+        if fetched not in {"ready", "installed"}:
+            raise EngineUnavailableError("models.engine.install_failed", reason=fetched)
+        async with self._engine_update_lock:
+            if not self.predecessor_serves:
+                return
+            generation = await run_owned_in_thread(self.lifecycle.stage_package_baseline)
+            await run_owned_in_thread(self.lifecycle.prepare_candidate, generation)
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._engine_admission.idle.wait(), _ENGINE_QUIET_MOMENT_SECONDS)
+        async with self._engine_update_lock:
+            if self.predecessor_serves and self._withdrawal_deadline is None:
+                await self._select_staged(generation, reason="package")
 
     def engine_release(self) -> str:
         from core.handlers.model_hub.hosted_tools import UNKNOWN_ENGINE_RELEASE
@@ -2238,6 +2284,7 @@ class CLIProxyEngineAdapter:
                 verified=False,
                 listen_port=None,
                 error_key=None,
+                error_reason=None,
             )
             loop.call_soon_threadsafe(self._resolve_install_admission, admission, installing)
 
@@ -2379,6 +2426,10 @@ class CLIProxyEngineAdapter:
     ) -> EngineEnsureResult:
         if self.lifecycle is not None:
             await self.recover_lifecycle()
+            if self.predecessor_serves and not force:
+                # The engine of the Avibe before serves on. The scheduler fetches this one's beside it, and
+                # holds the lock below for as long as that takes.
+                return EngineEnsureResult(status=await self.status(), changed=False)
             async with self._engine_update_lock:
                 return await self._ensure_installed_lifecycle(
                     force=force, offline=offline, expected_target=expected_target, on_resolved=on_resolved,
@@ -2501,6 +2552,8 @@ class CLIProxyEngineAdapter:
             last_check_iso=status.get("last_check"),
             host_platform=raw.get("host_platform"),
             error_key=status.get("error_key"),
+            error_reason=status.get("error_reason"),
+            download_progress=status.get("download_progress"),
             manifest=raw.get("manifest"),
             committed_release=raw.get("committed_release"),
             running_release=raw.get("running_release"),
@@ -2514,6 +2567,7 @@ class CLIProxyEngineAdapter:
                 verified=False,
                 listen_port=None,
                 error_key=None,
+                error_reason=None,
             )
         return projected
 
@@ -3620,6 +3674,7 @@ class CLIProxyEngineAdapter:
         # Auto candidates whose own request path parsed the model-less probe:
         # the endpoint speaks that format, whatever the key turns out to be.
         answering_protocols: list[str] = []
+        chat_read_it = responses_read_it = False
         for protocol in protocol_order:
             if protocol not in MODEL_PROTOCOLS:
                 raise EngineStateError("unsupported source protocol")
@@ -3695,6 +3750,10 @@ class CLIProxyEngineAdapter:
                     )
             if not owner_scoped_protocol and _format_answered(evidence):
                 answering_protocols.append(protocol)
+                if protocol == "openai_chat":
+                    chat_read_it = evidence.protocol is _ProtocolProof.PROVEN
+                elif protocol == "openai_responses":
+                    responses_read_it = evidence.protocol is _ProtocolProof.PROVEN or evidence.names_field
             proved_protocol: str | None = None
             if evidence.protocol is _ProtocolProof.PROVEN:
                 if evidence.authentication is _AuthenticationEvidence.UNKNOWN:
@@ -3783,6 +3842,9 @@ class CLIProxyEngineAdapter:
                 models=models,
             )
 
+        if chat_read_it and not responses_read_it:
+            # Chat Completions named a field of its own; Responses answered with an error any path could give.
+            answering_protocols = [protocol for protocol in answering_protocols if protocol != "openai_responses"]
         answered_protocol = _answered_format(protocol_order, answering_protocols, frozenset(ruled_out_protocols))
         if credential_kind == "api_key" and answered_protocol is not None:
             # The responses narrowed the endpoint to a format but left the key
@@ -3798,7 +3860,7 @@ class CLIProxyEngineAdapter:
                 **scheme_options,
             )
             if witness.credential is _ModelsWitness.ACCEPTED:
-                if answered_protocol == _MULTI_FORMAT_PREFERENCE:
+                if answered_protocol in _MULTI_FORMAT_PREFERENCE:
                     answered_protocol = _native_format(
                         [protocol for protocol in answering_protocols if protocol not in ruled_out_protocols],
                         witness.models,

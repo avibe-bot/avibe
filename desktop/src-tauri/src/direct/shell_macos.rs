@@ -102,7 +102,15 @@ pub fn block(
 }
 
 /// Routing here is live: nothing is answered per window.
-pub fn answer(_: &AppHandle, _: String, _: Material, _: WindowRegistration, _: impl Fn() -> bool + Send + 'static) {}
+pub fn answer(
+    _: &AppHandle,
+    _: String,
+    _: Material,
+    _: WindowRegistration,
+    _: impl Fn() -> bool + Send + 'static,
+    _: impl FnOnce(bool) + Send + 'static,
+) {
+}
 
 /// Routing here is live: nothing is kept per window.
 pub fn forget_closed(_: impl Fn(&str) -> bool) {}

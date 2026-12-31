@@ -297,6 +297,7 @@ export interface ChatHeaderBarProps {
   canOpenShowPage?: boolean;
   canManageShowPage?: boolean;
   canReadShowPageDetail?: boolean;
+  canAnnotateShowPage?: boolean;
   canManageInstance?: boolean;
   canPinToDock?: boolean;
   // Shared session actions, rendered behind a ⋯ beside the title on desktop and
@@ -321,11 +322,13 @@ export interface ChatHeaderBarProps {
   titleFieldRef?: React.Ref<TitleFieldHandle>;
   /** A topic with a partner: whose face stands before the title. */
   topicPartner?: { name: string; avatar: BotAvatarSpec | null } | null;
+  /** True when a topic's partner has been removed from this instance. */
+  partnerGone?: boolean;
 }
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, onResetConversation, onRestoreTopic, restoringTopic = false, titleFieldRef, topicPartner = null }: ChatHeaderBarProps) {
+export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canAnnotateShowPage = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, onResetConversation, onRestoreTopic, restoringTopic = false, titleFieldRef, topicPartner = null, partnerGone = false }: ChatHeaderBarProps) {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -334,7 +337,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   const { botForSession, botForHandle, openProfile: openBotProfile, setHideDetails } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
-  const botConversation = isBotSessionId(session.id);
+  const botConversation = isBotSessionId(session.id) || Boolean(conversationBot) || session.metadata?.kind === 'bot';
   const isBotTarget = Boolean(
     conversationBot
     || (botConversation
@@ -355,7 +358,9 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // grow a ⋯ full of guaranteed-409 rows if a future caller passes actions anyway.
   // What the partner's main chat offers about the partner, every topic with it offers, but for what decides
   // how much of its work is shown: that stands in the main chat alone.
-  const partner = session.visibility === 'topic' ? botForHandle(session.partner) : conversationBot;
+  const partner = session.visibility === 'topic'
+    ? (partnerGone || session.person_id === null ? undefined : botForHandle(session.partner))
+    : conversationBot;
   const botActions: SessionActionDescriptor[] = partner && writable
     ? [
         {
@@ -584,7 +589,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             Share exists only there — never on the plain chat header. */}
         {(showLaunchControl || showShareControl || showCompactSessionActions) && (
           <div className="ml-auto flex items-center gap-1.5">
-            {showPageActions.annotate && writable && (
+            {showPageActions.annotate && canAnnotateShowPage && (
               <ShowPageAnnotateControl
                 state={annotation.state}
                 onEnable={annotation.enable}

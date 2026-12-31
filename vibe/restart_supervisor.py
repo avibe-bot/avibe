@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 import psutil
 
@@ -59,6 +59,8 @@ logger = logging.getLogger(__name__)
 _RESTART_LOG_RETENTION = 10
 _SERVICE_LOCK_RELEASE_TIMEOUT_SECONDS = 30.0
 _SERVICE_LOCK_RELEASE_POLL_INTERVAL_SECONDS = 0.025
+# The engine is about 54 MB: enough for a line of 2.5 Mbit/s. On a slower one the new version fetches it.
+_ENGINE_FETCH_LIMIT_SECONDS = 180.0
 # What the desktop launcher stamps on a Runtime it starts. The launch set adds
 # what that Runtime resolves its own tools through; the interpreter's `PYTHON*`
 # settings travel with it too.
@@ -761,6 +763,12 @@ def _run_restart_job(
         if refusal := remote_restart_refusal():
             payload.update(code=refusal['code'], reason=refusal['reason'])
             return fail(refusal['message'], 3, started_at=restart_started_at)
+        if trigger == "upgrade":
+            # The old version answers on while the engine of this one is fetched. Fetched after
+            # the stop, every conversation on the Model Hub would wait for it.
+            fetch_started_at = time.monotonic()
+            write(f"Model Hub engine of this version: {_fetch_packaged_engine(log)}")
+            mark_duration("fetch_engine_seconds", fetch_started_at)
         write(f"relaunching {_carry_desktop_identity()}")
         env_prewarm = _start_runtime_environment_prewarm()
         if env_prewarm is not None:
@@ -771,6 +779,29 @@ def _run_restart_job(
             # Registered before dispatch; the stop executor joins even if UI
             # stop raises. Only successful service publication transfers ownership.
             stack.callback(prewarm.abort)
+        if validated_offline_action is None and trigger != "upgrade" and old_pid:
+            from vibe.internal_client import managed_restart_drain_sync
+
+            drain_started_at = time.monotonic()
+            drained = managed_restart_drain_sync("prepare", job_id, expected_pid=old_pid)
+            mark_duration("online_drain_seconds", drain_started_at)
+            if drained is not None:
+                # The service may have received prepare without replying.
+                # Withdraw only if the ordinary restart itself fails.
+                def withdraw_drain() -> None:
+                    if payload["state"] != RestartState.SUCCEEDED.value:
+                        managed_restart_drain_sync("abort", job_id, expected_pid=old_pid)
+
+                stack.callback(withdraw_drain)
+            if not drained:
+                write("restart handoff not confirmed")
+                # The fallback may replace a hung service, but does not grant
+                # permission to stop a different Controller that took over.
+                holder_pid = None
+                with contextlib.suppress(OSError):
+                    holder_pid = runtime.service_lock_holder_pid()
+                if holder_pid is not None and holder_pid != old_pid:
+                    return fail("service owner changed before ordinary restart", 3, started_at=restart_started_at)
         write("stopping UI and service" if restart_ui else "stopping service (Web UI kept running)")
         stop_runtime_started_at = time.monotonic()
         try:
@@ -992,42 +1023,52 @@ def _run_restart_job(
         return 0
 
 
-def remote_restart_refusal() -> dict | None:
-    """Probe the launching session, including on the service side of a handover.
+def _fetch_packaged_engine(log: IO[str]) -> str:
+    """Never a reason not to restart: without it the new version fetches the engine itself."""
+    try:
+        from vibe.model_hub_runtime.installer import fetch_packaged_engine
 
+        return fetch_packaged_engine(_ENGINE_FETCH_LIMIT_SECONDS, log)
+    except Exception as exc:  # noqa: BLE001
+        return f"not fetched: {exc}"
+
+
+def remote_restart_refusal() -> dict | None:
+    """Open the Remote Access credentials as the next start will, before shutdown.
+
+    They have a key file of their own, so the login session does not matter.
     Never accept a previous runtime's cached success. A delayed job repeats
     this test in the actual successor environment just before shutdown.
     """
     from config.v2_config import V2Config
+
+    def binding():
+        # As the next start reads it: of a damaged file, the last good binding.
+        return V2Config.read_network().remote_access.vibe_cloud
 
     def refused(reason, code='remote_access_outside_gui_session'):
         message = f'Restart refused before shutdown: cannot open Remote Access credentials ({reason}).'
         return {'ok': False, 'error': code, 'code': code, 'reason': reason, 'message': message}
 
     try:
-        cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
+        cloud = binding()
     except FileNotFoundError:
         return None
-    except (OSError, ValueError):
-        # The next start recovers a damaged config. Without sealed credentials it has nothing to lose.
-        from vibe.system_secrets import REMOTE_ACCESS_SEALING_ENABLED
-        return refused('remote_access_config_unavailable') if REMOTE_ACCESS_SEALING_ENABLED else None
+    except OSError:
+        return refused('remote_access_config_unavailable')
     if not cloud.enabled or not cloud.has_sealed_credentials():
         return None
-    from vibe import api, system_secrets
+    from vibe import system_secrets
 
     result = []
 
     def prove():
         try:
-            state = api.macos_login_session_state()
-            if outside_desktop_session() or state not in ('healthy', 'not_applicable'):
-                result.append(refused(state if state not in ('healthy', 'not_applicable') else 'outside_gui_session'))
-                return
             _, status = system_secrets.resolve_remote_access(cloud, bypass_agent=True)
-            if status.state in ('needs_mac_approval', 'outside_gui_session'):
+            # What this version cannot read is paused already; the way out is an update.
+            if status.state in ('needs_mac_approval', 'outside_gui_session') and status.reason != 'unsupported_credential':
                 result.append(refused(status.reason, status.error))
-            elif V2Config.read_network(recover=False).remote_access.vibe_cloud != cloud:
+            elif binding() != cloud:
                 result.append(refused('credential_changed'))
             else:
                 result.append(None)
@@ -1038,30 +1079,6 @@ def remote_restart_refusal() -> dict | None:
     worker.start()
     worker.join(timeout=5)
     return result[0] if result else refused('avault_timeout')
-
-
-def remote_upgrade_refusal(vibe_path: str | None) -> dict | None:
-    """Only upgrade preflight can delegate; actual restart gates always run locally."""
-    refusal = remote_restart_refusal()
-    if not refusal or not outside_desktop_session():
-        return refusal
-    generation = _job_generation(vibe_path, None)
-    identity = internal_client.health_identity_sync() if generation else None
-    if (identity and identity.get('macos_login_session_state') == 'healthy'
-            and identity.get('desktop_runtime_id') is None and identity.get('remote_restart_proof') is True
-            and internal_client.restart_ready_sync(generation)):
-        return None
-    return refusal
-
-
-def handover_ready(generation: str) -> bool:
-    """Read-only preflight in the service session. Never schedule from a probe."""
-    from vibe import api
-
-    launcher = get_running_vibe_path()
-    return bool(launcher and generation and _job_generation(launcher, None) == generation
-                and not is_desktop_managed_runtime() and api.macos_login_session_state() == 'healthy'
-                and remote_restart_refusal() is None)
 
 
 def outside_desktop_session() -> bool:
@@ -1123,18 +1140,6 @@ def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
         or identity.get("desktop_runtime_id") is not None
     ):
         return None
-    if identity.get('remote_restart_proof') is not True:
-        from config.v2_config import V2Config
-        try:
-            cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
-            if cloud.enabled and cloud.has_sealed_credentials():
-                return None  # Older services cannot prove the successor can open these.
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            from vibe.system_secrets import REMOTE_ACCESS_SEALING_ENABLED
-            if REMOTE_ACCESS_SEALING_ENABLED:
-                return None
     requested_offline_action = arguments.get("offline_action")
     if requested_offline_action is not None:
         # Check capability BEFORE sending the restart RPC: an older service that

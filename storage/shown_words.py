@@ -81,7 +81,7 @@ def _emphasis(state, silent):
 def _parser():
     from markdown_it import MarkdownIt
 
-    parser = MarkdownIt('commonmark', {'strikethrough_single_tilde': True}).enable(['table', 'strikethrough'])
+    parser = MarkdownIt('commonmark', {'strikethrough_single_tilde': False}).enable(['table', 'strikethrough'])
     parser.inline.ruler.at('emphasis', _emphasis)
     parser.inline.ruler.after('text', 'before_markdown', _before_markdown)
     parser.inline.ruler.after('before_markdown', 'address', _address)

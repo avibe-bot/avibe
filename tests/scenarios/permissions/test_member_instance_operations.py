@@ -366,9 +366,9 @@ def test_permissions_017_notifications_keep_recipient_identity(operations):
         assert _filter_project_authorized_user_keys(
             conn, user_keys=list(contexts), contexts=contexts, session_id=state.sessions[0]["id"]
         ) == ["remote:operator"]
-        assert _badge_count_for_user_key(conn, user_key="remote:operator", contexts=contexts) == len(state.sessions)
-        assert _badge_count_for_user_key(conn, user_key="remote:other", contexts=contexts) == 0
-        assert _badge_count_for_user_key(conn, user_key="remote:unknown", contexts=contexts) == 0
+        assert _badge_count_for_user_key(conn, user_key="remote:operator", contexts=contexts, preferences={}) == len(state.sessions)
+        assert _badge_count_for_user_key(conn, user_key="remote:other", contexts=contexts, preferences={}) == 0
+        assert _badge_count_for_user_key(conn, user_key="remote:unknown", contexts=contexts, preferences={}) == 0
 
 
 def test_permissions_014_runtime_discovery_and_harness_bindings(operations, tmp_path, monkeypatch):

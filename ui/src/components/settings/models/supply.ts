@@ -71,7 +71,7 @@ export const needsAttention = (state: SourceState): boolean =>
 export const healthyButUnrunnable = (agent: Pick<AgentSupply, 'sources'>, source: Source): boolean =>
   !isUnhealthy(source.state) && !processAvailabilityOf(agent, source.id).runnable;
 
-export type GatewayRouteStatus = 'empty' | 'unknown' | 'unconfigured' | 'available' | 'partial' | 'unavailable';
+export type GatewayRouteStatus = 'empty' | 'unknown' | 'unconfigured' | 'set_aside' | 'available' | 'partial' | 'unavailable';
 
 /** Gateway coverage is about the catalog, independent of any Agent's selection. */
 export const gatewayRouteStatus = (agent: AgentSupply): GatewayRouteStatus => {
@@ -80,7 +80,9 @@ export const gatewayRouteStatus = (agent: AgentSupply): GatewayRouteStatus => {
   const byId = new Map((agent.model_supply ?? []).map((row) => [row.model_id, row]));
   const supply = models.map((id) => byId.get(id));
   if (supply.some((row) => !row)) return 'unknown';
-  if (supply.every((row) => row?.chain_length === 0)) return 'unconfigured';
+  if (supply.every((row) => row?.chain_length === 0)) {
+    return supply.some((row) => row?.route_reason === 'set_aside') ? 'set_aside' : 'unconfigured';
+  }
   // A model no provider supplies is stated on its own row; the backend's status speaks
   // only for the models that have a route, so one unlisted model does not turn a
   // working backend gold.

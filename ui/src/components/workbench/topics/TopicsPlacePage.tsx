@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Navigate, useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
 
@@ -21,7 +21,6 @@ import {
 } from '@/lib/topicList/heldOrder';
 import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 import { useTopicList } from '@/lib/topicList/useTopicList';
-import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 
 import { SkeletonHandoverRows } from '../listSkeletons';
@@ -284,14 +283,9 @@ function TopicsPlaceContent({
 
 /**
  * All topics of one place (`/topics/:place`: `root` or a Project id), a page of its own.
- * When the one-list switch is off, redirects cleanly to `/projects` without reading the topic list.
  */
 export function TopicsPlacePage(props: TopicsPlacePageProps) {
-  const enabled = useTopicListEnabled();
   const params = useParams<{ place: string }>();
-  if (!enabled) {
-    return <Navigate to="/projects" replace />;
-  }
   const rawPlace = params.place ?? 'root';
   const place: TopicPlace = rawPlace === 'root' ? null : rawPlace;
   return <TopicsPlaceContent key={rawPlace} {...props} place={place} />;

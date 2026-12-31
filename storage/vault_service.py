@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
 import shlex
@@ -90,9 +91,7 @@ WAL_CLEANUP_GENERATION_META_KEY = "vault.wal_cleanup_generation.v1"
 PROTECTED_VAULT_ESTABLISHMENT_LOCK_META_KEY = "vault_protected_establishment_lock"
 WEBAUTHN_USER_HANDLE_META_KEY = "vault.webauthn_user_handle.v1"
 WEBAUTHN_USER_HANDLE_BYTES = 32
-WEBAUTHN_USER_NAME_PREFIX = "avibe-vault"
 _WEBAUTHN_USER_NAME_DOMAIN = b"avibe:vault:webauthn-user-name:v1:"
-_WEBAUTHN_USER_NAME_TAG_HEX_LEN = 8
 DEFAULT_UNLOCK_WINDOW_SECONDS = 600
 UNLOCK_WINDOW_OPTIONS_SECONDS = (300, 600, 1800)
 GRANT_DURATION_ONE_TIME = "one-time"
@@ -4393,7 +4392,12 @@ def _verified_surfaces(row) -> list[dict]:
 def _passkey_summary(row, drift: dict[str, str]) -> dict:
     surfaces = _verified_surfaces(row)
     provider = row["provider_id"] if row["aaguid"] else None
+    try:
+        name_tag = _webauthn_name_tag(_decode_persisted_webauthn_user_handle(row["user_handle"]))
+    except InvalidProtectedAuthzError:
+        name_tag = None  # Legacy or unreadable handles have no reliable display hint.
     return {
+        "name_tag": name_tag,
         "id": row["id"], "created_at": row["created_at"], "last_verified_at": row["last_verified_at"],
         "provider_id": provider, "independence": "unverified" if provider in (None, "unknown") else "verified",
         "status": row["status"] or "active", "is_legacy": row["aaguid"] is None,
@@ -4712,6 +4716,10 @@ def _parse_persisted_webauthn_user_handle(raw: object) -> bytes:
         value = json.loads(raw)
     except (TypeError, ValueError) as exc:
         raise InvalidProtectedAuthzError("persisted WebAuthn user handle is invalid") from exc
+    return _decode_persisted_webauthn_user_handle(value)
+
+
+def _decode_persisted_webauthn_user_handle(value: object) -> bytes:
     if not isinstance(value, str):
         raise InvalidProtectedAuthzError("persisted WebAuthn user handle is invalid")
     try:
@@ -4749,24 +4757,31 @@ def _load_or_create_webauthn_user_handle(conn: Connection) -> bytes:
     return persisted
 
 
-def _webauthn_user_name(user_handle: bytes) -> str:
-    """Derive a deterministic, instance-scoped WebAuthn ``user.name`` from ``user_handle``.
+def _webauthn_name_tag(user_handle: bytes) -> str:
+    return hashlib.sha256(_WEBAUTHN_USER_NAME_DOMAIN + user_handle).hexdigest()[:4]
 
-    Password managers synced into macOS ``ASCredentialIdentityStore`` (including
-    1Password macOS AutoFill) can collapse multiple passkeys that share both
-    ``rpId`` and ``user.name``, shadowing other instances' credentials. Scoping
-    ``user.name`` to the persisted per-instance handle prevents collisions while
-    keeping raw handle bytes opaque and leaving existing credentials untouched.
-    """
-    tag = hashlib.sha256(_WEBAUTHN_USER_NAME_DOMAIN + user_handle).hexdigest()[
-        :_WEBAUTHN_USER_NAME_TAG_HEX_LEN
-    ]
-    return f"{WEBAUTHN_USER_NAME_PREFIX}-{tag}"
+
+def _webauthn_user(user_handle: bytes, instance_label: str | None) -> dict[str, str]:
+    """Password managers may group by (rpId, name). Only the opaque id is an identity."""
+    clean = re.sub(r"[^a-zA-Z0-9]+", "-", instance_label or "").strip("-").lower()
+    label = clean[:24].rstrip("-") or "local"
+    # Truncation must not turn a long test address into a production name.
+    is_test_instance = (label == "test" or label.startswith("test-") or label.endswith("-test")
+                        or clean.endswith("-test") or os.environ.get("AVIBE_VAULT_TEST_INSTANCE") == "1")
+    if is_test_instance:
+        prefix = f"avibe-{label}" if label == "test" or label.startswith("test-") else f"avibe-test-{label}"
+        display_name = f"Avibe Test · {label}"
+    else:
+        prefix = f"avibe-vault-{label}"
+        display_name = f"Avibe Vault · {label}"
+    day = datetime.now().astimezone().strftime("%Y%m%d")
+    return {"id": vault_webauthn.b64encode(user_handle), "name": f"{prefix}-{day}-{_webauthn_name_tag(user_handle)}",
+            "displayName": display_name}
 
 
 def _webauthn_assertion_user_handle_aliases(conn: Connection, payload: dict[str, Any], factor) -> tuple[bytes, ...]:
     if factor["user_handle"] is not None:
-        return (_parse_persisted_webauthn_user_handle(json.dumps(factor["user_handle"])),)
+        return (_decode_persisted_webauthn_user_handle(factor["user_handle"]),)
     # Released sandbox clients serialized AuthenticatorAssertionResponse.userHandle with
     # bytesToBase64; pre-3.2.6 registration options therefore used these legacy bytes.
     aliases = [vault_webauthn.LEGACY_WEBAUTHN_USER_HANDLE]
@@ -7786,7 +7801,7 @@ def commit_standard_upgrade_key(
 
 def _registration_options(
     conn: Connection, *, operation: str, webauthn_user_handle: bytes, rp_id: str, origin: str,
-    expires_at: str, requires_existing_factor: bool,
+    expires_at: str, requires_existing_factor: bool, instance_label: str | None,
 ) -> dict[str, Any]:
     challenge, challenge_digest = _new_challenge()
     challenge_id = _id("vop")
@@ -7814,11 +7829,7 @@ def _registration_options(
         "requires_existing_factor": requires_existing_factor,
         "webauthn": {
             "rp": {"name": "Avibe Vault", "id": rp_id},
-            "user": {
-                "id": vault_webauthn.b64encode(webauthn_user_handle),
-                "name": _webauthn_user_name(webauthn_user_handle),
-                "displayName": "Avibe Vault",
-            },
+            "user": _webauthn_user(webauthn_user_handle, instance_label),
             "challenge": challenge,
             "pubKeyCredParams": [
                 {"type": "public-key", "alg": vault_webauthn.ALG_ES256},
@@ -7836,6 +7847,7 @@ def create_webauthn_registration_options(
     *,
     rp_id: str,
     origin: str,
+    instance_label: str | None = None,
     ttl_seconds: int | None = None,
     user_context: Any = None,
 ) -> dict[str, Any]:
@@ -7852,7 +7864,7 @@ def create_webauthn_registration_options(
     response = _registration_options(
         conn, operation="register_webauthn_factor", webauthn_user_handle=webauthn_user_handle,
         rp_id=rp_id, origin=origin, expires_at=_challenge_expiry(registration_ttl_seconds),
-        requires_existing_factor=bool(existing_factors),
+        requires_existing_factor=bool(existing_factors), instance_label=instance_label,
     )
     if existing_factors:
         response["authorization"] = _create_webauthn_assertion_challenge(
@@ -7960,10 +7972,19 @@ def _authorize_rotation(conn: Connection, state: dict, payload: dict, base: dict
     current = _read_persisted_webauthn_user_handle(conn)
     state["authorizing_handle"] = factor["user_handle"] or (vault_webauthn.b64encode(current) if current else None)
     active = _usable_webauthn_factor_rows(conn, rp_id=state["rp_id"])
-    handle = rotation.fresh_handle(base.get("vault_user_handle"), current, [f["user_handle"] for f in active if f["user_handle"]])
+    handles = [f["user_handle"] for f in active if f["user_handle"]]
+    active_tags = {_webauthn_name_tag(vault_webauthn.decode_user_handle(h)) for h in handles}
+    if current is not None:  # A legacy factor may still use the instance handle.
+        active_tags.add(_webauthn_name_tag(current))
+    for _ in range(8):
+        handle = rotation.fresh_handle(base.get("vault_user_handle"), current, handles)
+        if _webauthn_name_tag(handle) not in active_tags:
+            break
+    else:
+        raise ValueError("no distinct passkey name tag")
     options = _registration_options(
         conn, operation=rotation.REGISTER, webauthn_user_handle=handle, rp_id=state["rp_id"], origin=state["origin"],
-        expires_at=state["expires_at"], requires_existing_factor=False,
+        expires_at=state["expires_at"], requires_existing_factor=False, instance_label=state.get("instance_label"),
     )
     result = {}
     if not state["legacy_wire"]:
@@ -7974,6 +7995,18 @@ def _authorize_rotation(conn: Connection, state: dict, payload: dict, base: dict
         if state["mode"] == "replace":
             result["records"] = _rotation_headers(conn)
             state["headers_digest"] = rotation.records_digest(result["records"])
+            # Revoke skips stage, so the sandbox needs a current sample to test its rewrap now.
+            c = vault_secrets.c
+            row = conn.execute(select(c.id, c.name, c.ciphertext, c.nonce, c.wrap_meta).where(
+                c.protection == "protected",
+            ).order_by(c.name).limit(1)).mappings().one_or_none()
+            result["sample_record"] = None if row is None else {
+                "record_key": row["id"] + ":",
+                "name": row["name"],
+                "ciphertext": row["ciphertext"],
+                "nonce": row["nonce"],
+                "wrap_meta": row["wrap_meta"],
+            }
     state.update(state="authorized", server_nonce=secrets.token_urlsafe(32),
                  new_user_handle=options["webauthn"]["user"]["id"], registration_challenge_id=options["challenge_id"])
     _save_rotation_meta(conn, rotation.META_KEY, state)
@@ -8010,10 +8043,16 @@ def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, ol
         try:
             vault_webauthn.assert_independent_passkey_provider(
                 state["surviving_provider_id"], provider,
+                existing_aaguid=state.get("surviving_aaguid"),
+                new_aaguid=verified.aaguid,
+                new_backup_eligible=verified.backup_eligible,
                 confirm_legacy_not_apple=payload.get("confirm_legacy_not_apple", False),
+                confirm_unverified_store=payload.get("confirm_unverified_store", False),
             )
         except ValueError as exc:
             raise VaultPasskeyChangeError(str(exc)) from exc
+    elif "confirm_legacy_not_apple" in payload or "confirm_unverified_store" in payload:
+        raise VaultPasskeyChangeError("invalid_request", 400)
     rewraps = _rotation_rewraps(conn, state, payload)
     if not state["legacy_wire"] and state["mode"] == "replace":
         state.update(rewrapped_records=rewraps, rewrapped_digest=rotation.records_digest(rewraps))
@@ -8220,7 +8259,7 @@ def _commit_rotation(conn: Connection, state: dict, payload: dict, count: int, o
 @_secure_vault_write
 def change_vault_passkey(
     conn: Connection, action: str, payload: dict, *, rp_id: str, origin: str, vault_host: str,
-    load_binding_key, user_context: Any = None,
+    load_binding_key, user_context: Any = None, instance_label: str | None = None,
 ) -> dict:
     """Single-slot transitions. No setup or envelope writes until the verified cutover."""
     owner = require_instance_owner_access(user_context=user_context)
@@ -8265,17 +8304,21 @@ def change_vault_passkey(
                     raise VaultPasskeyChangeError("target_factor_required")
             authorizer = next((f for fid, f in factors.items() if fid != target), root.factors[0])
             authorizing_id = authorizer["factorId"]
-            provider = conn.scalar(select(vault_auth_factors.c.provider_id).where(vault_auth_factors.c.id == authorizing_id))
+            provider, aaguid = conn.execute(select(vault_auth_factors.c.provider_id, vault_auth_factors.c.aaguid).where(
+                vault_auth_factors.c.id == authorizing_id,
+            )).one()
             _clear_rotation(conn)
             paired = _paired_setup(conn)
             state = {
                 "state": "pending", "rotation_id": secrets.token_urlsafe(32), "rp_id": rp_id, "origin": origin,
+                "instance_label": instance_label,
                 "vault_host": vault_host, "old_root_sha256": root.root_sha256, "authorizer": authorizer,
                 # A predecessor compares factors with its sole root factor. Never let it
                 # commit an explicit staged change without also switching DEK headers.
                 "factors": [] if payload else root.factors,
                 "all_factors": root.factors, "mode": mode, "legacy_wire": not payload, "target_factor_id": target,
                 "surviving_provider_id": provider if authorizing_id != target else None,
+                "surviving_aaguid": aaguid if authorizing_id != target else None,
                 "had_root_meta": "root_meta" in base, "old_credentials": old_credentials,
                 "from_legacy": (paired or _read_vault_setup(conn) or {}).get("source") != "setup",
             }
@@ -8288,10 +8331,11 @@ def change_vault_passkey(
             if payload:
                 result["mode"] = mode
                 if mode == "add":
-                    result["existing_provider_id"] = provider
+                    result.update(existing_provider_id=provider, existing_aaguid=aaguid)
                 else:
                     result.update(target_factor_id=target, authorizing_factor_id=authorizing_id,
-                                  surviving_provider_id=state["surviving_provider_id"])
+                                  surviving_provider_id=state["surviving_provider_id"],
+                                  surviving_aaguid=state["surviving_aaguid"])
             return result
         expected = {"authorize": "pending", "stage": "authorized", "commit": "staged", "revoke": "authorized"}
         if (not state or state["state"] != expected[action] or state["rotation_id"] != payload["rotation_id"]

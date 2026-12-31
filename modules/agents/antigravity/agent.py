@@ -63,7 +63,6 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     native_prompt_folder,
     get_enabled_agents_for_prompt,
-    topics_have_names,
 )
 from modules.agents.acp import (
     ACP_AUTH_REQUIRED,
@@ -99,7 +98,6 @@ from modules.agents.antigravity.models import (
     resolve_requested_model_and_effort,
 )
 from modules.agents.antigravity.rules import render_session_rules
-from modules.agents.codex.transport import codex_words
 from modules.agents.base import (
     AgentRequest,
 )
@@ -147,12 +145,14 @@ _LIVE_CONFIG_FIELDS = frozenset({"idle_timeout_seconds", "auto_update"})
 _SELECTION_METADATA_KEY = "antigravity_selection"
 _MAX_CACHED_SELECTION_STATES = 512
 class AntigravityResumeUnavailableError(RuntimeError):
-    """A stored Antigravity native session cannot be resumed. Told in Antigravity's words, without its internal id;
-    no empty conversation is started instead, which would lose the context in silence."""
+    """A stored Antigravity native session cannot be resumed; no empty conversation is started instead, which would
+    lose the context in silence. ``copy_key``: what the person reads where Antigravity itself refused. Its own
+    words name internal calls: they go to the log, never into a chat, a Run's error or a letter."""
 
-    def __init__(self, native_session_id: str, detail: str) -> None:
+    def __init__(self, native_session_id: str, detail: str, copy_key: str | None = None) -> None:
         self.native_session_id = native_session_id
-        super().__init__(codex_words(detail.replace(native_session_id, "…")) or "session/resume refused")
+        self.copy_key = copy_key
+        super().__init__(detail)
 
 
 class AntigravityCapabilityError(RuntimeError):
@@ -161,6 +161,29 @@ class AntigravityCapabilityError(RuntimeError):
     def __init__(self, capability: str, message: str) -> None:
         self.capability = capability
         super().__init__(message)
+
+
+async def _conversation_gone(launch_env: Mapping[str, str], native_session_id: str) -> bool:
+    """Whether the home this start used surely holds the conversation no more. Not known is never "gone"."""
+    from core.folder_health import FolderTimeout, read_folder
+
+    home = launch_env.get("USERPROFILE" if os.name == "nt" else "HOME")
+    if not home:
+        return False
+    folder = Path(home) / ".gemini" / "antigravity-cli" / "conversations"
+
+    def look() -> bool:
+        os.stat(folder)  # Without its folder Antigravity may keep them elsewhere.
+        try:
+            os.stat(folder / f"{native_session_id}.db")
+        except FileNotFoundError:
+            return True
+        return False
+
+    try:
+        return await read_folder(folder, look)
+    except (FolderTimeout, OSError):
+        return False
 
 
 def _config_cli_path(config: Any) -> str:
@@ -503,7 +526,6 @@ class AntigravityAgent(AcpRuntimeBase):
         managed_skills_env, launch_env = await read_folder(request.working_path, environment)
 
         enabled_agents = await asyncio.to_thread(get_enabled_agents_for_prompt, self.controller)
-        names_topics = await asyncio.to_thread(topics_have_names)
         platform = (
             request.context.platform
             or (request.context.platform_specific or {}).get("platform")
@@ -518,7 +540,6 @@ class AntigravityAgent(AcpRuntimeBase):
             context=request.context,
             fallback_platform=getattr(self.controller, "primary_platform", None),
             enabled_agents=enabled_agents,
-            names_topics=names_topics,
             **await native_prompt_folder(request.working_path, skills_project_base),
             skill_catalog_sink=skill_catalog_sink,
             model=resolved_model,
@@ -757,7 +778,11 @@ class AntigravityAgent(AcpRuntimeBase):
                     except AcpRpcError as exc:
                         if exc.code == ACP_AUTH_REQUIRED:
                             raise
-                        raise AntigravityResumeUnavailableError(stored_native_id, exc.message) from exc
+                        gone = await _conversation_gone(launch_env, stored_native_id)
+                        raise AntigravityResumeUnavailableError(
+                            stored_native_id, "Antigravity could not open the conversation of this chat",
+                            "vibeyAgent.error.historyUnreadable" if gone else "error.chatNotOpened",
+                        ) from exc
                     native_session_id = str(resp.get("sessionId") or stored_native_id)
                     if refresh is not None and native_session_id != stored_native_id:
                         raise AcpTransportError("Antigravity catalog refresh resumed a different session")
@@ -1034,6 +1059,8 @@ class AntigravityAgent(AcpRuntimeBase):
             display = i18n_t("error.antigravityLaunchFailed", language, detail=str(error))
             return diagnostic, f"❌ {display}", "launch_failed"
         diagnostic = str(error)
+        if isinstance(error, AntigravityResumeUnavailableError) and error.copy_key:
+            return diagnostic, f"❌ {i18n_t(error.copy_key, language, backend='Antigravity')}", None
         display = i18n_t("error.antigravityError", language, detail=diagnostic)
         return diagnostic, f"❌ {display}", None
 

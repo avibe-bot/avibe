@@ -23,7 +23,7 @@ from storage import message_deliveries as store, messages_service
 from storage.models import messages
 from storage.refusal_notices import resolve_destination
 from storage.settings_service import make_scope_id, upsert_scope
-from tests.agent_core.fakes import ORIGIN, assistant
+from tests.agent_core.fakes import ORIGIN, assistant, quiet_ends  # noqa: F401
 from tests.test_partner_topic_talk import accept, create, end, history, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import (
@@ -36,6 +36,8 @@ from tests.test_vibey_agent import (
     published,  # noqa: F401
     session,  # noqa: F401
 )
+
+pytestmark = pytest.mark.usefixtures("quiet_ends")
 
 ANTHROPIC = Origin("anthropic", "anthropic", "claude-test")
 OPENAI = Origin("openai", "openai_responses", "gpt-test")
@@ -195,6 +197,86 @@ def test_refusal_notice_copy_and_platform_labels(
 ) -> None:
     notice = SimpleNamespace(provider=provider, who=who, message_id="m1", plural=plural)
     assert refusal_notice_text(notice, lang) == expected
+
+
+@pytest.mark.parametrize("outside", [False, True], ids=["own", "other"])
+@pytest.mark.parametrize("language", ["en", "zh"])
+async def test_signed_silent_refusal_on_the_wire_and_next_delivery(
+    talk, partner, tmp_path, published, outside, language  # noqa: F811
+):
+    """Scripted providers bypass the final wire. A signature alone used to turn the recovery into a 400."""
+    import httpx
+
+    from core.agent_core.messages import ThinkingBlock
+    from modules.agents.vibey.models import registry_providers
+    from tests.agent_core.ai.test_hosted_pause_turn import SOURCE, _response, _served, _text, _thinking
+    from vibe.i18n import t
+
+    db, owner, wakes = talk
+    bot, bots = partner
+    if outside:
+        with db.begin() as conn:
+            delivery = _slack_delivery(conn, bot.session_id, "dlv_signed", "original message")
+    else:
+        send(owner, bot.session_id, "original message", key="signed")
+        delivery = wakes.pop()
+    tid = start(db, [delivery], tid="turn_signed")
+    sent = []
+
+    def gateway(request):
+        messages = json.loads(request.content)["messages"]
+        sent.append(messages)
+        if "original message" in repr(messages):
+            start_block, _, signature = _thinking()
+            body = _response([start_block, signature], stop_reason="refusal", input_tokens=20, output_tokens=1)
+        elif "next question" in repr(messages) and "later answer" not in repr(messages):
+            body = _response(_text("later answer"), stop_reason="end_turn", input_tokens=20, output_tokens=2)
+        else:
+            # Quiet recovery or the partner's private closing reminder.
+            body = _response(stop_reason="end_turn", input_tokens=20, output_tokens=1)
+        return httpx.Response(200, headers=_served(model=ORIGIN.model), text=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        def fresh():
+            h = _Harness(db, tmp_path, "avibe", [], session_id=bot.session_id, language=language,
+                         providers=registry_providers(media_loader=None, client=client))
+            h.controller.vibe_agent_store = bots.store
+            h.controller.hub_source_id = SOURCE
+
+            async def route(*args, **kwargs):
+                return replace(await h.controller._resolve(*args, **kwargs), provider="anthropic")
+
+            h.controller.model_hub_runtime.resolve = route
+            return h
+
+        h = fresh()
+        await h.agent.handle_message(_partner_request(bot, delivery, tid))
+        assert len(sent) == (2 if outside else 3)
+        assert sent[0] == sent[1]
+        if not outside:
+            assert sent[2][-1]["role"] == "user"
+            assert "left out" in repr(sent[2])
+        assert end(db, tid, "completed", "")
+        assert h.controller.terminal_errors == [None]
+        expected = t("vibeyAgent.refusalNotice.other" if outside else "vibeyAgent.refusalNotice.own", language,
+                     provider="Anthropic", who="Slack")
+        assert [r["text"] for r in _notices(owner, bot.session_id)] == [expected]
+
+        # New adapter, same database: the next delivery needs no repair or reset of the saved refusal.
+        cold = fresh()
+        refused, = [r.message for r in await cold.context_rows() if r.kind == "response" and r.message.stop_reason == "refusal"]
+        assert refused.content == (ThinkingBlock("", "signed-by-opus"),)
+        assert refused.refusal_omitted
+        send(owner, bot.session_id, "next question", key="signed_next")
+        delivery = wakes.pop()
+        tid = start(db, [delivery], tid="turn_next")
+        await cold.agent.handle_message(_partner_request(bot, delivery, tid))
+        assert end(db, tid, "completed", "")
+        assert cold.controller.terminal_errors == [None]
+        assert any(r.kind == "response" and r.message.content == (text("later answer"),) for r in await cold.context_rows())
+        assert len(sent) == (4 if outside else 5)
+        assert "original message" not in repr(sent[2:])
+        assert [r["text"] for r in _notices(owner, bot.session_id)] == [expected]
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])

@@ -187,6 +187,7 @@ def classify_error(
         message=f"{message.strip()}\n{body}",
         exc=exc,
         code=effective_code,
+        protocol=protocol,
     )
     retryable = kind in RETRYABLE_ERROR_KINDS and not streamed
     return ProviderError(
@@ -242,6 +243,19 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
 
 
+def is_input_overflow(error: ProviderError) -> bool:
+    """An input-only rejection, not a combined window or output-budget error.
+
+    Match the whole diagnostic, including after Model Hub's introduction. Never infer a
+    window from the numbers: the overflow ladder still decides how much to move.
+    """
+    return (
+        error.kind == "overflow" and error.status == 400 and not error.silence_exhausted
+        and error.refusal is None and not (error.partial and error.partial.content)
+        and re.search(r"(?:^|[:：] *)prompt is too long: [0-9]+ tokens > [0-9]+ maximum\Z", error.message.strip()) is not None
+    )
+
+
 def is_overflow_message(message: str, *, status: int | None = None) -> bool:
     if status == 413:
         return True
@@ -281,6 +295,7 @@ def _classify_kind(
     message: str,
     exc: BaseException | None,
     code: str | None = None,
+    protocol: str | None = None,
 ) -> str:
     if status == 413:
         return "overflow"
@@ -297,9 +312,10 @@ def _classify_kind(
     if status in {408, 409, 425}:
         return "server"
     normalized_code = (code or "").lower().replace("-", "_")
-    if normalized_code == "modelhub.errors.stream_interrupted":
-        # Model Hub's own frame, the one code of the gateway's that names a cause: the upstream stream ended after
-        # output without a terminal.
+    if normalized_code == "modelhub.errors.stream_interrupted" or (
+        protocol == "openai_responses" and normalized_code in {"upstream_http2_stream_error", "upstream_stream_read_error"}
+    ):
+        # The relay or Model Hub reports that the upstream stream ended without a terminal.
         return "interrupted"
     if normalized_code in {
         "authentication_error",

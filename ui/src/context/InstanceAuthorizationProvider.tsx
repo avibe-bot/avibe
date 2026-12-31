@@ -11,7 +11,7 @@ import {
 } from '../lib/sessionInfo';
 import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
 import { setShownExperiments } from '../lib/experimentsChanged';
-import { tellTopicListSwitch } from '../lib/topicList/switchStore';
+import { setVoiceReader } from '../lib/voiceConsent';
 
 export const InstanceAuthorizationProvider = ({
   session,
@@ -32,7 +32,6 @@ export const InstanceAuthorizationProvider = ({
         readerPrincipal: session.author_id ?? null,
         provisional,
         reviseLatest: session.revise_latest === true,
-        topicList: session.topic_list === true,
         letters: session.letters === true,
       };
     }
@@ -43,7 +42,6 @@ export const InstanceAuthorizationProvider = ({
         instanceRole: null,
         capabilities: DENIED_INSTANCE_CAPABILITIES,
         reviseLatest: false,
-        topicList: false,
         letters: false,
       };
     }
@@ -55,7 +53,6 @@ export const InstanceAuthorizationProvider = ({
       readerPrincipal: session.author_id ?? null,
       provisional,
       reviseLatest: session.revise_latest === true,
-      topicList: session.topic_list === true,
       letters: session.letters === true,
     };
   }, [provisional, session]);
@@ -68,15 +65,18 @@ export const InstanceAuthorizationProvider = ({
     return () => setLocalSnapshotPrincipal(null);
   }, [principal]);
 
-  // For the list's provider, which stands above this boundary. A layout effect: the
-  // list's readers ask for it in theirs after paint, and it turns over in this frame.
-  const topicList = value.topicList === true;
+  // After the reader is known: a new one has the answer about voice of its own.
+  const mayChat = value.capabilities.can_chat;
+  useEffect(() => {
+    setVoiceReader(mayChat);
+    return () => setVoiceReader(undefined);
+  }, [mayChat, principal]);
+
   const reviseLatest = value.reviseLatest === true;
-  useLayoutEffect(() => tellTopicListSwitch(topicList), [topicList]);
   useLayoutEffect(() => {
-    setShownExperiments({ revise_latest: reviseLatest, topic_list: topicList });
+    setShownExperiments({ revise_latest: reviseLatest });
     return () => setShownExperiments(null);
-  }, [reviseLatest, topicList]);
+  }, [reviseLatest]);
 
   return (
     <InstanceAuthorizationContext.Provider value={value}>

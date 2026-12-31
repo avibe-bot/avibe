@@ -142,7 +142,7 @@ shows the Bots and every live Session, as before.
 
 ```bash
 vibe who                      # your tree: what waits on you, open dispatches, active in the last 6 hours, what you wait on
-vibe who product              # one Bot: its matters, open dispatches, and peers active in the last 6 hours
+vibe who product              # one Bot: what it has in hand, its matters, open dispatches, and peers active in the last 6 hours
 vibe who product --all        # same Bot card with up to 100 matters and 24 hours of recent peers
 vibe who ses3eqbd6mtfe        # one Session with every field
 vibe who --q quota            # search visible Bots and Sessions active in the last 24 hours matching any word
@@ -193,9 +193,11 @@ manages the instance.
 For a Bot with a mailbox on an Avibe where letters are enabled, `vibe who` also
 lists its own addresses (with the writing address first), `vibe who --bot HANDLE`
 shows another Bot's writing address when open, and `vibe who --all` adds the
-friends on other Avibes at the end. `vibe who add ADDRESS --say TEXT` proposes a
-friend on another Avibe to your user (at most 100 characters in one line), and
-`vibe who remove ADDRESS` takes back a friend request you proposed.
+contacts at the end, on other Avibes and with an ordinary address, each with your
+user's own name and note for them; `vibe who --q WORD` looks through all of them.
+`vibe who add ADDRESS --say TEXT` proposes a
+contact on another Avibe to your user (at most 100 characters in one line), and
+`vibe who remove ADDRESS` takes back somebody you proposed for the contacts.
 
 ### Changes run in the service
 
@@ -520,6 +522,7 @@ views described below; they do not create database tables:
 | `sessions` | `session_id`, `title`, `agent_name`, `backend`, `model`, `status`, `workdir`, `created_at`, `last_active_at`, `parent_session_id` | One row per Session. `parent_session_id` is the Session whose Agent started it with `vibe agent run`. For a Bot's topic, `agent_name` and `backend` come from the answering Bot. |
 | `transcript` | `session_id`, `at`, `topic`, `role`, `kind`, `text`, `turn_id`, `message_id`, `number`, `context_seq` | Every message with text, in delivery time `at`. A Bot's `session_id` covers its main topic and all others; `topic` says where: `top...`, or its handle for the main one, and `NULL` in an ordinary Session. A topic's own id also works as `session_id`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply; `number` is the message number as in `product/50431`, `NULL` where there is none; `context_seq` is the place of an input or reply in the Session's context. |
 | `turns` | `session_id`, `turn_id`, `started_at`, `ended_at`, `outcome`, `input`, `reply` | One row per recorded Agent Turn: the text it was given and its final reply. Older history without Turn records is in `transcript`. |
+| `tool_results` | The columns of `agent_events` | One row per tool result in a Session's context, with the full result in `content_json`. Search here, not in `agent_events`, which keeps only a few fields (such as tool name and call id) of some older results. For each call's name, arguments and status, use `tool_calls`. |
 | `_cache_rows` | Internal source view for cache diagnostics | Response, attempt, and fork-turn rows normalized before `cache_requests`; use `cache_requests` for a stable public shape. |
 | `request_uploads` | `request_id`, `session_id`, `turn_id`, `at`, `purpose`, `successful_wires` | Completed Vibey adapter POSTs, including sessionless calls. Expand the JSON array for measured body bytes and serving Source; `NULL` means unknown. Receipt-only rows do not enter cache statistics. |
 | `cache_requests` | `request_id`, `session_id`, `turn_id`, `at`, `started_at`, `provider`, `protocol`, `model`, `purpose`, classification/facts, valuation | Per-request Vibey cache facts and a current-list cost valuation. Rows with no `cache` object are explicitly `timestamp_inferred`; `valuation` is JSON and may be a lower bound or have no USD value. |
@@ -1397,7 +1400,7 @@ vibe inbox fetch li@acme.example/50414
 - Every list shows up to the newest 50 rows; if older ones exist, the last line
   reports how many were omitted (`N older ones not shown. Add an ADDRESS or --q
   to narrow it.`). For a Bot with a mailbox: Letters have a limit of their own
-  beside it, the newest 50; a blocked friend's are the first to be left out.
+  beside it, the newest 50; a blocked contact's are the first to be left out.
 - `vibe inbox read [ADDRESS]` reads unread messages (or rereads one by `NUMBER`
   or `ADDRESS/NUMBER`) and prints the full text (quoting any body line that
   starts with one of Avibe's own header forms with `> `, leaving all other lines
@@ -1407,9 +1410,10 @@ vibe inbox fetch li@acme.example/50414
   longer kept.`. `read` is always the verb; a Bot named `read` is addressed by
   its Session id (`ses_read`). For a Bot with letters, incoming letters appear
   in the same lists (including `blocked` for unread letters from a blocked
-  friend, and `*@harbor` filters) and are printed marked and every line quoted
-  in `vibe inbox read`. Where strangers may write (an Avibe that is no friend),
-  their letters stand in the same lists as `a stranger`, wake nobody, come after
+  contact, and `*@harbor` filters) and are printed marked and every line quoted
+  in `vibe inbox read`. Where strangers may write (whoever is not in your user's
+  contacts), their letters stand in the same lists as `a stranger`, wake nobody except as an answer
+  to a letter of yours, come after
   everybody else's in `vibe inbox read`, and are deleted after 30 days, but where a
   partner here has written in the same thread; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
@@ -1417,7 +1421,8 @@ vibe inbox fetch li@acme.example/50414
   sends one. To somebody in the user's contacts it goes at once; to any other address, in
   answer to an automatic mail, and for 30 days after somebody has reported a mail as spam,
   the user sees that very mail first, in the partner's chat, and presses Send or does not
-  (`"outcome": "waiting_for_your_user"`). At most five may wait, for seven days.
+  (`"outcome": "waiting_for_your_user"`, with a `"note"` for the partner: the card shows the
+  whole mail, so there is nothing to say again). At most five may wait, for seven days.
   `vibe outbox` shows what became of a mail: that it waits for the user, that it is out,
   that it came back and why, never that it was read. It is never sent twice; one whose fate
   nobody knows is shown as not certain.
@@ -1463,9 +1468,9 @@ vibe outbox product --q 'report'
   line.
 - To take one back, use [`vibe send --withdraw`](#vibe-send). For a Bot with
   letters, outgoing letters share the same list, with an indented reason line
-  under `not delivered` and `not certain`. A letter to an Avibe that is no friend
-  ends as `left` (at avibe.bot): whether it was taken is never told, and only an
-  answer shows it (`answered`).
+  under `not delivered` and `not certain`. A letter to another Avibe
+  ends as `left` (at avibe.bot) unless each side has the other in its contacts:
+  whether it was taken is never told, and only an answer shows it (`answered`).
 
 ### `vibe agent run`
 
@@ -1546,9 +1551,9 @@ a circle, each of them is idle. A letter that itself answers one of theirs opens
 These forms are old:
 
 - `--bot` and `--session-id`, with `--queue` or `--no-reply`: this is `vibe send` now
-  (`--when next` for `--queue`). Through 3.2.16 the words still arrive, by the same
+  (`--when next` for `--queue`). Through 3.3.1 the words still arrive, by the same
   road; the command to use is printed on standard error, and whoever receives them
-  reads that they came by an old command. From 3.2.17 on they are refused.
+  reads that they came by an old command. From 3.3.2 on they are refused.
 - `--sync` and `--wait-timeout`: refused before anything is sent, with the command to
   use now and exit code 2, since the answer comes as a letter.
 - `--callback`, `--callback-session-id` and `--no-callback`, and `--queue` and
@@ -1604,8 +1609,10 @@ vibe bot remove cso
   name; an Agent that was a Bot before gets its old handle, Session, and
   directory back. The built-in `vibey` Agent and the default Agent cannot be
   set; a Bot's Agent cannot become the default Agent either.
-- `update` changes the display name or the emoji avatar (`--emoji` with
-  `--hue`, or `--clear-avatar`). Change the role, model, or instructions with
+- `update` changes the display name, the emoji avatar (`--emoji` with
+  `--hue`, or `--clear-avatar`), or the voice that reads the Bot's answers aloud
+  on voice hardware (`--voice`; its help lists the voices, `default` goes back to
+  the default). Change the role, model, or instructions with
   `vibe agent update`.
 - `remove` drops the Bot role and keeps the Agent, the Session, and the
   directory. The main Bot cannot be removed.
@@ -1624,7 +1631,7 @@ commits it before each Turn of the Bot's Session (changes by others) and after
 it (the Bot's own changes), and never squashes its history.
 
 Each command prints a `bot` object with `handle`, `display_name`, `avatar`,
-`role`, `agent_name`, `session_id`, `builtin`, `hide_details`, `created_at`,
+`role`, `agent_name`, `session_id`, `builtin`, `hide_details`, `voice`, `created_at`,
 `last_user_message_at` (when you last sent the Bot a message, or `null`), and
 `directory` (`list` prints `bots`; `remove` prints `bot_removed`).
 

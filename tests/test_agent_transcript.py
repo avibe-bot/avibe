@@ -213,6 +213,66 @@ COMPACTION = {  # the current C-9 ``Compaction`` shape (transcript-rows.schema.j
 
 
 
+async def test_internal_stop_and_continue_facts_do_not_start_an_answer(engine):
+    from dataclasses import replace
+
+    from storage.agent_transcript import append_stop_fact, continuation_prefix, prefix_before_steer
+
+    sid, tid = "ses_cut", "turn_cut"
+    with engine.begin() as conn:
+        home = _scope(conn, "C-home")
+        _session(conn, sid, home)
+        first = _accepted_turn(conn, sid, home, "write", tid)
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input(sid, first, _user("write"))
+    cut = replace(_assistant("Once"), stop_reason="error", error_kind="interrupted")
+    entry = await store.append_response(sid, cut, final=False, turn_id=tid)
+    await store.append_stream_continuation(sid, tid, entry.row_id, ORIGIN, "Once")
+    with engine.begin() as conn:
+        turn = {"session_id": sid, "id": tid, "terminal_at": "2026-12-29T12:00:00Z"}
+        assert append_stop_fact(conn, turn, "stopped", tools_settled=True)
+        assert prefix_before_steer(conn, sid, tid, (f"continue:{entry.row_id}", f"stop:{tid}")) == ("", "")
+        assert continuation_prefix(conn, sid, tid) == "Once"
+
+
+async def test_stream_continuation_is_context_only(engine) -> None:
+    from core.closing_slip import NET, came_back
+    from storage.agent_transcript import _turn_origin, committed_final
+
+    sid = "ses_interrupted"
+    with engine.begin() as conn:
+        home = _scope(conn, "C-home")
+        _session(conn, sid, home)
+        first = _accepted_turn(conn, sid, home, "write", "turn_cut")
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input(sid, first, _user("write"))
+    await store.append_stream_continuation(sid, "turn_cut", "cut", ORIGIN, "Once")
+    entries = await store.load(sid)
+    assert [entry.kind for entry in entries] == ["input", "response", "input"]
+    assert "Continue at the very character" in entries[-1].message.content[0].text
+    with engine.connect() as conn:
+        origin = _turn_origin(conn, sid)
+        assert (origin.platform, origin.scope_id, origin.turn_id) == ("slack", home, "turn_cut")
+        assert not conn.scalar(select(messages.c.id).where(
+            messages.c.session_id == sid, messages_service.activity_message_filter(("agent_initiated",)),
+        ))
+        assert not conn.scalar(select(messages.c.id).where(
+            messages_service._inbox_message(messages, sid, None), messages.c.type == "agent_initiated",
+        ))
+
+    await store.append_response(sid, _assistant("Done"), final=True)
+    with engine.begin() as conn:
+        line = messages_service.append(
+            conn, scope_id=None, session_id=sid, platform="avibe", author="harness", author_name=NET,
+            source="harness", message_type="harness", text="Unheard", metadata={"turn_id": "turn_cut"},
+        )
+    marker = await store.consume_input(sid, line["id"], _user("Unheard"))
+    await store.append_stream_continuation(sid, "turn_cut", "cut_again", ORIGIN, "More")
+    with engine.connect() as conn:
+        assert came_back(conn, sid, "turn_cut") == marker.context_seq
+        assert committed_final(conn, sid, "turn_cut") is not None
+
+
 async def test_every_kind_round_trips_in_one_order_attributed_to_the_turn(engine) -> None:
     with engine.begin() as conn:
         home = _scope(conn, "C-home")
@@ -1243,7 +1303,7 @@ async def test_the_restart_reads_of_a_turns_context_tail_stay_bounded(engine) ->
     turn_keys = ("(turn_id=?)", "(current_target_turn_id=?)")
     bounded = re.compile(
         r"SEARCH \w+ USING (?:COVERING )?INDEX \w+ \((?:id=\?|delivery_id=\?|turn_id=\?|current_target_turn_id=\?"
-        r"|session_id=\? AND context_seq>\?)\)"
+        r"|session_id=\? AND context_seq>\?|record_type=\? AND record_key=\?)\)"
     )
     for (sql, _params), plan in zip(statements, plans):
         if sql.lstrip().upper() in {"BEGIN", "COMMIT"}:
@@ -1273,6 +1333,30 @@ async def test_the_restart_reads_of_a_turns_context_tail_stay_bounded(engine) ->
     assert any("ix_agent_events_turn_sequence_id" in step for _, plan in turn_queries for step in plan)
     assert any("ix_message_deliveries_turn" in step for _, plan in turn_queries for step in plan)
     assert all(not step.startswith("SCAN") for _, plan in turn_queries for step in plan)
+
+
+def test_continuation_reads_one_turn_without_requiring_the_index_on_old_databases(engine):
+    from sqlalchemy import event
+
+    from storage.agent_transcript import continuation_prefix
+
+    with engine.begin() as conn:
+        probes = []
+
+        def record(_conn, _cursor, sql, params, _context, _many):
+            probes.append((sql, params))
+
+        event.listen(conn, "before_cursor_execute", record)
+        assert continuation_prefix(conn, "ses_main", "turn_main", before=100) == ""
+        event.remove(conn, "before_cursor_execute", record)
+        [(sql, params)] = probes
+        plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()]
+        assert any("SEARCH" in step and "ix_messages_turn_id" in step for step in plan), plan
+        assert not any(step.startswith("SCAN") for step in plan), plan
+
+        # A predecessor can append replies before it has the current expression index.
+        conn.exec_driver_sql("DROP INDEX ix_messages_turn_id")
+        assert continuation_prefix(conn, "ses_main", "turn_main", before=100) == ""
 
 
 async def test_settlement_seeks_the_latest_call_in_the_visible_fork_suffix(engine) -> None:

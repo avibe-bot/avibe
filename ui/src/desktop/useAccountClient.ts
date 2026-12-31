@@ -31,6 +31,7 @@ export function useAccountClient() {
     const startingState = current.current;
     const generation = startingState?.generation ?? 0;
     const selectedId = action.type === 'select_instance' ? action.instance_id
+      : action.type === 'retry_instance_switch' ? startingState?.instance_switch?.instance_id
       : action.type === 'decide_consent' && action.approve ? startingState?.consent?.instance_id : null;
     const fail = (code: string): ClientFailure | null => {
       if (!alive.current || sequence !== actionSequence.current) return null;
@@ -40,8 +41,8 @@ export function useAccountClient() {
       if (selectedId && latest && latest.generation !== generation
         && !(startingState?.account.identity && latest.account.status === 'signed_in'
           && latest.account.identity?.id === startingState?.account.identity?.id
-          && latest.connection.status === 'switching'
-          && latest.connection.pending?.instance_id === selectedId)) return null;
+          && (latest.instance_switch?.instance_id === selectedId
+            || (latest.connection.status === 'switching' && latest.connection.pending?.instance_id === selectedId)))) return null;
       setError(code);
       return { kind: 'client_failure', code, generation: latest?.generation ?? generation };
     };
@@ -64,6 +65,10 @@ export function useAccountClient() {
       // A broadcast may overtake a direct reply carrying one-time recovery codes.
       if (current.current && reply.state.generation < current.current.generation) return null;
       accept(reply.state);
+      // A click can race the event that withdraws Retry. The same native
+      // attempt is still completing, so this refusal is not a switch failure.
+      if (!reply.ok && action.type === 'retry_instance_switch' && reply.error.code === 'invalid_action'
+        && reply.state.instance_switch?.retryable === false) return null;
       if (action.type === 'get_state' && sequence === actionSequence.current && reply.ok) {
         const direct = reply.result;
         setIntent(direct?.type === 'sign_out_intent' && typeof direct.intent_id === 'string'
@@ -73,7 +78,7 @@ export function useAccountClient() {
       }
       // A stale_generation refusal carries the newer native state already accepted above;
       // keep it out of page-level error banners while returning the reply to callers (such as sign-in).
-      if (!reply.ok && reply.error.code !== 'stale_generation') setError(reply.error.code);
+      if (sequence === actionSequence.current && !reply.ok && reply.error.code !== 'stale_generation') setError(reply.error.code);
       return reply;
     } catch {
       return fail('bridge_unavailable');

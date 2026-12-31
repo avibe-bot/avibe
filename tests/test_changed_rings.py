@@ -18,6 +18,8 @@ from tests.two_rooms import begin, step
 
 WORDS = ("One", "Two", "Three")
 SENDS = push._send_to_enabled_subscriptions  # The fixtures put a list in its place.
+RING_AGAIN = push.ring_again
+NEW_WORDS = push.new_words
 
 
 @pytest.fixture
@@ -184,6 +186,8 @@ def waits(monkeypatch):
     monkeypatch.setattr(push, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 3.0)
     monkeypatch.setattr(push, "_ON_SCREEN_DELAY", 3600.0)
     monkeypatch.setattr(push, "_send_to_enabled_subscriptions", sent)
+    monkeypatch.setattr(push, "ring_again", RING_AGAIN)
+    monkeypatch.setattr(push, "new_words", NEW_WORDS)
     monkeypatch.setattr(revision_events, "_emit", lambda *_: None)
     waits.rang = lambda: [(call.args[0]["body"], bool(call.args[0].get("quiet"))) for call in sent.call_args_list]
     yield waits

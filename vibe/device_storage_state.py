@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import sys
 from typing import Literal
 
 State = Literal['ready', 'waiting', 'unusable']
-WaitReason = Literal['low_space']
+WaitReason = Literal['low_space', 'no_restart']
 UNUSABLE_KEY = 'device.storage.unusable.v1'
 BASELINE_KEY = 'device.storage.verified.v1'
 RESTAGE_KEY = 'device.storage.restage.v1'
+
+
+def _is_windows() -> bool:
+    return sys.platform == 'win32'
 
 
 @dataclass(frozen=True)
@@ -19,7 +24,7 @@ class DeviceStorageState:
     wait_reason: WaitReason | None = None
 
     def waiting_message_key(self) -> str | None:
-        """Single predicate for every waiting surface (banner, Settings, CLI): None means say nothing."""
+        """Single predicate for restart-helps surfaces (top-of-page bar): None means say nothing."""
         if self.state != 'waiting' or not self.restart_helps:
             return None
         from vibe.binding_admission import reset_in_progress
@@ -27,12 +32,29 @@ class DeviceStorageState:
             return None
         return 'device.storageLowSpace' if self.wait_reason == 'low_space' else 'device.storageWaiting'
 
+    def windows_unavailable(self) -> bool:
+        """True on Windows when start waited for a cause restarting cannot change (argv/handoff unavailable)."""
+        if self.state != 'waiting' or self.restart_helps or self.wait_reason != 'no_restart':
+            return False
+        if not _is_windows():
+            return False
+        from vibe.binding_admission import reset_in_progress
+        return not reset_in_progress()
+
+    def waiting_notice_key(self) -> str | None:
+        """Message key for Settings > Devices, link refusal, and CLI: adds Windows-unavailable truth."""
+        if key := self.waiting_message_key():
+            return key
+        if self.windows_unavailable():
+            return 'device.storageWindowsUnavailable'
+        return None
+
     def localized(self, language: str) -> dict[str, str]:
         from vibe.i18n import t
 
         result = {'state': self.state}
         if self.state == 'waiting':
-            if key := self.waiting_message_key():
+            if key := self.waiting_notice_key():
                 result['next'] = t(key, language)
         elif self.state == 'unusable':
             from vibe.binding_admission import reset_in_progress
@@ -49,8 +71,11 @@ class DeviceStorageState:
                 return READY
             if health.get('device_storage') == 'waiting':
                 quiet = health.get('device_quiet_home') is True
-                if health.get('device_storage_reason') == 'low_space':
+                reason = health.get('device_storage_reason')
+                if reason == 'low_space':
                     return QUIET_LOW_SPACE if quiet else LOW_SPACE
+                if reason == 'no_restart':
+                    return QUIET_NO_RESTART if quiet else WAITING_NO_RESTART
                 return QUIET if quiet else WAITING
         return UNCLASSIFIED_WAITING
 
@@ -107,5 +132,7 @@ WAITING = DeviceStorageState('waiting', restart_helps=True)
 QUIET = DeviceStorageState('waiting', quiet=True, restart_helps=True)
 LOW_SPACE = DeviceStorageState('waiting', restart_helps=True, wait_reason='low_space')
 QUIET_LOW_SPACE = DeviceStorageState('waiting', quiet=True, restart_helps=True, wait_reason='low_space')
+WAITING_NO_RESTART = DeviceStorageState('waiting', restart_helps=False, wait_reason='no_restart')
+QUIET_NO_RESTART = DeviceStorageState('waiting', quiet=True, restart_helps=False, wait_reason='no_restart')
 UNCLASSIFIED_WAITING = DeviceStorageState('waiting')
 UNUSABLE = DeviceStorageState('unusable')

@@ -53,8 +53,10 @@ def test_persisted_launch_identity_keeps_exact_route_target_without_mapping_flag
         "channel": "hub",
         "source_id": "src_inject01",
         "target_model": "concrete-upstream-id",
+        "gateway": launch.gateway_base_url,
     }
     assert "via_mapping" not in persisted_launch_identity(launch)
+    assert launch.gateway_token not in persisted_launch_identity(launch).values()
 
 
 def test_context_binding_restores_the_pre_attempt_settlement_generation():

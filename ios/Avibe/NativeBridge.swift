@@ -76,6 +76,9 @@ struct NativeShellMetadata: Equatable {
         "turnObservation": 1,
         "viewport": 1,
         "voice": 1,
+        // 1: adds `voice.requestPermission` so the page can ask for iOS
+        // microphone permission natively (including under Lockdown Mode).
+        "voicePermissionRequest": 1,
         // 2: adds `voice.captureKeepAwake` to keep the screen awake while a
         // locked take runs.
         "voiceCapture": 2,
@@ -352,6 +355,7 @@ enum NativeBridgeMethod: String, CaseIterable {
     case systemScheduleCancel = "systemSchedule.cancel"
     case viewportSetOuterScrollLocked = "viewport.setOuterScrollLocked"
     case voicePermission = "voice.permission"
+    case voiceRequestPermission = "voice.requestPermission"
     case voiceCapturePrepare = "voice.capturePrepare"
     case voiceCaptureStart = "voice.captureStart"
     case voiceCaptureStop = "voice.captureStop"
@@ -521,6 +525,7 @@ enum NativeBridgeConfiguration {
         showShare: ShowShareCoordinator? = nil,
         appLock: AppLockBridging? = nil,
         voiceCapture: NativeHoldCapture? = nil,
+        voicePermission: NativeVoicePermissionRequester? = nil,
         pushStatus: @escaping @MainActor (
             String?,
             WebOrigin
@@ -580,7 +585,7 @@ enum NativeBridgeConfiguration {
         },
         deviceLinkAdmission: @escaping @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
         deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
-        onSelectionFollow: (@MainActor (WKWebView, Int) -> Void)? = nil
+        onSelectionFollow: (@MainActor (WKWebView, Int, SelectionEndGuard.FollowMode) -> Void)? = nil
     ) -> WKWebViewConfiguration {
         // `direct` exists only with a provider: a shell with no direct
         // transport neither advertises it nor answers `direct.status`.
@@ -595,6 +600,9 @@ enum NativeBridgeConfiguration {
         metadata.deviceLink = deviceLinkEnabled
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = websiteDataStore
+        #if DEBUG
+        DebugLockdownMode.apply(to: configuration)
+        #endif
         let controller = WKUserContentController()
         let handler = NativeBridgeHandler(
             policy: NativeBridgePolicy(instanceOrigin: instanceOrigin),
@@ -621,6 +629,7 @@ enum NativeBridgeConfiguration {
             showShare: showShare,
             appLock: appLock,
             voiceCapture: voiceCapture,
+            voicePermission: voicePermission,
             pushStatus: pushStatus,
             pushSubscribe: pushSubscribe,
             pushUnsubscribe: pushUnsubscribe,
@@ -915,6 +924,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
     private let showShare: ShowShareCoordinator?
     private let appLock: AppLockBridging?
     private let voiceCapture: NativeHoldCapture?
+    private let voicePermission: NativeVoicePermissionRequester?
     private let pushStatus: @MainActor (
         String?,
         WebOrigin
@@ -981,6 +991,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         showShare: ShowShareCoordinator?,
         appLock: AppLockBridging?,
         voiceCapture: NativeHoldCapture? = nil,
+        voicePermission: NativeVoicePermissionRequester? = nil,
         pushStatus: @escaping @MainActor (
             String?,
             WebOrigin
@@ -1047,6 +1058,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         self.showShare = showShare
         self.appLock = appLock
         self.voiceCapture = voiceCapture
+        self.voicePermission = voicePermission
         self.pushStatus = pushStatus
         self.pushSubscribe = pushSubscribe
         self.pushUnsubscribe = pushUnsubscribe
@@ -2092,7 +2104,8 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 replyHandler,
                 result: ["state": microphonePermissionState()]
             )
-        case .voiceCapturePrepare, .voiceCaptureStart, .voiceCaptureStop,
+        case .voiceRequestPermission,
+             .voiceCapturePrepare, .voiceCaptureStart, .voiceCaptureStop,
              .voiceCaptureKeepAwake,
              .voiceHoldSurfaces, .voiceHoldAdopt, .voiceHoldReject:
             handleVoiceCapture(request, sourceWebView: sourceWebView, replyHandler: replyHandler)
@@ -2111,6 +2124,36 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
               WebOrigin(url: sourceURL, requiresHTTPS: false) == policy.instanceOrigin
         else {
             reply(replyHandler, error: .forbidden)
+            return
+        }
+        if request.method == .voiceRequestPermission {
+            guard request.params.isEmpty else {
+                reply(replyHandler, error: .invalidArgument("voice.requestPermission takes no parameters."))
+                return
+            }
+            let origin = policy.instanceOrigin
+            let requester = voicePermission ?? .shared
+            sourceWebView.evaluateJavaScript(VoiceConsentMarker.script) { [weak self, weak sourceWebView] result, error in
+                guard let self, let sourceWebView, let url = sourceWebView.url,
+                      WebOrigin(url: url, requiresHTTPS: false) == origin
+                else {
+                    replyHandler(["ok": false, "error": NativeBridgeError.forbidden.jsonObject], nil)
+                    return
+                }
+                guard error == nil, VoiceConsentMarker(result: result) == .marked else {
+                    self.reply(replyHandler, error: .failed("consent"))
+                    return
+                }
+                requester.request(overrideCovered: self.appLock?.isCovered) { [weak self, weak sourceWebView] state in
+                    guard let self, let sourceWebView, let url = sourceWebView.url,
+                          WebOrigin(url: url, requiresHTTPS: false) == origin
+                    else {
+                        replyHandler(["ok": false, "error": NativeBridgeError.forbidden.jsonObject], nil)
+                        return
+                    }
+                    self.reply(replyHandler, result: ["state": state.rawValue])
+                }
+            }
             return
         }
         let capture = voiceCapture ?? .shared
@@ -2320,15 +2363,115 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
     }
 
     private func microphonePermissionState() -> String {
+        (voicePermission?.state() ?? NativeVoicePermissionRequester.systemState()).rawValue
+    }
+}
+
+/// Coalesces in-App microphone permission prompts (`voice.requestPermission`).
+///
+/// Asks the system only when record permission is undetermined, the App is
+/// active in front, and App Lock is not covering the page. Concurrent calls
+/// that arrive while a question is already in flight join it before checking
+/// active/covered state, because iOS moves the App to `.inactive` (and App
+/// Lock may cover the App Switcher snapshot) while the system alert is up.
+@MainActor
+final class NativeVoicePermissionRequester {
+    static let shared = NativeVoicePermissionRequester()
+
+    enum State: String, Equatable {
+        case granted
+        case denied
+        case prompt
+    }
+
+    private let currentState: @MainActor () -> State
+    private let isActive: @MainActor () -> Bool
+    private let isCovered: @MainActor () -> Bool
+    private let askSystem: (@escaping @Sendable (Bool) -> Void) -> Void
+    private var waiters: [@MainActor (State) -> Void] = []
+
+    init(
+        currentState: @escaping @MainActor () -> State = { NativeVoicePermissionRequester.systemState() },
+        isActive: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active },
+        isCovered: @escaping @MainActor () -> Bool = { AppLockBridge.current?.isCovered ?? false },
+        askSystem: @escaping (@escaping @Sendable (Bool) -> Void) -> Void = { completion in
+            AVAudioApplication.requestRecordPermission(completionHandler: completion)
+        }
+    ) {
+        self.currentState = currentState
+        self.isActive = isActive
+        self.isCovered = isCovered
+        self.askSystem = askSystem
+    }
+
+    static func systemState() -> State {
         switch AVAudioApplication.shared.recordPermission {
         case .granted:
-            return "granted"
+            return .granted
         case .denied:
-            return "denied"
+            return .denied
         case .undetermined:
-            return "prompt"
+            return .prompt
         @unknown default:
-            return "prompt"
+            return .prompt
+        }
+    }
+
+    func state() -> State {
+        currentState()
+    }
+
+    func request(
+        overrideCovered: Bool? = nil,
+        completion: @escaping @MainActor (State) -> Void
+    ) {
+        let state = currentState()
+        guard state == .prompt else {
+            completion(state)
+            return
+        }
+        if !waiters.isEmpty {
+            waiters.append(completion)
+            return
+        }
+        let covered = overrideCovered ?? isCovered()
+        guard isActive(), !covered else {
+            completion(.prompt)
+            return
+        }
+        waiters.append(completion)
+        askSystem { [weak self] granted in
+            Task { @MainActor in
+                guard let self else { return }
+                let resolved: State = granted ? .granted : self.currentState()
+                let pending = self.waiters
+                self.waiters = []
+                for waiter in pending {
+                    waiter(resolved)
+                }
+            }
         }
     }
 }
+
+#if DEBUG
+/// DEBUG builds only, and only under `-AvibeLockdownMode 1` (off by default):
+/// turns WebKit's Lockdown Mode on for the App's WebViews so hosted simulator
+/// runs can exercise the Lockdown Mode surface without a device toggle.
+/// Neither this helper nor its launch argument exists in a Release build.
+enum DebugLockdownMode {
+    static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.integer(forKey: "AvibeLockdownMode") == 1
+    }
+
+    static var enabled: Bool {
+        isEnabled()
+    }
+
+    static func apply(to configuration: WKWebViewConfiguration, defaults: UserDefaults = .standard) {
+        if isEnabled(defaults: defaults) {
+            configuration.defaultWebpagePreferences.isLockdownModeEnabled = true
+        }
+    }
+}
+#endif

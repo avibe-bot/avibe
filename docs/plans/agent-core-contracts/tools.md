@@ -422,7 +422,7 @@ How the files are read:
 
 **Where they enter.** A `<project_context>` section of the system prompt. It comes after the Agent's head (preamble,
 guidelines) and product-static Avibe working principles (`base-capabilities-intro`, `agent-working-principles`, and
-`gpt-reporting-prompt` on OpenAI models), and before the remaining Avibe sections:
+the section of the model's family, if it has one: `FAMILY_SECTIONS` in `core/prompt_registry.py`), and before the remaining Avibe sections:
 
 ```text
 <project_context>

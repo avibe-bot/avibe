@@ -345,16 +345,27 @@ async def test_copied_generation_is_neither_adopted_nor_stopped(opencode_home, t
     monkeypatch.setenv("AVIBE_HOME", str(original))
     env = await opencode_server._launch_environment(_spec(opencode_home), None, dict(os.environ))
     child = await asyncio.create_subprocess_exec(
-        sys.executable, "-c", "import time; time.sleep(60)", "opencode", "serve", "--port=50200",
+        sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(60)",
+        "opencode", "serve", "--port=50200", stdout=asyncio.subprocess.PIPE,
         env=env, **opencode_server.isolated_subprocess_kwargs(),
     )
     try:
+        # Test the copied home only after the original child has entered its program.
+        assert await asyncio.wait_for(child.stdout.readline(), 5) == b"ready\n"
         path = _record(opencode_server.generation_records_dir(), "ocg_copy", child.pid, 50200,
                        process_start_token=opencode_server.runtime.process_start_token(child.pid))
         assert opencode_server.recorded_servers()[0][0] == child.pid
         with monkeypatch.context() as m:
             m.setenv("AVIBE_HOME", str(shutil.copytree(original, tmp_path / "copy")))
             if operation == "stop":
+                from tests.process_helpers import deny_stamped_home
+
+                with m.context() as denied:
+                    deny_stamped_home(denied, original)
+                    results = await asyncio.to_thread(opencode_server.stop_recorded_servers_sync)
+                    assert results == [opencode_server.StopOutcome.FAILED]
+                    assert (opencode_server.generation_records_dir() / path.name).exists()
+                    assert child.returncode is None
                 await asyncio.to_thread(opencode_server.stop_recorded_servers_sync)
             else:
                 probe = AsyncMock(return_value=True)
@@ -370,6 +381,73 @@ async def test_copied_generation_is_neither_adopted_nor_stopped(opencode_home, t
         if child.returncode is None:
             child.kill()
         await child.wait()
+
+
+@pytest.mark.parametrize("delayed", ["command", "token", "legacy-command"])
+async def test_stop_between_record_and_listener_keeps_an_unverified_server(monkeypatch, delayed):
+    """RUNTIME-GEN-026: a missing observation isn't a stop receipt, even during startup."""
+    from vibe.api import _opencode_process_status
+
+    server = opencode_server
+    pid = fake_pid(95)
+    generation = OpenCodeGeneration(
+        generation_id="ocg_starting", pid=pid, port=50200, spec_digest="start",
+        process_created_at=None if delayed == "legacy-command" else 123.0,
+        process_start_token=None if delayed == "legacy-command" else "birth",
+        released_identity=delayed == "legacy-command", active_run_sessions=["ses_waiting"],
+    )
+    generation.write_record()
+    path = generation.record_path
+    before = path.read_bytes()
+    generation.overlay_path.write_text("{}")
+    monkeypatch.setattr(server.runtime, "pid_alive", lambda p: p == pid)
+    monkeypatch.setattr(server.runtime, "process_start_token", lambda p: "birth")
+    monkeypatch.setattr(server.runtime, "process_create_time", lambda p: 123.0)
+    monkeypatch.setattr(server.runtime, "get_process_command", lambda p: "opencode serve --port=50200")
+    monkeypatch.setattr(server, "_pid_listens_on", lambda *args: False)
+    probe = AsyncMock(return_value=True)
+    monkeypatch.setattr(server, "_serves_after_restart", probe)
+    signalled = []
+    monkeypatch.setattr(server, "terminate_pid_tree_sync", lambda p: signalled.append(p) or True)
+
+    # Listener delay alone doesn't hide a server. Hold one metadata read back
+    # until after a status query, adoption, cleanup and a stop have all run.
+    assert _opencode_process_status() == "running"
+    with monkeypatch.context() as gap:
+        field = "process_start_token" if delayed == "token" else "get_process_command"
+        gap.setattr(server.runtime, field, lambda p: None)
+        assert _opencode_process_status() == "unknown"
+        assert not server.recorded_servers()
+        assert not await server.adopt_recorded_generations()
+        probe.assert_not_awaited()
+        server.forget_dead_records()
+        assert server.stop_recorded_servers_sync() == [server.StopOutcome.FAILED]
+        if delayed == "token":
+            # Even a listener cannot replace the missing proof of birth. A
+            # controller which already adopted it must keep its record too.
+            gap.setattr(server, "_pid_listens_on", lambda *args: True)
+            assert _opencode_process_status() == "unknown"
+            with pytest.raises(RuntimeError, match="did not exit"):
+                await server.stop_generation(generation)
+        elif delayed == "command":
+            # Another proven generation makes the aggregate status running,
+            # but stopping it must not hide the first generation's failed stop.
+            other = fake_pid(96)
+            _record(path.parent, "ocg_second", other, 50201, process_start_token="birth")
+            gap.setattr(server.runtime, "pid_alive", lambda p: p in (pid, other))
+            gap.setattr(server.runtime, field, lambda p: "opencode serve --port=50201" if p == other else None)
+            assert _opencode_process_status() == "running"
+            assert server.stop_recorded_servers_sync() == [server.StopOutcome.STOPPED, server.StopOutcome.FAILED]
+            assert signalled == [other]
+            signalled.clear()
+        assert not signalled and path.read_bytes() == before and generation.overlay_path.exists()
+        assert not path.with_suffix(".stopped").exists()
+
+    assert _opencode_process_status() == "running"
+    assert server.stop_recorded_servers_sync() == [server.StopOutcome.STOPPED]
+    assert signalled == [pid] and not path.exists() and not generation.overlay_path.exists()
+    assert server.recorded_generation_process_state(generation.generation_id) == "gone"
+    assert _opencode_process_status() == "stopped"
 
 
 @pytest.fixture
@@ -432,8 +510,8 @@ def test_a_record_whose_process_cannot_be_proven_is_never_signalled(
     path.write_text(json.dumps(info), encoding="utf-8")
 
     assert opencode_server._record_proves_process(info) is False
-    assert opencode_server.stop_recorded_server_sync(path, info) is opencode_server.StopOutcome.STOPPED
-    assert signalled == [] and not path.exists()
+    assert opencode_server.stop_recorded_server_sync(path, info) is opencode_server.StopOutcome.FAILED
+    assert signalled == [] and path.exists()
     generation = opencode_server._generation_from_record(
         info, generation_id="ocg_unproven", spec_digest="v1", request_timeout_seconds=60
     )
@@ -725,7 +803,7 @@ def test_runtime_gen_021_a_steer_reaches_the_generation_running_the_turn():
                     expected_native_turn_id=state.native_turn_id,
                     text="also this",
                 ),
-                SimpleNamespace(agent_request=None, runtime_key="base-old"),
+                SimpleNamespace(agent_request=None, runtime_key="base-old", logical_turn_id="turn"),
             )
         finally:
             task.cancel()

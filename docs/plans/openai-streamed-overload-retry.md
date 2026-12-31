@@ -4,14 +4,19 @@
 
 The engine hands a Responses stream to the gateway at first model output.
 Ordinary recovery therefore cannot replay a later overload without duplicating
-text or tool calls. The gateway must hold that output before deciding to replay.
+text or tool calls. The gateway can replace an attempt only while its output is private.
 The change belongs to the shared Model Hub, not a Desktop or Agent adapter.
 
 ## Change contract
 
 With automatic recovery enabled, the gateway buffers the first streamed
-`openai_responses` body before committing response headers or bytes. Once fully
-consumed, one exact overload or transport failure (below) permits a single replay.
+`openai_responses` body until the first nonempty text/refusal delta or client
+call (including the opening tool item). Reasoning alone stays private. At that
+boundary the gateway forwards the prefix and streams the rest of the same
+attempt immediately. No subsequent failure can replay it. OpenCode holds the
+whole attempt through settlement to avoid duplicating tool execution on retry.
+Only a fully private body with an exact overload or transport failure (below)
+permits a single replay.
 The overload requires all of:
 
 - an HTTP 200 stream with recognized model output;
@@ -23,8 +28,7 @@ The overload requires all of:
 
 This is protocol-based, including OpenAI-compatible custom Sources; it is not a
 vendor-label or Desktop switch. Other errors and protocols keep their original
-outcomes. Successful Responses bodies are also delayed: the error cannot be
-known before reading the terminal. No non-streaming request changes.
+outcomes. OpenCode also waits for the terminal on success. No non-streaming request changes.
 
 The failed body is discarded, and normal configured routing/recovery chooses
 the next attempt. A ready backup proceeds immediately; a sole cooling Source
@@ -32,7 +36,7 @@ waits for its normal eligibility. This remains one pending inference request:
 the original 120-second admission window and half-open ownership never reset.
 An already admitted inference may finish beyond that window.
 
-Only one **post-output replay** is allowed per gateway request. The next
+Only one **private stream replay** is allowed per gateway request. The next
 resolved stream is forwarded normally, including its partial output if it
 fails; it is not buffered/replayed again. Ordinary pre-output retries retain
 their existing budget, so total upstream attempts need not be limited to two.
@@ -87,9 +91,8 @@ this line. Both kinds of replay share the same one-attempt allowance.
 
 ## Known by design
 
-- Initial Responses output, reasoning, and client-executed tool calls are not
-  visible until the first stream ends. This first-byte latency is the cost of
-  preventing duplicate downstream effects; other protocols still stream live.
+- OpenCode alone waits for the initial stream to end before seeing text or
+  client calls. A discarded attempt cannot expose a tool to that caller.
 - Provider-side hosted tools may already have run, and the provider may bill
   both attempts. This does not provide exactly-once upstream execution.
 - Each spool uses at most 128 MiB of temporary storage. A full/unreadable
@@ -106,13 +109,13 @@ and the gateway; all credentials and state are synthetic and test-owned.
 - `MH-RETRY-OVERLOAD-001`: exact root/nested error matrix, custom and OpenAI
   Sources, retry success/failure, lossless nonmatches, distinct usage and
   provenance, real Vibey fallback origin and pin handback, other protocols.
-- `MH-RETRY-OVERLOAD-002`: withholding output, disk rollover, disconnect during
+- `MH-RETRY-OVERLOAD-002`: OpenCode withholding output, disk rollover, disconnect during
   buffering/recovery wait, local spool write/read failures, and the size cap.
 - `MH-RETRY-OVERLOAD-003`: earlier pre-output refusal and streamed overload share
   one recovery clock and failure streak; expired admission exposes no discarded
   bytes and an overload cannot announce recovery merely by producing hidden text.
 
-The positive regression was run before the fix and failed because the original
-partial text/tool calls and overload were returned instead of the retry body.
+`MH-RETRY-HTTP2-001` also gates the upstream on downstream delivery of text
+or a tool start and checks that a subsequent error never repeats the request.
 Adjacent recovery, inference-wait, L3, and Vibey consumer tests are also run.
 Exact-head Codex review and CI remain delivery gates.

@@ -5282,31 +5282,56 @@ esac
             let temporary = tempfile::tempdir().expect("temporary directory");
             let state_dir = temporary.path().join("state");
             let policy = temporary.path().join("policy.yaml");
+            let ready = temporary.path().join("ready");
             std::fs::write(&policy, "version: 1\n").expect("policy");
-            let driver = write_permission_child(
-                temporary.path(),
-                &state_dir,
-                &policy,
-                "while IFS= read -r ignored; do :; done; exit 0",
-            );
+            let behavior = if cancel {
+                format!(
+                    ": > {}; while IFS= read -r ignored; do :; done; exit 0",
+                    shell_quote(&ready)
+                )
+            } else {
+                "while IFS= read -r ignored; do :; done; exit 0".to_owned()
+            };
+            let driver = write_permission_child(temporary.path(), &state_dir, &policy, &behavior);
             let (cancel_sender, mut cancelled) = oneshot::channel();
-            if cancel {
-                tokio::spawn(async move {
-                    sleep(Duration::from_millis(25)).await;
-                    let _ = cancel_sender.send(());
-                });
-            }
+            let mut cancel_sender = Some(cancel_sender);
+            let cancel_task = if cancel {
+                let ready = ready.clone();
+                let sender = cancel_sender.take().expect("cancel sender");
+                Some(tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    while !ready.exists() && tokio::time::Instant::now() < deadline {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                    if ready.exists() {
+                        let _ = sender.send(());
+                    }
+                }))
+            } else {
+                None
+            };
 
             let result = run_permission_child_with_stop_timeout(
                 &driver,
                 &state_dir,
                 &policy,
                 "bot.avibe.desktop.test",
-                Duration::from_millis(50),
+                if cancel {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(50)
+                },
                 Duration::from_millis(50),
                 &mut cancelled,
             )
             .await;
+            if let Some(task) = cancel_task {
+                let _ = task.await;
+                assert!(
+                    ready.exists(),
+                    "permission child did not reach request handler before cancellation"
+                );
+            }
             assert_eq!(
                 result.outcome,
                 if cancel {

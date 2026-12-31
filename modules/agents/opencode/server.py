@@ -18,7 +18,7 @@ import time
 import urllib.error  # noqa: F401 - kept for tests patching server.urllib
 import urllib.request  # noqa: F401 - kept for tests patching server.urllib
 from asyncio.subprocess import Process
-from typing import Any, Callable, Dict, Iterable, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, Literal, Mapping, Optional
 
 import aiohttp  # noqa: F401 - kept for tests patching server.aiohttp
 import psutil
@@ -88,6 +88,7 @@ __all__ = [
     "other_runtimes_live_records",
     "own_generation",
     "project_opencode_model_hub_models",
+    "recorded_server_status",
     "recorded_servers",
     "start_generation",
     "stop_generation",
@@ -141,7 +142,7 @@ class StopOutcome(str, Enum):
     STOPPED = "stopped"
     # Work or a lease still binds it; it stops once that drains.
     DRAINING = "draining"
-    # Its stop ran and the process survived; its record stays for a retry.
+    # The process survived or could not be verified; keep its record for a retry.
     FAILED = "failed"
 
 
@@ -896,7 +897,19 @@ def _disown_ended_start(generation: OpenCodeGeneration) -> None:
     _remove_quietly(generation.record_path)
 
 
+def _record_stopped(path: Path, active_runs: Iterable[str]) -> None:
+    # Only a generation with outstanding work needs a receipt. Keep it outside
+    # the .json process inventory so a later startup cannot adopt it as a live server.
+    if path.parent != generation_records_dir() or not active_runs:
+        return
+    try:
+        write_atomic(path.with_suffix(".stopped"), json.dumps({"generation_id": path.stem, "stopped": True}))
+    except OSError:
+        logger.warning("Could not persist OpenCode stop evidence for %s", path.stem, exc_info=True)
+
+
 def _remove_stopped_generation_files(generation: OpenCodeGeneration) -> None:
+    _record_stopped(generation.record_path, generation.active_run_sessions)
     _remove_quietly(generation.record_path)
     _cleanup_generation_artifacts(generation.generation_id)
     if generation._supersedes is not None:
@@ -912,6 +925,7 @@ async def stop_generation(generation: OpenCodeGeneration) -> None:
 
     await generation.close_http_session()
     process = generation._process
+    confirmed = False
     if generation.process_alive():
         logger.info("Stopping OpenCode generation %s pid=%s", generation.generation_id, generation.pid)
         stopped = await asyncio.to_thread(terminate_pid_tree_sync, generation.pid)
@@ -920,10 +934,16 @@ async def stop_generation(generation: OpenCodeGeneration) -> None:
                 await asyncio.wait_for(process.wait(), timeout=5)
             except asyncio.TimeoutError:
                 pass
-        if not stopped and generation.process_alive():
-            raise RuntimeError(
-                f"OpenCode generation {generation.generation_id} pid={generation.pid} did not exit"
-            )
+        confirmed = stopped
+    # A child handle is authoritative. For an adopted generation, a failed
+    # identity read is not an exit, even after an unsuccessful stop attempt.
+    if not confirmed:
+        if process is not None:
+            confirmed = process.returncode is not None
+        else:
+            confirmed = await asyncio.to_thread(generation.process_identity().names_live_process) is False
+    if not confirmed:
+        raise RuntimeError(f"OpenCode generation {generation.generation_id} pid={generation.pid} did not exit")
     get_lock = getattr(generation, "_get_lock", None)
     if callable(get_lock):
         async with get_lock():
@@ -1054,35 +1074,81 @@ class _ProcessIdentity:
             if self.port is not None:
                 return _is_opencode_serve_cmd(command, self.port)
             return "opencode" in command and "serve" in command
-        return self.port is not None and _pid_listens_on(self.pid, self.port)
+        if self.port is not None and _pid_listens_on(self.pid, self.port):
+            return True
+        return None
+
+
+_RecordState = Literal["live", "gone", "foreign", "unknown"]
+
+
+def _record_process_state(info: Mapping[str, Any], *, require_port: bool = True) -> _RecordState:
+    """Only positive evidence can license a signal or discarding the record.
+
+    We write before readiness. A process whose command isn't readable yet
+    may not have bound its port either. Neither observation proves an exit.
+    """
+    pid = _record_pid(info)
+    if pid is None:
+        return "unknown"
+    identity = _ProcessIdentity.from_record(info, pid)
+    alive = identity.names_live_process()
+    if alive is False:
+        return "gone"
+    if alive is None:
+        return "unknown"
+    other_home = pid_belongs_to_another_home(pid)
+    if other_home is None:
+        return "unknown"
+    if other_home:
+        return "foreign"
+    port = identity.port
+    if require_port and port is None:
+        return "unknown"
+    command = _get_pid_command(pid)
+    if command:
+        if port is not None:
+            matches = _is_opencode_serve_cmd(command, port)
+        else:
+            matches = "opencode" in command and "serve" in command
+        # A matching birth but unexpected argv isn't proof of a different pid.
+        return "live" if matches else "unknown"
+    if port is not None and _pid_listens_on(pid, port):
+        return "live"
+    return "unknown"
 
 
 def _record_proves_process(info: Mapping[str, Any], *, require_port: bool = True) -> bool:
-    """Whether a record still names the exact ``opencode serve`` it started.
+    return _record_process_state(info, require_port=require_port) == "live"
 
-    Stopping a server needs no port, so it accepts the bare legacy shape that
-    ``vibe stop`` always accepted; adopting one does.
-    """
 
+def recorded_generation_process_state(generation_id: str) -> str:
+    """Return the durable process proof for one exact generation record."""
+
+    path = generation_records_dir() / f"{generation_id}.json"
+    if path.name != f"{generation_id}.json":
+        return "unknown"
+    try:
+        path.stat()
+    except FileNotFoundError:
+        receipt = _read_json_object(path.with_suffix(".stopped"))
+        if receipt and receipt.get("generation_id") == generation_id and receipt.get("stopped") is True:
+            return "gone"
+        return "absent"
+    info = _read_json_object(path)
+    if info is None:
+        return "unknown"
+    if str(info.get("generation_id") or "") != generation_id:
+        return "unknown"
     pid = _record_pid(info)
-    port = _record_port(info)
-    if pid is None or not _pid_exists(pid):
-        return False
-    has_port = port is not None
-    if require_port and not has_port:
-        return False
-    # A command line alone can belong to a reused pid.
-    if _ProcessIdentity.from_record(info, pid).names_live_process() is not True:
-        return False
-    # A copied record can prove this exact process without making it ours.
-    if pid_belongs_to_another_home(pid):
-        return False
-    command = _get_pid_command(pid)
-    if command:
-        if has_port:
-            return _is_opencode_serve_cmd(command, port)
-        return "opencode" in command and "serve" in command
-    return has_port and _pid_listens_on(pid, port)
+    if pid is None:
+        return "unknown"
+    alive = _ProcessIdentity.from_record(info, pid).names_live_process()
+    if alive is True:
+        return "live"
+    if alive is False:
+        return "gone"
+    return "unknown"
 
 
 def _string_tuple(value: object) -> tuple[str, ...]:
@@ -1220,6 +1286,53 @@ def other_runtimes_live_records() -> list[Dict[str, Any]]:
     ]
 
 
+def offline_v2_inbox_clear(session_id: str, directory: str) -> bool:
+    """Only a proven exit with no possible replacement can use offline evidence."""
+    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+
+    def offline():
+        if legacy_pid_file().exists():
+            return False
+        return all(
+            recorded_generation_process_state(path.stem) == "gone"
+            for path in generation_records_dir().glob("*.json")
+            if not path.name.endswith(".overlay.json")
+        )
+
+    return (offline() and OpenCodeNativeSessionProvider().offline_v2_inbox_clear(session_id, directory)
+            and offline())
+
+
+def recorded_observation_target(generation_id: str | None) -> OpenCodeGeneration | None:
+    """Open a temporary client without adopting, stopping or rewriting any process.
+
+    For a proven dead V2 owner the shared inbox can be read from an existing
+    compatible server. If there is no unique candidate, wait for normal adoption.
+    """
+    candidates = []
+    for path, info in _recorded_processes():
+        if path.parent != generation_records_dir() or path.suffix != ".json":
+            continue
+        if generation_id is not None and path.stem != generation_id:
+            continue
+        if generation_id is None and info.get("protocol") != PROTOCOL_V2:
+            continue
+        if _record_proves_process(info):
+            candidates.append((path, info))
+    if len(candidates) != 1:
+        return None
+    path, info = candidates[0]
+    # A matching command proves the process, not who serves the port now.
+    # Check the listener before constructing a client with generation credentials.
+    pid, port = _record_pid(info), _record_port(info)
+    if pid is None or port is None or not _pid_listens_on(pid, port):
+        return None
+    return _generation_from_record(
+        info, generation_id=path.stem, spec_digest=str(info.get("spec_digest") or ""),
+        request_timeout_seconds=15,
+    )
+
+
 def _every_recorded_process() -> list[tuple[Path, Dict[str, Any]]]:
     found: list[tuple[Path, Dict[str, Any]]] = []
     records_dir = generation_records_dir()
@@ -1253,7 +1366,8 @@ async def _serves_after_restart(generation: OpenCodeGeneration) -> bool:
 async def adopt_recorded_generations(*, request_timeout_seconds: int = 60) -> list[OpenCodeGeneration]:
     """Adopt every recorded generation still serving after a controller restart.
 
-    A record whose process is gone or unproven is removed without signalling.
+    A proven exit or a foreign process clears the record. An inconclusive
+    read leaves it available for a later attempt without signalling.
     A proven process that no longer serves is stopped. A legacy single-server
     record becomes a generation whose spec never matches a new turn's.
     """
@@ -1267,8 +1381,9 @@ async def adopt_recorded_generations(*, request_timeout_seconds: int = 60) -> li
             # A legacy file a runtime here already converted goes once the
             # converted record is written.
             continue
-        if not await asyncio.to_thread(_record_proves_process, info):
-            await asyncio.to_thread(forget_record, path)
+        state = await asyncio.to_thread(_record_process_state, info)
+        if state != "live":
+            await asyncio.to_thread(_forget_if_obsolete, path, info, state)
             continue
         if is_legacy and await asyncio.to_thread(_names_one_of, int(info["pid"]), adopted_processes):
             # This pass adopted it from its converted record; a crash or a
@@ -1353,16 +1468,35 @@ def forget_record(path: Path) -> None:
         _cleanup_generation_artifacts(path.name.removesuffix(".json"))
 
 
+def _forget_if_obsolete(path: Path, info: Mapping[str, Any], state: _RecordState) -> None:
+    if state == "gone":
+        _record_stopped(path, info.get("active_run_sessions") or ())
+    elif state != "foreign":
+        return
+    forget_record(path)
+
+
 def forget_dead_records(runtime_ids: Optional[frozenset[str]] = None) -> None:
-    """Forget every record of this caller no live process backs, with its overlay."""
+    """Forget only records this caller can prove obsolete."""
 
     for path, info in _recorded_processes(runtime_ids):
-        if not _record_proves_process(info, require_port=False):
-            forget_record(path)
+        _forget_if_obsolete(path, info, _record_process_state(info, require_port=False))
+
+
+def recorded_server_status() -> str:
+    """One proven server is enough; reporting stopped requires ruling out all of them."""
+    status = "stopped"
+    for _, info in _recorded_processes():
+        state = _record_process_state(info, require_port=False)
+        if state == "live":
+            return "running"
+        if state == "unknown":
+            status = "unknown"
+    return status
 
 
 def recorded_servers(runtime_ids: Optional[frozenset[str]] = None) -> list[tuple[int, Path, Dict[str, Any]]]:
-    """This caller's live, proven OpenCode servers, for status and ``vibe stop``."""
+    """This caller's live, proven OpenCode servers, excluding uncertain identities."""
 
     return [
         (int(info["pid"]), path, info)
@@ -1379,9 +1513,22 @@ def stop_recorded_server_sync(path: Path, info: Mapping[str, Any]) -> StopOutcom
     adoption retries it.
     """
 
-    if _record_proves_process(info, require_port=False) and not terminate_pid_tree_sync(int(info["pid"])):
+    return _try_stop_recorded_server(path, info) or StopOutcome.STOPPED
+
+
+def _try_stop_recorded_server(path: Path, info: Mapping[str, Any]) -> StopOutcome | None:
+    """None means there was no server of ours to stop, not a successful signal."""
+    state = _record_process_state(info, require_port=False)
+    if state == "unknown":
+        logger.warning("Keeping OpenCode record %s: could not verify its process", path.name)
+        return StopOutcome.FAILED
+    if state != "live":
+        _forget_if_obsolete(path, info, state)
+        return None
+    if not terminate_pid_tree_sync(int(info["pid"])):
         logger.warning("Recorded OpenCode server pid=%s survived its stop", info["pid"])
         return StopOutcome.FAILED
+    _record_stopped(path, info.get("active_run_sessions") or ())
     forget_record(path)
     return StopOutcome.STOPPED
 
@@ -1395,16 +1542,17 @@ def stop_recorded_servers_sync(runtime_ids: frozenset[str] = frozenset()) -> lis
     of another desktop Runtime is left alone. OpenCode starts each tool
     command in its own session, so each stop takes the whole process tree.
 
-    The result holds one outcome per stop it ran; ``StopOutcome.FAILED`` means
-    a process survived, its record stays, and the caller should retry.
+    ``StopOutcome.FAILED`` means the process survived or could not be proven;
+    in either case its record stays for a retry.
     """
 
-    forget_dead_records(runtime_ids)
     outcomes: list[StopOutcome] = []
-    for _pid, path, info in recorded_servers(runtime_ids):
+    for path, info in _recorded_processes(runtime_ids):
         if _owned_here(info):
             continue
-        outcomes.append(stop_recorded_server_sync(path, info))
+        outcome = _try_stop_recorded_server(path, info)
+        if outcome is not None:
+            outcomes.append(outcome)
     return outcomes
 
 
@@ -1428,6 +1576,7 @@ def stop_owned_generations_sync() -> None:
             stop_recorded_server_sync(path, info)
         elif not running or terminate_pid_tree_sync(_CHILDREN_HERE[generation_id].pid):
             # This controller's own child, stopped or already exited.
+            _record_stopped(path, info.get("active_run_sessions") or ())
             forget_record(path)
             _disown(generation_id)
         else:

@@ -1,6 +1,7 @@
 import type { AskTurnOffState } from '@/lib/useAskTurnOff';
 import type { TranslationKey } from '@/i18n/types';
 import type {
+  InboxFirstLetter,
   InboxSession,
   InstanceCapabilities,
   KeepItem,
@@ -15,6 +16,7 @@ import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
 import type { ServiceReadiness } from '@/lib/useServiceReadiness';
 import type { Bot, BotAvatar, BotLimit, MainBotUnavailableCode } from '@/lib/bots';
+import type { InboxFilter } from '@/lib/inboxFilterMemory';
 import type { NotificationPreferences } from '@/lib/notificationPreferences';
 import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
@@ -73,9 +75,8 @@ export interface WorkbenchFixtures {
   instanceRole?: InstanceRole | null;
   /** The principal the viewer's own Chat rows are written as (`local`, `remote:<sub>`). */
   readerPrincipal?: string;
-  /** `/api/session` says the one list of topics is on (`topic_list`); off when omitted.
-   *  Pass `true` for the switch with empty groups on `fixtures.projects`, or a `TopicListFixture`
-   *  to populate `TopicListContext` and `TopicUnreadContext` in `DesignShell`. */
+  /** Optional `TopicListFixture` to populate `TopicListContext` and `TopicUnreadContext`
+   *  in `DesignShell` (pass `true` for empty groups on `fixtures.projects`). */
   topicList?: boolean | TopicListFixture;
   /** `/api/session` says letters between friends are on (`letters`); off when omitted. */
   letters?: boolean;
@@ -96,8 +97,6 @@ export interface WorkbenchFixtures {
   projectsLoading?: boolean;
   /** Sessions under each project id (keyed by projectId). */
   sessionsByProject?: Record<string, WorkbenchSession[]>;
-  /** Standalone active sessions for the legacy "Not in a Project" group. */
-  unscopedSessions?: WorkbenchSession[];
   expandedProjects?: string[];
   /** Expanded projects whose first page of Sessions is still being read. */
   sessionsLoading?: string[];
@@ -106,6 +105,8 @@ export interface WorkbenchFixtures {
   /** Projects whose next page of Sessions is being read (Load more pressed). */
   sessionsLoadingMore?: string[];
   inboxSessions?: InboxSession[];
+  /** Stranger first letters standing in the Inbox (owner only). */
+  firstLetters?: InboxFirstLetter[];
   /** The Inbox's first page has not arrived yet. */
   inboxLoading?: boolean;
   /** The Inbox's first read failed and nothing is cached. */
@@ -160,6 +161,8 @@ export interface WorkbenchFixtures {
   /** What the phone app's `direct.status()` answers (with the `direct` capability): the status, and
    *  what the shell adds for diagnosis (`path`, `connections`). */
   nativeDirectStatus?: Record<string, unknown>;
+  /** The Inbox tab the frame's visit was left on; a visit otherwise opens on Unread. */
+  inboxTab?: InboxFilter;
   /** Web Storage entries the frame starts with (a remembered preference, such as a collapsed section). */
   storage?: Record<string, string>;
   /** API responses by path plus query (`/api/inbox?session=ses_pm&limit=1`) or by path, for anything else a frame fetches.
@@ -352,6 +355,7 @@ export const bot = (handle: string, displayName: string, role: string, avatar: B
   session_id: `ses_${handle}`,
   builtin: handle === 'main',
   hide_details: true,
+  voice: 'longanlingxin_v3.1',
 });
 
 /** The main Bot as a new install has it: the mascot, and the localized default name. */

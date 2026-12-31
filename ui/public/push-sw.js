@@ -69,7 +69,7 @@ async function refreshAppBadge() {
       requestForegroundBadgeRefresh(clients);
       return;
     }
-    const response = await fetch('/api/inbox?platform=avibe&limit=1', {
+    const response = await fetch('/api/inbox?platform=avibe&limit=1&counts_only=1', {
       credentials: 'same-origin',
       cache: 'no-store',
       headers: { 'X-Avibe-Background-Push': '1' },

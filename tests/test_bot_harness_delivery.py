@@ -70,7 +70,7 @@ async def test_the_words_of_an_old_command_arrive_and_say_that_it_is_old(home, c
     said = capsys.readouterr()
     payload = json.loads(said.out)
     now = " ".join(["vibe send", address, *(["--when next"] if "--queue" in flags else []), *(["--no-reply"] if "--no-reply" in flags else [])])
-    assert code == 0 and said.err == f"Old command, gone from 3.2.17. This is now `{now}`, with the text on standard input.\n"
+    assert code == 0 and said.err == f"Old command, gone from 3.3.2. This is now `{now}`, with the text on standard input.\n"
     run = store.get_run(payload["run"]["id"])  # What scripts read from the answer is still there.
     assert run["prompt"] == "It burns" and payload["run"]["number"] == run["metadata"]["message_number"] and payload["ok"] is True
     assert payload["run"]["session_id"] == run["session_id"] == "ses_receiver"
@@ -92,7 +92,7 @@ async def test_the_words_of_an_old_command_arrive_and_say_that_it_is_old(home, c
             else f"message {payload['run']['number']} from the CLI. It has no address, so it cannot be answered."
         )
         owed = f", {words}" if sender or "--no-reply" in flags else ""  # A script has no address to write back to.
-        assert line == f"[Harness: {origin}, sent with an old command, gone from 3.2.17: vibe send {address}{owed}]"
+        assert line == f"[Harness: {origin}, sent with an old command, gone from 3.3.2: vibe send {address}{owed}]"
     store.sqlite_backend.close()
 
 
@@ -102,15 +102,12 @@ async def test_the_words_of_an_old_command_arrive_and_say_that_it_is_old(home, c
 async def test_a_partner_that_speaks_with_a_command_is_told_when_its_final_message_is_read(home, capsys, monkeypatch, sender, no_reply):
     """A script has no address, so its Turn keeps the old way. The partner remembers the new one: on the test machine it wrote to
     the user with the command, the words came back to itself, and he saw nothing of them (2026-12-28)."""
-    from storage import topic_list_setting
 
     controller = _controller_with(SteerOutcome.ACCEPTED)
     del controller.session_turns._start_persisted_turn  # Only the program itself is a stand-in here.
     controller.session_turns._run = AsyncMock()
     store = TaskExecutionStore()
     engine = store.sqlite_backend.engine
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
     if sender:
         monkeypatch.setenv("AVIBE_SESSION_ID", f"ses_{sender}")
     with patch("vibe.cli._task_request_store", return_value=store):

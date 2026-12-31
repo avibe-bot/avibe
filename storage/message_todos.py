@@ -82,6 +82,11 @@ def put(conn, room, message_id, n, *, by, line=None, hurry=None, ends_topic=Fals
 
 
 def strike(conn, message_id, n, *, by, why=None) -> bool:
+    from storage import matters, message_reactions
+
+    if not n and by == message_reactions.AGENT:
+        with matters.aside(conn, message_id):
+            matters.let_go(conn, message_id)
     return bool(conn.execute(message_todos.update().where(_key(message_id, n), message_todos.c.struck_at.is_(None))
                 .values(struck_at=_now().isoformat(), struck_by=by, why=why)).rowcount)
 
@@ -115,7 +120,7 @@ def _rooms(conn, ids, context, *, todo):
             continue
         if not manager and not access.get_effective_session_role(conn, context, sid, bot_conversation=True):
             continue
-        result[sid] = dict(session_id=sid, partner=rooms.address_of(person) if person else None, topic=title if topic else None,
+        result[sid] = dict(session_id=sid, partner=rooms.address_of(person, conn=conn) if person else None, topic=title if topic else None,
                            title=title, ended=status == 'archived', archived=meta.get('archived') or {})
     return result
 
@@ -190,7 +195,7 @@ def _rows(conn, marks, context=None):
     targets = {(r.session_id, r.message_id) for r in marks}
     if not targets:
         return
-    sources = quotes._sources(conn, targets)
+    sources = quotes._sources(conn, targets, gone=True)
     decisions = {r.message_id: r.struck_by for r in marks if r.ends_topic and not r.n and r.struck_by != 'moved'}
     chats = _rooms(conn, {sid for sid, _ in targets}, context, todo=True)
     for r in marks:
@@ -280,7 +285,7 @@ def keeps(conn, context) -> dict:
         chats = _rooms(conn, {r.session_id for r in batch}, context, todo=False)
         for r in batch:
             chat = chats.get(r.session_id)
-            if not chat or not (source := quotes.source(conn, r.session_id, r.message_id)):
+            if not chat or not (source := quotes.source(conn, r.session_id, r.message_id, gone=True)):
                 continue
             if json.loads(source['content_json'] or '{}').get('withdrawn'):
                 continue
@@ -306,13 +311,15 @@ def _keep_time(at) -> str:
 
 
 def change(conn, context, room, mid, data, *, todo, tell=None):
-    """``tell``: says to the partner what a person has done here, given what it was before (``core.todos.changed``)."""
+    """``tell``: says to the partner what a person has done here, given what it was before (``core.todos.changed``).
+    What was taken out of the chat since can lose its mark, and gets no new one."""
     from core.reactions import target
 
     sessions.reserve_write_lock(conn)
     chat = _rooms(conn, [room], context, todo=todo).get(room)
-    if not chat or not (source := target(conn, room, mid)):
+    if not chat or not (source := target(conn, room, mid, gone=True)):
         raise LookupError
+    there = bool(target(conn, room, mid))
     if todo and chat['ended']:
         raise ValueError('topic_ended')
     if not isinstance(data, dict):
@@ -324,6 +331,8 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
         if type(data.get('kept')) is not bool:
             raise ValueError('invalid_request')
         if data['kept']:
+            if not there and 'at' not in data:  # Undo names the time it was kept at.
+                raise LookupError
             from sqlalchemy.dialects.sqlite import insert
 
             stmt = insert(message_keeps).values(person=who, message_id=mid, place=place,
@@ -351,6 +360,8 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
         if n is None:
             if not data.get('waits'):
                 return {'todo': None, 'changed': False}, False
+            if not there:
+                raise LookupError
             n = rows[-1].n+1 if rows else 1
     before = of(conn, mid, n)
     if 'hurry' in data:

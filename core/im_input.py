@@ -24,7 +24,7 @@ from storage.settings_service import fill_dm_display_name, make_scope_id
 _NATIVE_ID = re.compile(r"[a-zA-Z0-9_.@+~-]{1,256}")
 
 
-def _sender_role(conn: Connection, platform: str, sender: str) -> str:
+def sender_role(conn: Connection, platform: str, sender: str) -> str:
     row = conn.execute(
         select(scope_settings.c.enabled, scope_settings.c.role)
         .where(scope_settings.c.scope_id == make_scope_id(platform, "user", sender))
@@ -89,7 +89,7 @@ def im_origin(
         "message_id": message_id,
         "sender_id": sender,
         "sender_name": sender_name,
-        "role": _sender_role(conn, address.platform, sender),
+        "role": sender_role(conn, address.platform, sender),
         "is_reply": _is_reply(context, address.platform),
         "body_chars": len(text),
     }

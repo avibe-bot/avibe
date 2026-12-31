@@ -1,16 +1,17 @@
-// 通讯录 (Contacts) page view (props only): this Avibe's partners, and under their own heading the friends
-// outside it and pending requests (when `letters` is on), on the left, selected card/requests on the right on desktop; on a
-// phone the detail replaces the list one level down.
+// 通讯录 (Contacts) page view (props only): this Avibe's partners, and under their own headings those on his other Avibes and his
+// contacts outside (when `letters` is on), on the left, the selected card on the right on desktop; on a phone the detail replaces the
+// list one level down.
 // ui/design: abilities/contacts/book
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, BookUser, Mail, UserPlus } from 'lucide-react';
-import clsx from 'clsx';
+import { Ban, BookUser, Mail } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import { WorkbenchPageHeader } from '@/components/workbench/WorkbenchPageHeader';
+import { WorkbenchSplitShell } from '@/components/workbench/WorkbenchSplitShell';
 
+import { ContactAvatar } from './ContactAvatar';
 import type { PartnerListRowModel, WaitsRowModel } from './contactsModel';
 import {
   ContactsGroup,
@@ -19,7 +20,6 @@ import {
   ContactsValueRow,
 } from './contactsPrimitives';
 import {
-  monogramInitial,
   type BlockedListRowModel,
   type FriendListRowModel,
   type OwnListRowModel,
@@ -34,23 +34,21 @@ export interface ContactsPageViewProps {
   headerState?: string;
   /** Optional right-aligned header action (「添加」 when `letters` is enabled). */
   headerActions?: ReactNode;
-  /** Top 「好友申请 · N」 row when waiting friend requests or proposals exist. */
-  requestsRow?: {
-    count: number;
-    selected?: boolean;
-    onOpen: () => void;
-  } | null;
   /** Partners of this Avibe in the Workbench's order. */
   partners: readonly PartnerListRowModel[];
   /** 「我的实例」: the partners on his other Avibes, newest dealings first, between this Avibe's and the friends.
    *  Empty: the section is not drawn. */
   ownPartners?: readonly OwnListRowModel[];
+  /** Avibes in his account that wait for 「是我的 / 不是我的」: the first rows of 「我的实例」. */
+  ownQuestions?: ReactNode;
   onSelectOwn?: (row: OwnListRowModel) => void;
-  /** Outside friends and pending outgoing requests, a kind of their own under 「我的好友」, when `letters` is on. */
+  /** Whom he has added, a kind of their own under 「联系人」, when `letters` is on. */
   outsideFriends?: readonly FriendListRowModel[];
+  /** Whom his partners propose: the first rows of 「联系人」. */
+  proposals?: ReactNode;
   /** Blocked request entries shown in a separate grey section 「已拉黑」 when non-empty. */
   blocked?: readonly BlockedListRowModel[];
-  /** How one gets a first friend, when `letters` is on and there is none yet: under the last list that is drawn
+  /** How one gets a first contact, when `letters` is on and there is none yet: under the last list that is drawn
    *  (then this Avibe's partners). */
   inviteHint?: string | null;
   /** Quiet status line when outside friends could not be read (`letters` on). */
@@ -61,8 +59,7 @@ export interface ContactsPageViewProps {
   listError?: string | null;
   /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
   waitsRow: WaitsRowModel | null;
-  /** 「邮件」, the one door to every letter, on top of the page before the people (under 好友申请 when there is
-   *  one). Given, the two rows at the bottom are not drawn.
+  /** 「邮件」, the one door to every letter, on top of the page before the people. Given, the two rows at the bottom are not drawn.
    *  It shows no number: a count beside 「邮件」 would read as new letters, and nothing here knows what is new. */
   mailRow?: ContactsPageViewProps['quietRow'];
   /** Bottom 「陌生人的来信」 row, where this Avibe takes strangers' letters. */
@@ -76,11 +73,11 @@ export interface ContactsPageViewProps {
   } | null;
   /** Partner handle highlighted on desktop (the partner open in the right column). */
   selectedHandle: string | null;
-  /** Outside friend, sent request, or blocked key (`friend:<id>`, `sent:<id>`, `blocked:<id>`) highlighted on desktop. */
+  /** Contact or blocked key (`friend:<id>`, `blocked:<id>`) highlighted on desktop. */
   selectedOutsideKey?: string | null;
   /** On a phone, the detail replaces the list; on desktop, list and detail sit side by side. */
   detailOpen: boolean;
-  /** Selected partner/friend/sent/blocked card or requests panel. */
+  /** The card of whoever is selected. */
   detail?: ReactNode;
   onSelectPartner?: (handle: string) => void;
   onSelectOutsideFriend?: (row: FriendListRowModel) => void;
@@ -88,17 +85,22 @@ export interface ContactsPageViewProps {
   onNavigate?: (href: string) => void;
   /** Reports whether a pointer or touch is currently on the partners list so its order holds still. */
   onPartnersPointerHoldChange?: (held: boolean) => void;
+  /** Split-scroll coordination props supplied by the routed page container. */
+  isDesktop?: boolean;
+  historyKey?: string;
+  detailKey?: string | null;
 }
 
 export function ContactsPageView({
   topStrip,
   headerState,
   headerActions,
-  requestsRow = null,
   partners,
   ownPartners = [],
+  ownQuestions = null,
   onSelectOwn,
   outsideFriends = [],
+  proposals = null,
   blocked = [],
   inviteHint = null,
   friendsLoadError = null,
@@ -117,6 +119,9 @@ export function ContactsPageView({
   onSelectBlocked,
   onNavigate,
   onPartnersPointerHoldChange,
+  isDesktop,
+  historyKey,
+  detailKey = null,
 }: ContactsPageViewProps) {
   const { t } = useTranslation();
   const mouseInsideRef = useRef(false);
@@ -157,8 +162,8 @@ export function ContactsPageView({
     };
   }, []);
 
-  const hasOutside = outsideFriends.length > 0;
-  const hasOwn = ownPartners.length > 0;
+  const hasOutside = outsideFriends.length > 0 || Boolean(proposals);
+  const hasOwn = ownPartners.length > 0 || Boolean(ownQuestions);
   // This Avibe's own list is never empty once it was read (the main partner is always there). So with no
   // partner in hand the section still answers for itself: it is being read, or could not be read. It is not
   // "nobody", and what stands below must not look like the whole page.
@@ -166,7 +171,7 @@ export function ContactsPageView({
   const drawHere = partners.length > 0 || partnersUnread || !(hasOutside || hasOwn);
   // A heading where more than one kind is drawn.
   const twoKinds = [partners.length > 0 || partnersUnread, hasOwn, hasOutside].filter(Boolean).length > 1;
-  /** What could not be read of the friends, or how one gets a first friend: under the last list that is drawn. */
+  /** What could not be read of the contacts, or how one gets a first one: under the last list that is drawn. */
   const friendsNote = friendsLoadError ? (
     <p role="status" className="px-1 pt-1 text-xs leading-relaxed text-muted">
       {friendsLoadError}
@@ -175,55 +180,38 @@ export function ContactsPageView({
     <p className="px-1 pt-1 text-xs leading-relaxed text-muted">{inviteHint}</p>
   ) : null;
 
-  return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 py-2 md:max-w-5xl md:gap-6">
-      {topStrip && !detailOpen ? topStrip : null}
+  const header = (
+    <div
+      data-contacts-title=""
+      tabIndex={-1}
+      className="rounded outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <WorkbenchPageHeader
+        icon={<BookUser className="size-5" />}
+        title={t('contacts.title')}
+        subtitle={headerState}
+        accent="mint"
+        actions={headerActions}
+      />
+    </div>
+  );
 
-      {/* The title spans the page; the list and what is open beside it begin level under it (as on 智能). */}
-      <div
-        data-contacts-title=""
-        tabIndex={-1}
-        className={clsx('rounded outline-none focus-visible:ring-2 focus-visible:ring-ring', detailOpen && 'max-md:hidden')}
-      >
-        <WorkbenchPageHeader
-          icon={<BookUser className="size-5" />}
-          title={t('contacts.title')}
-          subtitle={headerState}
-          accent="mint"
-          actions={headerActions}
-        />
-      </div>
-
-      <div className="flex flex-col gap-5 md:grid md:grid-cols-2 md:items-start md:gap-10">
-        <div className={clsx('flex min-w-0 flex-col gap-5', detailOpen && 'max-md:hidden')}>
-
-          {/* The doors stand before the people, where one sees them on opening the page: 好友申请 when
-              somebody waits, then 邮件. */}
-          {(requestsRow && requestsRow.count > 0) || mailRow ? (
+  const list = (
+    <>
+          {/* The door to the letters stands before the people, where one sees it on opening the page. */}
+          {mailRow ? (
             <ContactsGroup>
-              {requestsRow && requestsRow.count > 0 ? (
-                <ContactsValueRow
-                  dataDoor="requests"
-                  icon={UserPlus}
-                  label={t('contacts.mailFriends.requestsRow')}
-                  value={String(requestsRow.count)}
-                  selected={requestsRow.selected}
-                  onClick={requestsRow.onOpen}
-                />
-              ) : null}
-              {mailRow ? (
-                <ContactsValueRow
-                  dataDoor="mail"
-                  icon={Mail}
-                  label={t('contacts.mail.title')}
-                  selected={mailRow.selected}
-                  onClick={mailRow.onOpen}
-                />
-              ) : null}
+              <ContactsValueRow
+                dataDoor="mail"
+                icon={Mail}
+                label={t('contacts.mail.title')}
+                selected={mailRow.selected}
+                onClick={mailRow.onOpen}
+              />
             </ContactsGroup>
           ) : null}
 
-          {/* The people, in two kinds: this Avibe's partners, then the friends outside it. A kind with nobody in
+          {/* The people, in kinds: this Avibe's partners, those on his others, then his contacts. A kind with nobody in
               it is not drawn, and where only one is left it has no heading: a list of one kind needs none. */}
           <div
             className="flex flex-col gap-5"
@@ -291,18 +279,12 @@ export function ContactsPageView({
               <section data-contacts-kind="own" className="flex flex-col gap-1.5">
                 {twoKinds ? <PageSectionTitle title={t('contacts.own.section')} /> : null}
                 <ContactsGroup>
+                  {ownQuestions}
                   {ownPartners.map((row) => (
                     <ContactsRow
                       key={row.key}
                       dataHandle={row.key}
-                      lead={
-                        <span
-                          aria-hidden="true"
-                          className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                        >
-                          {monogramInitial(row.title)}
-                        </span>
-                      }
+                      lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
                       title={row.title}
                       aside={row.avibe}
                       line={row.line}
@@ -320,20 +302,14 @@ export function ContactsPageView({
               <section data-contacts-kind="friends" className="flex flex-col gap-1.5">
                 {twoKinds ? <PageSectionTitle title={t('contacts.myFriends')} /> : null}
                 <ContactsGroup>
+                  {proposals}
                   {outsideFriends.map((row) => {
-                    const key = `${row.kind}:${row.id}`;
+                    const key = `friend:${row.id}`;
                     return (
                       <ContactsRow
                         key={key}
                         dataHandle={key}
-                        lead={
-                          <span
-                            aria-hidden="true"
-                            className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                          >
-                            {monogramInitial(row.title)}
-                          </span>
-                        }
+                        lead={<ContactAvatar name={row.title} address={row.address ?? row.title} size={40} />}
                         title={row.title}
                         aside={row.aside}
                         mono={row.mono}
@@ -417,14 +393,23 @@ export function ContactsPageView({
               ) : null}
             </ContactsGroup>
           ) : null}
-        </div>
+    </>
+  );
 
-        {detail ? (
-          <aside className={clsx('min-w-0', !detailOpen && 'max-md:hidden')}>
-            {detail}
-          </aside>
-        ) : null}
-      </div>
-    </div>
+  return (
+    <WorkbenchSplitShell
+      splitAt="md"
+      columns="equal"
+      maxWidth="5xl"
+      headerGap="1.25rem"
+      isSplit={isDesktop}
+      topStrip={topStrip}
+      header={header}
+      list={list}
+      detail={detail}
+      detailOpen={detailOpen}
+      historyKey={historyKey}
+      detailKey={detailKey ?? selectedHandle ?? selectedOutsideKey ?? null}
+    />
   );
 }

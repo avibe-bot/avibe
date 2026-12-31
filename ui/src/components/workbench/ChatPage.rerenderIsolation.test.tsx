@@ -46,7 +46,8 @@ const mocks = vi.hoisted(() => ({
     getSessionBootstrap: vi.fn(),
     getTurnState: vi.fn(),
     getWorkbenchPrefs: vi.fn(),
-    getWorkbenchProjectsBootstrap: vi.fn(),
+    readTopicList: vi.fn(),
+    readTopicPage: vi.fn(),
     listInbox: vi.fn(),
     listSessionMessages: vi.fn(),
     listSessionQueue: vi.fn(),
@@ -216,14 +217,6 @@ vi.mock('../../lib/projectExpansionSnapshot', () => ({
   readExpandedProjects: () => Promise.resolve([]),
   rememberExpandedProjects: () => Promise.resolve(),
 }));
-vi.mock('../../lib/projectSessionSnapshots', () => ({
-  cachedProjectSessions: () => null,
-  cachedSessionProjects: () => [],
-  forgetProjectSessions: () => {},
-  forgetProjectSessionsListing: () => {},
-  hydrateProjectSessionSnapshots: () => Promise.resolve(),
-  rememberProjectSessions: () => {},
-}));
 
 vi.mock('./Composer', () => ({
   Composer: () => null,
@@ -369,18 +362,36 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
     mocks.api.getSessionActivityGroup.mockResolvedValue({});
     mocks.api.getTurnState.mockResolvedValue(idleTurnState);
     mocks.api.getWorkbenchPrefs.mockResolvedValue({ background_work_banner_enabled: true });
-    mocks.api.getWorkbenchProjectsBootstrap.mockResolvedValue({
+    const topicRows = [
+      makeSession('ses_active'),
+      makeSession('ses_other'),
+      makeSession('ses_seeded', { title: 'Seeded from tree', agent_status: 'running' }),
+    ].map((row) => ({
+      ...row,
+      partner: null,
+      sentence: null,
+      sorted_at: row.last_active_at ?? row.created_at,
+      unread: 0,
+      capabilities: { can_chat: true, can_move: true, can_edit: true },
+    }));
+    mocks.api.readTopicList.mockResolvedValue({
       projects: [makeProject('proj-1')],
-      sessions: {
+      root: { rows: [], total: 0, next: null, unread: 0 },
+      open: {
         'proj-1': {
-          sessions: [
-            makeSession('ses_active'),
-            makeSession('ses_other'),
-            makeSession('ses_seeded', { title: 'Seeded from tree', agent_status: 'running' }),
-          ],
-          next_before_id: null,
+          rows: topicRows,
+          total: topicRows.length,
+          next: null,
+          unread: 0,
         },
       },
+      unread_projects: {},
+    });
+    mocks.api.readTopicPage.mockResolvedValue({
+      rows: topicRows,
+      total: topicRows.length,
+      next: null,
+      unread: 0,
     });
     mocks.api.listInbox.mockResolvedValue({
       sessions: [

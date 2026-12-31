@@ -416,7 +416,7 @@ export interface SidebarTopicsProps {
 
 /**
  * The 「话题」 section in the desktop sidebar (ui/design: topics/one-list/desktop-main).
- * Stands in place of 项目 only when `useTopicListEnabled()` is on.
+ * Desktop sidebar topic list grouped by root and Projects.
  */
 export function SidebarTopics({
   onOpenSearch,

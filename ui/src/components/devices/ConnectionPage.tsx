@@ -22,6 +22,7 @@ import {
 } from '@/lib/nativeDirectChoice';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
+import { reportRemoteAuthorizationState } from '@/lib/remoteAuth';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { measureNativeDirect, nativeDirectMeasureAvailable, type DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { deviceUsing, directCertificateDate } from '@/lib/remoteAccessDirect';
@@ -30,7 +31,7 @@ import { DevicesApiError, LostAnswer, devicesApi as api, type RenamePreview, typ
 import { clearClaimMarker, returnRefusal } from './claimFlow';
 import { ConnectionPageView, type ConnectionPageViewProps } from './ConnectionPageView';
 import { computeConnectionTimeDisplayKey, keepIfEqual, useStableOptimizeState } from './devicesPerf';
-import { CONNECTION_ADDRESS_PATH, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT } from './paths';
+import { CONNECTION_ADDRESS_PATH, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_PATH, HEALTH_RECONNECT_AFTER_SIGN_IN, NAME_WITH_ORIGINAL_ACCOUNT } from './paths';
 import { renameDevices } from './rules';
 import type {
   AddressState, ConnectionSetting, ConnectionState, Device, DirectPreference, RebindDialog, RebindRefusal, RebindState,
@@ -40,6 +41,7 @@ import type {
 import { deviceName } from './format';
 import type { UnbindReport } from './wire';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
+import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
 import { rebindRefusal, rebindUnavailable, renameRefusal, tunnelFromStatus } from './wire';
@@ -89,10 +91,11 @@ export function ConnectionPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const { remote, capabilities, letters } = useInstanceAuthorization();
+  const { remote, instanceKind, capabilities, letters } = useInstanceAuthorization();
   // Connection and direct switches are Member-managed; address, unbinding, rebinding and host LAN stay the owner's.
   const canManage = capabilities.can_manage_instance;
   const owner = capabilities.is_instance_owner;
+  const organization = instanceKind === 'organization';
   const lettersEnabledRef = useLatestRef(letters === true && owner);
   const unbindAbort = useRef<AbortController | null>(null);
   const asNewAbort = useRef<AbortController | null>(null);
@@ -649,21 +652,86 @@ export function ConnectionPage() {
     if (addressOpenRef.current) go(CONNECTION_PATH, true);
   }, [addressOpenRef, go, renameRunningRef]);
 
+  const damagedCanSignIn = !remote && owner && rebind?.state === 'damaged' && rebind.canSignIn === true;
+  const handleDamagedSignInBound = useCallback((healthReconnect: boolean) => {
+    reportRemoteAuthorizationState('changed');
+    navigate(DEVICES_PATH, {
+      replace: true,
+      state: {
+        ...(location.state as Record<string, unknown> | null),
+        [HEALTH_RECONNECT_AFTER_SIGN_IN]: healthReconnect,
+      },
+    });
+  }, [location.state, navigate]);
+  const damagedSignIn = useDamagedSignIn({
+    enabled: damagedCanSignIn,
+    initialAttempt: rebind?.state === 'damaged' ? (rebind.attempt ?? null) : null,
+    locale: i18n.language,
+    onBound: handleDamagedSignInBound,
+  });
+  const damagedSignInRef = useLatestRef(damagedSignIn);
+  const handleSignInDamagedBinding = useCallback(() => { void damagedSignInRef.current.start(); }, [damagedSignInRef]);
+  const handleOpenSignInAgain = useCallback(() => { damagedSignInRef.current.openAgain(); }, [damagedSignInRef]);
+  const handleCancelSignIn = useCallback(() => { void damagedSignInRef.current.cancel(); }, [damagedSignInRef]);
+
   // ── binding again ──
   const flowBusy = flow.phase !== 'idle';
   const rebindState = useMemo<RebindState | undefined>(() => {
     if (!rebind) return undefined;
     if (rebind.state === 'ready') return { ...rebind, busy: flowBusy, refusal: rebindRefused ?? rebind.refusal };
     if (rebind.state === 'asNewOffered') return { ...rebind, busy: flowBusy || rebindBusy, refusal: rebindRefused };
+    if (rebind.state === 'damaged') return { ...rebind, busy: rebindBusy, refusal: rebindRefused, ...(organization ? { organization: true } : {}) };
     return rebind;
-  }, [flowBusy, rebind, rebindBusy, rebindRefused]);
+  }, [flowBusy, organization, rebind, rebindBusy, rebindRefused]);
   const rebindStateRef = useLatestRef(rebindState);
 
   // Binding as a new computer deletes the binding at avibe.bot first, as unbinding does; after
   // avibe.bot refused that because this computer's key no longer works, a separate question clears
-  // this computer only. The older local-only reset is not used.
-  const resetAction = useRef<ResetAction>('unbind');
+  // this computer only. When sealed binding credentials are damaged (`needs_reentry`), the local-only
+  // damaged-reset route clears this computer directly with no claim attempt.
+  const resetAction = useRef<ResetAction | 'damaged'>('unbind');
   const offerAsNew = useCallback(() => {
+    const currentRebind = rebindStateRef.current;
+    if (currentRebind?.state === 'damaged') {
+      if (asNewAbort.current) return;
+      setRebindBusy(true);
+      setRebindRefused(undefined);
+      damagedSignInRef.current.setRefusal(undefined);
+      const controller = new AbortController();
+      asNewAbort.current = controller;
+      void (async () => {
+        try {
+          const [answer, hasOpenMailbox] = await Promise.all([
+            api.previewDamagedReset().catch((err) => {
+              controller.abort();
+              throw err;
+            }),
+            readHasOpenMailbox(controller.signal),
+          ]);
+          if (!alive.current || asNewAbort.current !== controller) return;
+          resetAction.current = 'damaged';
+          resetConfirmation.current = answer.confirmationId;
+          setRebindDialog({
+            kind: 'asNewLocal',
+            healthConnected: answer.hasSyncedHealthData,
+            hasOpenMailbox,
+            damaged: true,
+            ...(currentRebind.canSignIn ? { canSignIn: true } : {}),
+          });
+        } catch (error) {
+          if (alive.current && asNewAbort.current === controller) {
+            setRebindRefused(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
+          }
+          await readRebind();
+        } finally {
+          if (asNewAbort.current === controller) {
+            asNewAbort.current = null;
+            if (alive.current) setRebindBusy(false);
+          }
+        }
+      })();
+      return;
+    }
     const id = flowRef.current.claimId;
     if (!id || asNewAbort.current) return;
     setRebindBusy(true);
@@ -701,19 +769,23 @@ export function ConnectionPage() {
         }
       }
     })();
-  }, [addressRef, flowRef, readHasOpenMailbox, readRebind, unbindReportRef]);
+  }, [addressRef, damagedSignInRef, flowRef, organization, readHasOpenMailbox, readRebind, rebindStateRef, unbindReportRef]);
 
   const confirmAsNew = useCallback(() => {
-    const id = flowRef.current.claimId;
     const confirmation = resetConfirmation.current;
-    if (!id || !confirmation) return;
+    const action = resetAction.current;
+    const id = flowRef.current.claimId;
+    if (!confirmation || (action !== 'damaged' && !id)) return;
     const oldHost = addressRef.current?.hostname;
     const currentRebind = rebindStateRef.current;
     const otherAccount = currentRebind?.state === 'asNewOffered' && currentRebind.reason === 'other_account';
+    const wasOrganization = organization;
     setRebindBusy(true);
     void (async () => {
       try {
-        const result = await api.reset(id, confirmation, resetAction.current);
+        const result = action === 'damaged'
+          ? await api.damagedReset(confirmation)
+          : await api.reset(id!, confirmation, action);
         resetConfirmation.current = null;
         // Deleting at avibe.bot first: the claim stays this tab's, for a refusal to be asked about.
         if (result === 'unbinding') {
@@ -725,7 +797,12 @@ export function ConnectionPage() {
           return;
         }
         clearClaimMarker();
-        if (alive.current) setRebindDialog(result === 'unpaired' ? { kind: 'resetDone', oldHost } : undefined);
+        if (result === 'unpaired') reportRemoteAuthorizationState('changed');
+        if (alive.current) {
+          setRebindDialog(result === 'unpaired'
+            ? { kind: 'resetDone', oldHost, ...(wasOrganization ? { organization: true } : {}) }
+            : undefined);
+        }
       } catch (error) {
         if (alive.current) {
           setRebindDialog(undefined);
@@ -733,7 +810,7 @@ export function ConnectionPage() {
           // followed as an unbinding this page started: a read that reports none ends it, and one
           // reported unbound goes on to the Devices page.
           if (error instanceof LostAnswer) {
-            if (resetAction.current === 'unbind') {
+            if (action === 'unbind') {
               otherAccountsName.current = otherAccount;
               markUnbindPressed();
             }
@@ -744,7 +821,7 @@ export function ConnectionPage() {
         await Promise.all([readRebind(), readAddress(), readStatus(), readConnection(), readDevices()]);
       }
     })();
-  }, [addressRef, flowRef, markUnbindPressed, readAddress, readConnection, readDevices, readRebind, readStatus, rebindStateRef]);
+  }, [addressRef, flowRef, markUnbindPressed, organization, readAddress, readConnection, readDevices, readRebind, readStatus, rebindStateRef]);
 
   const rawTunnel = tunnelFromStatus(status, now);
   const tunnel = useMemo<TunnelStatus>(
@@ -807,6 +884,7 @@ export function ConnectionPage() {
     if (!unbound || !followingUnbind.current) return;
     followingUnbind.current = false;
     clearClaimMarker();
+    reportRemoteAuthorizationState('changed');
     const originalAccount = otherAccountsName.current;
     otherAccountsName.current = false;
     navigate(DEVICES_PATH, {
@@ -987,7 +1065,11 @@ export function ConnectionPage() {
       rebind={owner ? rebindState : undefined}
       rebindDialog={rebindDialog}
       rebindOpen={flow.phase === 'waiting' || flow.phase === 'retrying' ? flow.phase : undefined}
+      damagedSignIn={damagedCanSignIn ? damagedSignIn.view : undefined}
       onRebindCancel={handleRebindCancel}
+      onSignInDamagedBinding={handleSignInDamagedBinding}
+      onOpenSignInAgain={handleOpenSignInAgain}
+      onCancelSignIn={handleCancelSignIn}
       canReset={Boolean(flow.claimId)}
       rebindNeedsBrowser={hasDesktopClient()}
       rebindBusy={rebindBusy || flowBusy}

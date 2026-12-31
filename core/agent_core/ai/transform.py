@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from core.agent_core.hosted_continuations import effective_deferred_history, hosted_completions, pending_hosted, result_fragment
-from core.agent_core.ai.hosted import portable_hosted
+from core.agent_core.ai.hosted import SearchPassages, chain_passages, portable_hosted, search_passages
 from core.agent_core.ai.provider import ModelEndpoint, OpaquePayload
 from core.agent_core.ai.wire_json import utf8
 from core.agent_core.messages import (
@@ -101,8 +101,9 @@ def transform_messages(
     messages = tuple(message for _, message in effective)
     # The response the request continues within its turn keeps its hosted calls in place, verbatim or as text (§4.4);
     # every earlier one goes back verbatim with replay evidence or as a synthetic call and result (§5).
+    passages = chain_passages(messages)
     messages, portable_pairs, parallel_groups, continuing_pairs = _complete_hosted_history(
-        messages, live=live, endpoint=endpoint, target=target, protocol=target_protocol
+        messages, passages=passages, live=live, endpoint=endpoint, target=target, protocol=target_protocol
     )
     id_map: dict[str, str] = {}
     used_tool_ids: set[str] = set()
@@ -175,7 +176,7 @@ def transform_messages(
             message,
             in_flight=in_flight,
             interrupted=SYNTHETIC_TOOL_RESULT,
-            parallel_group=position in parallel_groups,
+            passages=passages.get(position), deferred=parallel_groups.get(position),
             omit_pending=omit_group or _omit_refused_pending(
                 message, position, messages, endpoint, target_protocol, parallel_group=position in parallel_groups
             ),
@@ -288,8 +289,8 @@ def transform_messages(
 
 def _complete_hosted_history(
     messages: list[Message] | tuple[Message, ...], *, live: int | None, endpoint: ModelEndpoint | None,
-    target: Origin, protocol: str,
-) -> tuple[tuple[Message, ...], set[int], set[int], set[int]]:
+    target: Origin, protocol: str, passages: dict[int, SearchPassages],
+) -> tuple[tuple[Message, ...], set[int], dict[int, dict[str, SearchPassages]], set[int]]:
     """Join deferred records for eligibility/portable replay, not for native wire ordering (C-1).
 
     Both halves must be native or neither may be: a result-only native fragment cannot follow a synthetic call.
@@ -304,7 +305,7 @@ def _complete_hosted_history(
         and (position, id(block)) not in paired
     }
     if not pairs:
-        return tuple(messages), orphaned, set(), set()
+        return tuple(messages), orphaned, {}, set()
     continuing = {live} if live is not None else set()
     for pair in reversed(pairs):
         if pair.result_position in continuing:
@@ -331,12 +332,16 @@ def _complete_hosted_history(
         if expanded == blocked:
             break
         blocked = expanded
-    parallel = set()
+    parallel: dict[int, dict[str, SearchPassages]] = {}
     for pair in pairs:
         if pair.use_position not in blocked:
             continue
-        parallel.add(pair.use_position)
         message = resolved[pair.result_position]
+        # The result moves back to its call. Its citations belong to the completing response,
+        # not to the response that opened the search or another use of this ID in history.
+        if pair.result_position not in passages:
+            passages[pair.result_position] = search_passages(message)
+        parallel.setdefault(pair.use_position, {})[pair.call.id] = passages[pair.result_position]
         content = tuple(block for block in message.content if block is not pair.result)
         resolved[pair.result_position] = replace(
             message, content=content,

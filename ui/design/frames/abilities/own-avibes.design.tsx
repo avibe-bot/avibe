@@ -9,7 +9,7 @@ import { bot, type WorkbenchFixtures } from '../../shell/fixtures';
 import { teamFixtures } from '../../shell/teamFixtures';
 import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
-import { NotMineScene, OwnBookScene, OwnCardScene, OwnQuestionScene } from './ownAvibesScenes';
+import { NotMineScene, OwnBookScene, OwnCardScene } from './ownAvibesScenes';
 
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
 const shellBots = [
@@ -22,7 +22,7 @@ const fixtures: WorkbenchFixtures = workbenchFixtures(
   { ...teamFixtures, bots: shellBots, botStatus: {}, unreadBySession: {}, inboxSessions: [] },
 );
 
-const ROUTE = '/agents';
+const ROUTE = '/contacts';
 const phoneFrame = (name: string, title: string, node: ReactNode, height = 844): FrameSpec => ({
   name,
   title,
@@ -35,12 +35,12 @@ const phoneFrame = (name: string, title: string, node: ReactNode, height = 844):
 });
 
 const designFrames = frames([
-  phoneFrame('book', '通讯录 · 本机伙伴、我的实例、我的好友', <OwnBookScene />, 980),
-  phoneFrame('question', '我的实例 · 问一次：是我的，不是我的', <OwnQuestionScene />),
-  phoneFrame('question-said', '我的实例 · 在另一台上说过不是', <OwnQuestionScene kind="said" />),
-  phoneFrame('question-new-key', '我的实例 · 以前是他的，换了钥匙回来', <OwnQuestionScene kind="new-key" />),
-  phoneFrame('question-friend', '我的实例 · 自己加的好友，也在他的账号里', <OwnQuestionScene kind="friend" />),
-  phoneFrame('question-kept', '我的实例 · 对自己加的好友说了「不是我的」：它还是好友', <OwnQuestionScene kind="kept" />),
+  phoneFrame('book', '通讯录 · 本机伙伴、我的实例、联系人', <OwnBookScene />, 980),
+  phoneFrame('question', '我的实例 · 问一次：是我的，不是我的', <OwnBookScene question="plain" />, 1100),
+  phoneFrame('question-said', '我的实例 · 在另一台上说过不是', <OwnBookScene question="said" />, 1100),
+  phoneFrame('question-new-key', '我的实例 · 以前是他的，换了钥匙回来', <OwnBookScene question="new-key" />, 1100),
+  phoneFrame('question-friend', '我的实例 · 自己加的联系人，也在他的账号里', <OwnBookScene question="friend" />, 1100),
+  phoneFrame('question-kept', '我的实例 · 对自己加的联系人说了「不是我的」：它还在通讯录里', <OwnBookScene question="kept" />, 1100),
   phoneFrame('card', '我的实例 · 那台上一位伙伴的名片', <OwnCardScene />),
   phoneFrame('card-new-key', '我的实例 · 那台换了钥匙，再问一次', <OwnCardScene stopped />),
   phoneFrame('not-mine', '我的实例 · 说过「不是我的」之后', <NotMineScene />),

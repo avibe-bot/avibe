@@ -195,8 +195,8 @@ export function formatBucketLabel(bucket: UsageBucket, locale: string): string {
 export function formatBucketAxisLabel(bucket: UsageBucket, locale: string): string {
   if (bucket.key.match(/^\d{4}-\d{2}-\d{2}$/)) {
     const [year, month, day] = bucket.key.split('-').map(Number);
-    return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' })
-      .format(new Date(Date.UTC(year, month - 1, day)));
+    // 「10月24日」 beside 「10月31日」 runs together on a phone.
+    return locale.startsWith('zh') ? `${month}/${day}` : dayLabel(year, month, day, locale);
   }
   const match = bucket.start_at.match(/T\d{2}:(\d{2})/);
   if (match) {
@@ -209,6 +209,12 @@ export function formatBucketAxisLabel(bucket: UsageBucket, locale: string): stri
 export function formatBucketRange(bucket: UsageBucket, locale: string, includeOffsets = false): string {
   return `${formatRfc3339(bucket.start_at, locale, includeOffsets)} – ${formatRfc3339(bucket.end_at, locale, includeOffsets)}`;
 }
+
+/** A calendar day without its year: 「12月30日」, "Dec 30". */
+const dayLabel = (year: number, month: number, day: number, locale: string): string => (locale.startsWith('zh')
+  ? `${month}月${day}日`
+  : new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+    .format(new Date(Date.UTC(year, month - 1, day))));
 
 type LocalStamp = { year: number; month: number; day: number; hour: string; minute: string };
 
@@ -236,10 +242,7 @@ export function formatBucketHeading(bucket: UsageBucket, locale: string): { rang
   const start = localStamp(bucket.start_at);
   const end = localStamp(bucket.end_at);
   if (!start || !end) return { range: formatBucketRange(bucket, locale, true), zone: null };
-  const date = ({ year, month, day }: LocalStamp) => (locale.startsWith('zh')
-    ? `${month}月${day}日`
-    : new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' })
-      .format(new Date(Date.UTC(year, month - 1, day))));
+  const date = ({ year, month, day }: LocalStamp) => dayLabel(year, month, day, locale);
   const separator = locale.startsWith('zh') ? ' ' : ', ';
   const time = (stamp: LocalStamp) => `${stamp.hour}:${stamp.minute}`;
   const dayOf = (stamp: LocalStamp) => Date.UTC(stamp.year, stamp.month - 1, stamp.day);
@@ -261,6 +264,21 @@ export function formatBucketHeading(bucket: UsageBucket, locale: string): { rang
     ? `${startZone} – ${endZone}`
     : reportOffset !== null && reportOffset !== hostOffset ? startZone : null;
   return { range, zone };
+}
+
+/**
+ * What the report covers, under its title: a daily report's first and last day,
+ * else `formatBucketHeading`'s range. The days are the report's own, so a reader
+ * in another zone is told which; a clock change among them is not worth a word.
+ */
+export function formatReportRange(report: UsageReport, locale: string): { range: string; zone: string | null } {
+  const heading = (start_at: string) => formatBucketHeading({ key: start_at, start_at, end_at: report.to_at, history_complete: true, rows: [] }, locale);
+  if (report.granularity === 'hour') return heading(report.from_at);
+  const day = (value: string) => {
+    const [year, month, date] = value.split('-').map(Number);
+    return dayLabel(year, month, date, locale);
+  };
+  return { range: `${day(report.from_day)} – ${day(report.to_day)}`, zone: heading(report.to_at).zone };
 }
 
 /**
@@ -634,14 +652,6 @@ export function seriesFor(
 export function reportHasPartialHistory(report: UsageReport, filter: UsageFilter): boolean {
   void filter;
   return report.buckets.some((bucket) => !bucket.history_complete);
-}
-
-export function reportHasUnknownTokens(report: UsageReport, filter: UsageFilter): boolean {
-  return report.buckets.some((bucket) => {
-    const rows = filterBucketRows(bucket, filter).filter(isModelRow);
-    const counters = aggregateCounters(rows);
-    return rows.length > 0 && !usageTokensAreKnown(counters);
-  });
 }
 
 export type ServiceUsageRow = {

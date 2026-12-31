@@ -58,7 +58,6 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     native_prompt_folder,
     get_enabled_agents_for_prompt,
-    topics_have_names,
 )
 from core.resource_governance import (
     observe_agent_resource_pressure,
@@ -1423,6 +1422,12 @@ class CodexAgent(BaseAgent):
             logger.error("Failed to interrupt Codex turn: %s", e)
             return False
         finally:
+            # A captured child exit, unlike a missing registry entry, proves
+            # the Turn is gone even after an unanswered interrupt.
+            if (getattr(request, "stop_failure_reason", None) == "not_active"
+                    and process is not None and process.returncode is not None
+                    and getattr(request.context, "platform_specific", None)):
+                request.context.platform_specific["stop_runtime_exited"] = True
             # A normal/failed completion does not consume stop intent, and the
             # caller itself may be cancelled while the RPC is in flight. Never
             # let either path leave a stale turn id in this long-lived agent.
@@ -2826,7 +2831,7 @@ class CodexAgent(BaseAgent):
             # its exit releases the thread.
             try:
                 await asyncio.wait_for(asyncio.shield(teardown), _THREAD_RELEASE_TIMEOUT_SECONDS)
-            except TimeoutError as exc:
+            except (asyncio.TimeoutError, TimeoutError) as exc:
                 raise CodexThreadReleaseUnavailableError(
                     f"Codex app-server generation {runtime.serial} is still stopping"
                 ) from exc
@@ -4246,7 +4251,6 @@ class CodexAgent(BaseAgent):
             context=request.context,
             fallback_platform=platform,
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
-            names_topics=topics_have_names(),
             **await native_prompt_folder(getattr(request, "working_path", None), managed_skill_project_base(request.context)),
             skill_catalog_sink=skill_catalog_sink,
             model=model or "",

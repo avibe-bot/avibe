@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 import logging
 from types import SimpleNamespace
+from typing import Iterator
 
 from sqlalchemy.engine import Connection
 
@@ -12,8 +13,6 @@ from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.context_boundary import latest
 
 from storage import topic_list_setting, turn_speech
-
-enabled = topic_list_setting.enabled
 
 
 def setting_column():
@@ -225,7 +224,43 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
         return False
 
 
-def _input_parents(did, history, spec, facts):
+def goes_on_from(conn: Connection, turn: str) -> set[str]:
+    """The Turns whose work this one carries on: after a wait for the quota, a Retry, or a failure it was told to go on from.
+    Not the Turn in which a letter was only left unread, by a Stop for instance: that letter begins work of its own."""
+    from storage import message_deliveries as store
+
+    found = set()
+    for row in conn.exec_driver_sql('''
+            SELECT d.id, d.state, d.turn_id, m.metadata_json, d.snapshot_json, d.delivery_history_json
+            FROM message_deliveries d LEFT JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id
+            WHERE d.turn_id=? OR d.current_target_turn_id=?''', (turn, turn)).mappings():
+        snapshot = row['snapshot_json']
+        facts = json.loads((json.loads(snapshot)['metadata_json'] if snapshot is not None else row['metadata_json']) or '{}')
+        found |= _input_parents(row['id'], row['delivery_history_json'], _input_route(facts)[0], facts,
+                                carried=store.continues_context(row))
+    return found
+
+
+def work_of(conn: Connection, turn: str) -> Iterator[str]:
+    """This Turn and those whose work it carries on, the newest first: where more than one was cut, what he said last counts.
+    A record that cannot be read ends the walk: who asks is looking for a room or a question, and has work of its own to do."""
+    seen, waiting = [], {turn}
+    while waiting and len(seen) < 50:
+        turn = conn.exec_driver_sql(
+            'SELECT id FROM session_turns WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC, id DESC LIMIT 1',
+            (json.dumps(sorted(waiting)),)).scalar()
+        if turn is None:
+            return
+        yield turn
+        seen.append(turn)
+        try:
+            waiting = (waiting | goes_on_from(conn, turn)) - set(seen)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).warning('Cannot tell what Turn=%s carries on: %s', turn, type(exc).__name__)
+            return
+
+
+def _input_parents(did, history, spec, facts, *, carried=True):
     from storage import message_deliveries as store
 
     quota = 'quota_continuation'
@@ -244,7 +279,7 @@ def _input_parents(did, history, spec, facts):
                 if event.get('quota_leader'):
                     parents.add(event['source_turn_id'])
                     expected = False
-                elif event.get('source_turn_id'):
+                elif carried and event.get('source_turn_id'):
                     parents.add(event['source_turn_id'])
             elif kind == store.FAILURE_RETRY_HISTORY_KIND:
                 parents.add(event['source_turn_id'])

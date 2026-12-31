@@ -10,8 +10,6 @@ import { selectApiErrorFields } from '../../../context/apiErrorParse';
 import { apiFetch } from '../../apiFetch';
 import { ApiError, type ApiTransport } from '../transport';
 
-/** The switch went off under an open page: an answer, not an incident. */
-export const TOPIC_LIST_DISABLED = 'topic_list_disabled';
 /** Others can read the target Project; the reader is asked before anything moves. */
 export const PROJECT_SHARED = 'project_shared';
 /** Why a chat was not moved, in words about a move: the codes are also other
@@ -23,7 +21,7 @@ const MOVE_REFUSALS: Record<string, string | undefined> = {
 
 const placeParam = (place: TopicPlace): string => place ?? 'root';
 
-// The reads and the move of the one list of topics, all of them behind its switch.
+// The reads and the move of the one list of topics.
 export function createTopicListApi(transport: ApiTransport) {
   const { getJson, requestJson, showToast, tRef } = transport;
 
@@ -32,7 +30,9 @@ export function createTopicListApi(transport: ApiTransport) {
     readTopicList: (open: readonly { place: TopicPlace; length: number }[]): Promise<TopicListAnswer> => {
       const search = new URLSearchParams();
       for (const { place, length } of open) search.append('open', `${placeParam(place)}:${length}`);
-      return getJson<TopicListAnswer>(`/api/topic-list?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<TopicListAnswer>(`/api/topic-list?${search}`, {
+        quiet: true,
+      });
     },
     readTopicPage: ({ place, cursor, limit }: {
       place: TopicPlace;
@@ -42,7 +42,10 @@ export function createTopicListApi(transport: ApiTransport) {
       const search = new URLSearchParams({ place: placeParam(place) });
       if (cursor) search.set('cursor', cursor);
       search.set('limit', String(limit));
-      return getJson<TopicPageAnswer>(`/api/topic-list/page?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<TopicPageAnswer>(`/api/topic-list/page?${search}`, {
+        // Initial page reads show an inline error/retry; cursor pagination has none yet.
+        quiet: !cursor,
+      });
     },
     readPartnerTopicsPage: ({ partner, cursor, limit = 3 }: {
       partner: string;
@@ -52,7 +55,10 @@ export function createTopicListApi(transport: ApiTransport) {
       const search = new URLSearchParams({ partner });
       if (cursor) search.set('cursor', cursor);
       search.set('limit', String(limit));
-      return getJson<PartnerTopicsPageAnswer>(`/api/topic-list/page?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<PartnerTopicsPageAnswer>(`/api/topic-list/page?${search}`, {
+        // Initial page reads show an inline error/retry; cursor pagination has none yet.
+        quiet: !cursor,
+      });
     },
     searchTopicList: ({ q, limit, exclude }: TopicSearchParams = {}): Promise<TopicSearchAnswer> => {
       const search = new URLSearchParams();
@@ -61,7 +67,7 @@ export function createTopicListApi(transport: ApiTransport) {
       if (exclude) search.set('exclude', exclude);
       const qs = search.toString();
       const path = qs ? `/api/topic-list/search?${qs}` : '/api/topic-list/search';
-      return getJson<TopicSearchAnswer>(path, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<TopicSearchAnswer>(path);
     },
     /** One chat's row; null when it does not belong in the list. A read nobody
      *  asked for by hand, so a failure is not announced. */

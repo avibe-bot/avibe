@@ -457,9 +457,9 @@ async def test_each_reader_sees_which_one_is_his(talk, clock):  # noqa: F811
         assert [each.get("mine", False) for each in frame["data"]["reactions"]] == mine
 
 
-async def _asked(engine, owner, wakes, room):
+async def _asked(engine, owner, wakes, room, words="Is it done?"):
     """He asked, and the partner is at work on it."""
-    _say(owner, room, "Is it done?", "asked")
+    _say(owner, room, words, "asked")
     turn = await begin(engine, wakes[-1], "turn_reacts")
     return turn, next(row for row in page(owner, room)["messages"] if row["author"] == "user")
 
@@ -574,3 +574,19 @@ async def test_a_turn_begun_by_an_emoji_owes_him_no_word(talk, clock, teller, wh
         conn.exec_driver_sql("INSERT INTO agent_messages (sender_session_id, receiver_session_id, wished, reply_wanted, created_at, sender_turn_id) "
                              "VALUES (?, 'sesk8m4q2p7x', 'now', 0, '2026-12-27T00:00:00Z', ?)", (PERSON, turn))
         assert (closing_slip.bring_back(conn, PERSON, turn) is not None) is lost
+
+
+@pytest.mark.parametrize("words,length,lost", [("See you tomorrow.", 40, False), ("See you tomorrow.", 500, True), ("Shall we take the red one?", 40, True)])
+async def test_the_partners_emoji_on_his_words_is_an_answer(talk, here, vibe, words, length, lost):  # noqa: F811
+    """In a topic too, where the partner has a copy of his message and the emoji stands on the one he sees. Behind it a short
+    last text says no more; a long one, or a question of his, is another matter."""
+    from core import closing_slip
+
+    engine, owner, wakes = talk
+    turn, his = await _asked(engine, owner, wakes, here, words)
+    with engine.connect() as conn:
+        assert closing_slip.lost(conn, turn, length)[0]
+    ref = f"{'main' if here == PERSON else here}/{his['number']}"
+    assert "👍" in await vibe("send", "--react", "👍", ref)
+    with engine.connect() as conn:
+        assert closing_slip.lost(conn, turn, length)[0] is lost

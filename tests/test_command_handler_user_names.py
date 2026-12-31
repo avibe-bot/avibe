@@ -357,7 +357,7 @@ class CommandHandlerUserNameTests(unittest.IsolatedAsyncioTestCase):
         await handler.handle_new(context)
         return controller
 
-    async def test_new_preserves_generic_error_detail(self):
+    async def test_new_hides_generic_error_detail(self):
         controller = await self._run_new_with_lifecycle_error(
             RuntimeError("provider unavailable"),
             language="zh",
@@ -366,7 +366,7 @@ class CommandHandlerUserNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(controller.cleared_sessions, [])
         self.assertEqual(
             controller.im_client.sent_messages,
-            [("wx-chat", "❌ 清除会话时出错：provider unavailable")],
+            [("wx-chat", "❌ 清除会话时出错：未知错误")],
         )
 
 
@@ -448,6 +448,27 @@ class CommandHandlerUserNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("vibe task resume", text)
         self.assertIn("vibe watch resume", text)
         self.assertIn("vibe watch list", text)
+
+    async def test_command_failures_log_details_without_sending_them_to_chat(self):
+        controller = _StubController({})
+        controller.config.language = "en"
+        handler = CommandHandlers(controller)
+        ctx = MessageContext(user_id="U1", channel_id="D1", platform="slack")
+        detail = "SELECT private_data FROM sessions at /private/db"
+        for owner, method, command, args, expected in (
+            (controller.agent_service, "clear_sessions", handler.handle_new, (ctx,), "Error clearing session"),
+            (controller, "get_cwd", handler.handle_cwd, (ctx,), "Error getting working directory"),
+            (os, "makedirs", handler.handle_set_cwd, (ctx, "missing-dir"), "Cannot create directory"),
+            (controller.settings_manager, "set_custom_cwd", handler.handle_set_cwd, (ctx, "."), "Error setting working directory"),
+            (handler, "handle_set_cwd", handler.handle_change_cwd_submission, ("U1", "."), "Error setting working directory"),
+            (controller.settings_manager, "is_bound_user", handler.handle_bind, (ctx, "code"), "Bind failed"),
+        ):
+            with self.subTest(method=method), patch.object(owner, method, side_effect=RuntimeError(detail), create=True):
+                controller.im_client.sent_messages.clear()
+                with self.assertLogs("core.handlers.command_handlers", level="ERROR") as logs:
+                    await command(*args)
+                self.assertEqual([text for _, text in controller.im_client.sent_messages], [f"❌ {expected}: unknown error"])
+                self.assertIn(detail, "\n".join(logs.output))
 
     async def test_setcwd_keeps_existing_scope_session_and_shows_new_hint(self):
         controller = _StubController({"display_name": "小王"})

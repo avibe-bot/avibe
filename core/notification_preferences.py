@@ -87,11 +87,12 @@ def category_is_loud(preferences: Mapping[str, Any], category: str) -> bool:
 def badge_total(
     unread_by_category: Mapping[str, int],
     preferences: Mapping[str, Any],
+    first_letters: int = 0,
 ) -> int:
-    """Sum unread counts only for loud categories."""
+    """Sum unread counts only for loud categories. A stranger's first letter goes by the switch that its push goes by."""
 
     return sum(
-        int(unread_by_category.get(category, 0))
+        int(unread_by_category.get(category, 0)) + (first_letters if category == CATEGORY_SESSION else 0)
         for category in (CATEGORY_BOT, CATEGORY_SESSION)
         if category_is_loud(preferences, category)
     )

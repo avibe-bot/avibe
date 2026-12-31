@@ -297,6 +297,52 @@ session_who_lines = Table(
     Column("set_at", String, nullable=False),
 )
 
+#: What a Session has in hand by name, and who waits for which of it (``storage.matters``).
+session_matters = Table(
+    "session_matters", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("key", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("line", Text, nullable=False),
+    Column("set_at", String, nullable=False),
+    Column("set_turn", String),
+    Column("begun_at", String, nullable=False),
+    Column("begun_by", String),
+    Column("letter", String),
+    Column("asked_at", String),
+    Column("told", Integer, nullable=False, server_default="0"),
+    Column("told_with", String),
+    Column("ended", String),
+    Column("authority_json", Text),
+)
+
+session_waits = Table(
+    "session_waits", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("key", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("message", Text, nullable=False),
+    Column("address", Text, nullable=False),
+    Column("on_session", String),
+    Column("on_key", Text),
+    Column("on_number", Integer),
+    Column("written_at", String, nullable=False),
+    Column("authority_json", Text),
+    Column("stranger", Integer, nullable=False, server_default="0"),
+    Column("came_with", String),
+    Column("heard", String),
+    Index("ix_waits_matter", "on_session", "on_key"),
+    Index("ix_waits_number", "on_number"),
+)
+
+matter_news = Table(
+    "matter_news", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("session_id", String, nullable=False),
+    Column("facts_json", Text, nullable=False),
+    Column("created_at", String, nullable=False),
+)
+
 topics = Table(
     "topics",
     metadata,
@@ -431,6 +477,8 @@ mail_letters = Table(
     Column("stranger", String),
     # Ordinary mail only: what is proven about its sender, his name for himself, and its files (JSON).
     Column("outside", Text),
+    # A letter from another Avibe that came with files (JSON): `core.mail_enclosed.facts`. Null: the end of its text is text.
+    Column("enclosed", Text),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
@@ -1160,7 +1208,7 @@ agent_events = Table(
 )
 
 # Content-addressed compressed payload side-table for cold agent_events payloads.
-# Reader-first additive table: writers stay inline until cold compaction activates.
+# Appends stay inline. Background maintenance interns eligible context tool results.
 payload_blobs = Table(
     "payload_blobs",
     metadata,
@@ -1360,6 +1408,14 @@ message_search_words_state = Table(
     Column("id", Integer, primary_key=True, nullable=False),
     Column("cursor", Text, nullable=True),
     Column("ready", Integer, nullable=False, server_default="0"),
+)
+
+# Per-type monotonic counter kept by SQLite triggers on ``run_definitions`` so
+# definition mirrors skip full resident scans on unrelated external commits.
+definition_revisions = Table(
+    "definition_revisions", metadata,
+    Column("definition_type", Text, primary_key=True, nullable=False),
+    Column("revision", Integer, nullable=False, server_default="0"),
 )
 
 messages = Table(

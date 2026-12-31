@@ -26,8 +26,10 @@ const base = (instances: Instance[], patch: Partial<DesktopClientState> = {}): D
 
 function view(state: DesktopClientState, extra: Partial<InstanceSwitcherViewProps> = {}) {
   const noop = () => {};
-  render(<I18nextProvider i18n={i18n}><InstanceSwitcherView state={state} localInstanceId="local" busy={false} pendingId={null} failure={null}
-    onSelect={noop} onLocal={noop} onCancel={noop} onRefresh={noop} onConsent={noop} onSignOut={noop} onAdd={noop} {...extra} /></I18nextProvider>);
+  const tree = (current: DesktopClientState) => <I18nextProvider i18n={i18n}><InstanceSwitcherView state={current} localInstanceId="local" busy={false} pendingId={null} failure={null}
+    onSelect={noop} onLocal={noop} onCancel={noop} onRefresh={noop} onConsent={noop} onSignOut={noop} onAdd={noop} {...extra} /></I18nextProvider>;
+  const { rerender } = render(tree(state));
+  return (next: DesktopClientState) => rerender(tree(next));
 }
 
 /** The tone each row's dot reads as, or null when the column is empty. */
@@ -46,6 +48,34 @@ const onRemote = (status: 'remote_connected' | 'remote_unreachable', instances: 
   base(instances, { connection: { status, committed, pending: null }, current_instance: current });
 const dotLabel = (id: string) => document.querySelector(`[data-instance-id="${id}"] [data-status-indicator]`)?.getAttribute('aria-label') ?? null;
 const rowText = (id: string) => document.querySelector(`[data-instance-id="${id}"]`)!.textContent!;
+
+it('shows the last reported versions beside names across availability and ownership', () => {
+  const shared = item('team', false, { relationship: 'shared', owner_email: 'long-shared-owner@example.com', version: '3.2.15rc42' });
+  view(base([item('local', true, { version: '3.2.15-rc.45' }), item('studio', true, { version: 'v3.2.15rc44' }),
+    item('weekend', false, { version: '3.2.14' }), shared, item('old-shell', false),
+    item('null', false, { version: null }), item('blank', true, { version: '  ' }),
+    item('unsafe', false, { version: '3.2.\u200b15' }), item('oversized', true, { version: '3'.repeat(81) }),
+    item('wrong-type', true, { version: 42 as unknown as string }), item('source', true, { version: 'dev' }),
+    item('clipped', false, { version: `${'3.2.15+'.padEnd(77, 'a')}...` })]));
+  const chip = (id: string) => document.querySelector(`[data-instance-id="${id}"] [data-instance-version]`);
+  for (const [id, expected] of [['local', 'v3.2.15rc45'], ['studio', 'v3.2.15rc44'], ['weekend', 'v3.2.14'], ['team', 'v3.2.15rc42'], ['source', 'dev'], ['clipped', `${'3.2.15+'.padEnd(77, 'a')}...`]]) {
+    const label = chip(id)!;
+    expect(label.textContent).toBe(expected);
+    expect(label.className).toContain('bg-field');
+    expect(label.previousElementSibling?.textContent).toBe(id === 'local' ? 'max' : id);
+  }
+  expect(rowText('team')).toContain(en.desktopAccount.offline);
+  expect(rowText('team')).toContain(shared.owner_email);
+  expect(chip('team')!.parentElement?.parentElement?.children[1].textContent).toContain(shared.owner_email);
+  for (const id of ['old-shell', 'null', 'blank', 'unsafe', 'oversized', 'wrong-type']) expect(chip(id)).toBeNull();
+});
+
+it('shows the current remote version from the validated native identity even when unreachable', () => {
+  const current = { ...studio, version: '3.2.15rc45' };
+  view(onRemote('remote_unreachable', [current], current));
+  expect(document.querySelector('[data-instance-id="studio"] [data-instance-version]')?.textContent).toBe('v3.2.15rc45');
+  expect(rowText('studio')).toContain(en.desktopAccount.offline);
+});
 
 it('reads other rows from the catalog: green reachable, grey offline, gold only for the row being opened', () => {
   view(base([item('local', true), item('studio', true), item('weekend', false), item('team', true, { relationship: 'shared' }), item('lab', false, { relationship: 'shared' })]), { pendingId: 'studio' });
@@ -153,4 +183,68 @@ it('shows Opening, gold dot, spinner and mask on This device when pendingId is l
 it('keeps Back to this device enabled while another remote instance is pending', () => {
   view(onRemote('remote_unreachable', [studio]), { pendingId: 'studio' });
   expect(screen.getByRole('button', { name: en.desktopAccount.backLocal }).hasAttribute('disabled')).toBe(false);
+});
+
+it('announces the native phase and makes recovery actions usable outside the busy list', () => {
+  const retry = vi.fn();
+  const local = vi.fn();
+  view(base([item('local', true), studio], {
+    instance_switch: { instance_id: 'studio', name: 'Studio', phase: 'loading_workbench', slow: true, retryable: true, error_code: null },
+  }), { pendingId: 'studio', busy: true, onRetrySwitch: retry, onLocal: local });
+  const notice = screen.getByRole('status');
+  expect(notice.textContent).toBe('Opening Studio is taking longer than usual.');
+  expect(screen.getByText('Loading Workbench…')).toBeTruthy();
+  const panel = notice.parentElement!;
+  expect(panel.closest('[aria-busy="true"]')).toBeNull();
+  fireEvent.click(within(panel).getByRole('button', { name: en.common.retry }));
+  fireEvent.click(within(panel).getByRole('button', { name: en.desktopAccount.backLocal }));
+  expect(retry).toHaveBeenCalledOnce();
+  expect(local).toHaveBeenCalledOnce();
+});
+
+it('keeps Back available when the native switch has begun replacing the old view', () => {
+  const local = vi.fn();
+  view(base([item('local', true), studio], {
+    instance_switch: { instance_id: 'studio', name: 'Studio', phase: 'loading_workbench', slow: true, retryable: false, error_code: null },
+  }), { pendingId: 'studio', busy: true, onLocal: local });
+  const panel = screen.getByRole('status').parentElement!;
+  expect(within(panel).queryByRole('button', { name: en.common.retry })).toBeNull();
+  fireEvent.click(within(panel).getByRole('button', { name: en.desktopAccount.backLocal }));
+  expect(local).toHaveBeenCalledOnce();
+});
+
+it('reports a terminal deadline without leaving the instance list busy', () => {
+  view(base([item('local', true), studio], {
+    instance_switch: { instance_id: 'studio', name: 'Studio', phase: 'connecting', slow: true, retryable: true, error_code: 'instance_switch_timeout' },
+  }));
+  expect(screen.getByRole('alert').textContent).toBe('Could not open Studio in time.');
+  expect(document.querySelector('[data-instance-list]')?.getAttribute('aria-busy')).toBe('false');
+  expect(screen.getByRole('button', { name: en.desktopAccount.backLocal })).toBeTruthy();
+});
+
+it('mounts an alert distinct from progress and announces the upgrade instruction with the failure', () => {
+  const progress = { instance_id: 'studio', name: 'Studio', phase: 'connecting', slow: false, retryable: true, error_code: null } as const;
+  const update = view(base([studio], { instance_switch: progress }), { switchError: en.desktopAccount.errors.upgrade });
+  const status = screen.getByRole('status');
+  update(base([studio], { instance_switch: { ...progress, error_code: 'instance_upgrade_required' } }));
+  const alert = screen.getByRole('alert');
+  expect(alert).not.toBe(status);
+  expect(within(alert).getByText('Could not open Studio.')).toBeTruthy();
+  expect(within(alert).getByText(en.desktopAccount.errors.upgrade)).toBeTruthy();
+});
+
+it('retains the focused Back action when Retry starts a fresh verification', () => {
+  const progress = { instance_id: 'studio', name: 'Studio', phase: 'loading_workbench', slow: true, retryable: true, retrying: false, error_code: null } as const;
+  const retry = vi.fn();
+  const update = view(base([studio], { instance_switch: progress }), { onRetrySwitch: retry, pendingId: 'studio', busy: true });
+  const retryButton = screen.getByRole('button', { name: en.common.retry });
+  const back = screen.getByRole('button', { name: en.desktopAccount.backLocal });
+  retryButton.focus();
+  fireEvent.click(retryButton);
+  expect(retry).toHaveBeenCalledOnce();
+  const verifying = { ...progress, phase: 'verifying', slow: false, retrying: true } as const;
+  update(base([studio], { generation: 2, instance_switch: verifying }));
+  expect(screen.getByRole('status').textContent).toBe('Verifying account access…');
+  expect(screen.getByRole('button', { name: en.desktopAccount.backLocal })).toBe(back);
+  expect(document.activeElement).toBe(back);
 });
