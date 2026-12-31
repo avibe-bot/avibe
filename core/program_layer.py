@@ -339,6 +339,18 @@ class ProgramLayers:
                 pass
         return SEALED
 
+    def way_back(self) -> str:
+        """`previous`, once every file of it was compared: going back never stops at a damaged layer."""
+
+        name = self.previous()
+        if name != SEALED:
+            try:
+                self.installed(name).check_all()
+            except (LayerError, self.loader.Refused, OSError) as exc:
+                logger.warning("Program layer %s is damaged; back leads to the app's own program: %s", name, exc)
+                return SEALED
+        return name
+
     # ----- installing -------------------------------------------------------
 
     def install_offered(self) -> str | None:
@@ -463,16 +475,27 @@ class ProgramLayers:
         return value if isinstance(value, str) else None
 
     def commit(self, name: str, *, came_from: str, why: str) -> None:
-        """Name the program every later start runs. Called once that program is ready."""
+        """Name the program every later start runs. Called once that program is ready.
+
+        The pointer moves last, and stands as it was when this raises: the
+        caller then goes back to the program that ran before.
+        """
 
         left = self._left(came_from, "withdrawn") if why == "withdrawn" else None
-        if name == SEALED:
-            (self.home / "current.json").unlink(missing_ok=True)
-        else:
-            pointer = {"schema_version": 1, "layer": name, "version": self._version_of(name)}
-            write_atomic(self.home / "current.json", json.dumps(pointer))
+        pointer, before = self.home / "current.json", self._pointer()
+        after = {"schema_version": 1, "layer": name, "version": self._version_of(name)}
         self.started()
         self._update(previous=came_from, left=left, stays_until=0)
+        try:
+            if name == SEALED:
+                pointer.unlink(missing_ok=True)
+            else:
+                write_atomic(pointer, json.dumps(after))
+        except BaseException:
+            # A write can fail after the new file is already in its place.
+            if self._pointer() != before:
+                write_atomic(pointer, json.dumps(before)) if before else pointer.unlink(missing_ok=True)
+            raise
         self.record(came_from, name, why)
 
     def reject(self, name: str, *, why: str) -> None:
@@ -507,7 +530,11 @@ class ProgramLayers:
         return {"version": self._version_of(name), "why": why, "app": self.loader.sealed_version()}
 
     def started(self) -> None:
-        """This program is ready: the loader's count of starts that were not begins again."""
+        """This program is ready: the loader's count of starts that were not begins again.
+
+        Said by the service when it is ready, and by a `vibe start` that finds
+        it ready, since the loader counted that start too.
+        """
 
         if self.home is not None:
             (self.home / "starts.json").unlink(missing_ok=True)

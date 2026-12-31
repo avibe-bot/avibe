@@ -340,6 +340,16 @@ def test_going_back_never_leads_to_a_layer_that_was_left(channel):
     assert channel.layers.previous() == SEALED
 
 
+def test_going_back_never_stops_at_a_damaged_layer(channel):
+    first, second = install(channel, 7301), install(channel, 7302)
+    channel.layers.commit(first, came_from=SEALED, why="update")
+    channel.layers.commit(second, came_from=first, why="update")
+    channel.running(second)
+    assert channel.layers.way_back() == first
+    (channel.home / "layers" / first / "vibe/__init__.py").write_text("WHO = 'altered'")
+    assert channel.layers.way_back() == SEALED
+
+
 def test_the_panel_is_told_where_back_leads_and_what_this_computer_left_by_itself(channel, monkeypatch):
     first, second = install(channel, 7301), install(channel, 7302)
     channel.layers.commit(first, came_from=SEALED, why="update")
@@ -359,6 +369,31 @@ def test_the_panel_is_told_where_back_leads_and_what_this_computer_left_by_itsel
     assert channel.layers.status()["left"] == {"version": "3.3.0rc11.post7303", "why": "withdrawn"}
     monkeypatch.setattr(channel.loader, "sealed_version", lambda: "3.3.0rc12")
     assert channel.layers.status()["left"] is None  # Said about the app before.
+
+
+@pytest.mark.parametrize("goes_to", ["layer", SEALED])
+@pytest.mark.parametrize("breaks", ["state.json", "current.json", "current.json, once it is there"])
+def test_a_change_that_cannot_be_written_leaves_the_pointer_where_it_was(channel, monkeypatch, goes_to, breaks):
+    first, second = install(channel, 7301), install(channel, 7302)
+    channel.layers.commit(first, came_from=SEALED, why="update")
+    before = (channel.home / "current.json").read_text()
+    write, unlink, broken = program_layer.write_atomic, Path.unlink, []
+
+    def failing(path, *arguments, **options):
+        name = Path(path).name
+        if breaks.startswith(name) and not broken:
+            broken.append(name)
+            if "once it is there" in breaks:
+                (unlink if options.pop("removing", False) else write)(path, *arguments, **options)
+            raise OSError(28, "No space left on device")
+        return (unlink if options.pop("removing", False) else write)(path, *arguments, **options)
+
+    monkeypatch.setattr(program_layer, "write_atomic", failing)
+    monkeypatch.setattr(Path, "unlink", lambda path, **options: failing(path, removing=True, **options) if path.name == "current.json" else unlink(path, **options))
+    with pytest.raises(OSError):
+        channel.layers.commit(second if goes_to == "layer" else SEALED, came_from=first, why="update")
+    assert json.loads((channel.home / "current.json").read_text()) == json.loads(before)
+    assert broken
 
 
 def test_a_start_that_was_told_what_to_run_settles_nothing(channel, monkeypatch):

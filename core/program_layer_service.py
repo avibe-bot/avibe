@@ -114,7 +114,7 @@ class ProgramLayerService:
     def _leave(self, why: str) -> None:
         logger.warning("Leaving program layer %s: %s", self.layers.active, why)
         self._leave_at = time.monotonic() + _LEAVE_AGAIN_SECONDS
-        result = self._change(self.layers.previous(), "withdrawn")
+        result = self._change(self.layers.way_back(), "withdrawn")
         if result.get("ok") is False:
             logger.warning("The program layer could not be left yet: %s", result.get("error") or result.get("message"))
         else:
