@@ -499,8 +499,10 @@ def describe_in_transaction(conn, binding, subject, sid, report, now):
     ).values(**values, described_at=now)
     previous = conn.scalar(select(sessions.c.device_id).where(*target))
     if conn.execute(stmt).rowcount:
-        device_functions.promote(conn,binding,subject,previous,key,sid)
         known_devices.renamed(conn, sid, device_id=key, kind=values["kind"], display_name=values["display_name"])
+        if previous != key and known_devices.continues(conn, sid, now):  # Before its entries are filed under the same id.
+            device_activity.not_the_first(conn, binding=binding, subject=subject, device=previous)
+        device_functions.promote(conn,binding,subject,previous,key,sid)
         conn.execute(links.update().where(links.c.session_id == sid, links.c.binding == binding,
                                           links.c.subject == subject).values(device_id=key))
         return 200

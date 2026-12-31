@@ -31,6 +31,12 @@ def record(conn, *, kind, binding, subject, device, now, actor=None, actor_subje
     )
 
 
+def not_the_first(conn, *, binding, subject, device):
+    """It said afterwards that it had been here before."""
+    conn.execute(events.update().where(events.c.binding == binding, events.c.subject == subject, events.c.device_id == device,
+                                       events.c.kind == "firstSignedIn").values(kind="signedIn", detail=None))
+
+
 def prune(engine, now, cancel=None):
     """Short transactions, indexed by time; the controller calls this immediately on startup."""
     while cancel is None or not cancel.is_set():

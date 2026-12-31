@@ -11,7 +11,7 @@ import hashlib
 import secrets
 from typing import Any, Mapping, NamedTuple
 
-from sqlalchemy import and_, exists, literal, or_, select
+from sqlalchemy import and_, exists, func, literal, or_, select
 
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_known_devices as known
@@ -23,6 +23,7 @@ LINK_SECONDS = 7 * 86400
 SEEN, GONE = "seen", "gone"  # And, for the switch: storage/device_guard.py.
 _CAME_IN = (SEEN, "known")
 _TOUCH_SECONDS = 3600
+_SAYS_WHO_SECONDS = 90
 
 
 class Origin(NamedTuple):
@@ -45,9 +46,9 @@ def _owed(conn, device_key: str) -> None:
     conn.execute(mails.delete().where(mails.c.device_key == device_key))
 
 
-def owe(conn, *, device_key: str, epoch: str, kind: str, token: str, now: int) -> None:
+def owe(conn, *, device_key: str, epoch: str, kind: str, token: str, now: int, wait: int = 0) -> None:
     conn.execute(mails.insert().values(id=secrets.token_urlsafe(32), device_key=device_key, epoch=epoch, kind=kind, token=token,
-                                       rung=0, attempts=0, created_at=now, next_at=now))
+                                       rung=0, attempts=0, created_at=now, next_at=now + wait))
 
 
 def drop(conn, key: str) -> None:
@@ -99,7 +100,8 @@ def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, dev
     token = secrets.token_urlsafe(32)
     conn.execute(known.insert().values(**values, recorded=1, **origin._asdict(), link_hash=link_hash(token), link_until=now + LINK_SECONDS))
     if epoch:
-        owe(conn, device_key=key, epoch=epoch, kind="signed_in", token=token, now=now)
+        # A Desktop app that kept no cookie says in a moment which device it is (`continues`).
+        owe(conn, device_key=key, epoch=epoch, kind="signed_in", token=token, now=now, wait=_SAYS_WHO_SECONDS if device["kind"] == "desktop_app" else 0)
     return True
 
 
@@ -159,6 +161,39 @@ def touch(conn, session_id: str, now: int) -> None:
 def renamed(conn, session_id: str, **values) -> None:
     """The list files this session's device under another id, or by the name the app gives itself."""
     conn.execute(known.update().where(known.c.session_id == session_id).values(**values))
+
+
+def continues(conn, session_id: str, now: int) -> bool:
+    """The Desktop app up to 3.3.0 kept no cookie between its runs, so every run came as a new device.
+
+    Right after the sign-in it says by its installation which device it is. Only that app and this instance know the
+    installation; the list shows a hash of it. What was written down about the device then goes on here, once: nobody is told again.
+    """
+    row = conn.execute(select(known).where(known.c.session_id == session_id)).mappings().first()
+    if row is None or row["kind"] != "desktop_app" or not row["recorded"]:
+        return False
+    earlier = conn.execute(select(known).where(
+        known.c.binding == row["binding"], known.c.subject == row["subject"], known.c.device_id == row["device_id"],
+        known.c.kind == "desktop_app", known.c.key != row["key"]).order_by(known.c.last_seen.desc())).mappings().all()
+    earlier = [each for each in earlier if still_known(conn, each, now)]
+    if not earlier:
+        # A run from before devices were remembered: its session is still in the list.
+        since = conn.scalar(select(func.min(sessions.c.signed_in_at)).where(
+            sessions.c.binding == row["binding"], sessions.c.subject == row["subject"], sessions.c.device_id == row["device_id"],
+            sessions.c.session_id != session_id, sessions.c.expires_at > now))
+        if since is None:
+            return False
+        _owed(conn, row["key"])
+        conn.execute(known.update().where(known.c.key == row["key"]).values(recorded=0, first_at=since, ip=None, country=None, via=None,
+                                                                            link_hash=None, link_until=None))
+        return True
+    _owed(conn, row["key"])
+    conn.execute(mails.update().where(mails.c.device_key == earlier[0]["key"]).values(device_key=row["key"]))
+    for each in earlier:
+        drop(conn, each["key"])
+    conn.execute(known.update().where(known.c.key == row["key"]).values(
+        {name: earlier[0][name] for name in ("recorded", "first_at", "ip", "country", "via", "link_hash", "link_until", "link_used_at")}))
+    return True
 
 
 def signed_out_itself(conn, session_id: str) -> None:

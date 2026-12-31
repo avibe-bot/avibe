@@ -211,6 +211,46 @@ def test_the_link_ends_a_device_that_the_list_files_under_another_id_by_now(inst
     assert app.get("/api/devices", base_url=ORIGIN).status_code in (401, 403) and not rows(remote_device_sessions)
 
 
+DESKTOP = {"User-Agent": "AvibeDesktop/3.2.14"}
+
+
+def desktop_run(monkeypatch, install, installation):
+    """One run of a Desktop app that keeps nothing of its sign-in, up to the page that says which computer this is."""
+    app = new_browser()
+    sign_in(monkeypatch, install, app, headers={**TUNNEL, **DESKTOP})
+    assert report(app, installation, kind="desktop_app", display_name="Work Mac", app_version="3.2.14", system_version="macOS 26").status_code == 200
+    return app
+
+
+def test_a_desktop_app_that_forgets_its_cookie_is_told_about_once(install, monkeypatch):
+    first = desktop_run(monkeypatch, install, "installation-1")
+    told, written = owed(), rows(remote_known_devices)[0]
+    assert told["next_at"] > told["created_at"] + 60, "nobody is told before the app could say which computer it is"
+    again = desktop_run(monkeypatch, install, "installation-1")
+    device, = rows(remote_known_devices)
+    assert owed()["id"] == told["id"] and owed()["device_key"] == device["key"]
+    assert (device["first_at"], device["link_hash"]) == (written["first_at"], written["link_hash"])
+    assert kinds().count("firstSignedIn") == 1 and kinds().count("signedIn") == 1
+    # Another computer is another device, and so is this one once it was signed out.
+    desktop_run(monkeypatch, install, "installation-2")
+    assert len(rows(remote_new_device_mails)) == 2 and kinds().count("firstSignedIn") == 2
+    assert ask(new_browser(), "/auth/new-device/end", told["token"])["state"] == "done"
+    for each in (first, again):
+        assert each.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+    desktop_run(monkeypatch, install, "installation-1")
+    assert kinds().count("firstSignedIn") == 3
+
+
+def test_a_desktop_app_that_was_here_before_the_update_is_told_about_never(install, monkeypatch):
+    desktop_run(monkeypatch, install, "installation-1")
+    with get_cached_sqlite_engine().begin() as conn:  # As an older version leaves it: a session, and nothing remembered.
+        for table in (remote_known_devices, remote_new_device_mails, device_activity_events):
+            conn.execute(table.delete())
+    desktop_run(monkeypatch, install, "installation-1")
+    device, = rows(remote_known_devices)
+    assert not rows(remote_new_device_mails) and kinds() == ["signedIn"] and (device["standing"], device["recorded"]) == ("seen", 0)
+
+
 def copy_of(browser):
     """What somebody keeps who saved this browser's session before it went on."""
     kept = new_browser()
