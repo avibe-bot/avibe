@@ -925,7 +925,7 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
     }
     monkeypatch.setattr(permissions, 'get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
     cookie, viewer, did = phone(config, 'test-iphone')
-    signed = remote_access.validate_session_cookie(config, damaged.cookie)
+    signed = remote_access.parse_session_cookie(config, cookie)
     assert signed is not None and signed['sub'] == viewer[1] == subject
     actor = resource_access_service.current_resource_context(signed, is_remote=True)
     session_id = 'ses_mobile_synthetic'
