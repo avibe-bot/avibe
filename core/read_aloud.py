@@ -31,7 +31,7 @@ SPEECH_USE = "read-aloud"
 _ROOM = ((10, 10), (22, 10), (50, 14))
 #: The most in any piece: a sentence that is longer is cut, and one that is too short takes the next along up to this.
 _MOST = 50
-#: A letter of a word takes about a third of the time a Chinese character does; a figure or a capital is said by itself.
+#: A letter of an alphabet takes about a third of the time a Chinese character does.
 _LETTER = 0.35
 
 _END = re.compile(r"(?:[。！？!?；;…]+|\.(?=\s|$))[\"'”’」』）)\]]*\s*")
@@ -40,42 +40,22 @@ _GAP = re.compile(r"\s+")
 _CLOSED = re.compile(r"[。！？!?；;…，,、：:.][\"'”’」』）)\]]*$")
 
 
-def _one(char: str) -> float:
-    return 1 if ord(char) >= 0x2E80 or char.isdigit() or char.isupper() else _LETTER
-
-
 def _width(text: str) -> float:
-    return sum(map(_one, text))
+    return sum(1 if ord(char) >= 0x2E80 else _LETTER for char in text)
 
 
 def _fits(text: str) -> int:
     """How many characters of it one piece can hold."""
     room = _MOST
     for n, char in enumerate(text[:MAX_SPEECH_CHARS]):
-        room -= _one(char)
+        room -= 1 if ord(char) >= 0x2E80 else _LETTER
         if room < 0:
             return n
     return min(len(text), MAX_SPEECH_CHARS)
 
 
-#: A UUID, or a run without a hyphen: ``9am-5pm`` and ``claude-3-5-sonnet-20241022`` are names and times joined by one.
-_ID = re.compile(r"(?<!\w)(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\w{7,})(?!\w)", re.ASCII | re.IGNORECASE)
-
-
-def _unless_id(token: re.Match[str]) -> str:
-    """A hash or an id, ``c27d518f4bd2`` or ``msg_0065f3c8``, is no word: said, it is a dozen letters and figures. A name with
-    a number in it, ``iPhone18Pro`` or ``rc49_after_rc50``, is one, and ``1920x1080px`` is a size."""
-    def is_id(part: str) -> bool:
-        kinds = [char.isdigit() for char in part]
-        turns = sum(a != b for a, b in zip(kinds, kinds[1:]))
-        return len(part) >= 7 and not re.match(r"\d+x\d", part) and (turns >= 3 or turns == 2 and bool(re.fullmatch(r"[0-9a-f]+", part)))
-
-    return "" if token[0].count("-") == 4 or any(map(is_id, token[0].split("_"))) else token[0]
-
-
 def _sayable(text: str) -> str:
-    """Without pictures and arrows, which a voice names or stumbles over, and without ids."""
-    text = _ID.sub(_unless_id, text)
+    """Without pictures and arrows, which a voice names or stumbles over."""
     kept = (" " if ord(char) >= 0x2190 and unicodedata.category(char) in {"So", "Sk", "Sm", "Cf", "Mn"} else char for char in text)
     return " ".join("".join(kept).split())
 
@@ -145,12 +125,11 @@ def voice_in_room(conn: Connection, room: str) -> str:
     """The voice of the partner who speaks here, in its topics too; in any other chat the default."""
     from core.bot_voices import DEFAULT_BOT_VOICE
     from core.bots import bot_voice
-    from storage.agent_session_rows import bot_handle_for_session
+    from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, is_bot_session_id
     from storage.rooms import place
 
     person = place(conn, room).person
-    handle = bot_handle_for_session(conn, person)
-    return (bot_voice(conn, handle) if handle else None) or DEFAULT_BOT_VOICE
+    return (bot_voice(conn, person.removeprefix(BOT_SESSION_ID_PREFIX)) if is_bot_session_id(person) else None) or DEFAULT_BOT_VOICE
 
 
 # Whether this Avibe offers it: the last answer of avibe.bot to this instance, kept over a restart.

@@ -11,7 +11,6 @@ type RecoveryProgress = {
   phase: 'waiting' | 'attempting';
   startedAt: number;
   nextEligibleAt: number | null;
-  engineMissing: boolean;
 };
 
 function utcTimestamp(value: unknown): number | null {
@@ -35,8 +34,7 @@ function selectRecovery(snapshot: unknown): RecoveryProgress | null {
     const windowEnd = utcTimestamp(entry.window_end);
     if (startedAt === null || windowEnd === null || windowEnd < startedAt) continue;
     // One label follows the oldest pending request, independent of array order.
-    // Source and reason are diagnostic fields and never participate in display text,
-    // but for the one thing no provider has to do with: the engine still being fetched.
+    // Source/reason are diagnostic fields and never participate in display text.
     if (!selected || startedAt < selected.startedAt
       || (startedAt === selected.startedAt && entry.request_id < selected.requestId)) {
       selected = {
@@ -44,7 +42,6 @@ function selectRecovery(snapshot: unknown): RecoveryProgress | null {
         phase: entry.phase,
         startedAt,
         nextEligibleAt: utcTimestamp(entry.next_eligible_at),
-        engineMissing: entry.reason === 'engine_missing',
       };
     }
   }
@@ -75,9 +72,6 @@ export function useModelHubRecovery(snapshot: unknown, working: boolean): {
 
   if (!recovery || now - recovery.startedAt < REVEAL_AFTER_MS) {
     return { active: recovery !== null, label: null };
-  }
-  if (recovery.engineMissing) {
-    return { active: true, label: t('chat.modelRecovery.engineMissing') };
   }
   if (recovery.phase === 'attempting') {
     return { active: true, label: t('chat.modelRecovery.attempting') };

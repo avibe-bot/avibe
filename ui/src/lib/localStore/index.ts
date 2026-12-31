@@ -25,7 +25,7 @@
 
 import type { SessionSpeed, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
-import { botHandleForSessionId, botSessionIdForHandle, isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
+import { BOT_SESSION_ID_PREFIX, isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
 import { isDetailMessage, isTranscriptMessage } from '../chatMessageTypes';
 import { createIndexedDbOpener } from '../idbOpen';
 import {
@@ -1250,9 +1250,8 @@ export function patchLocalStoreSessionRoute(
   sessionId: string,
   route: { agent_name?: string | null; model?: string | null; reasoning_effort?: string | null; speed?: SessionSpeed },
 ): void {
-  const handle = botHandleForSessionId(sessionId);
-  if (handle) {
-    void writePartnerRoutePatch(handle, route);
+  if (isBotSessionId(sessionId)) {
+    void writePartnerRoutePatch(sessionId.slice(BOT_SESSION_ID_PREFIX.length), route);
     return;
   }
   void writeStoredSessionPatch(sessionId, route);
@@ -1279,7 +1278,7 @@ function matchesPartnerSession(
   if (!handle) {
     return isBotSessionId(sessionId) || row?.visibility === 'topic' || Boolean(row?.partner);
   }
-  const partnerSessionId = botSessionIdForHandle(handle);
+  const partnerSessionId = `${BOT_SESSION_ID_PREFIX}${handle}`;
   return sessionId === partnerSessionId || row?.partner === handle || row?.person_id === partnerSessionId;
 }
 
@@ -1304,16 +1303,16 @@ async function patchStoredSession(sessionId: string, data: SessionActivity): Pro
   if (hasModel) routePatch.model = data.model ?? null;
   if (hasEffort) routePatch.reasoning_effort = data.reasoning_effort ?? null;
   if (hasSpeed) routePatch.speed = data.speed ?? null;
-  const partnerHandle = botHandleForSessionId(sessionId);
-  if (!hasModel && !hasEffort && !hasSpeed && partnerHandle) {
+  if (!hasModel && !hasEffort && !hasSpeed && isBotSessionId(sessionId)) {
     routePatch.agent_name = null;
     routePatch.model = null;
     routePatch.reasoning_effort = null;
     routePatch.speed = null;
   }
-  if (partnerHandle && Object.keys(routePatch).length > 0) {
+  if (isBotSessionId(sessionId) && Object.keys(routePatch).length > 0) {
+    const handle = sessionId.slice(BOT_SESSION_ID_PREFIX.length);
     if (Object.keys(patch).length > 0) await writeStoredSessionPatch(sessionId, patch);
-    await writePartnerRoutePatch(partnerHandle, routePatch);
+    await writePartnerRoutePatch(handle, routePatch);
     return;
   }
   const combined = { ...patch, ...routePatch };
@@ -1328,7 +1327,7 @@ async function writePartnerRoutePatch(
   for (const [id, entry] of hot) {
     if (matchesPartnerSession(id, entry.session, handle)) applyHotSessionPatch(id, patch);
   }
-  const anchorId = handle ? botSessionIdForHandle(handle) : MAIN_BOT_SESSION_ID;
+  const anchorId = handle ? `${BOT_SESSION_ID_PREFIX}${handle}` : MAIN_BOT_SESSION_ID;
   const ticket = ticketFor(anchorId, Date.now());
   const writer = await writerFor(ticket);
   if (!writer) return;

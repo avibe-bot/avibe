@@ -259,7 +259,7 @@ def _bot_blocks(bot: BotPromptInfo) -> list[RenderedPromptBlock]:
 
 
 def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str, resolved_cwd: str | None = None, lexical_only: bool = False) -> Optional[BotPromptInfo]:
-    """The Bot a Turn runs as: its Agent is the Bot's, and it runs in the Bot's directory (or retained chat workdir).
+    """The Bot a Turn runs as: its Agent is the Bot's, and it runs in the Bot's directory.
 
     This is the one rule for the Bot sections, and it needs no Session id: the Bot's own Session runs there, and so
     does every fork of it, since forks keep the source's directory (``bots.md`` D7). A fork therefore shares its
@@ -274,11 +274,10 @@ def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str, resolved_cwd:
     bot = bot_from_agent(agent) if agent is not None else None
     if bot is None:
         return None
-    expected_dir = bot.session_workdir
-    if cwd != expected_dir:
+    if cwd != str(bot.directory):
         # Only the Avibe-owned directory can require normalization here.
         # A Turn supplies its physical cwd from inside the bounded read.
-        if lexical_only or (resolved_cwd or os.path.realpath(cwd)) != os.path.realpath(expected_dir):
+        if lexical_only or (resolved_cwd or os.path.realpath(cwd)) != os.path.realpath(bot.directory):
             return None
     return BotPromptInfo(
         handle=bot.handle,

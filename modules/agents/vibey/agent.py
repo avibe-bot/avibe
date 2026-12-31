@@ -549,10 +549,8 @@ class VibeyAgent(BaseAgent):
             return await self._settle_stopped(turn)
         folder = inputs.result()
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
-        turn.app_rooms, speaks_in_apps = await asyncio.to_thread(self._session_app_flags, session_id)
-        self._start_agent(
-            turn, cwd, folder.environment, speaks_by_send=speaks_by_send, speaks_in_apps=speaks_in_apps,
-        )
+        turn.app_rooms = await asyncio.to_thread(has_bound_room, self._engine, session_id)
+        self._start_agent(turn, cwd, folder.environment, speaks_by_send=speaks_by_send)
         turn.agent.defer_command_path = folder.defer_command_path
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
@@ -1523,16 +1521,6 @@ class VibeyAgent(BaseAgent):
         backoff = min(policy.max_delay_s, policy.initial_delay_s * 2**turn.continuations)
         return elapsed + backoff >= policy.max_elapsed_s
 
-    def _session_app_flags(self, session_id: str) -> tuple[bool, bool]:
-        app_rooms = has_bound_room(self._engine, session_id)
-        if bot_handle_for_session_id(session_id) is not None:
-            return app_rooms, True
-        try:
-            with self._engine.connect() as conn:
-                return app_rooms, is_bot_session(conn, session_id)
-        except Exception:
-            return app_rooms, False
-
     def _start_agent(
         self,
         turn: _Run,
@@ -1540,13 +1528,12 @@ class VibeyAgent(BaseAgent):
         environment: Mapping[str, str],
         *,
         speaks_by_send: bool = False,
-        speaks_in_apps: bool | None = None,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, environment,
-            source_filter_hooks=hooks, speaks_by_send=speaks_by_send, speaks_in_apps=speaks_in_apps,
+            source_filter_hooks=hooks, speaks_by_send=speaks_by_send,
         )
         turn.cwd = cwd
 
@@ -1630,7 +1617,6 @@ class VibeyAgent(BaseAgent):
         *,
         source_filter_hooks: LocalFilter | None = None,
         speaks_by_send: bool = False,
-        speaks_in_apps: bool | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
 
@@ -1656,11 +1642,7 @@ class VibeyAgent(BaseAgent):
             discard_blank_final=None if speaks_by_send else discard_blank_final,
             closing=closing if speaks_by_send else None,
             speaks_by_send=speaks_by_send,
-            speaks_in_apps=(
-                speaks_in_apps
-                if speaks_in_apps is not None
-                else bot_handle_for_session_id(session_id) is not None
-            ),
+            speaks_in_apps=bot_handle_for_session_id(session_id) is not None,
             models=router,
             tools=(),
             hooks=(),
@@ -1818,25 +1800,20 @@ class VibeyAgent(BaseAgent):
         def preview_policy():
             tid = (request.context.platform_specific or {}).get('turn_token')
             with self._engine.connect() as conn:
-                return (
-                    turn_speech.marked(conn, tid)
-                    if tid
-                    else turn_speech.speaks_in_snapshot(turn_speech.snapshot(conn, session_id, BACKEND))
-                )
+                return turn_speech.marked(conn, tid) if tid else turn_speech.snapshot(conn, session_id, BACKEND) != '{}'
 
         speaks_by_send = await asyncio.to_thread(preview_policy)
         folder = await self._prompt_inputs(
             request, session_id, cwd, model=selected.endpoint.model_id, speaks_by_send=speaks_by_send, preview=True,
         )
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
-        app_rooms, speaks_in_apps = await asyncio.to_thread(self._session_app_flags, session_id)
         agent = self._build_agent(
             request, session_id, router, cwd, folder.environment,
-            speaks_by_send=speaks_by_send, speaks_in_apps=speaks_in_apps,
+            speaks_by_send=speaks_by_send,
         )
         prepared = await self._prepare_prompt(
             agent, request, router, folder, builtin_agent=builtin_agent, persist=False, speaks_by_send=speaks_by_send,
-            app_rooms=app_rooms,
+            app_rooms=await asyncio.to_thread(has_bound_room, self._engine, session_id),
         )
         return agent, router, prepared
 

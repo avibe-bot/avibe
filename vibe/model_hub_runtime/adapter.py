@@ -2284,7 +2284,6 @@ class CLIProxyEngineAdapter:
                 verified=False,
                 listen_port=None,
                 error_key=None,
-                error_reason=None,
             )
             loop.call_soon_threadsafe(self._resolve_install_admission, admission, installing)
 
@@ -2552,8 +2551,6 @@ class CLIProxyEngineAdapter:
             last_check_iso=status.get("last_check"),
             host_platform=raw.get("host_platform"),
             error_key=status.get("error_key"),
-            error_reason=status.get("error_reason"),
-            download_progress=status.get("download_progress"),
             manifest=raw.get("manifest"),
             committed_release=raw.get("committed_release"),
             running_release=raw.get("running_release"),
@@ -2567,7 +2564,6 @@ class CLIProxyEngineAdapter:
                 verified=False,
                 listen_port=None,
                 error_key=None,
-                error_reason=None,
             )
         return projected
 

@@ -763,7 +763,7 @@ def resolve_room_input(
 
     topic = rooms.topic_of(delivery)
     if first.get("platform") in IM_PLATFORMS and first.get("source") == "user":
-        return RoomInputEntry(rooms.address_of(session_id, conn=conn))  # His message there has no number of ours.
+        return RoomInputEntry(rooms.address_of(session_id))  # His message there has no number of ours.
     if first.get("platform") != "avibe" or not (topic or first.get("source") == "user"):
         return None
     title = hint = None
@@ -772,7 +772,7 @@ def resolve_room_input(
         title = topic_list.given_title(conn, topic)
         hint = None if title else topic_title_hint(topic)
     shown = rooms.shown_id(str(delivery.get("message_id") or delivery["id"]))
-    return RoomInputEntry(topic or rooms.address_of(session_id, conn=conn), room_numbers.number_for(conn, topic or session_id, shown), title, hint)
+    return RoomInputEntry(topic or rooms.address_of(session_id), room_numbers.number_for(conn, topic or session_id, shown), title, hint)
 
 
 _HOST_PREFIX_TAGS = ("<environment>\n", "<instructions_notice>\n", "<fork>\n")

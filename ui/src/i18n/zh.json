@@ -6488,9 +6488,7 @@
         "and": "{{first}}和 {{second}}",
         "commands_one": "{{count}} 个正在跑的命令会停掉，不会再开始。",
         "commands_other": "{{count}} 个正在跑的命令会停掉，不会再开始。"
-      },
-      "bodyFromChat": "对话和记忆都会保留，它变回「{{project}}」里的话题「{{title}}」，可以接着聊。",
-      "bodyFromChatNoProject": "对话和记忆都会保留，它变回话题「{{title}}」，不在哪个项目里，可以接着聊。"
+      }
     },
     "notForDefaultAgent": "它是默认 Agent，先把默认换成别的 Agent 才能设为伙伴。",
     "menu": {
@@ -6642,23 +6640,6 @@
       "failed": "试听暂时放不出来，再点一次。",
       "speaking": "正在念",
       "unsaved": "没有存上，再点一次。"
-    },
-    "fromChat": {
-      "menu": "变成伙伴",
-      "otherProgram": "只有 Vibey 的话题能变成伙伴，这个话题是 {{backend}} 的。",
-      "title": "变成伙伴",
-      "description": "对话和记忆都会保留，这里就是它的主对话。它从「{{project}}」搬到伙伴里。",
-      "descriptionNoProject": "对话和记忆都会保留，这里就是它的主对话。它会出现在伙伴里。",
-      "viewersNotice": "这台 Avibe 的查看者会看到这里的对话，包括以前的。",
-      "later": "头像和职责以后可以改。",
-      "confirm": "变成伙伴",
-      "done": "{{name}}已成为伙伴",
-      "failed": "没有变成，再试一次。",
-      "name": "名称",
-      "namePlaceholder": "例如：首席安全官",
-      "nameRequired": "请给伙伴起个名字。",
-      "full": "最多 {{max}} 位伙伴（不含{{main}}），移出一位后可以再添加",
-      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {
@@ -7365,7 +7346,6 @@
     "streaming": "实时输出中",
     "thinking": "思考中…",
     "modelRecovery": {
-      "engineMissing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waitingMinutes": "等待重试，预计 {{minutes}} 分钟",
       "waiting": "等待重试…",
@@ -9403,11 +9383,9 @@
       "stageLabel": "供应商接入模型网关，再统一路由到助手",
       "gatewayName": "模型网关",
       "gatewayTagline": "一次接入，多个助手共用",
-      "gatewayInstalling": "正在下载模型要用的组件…",
-      "gatewayInstallingProgress": "正在下载模型要用的组件… {{downloaded}} / {{total}} MB",
+      "gatewayInstalling": "正在安装模型网关…",
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",
-      "gatewayDownloadStopped": "下载没有成功，连上网以后会自动继续。",
       "cardKeyDetected": "检测到 API Key {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "已接入模型网关",
@@ -9463,7 +9441,6 @@
       "actionContinue": "继续，选择 AI 助手",
       "actionAdd": "添加订阅或 API Key",
       "later": "稍后再配",
-      "actionDownloading": "正在下载…",
       "actionConnecting": "正在连接…",
       "actionChecking": "正在检查连接…",
       "addTitle": "添加订阅或 API Key",
@@ -11176,7 +11153,7 @@
         "end": {
           "fileChanged": "没寄出：{{name}} 在传完之前改过了，要重写一封",
           "fileIsOurs": "没寄出：{{name}} 是 Avibe 自己的数据，不往外寄",
-          "takesNoFiles": "没寄出：对方的 Avibe 要更新以后才能收文件",
+          "takesNoFiles": "没寄出：对方的 Avibe 可能还没更新，或者那边、avibe.bot 暂时不收文件",
           "filesFull": "没寄出：给对方的文件太多，放不下",
           "filesMissing": "没寄出：文件没有都传到，要重写一封",
           "notUp": "没寄出：七天没有传完"

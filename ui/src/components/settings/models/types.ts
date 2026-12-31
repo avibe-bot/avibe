@@ -918,11 +918,6 @@ export type RuntimeManifest = {
   assets: RuntimeManifestAsset[];
 };
 
-export type RuntimeDownloadProgress = {
-  downloaded_bytes: number;
-  total_bytes?: number;
-};
-
 export type RuntimeDependency = {
   contract_version: typeof CONTRACT_VERSION;
   /** Persisted user intent. Older runtime payloads omit it. */
@@ -937,8 +932,6 @@ export type RuntimeDependency = {
     health: RuntimeHealth;
     last_check?: string | null;
     error_key?: 'settings.models.install.fail.detail' | null;
-    error_reason?: string | null;
-    download_progress?: RuntimeDownloadProgress | null;
   };
 };
 

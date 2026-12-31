@@ -254,7 +254,7 @@ function makeSession(id = BOT_SESSION): WorkbenchSession {
     created_at: '2026-12-22T07:00:00Z',
     updated_at: '2026-12-22T07:00:00Z',
     last_active_at: '2026-12-22T07:00:00Z',
-    metadata: room.kind === 'main' ? { kind: 'bot' } : {},
+    metadata: { kind: 'bot' },
     ...room.fields,
   };
 }

@@ -642,7 +642,7 @@ _MEMBER_HTTP_RULES = tuple(
         ("POST", r"^/api/settings/assistants/trial$"),
         # Partners. Who only reads sees the list, a picture and the card (_VIEWER_HTTP_RULES).
         ("GET", r"^/api/sessions/main$"),
-        ("POST", r"^/api/bots(?:/(?:set|from-chat|handle-suggestion))?$"),
+        ("POST", r"^/api/bots(?:/(?:set|handle-suggestion))?$"),
         ("PATCH", r"^/api/bots/[^/]+$"),
         ("DELETE", r"^/api/bots/[^/]+$"),
         ("PUT", r"^/api/bots/[^/]+/avatar$"),

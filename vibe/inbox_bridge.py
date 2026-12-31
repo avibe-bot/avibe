@@ -84,10 +84,10 @@ def _set_bridge_connected(connected: bool) -> None:
     broker.publish(WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT, {"connected": connected})
 
 
-def publish_bot_update(handle, *, from_chat=False, moved=None) -> bool:
-    """Only a handle (plus optional topic-list move) crosses processes. Derive chat invalidation from the current visible row."""
-    from core.bots import is_valid_handle
-    from storage.agent_session_rows import bot_route_row, bot_session_id_for_handle
+def publish_bot_update(handle, *, from_chat=False) -> bool:
+    """Only a handle crosses processes. Derive the chat invalidation from the current visible row."""
+    from core.bots import bot_session_id, is_valid_handle
+    from storage.agent_session_rows import bot_route_row
     from storage.db import get_cached_sqlite_engine
 
     if not is_valid_handle(handle):
@@ -95,7 +95,7 @@ def publish_bot_update(handle, *, from_chat=False, moved=None) -> bool:
     row = None
     try:
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            row = bot_route_row(conn, bot_session_id_for_handle(conn, handle))
+            row = bot_route_row(conn, bot_session_id(handle))
     except Exception:
         logger.debug("Bot session invalidation unavailable", exc_info=True)
     if from_chat and not row:
@@ -104,14 +104,6 @@ def publish_bot_update(handle, *, from_chat=False, moved=None) -> bool:
     if row:
         broker.publish("session.activity", dict(event="updated", session_id=row.id, scope_id=None,
                                                 title=row.title, visibility=row.visibility, pinned=bool(row.pinned)))
-    if isinstance(moved, dict) and isinstance(moved.get("session_id"), str) and moved["session_id"]:
-        moved_payload = {"event": "moved", "session_id": moved["session_id"]}
-        if "previous_project_id" in moved:
-            moved_payload["previous_project_id"] = moved["previous_project_id"]
-        if "project_id" in moved:
-            moved_payload["project_id"] = moved["project_id"]
-        if len(moved_payload) > 2:
-            broker.publish("session.activity", moved_payload)
     return True
 
 
@@ -168,12 +160,7 @@ async def run_inbox_bridge() -> None:
                         if is_valid_handle(handle):
                             broker.publish("bots.changed", {"handle": handle, "order_only": True})
                     else:
-                        handle = data.get("handle") if isinstance(data, dict) else None
-                        moved = data.get("moved") if isinstance(data, dict) else None
-                        if isinstance(moved, dict):
-                            await asyncio.to_thread(publish_bot_update, handle, moved=moved)
-                        else:
-                            await asyncio.to_thread(publish_bot_update, handle)
+                        await asyncio.to_thread(publish_bot_update, data.get("handle") if isinstance(data, dict) else None)
                     continue
                 broker.publish(event_type, data)
         except asyncio.CancelledError:

@@ -385,15 +385,7 @@ _THERE = ("s.status = 'active' AND NOT (json_valid(s.metadata_json) AND json_val
 
 
 def _session_of(conn: Connection, address: str) -> str | None:
-    from storage.agent_session_rows import bot_session_id_for_handle
-
-    candidates = [address]
-    resolved = bot_session_id_for_handle(conn, address)
-    if resolved and resolved not in candidates:
-        candidates.append(resolved)
-    if f"ses_{address}" not in candidates:
-        candidates.append(f"ses_{address}")
-    for candidate in candidates:
+    for candidate in (address, f"ses_{address}"):
         if conn.execute(sql(f"SELECT 1 FROM agent_sessions s LEFT JOIN agents a ON a.id = s.agent_id WHERE s.id = :sid AND s.visibility <> 'topic' AND {_THERE}"),
                         {"sid": candidate}).first():
             return candidate

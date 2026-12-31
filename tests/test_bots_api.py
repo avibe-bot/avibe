@@ -37,7 +37,6 @@ def test_readers_see_the_roster_and_managers_change_it():
     for method, path in (
         ("POST", "/api/bots"),
         ("POST", "/api/bots/set"),
-        ("POST", "/api/bots/from-chat"),
         ("POST", "/api/bots/handle-suggestion"),
         ("PATCH", "/api/bots/cso"),
         ("GET", "/api/bots/cso/remove-preview"),

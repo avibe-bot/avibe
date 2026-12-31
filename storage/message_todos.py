@@ -120,7 +120,7 @@ def _rooms(conn, ids, context, *, todo):
             continue
         if not manager and not access.get_effective_session_role(conn, context, sid, bot_conversation=True):
             continue
-        result[sid] = dict(session_id=sid, partner=rooms.address_of(person, conn=conn) if person else None, topic=title if topic else None,
+        result[sid] = dict(session_id=sid, partner=rooms.address_of(person) if person else None, topic=title if topic else None,
                            title=title, ended=status == 'archived', archived=meta.get('archived') or {})
     return result
 

@@ -56,8 +56,7 @@ def _allocate(conn, sid, row):
     if is_partner_topic(sid):
         sender = conn.exec_driver_sql('''SELECT b.id FROM agent_sessions t
             JOIN agents a ON a.id=json_extract(t.metadata_json,'$.partner_agent_id')
-            JOIN agent_sessions b ON b.id=coalesce(nullif(json_extract(a.metadata_json,'$.bot.session_id'),''),
-                'ses_'||json_extract(a.metadata_json,'$.bot.handle')) AND b.agent_id=a.id
+            JOIN agent_sessions b ON b.id='ses_'||json_extract(a.metadata_json,'$.bot.handle') AND b.agent_id=a.id
             WHERE t.id=? AND t.visibility='topic' ''', (sid,)).scalar()
         if not sender:
             return

@@ -498,7 +498,6 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'prepareVaultBitcoinAddressTypes',
   'previewSkillSource',
   'probeShowPageAccess',
-  'promoteChatToBot',
   'putMessageKeep',
   'putMessageTodo',
   'reactToMessage',

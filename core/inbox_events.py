@@ -227,12 +227,7 @@ def publish_run_updated(**kwargs: Any) -> None:
     bus.publish(RUNS_UPDATED_EVENT, run_updated_payload(**kwargs))
 
 
-def publish_bots_changed(
-    handle: str,
-    *,
-    order_only: bool = False,
-    moved: dict[str, Any] | None = None,
-) -> None:
+def publish_bots_changed(handle: str, *, order_only: bool = False) -> None:
     """Refetch the Owner's Bot list after commit, regardless of the writer's process.
 
     Controller writes use its bus. Other writers reuse the internal events bridge,
@@ -240,15 +235,10 @@ def publish_bots_changed(
     echo suppression as Vault updates. No route or CLI command publishes again.
     ``order_only=True`` marks a recency or status-line update where the partner's
     route and profile did not change, so cached routes stay warm.
-    ``moved`` optionally carries a promoted/returned chat's topic-list move payload
-    so HTTP, CLI (``vibe bot remove``), and Controller callers update open topic lists
-    through the same single path.
     """
     payload: dict[str, Any] = {"handle": handle}
     if order_only:
         payload["order_only"] = True
-    if isinstance(moved, dict):
-        payload["moved"] = dict(moved)
     _publish_change(BOTS_CHANGED_EVENT, payload)
 
 
@@ -280,11 +270,7 @@ def _publish_change(topic: str, payload: dict) -> None:
             if is_valid_handle(handle):
                 broker.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
         else:
-            moved = payload.get("moved")
-            if isinstance(moved, dict):
-                publish_bot_update(payload.get("handle"), moved=moved)
-            else:
-                publish_bot_update(payload.get("handle"))
+            publish_bot_update(payload.get("handle"))
     else:
         broker.publish(topic, payload)
     try:

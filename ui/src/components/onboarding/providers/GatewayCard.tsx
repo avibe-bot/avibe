@@ -11,7 +11,6 @@ import { ExternalLink, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import type { GatewayAdoptionFailure } from '@/components/settings/models/gatewayAdoption';
-import type { RuntimeDownloadProgress } from '@/components/settings/models/types';
 import { Button } from '@/components/ui/button';
 import type { TranslationKey } from '@/i18n/types';
 
@@ -27,28 +26,6 @@ const PHASE_LINE = {
 } as const satisfies Record<GatewayPhase, TranslationKey>;
 
 const BUSY: ReadonlySet<GatewayPhase> = new Set<GatewayPhase>(['installing', 'starting']);
-
-const BYTES_PER_MB = 1_000_000;
-
-const formatDownloadProgressMb = (
-  progress: RuntimeDownloadProgress | null | undefined,
-): { downloaded: number; total: number } | null => {
-  if (!progress) return null;
-  const { downloaded_bytes: downloadedBytes, total_bytes: totalBytes } = progress;
-  if (
-    typeof totalBytes !== 'number'
-    || !Number.isFinite(totalBytes)
-    || totalBytes <= 0
-    || typeof downloadedBytes !== 'number'
-    || !Number.isFinite(downloadedBytes)
-    || downloadedBytes < 0
-  ) {
-    return null;
-  }
-  const total = Math.max(1, Math.round(totalBytes / BYTES_PER_MB));
-  const downloaded = Math.min(total, Math.max(0, Math.round(downloadedBytes / BYTES_PER_MB)));
-  return { downloaded, total };
-};
 
 /** Where 「查看安装指南」 goes: the guide the contract names, in the language the
  *  person is reading. It ships a Chinese counterpart, and sending someone who is
@@ -76,52 +53,32 @@ const installGuideUrl = (language: string): string =>
 export const GatewayCard: FC<{
   phase: GatewayPhase;
   failedStep?: GatewayAdoptionFailure['step'] | null;
-  downloadProgress?: RuntimeDownloadProgress | null;
-  downloadStopped?: boolean;
   onRetry?: (() => void) | null;
-}> = ({ phase, failedStep, downloadProgress, downloadStopped = false, onRetry }) => {
+}> = ({ phase, failedStep, onRetry }) => {
   const { t, i18n } = useTranslation();
   const busy = BUSY.has(phase);
   const bad = phase === 'failed' || phase === 'unsupported';
-  const progressMb = phase === 'installing' ? formatDownloadProgressMb(downloadProgress) : null;
-  const stoppedDownload = phase === 'failed' && downloadStopped;
-  const liveStatusLine = phase === 'installing'
-    ? t('onboarding.providers.gatewayInstalling')
-    : stoppedDownload
-      ? t('onboarding.providers.gatewayDownloadStopped')
-      : t(PHASE_LINE[phase]);
-  const statusLine = phase === 'installing' && progressMb !== null
-    ? t('onboarding.providers.gatewayInstallingProgress', progressMb)
-    : liveStatusLine;
 
   return (
     <div
       className="setup-gateway"
       data-state={phase}
       {...(bad && failedStep ? { 'data-failed-step': failedStep } : {})}
-      {...(stoppedDownload ? { 'data-failure-kind': 'download-stopped' } : {})}
+      // The whole card is one status: a reader should hear what the gateway is
+      // doing, not a name and then, separately, a line that changed.
+      role="status"
+      aria-live="polite"
     >
       <span className="setup-gateway-name">{t('onboarding.providers.gatewayName')}</span>
-      <span
-        className="setup-gateway-tagline"
-        {...(bad ? { 'data-tone': 'error' } : {})}
-        {...(progressMb === null ? { role: 'status', 'aria-live': 'polite' as const } : {})}
-      >
+      <span className="setup-gateway-tagline" {...(bad ? { 'data-tone': 'error' } : {})}>
         {busy && (
           <RefreshCw
             className="setup-gateway-spinner motion-safe:animate-spin inline-block align-[-2px] me-1.5"
             aria-hidden="true"
           />
         )}
-        {statusLine}
+        {t(PHASE_LINE[phase])}
       </span>
-      {/* While MB progress is ticking, keep polite live announcements on the stable
-          phase sentence without re-reading the changing byte count every 2 s. */}
-      {progressMb !== null && (
-        <span className="sr-only" role="status" aria-live="polite">
-          {liveStatusLine}
-        </span>
-      )}
       {bad && onRetry && (
         <Button
           type="button"

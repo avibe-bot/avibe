@@ -6488,9 +6488,7 @@
         "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
-      },
-      "bodyFromChat": "Its conversation and memory are kept. It goes back to “{{project}}” as the topic “{{title}}”, and you can go on there.",
-      "bodyFromChatNoProject": "Its conversation and memory are kept. It goes back to being the topic “{{title}}”, in no Project, and you can go on there."
+      }
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",
     "menu": {
@@ -6642,23 +6640,6 @@
       "failed": "The sample did not play. Tap again.",
       "speaking": "Speaking",
       "unsaved": "It was not saved. Tap again."
-    },
-    "fromChat": {
-      "menu": "Turn into a Bot",
-      "otherProgram": "Only a Vibey topic can become a Bot. This one runs on {{backend}}.",
-      "title": "Turn into a Bot",
-      "description": "Its conversation and memory are kept; this becomes its main chat. It moves from “{{project}}” to your Bots.",
-      "descriptionNoProject": "Its conversation and memory are kept; this becomes its main chat. It appears among your Bots.",
-      "viewersNotice": "Viewers of this Avibe will see this conversation, including what was said before.",
-      "later": "Face and role can be changed later.",
-      "confirm": "Turn into a Bot",
-      "done": "{{name}} is a Bot now",
-      "failed": "It did not work. Try again.",
-      "name": "Name",
-      "namePlaceholder": "e.g. Chief Security Officer",
-      "nameRequired": "Give the Bot a name.",
-      "full": "Up to {{max}} Bots, not counting {{main}}. Remove one to add another.",
-      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {
@@ -7365,7 +7346,6 @@
     "streaming": "Streaming",
     "thinking": "Thinking…",
     "modelRecovery": {
-      "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
       "waiting": "Waiting to retry…",
@@ -9403,11 +9383,9 @@
       "stageLabel": "Providers connect to Model Hub, which routes to assistants",
       "gatewayName": "Model Hub",
       "gatewayTagline": "Connect once, share across assistants",
-      "gatewayInstalling": "Downloading what the models need…",
-      "gatewayInstallingProgress": "Downloading what the models need… {{downloaded}} of {{total}} MB",
+      "gatewayInstalling": "Installing Model Hub…",
       "gatewayStarting": "Starting Model Hub…",
       "gatewayNotReady": "Model Hub is not ready. Try again.",
-      "gatewayDownloadStopped": "The download did not finish. It continues by itself once you are online.",
       "cardKeyDetected": "API key detected {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "In Model Hub",
@@ -9463,7 +9441,6 @@
       "actionContinue": "Continue to assistants",
       "actionAdd": "Add subscription or API Key",
       "later": "Set up later",
-      "actionDownloading": "Downloading…",
       "actionConnecting": "Connecting…",
       "actionChecking": "Checking connection…",
       "addTitle": "Add subscription or API Key",
@@ -11176,7 +11153,7 @@
         "end": {
           "fileChanged": "Not sent: {{name}} was changed before it was all sent. The letter has to be written again",
           "fileIsOurs": "Not sent: {{name}} is Avibe’s own data, which goes to nobody",
-          "takesNoFiles": "Not sent: the other Avibe has to be updated before it can take files",
+          "takesNoFiles": "Not sent: the other Avibe may not be updated yet, or files are switched off there or at avibe.bot",
           "filesFull": "Not sent: there are too many files for the other side",
           "filesMissing": "Not sent: not all files got through. The letter has to be written again",
           "notUp": "Not sent: the files did not get through in seven days"
