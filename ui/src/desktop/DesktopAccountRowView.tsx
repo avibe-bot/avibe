@@ -1,9 +1,13 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { RefreshCw, WifiOff } from 'lucide-react';
 import { DirectTag } from '../components/DirectTag';
 import { SidebarStatusRow, StatusDot } from '../components/SidebarStatusRow';
 import type { DesktopClientProjection, DesktopClientView } from './bridge';
+
+/** Restore can wait up to 20 s on a silent network or indefinitely on an OS credential prompt;
+ *  after 5 s fall back to today's row so nobody stands before a dead button. */
+const RESTORE_FALLBACK_MS = 5_000;
 
 export type DesktopAccountRowViewProps = {
   state: DesktopClientProjection;
@@ -20,11 +24,20 @@ export function DesktopAccountRowView({ state, onPresent, localUpdater, instance
   const { t } = useTranslation();
   const remote = state.connection.committed.kind === 'remote';
   const signedIn = state.account.status === 'signed_in';
+  const nativeRestoring = !signedIn && state.account.restoring === true;
+  const [restoreTimedOut, setRestoreTimedOut] = useState(false);
+  if (!nativeRestoring && restoreTimedOut) setRestoreTimedOut(false);
+  useEffect(() => {
+    if (!nativeRestoring) return;
+    const timer = window.setTimeout(() => setRestoreTimedOut(true), RESTORE_FALLBACK_MS);
+    return () => window.clearTimeout(timer);
+  }, [nativeRestoring]);
+  const restoring = nativeRestoring && !restoreTimedOut;
   const busy = state.connection.status === 'switching';
   const offline = state.connection.status === 'remote_unreachable';
   const instance = state.connection.committed.kind === 'local'
     ? state.local.slug ?? t('desktopClient.thisDevice') : state.connection.committed.name;
-  const label = signedIn ? instance : t('desktopClient.signIn');
+  const label = signedIn || restoring ? instance : t('desktopClient.signIn');
   // Below the sidebar footer's line (Max, 2026-11-22 12:51; `AppShellFooter`): no fill until the pointer is
   // on it, then the Settings button's wash, as on the version beside it, over a 28 px area with 8 px
   // corners; the 32 px row centres it. From the left, the status dot, then the name. The dot is centred in the
@@ -34,8 +47,9 @@ export function DesktopAccountRowView({ state, onPresent, localUpdater, instance
   // One click, Enter or Space goes straight to the page: Instances when signed in (owner, 2026-11-28, as
   // on the iPhone), sign-in otherwise. Nothing opens in between, so the button promises no menu: no
   // chevron and no expansion state. The account and its sign-out are on the Instances page.
-  const accountTrigger = <button data-account-trigger type="button" onClick={() => onPresent(signedIn ? 'instances' : 'account')}
-    className="flex h-7 flex-1 items-center gap-1.5 rounded-md pl-2.5 pr-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
+  const accountTrigger = <button data-account-trigger type="button" disabled={restoring}
+    onClick={() => { if (!restoring) onPresent(signedIn ? 'instances' : 'account'); }}
+    className="flex h-7 flex-1 items-center gap-1.5 rounded-md pl-2.5 pr-3 text-left text-xs font-medium text-foreground transition-colors enabled:hover:bg-field-hover enabled:active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
     {/* A fixed 10 px slot centred on the button, not on the name's letters. The icon fills its box where
         the dot leaves 2 px free, so it sits 2 px left: the same clear space before the name in every
         state, and the name does not move. */}

@@ -456,7 +456,7 @@ def test_generated_correspondence_remains_answerable_after_each_restart(client, 
         scratch.dispose()
 
 
-def test_decisions_require_an_explicit_owner_outside_sessions(client):
+def test_decisions_require_an_explicit_manager_outside_sessions(client):
     _receive(client)
     _legacy_hold(client, ROTATED)
     question, = _owner(client).questions()
@@ -464,14 +464,26 @@ def test_decisions_require_an_explicit_owner_outside_sessions(client):
         caller = MailOwner(client.store, BINDING, HOME.label, authority=instance_owner_context(), session_id=sid)
         with pytest.raises(MailError, match="owner_only"):
             caller.block(question.instance_id)
-    for authority in (None, AuthorizationContext(instance_role="member")):
+    for authority in (
+        None,
+        AuthorizationContext(instance_role="viewer"),
+        AuthorizationContext(is_remote=True, instance_role="member"),
+        AuthorizationContext(is_remote=True, instance_role="owner", subject="support-1", instance_access_source="organization_group"),
+    ):
         with pytest.raises(PermissionError):
             caller = MailOwner(client.store, BINDING, HOME.label, authority=authority, session_id="")
             caller.approve(question.instance_id, question.key_id, question.change.current.label, ROTATED)
     with pytest.raises(MailError, match="owner_only"):
+        org_member = AuthorizationContext(instance_role="member", instance_access_source="email", subject="m1",
+                                          is_remote=True, instance_id=BINDING.local_instance_id, instance_kind="organization")
+        MailOwner(client.store, BINDING, HOME.label, authority=org_member, session_id="").block(question.instance_id)
+    with pytest.raises(MailError, match="owner_only"):
         foreign = AuthorizationContext(instance_role="owner", instance_access_source="owner", subject="owner",
                                        is_remote=True, instance_id="foreign")
         MailOwner(client.store, BINDING, HOME.label, authority=foreign, session_id="").block(question.instance_id)
+    personal_member = AuthorizationContext(instance_role="member", instance_access_source="email", subject="m1",
+                                           is_remote=True, instance_id=BINDING.local_instance_id, instance_kind="personal")
+    assert MailOwner(client.store, BINDING, HOME.label, authority=personal_member, session_id="").questions() == [question]
     with invocation_authority(instance_owner_context()), pytest.raises(MailError, match="owner_only"):
         _owner(client).questions()
     assert _owner(client).questions() == [question]

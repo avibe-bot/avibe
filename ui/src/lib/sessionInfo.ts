@@ -52,6 +52,9 @@ export type SessionInfo =
       capabilities: InstanceCapabilities;
       authorization_state: 'current';
       author_id?: string | null;
+      /** Whether the Avibe is this reader's own (`AuthorizationContext.owns_instance`), not one they
+       *  were given a role on. Absent from a session kept by an earlier version. */
+      owns_instance?: boolean;
       /** When the server says this browser's session cookie expires (Unix
        *  seconds), for instances that report it. */
       session_expires_at?: number;
@@ -168,6 +171,7 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
     capabilities,
     authorization_state: 'current',
     ...authorIdField(value.author_id),
+    ...(typeof value.owns_instance === 'boolean' ? { owns_instance: value.owns_instance } : {}),
     ...(typeof value.session_expires_at === 'number' && Number.isFinite(value.session_expires_at)
       ? { session_expires_at: value.session_expires_at }
       : {}),

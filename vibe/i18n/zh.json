@@ -208,6 +208,12 @@
     "device_target_model": "请为设备指定的伙伴选择模型。",
     "targetHint": "请在 Avibe 启用使用 Vibey 后端的伙伴并选择模型，然后运行 vibe device voicebox stop、vibe device voicebox target --bot <handle> 和 vibe device voicebox doctor。"
   },
+  "newDevice": {
+    "signedIn": "一台新设备登录了",
+    "line": "{device}，{country}，{time}",
+    "linePlain": "{device}，{time}",
+    "unknown": "未知设备"
+  },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"

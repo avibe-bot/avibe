@@ -3,6 +3,7 @@
 // never confirm or close a different draft. One tap adds, whatever kind of address it is: nobody is asked, and nobody is told.
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { Check, Info, TriangleAlert, UserPlus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -104,6 +105,8 @@ export function AddFriendDialog({
   onNavigate,
 }: AddFriendDialogProps) {
   const { t } = useTranslation();
+  // To another manager it is the owner's other Avibe, not his own.
+  const isOwner = useInstanceAuthorization().capabilities.is_instance_owner;
   const addressId = useId();
   const nameId = useId();
   const remarkId = useId();
@@ -295,7 +298,7 @@ export function AddFriendDialog({
       };
     } else if (currentFind.same_owner === true) {
       // Scene add-own: plain text (not green).
-      findLine = { text: t('contacts.mailFriends.add.findOwn'), tone: 'plain' };
+      findLine = { text: t(isOwner ? 'contacts.mailFriends.add.findOwn' : 'contacts.mailFriends.add.findOwnManager'), tone: 'plain' };
     } else {
       findLine = {
         text: t('contacts.mailFriends.add.findFound', { avibe: currentFind.avibe }),
@@ -482,7 +485,7 @@ export function AddFriendDialog({
                   avibe: halves?.avibe,
                 })}
               </p>
-              {activePairRefusal ? (
+              {activePairRefusal && isOwner ? (
                 <Button variant="secondary" size="xs" className="self-start" asChild>
                   <ContactsActionLink href={PAIR_AVIBE_HREF} onNavigate={onNavigate}>
                     {t('letters.mailbox.open.goPair')}
@@ -490,7 +493,7 @@ export function AddFriendDialog({
                 </Button>
               ) : null}
             </div>
-          ) : activePairRefusal ? (
+          ) : activePairRefusal && isOwner ? (
             <Button variant="secondary" size="xs" className="self-start" asChild>
               <ContactsActionLink href={PAIR_AVIBE_HREF} onNavigate={onNavigate}>
                 {t('letters.mailbox.open.goPair')}

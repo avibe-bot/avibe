@@ -2228,13 +2228,30 @@ fn install_edge_current(
 ) -> Result<(), String> {
     if automatic {
         tauri::async_runtime::block_on(activity::ready(app))?;
-        automatic_target_current(app, version)?;
     } else {
         let hold = tauri::async_runtime::block_on(activity::update_hold(app));
         set_update_hold(app, hold.clone());
         if hold.is_some() {
             return Err("update_held_by_cutover".into());
         }
+    }
+    install_intent_current(app, generation, remote, automatic, version)
+}
+
+/// Revalidate withdrawal during the bounded drain, without asking whether new
+/// messages arrived behind its admission fence.
+fn install_intent_current(
+    app: &AppHandle,
+    generation: Option<u64>,
+    remote: Option<&RemoteInstallContext>,
+    automatic: bool,
+    version: &str,
+) -> Result<(), String> {
+    if super::is_exiting(app) {
+        return Err("desktop_exiting".into());
+    }
+    if automatic {
+        automatic_target_current(app, version)?;
     }
     install_generation_current(app, generation)?;
     if let Some(remote) = remote {
@@ -2371,12 +2388,29 @@ fn install_in_generation(
                     }
                     let before_exit_remote = install_remote.clone();
                     let before_exit_app = handle.clone();
-                    super::update_install::install_with_before_exit(
+                    let mut drain = super::update_install::optional_update_ticket(
+                        &handle,
+                        handle.state::<super::Shell>().host.update_drain(),
+                    )
+                    .flatten();
+                    let target = super::update_install::install_with_before_exit(
                         &handle,
                         data,
                         &install_version,
+                        &mut drain,
                         || {
                             install_edge_current(
+                                &handle,
+                                generation,
+                                install_remote.as_ref(),
+                                automatic,
+                                &install_version,
+                            )
+                        },
+                        || {
+                            // A newly queued message must not undo an already-draining
+                            // install. Recheck intent and generation, not readiness.
+                            install_intent_current(
                                 &handle,
                                 generation,
                                 install_remote.as_ref(),
@@ -2402,16 +2436,16 @@ fn install_in_generation(
                                 publish_status(&before_exit_app);
                             }
                         },
-                    )
+                    )?;
+                    Ok((target, drain))
                 })
             })
             .await
-            .map_err(|_| "installer task failed")??;
-            Ok::<(), String>(())
+            .map_err(|_| "installer task failed")?
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok((_target, _drain)) => {
                 if let Some(remote) = &remote {
                     set_remote_phase(
                         &app,
@@ -2428,7 +2462,7 @@ fn install_in_generation(
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    super::restart_after_computer_use_shutdown(app);
+                    super::restart_after_computer_use_shutdown(app, _target, _drain);
                 }
             }
             Err(error) => {

@@ -686,7 +686,7 @@ service for subsequent turns.
 - Runtime process, install, and restart metadata state
 - Stable `vibe` launchers that select different installed versions (fails with both paths and versions; `stable-launchers` points them all at the newest one, and changes nothing when two installs tie as the last activation)
 - A running service older than the last activated install (warns)
-- askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js readiness through one dependency diagnostic group
+- askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js readiness through one dependency diagnostic group (on supported `x64`/`arm64` macOS, Windows, and Linux `glibc >= 2.28` hosts using the default packaged Show manifest, Node.js 22.24.0 is downloaded privately into `runtime/node` for Show only on first Show Page use or explicit `vibe runtime prepare`, with no `PATH` change or `npm` requirement; see [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) and [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE))
 - avault's one-time macOS Keychain authorization (warns; Doctor never authorizes, see `vibe vault key authorize`)
 - `vibe doctor --deep` also probes missing dependencies without downloading their bodies
 - managed downloads retry transient HTTP, DNS, timeout, and connection failures with bounded backoff

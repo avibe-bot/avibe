@@ -113,7 +113,7 @@ async def test_one_turn_takes_words_from_two_topics(talk, management_http, capsy
 
 
 @pytest.mark.asyncio
-async def test_the_steps_are_for_the_partners_owner_in_its_main_chat(talk, management_http, tmp_path):  # noqa: F811
+async def test_the_steps_are_for_the_partners_owner_in_its_main_chat(talk, management_http, tmp_project_folder):  # noqa: F811
     """MESSAGE-DELIVERY-345."""
     from storage import projects_service
     from vibe.authorization import AuthorizationContext
@@ -121,7 +121,7 @@ async def test_the_steps_are_for_the_partners_owner_in_its_main_chat(talk, manag
 
     engine, owner, wakes = talk
     with engine.begin() as conn:
-        pid = projects_service.create_project(conn, str(tmp_path))['id']
+        pid = projects_service.create_project(conn, str(tmp_project_folder))['id']
     sid = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': pid}).get_json()['id']
     send(owner, sid)
     tid = await begin(engine, wakes[0])

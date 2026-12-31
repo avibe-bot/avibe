@@ -1849,6 +1849,11 @@ class CLIProxyEngineAdapter:
         """Whether the engine of the Avibe before this one still answers, because this one's is not here yet."""
         return self.lifecycle is not None and self.lifecycle.predecessor is not None
 
+    @property
+    def older_engine_serves(self) -> bool:
+        """Ask this before sending an engine what only this Avibe's own one understands."""
+        return self.lifecycle is not None and self.lifecycle.older_engine_serves
+
     def start_lifecycle_scheduler(self) -> None:
         if self.lifecycle is not None and self._lifecycle_task is None:
             self._lifecycle_task = asyncio.create_task(self._run_lifecycle_scheduler(), name="model-hub-engine-channel")

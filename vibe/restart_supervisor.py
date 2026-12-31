@@ -38,8 +38,10 @@ from vibe.desktop_runtime import (
     is_private_desktop_runtime_path,
 )
 from vibe.launcher_path import cache_running_vibe_path, get_running_vibe_path
+from vibe.program_layer_switch import ProgramSwitch
 from vibe.upgrade import (
     DESKTOP_MANAGED_RUNTIME_ENV,
+    RUNTIME_PREPARE_AUTOMATIC_ENV,
     RestartState,
     _generation_for_path,
     _launcher_generation,
@@ -49,9 +51,10 @@ from vibe.upgrade import (
     get_restart_environment,
     get_safe_cwd,
     install_restart_result,
-    upgrade_result,
-    record_install_restart_locked,
     is_desktop_managed_runtime,
+    record_install_restart_locked,
+    restart_record_is_pending,
+    upgrade_result,
 )
 
 
@@ -523,11 +526,13 @@ def _start_runtime_processes(
     service_start: runtime.ProcessStartInfo | None = None,
     ui_start: runtime.ProcessStartInfo | None = None,
     prewarm: runtime.ServicePrewarm | None = None,
+    launcher: runtime.ServiceLauncher | None = None,
 ) -> StartedRuntime:
     """Start the service, and the UI when this job owns it.
 
     ``service_start`` and ``ui_start`` record what the start created, for a
-    caller that has to undo it.
+    caller that has to undo it. ``launcher`` names another program than the one
+    this job runs (`vibe/program_layer_switch.py`).
     """
 
     from core.services import settings as settings_service
@@ -553,6 +558,7 @@ def _start_runtime_processes(
         initial_ready_timeout=0,
         start_info=service_start,
         prewarm=prewarm,
+        launcher=launcher,
     )
     if start_ui:
         bind_host = runtime.effective_ui_bind_host(config)
@@ -561,6 +567,7 @@ def _start_runtime_processes(
             config.ui.setup_port,
             wait_for_ready=False,
             start_info=ui_start,
+            launcher=launcher,
         )
     else:
         ui_pid = preserved_ui_pid
@@ -667,6 +674,8 @@ def _run_restart_job(
     scope: str = "all",
     prepare_show_runtime: bool = False,
     offline_action: str | None = None,
+    switch: ProgramSwitch | None = None,
+    back_to: str | None = None,
 ) -> int:
     validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     # "service": restart only the service process, leaving the Web UI process
@@ -726,6 +735,9 @@ def _run_restart_job(
         }
         if validated_offline_action is not None:
             payload["offline_action"] = validated_offline_action
+        # Keeps every other restart out, on the way there and on the way back.
+        if program := switch.program if switch is not None else back_to:
+            payload["program"] = program
         if trigger == "upgrade":
             from vibe import __version__
 
@@ -763,6 +775,8 @@ def _run_restart_job(
         if refusal := remote_restart_refusal():
             payload.update(code=refusal['code'], reason=refusal['reason'])
             return fail(refusal['message'], 3, started_at=restart_started_at)
+        if switch is not None and (refusal := switch.prepare(log)):
+            return fail(refusal, 3, started_at=restart_started_at)
         if trigger == "upgrade":
             # The old version answers on while the engine of this one is fetched. Fetched after
             # the stop, every conversation on the Model Hub would wait for it.
@@ -774,7 +788,8 @@ def _run_restart_job(
         if env_prewarm is not None:
             stack.callback(env_prewarm.join)
         prewarm = None
-        if os.name == "posix" and validated_offline_action is None:
+        # The parked interpreter imports this job's own program.
+        if os.name == "posix" and validated_offline_action is None and switch is None:
             prewarm = runtime.ServicePrewarm()
             # Registered before dispatch; the stop executor joins even if UI
             # stop raises. Only successful service publication transfers ownership.
@@ -803,6 +818,8 @@ def _run_restart_job(
                 if holder_pid is not None and holder_pid != old_pid:
                     return fail("service owner changed before ordinary restart", 3, started_at=restart_started_at)
         write("stopping UI and service" if restart_ui else "stopping service (Web UI kept running)")
+        if switch is not None:
+            switch.stopping()
         stop_runtime_started_at = time.monotonic()
         try:
             ui_stopped, ui_timings, stop_ui_seconds, ui_pid, stopped, stop_service_seconds = _stop_runtime_for_restart(
@@ -864,6 +881,8 @@ def _run_restart_job(
         if outcome := payload.get("upgrade_result"):
             # The old runtime has stopped; no successor is confirmed yet.
             outcome["running_version"] = None
+        if switch is not None and (refusal := switch.stopped()):
+            return fail(refusal, 2, started_at=restart_started_at)
         write("starting service")
         service_start = runtime.ProcessStartInfo()
         ui_start = runtime.ProcessStartInfo()
@@ -891,9 +910,11 @@ def _run_restart_job(
                 env_prewarm.join()
             mark_duration("login_path_join_seconds", join_started_at)
             start_runtime_started_at = time.monotonic()
-            started = _start_runtime_processes(
-                start_ui=restart_ui, service_start=service_start, ui_start=ui_start, prewarm=prewarm,
-            )
+            with switch.starting() if switch is not None else contextlib.nullcontext() as launcher:
+                started = _start_runtime_processes(
+                    start_ui=restart_ui, service_start=service_start, ui_start=ui_start, prewarm=prewarm,
+                    launcher=launcher,
+                )
             new_pid, ui_pid = started.service_pid, started.ui_pid
         except runtime.DesktopRuntimeClaimRefused as exc:
             return refuse_start(exc)
@@ -959,6 +980,8 @@ def _run_restart_job(
         recorded_ui_pid = service_status.get("ui_pid") if service_status else ui_pid
         runtime.write_status("running", f"pid={new_pid}", new_pid, _live_ui_pid(recorded_ui_pid))
 
+        if switch is not None and (refusal := switch.ready()):
+            return fail(refusal, 3, started_at=restart_started_at)
         mark_duration("restart_total_seconds", restart_started_at)
         payload.pop("detail", None)
         payload.update(ok=True, state=RestartState.SUCCEEDED.value, new_pid=new_pid, error=None)
@@ -971,7 +994,9 @@ def _run_restart_job(
             collect_install_generations(vibe_path)
 
         if prepare_show_runtime:
-            env = get_restart_environment(vibe_path=vibe_path)
+            base_env = get_restart_environment(vibe_path=vibe_path)
+            env = base_env.copy() if base_env is not None else os.environ.copy()
+            env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
             prepare_command = [
                 *get_restart_command(vibe_path=vibe_path),
                 "runtime",
@@ -1119,6 +1144,26 @@ def _job_generation(vibe_path: str | None, python_executable: str | None) -> str
     return generation.name if generation is not None else None
 
 
+#: How long a restart status whose job cannot be verified counts as under way:
+#: a just-seeded one without a pid, or a live pid whose identity cannot be read.
+_SEED_GRACE_SECONDS = 60.0
+
+
+def restart_under_way() -> dict | None:
+    """The record of the restart that genuinely runs now. A stale one never blocks a restart."""
+
+    path = runtime.get_restart_status_path()
+    record = runtime.read_json(path) or {}
+    pid = record.get("supervisor_pid")
+    if isinstance(pid, int) and not runtime.pid_alive(pid):
+        # A job that has exited runs no restart, whatever its status says.
+        return None
+    # A live pid is the job only while its recorded identity matches: a pid
+    # reclaimed by an unrelated process (notably across a reboot) would
+    # otherwise keep blocking restarts until that process exits.
+    return record if restart_record_is_pending(record, path, grace_seconds=_SEED_GRACE_SECONDS) else None
+
+
 def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
     """Have the running service seed this restart, when it is in the desktop session.
 
@@ -1175,6 +1220,7 @@ def schedule_restart(
     source_checkout: Path | None = None,
     try_activation: bool = False,
     offline_action: str | None = None,
+    program: str | None = None,
 ) -> dict:
     """Serialize restart seeding with staged install activation.
 
@@ -1218,6 +1264,7 @@ def schedule_restart(
             print(OUTSIDE_DESKTOP_SESSION_WARNING, file=sys.stderr)
         return _schedule_restart_locked(
             **arguments,
+            program=program,
             note=OUTSIDE_DESKTOP_SESSION_WARNING if outside else None,
         )
 
@@ -1285,6 +1332,7 @@ def _schedule_restart_locked(
     note: str | None = None,
     source_checkout: Path | None = None,
     offline_action: str | None = None,
+    program: str | None = None,
 ) -> dict:
     """Spawn the detached restart job while the caller owns activation.
 
@@ -1294,6 +1342,13 @@ def _schedule_restart_locked(
     validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     if refusal := remote_restart_refusal():
         return refusal
+    # A change of program decides for minutes whether it stays, and no other job may stop or start
+    # Avibe meanwhile. The caller holds activation, so two cannot both find the way free.
+    if (running := restart_under_way()) is not None and (program is not None or running.get("program")):
+        return {
+            "ok": False, "error": "update_in_progress", "code": "update_in_progress",
+            "message": "Avibe is already restarting to change its version. Try again in a moment.",
+        }
     job_id = uuid.uuid4().hex[:12]
     entry = "from vibe._fast_cli import main; main()"
     if source_checkout is not None:
@@ -1314,6 +1369,8 @@ def _schedule_restart_locked(
         command.append("--prepare-show-runtime")
     if validated_offline_action is not None:
         command.extend(["--offline-action", validated_offline_action])
+    if program is not None:
+        command.extend(["--program", program])
     env = get_restart_environment(vibe_path=vibe_path)
     if python_executable:
         env = dict(os.environ if env is None else env)
@@ -1343,6 +1400,8 @@ def _schedule_restart_locked(
     }
     if validated_offline_action is not None:
         payload["offline_action"] = validated_offline_action
+    if program is not None:
+        payload["program"] = program
     if trigger == "upgrade":
         record_install_restart_locked(job_id=job_id)
         if outcome := install_restart_result(job_id):
@@ -1393,6 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vibe-path")
     parser.add_argument("--prepare-show-runtime", action="store_true")
     parser.add_argument("--offline-action", default=None, choices=sorted(_ALLOWED_OFFLINE_ACTIONS))
+    parser.add_argument("--program", help="start this program layer, or 'sealed', instead of the one that runs")
     # A released scheduler can replace the package before launching this parser.
     # Accept its retired rollback argv so the normal restart still runs, but do
     # not carry any of these values into job state or behavior.
@@ -1413,7 +1473,19 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.offline_action is not None:
         run_kwargs["offline_action"] = args.offline_action
-    return _run_restart_job(**run_kwargs)
+    if args.program is None:
+        return _run_restart_job(**run_kwargs)
+    # This job runs the program that is being left, and stays that program to
+    # its end: whatever the new one turns out to be, the way back is known code.
+    switch = ProgramSwitch(args.program, why=args.trigger)
+    code = _run_restart_job(**run_kwargs, switch=switch)
+    if code == 0:
+        return 0
+    if not switch.go_back():
+        return code  # Nothing had been stopped; the program that ran still does.
+    # The pointer never left that program, so an ordinary restart brings it back.
+    back = {**run_kwargs, "delay_seconds": 0.0, "trigger": "program-layer-back", "back_to": switch.came_from}
+    return _run_restart_job(**back) or code
 
 
 if __name__ == "__main__":

@@ -37,6 +37,17 @@ Each mirrored repository owns one bucket root:
 | `tmux/tmux-builds` | `tmux/` |
 | `BurntSushi/ripgrep` | `ripgrep/` |
 | `cloudflare/cloudflared` | `cloudflared/` |
+| `nodejs/node` (official distribution) | `node/` |
+
+Node is the exception to GitHub discovery. `vibe/node_runtime_manifest.json`
+pins the official distribution under `https://nodejs.org/dist/<tag>/`; the
+mirror constructs the six platform filenames, refuses redirects and checks
+size and SHA-256 before publishing to `node/releases/<tag>/`. Only the
+current pin is indexed. Earlier objects stay in place. The client verifies
+both the archive and executable, on mirror and upstream alike. To refresh,
+verify `SHASUMS256.txt.asc` with the Node release keyring, match all six
+archives, and measure the executable digests from those verified bytes.
+Keep the distribution's `LICENSE` alongside the executable.
 
 `tmux/tmux-builds` is third-party: the ISC-licensed tmux builds the managed
 tmux runtime pins. Its releases are mirrored like Avibe's own, with their

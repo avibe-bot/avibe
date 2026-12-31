@@ -458,13 +458,13 @@ def _request(op, args, sid=ALICE):
 
 
 @pytest.mark.asyncio
-async def test_member_control_uses_the_off_projection_for_an_open_bot(client, monkeypatch):
+async def test_viewer_control_uses_the_off_projection_for_an_open_bot(client, monkeypatch):
     db = client.store.engine
     assert _receive(client).action == "stored"
     key = _queue(client)
     stores = SimpleNamespace(session_engine=db, bind_loop=lambda loop: None)
     controller = SimpleNamespace(cli_control_stores=stores)
-    role = AuthorizationContext(instance_role="member")
+    role = AuthorizationContext(instance_role="viewer")
     monkeypatch.setattr(cli, "_cli_invocation_authority", lambda env: role)
     writes = {"letter.send": dict(address="bob@there", message="not allowed"), "letter.retract": dict(address="bob@there"),
               "mail.propose": dict(address="bob@there", note="why")}
@@ -487,8 +487,7 @@ async def test_member_control_uses_the_off_projection_for_an_open_bot(client, mo
     on = await snapshot()
     for op in writes:
         assert on[op]["execution"] == "not_executed" and on[op]["payload"]["code"] == "instance_access_forbidden"
-    # He manages the partner, so he reads its inbox; the letters in it are not offered to him yet.
-    assert "bob@there" not in json.dumps({op: on[op]["payload"] for op in lists}) and on["inbox.list"]["payload"]["unread"] == 0
+    assert not any(on[op]["payload"]["ok"] for op in lists)
     assert client.status(key).state == "waiting" and _unread(client.store, "alice") == 1
     with invocation_authority(role), db.connect() as conn:
         hidden = {}
@@ -665,7 +664,7 @@ def test_frozen_accepted_receipt_expires_after_fourteen_days_then_seven_more(cli
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["local", "direct", "delegated", "maintenance", "organization", "member", "viewer"])
-async def test_mail_controls_and_roster_only_for_a_direct_personal_owner(homes, monkeypatch, kind):  # noqa: F811
+async def test_mail_controls_and_roster_only_for_who_manages_a_personal_avibe(homes, monkeypatch, kind):  # noqa: F811
     from core.services.who import Roster
 
     homes.start()
@@ -675,11 +674,11 @@ async def test_mail_controls_and_roster_only_for_a_direct_personal_owner(homes, 
     db = service.engine
     models.metadata.create_all(db)
     actor = AuthorizationContext(instance_role=kind if kind in ("member", "viewer") else "owner", subject="test",
-                                 instance_access_source=kind if kind in ("maintenance", "delegated") else "owner",
+                                 instance_access_source=kind if kind in ("maintenance", "delegated") else ("email" if kind in ("member", "viewer") else "owner"),
                                  instance_kind="organization" if kind == "organization" else "personal",
                                  instance_id="Two", is_remote=kind != "local")
     monkeypatch.setattr(cli, "_cli_invocation_authority", lambda env: actor)
-    allowed = kind in ("local", "direct")
+    allowed = kind in ("local", "direct", "member")
     peer = homes.store("Two")
     with db.connect() as conn:
         target = conn.execute(select(models.mail_friends)).one()

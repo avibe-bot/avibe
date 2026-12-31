@@ -134,6 +134,15 @@ describe('letters flag gate (useFriends & useFriendsCount)', () => {
     expect(viewer.result.current.enabled).toBe(false);
     expect(apiFetchMock).not.toHaveBeenCalled();
     expect(connectEventsSpy).not.toHaveBeenCalled();
+
+    const manager = renderHook(() => useFriends(), {
+      wrapper: createWrapper({
+        letters: true,
+        capabilities: { ...OWNER_INSTANCE_CAPABILITIES, is_instance_owner: false, can_manage_instance: true },
+      }),
+    });
+    expect(manager.result.current.enabled).toBe(true);
+    expect(connectEventsSpy).toHaveBeenCalledTimes(1);
   });
 });
 

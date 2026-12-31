@@ -81,7 +81,7 @@ export function HomeGuideChunkLoadFallback() {
 }
 
 /**
- * The Owner's home (ui/design: home/home/a-new-desktop … c-ready-phone; unavailable:
+ * The home of who manages the instance (ui/design: home/home/a-new-desktop … c-ready-phone; unavailable:
  * home/main-bot-unavailable/invalid-desktop … archived-phone): the group whose last block
  * is a composer addressed to the main Bot, with no project to pick. Sending is a message in the main
  * Bot's conversation, and the home opens that conversation once the message is in. Its route is the

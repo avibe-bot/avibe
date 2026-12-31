@@ -25,6 +25,15 @@ describe('activityText · a device no longer listed', () => {
     expect(activityText(t, 'zh', entry('iPhone 15 Pro', { kind: 'signedOut', actor: null }))).toBe('iPhone 15 Pro 已被退出');
   });
 
+  it('says where a first sign-in came from, and that the link in the mail ended a device', async () => {
+    const t = await i18n.changeLanguage('zh');
+    expect(activityText(t, 'zh', entry('Safari · iPhone', { kind: 'firstSignedIn', country: 'CN', ip: '203.0.113.24' })))
+      .toBe('Safari · iPhone 首次登录 · 中国 · 203.0.113.24');
+    expect(activityText(t, 'zh', entry('Safari · iPhone', { kind: 'firstSignedIn' }))).toBe('Safari · iPhone 首次登录');
+    expect(activityText(t, 'zh', entry(null, { kind: 'firstSignedIn', country: 'ZZ9' }))).toBe('一台已不在列表里的设备首次登录');
+    expect(activityText(t, 'zh', entry('Safari · iPhone', { kind: 'signedOut', link: true }))).toBe('Safari · iPhone 已被退出 · 由邮件里的链接操作');
+  });
+
   it('says the same in English', async () => {
     const t = await i18n.changeLanguage('en');
     expect(activityText(t, 'en', entry(null, { kind: 'signedOut', actor: 'Max’s MacBook Pro' })))
