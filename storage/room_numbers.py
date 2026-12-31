@@ -106,9 +106,11 @@ def heard_in_app(conn: Connection, partner: str, delivery_id: str) -> int | None
 
 def older(conn: Connection, sid: str, row: dict) -> None:
     """A message from before this chat had numbers goes on the to-do list: it needs one now, to be named by."""
+    from storage.rooms import place
+
     try:
         with optional_step(conn):
-            _insert(conn, sid, row, sid)
+            _insert(conn, sid, row, place(conn, sid).person)
     except StepFailed:
         logging.getLogger(__name__).warning('Room number unavailable for older Message=%s', row['id'])
 

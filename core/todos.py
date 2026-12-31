@@ -117,20 +117,24 @@ def _refused(code: str, **fields) -> dict:
 
 def _locked(conn: Connection, sid: str, args) -> dict:
     from core import reactions
-    from core.handlers.room_revisions import _scope
     from core.send_address import AddressError, parse_todo
     from core.speech import stopped
     from core.vibe_agents import VibeAgentAccessError
     from storage import message_deliveries
     from storage.rooms import as_called, person_of, spoken_in
-    from vibe.authorization import InstanceAuthorizationError
+    from storage.turn_speech import in_web_chat
+    from storage.workbench_sessions_service import is_session_archived, require_session_turn_authority
+    from vibe.authorization import InstanceAuthorizationError, default_authorization_context, require_instance_role
 
+    authority = default_authorization_context()
     try:
-        own = _scope(conn, sid)
+        require_instance_role(authority, "member")
+        # Also in a chat whose final message is still its answer: the user marks messages there, and only this settles them.
+        if not in_web_chat(conn, sid) or is_session_archived(conn, sid):
+            return _refused("no_todo")
+        require_session_turn_authority(conn, sid, authorization_context=authority)
     except (LookupError, InstanceAuthorizationError, VibeAgentAccessError):
         return _refused("not_owner")
-    if not own:
-        return _refused("no_todo")
     try:
         address, n = parse_todo(args.ref)
     except AddressError:
