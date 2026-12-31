@@ -124,7 +124,7 @@ HELLO = "@'\n你好！我是 Vibey。\n\n---\n[🚀 我有个任务] | [💡 你
 AGAIN = "@'\n你好！刚才我这边的命令一时启动不了，所以回复晚了。\n'@ | vibe send main/{n}"
 LOOKS = 'Get-Command vibe -ErrorAction SilentlyContinue'
 QUOTED = '"你好呀！`n[随便聊聊]" | vibe send main/{n}'
-UNIX = "vibe send main/{n} --todo 'pick one' <<'MSG_END'\nIt is $42.\nMSG_END"
+UNIX = "vibe send --todo 'pick one' main/{n} <<'MSG_END'\nIt is $42.\nMSG_END"
 
 
 @pytest.mark.parametrize('commands, ran, seen', [
@@ -136,8 +136,8 @@ UNIX = "vibe send main/{n} --todo 'pick one' <<'MSG_END'\nIt is $42.\nMSG_END"
     # One ran and was refused: Avibe has said why, and the end is what it chose. Whether one that nobody can read did so, neither.
     ([HELLO, None, AGAIN], [2], []), ([HELLO, None, QUOTED], [2], []), ([HELLO, None, LOOKS], [2], ['你好！我是 Vibey。']),
     ([LOOKS, None], [], []),
-    # One of them did tell him: ``True`` is a word that got there.
-    ([HELLO, True], [], []), ([HELLO, None, True], [], []), ([True, HELLO], [], []),
+    # One of them did tell him: ``True`` is a word that got there, and a script of its own can say one too.
+    ([HELLO, None, './tell.sh'], [], []), ([HELLO, True], [], []), ([HELLO, None, True], [], []), ([True, HELLO], [], []),
 ])
 async def test_where_no_command_starts_he_is_shown_what_the_last_one_was_to_say(engine, slip, tmp_path, commands, ran, seen):  # noqa: F811
     """``None``: it ends on its slip, and the line comes. Behind that it ends so again."""
@@ -146,7 +146,7 @@ async def test_where_no_command_starts_he_is_shown_what_the_last_one_was_to_say(
 
     async def shell(arguments, _ctx):
         at = int(arguments['description'])
-        if commands[at] is True:
+        if commands[at] in (True, './tell.sh'):
             _sent(engine, _turn(request.context), room=True)
             return text_result('Sent as main/2.')
         return error_result('Not sent: there is no such address.' if at in ran else 'The command did not start.', details=None if at in ran else NEVER_RAN)
