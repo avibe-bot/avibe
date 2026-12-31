@@ -10763,6 +10763,7 @@
         "hostHow": "打开 Avibe，点「是我」",
         "noScreen": "那台电脑没有屏幕的话，在它的终端里运行 <command>vibe remote allow</command>。",
         "listening": "在等你确认",
+        "listeningOwner": "在等所有者允许",
         "until": "{{time}} 前有效",
         "signOut": "退出登录",
         "refused": "这台设备没有获准进入这个 Avibe。",

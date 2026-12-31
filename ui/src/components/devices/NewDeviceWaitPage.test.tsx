@@ -80,6 +80,7 @@ describe('a new device that waits', () => {
     render(<NewDeviceWaitPage />);
     expect(await screen.findByText('需要所有者允许，它才能打开这个 Avibe。')).toBeTruthy();
     expect(screen.getByText('这个 Avibe 的所有者')).toBeTruthy();
+    expect(screen.getByText('在等所有者允许')).toBeTruthy();
     for (const words of ['运行 Avibe 的电脑', '常用的设备', 'vibe remote allow', '下面任何一种方式都可以']) expect(screen.queryByText(words)).toBeNull();
     stand = { ...stand, known: true };
     await later();

@@ -300,7 +300,7 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
               <span className="absolute inline-flex size-full rounded-full bg-mint opacity-60 motion-safe:animate-ping" />
               <span className="relative inline-flex size-2 rounded-full bg-mint" />
             </span>
-            {t('devices.guard.wait.listening')}
+            {t(invited ? 'devices.guard.wait.listeningOwner' : 'devices.guard.wait.listening')}
           </span>}
         </div>
         {/* One beside the other where there is room, one under the other on a phone; one surface, hairlines between. */}
