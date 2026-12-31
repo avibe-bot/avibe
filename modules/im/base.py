@@ -578,6 +578,10 @@ class BaseIMClient(ABC):
         """
         return await self.upload_file_from_path(context, file_path, title=title)
 
+    def shows_title(self, title: str, file_path: str, *, is_image: bool) -> bool:
+        """Whether whoever gets the file reads its title there. Only then can the words go without it (``without_file_lines``)."""
+        return False
+
     async def upload_video_from_path(
         self,
         context: MessageContext,

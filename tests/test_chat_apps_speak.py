@@ -34,6 +34,7 @@ def there(talk, tmp_path, monkeypatch):  # noqa: F811
         turn_speech.set_chat_apps(conn, True)
     h = _Harness(engine, tmp_path, 'telegram', [], session_id=SID)
     h.controller.session_turns.in_flight = {}
+    h.controller.im_client.shows_title = lambda *_, **__: True
     for name, value in (('AVIBE_SESSION_ID', SID), ('AVIBE_CALLER_BACKEND', 'codex'), ('AVIBE_CALLER_PLATFORM', 'telegram')):
         monkeypatch.setenv(name, value)
     return SimpleNamespace(engine=engine, h=h, scope=scope, app=h.controller.im_client)
@@ -210,6 +211,25 @@ async def test_a_file_is_not_named_above_itself(there, published, tmp_path, word
     begin(there)
     assert (await ask(there, asks(SID, message=words.format(f'file://{note}'))))['ok']
     assert [text.strip() for text in there.app.sent] == [said]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('order, said', [
+    ('W F C', 'Which one?'), ('W C F', None), ('F W C', 'Which one?'), ('F C', 'note.txt'), ('W C', 'Which one?'), ('W F', 'Which one?')])
+async def test_the_choices_are_there_wherever_the_file_stands(there, published, tmp_path, order, said):  # noqa: F811
+    """As buttons at the end; with something below them they stay a line of the text, as always."""
+    note, given = tmp_path / 'note.txt', []
+    note.write_text('hello')
+    begin(there)
+
+    async def give(context, text, keyboard=None, **_):
+        given.append((text.strip(), [button.text for row in keyboard.buttons for button in row] if keyboard else []))
+        return 'm1'
+
+    there.app.send_markdown_message = give
+    part = {'W': 'Which one?', 'F': f'[note.txt](file://{note})', 'C': '---\n[Yes] | [No]'}
+    assert (await ask(there, asks(SID, message='\n\n'.join(part[each] for each in order.split()))))['ok']
+    assert given == ([(said, ['Yes', 'No'] if 'C' in order else [])] if said else [('Which one?\n\n---\n[Yes] | [No]', [])])
 
 
 @pytest.mark.asyncio

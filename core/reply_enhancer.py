@@ -23,7 +23,7 @@ import re
 import unicodedata
 from bisect import bisect_left
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 from markdown_it import MarkdownIt
@@ -759,10 +759,13 @@ def strip_file_links(text: str) -> str:
     return _strip_file_links(text)
 
 
-def without_file_lines(text: str) -> str:
-    """Without the lines that hold nothing but files: where a file follows the words by itself, its name above it says nothing.
-    In a sentence, a list or a table the name belongs to what is said."""
-    spans = [(match.start(), match.end()) for match in _file_link_matches(text)] if "file://" in text else []
+def without_file_lines(text: str, shows_title: Callable[..., bool]) -> str:
+    """Without the lines that hold nothing but files the app names itself (``shows_title`` of its client): the file follows the
+    words, and its name would stand there twice. In a sentence, a list or a table the name belongs to what is said."""
+    def named(match) -> bool:
+        return all(shows_title(each.label, each.path, is_image=each.is_image) for each in _extract_file_links(match.group()))
+
+    spans = [(match.start(), match.end()) for match in _file_link_matches(text) if named(match)] if "file://" in text else []
     kept: List[str] = []
     at, dropped = 0, False
     for line in text.splitlines(keepends=True):
