@@ -1,4 +1,4 @@
-name: Cold SQLite registry probe
+name: Cold reader-scoped catch-up probe
 on:
   push:
     branches: [probe/sync-cost-sesr6wx9wm4mc]
@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: dc5733566f79732c9bfdcce85ece0b22eeab58c5
+          ref: 91000c87d5888adfe19f88cc618b30f073231ff2
           path: candidate
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -27,7 +27,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           uv sync --locked --no-install-project --python 3.12
-      - name: Cold 1.7M-row registry starts (epoch-4 release build simulation)
+      - name: Cold 1.7M-row conversation reads (epoch-4 release build simulation)
         shell: bash
         run: |
           set -euo pipefail
@@ -67,133 +67,9 @@ jobs:
 
           if phase != 'stable':
               assert VERIFIED_PREDECESSOR_EPOCH == 4
-          from collections import Counter
-          import ctypes
-          import importlib._bootstrap as bootstrap
-          import mmap
-          import re
-
-
-          def cold(path):
-              with path.open('r+b') as fh:
-                  os.fsync(fh.fileno())
-                  for attempt in range(5):
-                      os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                      with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_COPY) as pages:
-                          size = len(pages)
-                          vector = (ctypes.c_ubyte * ((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE))()
-                          address = ctypes.addressof(ctypes.c_char.from_buffer(pages))
-                          if ctypes.CDLL(None, use_errno=True).mincore(ctypes.c_void_p(address), ctypes.c_size_t(size), vector):
-                              raise OSError(ctypes.get_errno())
-                          resident = sum(vector)
-                          print('COLD', phase, 'pages resident', resident, '/', len(vector), flush=True)
-                          if not resident:
-                              return
-                      import time
-                      time.sleep(.2)
-              raise RuntimeError('DB not cold')
-
-
-          class Trace:
-              def __init__(self):
-                  self.sql = Counter()
-                  self.timings = Counter()
-                  self.vm = Counter()
-                  self.imports = Counter()
-                  self.inside = False
-                  self.call = bootstrap._find_and_load
-                  self.connect = sqlite3.connect
-                  self.dbapi = sqlite3.dbapi2.connect
-
-              def load(self, name, *args):
-                  if self.inside:
-                      return self.call(name, *args)
-                  self.inside = True
-                  at = perf_counter()
-                  try:
-                      return self.call(name, *args)
-                  finally:
-                      self.imports[name] += perf_counter() - at
-                      self.inside = False
-
-              def walk(self):
-                  self.vm[self.current] += 1
-                  return 0
-
-              def begin(self, statement):
-                  self.current = ' '.join(statement.split())
-                  self.sql[self.current] += 1
-
-              def start(self):
-                  self.current = ''
-                  trace = self
-                  class Cursor(sqlite3.Cursor):
-                      def execute(self, *args, **kwargs):
-                          at = perf_counter()
-                          try:
-                              return super().execute(*args, **kwargs)
-                          finally:
-                              trace.timings[trace.current] += perf_counter() - at
-
-                  class Connection(sqlite3.Connection):
-                      def cursor(self, *args, **kwargs):
-                          kwargs.setdefault('factory', Cursor)
-                          return super().cursor(*args, **kwargs)
-
-                      def execute(self, *args, **kwargs):
-                          return self.cursor().execute(*args, **kwargs)
-
-                  def connect(*args, **kwargs):
-                      kwargs.setdefault('factory', Connection)
-                      db = self.connect(*args, **kwargs)
-                      db.set_trace_callback(self.begin)
-                      db.set_progress_handler(self.walk, 10000)
-                      return db
-
-                  bootstrap._find_and_load = self.load
-                  sqlite3.connect = sqlite3.dbapi2.connect = connect
-
-              def end(self):
-                  bootstrap._find_and_load = self.call
-                  sqlite3.connect = self.connect
-                  sqlite3.dbapi2.connect = self.dbapi
-                  print('TIMINGS', phase, 'imports', round(sum(self.imports.values()),4), self.imports.most_common(5),
-                        'SQL execute', round(sum(self.timings.values()),4), 'statement count', sum(self.sql.values()),
-                        '10k VM ticks', sum(self.vm.values()), flush=True)
-                  for query, duration in self.timings.most_common(6):
-                      print('SQL_TIME', phase, round(duration,5), self.sql[query], query[:180])
-                  print('MESSAGE_TABLE_SQL', phase, [q[:160] for q in self.sql if re.search(r'\bmessages\b', q, re.I)])
-                  with self.connect('file:' + str(path) + '?mode=ro', uri=True) as conn:
-                      for query in self.sql:
-                          if not re.match('^(?:SELECT|WITH) ',query,re.I):
-                              continue
-                          try:
-                              plan = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query)]
-                          except sqlite3.Error:
-                              continue
-                          if self.vm[query] or re.search(r'\b(messages|state_meta|agent_sessions|alembic_version|sync_changes)\b',query,re.I):
-                              print('PLAN',phase, query[:200], plan[:8])
-                  conn.close()
-
-
-          def disk_bytes():
-              return int(dict(line.split(': ') for line in Path('/proc/self/io').read_text().splitlines())['read_bytes'])
-
-
-          trace = Trace()
-          measuring = phase in ('before','after','second')
-          if measuring:
-              cold(path)
-              trace.start()
-              read_before = disk_bytes()
-
           start = perf_counter()
           importer.ensure_sqlite_state(db_path=path, state_dir=path.parent)
           elapsed = perf_counter() - start
-          if measuring:
-              read_total = disk_bytes() - read_before
-              trace.end()
-              print('DISK',phase,read_total,'bytes read by process')
           print('STARTUP', phase, 'registry ensure seconds', round(elapsed, 4), 'size', path.stat().st_size, flush=True)
           db = sqlite3.connect(path, isolation_level=None)
           db.executescript('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4096; PRAGMA foreign_keys=ON;')
@@ -223,11 +99,131 @@ jobs:
           elif phase == 'before':
               assert revision == revisions['down_revision']
               assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='sync_changes'").fetchone()
-          elif phase in ('after', 'second'):
+          elif phase == 'after':
               assert revision == revisions['revision']
               assert not db.execute('SELECT 1 FROM sync_changes LIMIT 1').fetchone()
               print('UPGRADE empty journal', flush=True)
           db.close()
+          if phase != 'after': sys.exit(0)
+          from collections import Counter
+          import ctypes
+          import importlib._bootstrap as bootstrap
+          import mmap
+          import re
+
+
+          def cold(path):
+              with path.open('r+b') as fh:
+                  os.fsync(fh.fileno())
+                  for attempt in range(5):
+                      os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                      with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_COPY) as pages:
+                          size = len(pages)
+                          vector = (ctypes.c_ubyte * ((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE))()
+                          address = ctypes.addressof(ctypes.c_char.from_buffer(pages))
+                          if ctypes.CDLL(None, use_errno=True).mincore(ctypes.c_void_p(address), ctypes.c_size_t(size), vector):
+                              raise OSError(ctypes.get_errno())
+                          resident = sum(vector)
+                          print('COLD', phase, 'pages resident', resident, '/', len(vector), flush=True)
+                          if not resident:
+                              return
+                      import time
+                      time.sleep(.2)
+              raise RuntimeError('DB not cold')
+
+
+          from sqlalchemy import event
+          from storage import projects_service, project_access_service
+          from storage.db import create_sqlite_engine
+          from storage.room_sync import Pull
+          from vibe.authorization import AuthorizationContext
+          import re
+
+          quiet = 'ses0000000000'
+          busy = 'ses0000000001'
+          viewer = AuthorizationContext(is_remote=True, instance_role='viewer', email='viewer@test.invalid', subject='viewer')
+          owner = AuthorizationContext(is_remote=True, instance_role='owner', subject='owner')
+          engine = create_sqlite_engine(path)
+
+          def pull(conn, context):
+              return Pull(conn, context, context.subject, key=b'no-credentials-in-this-synthetic-home')
+
+          with engine.begin() as conn:
+              folder = path.parent / 'quiet'
+              folder.mkdir()
+              project = projects_service.create_project(conn, str(folder), display_name='quiet')
+              project_access_service.apply_project_access_intent(conn, {
+                  'project_id':project['id'], 'revision':1, 'mode':'restricted',
+                  'bindings':[{'principal_kind':'email','principal_value':viewer.email,'access_role':'viewer'}]})
+              conn.exec_driver_sql('UPDATE agent_sessions SET scope_id=? WHERE id=?', (project['scope_id'],quiet))
+              assert pull(conn, viewer).visible([quiet,busy])['session_ids']==[quiet]
+              assert pull(conn, owner).visible([quiet,busy])['session_ids']==[quiet,busy]
+              vc = pull(conn, viewer).stamp()['sync_cursor']
+              oc = pull(conn, owner).stamp()['sync_cursor']
+              # A week away at 3000 messages/day. 700 are for one busy room.
+              week = 21000
+              conn.exec_driver_sql('''INSERT INTO messages(id,session_id,platform,author,type,created_at,updated_at,content_text,content_json,metadata_json)
+                  VALUES(?1,?2,'avibe','agent','result',?3,?3,?4,'{}','{}')''',
+                  [(f'week_{i:020x}', busy if i < 700 else f'ses{2 + i % 19998:010x}', f'2026-12-{24 + i//3000:02}T00:00:00.{i:06d}Z', 's' * 300) for i in range(week)])
+          engine.dispose()
+          with sqlite3.connect(path) as raw:
+              raw.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+          raw.close()
+          print('WEEK',week,'new',path.stat().st_size,flush=True)
+          plans = {}
+          scans = set()
+          for phase, context, cursor, sid, snapshot in [('quiet',viewer,vc,None,False), ('owner',owner,oc,None,False),
+                                                       ('week',owner,oc,busy,False), ('quiet-snapshot',viewer,None,None,True),
+                                                       ('owner-snapshot',owner,None,None,True), ('quiet-room',viewer,vc,quiet,False)]:
+              cold(path)
+              engine = create_sqlite_engine(path)
+              page = 0
+              count = 0
+              times = []
+              total_sql = 0
+              while True:
+                  calls = []
+                  with engine.connect() as conn:
+                      def record(conn,cursor,sql,params,context,many):
+                          if sql.lstrip().upper().startswith(('SELECT','WITH')):
+                              calls.append((sql, params))
+                      event.listen(conn, 'before_cursor_execute',record)
+                      start = perf_counter()
+                      conn.exec_driver_sql('BEGIN')
+                      reader = pull(conn,context)
+                      if sid:
+                          answer = reader.messages(sid,cursor,200)
+                      elif snapshot:
+                          answer = reader.sessions(None,cursor,200)
+                      else:
+                          answer = reader.sessions(cursor,None,200)
+                      conn.rollback()
+                      elapsed=round((perf_counter()-start)*1000,2)
+                      times.append(elapsed)
+                      event.remove(conn, 'before_cursor_execute',record)
+                      total_sql += len(calls)
+                      for sql, params in calls:
+                          shape = re.sub(r'\?(?:,\s*\?)+','?...', ' '.join(sql.split()))
+                          if shape not in plans:
+                              plan = [r[-1] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN '+sql,params)]
+                              plans[shape]=plan
+                              print('READPLAN', len(plans), phase, shape[:125], '|'.join(plan),flush=True)
+                              scans.update(line for line in plan if re.search(r'\bSCAN (?:main\.)?messages\b',line,re.I))
+                  page += 1
+                  count += len(answer['changes'])
+                  if page==1:
+                      print('FIRST',phase,elapsed,'ms',len(calls),'sql',len(answer['changes']),'rows',answer['has_more'],flush=True)
+                  if not answer['has_more']:
+                      break
+                  assert page < 500
+                  cursor=answer['snapshot_after'] if snapshot else answer['next_cursor']
+              engine.dispose()
+              print('RESULT',phase,'pages',page,'changes',count,'sql',total_sql,'first',times[0],'max',max(times),'sum',round(sum(times),2),'ms',flush=True)
+              if phase in ('quiet','quiet-room'): assert count==0
+              if phase=='week': assert count==min(week,700)
+              if phase=='quiet-snapshot': assert count>=1
+          print('READ REPORT',len(plans),'statement shapes, message scans',sorted(scans),flush=True)
+          assert not scans
           PY_END
           cd baseline
           "$py" "$RUNNER_TEMP/run.py" stamp
@@ -236,4 +232,3 @@ jobs:
           cd ../candidate
           "$py" "$RUNNER_TEMP/run.py" stamp
           "$py" "$RUNNER_TEMP/run.py" after
-          "$py" "$RUNNER_TEMP/run.py" second
