@@ -64,11 +64,12 @@ _ID = re.compile(r"(?<!\w)(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\w{7,})
 
 def _unless_id(token: re.Match[str]) -> str:
     """A hash or an id, ``c27d518f4bd2`` or ``msg_0065f3c8``, is no word: said, it is a dozen letters and figures. A name with
-    a number in it, ``iPhone18Pro`` or ``rc49_after_rc50``, is one, and ``1920x1080px`` is a size."""
+    a number in it, ``iPhone18Pro`` or ``rc49_after_rc50``, is one, ``1920x1080px`` a size, ``2h15min30s`` a time."""
     def is_id(part: str) -> bool:
         kinds = [char.isdigit() for char in part]
         turns = sum(a != b for a, b in zip(kinds, kinds[1:]))
-        return len(part) >= 7 and not re.match(r"\d+x\d", part) and (turns >= 3 or turns == 2 and bool(re.fullmatch(r"[0-9a-f]+", part)))
+        measure = re.match(r"\d+x\d|(\d+d)?(\d+h)?(\d+m(in)?)?(\d+m?s)?$", part)
+        return len(part) >= 7 and not measure and (turns >= 3 or turns == 2 and bool(re.fullmatch(r"[0-9a-f]+", part)))
 
     return "" if token[0].count("-") == 4 or any(map(is_id, token[0].split("_"))) else token[0]
 

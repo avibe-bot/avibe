@@ -441,7 +441,7 @@ def render(conn: Connection, owner: Row, language: str) -> Row | None:
             delivery_ids=[owner['id'], *quota_callers.participants(owner)],
         )
     )
-    if not marked and any(event.get('retry_owner_only') for event in history):
+    if any(event.get('retry_owner_only') for event in history) and not turn_speech.keeps_topics(conn, owner['session_id'], cut['backend']):
         store.retire_not_written(conn, owner['session_id'], owner['id'], reason='quota_participant_lost')
         return None
     if work := latest.get("work_turn_id"):
