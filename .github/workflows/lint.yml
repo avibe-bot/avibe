@@ -326,7 +326,7 @@ jobs:
         if: steps.engine.outputs.changed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 275e150316765a3b5f1e467b249ccdca08327832
+          ref: 2675ab9f7ea742d1307f7b118bef998c82be7545
           path: frozen-producer
           persist-credentials: false
       - name: Validate designated rehearsal and installable assets before merge
