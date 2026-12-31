@@ -11405,10 +11405,15 @@ def _owner_proxy_fields():
 
 
 def _device_owner_fields():
-    from vibe import binding_unbind
+    from vibe import binding_unbind, personal_claims
     fields = _owner_proxy_fields()
-    state = binding_unbind.device_state(_load_remote_access_config())
-    return {**fields, 'unbind': state} if state is not None else fields
+    config = _load_remote_access_config()
+    state = binding_unbind.device_state(config)
+    if state is not None:
+        fields = {**fields, 'unbind': state}
+    if personal_claims.tunnel_renewed_elsewhere(config):
+        fields = {**fields, 'tunnel_renewed_elsewhere': True}
+    return fields
 
 
 @app.route('/api/devices', methods=['GET'])

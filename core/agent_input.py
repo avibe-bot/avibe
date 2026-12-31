@@ -377,6 +377,8 @@ def harness_source(
         answers = spec.get("answers")
         reply = f", answers your {_named(answers, spec.get('answers_words'))}" if type(answers) is int and answers > 0 else ""
         return f"message from {sender}/{number}{reply}"
+    elif trigger == "agent_run" and source_kind == "job_limit":
+        parts = ["command", _token(actor)]
     elif trigger == "agent_run":
         if marked and not origin and source_kind == "cli":
             from core.speaking_texts import cli_input_source
