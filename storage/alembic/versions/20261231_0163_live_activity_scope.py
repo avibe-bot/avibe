@@ -1,4 +1,4 @@
-"""Add tracking scope (turn vs partner) to native Live Activity rows."""
+"""Add tracking scope and last_busy_at to native Live Activity rows."""
 
 from alembic import op
 import sqlalchemy as sa
@@ -17,9 +17,17 @@ def upgrade() -> None:
             "live_activity_trackings",
             sa.Column("scope", sa.String(), nullable=False, server_default="turn"),
         )
+    if "last_busy_at" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("live_activity_trackings")}:
+        op.add_column(
+            "live_activity_trackings",
+            sa.Column("last_busy_at", sa.Integer(), nullable=True),
+        )
 
 
 def downgrade() -> None:
-    if "scope" in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("live_activity_trackings")}:
+    existing = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("live_activity_trackings")}
+    drop = [name for name in ("last_busy_at", "scope") if name in existing]
+    if drop:
         with op.batch_alter_table("live_activity_trackings") as batch_op:
-            batch_op.drop_column("scope")
+            for name in drop:
+                batch_op.drop_column(name)

@@ -74,6 +74,7 @@ def test_head_shaped_unversioned_database_preserves_pending_tracking(tmp_path):
 
 def test_scope_migration_0163_defaults_existing_rows_and_round_trips(tmp_path):
     from pathlib import Path
+    import time
     from storage import migration_policy
 
     migration_path = (
@@ -93,6 +94,10 @@ def test_scope_migration_0163_defaults_existing_rows_and_round_trips(tmp_path):
     epoch = migrations.declared_compatibility_epoch(script, {"20261230_0162"})
     assert migrations.is_proven_additive_successor({"20261230_0162"}, {"20261231_0163"}, epoch, script=script)
     with sqlite3.connect(path) as conn:
+        indexes_before = {
+            (r[1], r[2])
+            for r in conn.execute("SELECT type, name, tbl_name FROM sqlite_master WHERE type = 'index'")
+        }
         conn.execute(
             "INSERT INTO live_activity_trackings ("
             "activity_id, owner_user_key, session_id, turn_id, push_registration_id, activity_token, "
@@ -101,16 +106,40 @@ def test_scope_migration_0163_defaults_existing_rows_and_round_trips(tmp_path):
             ") VALUES ('act-1', 'local', 'ses_main', 'turn-1', ?, ?, 'tracking', 'working', 1, 1, 1, 1, 1, 28801, 1, 0, 0)",
             ("r" * 43, "ab" * 32),
         )
+    t0 = time.monotonic()
     migrations.run_migrations(path, revision="20261231_0163")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0
     with sqlite3.connect(path) as conn:
-        row = conn.execute("SELECT scope FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone()
-        assert row == ("turn",)
+        indexes_after = {
+            (r[1], r[2])
+            for r in conn.execute("SELECT type, name, tbl_name FROM sqlite_master WHERE type = 'index'")
+        }
+        # Zero indexes added or touched on messages, agent_sessions, or any other table.
+        assert indexes_after == indexes_before
+        row = conn.execute("SELECT scope, last_busy_at FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone()
+        assert row == ("turn", None)
+        # 3.2.14 / 3.3.0 compatibility: an older binary omitting scope and last_busy_at still inserts cleanly.
+        conn.execute(
+            "INSERT INTO live_activity_trackings ("
+            "activity_id, owner_user_key, session_id, turn_id, push_registration_id, activity_token, "
+            "status, last_phase, last_timestamp, confirmed_at, requested_at, created_at, updated_at, "
+            "expires_at, started_at, retry_count, retry_at"
+            ") VALUES ('act-old-bin', 'local', 'ses_main', 'turn-2', ?, ?, 'tracking', 'working', 2, 2, 2, 2, 2, 28802, 2, 0, 0)",
+            ("r" * 43, "cd" * 32),
+        )
+        assert conn.execute(
+            "SELECT scope, last_busy_at FROM live_activity_trackings WHERE activity_id = 'act-old-bin'"
+        ).fetchone() == ("turn", None)
+        conn.execute("DELETE FROM live_activity_trackings WHERE activity_id = 'act-old-bin'")
     command.downgrade(migrations.alembic_config(path), "20261230_0162")
     with sqlite3.connect(path) as conn:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(live_activity_trackings)")}
-        assert "scope" not in cols
+        assert "scope" not in cols and "last_busy_at" not in cols
         assert conn.execute("SELECT activity_id FROM live_activity_trackings").fetchall() == [("act-1",)]
     migrations.run_migrations(path, revision="20261231_0163")
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT scope FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone() == ("turn",)
+        assert conn.execute(
+            "SELECT scope, last_busy_at FROM live_activity_trackings WHERE activity_id = 'act-1'"
+        ).fetchone() == ("turn", None)
 

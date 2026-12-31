@@ -288,25 +288,19 @@ push-to-start, frequent updates (`NSSupportsLiveActivitiesFrequentUpdates`), sev
 
 ## 7. Amendment 2 — Partner conversation cards (2026-12-31)
 
-A partner (Bot) conversation — both its main chat (`ses_<handle>`) and any of its topics (`top...`) — follows the partner's ongoing stretch of work rather than a single Turn. A stretch is computed as a **pure function** of durable `session_turns` and `message_deliveries` rows (`storage/live_activity_stretches.py`), with zero stored stretch state and zero writes on the message/Turn path:
+A partner (Bot) conversation — both its main chat (`ses_<handle>`) and any of its topics (`top...`) — follows the partner by its Session ID (`partner:<person>`), never by a single Turn, queue, or stretch name:
 
-- **Authorization:** Viewing a partner topic through Project history alone never grants Live Activity reads, registration, or pushes. Partner Live Activity access requires partner management authority (`project_access_service.can_read_partner_topic`), enforced on HTTP reads/writes and before every publish (including pending retries).
-- **Interval union & Stop cuts:**
-  - Busy is the union of all eligible Turn and Delivery intervals (including the queued wait interval of every batch member after claim/acceptance, outage-route carries, and queued inputs behind steer fences; excluding explicit-Retry holds, ordinary parked carries, and pre-queue composer rejections).
-  - An open interval keeps the union open regardless of shorter ended intervals inside it.
-  - A user-pressed Stop (`person_stop`) cuts the timeline at its moment: any later Turn, Stop-carried input, or unowned delivery crossing that Stop belongs strictly after the cut, while the stopped stretch ends immediately (`phase: "stopped"`, `dismiss_at = ended_at + 3600`).
-  - Outcome is the newest Turn's outcome in the stretch, kept separate from the union end time.
-  - A Retry of the same delivery after 20 s produces a distinct stretch ID (`stretch:d:<delivery_id>:<attempt>`).
-- **Identity & bounded reads (one SQLite read snapshot):**
-  - `GET /api/web-push/live-activities/turn?session_id=<room>&scope=partner` checks live work first (O(1)), then walks backward in pages up to 2,000 eligible rows (excluded rows do not count against the budget; runs once per leave, never on tick) until a 20 s gap or Stop boundary is proven; if none is found within 2,000 eligible rows, offers no card (`409 no_active_turn`) rather than a sliding ID.
-  - Standing cards (`PUT`, `GET /<id>`, `tick`) look up their anchor row by ID and walk **forward** only — so neither 200 rows nor 8 hours can shift a standing card's identity. A stale `PUT` for an ended stretch returns `409 turn_not_active` without displacing a newer active tracking row on that registration.
-  - Legacy callers omitting `scope=partner` receive only `active` real Turn IDs; temporary Agents keep `active`-only admission and single-Turn semantics unchanged.
-- **Quiet window & 8-hour ceiling:**
-  - Outside `person_stop`, a stretch ends once `now - stretch.end >= 20` s (`done` -> `dismiss_at = ended_at` immediate dismissal; `failed` / `stopped` -> `dismiss_at = ended_at + 3600`).
-  - Within 60 s of `expires_at`, partner tracking sends a final `event: "end"`, `phase: "done"`, `dismiss_at = ended_at` push; on iOS, only user swipe/dismissal or turning off the setting suppresses restarting a partner card under the same stretch ID, so replacement by another partner, token timeout, refused PUT, or 8-hour end allows restarting on the next leave.
-- **Stated limits:**
-  - Backward wall-clock steps: grouping around a backward step is best-effort; relay timestamps are always clamped (`started_at <= ended_at <= dismiss_at`, `started_at <= confirmed_at`), no card stands past 8 hours, and every card ends at most once.
-  - Retired delivery drop time uses `retired_at or updated_at` without modifying `cas_delivery`; a later `updated_at` bump on an older row without `retired_at` can delay dismissal by a few seconds.
-  - Device setting defaults on once (`avibe.liveActivities.enabled.v2`) for devices with active push notifications (`no_push_registration` still skips start because a card without a push registration cannot be ended remotely).
-
-
+- **Who sees it:** Partner Live Activity access requires authority to read that partner's **main chat** (`project_access_service.can_read_partner_topic` + main-chat `get_session`), enforced on HTTP reads/writes and before every publish. Viewing a topic through Project history alone never grants a card. When a partner is removed or a user's authority is lowered/revoked, the publisher sends an immediate-dismiss `end` push (`phase: "done"`, `dismiss_at = ended_at`) so the Lock Screen card ends instead of merely stopping updates; sign-out on the phone ends all cards locally immediately.
+- **Busy check (two bounded indexed queries, no history walk):**
+  1. Active/starting Turn (`message_deliveries.active_turn` on the unique partial index).
+  2. Runnable live/queued delivery (`ix_message_deliveries_session_order` partial index, excluding explicit-Retry holds and ordinary parked carries).
+- **Discovery (`GET /turn?scope=partner`):** Returns `{turn_id: "partner:<person>", phase, started_at, confirmed_at, partner: true}` when busy right now, else `409 no_active_turn`. Legacy callers omitting `scope=partner` and temporary Agents keep `active`-only real Turn admission unchanged.
+- **Registration (`PUT`, `scope: "partner"`):** Busy check runs in a `BEGIN DEFERRED` read snapshot before the short `BEGIN IMMEDIATE` writer transaction (which rechecks rights, enrollment, and row state). Accepted when busy now or newest Turn ended `< 20 s` ago (not `person_stop`); refused (`409 turn_not_active`) otherwise. An older request (`requested_at`) never replaces a newer tracking card on the same push registration.
+- **Tick & ending (`last_busy_at` column on `live_activity_trackings`):**
+  - Busy -> `last_busy_at = now`.
+  - Not busy -> inspect only the newest Turn (`ix_session_turns_session_created`, 1 row): if it ended later than `last_busy_at`, fold its end into `last_busy_at` (short work between ticks counts). A future `last_busy_at` (clock step back) is pulled to `now`.
+  - User-pressed Stop (`person_stop`) with nothing else waiting -> ends immediately (`phase: "stopped"`, `dismiss_at = ended_at + 3600`).
+  - Quiet for `>= 20 s` (`now - last_busy_at >= 20`) -> ends with the newest Turn's outcome (`completed` or queue-only -> `done`, `dismiss_at = ended_at` immediate dismissal; `failed`/`not_written` -> `failed`, `dismiss_at = ended_at + 3600`; `canceled` -> `stopped`, `dismiss_at = ended_at + 3600`).
+  - 8-hour ceiling (`now >= expires_at - 60`) -> immediate-dismiss `done` push.
+  - Home gone for good -> card turns 「可能不是最新」 at `staleDate` (`confirmedAt + 40 min`) and is ended by iOS ActivityKit at 8 hours active (up to 4 more hours on the Lock Screen, 12 hours max; Apple, "Displaying live data with Live Activities").
+- **Phone-side swipe suppression:** On iOS, when a partner card is found missing or dismissed, the App queries `GET /<activity_id>` before assuming a swipe: only if the home still reports `tracking` (not `ended`/`stopped`) — or if the user switched the setting off — does the App suppress new cards for `(accountID, instanceOrigin, partner:<person>)` for **1 hour**. Replaced, refused PUT, token timeout, home-ended cards, and offline/unanswered checks never suppress.
