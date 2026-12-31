@@ -273,13 +273,13 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
       rows.push({ id: '新7', verdict: 'no', evidence: '变成伙伴 was not found in conversation ⋯ menu on newly created chat', screenshot: sN7No });
     }
 
-    // 不同6: 「绑定」 wording in Settings -> Devices (not 「配对」)
+    // 不同6: 「绑定」 / 「开启远程访问」 wording in Settings -> Devices (zero 「配对」)
     await page.locator('aside button[aria-label*="设置"], aside a[href*="/settings"]').first().click();
     await expect(page.getByText(/常规|设备/).first()).toBeVisible({ timeout: 15_000 });
     await page.getByText(/^设备$/).first().click();
-    await expect(page.getByText(/绑定|远程访问/).first()).toBeVisible({ timeout: 15_000 });
-    const devText = await page.evaluate(() => document.body.innerText);
+    await expect(page.getByText(/开启远程访问|绑定/).first()).toBeVisible({ timeout: 15_000 });
     const sDiff6 = await shot(page, outDir, 'Diff6-devices-binding-wording');
+    const devText = await page.evaluate(() => document.body.innerText);
     rows.push({
       id: '不同6',
       verdict: (devText.includes('绑定') || devText.includes('开启远程访问')) && !devText.includes('配对') ? 'yes' : 'no',
