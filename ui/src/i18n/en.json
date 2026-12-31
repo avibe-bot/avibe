@@ -9467,6 +9467,7 @@
       "summaryAdded_one": "{{count}} provider added: {{names}}",
       "summaryAdded_other": "{{count}} providers added: {{names}}",
       "summaryError": "Connection failed. Check your configuration and retry.",
+      "scanSilentFolder": "A project folder cannot be read right now, so keys to import were not looked for.",
       "actionImport_one": "Migrate {{count}} key and continue",
       "actionImport_other": "Migrate {{count}} keys and continue",
       "actionRetryImport_one": "Review migration status for {{count}}",

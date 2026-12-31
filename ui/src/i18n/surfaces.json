@@ -1343,6 +1343,7 @@
     "onboarding.providers.summaryAdded_one",
     "onboarding.providers.summaryAdded_other",
     "onboarding.providers.summaryError",
+    "onboarding.providers.scanSilentFolder",
     "onboarding.providers.actionImport_one",
     "onboarding.providers.actionImport_other",
     "onboarding.providers.actionRetryImport_one",
