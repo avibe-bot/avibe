@@ -1997,8 +1997,10 @@ def _owned_python_options(argv, env):
         return {'env': env}
     if not (python.parent.parent / 'pyvenv.cfg').is_file():
         return {'env': env}
-    # Not ``sys._base_executable``: in a service that was started through a redirector it can name the redirector itself.
-    base = _windows_venv_base(python)
+    if os.path.normcase(str(python)) == os.path.normcase(sys.executable):
+        base = getattr(sys, '_base_executable', None)
+    else:
+        base = _windows_venv_base(python)
     if not base or not Path(base).is_absolute() or not Path(base).is_file():
         raise OSError('Cannot locate the selected virtual environment’s base Python')
     if python.samefile(base):

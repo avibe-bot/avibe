@@ -66,6 +66,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import islice
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional
 
@@ -267,6 +268,24 @@ def call_instance(meta: Mapping[str, Any]) -> Optional[CallInstance]:
     if not isinstance(response_seq, int) or isinstance(response_seq, bool):
         return None
     return CallInstance(session_id, response_id, response_seq, tool_call_id)
+
+
+def _real_python() -> Optional[str]:
+    """The Python behind the ``python.exe`` of a virtual environment on Windows, where ``install.ps1`` puts Avibe. That one only
+    starts the real one and waits for it, so the wrapper was another process than the one started here, and no command ever
+    began (2026-12-31). The wrapper needs nothing of the environment (``-I -S``). None: as it is, without an environment too."""
+    if sys.prefix == sys.base_prefix:
+        return None
+    from vibe.runtime import _windows_venv_base
+
+    try:
+        base = _windows_venv_base(Path(sys.executable))
+        if base.is_file():
+            return str(base)
+        logger.warning("The Python behind %s is not at %s", sys.executable, base)
+    except OSError:
+        logger.warning("The Python behind %s was not found", sys.executable, exc_info=True)
+    return None
 
 
 def _call_job_id(call: CallInstance) -> str:
@@ -665,16 +684,10 @@ class LocalJobHost:
         # Windows: its own process group, so no console control event of the service reaches it, and no console
         # window, which its shell and every console program under it share.
         windows = (
-            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if _WINDOWS else {}
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW, "executable": _real_python()}
+            if _WINDOWS else {}
         )
         try:
-            if _WINDOWS:
-                from vibe.runtime import _owned_python_options
-
-                # In a virtual environment, where ``install.ps1`` puts Avibe, ``python.exe`` only starts the real one: the
-                # wrapper was another process than the one started here, and no command ever began (2026-12-31). It needs nothing
-                # of the environment (``-I -S``), and the command must not hear of it: a Python it starts would take itself for Avibe's.
-                windows["executable"] = _owned_python_options(argv, child_env).get("executable")
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
