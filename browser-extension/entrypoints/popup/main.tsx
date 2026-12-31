@@ -60,7 +60,7 @@ function Row({ row, toggle, action }: { row: InstanceRow; toggle?: { value: bool
   const Icon = personal ? UserRound : Building2;
   const status = {
     available: '', connected: t('connected'), unavailable: t('unavailable'), 'route-unavailable': t('unavailable'),
-    waits: t('newDeviceWaits'), 'identity-failed': t('identityFailed'),
+    waits: t('newDeviceWaits'), 'link-ended': t('linkEnded'), 'identity-failed': t('identityFailed'),
     'key-changed': t('instanceKeyChanged'),
   }[row.status];
   return (
@@ -148,7 +148,7 @@ function Popup() {
   // Connected as far as he can: the rest is a yes somewhere else.
   const waits = !connected && rows.some((row) => row.status === 'waits');
   const showResult = idle && connectionResult && !reconnectHeading && !waits;
-  const failed = rows.filter((row) => row.status === 'identity-failed').length;
+  const failed = rows.filter((row) => row.status === 'identity-failed' || row.status === 'link-ended').length;
   const action = (row: InstanceRow) => {
     if (row.status === 'key-changed' && row.confirmation && keyReview !== row.confirmation) {
       return <Button size="compact" variant="outline" disabled={busy} onClick={() => setKeyReview(row.confirmation)}>{t('reviewInstanceKey')}</Button>;
@@ -161,9 +161,9 @@ function Popup() {
         else void act({ type: 'disconnect', ...target });
       }}>{t('disconnect')}</Button>;
     }
-    if (row.status === 'available' || row.status === 'identity-failed' || row.status === 'route-unavailable') return <Button size="compact" variant="outline" disabled={busy}
+    if (row.status === 'available' || row.status === 'link-ended' || row.status === 'identity-failed' || row.status === 'route-unavailable') return <Button size="compact" variant="outline" disabled={busy}
       onClick={() => void act({ type: 'connect', confirmed: [{ id: row.id, origin: row.origin, pin: row.pin }] })}>
-      {row.status === 'available' ? t('connect') : t('retry')}
+      {row.status === 'available' || row.status === 'link-ended' ? t('connect') : t('retry')}
     </Button>;
     return null;
   };

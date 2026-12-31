@@ -222,6 +222,7 @@ describe('instance identity confirmation through the background worker', () => {
         expect(channel.open).toHaveBeenCalledExactlyOnceWith(original);
 
         const duringFailure = await worker.snapshot();
+        expect(duringFailure.instances[0]!.status).toBe(code === 'invalid_link' ? 'link-ended' : 'identity-failed');
         if (code === 'invalid_link') {
           expect(duringFailure.active).toBeUndefined();
           expect(f.storage.account.links).not.toHaveProperty(id);

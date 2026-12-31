@@ -164,16 +164,18 @@ export function BrowserKeyChangePopup({ expanded }: { expanded: boolean }) {
   </Popup>;
 }
 
-/** New devices need a yes there, and this Chrome has none yet: it asks again by itself, so there is nothing to press. */
-export function BrowserWaitsPopup() {
+/** New devices need a yes there, and this Chrome has none yet: it asks again by itself, so there is nothing to press.
+ *  `ended`: refused, or signed out there. Then he links it again. */
+export function BrowserWaitsPopup({ ended = false }: { ended?: boolean }) {
   const { t } = useTranslation();
   return <Popup>
-    <Title>{t('browserExtensionPopup.noInstance')}</Title>
+    <Title sub={ended ? t('browserExtensionPopup.noInstanceHelp') : undefined}>{t('browserExtensionPopup.noInstance')}</Title>
     <div className="flex flex-col gap-2">
       <div className="text-2xs font-medium uppercase tracking-wide text-muted">{t('browserExtensionPopup.instances')}</div>
       <div className="overflow-hidden rounded-xl border border-edge bg-surface">
         <BrowserInstanceRow name={MAX.name} kindLabel={t('browserExtensionPopup.personal')} origin="https://max-app.avibe.bot"
-          icon={<UserRound className="size-4" />} status={t('browserExtensionPopup.newDeviceWaits')} />
+          icon={<UserRound className="size-4" />} status={t(ended ? 'browserExtensionPopup.linkEnded' : 'browserExtensionPopup.newDeviceWaits')}
+          action={ended && <Button size="compact" variant="outline">{t('browserExtensionPopup.connect')}</Button>} />
       </div>
     </div>
   </Popup>;

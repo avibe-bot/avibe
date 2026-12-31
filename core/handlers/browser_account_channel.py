@@ -54,10 +54,10 @@ class BrowserLinkRevoked(MobileError):
 
 
 class BrowserWaitsForOwner(MobileError):
-    """New devices need a yes, and this one has none yet. Its credential stays good."""
+    """New devices need a yes, and this one has none yet. Its credential stays good. ``asks``: it was written down just now."""
 
-    def __init__(self):
-        super().__init__("new_device_waits", 403)
+    def __init__(self, asks=False):
+        super().__init__("new_device_asks" if asks else "new_device_waits", 403)
 
 
 def require_admission_current(
@@ -222,8 +222,8 @@ def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: s
             _touch_link(db, admission, now)
     if comes == "over":
         raise BrowserLinkRevoked
-    if comes == "waits":
-        raise BrowserWaitsForOwner
+    if comes != "in":
+        raise BrowserWaitsForOwner(comes == "asks")
     return BrowserAccountAdmission(admission, authority, account_session_id, checked_at)
 
 

@@ -49,7 +49,7 @@ def world(link_assertion, monkeypatch):  # noqa: F811
 
     class World:
         binding = remote_access.device_binding(registration.config)
-        later = 0
+        asked = 0  # How often the pages were told.
 
         def link(self):
             """A Chrome that avibe.bot vouches for. Returns its credential's digest."""
@@ -61,7 +61,8 @@ def world(link_assertion, monkeypatch):  # noqa: F811
             try:
                 return channel.authenticate_browser_link(registration, digest, decision=None)
             except MobileError as error:
-                return error.code
+                self.asked += error.code == "new_device_asks"
+                return error.code.replace("asks", "waits")
 
         def live(self, came):
             """What a connected extension is asked with every operation."""
@@ -112,7 +113,7 @@ def test_with_the_switch_off_its_first_coming_is_told_once(world):
 def test_with_the_switch_on_it_waits_and_comes_in_after_a_yes(world):
     world.turn()
     chrome = world.link()
-    assert world.comes(chrome) == world.comes(chrome) == "new_device_waits"
+    assert world.comes(chrome) == world.comes(chrome) == "new_device_waits" and world.asked == 1
     row, = rows(known)
     assert row["standing"] == "waiting" and len(rows(mails)) == 1 and kinds() == ["guardOn", "asked"] and not world.listed()
     assert world.answer(True) == "yes"
@@ -197,6 +198,35 @@ def test_the_switch_going_off_and_on_lets_nobody_in(world, how):
     assert world.turn() == 0 and world.comes(chrome) == "credential_retired" and not world.listed()
 
 
+@pytest.mark.parametrize("which", ["all the others", "this one", "the mail's link"])
+def test_what_ends_it_tells_the_activity_and_takes_its_card_along(world, which):
+    from storage import device_registry
+
+    come_in = world.link()
+    first = world.comes(come_in)
+    world.turn()
+    waits = world.link()
+    world.comes(waits)
+    row = rows(known)[0]
+    if which == "the mail's link":
+        token = secrets.token_urlsafe(32)
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(known.update().where(known.c.key == row["key"]).values(link_hash=known_devices.link_hash(token)))
+            known_devices.use_link(conn, world.binding, token, int(time.time()))
+    else:
+        device_registry.sign_out(world.binding, None, owner=True, caller=None, device_id=row["device_id"] if which == "this one" else None,
+                                 now=int(time.time()), lifetime=1000)
+    told = [(each["kind"], each["device_id"], each["actor_id"], json.loads(each["detail"])["name"]) for each in rows(device_activity_events) if each["kind"] in ("signedOut", "keptOut")]
+    assert told[0] == ("signedOut", first.admission.link.device_id, "link" if which == "the mail's link" else "host", "Browser extension")
+    assert world.comes(come_in) == "credential_retired"
+    with get_cached_sqlite_engine().connect() as conn:
+        cards = len(device_guard.waiting(conn, world.binding, None, int(time.time())))
+    if which == "all the others":
+        assert [each[0] for each in told] == ["signedOut", "keptOut"] and not cards and world.comes(waits) == "credential_retired"
+    else:
+        assert len(told) == cards == 1 and world.comes(waits) == "new_device_waits"
+
+
 def test_a_yes_that_nobody_used_is_none_after_off_and_on_either(world):
     world.turn()
     chrome = world.link()
@@ -275,7 +305,7 @@ def test_over_the_wire_it_reads_that_it_waits_and_the_open_pages_hear_of_it(acco
 
     with get_cached_sqlite_engine().begin() as conn:
         device_guard.turn_on(conn, binding=binding, owner="owner", actor="host", actor_subject=None, now=int(time.time()))
-    assert comes(link=True) == {"type": "error", "code": "new_device_waits"} and told == ["pages", "notice"]
+    assert comes(link=True) == comes() == {"type": "error", "code": "new_device_waits"} and told == ["pages", "notice"], "once"
     with get_cached_sqlite_engine().begin() as conn:
         assert device_guard.answer(conn, binding=binding, key=rows(known)[0]["key"], yes=True, by="host", device=None, now=int(time.time()), actor="host", actor_subject=None) == "yes"
     assert comes() == {"type": "ready"} and told == ["pages", "notice"]

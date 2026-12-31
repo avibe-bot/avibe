@@ -144,13 +144,13 @@ def rang(conn, subject: str, now: int) -> None:
 
 
 def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], origin: Origin,
-          epoch: str | None, now: int) -> None:
-    """A device that is not confirmed signed in: it waits, once, however often it tries meanwhile."""
+          epoch: str | None, now: int) -> bool:
+    """A device that is not confirmed signed in: it waits, once, however often it tries meanwhile. True: it asks for the first time."""
     subject = identity["sub"]
     row = conn.execute(select(known).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser)).mappings().first()
     if row and row["standing"] == WAITING and row["waits_until"] > now:
         conn.execute(known.update().where(known.c.key == row["key"]).values(last_seen=now))  # What its page is about from now on.
-        return
+        return False
     waiting = conn.scalar(select(func.count()).select_from(known).where(
         known.c.binding == binding, known.c.standing == WAITING, known.c.waits_until > now, known.c.subject == subject))
     if waiting >= MAX_WAITING:
@@ -167,6 +167,7 @@ def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, devi
         known_devices.owe(conn, device_key=key, epoch=epoch, kind="asks", token=token, now=now)
     device_activity.record(conn, kind="asked", binding=binding, subject=subject, device=listed, now=now,
                            name=device["display_name"], origin=origin)
+    return True
 
 
 # ── A browser extension: its link stands where another device has its cookie, and it never has a session ──
@@ -182,7 +183,7 @@ def link_admits(conn, *, binding: str, subject: str, link_epoch: str, now: int) 
 
 
 def link_comes(conn, *, binding: str, identity: Mapping[str, Any], device_id: str, name: str, link_epoch: str, epoch: str, now: int) -> str:
-    """An extension whose account avibe.bot has just confirmed: ``in``, ``waits``, or ``over`` after a no, a day without an
+    """An extension whose account avibe.bot has just confirmed: ``in``, ``asks`` the first time, ``waits`` from then on, or ``over`` after a no, a day without an
     answer, or where too many wait: linked again by a person, it may ask again.
 
     With the switch off its first coming is written down and told, as for any other new device."""
@@ -203,10 +204,10 @@ def link_comes(conn, *, binding: str, identity: Mapping[str, Any], device_id: st
         conn.execute(known.update().where(known.c.key == row["key"]).values(**came))
         return "in"
     try:
-        knock(conn, binding=binding, identity=identity, browser=browser, device=device, origin=Origin(None, None, None), epoch=epoch, now=now)
+        asks = knock(conn, binding=binding, identity=identity, browser=browser, device=device, origin=Origin(None, None, None), epoch=epoch, now=now)
     except TooManyWaiting:
         return "over"
-    return "waits"
+    return "asks" if asks else "waits"
 
 
 def _confirm_links(conn, binding: str, now: int, yes: Mapping[str, Any]) -> int:

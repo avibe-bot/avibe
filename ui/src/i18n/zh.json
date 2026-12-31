@@ -10916,6 +10916,7 @@
     "keptTabs": "标签页都还在你这里。",
     "done": "完成",
     "newDeviceWaits": "这个浏览器是新设备，在 Avibe 里确认后会自动连上。",
+    "linkEnded": "实例断开了这个浏览器，请重新连接。",
     "identityFailed": "实例身份校验未通过。",
     "instanceKeyChanged": "实例安全密钥已变更。",
     "reconnectConfirmationTitle": "重新连接前请确认",

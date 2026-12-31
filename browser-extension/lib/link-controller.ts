@@ -55,6 +55,8 @@ export class LinkController {
   private readonly unreachable = new Set<string>();
   /** New devices need a yes there, and this one has none yet. Its link stays, and it asks again by itself. */
   private readonly waits = new Set<string>();
+  /** The instance ended this link: signed out there, refused, or access is over. A person links again. */
+  private readonly linkEnded = new Set<string>();
   private readonly retry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly retryDelay = new Map<string, number>();
   private readonly offers = new Map<string, Offer>();
@@ -241,7 +243,7 @@ export class LinkController {
           confirmation: confirmation && this.canDial(row, confirmation.pin) ? confirmation.token : undefined,
           disconnectGeneration: secret ? await credentialGeneration(secret.credential) : undefined,
           status: confirmation ? 'key-changed' : this.live.has(row.id) ? 'connected' :
-            this.waits.has(row.id) ? 'waits' : this.failed.has(row.id) ? 'identity-failed' : !this.canDial(row, pin) ? 'unavailable' :
+            this.waits.has(row.id) ? 'waits' : this.linkEnded.has(row.id) ? 'link-ended' : this.failed.has(row.id) ? 'identity-failed' : !this.canDial(row, pin) ? 'unavailable' :
             this.unreachable.has(row.id) ? 'route-unavailable' : 'available' };
       })),
     };
@@ -307,6 +309,7 @@ export class LinkController {
     this.failed.clear();
     this.unreachable.clear();
     this.waits.clear();
+    this.linkEnded.clear();
     for (const timeout of this.retry.values()) clearTimeout(timeout);
     this.retry.clear();
     this.retryDelay.clear();
@@ -440,6 +443,7 @@ export class LinkController {
     try {
       if (confirmed) this.resetRetry(pin.id);
       this.failed.delete(pin.id);
+      this.linkEnded.delete(pin.id);
       this.unreachable.delete(pin.id);
       let secret = Object.hasOwn(this.saved.links, pin.id) ? this.saved.links[pin.id] : undefined;
       if (secret?.bindingId !== pin.bindingId) secret = undefined;
@@ -476,7 +480,8 @@ export class LinkController {
         this.unreachable.add(pin.id);
       } else {
         this.waits.delete(pin.id);
-        this.failed.add(pin.id);
+        const over = error instanceof ChannelError && ['invalid_link', 'credential_retired'].includes(error.code);
+        (over ? this.linkEnded : this.failed).add(pin.id);
       }
       this.scheduleReconnect(pin.id);
     } finally { channel?.close(); this.changed(); }
@@ -685,6 +690,7 @@ export class LinkController {
         if (frame.code === 'invalid_link') {
           if ((this.handover ?? this.pending)?.scope.pin.id === pin.id) await this.takeBack('instance-ended', false);
           delete this.saved.links[pin.id];
+          this.linkEnded.add(pin.id);
           await this.persist();
           channel.close('invalid_link');
         }
