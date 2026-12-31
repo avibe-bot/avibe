@@ -9400,29 +9400,14 @@ async def desktop_update_request():
 # could both pass the check before either seeds restart_status.json, scheduling
 # two supervisors that race on the same pid files + lock.
 _RESTART_CONTROL_LOCK = threading.Lock()
-# How long a restart status whose job cannot be verified is treated as in
-# flight: a just-seeded, pid-less status (its supervisor is still starting up),
-# or a live pid whose identity cannot be read. Past this such a status is stale
-# and must NOT block restarts.
-_RESTART_SEED_GRACE_SECONDS = 60.0
 
 
 def _restart_in_flight() -> bool:
     """True only when a restart is genuinely still running, so a stale status
     can never permanently block Web restarts."""
-    from vibe import runtime
-    from vibe.upgrade import restart_record_is_pending
+    from vibe.restart_supervisor import restart_under_way
 
-    path = runtime.get_restart_status_path()
-    status = runtime.read_json(path) or {}
-    sup_pid = status.get("supervisor_pid")
-    if isinstance(sup_pid, int) and not runtime.pid_alive(sup_pid):
-        # A job that has exited runs no restart, whatever its status says.
-        return False
-    # A live pid is the job only while its recorded identity matches: a pid
-    # reclaimed by an unrelated process (notably across a reboot) would
-    # otherwise keep blocking restarts until that process exits.
-    return restart_record_is_pending(status, path, grace_seconds=_RESTART_SEED_GRACE_SECONDS)
+    return restart_under_way() is not None
 
 
 def _runtime_refusal_payload(action: str, refusal: "DesktopRuntimeClaimRefused") -> dict[str, Any]:
