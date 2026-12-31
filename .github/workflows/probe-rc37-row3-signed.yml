@@ -63,7 +63,7 @@ jobs:
           ROW3_VERIFY_RC2_EXTRAS: "0"
           ROW3_VERIFY_APPSHELL_ONLY: "0"
           ROW3_BOUND_HOME: "1"
-          ROW3_EXPECT_DB_SUBSTR: "0162"
+          ROW3_EXPECT_DB_SUBSTR: "0163"
           ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
           ROW3_WITH_OPENCODE: "1"
