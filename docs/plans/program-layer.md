@@ -1,0 +1,133 @@
+# Program layer: a merge reaches an installed Mac App without a new App
+
+Status: road approved 2026-12-31 (Product and the gate deputy). Signing without
+a person's approval per layer needs the owner's yes before any key exists.
+
+## Background
+
+The desktop app seals its whole Runtime: Python, Node, the locked dependencies
+and the Avibe wheel. Every change therefore needs a new signed and notarized
+app of about 220 MB: 35 minutes of gates, 8 of packing, 17 of signing and 8 of
+publishing after the merge. Of 500 merges between December 28 and 31, 405
+changed only the program or its pages, and 17 touched `desktop/`.
+
+## Decision
+
+The signed app stays what it is and keeps verifying its own files. A **program
+layer** is one Avibe wheel with its bytecode, built from one commit of
+`master`, that lies over the sealed one: its packages are imported first.
+Installing, using and leaving it never writes to the verified tree. It is what
+the pre-release channel brings between two release candidates; it is not a
+channel of its own, and stable installations never receive one.
+
+A layer cannot carry a change to the native shell, to Python, Node or a
+dependency, or a database migration an older program cannot open. Those wait
+for the next release candidate.
+
+## Who may publish
+
+Only the publishing workflow signs. It asks GitHub, for the exact commit:
+`master` contains it, every merge since the last release candidate came through
+a pull request with both required checks green, and the full master run of that
+commit is green. No person, Agent or Session signs or uploads a layer by hand.
+
+- **Database migrations, the Vault, and remote access, sign-in and unlocking.**
+  Every later layer carries such a merge too, so it cannot simply be left out.
+  A layer with one never installs itself. A person may install it when the
+  written consent the merge needed is on record, after a fresh database backup,
+  and the update panel says what it touches.
+- **The layer key** signs lists of files and nothing else; it cannot sign an
+  app. It lives in a GitHub Environment only `master` can use. The build has no
+  secret, the signer runs nothing of what it signs, and uploading is a third
+  job without a key. Whoever can merge a workflow could still read this key,
+  which is why it is not the last word:
+- **The root key** is never on GitHub. It signs the list of layer keys
+  (`keys.json`), and its public half is sealed in the signed app
+  (`desktop/program-layer/roots.json`). A new list without a leaked key ends
+  that key on every computer that reads it, without a new app.
+- The loader, the root keys and the publishing workflow are CODEOWNERS files.
+- With no root key the channel is uncommissioned: nothing is fetched, and the
+  loader accepts nothing.
+
+## The loader
+
+`desktop/program-layer/_avibe_program_layer.py` and one `.pth` line are part of
+the sealed Runtime. `site` imports them in every interpreter of that Runtime:
+`-m vibe`, `-c`, the service's script and their children, isolated or not.
+Everything it reads is in `<app data>/program/`:
+
+| File | What it is |
+| --- | --- |
+| `current.json` | the pointer: which layer runs |
+| `keys.json` | the layer keys, signed by the root key |
+| `layers/<name>.json` | the layer's list of files with their SHA-256, the sealed versions it may lie over and what it touches, signed by a layer key |
+| `layers/<name>/` | its files |
+| `starts.json` | starts in a row that did not become ready |
+
+**Signed at every start, not only at the download.** Both signatures are checked
+in every interpreter. Each Python file is compared with the list as it is
+imported; bytecode the list does not name is not used, and native modules are
+not looked for. A start of the service, the Web UI, the restart supervisor or
+`vibe start` first compares the whole directory, so a page, a migration or a
+script for Node is covered too, and one added file refuses the layer. With a
+real layer (3,588 files) this costs an ordinary command 9 ms and one of those
+starts 137 ms on an M-series Mac.
+
+This does not defend against a program that already runs as the user and can
+write there: the sealed tree's own files are as writable. It keeps a damaged,
+half-written, swapped or foreign layer from ever starting.
+
+The runtime id that `/ready` proves, the interpreter's path and the app's
+integrity checks all describe the sealed tree and do not change, so the shell
+adopts, stops and prunes the Runtime as before. Layers live beside `runtime/`,
+not in it: the shell prunes whatever it does not know there. After an app
+update the sealed version is another one, so an old layer is ignored without
+being removed.
+
+Two rules keep a bad layer from leaving a computer without Avibe:
+
+- A restart tries a new layer through `AVIBE_PROGRAM_LAYER`, which the loader
+  removes from the environment at once. The pointer names the layer only after
+  the service is ready, so a crash or a power cut in between starts the
+  program that ran before.
+- `vibe start` counts itself for the layer it runs. The program clears the
+  count once it is ready. The fourth start in a row that never got there runs
+  the sealed program, and so does everything it launches.
+
+## Going back
+
+The previous layer stays installed, and the sealed program is always there.
+Going back selects a program only, never a database: migrations inside one
+compatibility epoch are additive, and an older program opens a newer database
+(`docs/maintenance/sqlite-compatibility.md`). A settings file in a new form does not travel by layer.
+
+A layer that touches remote access, sign-in or unlocking is also tried from
+outside after the switch: the public address answers with the sign-in page, a
+one-time challenge proves that the answer is this new program's, and the
+sign-in registry and the Vault's state can be read. No session is used or
+kept. Without all three within two minutes the program that ran before returns
+by itself.
+
+No layer is installed without a database backup of the same day; one is made
+every day and seven are kept.
+
+## Pieces
+
+1. The loader, the empty root list and their place in the bundle.
+2. The client: read the signed index, install a layer beside the running
+   program, offer it where an update is offered today, switch to it and back.
+3. The publishing workflow and its checks. Stop and back are tried on a signed
+   app on a Mac before the first real layer.
+4. A shorter full run: a layer waits only for what a layer can break.
+5. Switching by itself, after ten switches by hand without a lost Turn: in a
+   quiet moment, at most every three hours, never with the three kinds above.
+   With it the list of what is new.
+
+## Evidence before writing
+
+Run 52938301689 (Linux, the Runtime's own CPython 3.12.16) laid the published
+3.3.0rc11 wheel over an installed 3.3.0rc9 with an early, unsigned form of this
+loader. The restart into the layer and the way back each took about 4 s,
+`/ready` kept naming the sealed Runtime's id, a layer that could not start was
+noticed after 3.6 s, and the sealed tree's hash did not change. The signed
+Python of a real app on macOS has not run this yet.

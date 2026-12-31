@@ -94,6 +94,8 @@
 # Desktop packaging, signing, entitlements, and scripts (also covers desktop/scripts/acceptance-pushers.json & acceptance_build_run.py from PR #4976)
 /desktop/scripts/ @cyhhao
 /desktop/entitlements/ @cyhhao
+# The loader in every interpreter of the sealed Runtime, and the root keys program layers depend on
+/desktop/program-layer/ @cyhhao
 /desktop/src-tauri/Entitlements.plist @cyhhao
 /desktop/src-tauri/Info.plist @cyhhao
 /desktop/src-tauri/capabilities/ @cyhhao

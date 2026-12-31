@@ -611,6 +611,11 @@ shell removes superseded private Runtime trees; reopening an older app reinstall
 its own immutable payload for rollback. User state stays under `~/.avibe` and
 is not part of the application or private Runtime.
 
+A newer program can lie over the sealed one without changing this tree: see
+[program layer](../docs/plans/program-layer.md). Its loader and the root public
+keys it accepts are in `program-layer/`, and the bundle's bytecode, signatures
+and tree hash cover them.
+
 `desktop-self-contained-package` builds per-target artifacts for:
 
 - Apple silicon macOS (`aarch64-apple-darwin`);
