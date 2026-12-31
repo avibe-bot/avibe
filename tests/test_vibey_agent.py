@@ -1007,11 +1007,12 @@ def _migration_project(tmp_path, monkeypatch):
 
 @pytest.mark.usefixtures("the_old_way")
 async def test_stalled_models_scan_does_not_hold_another_folders_chat(
-    engine, session, tmp_path, published, monkeypatch,
+    engine, session, tmp_path, published, monkeypatch, guard_loop_folders,
 ):
     from core.handlers.model_hub.rpc import ModelHubError, dispatch_model_hub_rpc
 
     service, settings = _migration_project(tmp_path, monkeypatch)
+    guard_loop_folders(settings.parents[1], service.migration_home)
     partner = _Harness(engine, tmp_path, "avibe", [[Done(assistant("here"))]])
     request = partner.request("there?")
     request.working_path = str(tmp_path)
