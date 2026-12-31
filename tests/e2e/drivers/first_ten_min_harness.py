@@ -161,11 +161,20 @@ class EngineHoldProxy:
                 try:
                     self.wfile.write(proxy.archive_bytes[:head])
                     self.wfile.flush()
-                    proxy.released.wait(timeout=120.0)
-                    view = memoryview(proxy.archive_bytes)[head:]
+                    off = head
+                    # Trickle 16 KiB every 4s while held so urllib's 60s socket read timeout never trips!
+                    hold_deadline = time.monotonic() + 120.0
+                    while not proxy.released.is_set() and time.monotonic() < hold_deadline and off < total - 262144:
+                        if proxy.released.wait(timeout=4.0):
+                            break
+                        nxt = min(off + 16384, total - 262144)
+                        self.wfile.write(proxy.archive_bytes[off:nxt])
+                        self.wfile.flush()
+                        off = nxt
+                    view = memoryview(proxy.archive_bytes)[off:]
                     step = 262144
-                    for off in range(0, len(view), step):
-                        self.wfile.write(view[off : off + step])
+                    for idx in range(0, len(view), step):
+                        self.wfile.write(view[idx : idx + step])
                         self.wfile.flush()
                 except Exception:
                     pass

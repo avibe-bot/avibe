@@ -1,4 +1,4 @@
-name: 3.3.0 Topic-First Diag (53383/53390) + Row 3 InstallSh Hold7239
+name: 3.3.0 Row 3 InstallSh Hold7239 + NotesFree (1508988c)
 
 on:
   push:
@@ -14,8 +14,6 @@ env:
   WHEEL_FILENAME: "avibe_os-3.3.0-py3-none-any.whl"
   WHEEL_BYTES: "25553395"
   WHEEL_SHA256: "1508988ce53020c9ec7089f688f533e0e6361d107786cff5ff63b522c6a3f1db"
-  RC9_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.0rc9/avibe_os-3.3.0rc9-py3-none-any.whl"
-  RC9_WHEEL_BYTES: "25523247"
   TARGET_VERSION: "3.3.0"
 
 jobs:
@@ -27,46 +25,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Diag1-330-TopicFirst
-            browser: chromium
-            device: desktop
-            lang: zh
-            spec: v330-topic-first-diag.spec.ts
-            grep: "Diag:"
-            wheel_src: "330"
-            diag_mode: "topic-first"
-            use_install_sh: "0"
-            hold_engine: "0"
-          - label: Diag2-330-MainFirst-Control
-            browser: chromium
-            device: desktop
-            lang: zh
-            spec: v330-topic-first-diag.spec.ts
-            grep: "Diag:"
-            wheel_src: "330"
-            diag_mode: "main-first"
-            use_install_sh: "0"
-            hold_engine: "0"
-          - label: Diag3-rc9-TopicFirst
-            browser: chromium
-            device: desktop
-            lang: zh
-            spec: v330-topic-first-diag.spec.ts
-            grep: "Diag:"
-            wheel_src: "rc9"
-            diag_mode: "topic-first"
-            use_install_sh: "0"
-            hold_engine: "0"
           - label: Row3-330-InstallSh-Hold7239
             browser: chromium
             device: desktop
             lang: zh
             spec: rc309-first-ten-min.spec.ts
             grep: "FTM Full"
-            wheel_src: "330"
-            diag_mode: ""
             use_install_sh: "1"
             hold_engine: "1"
+          - label: NotesFree-330-Chromium
+            browser: chromium
+            device: desktop
+            lang: zh
+            spec: rc3010-notes-free.spec.ts
+            grep: "RC10 Notes Account-Free"
+            use_install_sh: "0"
+            hold_engine: "0"
+          - label: NotesFree-330-WebKit
+            browser: webkit
+            device: desktop
+            lang: zh
+            spec: rc3010-notes-free.spec.ts
+            grep: "RC10 Notes Account-Free"
+            use_install_sh: "0"
+            hold_engine: "0"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -82,23 +64,13 @@ jobs:
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Download & verify target wheel (${{ matrix.wheel_src }})
+      - name: Download & verify exact 3.3.0 early wheel (1508988c, artifact 18312183093)
         env:
           GH_TOKEN: ${{ github.token }}
-          WHEEL_SRC: ${{ matrix.wheel_src }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/target-wheel
-          if [ "$WHEEL_SRC" = "rc9" ]; then
-            WHL="/tmp/target-wheel/avibe_os-3.3.0rc9-py3-none-any.whl"
-            curl -fsSL "$RC9_WHEEL_URL" -o "$WHL"
-            ACTUAL_BYTES=$(stat -c%s "$WHL")
-            ACTUAL_SHA=$(sha256sum "$WHL" | awk '{print $1}')
-            echo "rc9 published wheel: $WHL bytes=$ACTUAL_BYTES sha256=$ACTUAL_SHA"
-            test "$ACTUAL_BYTES" = "$RC9_WHEEL_BYTES"
-            echo "TARGET_VERSION=3.3.0rc9" >> "$GITHUB_ENV"
-          else
-            python3 - <<'PY'
+          python3 - <<'PY'
           import os, urllib.request, zipfile
           class DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -123,13 +95,12 @@ jobs:
           with zipfile.ZipFile(zp) as zf:
               zf.extractall("/tmp/target-wheel")
           PY
-            WHL=$(find /tmp/target-wheel -name "$WHEEL_FILENAME" | head -n 1)
-            ACTUAL_BYTES=$(stat -c%s "$WHL")
-            ACTUAL_SHA=$(sha256sum "$WHL" | awk '{print $1}')
-            echo "3.3.0 early wheel: $WHL bytes=$ACTUAL_BYTES sha256=$ACTUAL_SHA"
-            test "$ACTUAL_BYTES" = "$WHEEL_BYTES"
-            test "$ACTUAL_SHA" = "$WHEEL_SHA256"
-          fi
+          WHL=$(find /tmp/target-wheel -name "$WHEEL_FILENAME" | head -n 1)
+          ACTUAL_BYTES=$(stat -c%s "$WHL")
+          ACTUAL_SHA=$(sha256sum "$WHL" | awk '{print $1}')
+          echo "3.3.0 early wheel: $WHL bytes=$ACTUAL_BYTES sha256=$ACTUAL_SHA"
+          test "$ACTUAL_BYTES" = "$WHEEL_BYTES"
+          test "$ACTUAL_SHA" = "$WHEEL_SHA256"
           echo "VERIFIED_WHL=$WHL" >> "$GITHUB_ENV"
 
           uv venv --python 3.12 .venv-target
@@ -188,7 +159,6 @@ jobs:
           FTM_DEVICE: ${{ matrix.device }}
           FTM_LANG: ${{ matrix.lang }}
           FTM_LABEL: ${{ matrix.label }}
-          DIAG_MODE: ${{ matrix.diag_mode }}
           FTM_USE_INSTALL_SH_HOME: ${{ matrix.use_install_sh }}
           FTM_HOLD_ENGINE: ${{ matrix.hold_engine }}
           FTM_ENGINE_CACHE_DIR: /tmp/v330-engine-cache
@@ -198,11 +168,11 @@ jobs:
             e2e/main-flow-smoke/${{ matrix.spec }} \
             --grep "${{ matrix.grep }}"
 
-      - name: Upload ${{ matrix.label }} artifacts
+      - name: Upload sanitized ${{ matrix.label }} reports & screenshots (zero home/config/sqlite!)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: v330-diag-${{ matrix.label }}
+          name: v330-sanitized-${{ matrix.label }}
           path: |
             ui/e2e/.artifacts/ftm-reports
             ui/e2e/.artifacts/rc3011-pw

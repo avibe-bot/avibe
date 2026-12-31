@@ -247,7 +247,8 @@ async function fillCustomApiKeyInDialog(
   outDir: string,
   prefix: string,
   dialogsBefore = 0,
-): Promise<void> {
+  holdReleaseHook?: () => Promise<Record<string, unknown>>,
+): Promise<{ closedWhileEngineHeld?: boolean; heldWaitStatusText?: string; releaseReceipt?: Record<string, unknown> }> {
   const dlg = page.locator('[role="dialog"]').last();
   await expect(dlg, 'Add provider dialog must be visible').toBeVisible({ timeout: 12_000 });
   await captureScreen(page, outDir, `${prefix}-dialog-open`);
@@ -301,9 +302,23 @@ async function fillCustomApiKeyInDialog(
   await expect(submitBtn, 'Add dialog submit button must be visible & enabled').toBeEnabled({ timeout: 12_000 });
   await submitBtn.click();
 
+  let closedWhileEngineHeld: boolean | undefined;
+  let heldWaitStatusText: string | undefined;
+  let releaseReceipt: Record<string, unknown> | undefined;
+  if (holdReleaseHook) {
+    // Release lead /53642 & sesqrvzyf36n7/53655 rule:
+    // Observe for a bounded 8s while engine download stays held (record whether dialog closed while held
+    // and what waiting wording is shown), THEN release engine download and verify dialog closes by itself!
+    await page.waitForTimeout(8_000);
+    closedWhileEngineHeld = (await urlInput.count()) === 0;
+    const heldSnap = await captureScreen(page, outDir, `${prefix}-while-engine-still-held`);
+    heldWaitStatusText = heldSnap.text.slice(0, 800);
+    releaseReceipt = await holdReleaseHook();
+  }
+
   // Wait for the Add API Key form itself (urlInput) to disappear — in Setup the dialog closes completely,
   // while in Settings -> Models it closes and immediately opens the new Provider Detail dialog!
-  await expect(urlInput, 'Add API Key form must close after saving valid standin key').toHaveCount(0, { timeout: 90_000 });
+  await expect(urlInput, 'Add API Key form must close after saving valid standin key (and releasing held engine if held)').toHaveCount(0, { timeout: 120_000 });
   await page.waitForTimeout(400);
   if ((await page.locator('[role="dialog"]').count()) > dialogsBefore) {
     await captureScreen(page, outDir, `${prefix}-post-save-detail-dialog`);
@@ -316,6 +331,7 @@ async function fillCustomApiKeyInDialog(
     }
     await expect(page.locator('[role="dialog"]'), 'Post-save Provider Detail dialog must close cleanly').toHaveCount(dialogsBefore, { timeout: 10_000 });
   }
+  return { closedWhileEngineHeld, heldWaitStatusText, releaseReceipt };
 }
 
 async function sendComposerMessage(page: Page, text: string): Promise<void> {
@@ -432,10 +448,23 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         const addMoreCard = page.locator('button').filter({ hasText: lang === 'zh' ? /添加更多/ : /Add more/i }).first();
         await expect(addMoreCard, '#7239: Add more (订阅 / API Key) card must be enabled while engine is still downloading').toBeEnabled({ timeout: 15_000 });
         await addMoreCard.click();
-        await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outWithProvider, '07-setup');
-        await captureScreen(page, outWithProvider, '07b-key-saved-while-engine-still-held');
-        const rel = await ctrlPost(ready.control_url, '/__control/release-engine', {});
-        notes['engineReleasedAfterKeySaved'] = rel;
+        const holdOutcome = await fillCustomApiKeyInDialog(
+          page,
+          ready.standin_url,
+          ready.standin_key,
+          outWithProvider,
+          '07-setup',
+          0,
+          async () => ctrlPost(ready.control_url, '/__control/release-engine', {}),
+        );
+        notes['keyBeforeEngine7239'] = {
+          engineStillDownloadingBeforeKey,
+          holdEngine: true,
+          proxyHeldDuringKeySave: true,
+          closedWhileEngineHeld: holdOutcome.closedWhileEngineHeld,
+          heldWaitStatusSnippet: (holdOutcome.heldWaitStatusText || '').slice(0, 400),
+          engineReleaseReceipt: holdOutcome.releaseReceipt,
+        };
         await expect(page.getByText(lang === 'zh' ? /已接入模型网关|已保存|已连接|个模型/ : /In Model Hub|Saved|Connected|\d+ model/i).first(), 'Provider card must show In Model Hub / Saved / Connected after engine finishes').toBeVisible({ timeout: 120_000 });
         await captureScreen(page, outWithProvider, '08-providers-connected');
       } else {
@@ -568,7 +597,6 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       await captureScreen(page, outWithProvider, '18-second-msg-answered');
       notes['secondMessage'] = { secondReplyWaitMs, counts: c2 };
 
-      await ctrlPost(ready.control_url, '/__control/copy-home', { dest: path.join(outWithProvider, 'post-run-avibe-home') });
       const errAudit = auditErrors(log);
       notes['errorAudit'] = errAudit;
       if (errAudit.unexpected5xx.length) faults.push(`Path1 unexpected5xx: ${JSON.stringify(errAudit.unexpected5xx)}`);
@@ -582,7 +610,6 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       expect(faults, `Path 1 faults: ${faults.join(' | ')}`).toEqual([]);
     } catch (err) {
       if (page) await captureScreen(page, outWithProvider, 'failure-path1').catch(() => {});
-      await ctrlPost(ready.control_url, '/__control/copy-home', { dest: path.join(outWithProvider, 'post-run-avibe-home') }).catch(() => {});
       if (!faults.length) faults.push(`Uncaught: ${err instanceof Error ? err.message : String(err)}`);
       await fs.writeFile(path.join(outWithProvider, 'report-path1.json'), JSON.stringify({ label, faults, notes, log }, null, 2), 'utf-8');
       throw err;
@@ -744,7 +771,6 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       await captureScreen(page, outSetUpLater, 'L09-later-same-chat-answered');
       notes['laterAnsweredAfterProvider'] = { laterReplyWaitMs, counts: cLater };
 
-      await ctrlPost(ready.control_url, '/__control/copy-home', { dest: path.join(outSetUpLater, 'post-run-avibe-home') });
       const errAudit = auditErrors(log);
       notes['errorAudit'] = errAudit;
       if (errAudit.unexpected5xx.length) faults.push(`Path2 unexpected5xx: ${JSON.stringify(errAudit.unexpected5xx)}`);
@@ -758,7 +784,6 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       expect(faults, `Path 2 faults: ${faults.join(' | ')}`).toEqual([]);
     } catch (err) {
       if (page) await captureScreen(page, outSetUpLater, 'failure-path2').catch(() => {});
-      await ctrlPost(ready.control_url, '/__control/copy-home', { dest: path.join(outSetUpLater, 'post-run-avibe-home') }).catch(() => {});
       if (!faults.length) faults.push(`Uncaught: ${err instanceof Error ? err.message : String(err)}`);
       await fs.writeFile(path.join(outSetUpLater, 'report-path2.json'), JSON.stringify({ label, faults, notes, log }, null, 2), 'utf-8');
       throw err;
