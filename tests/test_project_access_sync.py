@@ -225,6 +225,36 @@ def test_lost_ack_retries_without_reapplying_policy(monkeypatch, tmp_path) -> No
     assert policy["last_applied_control_plane_revision"] == 1
 
 
+def test_refused_ack_publishes_only_committed_changes_until_the_next_poll(monkeypatch, tmp_path):
+    # Unlike a lost reply to a single ACK, a refusal ends the batch. Local
+    # subscribers must still hear about the policy committed before that ACK.
+    from vibe.sse_broker import broker
+
+    engine, first = _create_project(tmp_path)
+    _, second = _create_project(tmp_path, 'Project Two')
+    intents = [dict(project_id=p['id'], revision=1, mode='restricted', bindings=[]) for p in (first, second)]
+    acks, notices = [], []
+
+    def request(method, url, **kwargs):
+        if method == 'POST':
+            acks.append(kwargs['json']['project_id'])
+            if len(acks) == 1:
+                return _Response({'error': 'invalid_device_secret'}, 401)
+        return _Response({'intents': intents} if method == 'GET' else {})
+
+    monkeypatch.setattr(project_access_sync._SESSION, 'request', request)
+    monkeypatch.setattr(broker, 'publish', lambda kind, event: notices.append((kind, event)))
+    with pytest.raises(project_access_sync.ProjectAccessSyncError, match='invalid_device_secret'):
+        project_access_sync.sync_project_access_once(_config())
+    assert acks == [first['id']]
+    assert notices == [('authorization.changed', {'project_ids': [first['id']]})]
+    with engine.connect() as conn:
+        assert project_access_service.get_project_policy(conn, second['id']) is None
+    assert project_access_sync.sync_project_access_once(_config())['ok']
+    assert acks == [first['id'], first['id'], second['id']]
+    assert notices[1:] == [('authorization.changed', {'project_ids': [second['id']]})]
+
+
 def test_invalid_intent_is_rejected_with_exact_ack(monkeypatch, tmp_path) -> None:
     _engine, project = _create_project(tmp_path)
     ack_payloads: list[dict] = []
