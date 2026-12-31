@@ -5,13 +5,14 @@ A="$HOME/Library/Application Support/bot.avibe.desktop"; HERE=$(cd "$(dirname "$
 say(){ echo "$(date +%T) $*"; }
 shell(){ pgrep -f '^/Applications/Avibe\.app/Contents/MacOS/avibe-desktop'; }
 svc(){ ps -axo pid=,command= | awk '/runtime\/trees/ && (/service_main\.py/ || /vibe\.ui_server/) && !/awk/ {print $1}' | sort -n | xargs; }
-ready(){ curl -s -m 5 http://127.0.0.1:5100/ready | head -c 80; }
+ready(){ curl -s -m 5 http://127.0.0.1:5100/ready | grep -q '"ready":true' && echo true; }
 S0=$(svc); O=$(shell); L0=$(wc -l < "$A/bootstrap.log"); U0=$(stat -f %m "$A/update-status.json" 2>/dev/null || echo 0)
 say "before: shell [$O] service [$S0] ready $(ready) log lines $L0"
 [ "$(echo $O | wc -w)" -eq 1 ] || { say "not exactly one shell"; exit 1; }; [ "$(echo $S0 | wc -w)" -eq 2 ] || { say "not exactly two service processes"; exit 1; }
+[ "$(ready)" = true ] || { say "the service is not ready"; exit 1; }
 D=$(osascript -l JavaScript "$HERE/dialogs.js"); say "screen $D"; case "$D" in *UserNotificationCenter*|*SecurityAgent*|*coreauth*|*CoreServicesUIAgent*|*universalAccessAuthWarn*|*LocalAuthentication*) say "A QUESTION STANDS ON THE SCREEN"; [ -n "$RESHELL_CI" ] || exit 1;; esac
 kill $O; for i in $(seq 1 20); do [ -z "$(shell)" ] && break; sleep 0.5; done; [ -z "$(shell)" ] || { say "the shell did not end"; exit 1; }
-say "shell ended; service [$(svc)] ready $(ready)"; [ "$(svc)" = "$S0" ] || { say "THE SERVICE CHANGED WHEN THE SHELL ENDED"; exit 1; }
+say "shell ended; service [$(svc)] ready $(ready)"; [ "$(svc)" = "$S0" ] || { say "THE SERVICE CHANGED WHEN THE SHELL ENDED"; exit 1; }; [ "$(ready)" = true ] || { say "NOT READY AFTER THE SHELL ENDED"; exit 1; }
 env -i HOME="$HOME" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/zsh PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/open -g /Applications/Avibe.app || { say "open failed"; exit 1; }
 ok=; for i in $(seq 1 90); do sleep 1; tail -n +$((L0+1)) "$A/bootstrap.log" | grep -qE 'outcome="?(Ready|Failed)' && break; done; sleep 6
 say "new log lines:"; tail -n +$((L0+1)) "$A/bootstrap.log" | cut -c1-260
