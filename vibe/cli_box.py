@@ -312,6 +312,7 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
 #: Why the files of a letter rest just now. All of it passes without anybody's doing, but for a Keychain that asks, one of the cases of the last, and a store
 #: that this version does not know.
 _RESTS = {
+    "files_off": "sending files to other Avibes is switched off on this one",
     "day_full": "what may go up in one day is used up",
     "account_full": "your user's account has as much waiting at avibe.bot as it may",
     "receiver_full": "as much already waits at avibe.bot for that Avibe as may",
@@ -324,7 +325,7 @@ _RESTS = {
 }
 
 
-_AFTER = {"not_now": "They go on by themselves after that.", "store_unknown": "The files go on by themselves after such an update."}
+_AFTER = {"files_off": "They go on by themselves once it is on again.", "not_now": "They go on by themselves after that.", "store_unknown": "The files go on by themselves after such an update."}
 
 
 def _going_up(up: dict[str, Any]) -> str:

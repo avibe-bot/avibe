@@ -39,7 +39,7 @@ import {
 } from '@/lib/vaultPasskeys';
 import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
 import { isValidVaultSessionPolicyShape, setVaultSandboxPolicy } from '@/lib/vaultSandboxPolicy';
-import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
+import { isTwoPasskeysAddEnabled, isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Dialog, DialogContent } from './dialog';
 import {
   VaultPasskeyChangeConfirmingView,
@@ -126,9 +126,11 @@ function isUnlockCancelledError(err: unknown): boolean {
 /**
  * Vault session settings (protocol v2 §8; ui/design: vault/passkey/*, vault/two-passkeys/settings-*):
  *
- * - Stage 1 (`isTwoPasskeysManagementEnabled() === false`): preserves the legacy 1-for-1 passkey
- *   change dialog (`change-intro` -> `change-verify` -> `change-confirming`) with truthful legacy copy.
- * - Stage 2 (`isTwoPasskeysManagementEnabled() === true`): `[添加第二把]` and `[更换]` open the
+ * - Default add-only (`isTwoPasskeysAddEnabled() === true`, `isTwoPasskeysManagementEnabled() === false`):
+ *   keeps 1-key legacy `[更换]` unchanged (browser-routed on Desktop App) and 2-key Settings read-only
+ *   (no replace/revoke), while exposing `[添加第二把]` with the `3.2.14` rollback warning directly above it.
+ * - Stage 1 kill switch (`VITE_VAULT_TWO_PASSKEYS_MANAGE=false`): hides `[添加第二把]` as well.
+ * - Stage 2 (`isTwoPasskeysManagementEnabled() === true`): `[添加第二把]` and per-key `[更换]` open the
  *   single top-level `sandbox.avibe.bot` security window directly (carrying Steps 1 -> 2 -> reload
  *   -> 3 and halfway revoke in 4 clicks total, zero redundant Avibe dialogs; only `change-confirming`
  *   remains for uncertain network outcomes).
@@ -149,6 +151,7 @@ export const VaultSettingsDialog: React.FC<{
   const vault = useProtectedVault();
   const passkeyHandoff = useVaultPasskeyHandoff();
   const prfFallback = useVaultPasskeyPrfFallback();
+  const addPasskeyEnabled = isTwoPasskeysAddEnabled();
   const twoPasskeysEnabled = isTwoPasskeysManagementEnabled();
 
   const [loading, setLoading] = useState(false);
@@ -538,6 +541,7 @@ export const VaultSettingsDialog: React.FC<{
   };
 
   const needsBrowserForChange = (!twoPasskeysEnabled && isDesktopShell()) || passkeyHandoff !== null || vaultPasskeyNeedsBrowser();
+  const needsBrowserForAdd = passkeyHandoff !== null || vaultPasskeyNeedsBrowser();
   const rawEntryIssue = vaultEntryIssue();
   const nonDesktopEntryIssue =
     rawEntryIssue === 'address' || rawEntryIssue === 'browser' ? rawEntryIssue : null;
@@ -545,13 +549,16 @@ export const VaultSettingsDialog: React.FC<{
   const ownerKeys = passkey?.is_owner && Array.isArray(passkey.keys) ? passkey.keys : [];
 
   /**
-   * Stage-2 direct single-window launcher (ui/design: vault/two-passkeys/* & vault/two-passkeys-window/*):
-   * clicking `[添加第二把]` or `[更换]` opens the security window AT ONCE with zero intermediate
-   * Avibe dialogs, carrying Steps 1 -> 2 -> reload -> 3 and halfway revoke in 4 clicks total.
+   * Direct single-window launcher (ui/design: vault/two-passkeys/* & vault/two-passkeys-window/*):
+   * clicking `[添加第二把]` (or `[更换]` in full Stage 2) opens the security window AT ONCE with
+   * zero intermediate Avibe dialogs. Add never modifies or removes the first passkey; replace/revoke
+   * stays gated behind `twoPasskeysEnabled`.
    */
   const runDirectTwoPasskeysFlow = async (mode: 'add' | 'replace', targetFactorId?: string) => {
     if (changing || unlocking) return;
-    if (needsBrowserForChange) {
+    if (mode === 'add' ? !addPasskeyEnabled : !twoPasskeysEnabled) return;
+    const needsBrowser = mode === 'add' ? needsBrowserForAdd : needsBrowserForChange;
+    if (needsBrowser) {
       openVaultsInBrowser({ kind: mode === 'add' ? 'passkey-add' : 'passkey-change' });
       return;
     }
@@ -756,7 +763,8 @@ export const VaultSettingsDialog: React.FC<{
     if (changing || !stagedChange) return;
     const active = stagedChange;
     const activeMode = active.mode ?? 'replace';
-    if (needsBrowserForChange) {
+    const needsBrowser = activeMode === 'add' ? needsBrowserForAdd : needsBrowserForChange;
+    if (needsBrowser) {
       verifyStagedIdRef.current = null;
       pendingVerifyBeforeIdsRef.current = null;
       void cancelStagedRotation(active.rotationId);
@@ -1003,7 +1011,7 @@ export const VaultSettingsDialog: React.FC<{
         ) : view === 'change-verify' ? (
           <VaultPasskeyChangeVerifyView
             mode={stagedChange?.mode}
-            step={twoPasskeysEnabled ? null : undefined}
+            step={stagedChange?.mode === 'add' || twoPasskeysEnabled ? null : undefined}
             busy={changing}
             error={changeError}
             onCancel={() => void onCancelPasskeyChangeVerify()}
@@ -1028,7 +1036,8 @@ export const VaultSettingsDialog: React.FC<{
             highlightedKeyId={highlightedKeyId}
             error={error}
             twoPasskeysEnabled={twoPasskeysEnabled}
-            needsBrowserForAdd={needsBrowserForChange}
+            addPasskeyEnabled={addPasskeyEnabled}
+            needsBrowserForAdd={needsBrowserForAdd}
             passkeyHandoff={passkeyHandoff}
             prfFallback={prfFallback}
             entryIssue={nonDesktopEntryIssue}
