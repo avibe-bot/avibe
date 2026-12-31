@@ -665,7 +665,7 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
 
 
 def test_a_bound_computer_signs_in_again_for_the_same_avibe(damaged, terminal, monkeypatch, capsys):
-    """AUTH-SETUP-969: a computer that is bound -> its owner types `vibe remote login` and says that he wants to sign in
+    """AUTH-SETUP-971: a computer that is bound -> its owner types `vibe remote login` and says that he wants to sign in
     again -> avibe.bot gives another Avibe: declined, the binding stands -> the next link gives the same one: new
     credentials, the same address, and the sign-ins from before are over."""
     from sqlalchemy import select
