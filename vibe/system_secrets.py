@@ -31,12 +31,7 @@ from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgent
 logger = logging.getLogger(__name__)
 
 
-def _remote_access_moves_on(platform: str) -> bool:
-    # Windows waits: a damaged binding cannot be cleared there yet.
-    return platform != "win32"
-
-
-REMOTE_ACCESS_SEALING_ENABLED = _remote_access_moves_on(sys.platform)
+REMOTE_ACCESS_SEALING_ENABLED = True
 # A version older than this form starts on a moved binding and keeps it, but remote access stays closed there. So
 # whoever may still go back to one is moved later.
 REMOTE_ACCESS_MOVE_WAIT_SECONDS = 7 * 24 * 3600
