@@ -571,10 +571,16 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
     monkeypatch.setattr(remote_rebind, "read_state", lambda: ("binding_rejected", True, None))
     refused_line = "Remote access isn't connected: this computer's binding is no longer valid. Bind again to restore it."
     for running, connector_requested in ((True, True), (False, True)):
+        direct_block = {
+            "enabled": True,
+            "state": "running",
+            "reason": "published",
+            "transport_running": True,
+        }
         monkeypatch.setattr(
             remote_access,
             "status",
-            lambda config=None, _running=running: {
+            lambda config=None, _running=running, _direct=direct_block: {
                 "ok": True,
                 "provider": "vibe_cloud",
                 "enabled": True,
@@ -584,12 +590,14 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
                 "pid": 1234 if _running else None,
                 "pid_state": "cloudflared" if _running else "none",
                 "binary_found": True,
+                "direct": dict(_direct),
             },
         )
         monkeypatch.setattr(remote_access, "connector_requested", lambda _req=connector_requested: _req)
         monkeypatch.setattr(remote_access, "_running_connector_has_metrics", lambda pid: True)
         monkeypatch.setattr(remote_access, "connector_connects", lambda **_kw: pytest.fail("probed tunnel on refused human output"))
         monkeypatch.setattr(remote_access, "avibe_state", lambda **_kw: pytest.fail("probed avibe on refused human output"))
+        monkeypatch.setattr(remote_access, "live_direct_status", lambda *_a, **_kw: pytest.fail("probed live direct on refused human output"))
         assert cli.cmd_remote_status(json_off) == 0
         out = capsys.readouterr().out
         assert f"  Status: {refused_line}" in out
@@ -600,9 +608,10 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
         assert "  Status: bound" not in out
         assert "  Tunnel:" not in out
         assert "  Avibe:" not in out
+        assert "  Direct " not in out
         assert "  Binding: refused by avibe.bot" not in out
 
-        # Even when a caller already holds `avibe` in the dict, `_print_remote_status` suppresses duplicate Avibe status.
+        # Even when a caller already holds `avibe` or `direct` in the dict, `_print_remote_status` suppresses both.
         cli._print_remote_status({
             "ok": True,
             "paired": True,
@@ -610,11 +619,15 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
             "running": running,
             "binding_state": "binding_rejected",
             "avibe": "not_running",
+            "direct": dict(direct_block),
         })
-        assert "  Avibe:" not in capsys.readouterr().out
+        direct_out = capsys.readouterr().out
+        assert "  Avibe:" not in direct_out
+        assert "  Direct " not in direct_out
 
         monkeypatch.setattr(remote_access, "connector_connects", lambda **_kw: False)
         monkeypatch.setattr(remote_access, "avibe_state", lambda **_kw: "not_running")
+        monkeypatch.setattr(remote_access, "live_direct_status", lambda _cfg, _d=direct_block: dict(_d))
         assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["binding_state"] == "binding_rejected"
@@ -623,6 +636,7 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
         assert payload["enabled"] is True
         assert payload["connector_requested"] is connector_requested
         assert payload["avibe"] == "not_running"
+        assert payload["direct"] == direct_block
         if running:
             assert payload["tunnel_connected"] is False
 

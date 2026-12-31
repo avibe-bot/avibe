@@ -353,7 +353,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <span>{t('devices.reach.connection')}</span>
-          <ChevronRight size={14} />
+          <ChevronRight className="size-4" />
         </button>
       </SettingsPanel>
     );

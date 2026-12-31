@@ -14596,7 +14596,7 @@ def _print_remote_status(result: dict) -> None:
     if result.get("binary_found") is not None:
         print(f"  cloudflared: {'found' if result.get('binary_found') else 'not found'}")
     direct = result.get("direct")
-    if isinstance(direct, dict):
+    if not refused and isinstance(direct, dict):
         print(f"  Direct paths: {'enabled' if direct.get('enabled') else 'disabled'}")
         print(f"  Direct state: {direct.get('state') or 'unknown'} ({direct.get('reason') or 'unknown'})")
         if direct.get("certificate_not_after"):
@@ -15044,7 +15044,7 @@ def cmd_remote_status(args):
 
         if download := CloudflaredRuntimeManager().download_progress():
             result["cloudflared_download"] = download
-    if config is not None:
+    if config is not None and (json_mode or binding_state != "binding_rejected"):
         # The direct lifecycle lives in the UI process. This one only knows
         # the setting, so ask the owner as `remote direct status` does: one
         # bounded local read, and this process's own answer when none comes.

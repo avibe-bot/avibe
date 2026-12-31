@@ -211,7 +211,7 @@ describe('Refused binding local presentation', () => {
     expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
   });
 
-  it('clears the refused state when GET /api/remote-access/rebind refuses with 403', async () => {
+  it('keeps the refused card on a transient 500 from GET /api/remote-access/rebind, while clearing on 403 direct_loopback_required', async () => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
       enabled: true,
@@ -221,18 +221,40 @@ describe('Refused binding local presentation', () => {
       public_url: `https://${HOST}`,
       tunnel_quality: HEALTHY_QUALITY(),
     } as never);
-    vi.spyOn(devicesApi, 'rebind').mockRejectedValue(new DevicesApiError(403, 'direct_loopback_required', {}));
+    let mode: 'rejected' | 'error500' | 'error403' = 'rejected';
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async () => {
+      if (mode === 'rejected') return { state: 'ready', rejected: true, tunnelRunning: true };
+      if (mode === 'error500') throw new DevicesApiError(500, 'http_500', {});
+      throw new DevicesApiError(403, 'direct_loopback_required', {});
+    });
 
     mountDevices(LOCAL_OWNER);
+    expect(await screen.findByText(said(zh.devices.reach.refused))).toBeTruthy();
 
-    expect(await screen.findByText(HOST)).toBeTruthy();
+    // A transient 500 must NOT flip the refused card back to "Connection good" + toggle.
+    mode = 'error500';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(devicesApi.rebind).toHaveBeenCalledTimes(2));
+    expect(screen.getByText(said(zh.devices.reach.refused))).toBeTruthy();
+    expect(screen.queryByRole('switch')).toBeNull();
+
+    // A known refusal (403 direct_loopback_required) clears the local-only refused state.
+    mode = 'error403';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
     await waitFor(() => {
       expect(screen.getByRole('switch')).toBeTruthy();
     });
     expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
   });
 
-  it('shows Not connected on ConnectionPage top tunnel badge when binding is refused even if connector still runs', async () => {
+  it('shows literal 未连接 on ConnectionPage top tunnel badge when binding is refused even if connector still runs', async () => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
       enabled: true,
@@ -250,12 +272,12 @@ describe('Refused binding local presentation', () => {
 
     mountConnection(LOCAL_OWNER);
 
-    expect(await screen.findByText(zh.devices.connection.notConnected)).toBeTruthy();
+    expect(await screen.findByText('未连接')).toBeTruthy();
     expect(screen.queryByText(zh.devices.connection.available)).toBeNull();
     expect(screen.queryByText(zh.devices.reach.connecting)).toBeNull();
   });
 
-  it('keeps the refused result on Devices and Connection while binding_rejected is in asNewOffered or busy', async () => {
+  it('keeps the refused result on Devices and Connection while binding_rejected is in asNewOffered or busy, and lets damaged win over refused', async () => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
       enabled: true,
@@ -277,8 +299,20 @@ describe('Refused binding local presentation', () => {
     cleanup();
 
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'busy', rejected: true });
+    mountDevices(LOCAL_OWNER);
+    expect(await screen.findByText(said(zh.devices.reach.refused))).toBeTruthy();
+    cleanup();
+
     mountConnection(LOCAL_OWNER);
-    expect(await screen.findByText(zh.devices.connection.notConnected)).toBeTruthy();
+    expect(await screen.findByText('未连接')).toBeTruthy();
     expect(screen.queryByText(zh.devices.connection.available)).toBeNull();
+    cleanup();
+
+    // Damaged credentials take precedence over a prior refused verdict.
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready', rejected: true });
+    mountDevices(LOCAL_OWNER);
+    expect(await screen.findByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
+    expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
   });
 });

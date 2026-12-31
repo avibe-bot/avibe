@@ -41,7 +41,7 @@ import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
 import { useRebindOffered } from './useRebindOffered';
-import { claimProblem, rebindRefusal, tunnelFromStatus, type DevicesSnapshot } from './wire';
+import { claimProblem, rebindRefusal, rebindUnavailable, tunnelFromStatus, type DevicesSnapshot } from './wire';
 
 const REFRESH_MS = 30_000;
 /** A follow reads again this long after the read before it answered: soon at first, then less often. */
@@ -175,7 +175,9 @@ export function DevicesPage() {
         })
         .catch((error) => {
           if (!current()) return;
-          if (error instanceof DevicesApiError) setBindingRejected(false);
+          if (error instanceof DevicesApiError && (error.status === 404 || rebindUnavailable(error.code) !== null)) {
+            setBindingRejected(false);
+          }
         });
       void api.remoteCredentialsDamaged()
         .then((next) => {
