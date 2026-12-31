@@ -487,19 +487,19 @@ def _keep_line(conn: Connection, session_id: str, turn_id: str, name: str, line:
     return row["id"], line
 
 
-def broken_off(conn: Connection, session_id: str, turn_id: str) -> tuple[str, str] | None:
+def broken_off(conn: Connection, session_id: str, turn_id: str, *, shows_texts: bool = False) -> tuple[str, str] | None:
     """The line for an answer the provider of the model broke off for safety, kept as ``bring_back`` keeps its own. Once in a Turn,
     whatever became of it, also across a restart. None where a person wrote: he is told, and decides. None too where the Turn has
-    said something: then it is not true that nobody has seen anything."""
+    said something, with ``shows_texts`` also in a text: then it is not true that nobody has seen anything."""
     from core.speaking_texts import BROKEN_OFF_LINE
     from core.speech import spoken
+    from storage.message_revisions import a_person_wrote
 
     asked = conn.execute(sql(f"SELECT 1 FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :name LIMIT 1"),
                          {"turn": turn_id, "name": BROKEN_OFF}).first()
-    # Whoever wrote in a room of a chat app is a person too, though not one the Session owes an answer.
-    in_a_room = conn.execute(sql(f"SELECT 1 FROM (SELECT {_HEARD} WHERE d.turn_id = :turn AND +d.state = 'accepted') WHERE im_role IS NOT NULL LIMIT 1"),
-                             {"turn": turn_id}).first()
-    if asked or in_a_room or _open_question(conn, turn_id)[0] or spoken(conn, turn_id):
+    text = shows_texts and conn.execute(sql(f"SELECT 1 FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author = 'agent' AND trim(content_text) <> '' LIMIT 1"),
+                                        {"turn": turn_id}).first()
+    if asked or text or spoken(conn, turn_id) or a_person_wrote(conn, turn_id) or _open_question(conn, turn_id)[0]:
         return None
     return _keep_line(conn, session_id, turn_id, BROKEN_OFF, BROKEN_OFF_LINE)
 

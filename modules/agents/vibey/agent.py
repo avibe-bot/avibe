@@ -665,7 +665,9 @@ class VibeyAgent(BaseAgent):
         row_id, message_type, message, display = found
         run.final_row, run.reason = row_id, "completed"
         run.responses[row_id] = message
-        run.replied[row_id] = _is_quiet_refusal(message) or message_type != "error"
+        # An empty answer broken off for safety, whose line this process died before adding, is no silence the model chose.
+        cut = message.stop_reason == "safety" and not has_reply(message)
+        run.replied[row_id] = _is_quiet_refusal(message) or (message_type != "error" and not cut)
         run.committed_display = display
         return True
 
@@ -1624,18 +1626,18 @@ class VibeyAgent(BaseAgent):
         """``core.closing_slip.broken_off``, where nobody has seen a word of this Turn. A fault here leaves the end as it is."""
         from core import closing_slip
 
-        if shows_finals and any(has_reply(each) for each in (message, *run.responses.values())):
+        if shows_finals and has_reply(message):
             return None
         try:
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
-                line = closing_slip.broken_off(conn, run.session_id, run.turn_id)
+                line = closing_slip.broken_off(conn, run.session_id, run.turn_id, shows_texts=shows_finals)
         except Exception:
             logger.warning("Turn=%s was not told that its answer was broken off", run.turn_id, exc_info=True)
             return None
         if line is not None:
             logger.warning("Vibey answer broken off for safety, the Turn goes on once: session=%s turn=%s diagnostic=%s",
-                           run.session_id, run.turn_id, _loggable(message.error_message or ""))
+                           run.session_id, run.turn_id, _loggable(message.error_message or message.stop_reason))
         return line
 
     def _build_agent(
@@ -2001,7 +2003,7 @@ class VibeyAgent(BaseAgent):
         kind = cause.kind if cause is not None else None
         final = run.responses.get(run.final_row) if run.final_row else None
         # A run that completed on an answer its provider cut has no error: the answer names why (``SAFETY``, ``PROHIBITED_CONTENT``).
-        why = final.error_message if final is not None else None
+        why = final and (final.error_message or (f"Model stopped with {final.stop_reason}." if final.stop_reason in _EXPLAINED_STOPS else None))
         diagnostic = cause.message if cause is not None else why or (run.errors[0].message if run.errors else reason)
         origin = cause.origin if cause is not None else None
         source = cause is not None and cause.origin == "source"
@@ -2062,7 +2064,8 @@ class VibeyAgent(BaseAgent):
                 # A silent final whose run failed after the commit: like a final without text
                 # of its own (``_display_source``), its row carries the explanation.
                 body = await self._failure_copy(
-                    context, kind or "empty_response", reason, overflow_relieved=run.overflow_relieved
+                    context, kind or (final.stop_reason if final.stop_reason in _EXPLAINED_STOPS else "empty_response"), reason,
+                    overflow_relieved=run.overflow_relieved,
                 )
             if failed and source:
                 await self.record_model_hub_native_failure(

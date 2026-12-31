@@ -260,6 +260,14 @@ def work_of(conn: Connection, turn: str) -> Iterator[str]:
             return
 
 
+def a_person_wrote(conn: Connection, turn: str) -> bool:
+    """Whether anybody but an Agent or the Harness wrote in this work: the user, who comments on a page, or whoever writes in a room
+    of a chat app, also merged behind another input. Whom an answer is owed is another question (``core.closing_slip``)."""
+    return any(_person_row(*row) for each in work_of(conn, turn) for row in conn.exec_driver_sql(
+        "SELECT m.author, m.author_name, coalesce(m.metadata_json, '{}') FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
+        "WHERE d.turn_id = ? AND +d.state = 'accepted'", (each,)))
+
+
 def _input_parents(did, history, spec, facts, *, carried=True):
     from storage import message_deliveries as store
 

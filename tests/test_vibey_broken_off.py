@@ -75,8 +75,10 @@ def world(engine, speech_partner, tmp_path):  # noqa: F811
 
 
 def _failed(harness):
-    [terminal] = harness.controller.terminals
-    return harness.controller.terminal_errors[0] if terminal['is_error'] else None
+    """What the sender reads, None where the work was done. An error without a reason is a fault."""
+    [terminal], [reason] = harness.controller.terminals, harness.controller.terminal_errors
+    assert bool(reason) is terminal['is_error']
+    return reason
 
 
 @pytest.mark.parametrize('way', ['by_send', 'final'])
@@ -129,6 +131,27 @@ async def test_a_person_sees_the_line_and_decides(world, how, joins):
         assert notice['content_text'] == f'❌ {IN_THE_CHAT}'
 
 
+def _merged():
+    """A batch that a letter leads: who else is in it stands only among its sources."""
+    how = _from('agent_run', source_kind='agent', source_actor='sesk8m4q2p7x')
+    how['metadata']['merged_harness_sources'] = [{'task_trigger_kind': 'agent_run'}, _in_a_room('member')['metadata']['scheduled_provenance']['platform_specific']]
+    return how
+
+
+@pytest.mark.parametrize('behind', ['merged', 'the Turn before'])
+async def test_a_person_counts_wherever_he_wrote_in_this_work(world, behind):
+    harness, google, _ = world(*([DONE] if behind != 'merged' else []), SAFETY)
+    how = _merged()
+    if behind != 'merged':
+        first = harness.request('Test the keys', **_in_a_room('member'))
+        await harness.agent.handle_message(first)
+        harness.controller.terminals.clear(), harness.controller.terminal_errors.clear()
+        how = dict(author='harness', author_name='failure_continuation', metadata={
+            message_deliveries.VIBEY_RESUME_METADATA_KEY: True, message_deliveries.VIBEY_SOURCE_TURN_METADATA_KEY: _turn(first.context)})
+    await harness.agent.handle_message(harness.request('Test the keys', **how))
+    assert not google.answers and google.lines() == 0 and _failed(harness) == FOR_THE_SENDER
+
+
 @pytest.mark.parametrize('seen', ['a word', 'a letter', 'half a text', 'a text before'])
 async def test_where_something_was_seen_the_line_would_not_be_true(engine, world, monkeypatch, seen):  # noqa: F811
     answers = {'half a text': [_answer({'text': 'The keys are'}, finish='SAFETY')],
@@ -161,9 +184,9 @@ async def test_a_stop_wins(world, monkeypatch, when):
     real = closing_slip.broken_off
     loop = asyncio.get_running_loop()
 
-    def stopped_meanwhile(*args):
+    def stopped_meanwhile(*args, **how):
         asyncio.run_coroutine_threadsafe(harness.agent.handle_stop(request), loop).result(5)
-        return real(*args)
+        return real(*args, **how)
 
     if when == 'while the line is written':
         monkeypatch.setattr(closing_slip, 'broken_off', stopped_meanwhile)
@@ -173,7 +196,8 @@ async def test_a_stop_wins(world, monkeypatch, when):
         assert await harness.agent.handle_stop(request)
     await asyncio.wait_for(running, 20)
     assert len(google.asked) == (1 if when == 'while the line is written' else 2)
-    assert len(harness.controller.terminals) == 1
+    [terminal] = harness.controller.terminals
+    assert (terminal['settled_by'], _failed(harness)) == ('stopped', None)
 
 
 async def _another_process(engine, harness, request, running):  # noqa: F811
@@ -207,6 +231,42 @@ async def test_a_restart_does_not_ask_a_second_time(engine, world, then):  # noq
     assert _failed(harness) == (None if then is DONE else FOR_THE_SENDER)
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT count(*) FROM messages WHERE author_name = ?', (closing_slip.BROKEN_OFF,)).scalar() == 1
+
+
+@pytest.mark.parametrize('way', ['by_send', 'final'])
+async def test_a_restart_between_the_answer_and_the_line_is_no_silence(engine, world, monkeypatch, way):  # noqa: F811
+    """The answer is in the record and the line behind it is not: the work was not done, and the sender reads so."""
+    if way == 'final':
+        monkeypatch.setattr(turn_speech, 'snapshot', lambda *_, **__: '{}')
+    harness, google, _ = world(CALL, SAFETY)
+    request = harness.request('Test the keys', **LETTER)
+    consume, died = harness.agent.store.consume_input, asyncio.Event()
+
+    async def dies(session_id, message_id, message):
+        if BROKEN_OFF_LINE not in repr(message):
+            return await consume(session_id, message_id, message)
+        harness.controller.shutdown_requested = True
+        died.set()
+        raise OSError('the process is gone')
+
+    monkeypatch.setattr(harness.agent.store, 'consume_input', dies)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await asyncio.wait_for(died.wait(), 10)
+    await asyncio.sleep(0.1)
+    await _another_process(engine, harness, request, running)
+    assert len(google.asked) == 2 and _failed(harness) == FOR_THE_SENDER
+    if way == 'final':
+        assert [row['content_text'] for row in harness.rows('error')] == [IN_THE_CHAT]
+
+
+async def test_a_text_from_before_a_restart_was_seen_too(engine, world, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(turn_speech, 'snapshot', lambda *_, **__: '{}')
+    harness, google, _ = world(_answer({'text': 'I look.'}, {'functionCall': {'name': 'echo', 'args': {}}}, finish='STOP'), None, SAFETY)
+    request = harness.request('Test the keys', **LETTER)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await asyncio.wait_for(google.waits.wait(), 10)
+    await _another_process(engine, harness, request, running)
+    assert len(google.asked) == 3 and google.lines() == 0 and _failed(harness) == FOR_THE_SENDER
 
 
 @pytest.mark.parametrize('finish,kind', [('SAFETY', 'safetyForSender'), ('MAX_TOKENS', 'outputLimit')])
