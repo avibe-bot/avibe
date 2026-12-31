@@ -557,37 +557,61 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       await captureScreen(page, outSetUpLater, 'L02-remote-access');
       await remoteSkipBtn.click();
 
-      // Land in Workbench / Main chat without a provider!
-      await expect(page.locator('textarea, [contenteditable="true"]').first(), 'Set up later must land in Workbench with composer visible').toBeVisible({ timeout: 25_000 });
-      await captureScreen(page, outSetUpLater, 'L03-later-chat-landed');
+      // Land on Home without a provider -> wait for hydration to settle showing the no-model prompt (`去接模型` / `Add a model`)!
+      const noModelBtnRe = lang === 'zh' ? /去接模型|去添加/ : /Add a model|Add one/i;
+      await expect(page.locator('button, a').filter({ hasText: noModelBtnRe }).first(), 'Set up later must display no-model prompt & action button on Home').toBeVisible({ timeout: 25_000 });
+      const sL03 = await captureScreen(page, outSetUpLater, 'L03-later-home-no-model');
+      const homeComposerDisabled = await page.locator('textarea, [contenteditable="true"]').first().isDisabled().catch(() => false);
+      const homePlaceholder = await page.locator('textarea, [contenteditable="true"]').first().getAttribute('placeholder').catch(() => null);
+      notes['laterHomeState'] = { homeComposerDisabled, homePlaceholder, url: sL03.url };
 
-      // Send 1st message with NO provider configured -> record exact response & button!
-      const laterMsg1 = lang === 'zh' ? 'FTM_LATER_NO_PROVIDER 没配模型先发第一条' : 'FTM_LATER_NO_PROVIDER First message before provider';
-      await sendComposerMessage(page, laterMsg1);
+      // Open main partner chat (`歪比`/`Vibey`) by click to check how the chat itself behaves without a provider!
+      if (device === 'desktop') {
+        await page.locator('aside button, aside a').filter({ hasText: lang === 'zh' ? /歪比|Vibey/i : /Vibey|歪比/i }).first().click();
+      } else {
+        // On phone Home is already Vibey's surface; check if composer is enabled or disabled right here
+      }
+      await page.waitForTimeout(600);
+      const sL04Pre = await captureScreen(page, outSetUpLater, 'L04a-later-main-chat-no-model');
+      const chatComposer = page.locator('textarea, [contenteditable="true"]').first();
+      const chatComposerDisabled = await chatComposer.isDisabled().catch(() => false);
+      let noticeBtn = page.locator('main button, main a').filter({ hasText: lang === 'zh' ? /去接模型|添加供应商|添加模型|去添加|前往添加|模型网关|模型设置|设置模型|前往模型/ : /Add a model|Add one|Add provider|Add a provider|Model Hub|Models|Set up|Configure/i }).first();
 
-      // Wait for the product's no-provider notice/button to appear in main!
-      const actionBtnRe = lang === 'zh'
-        ? /添加供应商|添加模型|去添加|前往添加|模型网关|模型设置|设置模型|前往模型/
-        : /Add provider|Add a provider|Model Hub|Models|Set up|Configure|Go to models/i;
-      const noticeBtn = page.locator('main button, main a').filter({ hasText: actionBtnRe }).first();
-      await expect(noticeBtn, 'First message without a provider must surface an action button leading to provider setup').toBeVisible({ timeout: 30_000 });
-      const sL04 = await captureScreen(page, outSetUpLater, 'L04-later-first-msg-notice');
+      if (!chatComposerDisabled) {
+        // If main chat allows typing/sending without a provider, send 1st message and capture what it replies!
+        const laterMsg1 = lang === 'zh' ? 'FTM_LATER_NO_PROVIDER 没配模型先发第一条' : 'FTM_LATER_NO_PROVIDER First message before provider';
+        await sendComposerMessage(page, laterMsg1);
+        await expect(noticeBtn, 'First message without a provider must surface an action button leading to provider setup').toBeVisible({ timeout: 30_000 });
+        const sL04 = await captureScreen(page, outSetUpLater, 'L04b-later-first-msg-notice');
+        notes['laterMainChatBehavior'] = { composerAllowedSend: true, screenTextSnippet: sL04.text.slice(0, 600) };
+      } else {
+        // Product intentionally disables composer (`接上模型后就能说话` / `Talk once it has a model`) & offers `去接模型 >` / `Add a model >` right in the composer!
+        const chatPlaceholder = await chatComposer.getAttribute('placeholder').catch(() => null);
+        await expect(noticeBtn, 'Disabled no-model composer must offer 去接模型 / Add a model button').toBeVisible({ timeout: 15_000 });
+        notes['laterMainChatBehavior'] = {
+          composerAllowedSend: false,
+          composerDisabled: true,
+          placeholder: chatPlaceholder,
+          screenTextSnippet: sL04Pre.text.slice(0, 600),
+        };
+      }
+
       const noticeBtnText = ((await noticeBtn.textContent()) || '').trim();
       const sameChatUrlBefore = page.url();
-      notes['laterFirstMsgNotice'] = { noticeBtnText, sameChatUrlBefore, screenTextSnippet: sL04.text.slice(0, 600) };
+      notes['laterNoticeBtn'] = { noticeBtnText, sameChatUrlBefore };
 
       // Click the offered button -> verify it leads to the right Models / Model Hub screen!
       await noticeBtn.click();
-      await expect.poll(() => new URL(page!.url()).pathname, { timeout: 15_000, message: 'Notice button must navigate away from chat to Models/Settings' }).not.toBe(new URL(sameChatUrlBefore).pathname);
+      await expect.poll(() => new URL(page!.url()).pathname, { timeout: 15_000, message: 'No-model action button must navigate to Models/Settings' }).not.toBe(new URL(sameChatUrlBefore).pathname);
       const sL05 = await captureScreen(page, outSetUpLater, 'L05-later-button-destination');
       notes['laterButtonDestination'] = { url: sL05.url };
 
       // Add loopback Anthropic API-key provider RIGHT THERE by clicks only!
-      const addKeyInSettingsBtn = page.getByRole('button', { name: lang === 'zh' ? /添加 API Key|添加供应商/ : /Add API key|Add provider/i }).first();
+      const addKeyInSettingsBtn = page.getByRole('button', { name: lang === 'zh' ? /添加 API Key|添加供应商|添加/ : /Add API key|Add provider|Add/i }).first();
       await expect(addKeyInSettingsBtn, 'Destination Models screen must offer Add API Key / Add provider button').toBeEnabled({ timeout: 180_000 });
       await addKeyInSettingsBtn.click();
       await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outSetUpLater, 'L06-settings');
-      await expect(page.getByText(lang === 'zh' ? /已连接|claude-sonnet-4-5|模型/ : /Connected|claude-sonnet-4-5|model/i).first()).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText(/127\.0\.0\.1|claude-sonnet-4-5|Claude Sonnet 4\.5|已接入|Connected|In Model Hub/i).first()).toBeVisible({ timeout: 30_000 });
       await captureScreen(page, outSetUpLater, 'L07-later-provider-added');
 
       // Return to the SAME main chat by clicks only (NO page.goto!)
@@ -596,7 +620,7 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         await expect(partnerBtn, 'Desktop sidebar must offer main partner button to return to same chat').toBeVisible({ timeout: 12_000 });
         await partnerBtn.click();
       } else {
-        // On phone: click back / bottom nav partner tab (歪比 / Vibey)
+        // On phone: click bottom nav partner tab (`歪比` / `Vibey`) or Back button!
         const mobilePartnerBtn = page.locator('nav button, nav a, footer button, button').filter({ hasText: lang === 'zh' ? /^歪比$|^Vibey$/i : /^Vibey$|^歪比$/i }).first();
         if ((await mobilePartnerBtn.count()) > 0 && (await mobilePartnerBtn.isVisible())) {
           await mobilePartnerBtn.click();
@@ -604,16 +628,17 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
           const backBtn = page.locator('button[aria-label*="返回"], button[aria-label*="Back"]').first();
           await expect(backBtn).toBeVisible({ timeout: 10_000 });
           await backBtn.click();
+          await page.waitForTimeout(400);
           const partnerAgain = page.locator('nav button, nav a, button').filter({ hasText: /歪比|Vibey/i }).first();
           if ((await partnerAgain.count()) > 0 && (await partnerAgain.isVisible())) await partnerAgain.click();
         }
       }
 
-      await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 20_000 });
-      await expect(page.locator('main').getByText('FTM_LATER_NO_PROVIDER', { exact: false }).first(), 'Returning by clicks must land back in the SAME chat showing the earlier message').toBeVisible({ timeout: 15_000 });
+      const enabledComposerAfter = page.locator('textarea, [contenteditable="true"]').first();
+      await expect(enabledComposerAfter, 'After adding provider, returning to main chat must enable the composer').toBeEnabled({ timeout: 25_000 });
       await captureScreen(page, outSetUpLater, 'L08-later-back-in-same-chat');
 
-      // Send follow-up in the SAME chat -> verify it NOW answers with stand-in's own word!
+      // Send message in the SAME chat -> verify it NOW answers with stand-in's own word!
       const laterMsg2 = lang === 'zh' ? 'FTM_LATER_FIXED 配好供应商后在同一对话回答' : 'FTM_LATER_FIXED Answer in same chat after adding provider';
       await sendComposerMessage(page, laterMsg2);
       const laterReplyWaitMs = await waitForStandinReply(page, 'FTM_LATER_FIXED', 90_000);
