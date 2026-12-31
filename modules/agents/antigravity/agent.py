@@ -40,6 +40,7 @@ from core.native_dispatch_phase import (
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.reply_enhancer import strip_cut_controls
 from core.runtime_activation import RuntimeActivationIdentity
+from core.seen import taken_into_the_turn
 from core.services.agent_steering import (
     ActiveSteerTarget,
     SteerOutcome,
@@ -72,7 +73,10 @@ from modules.agents.acp import (
     AcpMessageChunkUpdate,
     AcpRpcError,
     AcpSessionInfoUpdate,
+    AcpThoughtChunkUpdate,
+    AcpToolCallUpdate,
     AcpTransportError,
+    AcpUsageUpdate,
     parse_session_update,
 )
 from modules.agents.acp.runtime_base import AcpRuntimeBase
@@ -270,6 +274,28 @@ class _ActiveTurn:
     responded_prompts: set[asyncio.Task[dict[str, Any]]] = field(default_factory=set)
     prompt_changed: asyncio.Event = field(default_factory=asyncio.Event)
     steer_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    #: Tools at work, by id: while one is, no request to the model is on its way.
+    running: set[str] = field(default_factory=set)
+    #: What was put into this turn and is not read yet: whether the request that was on its way then has to end first, its inputs.
+    joined: list[tuple[bool, tuple[str, ...]]] = field(default_factory=list)
+
+    def note_read(self, update: Any) -> None:
+        """agy closes every request to its model with a ``usage_update`` that names its tokens, and the next one holds what was put
+        into the turn meanwhile. A tool call right behind that is still of the closed one, so the next word, or the next such
+        close, tells that they were read (seen with agy 1.6.7). An agy that names no tokens tells nothing."""
+        if isinstance(update, AcpToolCallUpdate):
+            if update.status in ("completed", "failed"):
+                self.running.discard(update.tool_call_id)
+            elif update.status or update.kind == "tool_call":
+                self.running.add(update.tool_call_id)
+            return
+        closed = isinstance(update, AcpUsageUpdate) and "turnUsage" in (((update.raw.get("_meta") or {}).get("antigravity")) or {})
+        if not closed and not isinstance(update, (AcpMessageChunkUpdate, AcpThoughtChunkUpdate)):
+            return
+        for behind, inputs in self.joined:
+            if not behind:
+                taken_into_the_turn(inputs)
+        self.joined = [(behind and not closed, inputs) for behind, inputs in self.joined if behind]
 
 
 @dataclass
@@ -1008,6 +1034,7 @@ class AntigravityAgent(AcpRuntimeBase):
             turn.reply_message_id = step.strip() if isinstance(step, str) else None
         turn.prompt_accepted = True
         session.last_activity = time.monotonic()
+        turn.note_read(update)
 
         await self._emit_turn_update(session, turn, update)
 
@@ -1794,6 +1821,8 @@ class AntigravityAgent(AcpRuntimeBase):
                 if current is None or current[1] is not turn or turn.prompt_task is not attempt.predecessor:
                     raise _SteerPrewriteRejected(self._steer_unavailable_receipt(target))
                 attempt.write_started = True
+                if request.input_ids:
+                    turn.joined.append((not turn.running, request.input_ids))
                 turn.prompt_task = attempt.prompt
                 turn.prompt_changed.set()
 
