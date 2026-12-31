@@ -789,6 +789,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
         ? { kind: 'read', hasSource }
         : { kind: sourceRead },
       gatewayBusy,
+      gatewayDownloading: gatewayPhase === 'installing',
       // The same admission the dialogs are opened and submitted against, so the footer
       // cannot reach a write the rest of the screen refuses. `gatewayBusy` and
       // `verifying` are answered earlier in that ordering and stay separate facts.

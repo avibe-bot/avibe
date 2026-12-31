@@ -91,31 +91,37 @@ const designFrames = frames([
   screen('gateway-downloading', '设置向导 · 模型供应商 · 正在下载组件（含进度）', {
     sources: [],
     health: 'not_installed',
+    verified: false,
     downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
   }),
   screen('gateway-downloading-phone', '设置向导 · 模型供应商 · 正在下载组件（手机，含进度）', {
     sources: [],
     health: 'not_installed',
+    verified: false,
     downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
   }, { width: 390, height: 844 }),
   screen('gateway-downloading-unknown', '设置向导 · 模型供应商 · 正在下载组件（未知大小）', {
     sources: [],
     health: 'installing',
+    verified: false,
     downloadProgress: null,
   }),
   screen('gateway-downloading-unknown-phone', '设置向导 · 模型供应商 · 正在下载组件（手机，未知大小）', {
     sources: [],
     health: 'installing',
+    verified: false,
     downloadProgress: null,
   }, { width: 390, height: 844 }),
   screen('gateway-download-stopped', '设置向导 · 模型供应商 · 组件下载中断', {
     sources: [],
     health: 'down',
+    verified: false,
     errorReason: 'model_hub_engine_archive_download_failed',
   }),
   screen('gateway-download-stopped-phone', '设置向导 · 模型供应商 · 组件下载中断（手机）', {
     sources: [],
     health: 'down',
+    verified: false,
     errorReason: 'model_hub_engine_archive_download_failed',
   }, { width: 390, height: 844 }),
   screen('phone', '设置向导 · 模型供应商 · 手机（一屏放下，操作栏固定在底部）', {}, { width: 390, height: 844 }),

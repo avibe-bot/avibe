@@ -1533,7 +1533,7 @@ describe('ProvidersScreen — the engine', () => {
     // Nothing else is possible while the engine is coming up, and the shell is
     // told so rather than left to infer it.
     expect(lastAction()).toMatchObject({
-      labelKey: 'onboarding.providers.actionConnecting',
+      labelKey: 'onboarding.providers.actionDownloading',
       disabled: true,
       busy: true,
       icon: 'spinner',
@@ -2152,6 +2152,7 @@ describe('ProvidersScreen — the engine', () => {
 
     await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
     expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionDownloading', disabled: true, busy: true });
     // The polite live region announces only the stable phase sentence without re-reading MB on every poll.
     expect(within(gatewayCard()).getByRole('status').textContent).toBe('Downloading what the models need…');
     // Startup is already fetching: do not start a second install beside it.
@@ -2204,12 +2205,12 @@ describe('ProvidersScreen — the engine', () => {
 
     await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
     expect(gatewayCard().dataset.failureKind).toBe('download-stopped');
-    expect(within(gatewayCard()).getByText('The download stopped. It goes on by itself when you are online.')).toBeTruthy();
+    expect(within(gatewayCard()).getByText('The download did not finish. It continues by itself once you are online.')).toBeTruthy();
     expect(within(gatewayCard()).getByRole('button', { name: 'Retry' })).toBeTruthy();
 
     await act(async () => { await i18n.changeLanguage('zh'); });
     try {
-      expect(within(gatewayCard()).getByText('没下载成。连上网以后会自己接着下。')).toBeTruthy();
+      expect(within(gatewayCard()).getByText('下载没有成功，连上网以后会自动继续。')).toBeTruthy();
       expect(within(gatewayCard()).getByRole('button', { name: '重试' })).toBeTruthy();
     } finally {
       await act(async () => { await i18n.changeLanguage('en'); });
@@ -2224,6 +2225,7 @@ describe('ProvidersScreen — the engine', () => {
 
     await waitFor(() => expect(gatewayCard().dataset.state).toBe('starting'));
     expect(within(gatewayCard()).getByText('Starting Model Hub…')).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionConnecting', disabled: true, busy: true });
 
     await act(async () => { starting.reject(new ApiCallError('engine_down', 'start failed')); });
     await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
@@ -2417,6 +2419,6 @@ describe('ProvidersScreen — the engine', () => {
     err.reason = 'model_hub_engine_archive_download_failed';
     await act(async () => { retrying.reject(err); });
     await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
-    expect(within(gatewayCard()).getByText('The download stopped. It goes on by itself when you are online.')).toBeTruthy();
+    expect(within(gatewayCard()).getByText('The download did not finish. It continues by itself once you are online.')).toBeTruthy();
   });
 });

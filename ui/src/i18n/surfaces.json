@@ -1343,6 +1343,7 @@
     "onboarding.providers.actionContinue",
     "onboarding.providers.actionAdd",
     "onboarding.providers.later",
+    "onboarding.providers.actionDownloading",
     "onboarding.providers.actionConnecting",
     "onboarding.providers.actionChecking",
     "onboarding.providers.addTitle",

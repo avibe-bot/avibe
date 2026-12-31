@@ -182,6 +182,8 @@ export type SetupSpec = {
   sources?: Source[];
   /** How the gateway engine reads. */
   health?: RuntimeHealth;
+  /** Override whether the engine binary is verified on disk (real un-downloaded states are false). */
+  verified?: boolean;
   /** Optional live archive download progress reported on `status.download_progress`. */
   downloadProgress?: RuntimeDownloadProgress | null;
   /** Optional machine failure reason reported on `status.error_reason`. */
@@ -202,6 +204,7 @@ export function setupFixtures({
   hubDisabled = false,
   sources = [openaiKey, anthropicKey],
   health = 'ok',
+  verified,
   downloadProgress = null,
   errorReason = null,
   assistants = {},
@@ -245,6 +248,7 @@ export function setupFixtures({
     ...baseRuntime,
     status: {
       ...baseRuntime.status,
+      ...(verified !== undefined ? { verified, installed_version: verified ? baseRuntime.status.installed_version : null } : {}),
       ...(downloadProgress !== null ? { download_progress: downloadProgress } : {}),
       ...(errorReason !== null ? { error_reason: errorReason } : {}),
     },
