@@ -220,10 +220,16 @@ struct AvibeApp: App {
         if services.liveModel {
             let transport = DirectIrohTransport(
                 engine: DirectIrohBinding(),
-                fetchRendezvous: source.fetch
+                fetchRendezvous: source.fetch,
+                keptKey: { selection in
+                    DirectHomeKeys.shared.key(
+                        for: DirectHomeBinding(accountID: selection.accountID, instanceID: selection.instanceID)
+                    )
+                }
             )
             model = AppModel(
                 directTransport: transport,
+                directHomeKeys: .shared,
                 healthSync: services.healthSync ? AvibeAppDelegate.healthSync : nil
             )
         } else {

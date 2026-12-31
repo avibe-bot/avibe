@@ -2930,6 +2930,50 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.log.all, ["key"])
     }
 
+    // MARK: The kept key
+
+    func testTheKeptKeyOfTheAccountAndInstanceIsSentAndBoundAndALaunchKeyOnlyWhereNoneCanBeRead() async throws {
+        let kept = DirectIrohLaunchKey(
+            secret: Data(repeating: 9, count: 32),
+            endpointID: DirectEndpointID(bytes: Data(repeating: 0xEE, count: 32))!
+        )
+        var asked: [DirectIrohSelection] = []
+        var readable = true
+        let harness = Harness(keptKey: { selection in
+            asked.append(selection)
+            return readable ? kept : nil
+        })
+        let selection = DirectIrohSelection(
+            number: 1,
+            instanceID: DirectIrohFixtures.selection(1).instanceID,
+            host: DirectIrohFixtures.selection(1).host,
+            storeIdentifier: DirectIrohFixtures.selection(1).storeIdentifier,
+            accountID: "acct_1"
+        )
+        let endpoint = harness.engine.prepare()
+        harness.rendezvous.answer(DirectIrohFixtures.ready(client: kept.endpointID))
+        harness.select(selection)
+        try await eventually("the instance is dialled") { endpoint.dials.count == 1 }
+        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+        // The kept key, for this selection's account and instance: asked for, sent, and bound.
+        // No key was made for the launch.
+        XCTAssertEqual(asked.map(\.accountID), ["acct_1"])
+        XCTAssertEqual(harness.rendezvous.requests.map(\.clientEndpointID), [kept.endpointID])
+        XCTAssertEqual(harness.engine.secrets, [kept.secret])
+        XCTAssertFalse(harness.log.all.contains("key"))
+
+        // The Keychain cannot be read (the iPhone is locked): the key of this launch, as before.
+        readable = false
+        harness.transport.deselect()
+        harness.rendezvous.answer(DirectIrohFixtures.unavailable(retryAfterSeconds: 60))
+        harness.select(selection)
+        try await eventually("the instance is asked with the launch key") {
+            harness.rendezvous.requests.last?.clientEndpointID == harness.engine.key.endpointID
+        }
+        XCTAssertTrue(harness.log.all.contains("key"))
+    }
+
     // MARK: Helpers
 
     @MainActor
@@ -2961,7 +3005,11 @@ final class DirectIrohTransportTests: XCTestCase {
         var onReport: ((DirectIrohReport) -> Void)?
         private(set) var selection = DirectIrohFixtures.selection(1)
 
-        init(timing: DirectIrohTiming = Harness.patientTiming, isInBackground: Bool = false) {
+        init(
+            timing: DirectIrohTiming = Harness.patientTiming,
+            isInBackground: Bool = false,
+            keptKey: DirectIrohKeptKey? = nil
+        ) {
             let engine = DirectIrohFakeEngine(log: log)
             let rendezvous = rendezvous
             let clock = clock
@@ -2971,6 +3019,7 @@ final class DirectIrohTransportTests: XCTestCase {
                 fetchRendezvous: { selection, clientEndpointID in
                     try await rendezvous.fetch(selection, clientEndpointID)
                 },
+                keptKey: keptKey,
                 network: network,
                 scheduler: scheduler,
                 timing: timing,
