@@ -1,0 +1,37 @@
+name: Row 15 of 3.3.0
+
+# Runs only on this branch: the published 3.3.0rc6 and the wheel of the release's dry run, a real service with a stand-in model.
+on:
+  push:
+    branches: ['check/row8*']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  row8:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download gh-v3.3.0rc6 --repo "$GITHUB_REPOSITORY" --pattern '*.whl' --dir old-wheel
+          gh run download 52923018898 --repo "$GITHUB_REPOSITORY" --name dry-run-release-dist-1 --dir dist
+          mkdir new-wheel && find dist -name 'avibe_os-3.3.0-*.whl' -exec cp {} new-wheel/ \;
+          echo "1508988ce53020c9ec7089f688f533e0e6361d107786cff5ff63b522c6a3f1db  $(ls new-wheel/*.whl)" | sha256sum -c
+          for one in new old; do
+            uv venv --python 3.12 "$RUNNER_TEMP/$one"
+            uv pip install --python "$RUNNER_TEMP/$one/bin/python" $one-wheel/*.whl
+          done
+          "$RUNNER_TEMP/new/bin/python" way-back/row8.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/work" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - if: failure()
+        run: tail -n 120 "$RUNNER_TEMP"/work/avibe/logs/vibe_*.log
