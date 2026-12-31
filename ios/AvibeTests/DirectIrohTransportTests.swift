@@ -3367,6 +3367,38 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(memory.events.suffix(2), ["reject", "reload"])
     }
 
+    func testAnAnswerThatNamesThePathAfterItCarriedWithoutAWordDoesNotStandForThePublicName() async throws {
+        // Steward on ec5619f4: an answer lets a held path carry only because nothing has gone
+        // over that path. Once it has carried, the same answer may have travelled over it.
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        _ = try await holdPath(memory, harness)
+        memory.asked[0].resolve(.silence)
+        try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
+
+        harness.rendezvous.held[0].resolve(lastingAnswer)
+        try await eventually("the answer is taken") { memory.events.contains("remember boot:1") }
+        // Nothing is confirmed, and the path is still one without the public name's word: asked
+        // about every half minute.
+        XCTAssertFalse(memory.events.contains("confirmed"))
+        XCTAssertTrue(harness.scheduler.pending.contains(30))
+        XCTAssertFalse(harness.scheduler.pending.contains(300))
+        XCTAssertTrue(harness.scheduler.fire(30))
+        try await eventually("the public name is asked again") { memory.asked.count == 2 }
+        memory.asked[1].resolve(.silence)
+        try await eventually("and again as soon") { harness.scheduler.pending.contains(30) }
+
+        // And an answer that then names another endpoint is not believed: closed, the page
+        // loaded again, asked afresh; what it names is neither remembered nor dialled.
+        harness.rendezvous.answer(answerNamingAnotherEndpoint)
+        XCTAssertTrue(harness.scheduler.fire(240))
+        try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
+        XCTAssertEqual(memory.events.last, "reload")
+        XCTAssertFalse(memory.events.contains("remember boot2:1"))
+        XCTAssertEqual(harness.engine.bound.count, 1)
+    }
+
     func testAnAnswerThatNamesAnotherEndpointClosesAHeldPathUnused() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered
