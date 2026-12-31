@@ -1678,9 +1678,9 @@ iOS XCTest runs live in two physically separated manual 4-shard workflows
 (`workflow_dispatch` only from `master` with an explicit 40-hex `source_sha`):
 
 - `.github/workflows/ios-gate.yml` (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`):
-  RC-only trusted candidate proof (currently 329 exact IDs: 8 `MAIN_PATH` + 321
+  RC-only trusted candidate proof (currently 340 exact IDs: 8 `MAIN_PATH` + 332
   `BOUNDARY_CONFIRMED` from `ios/ci/rc-candidate-set.tsv`, pinned by
-  `rc_set_sha256`, with 19 dormant methods (18 `shipsV1` ones now in the set) guarded by `ios/ci/dormant-feature-rc.tsv`
+  `rc_set_sha256`, with all 19 dormant methods — 18 `shipsV1` + 1 `shipsLockScreenProgress` — now in the set, guarded by `ios/ci/dormant-feature-rc.tsv`
   for `DeviceChannelRelease.shipsV1` and `TurnActivityCoordinator.shipsLockScreenProgress`)
   run across 4 shards on pinned Xcode 27.2 / iOS 27.2 / iPhone 18 Pro (`xcode-27`),
   adjudicated on Linux (`ios-gate-verdict`).
@@ -2202,33 +2202,34 @@ production instance is used.
 
 ## Turn Live Activities
 
-`TurnActivityCoordinator.shipsLockScreenProgress` is the switch. **It is off
-again (11-28)** for the public build until the owner approves the card on his
-phone (off 11-26, on 11-27). Off, the shell does not announce
-`lockScreenProgress`, so no page shows the setting; the setting reads off (the
-user's stored choice is kept for a later switched-on build), nothing starts a card, and a card an earlier build left ends at launch and
-when the App comes to the front. While off, the shell still announces
-`turnObservation: 1` for `liveActivity.observe` alone so leaving a conversation
-runs a dry-run start check and queues up to eight metadata-only `turn_card`
-records for the next direct rendezvous. Only a phone whose stored
-`avibe.liveActivities.enabled` setting is already on sends the read-only
-running-Turn lookup (on observation changes and foreground return); the dry run
-never calls `Activity.request`, registers, ends cards, or writes the setting or
-persisted ledger. Switching on again also means adding
-`lockScreenProgress: 1` to `NativeShellMetadata.capabilities`. The DEBUG Turn
-card fixture (`TurnActivityFixtureLaunch`) starts its card directly, so the
-layout UI test runs either way.
+`TurnActivityCoordinator.shipsLockScreenProgress` is the switch (**on, 12-31**).
+The shell announces `lockScreenProgress: 2` (and keeps `turnObservation: 1`):
+`liveActivity.setting`, `setSetting`, `observe`, and `openSettings`. Version-1
+`status`, `start`, and `stop` calls return `unsupported`, and the shell never
+announces `liveActivities`.
 
-When shipped, the shell announces `lockScreenProgress: 1`: `liveActivity.setting`,
-`setSetting`, `observe`, and `openSettings`. Version-1 `status`, `start`, and
-`stop` calls return `unsupported`. The shell never announces `liveActivities`,
-so older Web bundles do not activate the retired entry's bridge observers. The
-new Web requires `lockScreenProgress`, so older TestFlight builds never show the
-setting or a conversation entry.
+The device-only setting defaults on once (`defaultLockScreenProgressEnabled = true`,
+keyed by `avibe.liveActivities.enabled.v2`) so users whose switch was forced off by
+builds 55.1 and 56.1 get it back automatically; any later toggle by the user is
+respected permanently. On launch with the setting off, earlier cards end locally and
+their tokens are forgotten without contacting an instance. Turning it off explicitly
+ends cards and sends best-effort DELETE `disabled`.
 
-The device-only setting defaults off. On launch with it off, earlier cards end
-locally and their tokens are forgotten without contacting an instance. Turning
-it off explicitly ends cards and sends best-effort DELETE `disabled`.
+For partner (Bot) conversations (main chat or any topic, confirmed by the home's
+`GET /turn` returning `partner: true`), the card follows the partner rather than a
+single Turn (`scope: "partner"` on PUT), displays the partner's own face (bundled
+mascot, native emoji/initial disc, or compressed <= 1.8 KB HEIC/JPEG thumbnail
+within ActivityKit's 4 KB attribute+state ceiling, falling back to `AvibeMark`),
+its name alone, and bare 「正在忙」 / "At work" without a clock; clean stops dismiss
+immediately with no last card, while 「等你处理」, 「中断了」, and 「已停止」 stay
+up to one hour. Temporary Agent cards keep their title, running clock, and 「已完成」
+card unchanged. Against an older home that omits `partner`, a new App keeps the
+legacy 5-key PUT and Turn card.
+
+Every departure while a conversation is running records a metadata-only `turn_card`
+entry (`started`, `create_failed`, `already_starting`, or skip reason) persisted in
+`UserDefaults` on `DirectPathUse.shared` so records survive App suspension or
+termination and reach the home's log on the next direct rendezvous.
 
 `TurnActivityCoordinator` keeps the latest visible conversation observation and
 prefetches its running Turn on observation changes and foreground entry. Only
@@ -2242,8 +2243,13 @@ seconds for the new token, and PUTs. No conversation control, toast, or hint is
 rendered. Agent names and titles stay in immutable phone-local attributes.
 
 The persisted shown-Turn ledger survives dismissal, replacement, timeout,
-logout, and relaunch. A Turn cannot create another card; entries are retained
-for up to 30 days, including Turns that outlive ActivityKit's eight-hour limit.
+logout, and relaunch. For temporary Agents, a Turn cannot create another card;
+entries are retained for up to 30 days, including Turns that outlive
+ActivityKit's eight-hour limit. Partner cards follow the partner across main
+chat and topics (`partner:<session_id>`); only a confirmed user swipe (the home
+still reports `tracking` on `GET /<activity_id>`) suppresses that partner on
+that account and instance for one hour, while home-ended cards, replacement,
+timeouts, refused `PUT`s, and offline reconciles do not suppress.
 The registration ledger separately tracks requested_at and whether the current
 token received a successful PUT. Token rotation and foreground reconciliation
 follow the shared contract. A 503 or lost PUT response leaves an unregistered

@@ -385,6 +385,8 @@ function authorityOf(session: SessionInfo | null): string {
     return JSON.stringify(session, (key, value: unknown) => {
         // Experimental UI switches turn over in the mounted shell, with what stands in an input.
         if (key === 'session_expires_at' || key === 'topic_list' || key === 'revise_latest') return undefined;
+        // Grants nothing: whose language the page shows (AppShell). A session kept by an earlier version lacks it.
+        if (key === 'owns_instance') return undefined;
         // On a local owner session, clearing or changing a binding only updates instance_kind
         // while local owner capabilities stay unchanged; update context in place without remounting open dialogs.
         if (key === 'instance_kind' && !session.remote) return undefined;

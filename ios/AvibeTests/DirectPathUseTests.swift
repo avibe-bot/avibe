@@ -797,7 +797,8 @@ final class DirectPathUseTests: XCTestCase {
         XCTAssertEqual(
             TurnCardRecord.Outcome.allCases.map(\.rawValue),
             [
-                "would_start", "setting_off", "system_off", "not_active", "not_running",
+                "would_start", "started", "create_failed", "already_starting",
+                "setting_off", "system_off", "not_active", "not_running",
                 "other_instance", "not_confirmed", "no_turn", "already_shown", "no_push_registration",
             ]
         )
@@ -876,5 +877,48 @@ final class DirectPathUseTests: XCTestCase {
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(nextTake[0].utf8)) as? [String: Any])
         XCTAssertEqual(obj["outcome"] as? String, "already_shown")
         XCTAssertEqual(use.takePendingTurnCards(for: otherScope).count, 1)
+    }
+
+    func testTurnCardRecordsPersistAcrossRelaunchAndClearOnRemoveAll() throws {
+        let suiteName = "DirectPathUseTests.turnCardPersistence.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = DirectPathUseTestClock()
+        clock.now = 1_798_700_000
+        let first = DirectPathUse(
+            seconds: { 0 },
+            app: "103.1",
+            turnCardDefaults: defaults,
+            wallSeconds: { clock.now }
+        )
+        first.recordTurnCard(
+            TurnCardRecord(outcome: .started, lookup: .ok, lookupMs: 42, runningMs: 1200),
+            scope: scope
+        )
+
+        // Simulate App suspension/termination and relaunch 35 s later.
+        clock.now += 35
+        let relaunched = DirectPathUse(
+            seconds: { 0 },
+            app: "103.1",
+            turnCardDefaults: defaults,
+            wallSeconds: { clock.now }
+        )
+        let taken = relaunched.takePendingTurnCards(for: scope)
+        XCTAssertEqual(taken.count, 1)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(taken[0].utf8)) as? [String: Any])
+        XCTAssertEqual(obj["outcome"] as? String, "started")
+        XCTAssertEqual(obj["age_s"] as? Int, 35)
+        XCTAssertEqual(obj["lookup_ms"] as? Int, 42)
+        XCTAssertEqual(obj["running_ms"] as? Int, 1200)
+
+        // After taking, a third relaunch sees nothing; removeAll clears persisted rows too.
+        let afterTake = DirectPathUse(seconds: { 0 }, app: "103.1", turnCardDefaults: defaults, wallSeconds: { clock.now })
+        XCTAssertEqual(afterTake.takePendingTurnCards(for: scope), [])
+        afterTake.recordTurnCard(TurnCardRecord(outcome: .createFailed, lookup: .ok), scope: scope)
+        afterTake.removeAll()
+        let afterClear = DirectPathUse(seconds: { 0 }, app: "103.1", turnCardDefaults: defaults, wallSeconds: { clock.now })
+        XCTAssertEqual(afterClear.takePendingTurnCards(for: scope), [])
     }
 }

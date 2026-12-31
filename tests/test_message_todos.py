@@ -177,13 +177,13 @@ async def test_a_quote_answers_the_card_and_only_matching_reader_marks(talk, her
     assert pale() == {0, 1}
 
 
-async def test_viewer_keeps_only_for_himself_in_both_rooms(talk, management_http, tmp_path):  # noqa: F811
+async def test_viewer_keeps_only_for_himself_in_both_rooms(talk, management_http, tmp_project_folder):  # noqa: F811
     from storage import projects_service
     from tests.test_rooms import PERSON
 
     engine, owner, wakes = talk
     with engine.begin() as conn:
-        pid = projects_service.create_project(conn, str(tmp_path))['id']
+        pid = projects_service.create_project(conn, str(tmp_project_folder))['id']
     topic = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': pid}).get_json()['id']
     viewer = management_http('viewer')
     assert viewer('GET', '/api/todos').status_code == 403

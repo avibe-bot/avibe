@@ -569,7 +569,7 @@ async def _workbench_stream(fence):
     return response
 
 
-async def test_workbench_rechecks_project_access_for_queued_event(session, monkeypatch, tmp_path):
+async def test_workbench_rechecks_project_access_for_queued_event(session, monkeypatch, tmp_project_folder):
     from storage import project_access_service, projects_service
     from storage.db import get_cached_sqlite_engine
 
@@ -577,7 +577,7 @@ async def test_workbench_rechecks_project_access_for_queued_event(session, monke
     cookie, issuer, _, _ = _revision_session(config, monkeypatch, "viewer", "viewer")
     engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
-        project = projects_service.create_project(conn, str(tmp_path), display_name="Project")
+        project = projects_service.create_project(conn, str(tmp_project_folder), display_name="Project")
     response = await _workbench_stream(InstanceStreamFence.admit(cookie, "alex.avibe.bot"))
     frames = response.body_iterator
     try:

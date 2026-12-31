@@ -1512,6 +1512,23 @@ def connector_connects(*, within: float = 20.0) -> bool:
         time.sleep(0.5)
 
 
+def avibe_state(*, within: float = 0.0) -> str:
+    """How this computer's own Avibe is: ``running``, ``not_answering`` or ``not_running``.
+
+    Behind a connected tunnel only the first opens. One that starts is waited for ``within`` seconds. The process
+    record decides whether it runs, for another program may answer on its port."""
+    from vibe import runtime
+
+    deadline = time.monotonic() + within
+    while not runtime.recorded_ui_is_gone():
+        if _local_ui_healthy(None):
+            return "running"
+        if time.monotonic() >= deadline:
+            return "not_answering"
+        time.sleep(0.5)
+    return "not_running"
+
+
 def _discard_exited_connector_records(pid: int) -> None:
     """Remove an exited connector's records unless a lifecycle change owns them.
 
@@ -2009,9 +2026,9 @@ def live_direct_status(config: V2Config, *, wait_for_setting: bool = False) -> d
             time.sleep(0.05)
 
 
-def _local_ui_healthy(config: V2Config) -> bool:
+def _local_ui_healthy(config: V2Config | None) -> bool:
     try:
-        response = requests.get(f"{origin_service_for_pairing(config)}/health", timeout=1.0)
+        response = tunnel_quality.local_get(f"{origin_service_for_pairing(config)}/health", timeout=1.0)
         return response.ok
     except Exception:
         return False
@@ -2124,10 +2141,14 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             raise
         _clear_availability_cooldown(source="runtime_status")
         try:
-            if direct_lifecycle is not None:
+            # Only the backend's own answer decides: its ``ok`` is true, and a
+            # missing or false ``direct_access_allowed`` in it is a no. Anything
+            # else that came back as 200 (a portal's page, another service) is
+            # silence, like no answer at all.
+            if direct_lifecycle is not None and isinstance(result, dict) and result.get("ok") is True:
                 direct_lifecycle.accept_runtime_status_response(
                     runtime_status_ticket,
-                    {"ok": True, **result},
+                    {**result},
                 )
         except Exception:
             logger.debug("Direct runtime-status response handoff failed")
@@ -5126,7 +5147,7 @@ def _reconcile_orphan_candidate() -> bool:
                 return True
             metrics_url = candidate.get("metrics_url")
             try:
-                ready = isinstance(metrics_url, str) and requests.get(
+                ready = isinstance(metrics_url, str) and tunnel_quality.local_get(
                     f"{metrics_url.rstrip('/')}/ready",
                     timeout=0.5,
                 ).ok
@@ -7162,12 +7183,14 @@ def _with_redeem_request(claim, backend_url: str, device_name: str, key: str) ->
 @pairing_operation
 def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: str, installation: str,
                         subject: str, claim_id: str, instance_id: str, hostname: str,
-                        binding_disposition: str | None = None, plain: bool = False, damaged: bool = False) -> dict[str, Any]:
+                        binding_disposition: str | None = None, plain: bool = False, same_avibe: bool = False,
+                        damaged: bool = False) -> dict[str, Any]:
     """Atomic handoff into the same request-bound pairing journal used by Desktop.
 
     ``plain``: an ordinary pairing key. avibe.bot redeems it without a request id, so the journal keeps
     who and what it was for, but neither the key nor a request to repeat.
-    ``damaged``: this computer's binding has lost its credentials and gets back the same Avibe, never another.
+    ``same_avibe``: this computer is bound and gets the same Avibe again, never another; ``damaged``: its binding has
+    lost its credentials.
     """
     from vibe import desktop_local_instance as local
     from storage.importer import ensure_sqlite_state
@@ -7176,7 +7199,7 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
     _run_pending_deferred_context_migration()
     _check_pairing_home()
     ensure_sqlite_state()
-    with _pairing_persist_lock(fresh=damaged):
+    with _pairing_persist_lock(fresh=same_avibe):
         config, identity, pending = local._config(), local._installation_id(), local._pending()
         if identity != installation or local.claim_revision(config, identity, pending) != revision:
             return {"ok": False, "error": "local_binding_changed"}
@@ -7188,9 +7211,10 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
                     binding_disposition not in ("existing", "new") or not is_constrained_key(key)
                     or not config.remote_access.vibe_cloud.has_credential('instance_secret') or not config.remote_access.vibe_cloud.instance_id):
                 return {"ok": False, "error": "local_binding_changed"}
-        elif damaged:
+        elif same_avibe:
             cloud = config.remote_access.vibe_cloud
-            if not plain or instance_id != cloud.instance_id or resolve_remote_access(cloud)[1].state != "needs_reentry":
+            if (not plain or instance_id != cloud.instance_id
+                    or resolve_remote_access(cloud)[1].state != ("needs_reentry" if damaged else "ok")):
                 return {"ok": False, "error": "local_binding_changed"}
         elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.has_any_credential() or config.remote_access.vibe_cloud.instance_id:
             return {"ok": False, "error": "local_binding_changed"}

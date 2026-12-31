@@ -98,7 +98,21 @@ def test_utf8_file_is_not_a_service_path(invoke, tmp_path):
     submit.return_value = result({"ok": True, "run": {"number": 50415}})
     assert run("product", "--text-file", str(path)) == (0, "Sent as product/50415.\n")
     submit.assert_called_once()
-    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
+    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=True, message="  café\n")
+
+
+@pytest.mark.parametrize("session", [True, False], ids=["a-session", "a-script"])
+@pytest.mark.parametrize("flags, owes_nothing", [([], None), (["--ask"], False), (["--no-reply"], True)])
+def test_a_letter_owes_nothing_unless_it_asks(invoke, monkeypatch, session, flags, owes_nothing):
+    """Product, 2026-12-29. A script outside every Session has no letters: its message waits for the final message as before."""
+    run, submit = invoke
+    if not session:
+        monkeypatch.delenv("AVIBE_SESSION_ID")
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    assert run("product", *flags)[0] == 0
+    assert submit.call_args.args[0]["arguments"]["no_reply"] is (session if owes_nothing is None else owes_nothing)
+    with pytest.raises(SystemExit):
+        run("product", "--ask", "--no-reply")
 
 
 def test_dash_reads_stdin_as_utf8_verbatim(invoke):
@@ -107,7 +121,7 @@ def test_dash_reads_stdin_as_utf8_verbatim(invoke):
     raw = io.TextIOWrapper(io.BytesIO("  café\n".encode("utf-8")), encoding="ascii")
     assert run("product", "--text-file", "-", stdin=raw) == (0, "Sent as product/50415.\n")
     submit.assert_called_once()
-    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
+    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=True, message="  café\n")
 
 
 @pytest.mark.parametrize("argv, expected", [
@@ -164,7 +178,7 @@ def test_in_such_a_turn_a_word_to_anybody_else_is_what_it_was(invoke, monkeypatc
     monkeypatch.setenv("AVIBE_SPEECH_CALL", 'rooms:["x","ses_caller","r",1,"c"]')
     submit.return_value = result({"ok": True, "run": {"number": 50415}})
     assert run("product") == (0, "Sent as product/50415.\n")
-    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="brief\n")
+    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=True, message="brief\n")
 
 
 def test_what_stands_in_a_chat_app_cannot_be_changed(invoke):
@@ -173,6 +187,54 @@ def test_what_stands_in_a_chat_app_cannot_be_changed(invoke):
     assert run("--withdraw", "slack::channel::C/7") == (1, "Not withdrawn: what stands in a chat app cannot be changed from here.\n")
     assert run("--react", "👍", "slack::channel::C/7") == (1, "No emoji put there: slack::channel::C/7 is not a message of the user in a topic of yours.\n")
     submit.assert_not_called()
+
+
+@pytest.fixture
+def on_windows(monkeypatch):
+    from vibe import cli_text
+
+    monkeypatch.setattr(cli_text, "os", SimpleNamespace(name="nt"))
+
+
+def _typed(words):
+    return io.TextIOWrapper(io.BytesIO(words.encode("utf-8")), encoding="ascii")
+
+
+#: What a real Windows PowerShell 5.1 made of three Chinese lines (2026-12-31), and shorter ones.
+@pytest.mark.parametrize("words", ["?????????\n????????? $HOME?100%\n?????n?c?d? ??\r\n", "??\r\n", "PR ??\r\n", "??? PR 7081?CI ?\r\n"])
+def test_words_that_powershell_turned_into_question_marks_are_not_sent(invoke, on_windows, words, monkeypatch):
+    run, submit = invoke
+    code, line = run("product", stdin=_typed(words))
+    assert code == 1 and line == (
+        "Not sent: PowerShell turned your words into question marks on the way. Send them again with "
+        "`$OutputEncoding = [Text.UTF8Encoding]::new();` in front, in the same command. If you did write question marks, give the text in a file.\n")
+    submit.assert_not_called()
+    # Whoever begins a piece of work with them hears the same.
+    monkeypatch.setattr(sys, "stdin", _typed(words))
+    with pytest.raises(OSError, match="PowerShell turned your words into question marks"):
+        cli._read_utf8_input("-")
+
+
+@pytest.mark.parametrize("words", ["Shall I merge it? Or wait?", "Why?", "`a ?? b` stands for the default", "合并了吗???", "Done."])
+def test_other_words_with_question_marks_go(invoke, on_windows, words):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    assert run("product", stdin=_typed(words)) == (0, "Sent as product/50415.\n")
+    assert submit.call_args.args[0]["arguments"]["message"] == words
+
+
+def test_question_marks_go_from_a_file_and_where_no_powershell_is(invoke, tmp_path, monkeypatch, on_windows):
+    from vibe import cli_text
+
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    words = "Is it done??? Then I merge it."  # Somebody did write them: refused once, and the file is the way.
+    assert run("product", stdin=_typed(words))[0] == 1
+    (path := tmp_path / "words").write_text(words, encoding="utf-8")
+    assert run("product", "--text-file", str(path)) == (0, "Sent as product/50415.\n")
+    monkeypatch.setattr(cli_text, "os", SimpleNamespace(name="posix"))
+    assert run("product", stdin=_typed(words))[0] == 0
+    assert [call.args[0]["arguments"]["message"] for call in submit.call_args_list] == [words, words]
 
 
 @pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r",
@@ -349,11 +411,20 @@ def test_refusal_text_helper_matches_without_prefix():
     assert refusal_text("unknown_custom", "product", None, "  ") is None
 
 
-def test_unreachable_is_not_a_timeout(invoke):
+def test_unreachable_is_not_a_timeout(invoke, monkeypatch):
     run, submit = invoke
+    monkeypatch.delenv("AVIBE_SESSION_ID")  # In a terminal.
     submit.side_effect = internal_client.InternalServerUnavailable
     assert run("product") == (1, "Not sent: the Avibe service is not running.\n")
     submit.assert_called_once()
+
+
+def test_an_agents_command_that_met_a_restart_is_told_to_send_again(invoke):
+    """By the time that is read the service is back; "is not running" was no longer true, and nobody said the words again."""
+    run, submit = invoke
+    submit.side_effect = internal_client.InternalServerUnavailable
+    assert run("product") == (1, "Not sent: Avibe was not there at that moment, it may have been restarting. Send it again.\n")
+    submit.assert_called_once()  # Not by itself: the token of its command died with the service.
 
 
 @pytest.mark.parametrize("address", ["sesame", "sesr3l8q5w2n7/14", "Product"])
@@ -407,7 +478,7 @@ def test_send_when_later_kept_and_waiting_snapshot(invoke):
     )
     submit.assert_called_once()
     args = submit.call_args.args[0]["arguments"]
-    assert args == dict(address="product", message="brief\n", no_reply=False, later=True)
+    assert args == dict(address="product", message="brief\n", no_reply=True, later=True)
     assert "queue" not in args
 
 
@@ -419,7 +490,7 @@ def test_send_when_later_kept_as_answer(invoke):
         "Kept for product as 50415, answering 50414, until it reads its inbox.\n",
     )
     submit.assert_called_once()
-    assert submit.call_args.args[0]["arguments"] == dict(address="product/50414", message="brief\n", no_reply=False, later=True)
+    assert submit.call_args.args[0]["arguments"] == dict(address="product/50414", message="brief\n", no_reply=True, later=True)
 
 
 def test_send_push_prints_waiting_snapshot_when_present(invoke):
@@ -507,7 +578,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
     parser = cli.build_parser()
     send_parser = next(a.choices["send"] for a in parser._actions if isinstance(a.choices, dict) and "send" in a.choices)
-    assert send_parser.format_usage().strip() == "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]"
+    assert send_parser.format_usage().strip() == "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--ask] [--when {now,next,later}] [--reopen] [--json]"
 
     with pytest.raises(SystemExit) as help_exit:
         parser.parse_args(["send", "--help"])
@@ -515,7 +586,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert err == ""
     assert out == (
-        "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n"
+        "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--ask] [--when {now,next,later}] [--reopen] [--json]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
         "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), or product/50414 to answer that message\n"
         "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
@@ -527,7 +598,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
         "  --done            strikes to-do N off that list, or N-1, one the user put there. The text says why, and they can read it\n"
         "  --edit --todo LINE   gives to-do N-1 a clearer line; takes no text and changes no message\n"
         "  --text-file FILE  read the text from a UTF-8 file instead\n"
-        "  --no-reply        no answer wanted\n"
+        "  --ask             you need an answer, and are told if the other sits idle without one\n"
         "  --when now        joins the running Turn, or starts one (default)\n"
         "  --when next       waits until the running Turn has ended\n"
         "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
@@ -677,7 +748,7 @@ def test_merged_numbered_headers_keep_fields_and_report_hint():
     )
     assert rendered.splitlines()[0] == (
         "[Harness: message from product/50414, write back when done; "
-        "message from sesr3l8q5w2n7/50415, answers your 50412, write back if something is asked or still open; "
+        "message from sesr3l8q5w2n7/50415, answers your 50412, write back when done; "
         "message 50416 from the CLI, 2026-12-24 01:12 UTC+00:00]"
     )
     assert rendered.splitlines()[1] == WRITE_BACK_HOW
@@ -797,7 +868,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     assert expected["empty"] == "Not sent: there is no text. Give it on standard input or with --text-file."
     assert expected["unreadable"] == "Not sent: the file cannot be read: No such file or directory."
     assert expected["non_utf8"] == "Not sent: the text is not UTF-8."
-    assert expected["service_away"] == "Not sent: the Avibe service is not running."
+    assert expected["service_away"] == "Not sent: Avibe was not there at that moment, it may have been restarting. Send it again."
     assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so."
     assert expected["uncertain_no_caller"] == "Not certain: no clear answer came from the service, so this may have been sent."
     assert expected["header_bot"] == "[Harness: message from product/50414]"
@@ -814,7 +885,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     assert expected["parse_unknown_flag"] == "Not sent: unrecognized arguments: --bot. See `vibe send --help`."
     assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'soon'")
     assert expected["parse_bad_when"].endswith(". See `vibe send --help`.")
-    assert expected["help"].startswith("usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n")
+    assert expected["help"].startswith("usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--ask] [--when {now,next,later}] [--reopen] [--json]\n")
     for name, text in captured:
         print(f"=== {name} ===\n{text}")
 
@@ -889,3 +960,11 @@ def test_a_turn_whose_final_message_is_read_says_by_whom_only_where_it_is_so(fac
     from vibe.cli_send import _room_refusal_text
 
     assert _room_refusal_text("room_final_is_read", "sesabc1234567", None, {"handle": "sesabc1234567", **facts}) == said
+
+
+@pytest.mark.parametrize("words", [["--ask", "--when", "later"], ["--when", "later", "--ask", "--json"]])
+def test_an_answer_is_not_asked_for_in_a_letter_that_waits_unread(invoke, words):
+    """Nobody would tell its author that none came: a kept letter has no Run, and only one that was taken in opens a debt."""
+    run, submit = invoke
+    code, said = run("product", *words)
+    assert code == 1 and "Not sent: --ask does not go with --when later." in said and not submit.called

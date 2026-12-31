@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Folder, FolderOpen, FolderPlus } from 'lucide-react';
 import clsx from 'clsx';
@@ -22,6 +23,7 @@ interface ProjectPickerProps {
 // reachable) plus a New Project chip; the active chip is the resolved target.
 export const ProjectPicker: React.FC<ProjectPickerProps> = ({ projects, targetId, onSelect, onNewProject, disabled }) => {
   const { t } = useTranslation();
+  const labelId = useId();
   const {
     capabilities,
   } = useInstanceAuthorization();
@@ -30,10 +32,10 @@ export const ProjectPicker: React.FC<ProjectPickerProps> = ({ projects, targetId
     // min-w-0 lets this shrink inside the sheet's CSS grid so the chip row
     // scrolls horizontally instead of stretching the whole sheet wide.
     <div className="flex min-w-0 flex-col gap-2">
-      <div className="font-mono text-[11px] font-bold uppercase tracking-[0.08em] text-muted">
+      <div id={labelId} className="font-mono text-[11px] font-bold uppercase tracking-[0.08em] text-muted">
         {t('newSession.project')}
       </div>
-      <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
+      <div role="group" aria-labelledby={labelId} className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
         {projects.map((project) => {
           const active = project.id === targetId;
           return (
@@ -42,6 +44,7 @@ export const ProjectPicker: React.FC<ProjectPickerProps> = ({ projects, targetId
               type="button"
               variant="outline"
               size="sm"
+              aria-pressed={active}
               onClick={() => onSelect(project.id)}
               disabled={disabled}
               className={clsx(
@@ -49,7 +52,7 @@ export const ProjectPicker: React.FC<ProjectPickerProps> = ({ projects, targetId
                 active ? 'border-mint/40 bg-mint-soft text-mint-ink hover:bg-mint-soft hover:text-mint-ink' : 'text-foreground',
               )}
             >
-              {active ? <FolderOpen className="size-3.5" /> : <Folder className="size-3.5" />}
+              {active ? <FolderOpen aria-hidden="true" className="size-3.5" /> : <Folder aria-hidden="true" className="size-3.5" />}
               <span className="max-w-[140px] truncate">{project.display_name}</span>
             </Button>
           );
@@ -64,7 +67,7 @@ export const ProjectPicker: React.FC<ProjectPickerProps> = ({ projects, targetId
             aria-label={t('projects.newProject')}
             className="h-auto shrink-0 gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] font-medium text-muted"
           >
-            <FolderPlus className="size-3.5" />
+            <FolderPlus aria-hidden="true" className="size-3.5" />
             {t('newSession.newProject')}
           </Button>
         )}

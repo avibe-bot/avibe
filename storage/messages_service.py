@@ -43,7 +43,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, message_quotes, message_reactions, revision_display, room_numbers, seen_messages
+from storage import assistant_history, context_visibility, message_quotes, message_reactions, revision_display, room_numbers, seen_messages, unanswered
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     MESSAGE_TURN_ID_SQL,
@@ -588,6 +588,7 @@ def _attach_transcript_identity(
     attach_topic_actors(conn, enriched, authorization_context=authorization_context)
     message_quotes.project(conn, enriched, authorization_context)
     seen_messages.attach(conn, enriched)
+    unanswered.attach(conn, enriched, authorization_context)
     message_reactions.attach(conn, enriched, authorization_context)
     redact_inaccessible_message_scopes(conn, enriched, authorization_context)
     return assistant_history.present_message_authors(conn, enriched)
@@ -1542,6 +1543,7 @@ def get_message(
     room_numbers.attach(conn, [row])
     message_quotes.project(conn, [row], authorization_context)
     seen_messages.attach(conn, [row])
+    unanswered.attach(conn, [row], authorization_context)
     message_reactions.attach(conn, [row], authorization_context)
     attach_topic_actors(conn, [row], authorization_context=authorization_context)
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]

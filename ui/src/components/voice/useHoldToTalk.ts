@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CS
 import { flushSync } from 'react-dom';
 
 import { apiFetch } from '../../lib/apiFetch';
+import { beginBackgroundWorkPause } from '../../lib/backgroundWorkPause';
 import { primeCloudToken } from '../../lib/avibeFetch';
 import { appHoldStartMs, appVoiceEnabled, HOLD_START_DEFAULT_MS, MOUSE_HOLD_START_DEFAULT_MS, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
@@ -43,6 +44,8 @@ import {
   SYSTEM_DEFAULT_VOICE_INPUT,
 } from '../../lib/voiceInput';
 import type { VoiceContextSource } from '../../lib/voiceContext';
+import { consumeCertainSendRefusal } from '../../lib/voiceSendIdentity';
+import { clientMessageMetadata, newClientMessageId } from '../workbench/usePendingSends';
 import type { VoiceTakeKeep } from '../../lib/voiceTakeKeeper';
 import { createVoiceLevel } from '../../lib/voiceLevel';
 import { VOICE_MESSAGE_METADATA, type VoiceMessageMetadata } from '../../lib/voiceMessage';
@@ -383,6 +386,10 @@ type Take = {
   priorFailed?: boolean;
   /** Extra send metadata captured at the first press that began this take (or null if none). */
   sendMetadata: Record<string, unknown> | null;
+  /** `client_message_id` kept across retries/detaches after an uncertain send (5xx / lost link). */
+  sendClientId?: string;
+  /** Exact words bound to `sendClientId`, so editing words before retrying starts a new id. */
+  sendClientWords?: string;
 };
 
 type UndoSnapshot = {
@@ -741,8 +748,15 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   // Triggers finishing the take on the 5-minute locked cap from inside the clock interval.
   const finishTakeRef = useRef<(how: 'send' | 'edit' | 'cancel' | 'system' | 'cap') => void>(() => undefined);
 
+  const releaseBackgroundPause = useRef<(() => void) | null>(null);
   const toPhase = useCallback((next: HoldPhase) => {
     phaseRef.current = next;
+    if (next === 'idle') {
+      releaseBackgroundPause.current?.();
+      releaseBackgroundPause.current = null;
+    } else if (!releaseBackgroundPause.current) {
+      releaseBackgroundPause.current = beginBackgroundWorkPause();
+    }
     if (mounted.current) setPhase(next);
   }, []);
   const setOver = useCallback((next: HoldOver) => {
@@ -900,6 +914,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     return () => {
       alive = false;
       mounted.current = false;
+      releaseBackgroundPause.current?.();
+      releaseBackgroundPause.current = null;
       setAsideDictations.clear();
     };
   }, []);
@@ -1208,7 +1224,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const deliver = useCallback(async (words: string, mode: 'send' | 'edit-send' = 'send') => {
     const current = take.current;
     const extraMetadata = current ? current.sendMetadata : detachedSendMetadataRef.current;
-    const metadata: VoiceMessageMetadata = extraMetadata
+    const baseMetadata: VoiceMessageMetadata = extraMetadata
       ? { ...extraMetadata, ...VOICE_MESSAGE_METADATA }
       : VOICE_MESSAGE_METADATA;
     const ownedDetachedPriors = detachedPriorsRef.current.splice(0);
@@ -1256,11 +1272,22 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     let ok = false;
     let blockedByLock = false;
     let invoked = false;
+    let sendClientId: string | undefined;
     try {
       if (priorSend) await priorSend;
       if (mounted.current && desktopVoiceLock.allowed()) {
         invoked = true;
-        ok = await (sendFn ?? latest.current.send)(words, metadata).catch(() => false);
+        let sendMetadata: VoiceMessageMetadata = baseMetadata;
+        if (current && (current.hasKeep || current.sendClientId)) {
+          sendClientId = current.sendClientId && current.sendClientWords === words
+            ? current.sendClientId
+            : newClientMessageId();
+          current.sendClientId = sendClientId;
+          current.sendClientWords = words;
+          current.dictation.setSendClientId?.(sendClientId);
+          sendMetadata = { ...baseMetadata, ...clientMessageMetadata(sendClientId) };
+        }
+        ok = await (sendFn ?? latest.current.send)(words, sendMetadata).catch(() => false);
       } else if (mounted.current && !desktopVoiceLock.allowed()) {
         blockedByLock = true;
       }
@@ -1293,6 +1320,16 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       toPhase('idle');
       setOutcome('sent');
       return;
+    }
+    // A certain refusal (4xx / explicitly retired Delivery) proves the server did not take this
+    // client_message_id (or will refuse it for good): clear it before detaching or offering retry
+    // so the next attempt uses a fresh id. An uncertain 5xx / lost connection keeps it persisted.
+    if (sendClientId && consumeCertainSendRefusal(sendClientId)) {
+      if (current && current.sendClientId === sendClientId) {
+        current.sendClientId = undefined;
+        current.sendClientWords = undefined;
+      }
+      current?.dictation.setSendClientId?.(undefined);
     }
     if (inFlight.suspended && !inFlight.detached) {
       inFlight.pendingOutcome = { ok: false, words, blockedByLock };

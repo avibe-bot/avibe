@@ -1153,6 +1153,36 @@ def create_app(
             return {"ok": await manager.prepare_managed_restart(token)}
         return {"ok": await manager.abort_managed_restart(token)}
 
+    @app.post("/internal/restart/desktop-update")
+    async def _desktop_update_handoff(request: Request) -> Any:
+        from uuid import UUID
+
+        from vibe.desktop_runtime import desktop_runtime_id
+
+        payload = await _safe_json(request)
+        runtime_id = desktop_runtime_id()
+        token, operation = payload.get("token"), payload.get("operation")
+        holder, next_holder = payload.get("holder"), payload.get("next_holder")
+        if (not instance_id or not request.headers.get("authorization") or runtime_id is None
+                or payload.get("expected_runtime_id") != runtime_id
+                or payload.get("expected_instance") != instance_id):
+            return JSONResponse(status_code=409, content={"ok": False})
+
+        def valid_id(value: object) -> bool:
+            try:
+                return isinstance(value, str) and len(value) == 36 and str(UUID(value)) == value
+            except ValueError:
+                return False
+
+        if (not valid_id(token) or not valid_id(holder) or operation not in ("prepare", "renew", "abort")
+                or (next_holder is not None and (operation != "renew" or not valid_id(next_holder)))):
+            return JSONResponse(status_code=400, content={"ok": False})
+        if operation == "prepare":
+            return {"ok": await manager.prepare_managed_restart(token, desktop_holder=holder)}
+        if operation == "renew":
+            return {"ok": manager.renew_desktop_update_handoff(token, holder, next_holder)}
+        return {"ok": await manager.abort_desktop_update_handoff(token, holder)}
+
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:
         """Schedule this service's restart for a caller outside the desktop session.

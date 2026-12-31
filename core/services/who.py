@@ -14,6 +14,7 @@ from pathlib import Path
 
 from sqlalchemy.engine import Connection
 
+from core import contact_labels
 from core.read_attribution import track_read_op
 from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
@@ -200,14 +201,12 @@ _TURN_RUN = """run_type in ('agent_run','scheduled','task_run','watch','hook_sen
 AND NOT (run_type in ('scheduled','task_run') AND CASE WHEN json_valid(metadata_json)
  THEN coalesce(json_type(metadata_json,'$.command')='object',0) ELSE 0 END)"""
 # Read the same wait edge from either end: a request that is still on its way. Once it is
-# accepted the pair says so; an ordinary reply or informational send is not a new delegation.
+# accepted the pair says so. Only one that asks for an answer is waited for.
 _DISPATCH_WAIT = """r.source_kind='agent' AND r.run_type='agent_run' AND r.session_id!=r.source_actor
  AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted')
- AND NOT EXISTS (SELECT 1 FROM session_delegations p WHERE p.sender_session_id=r.session_id
- AND p.recipient_session_id=r.source_actor AND p.state IN ('open','notified')) AND NOT EXISTS (SELECT 1 FROM session_delegations p
+ AND NOT EXISTS (SELECT 1 FROM session_delegations p
  WHERE p.sender_session_id=r.source_actor AND p.recipient_session_id=r.session_id AND p.run_id=r.id)
- AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0
- AND json_extract(r.metadata_json,'$.answers') IS NULL ELSE 1 END"""
+ AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0 ELSE 1 END"""
 _PROVENANCE = """CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
  '$.merged_harness_sources[0].task_execution_id')) END run_id"""
@@ -239,6 +238,7 @@ class Roster:
         self.bots = {b.session_id: b for b in list_bots_in(conn)}
         self._sessions = {}
         self._shared_snapshot = False
+        self._labels: dict[str, dict[str, str]] | None = None
         self._task_owners: dict[str, list[str]] | None = None
         self._bodies: dict[str, dict] = {}
         self._hidden_bots = None
@@ -1368,6 +1368,14 @@ class Roster:
             self._dispatch_peers_cache[cache_key] = out
         return list(out)
 
+    def _labels_of(self, handle):
+        if self._labels is None:
+            from vibe.authorization import default_authorization_context
+
+            # As in the list of the Bots: who only reads this Avibe does not see them.
+            self._labels = contact_labels.here(self.conn) if default_authorization_context().can_manage_instance else {}
+        return self._labels.get(handle)
+
     def bot(self, bot, *, detail, all_rows, _batch: _DetailBatch | None = None):
         sid = bot.session_id
         _batch = _batch or _DetailBatch()
@@ -1385,6 +1393,7 @@ class Roster:
             **({"waiting_for_quota": _batch.quota_waits[sid]} if sid in _batch.quota_waits else {}),
             matter_count=len(matters),
             in_hand=self.in_hand(sid, _batch),
+            **({"labels": contact_labels.ordered(labels)} if (labels := self._labels_of(bot.handle)) else {}),
         )
         if detail:
             open_ids, more_open = self.children(bot.session_id)
@@ -1669,7 +1678,7 @@ class Roster:
             bot_row = self.bot(bot_obj, detail=False, all_rows=False, _batch=bot_batch)
             matters = _matters(bot_obj.directory)
             matching_matters = [m for m in matters if any(word in m.casefold() for word in words)]
-            bot_haystack = f"{bot_row['handle']} {bot_row['name']} {bot_row['ref']}".casefold()
+            bot_haystack = " ".join((bot_row["handle"], bot_row["name"], bot_row["ref"], *bot_row.get("labels", ()))).casefold()
             if matching_matters or any(word in bot_haystack for word in words):
                 matched_bots.append({**bot_row, "matching_matters": matching_matters[:4]})
         result = dict(

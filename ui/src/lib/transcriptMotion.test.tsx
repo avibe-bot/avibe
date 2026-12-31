@@ -914,4 +914,104 @@ describe('transcriptMotion clip-path disclosures', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('strips live bubble/status marks and removes a withdrawn "Not delivered yet" ghost even when its Web Animation never finishes', async () => {
+    vi.useFakeTimers();
+    try {
+      function WithdrawnPendingHarness({
+        pendingText,
+        working,
+        enteredText,
+      }: {
+        pendingText: string | null;
+        working: boolean;
+        enteredText?: string | null;
+      }) {
+        const scrollRef = useRef<HTMLDivElement>(null);
+        const columnRef = useRef<HTMLDivElement>(null);
+        const pinnedRef = useRef(true);
+        const pendingRef = useRef<HTMLDivElement>(null);
+        const workingRef = useRef<HTMLDivElement>(null);
+        const motion = useTranscriptMotion({
+          scrollRef,
+          columnRef,
+          pinnedRef,
+          sessionId: 's-stalled-ghost',
+        });
+        useLayoutEffect(() => {
+          const node = pendingRef.current;
+          if (!pendingText || !node) return undefined;
+          return () => motion.depart(node, 'withdrawn');
+        }, [pendingText, motion]);
+        useLayoutEffect(() => {
+          const node = workingRef.current;
+          if (!working || !node) return undefined;
+          return () => motion.depart(node, 'working');
+        }, [working, motion]);
+        useLayoutEffect(() => {
+          const scroller = scrollRef.current;
+          const column = columnRef.current;
+          if (!scroller || !column) return;
+          Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+          scroller.getBoundingClientRect = () => rect(0, 600);
+          column.getBoundingClientRect = () => rect(0, 600);
+          motion.afterCommit(() => true, false);
+        });
+        return (
+          <div ref={scrollRef}>
+            <div ref={columnRef}>
+              <BeforeCommit onBefore={motion.capture} />
+              <div data-message-id="m0">Previous</div>
+              {pendingText ? (
+                <div ref={pendingRef} data-message-id="c1" data-transcript-side="end">
+                  <div data-own-bubble="">{pendingText}</div>
+                  <span data-undelivered="" role="status">Not delivered yet</span>
+                </div>
+              ) : null}
+              {enteredText ? (
+                <div data-message-id="m-entered">{enteredText}</div>
+              ) : null}
+              {working ? (
+                <div ref={workingRef} {...{ [WORKING_ATTRIBUTE]: '' }}>
+                  <div {...{ [HEAD_ATTRIBUTE]: '' }}>Bot</div>
+                  <div>...</div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        );
+      }
+
+      const { container, rerender } = render(
+        <WithdrawnPendingHarness pendingText="spoken 503 words" working />,
+      );
+      records.length = 0;
+
+      // Pending row and working bubble both leave (e.g. POST returned 503), while a later row enters.
+      // Simulate a browser engine whose Web Animations never fire `finished` (never calling finish()).
+      rerender(<WithdrawnPendingHarness pendingText={null} working={false} enteredText="Interrupted notice" />);
+
+      // Even while the ghost exists, it must not masquerade as a live own bubble or undelivered status.
+      expect(container.querySelectorAll('[data-own-bubble]')).toHaveLength(0);
+      expect(container.querySelectorAll('[data-undelivered]')).toHaveLength(0);
+      expect(container.querySelectorAll('[role="status"]')).toHaveLength(0);
+
+      // After the bounded fallback window elapses without `animation.finished`, both departed ghosts
+      // are cleaned up from the DOM and the entering row's stalled opacity animation is cancelled.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(container.textContent).not.toContain('spoken 503 words');
+      expect(container.textContent).not.toContain('Not delivered yet');
+      expect(container.querySelectorAll('[data-transcript-ghost]')).toHaveLength(0);
+      const enterFade = records.find(
+        (r) => r.target.getAttribute('data-message-id') === 'm-entered'
+          && r.keyframes.some((frame) => 'opacity' in frame),
+      );
+      expect(enterFade).toBeDefined();
+      expect(enterFade!.animation.playState).toBe('idle');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

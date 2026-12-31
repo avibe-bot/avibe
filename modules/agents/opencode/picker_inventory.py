@@ -16,7 +16,6 @@ provider rejects the whole observation; it is not a partial or empty menu.
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 import json
 import os
@@ -25,6 +24,7 @@ from typing import TYPE_CHECKING, Mapping
 
 if TYPE_CHECKING:
     from core.handlers.direct_model_menu import PickerModel
+from core.folder_health import read_folder, shared_root
 from vibe.native_inventory_files import read_native_file as _read
 from vibe.opencode_config import get_opencode_auth_path, parse_jsonc_object
 
@@ -114,13 +114,14 @@ def _profile(env: Mapping[str, str]):
     if any(k.startswith("OPENCODE_") and k != "OPENCODE_API_KEY" and v for k, v in env.items()):
         raise ValueError("alternate OpenCode profile")
     home, conf, auth = _roots(env)
-    try:
-        v2_rows = read_v2_credential_metadata_sync(db_path=auth.parent / "opencode.db", strict=True)
-    except OpenCodeV2CredentialReadError as exc:
-        raise ValueError("unreadable OpenCode V2 credential metadata") from exc
-    if any(row.get("active") for row in v2_rows):
-        raise ValueError("no stable native credential")
-    credentials, revision = _credentials(auth)
+    with shared_root(auth.parent):
+        try:
+            v2_rows = read_v2_credential_metadata_sync(db_path=auth.parent / "opencode.db", strict=True)
+        except OpenCodeV2CredentialReadError as exc:
+            raise ValueError("unreadable OpenCode V2 credential metadata") from exc
+        if any(row.get("active") for row in v2_rows):
+            raise ValueError("no stable native credential")
+        credentials, revision = _credentials(auth)
     # Include endpoint, organization, project, etc. from the same provider
     # namespaces. Unrelated application credentials are not OpenCode accounts.
     provider_env = {k: v for k, v in env.items() if k.startswith(("OPENAI_", "ANTHROPIC_", "OPENROUTER_"))}
@@ -151,7 +152,8 @@ def launch_proof(binary: str, inherited: Mapping[str, str]) -> str | None:
     try:
         _reject_dotenv(Path.cwd(), inherited)
         profile, _, _ = _profile(inherited)
-        _, build = _binary_identity(binary)
+        with shared_root(Path(binary).parent):
+            _, build = _binary_identity(binary)
         return _digest([profile, build]) if "stat" in build else None
     except (OSError, ValueError, RecursionError):
         # An optional picker must never prevent a native turn from starting.
@@ -214,23 +216,26 @@ def _config(cwd: Path, env):
     parents = []
     for parent in (cwd, *cwd.parents):
         parents.append(parent)
-        if (parent / ".git").exists():
-            break
+        with shared_root(parent):
+            if (parent / ".git").exists():
+                break
     roots = {conf, home / ".opencode", *(p / ".opencode" for p in parents)}
     candidates = {p / name for p in (*roots, *parents) for name in ("opencode.json", "opencode.jsonc")}
     # Auto-loaded native plugins can supply credentials without a config key.
     for root in roots:
-        for sub in ("plugin", "plugins"):
-            plugins = root / sub
-            if plugins.is_dir() and any(
-                file != conf / "plugins" / PLUGIN_FILENAME
-                or _read(file, len(PLUGIN_SOURCE.encode())) != PLUGIN_SOURCE.encode()
-                for file in plugins.iterdir()
-            ):
-                raise ValueError("unproven native plugin")
+        with shared_root(root):
+            for sub in ("plugin", "plugins"):
+                plugins = root / sub
+                if plugins.is_dir() and any(
+                    file != conf / "plugins" / PLUGIN_FILENAME
+                    or _read(file, len(PLUGIN_SOURCE.encode())) != PLUGIN_SOURCE.encode()
+                    for file in plugins.iterdir()
+                ):
+                    raise ValueError("unproven native plugin")
     config, layers = {}, []
     for path in sorted(candidates | sources):
-        layer = _layer(_object(path, jsonc=True))
+        with shared_root(path.parent):
+            layer = _layer(_object(path, jsonc=True))
         if not layer:
             continue
         if path not in sources or layer.keys() & config.keys():
@@ -309,9 +314,9 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
 
     agent = controller.agent_service.agents["opencode"]
     async with agent.borrow_picker_server() as server:
-        scope = await asyncio.to_thread(_scope, cwd)
-        _, build = await asyncio.to_thread(_binary_identity, binary)
-        if not server.has_served_directory(scope.cwd):
+        scope = await read_folder(Path(cwd).expanduser(), lambda: _scope(cwd))
+        _, build = await read_folder(Path(binary).parent, lambda: _binary_identity(binary))
+        if not await read_folder(scope.cwd, lambda: server.has_served_directory(scope.cwd)):
             from modules.agents.direct_inventory import InventoryNotReady
 
             raise InventoryNotReady("cold directory")
@@ -331,7 +336,8 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
         permission = actual.get("permission")
         is_v2 = getattr(server, "protocol", "v1") == PROTOCOL_V2
         if is_v2:
-            expected_v2_plugin = str(v2_generation_plugin_dir(generation_records_dir(), server.generation_id))
+            records = await read_folder(None, generation_records_dir, opaque_key=(generation_records_dir, "picker"))
+            expected_v2_plugin = str(v2_generation_plugin_dir(records, server.generation_id))
             v2_plugins = actual.get("plugins", [])
             policies = actual.get("policies", [])
             managed = isinstance(policies, list) and any(
@@ -401,8 +407,8 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
                     )
                 )
         if (
-            await asyncio.to_thread(_scope, scope.cwd) != scope
-            or (await asyncio.to_thread(_binary_identity, binary))[1] != build
+            await read_folder(scope.cwd, lambda: _scope(scope.cwd)) != scope
+            or (await read_folder(Path(binary).parent, lambda: _binary_identity(binary)))[1] != build
         ):
             raise ValueError("OpenCode scope changed during discovery")
         return result

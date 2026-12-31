@@ -1,6 +1,7 @@
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 
 import { cn } from '@/lib/utils';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
@@ -50,7 +51,9 @@ type DialogContentProps = React.ComponentPropsWithoutRef<typeof DialogPrimitive.
 export const DialogContent = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Content>,
   DialogContentProps
->(({ className, children, mobileSheetHeight = 'content', closeLabel = 'Close', overlayClassName, mobilePresentation = 'sheet', keepOnOutsideClick = false, onCloseAutoFocus, onPointerDownOutside, ...props }, ref) => {
+>(({ className, children, mobileSheetHeight = 'content', closeLabel, overlayClassName, mobilePresentation = 'sheet', keepOnOutsideClick = false, onCloseAutoFocus, onPointerDownOutside, ...props }, ref) => {
+  const { t } = useTranslation();
+  const resolvedCloseLabel = closeLabel ?? t('common.close', { defaultValue: 'Close' });
   const active = useRouteSurfaceActive();
   const activeRef = useLatestRef(active);
   const previousFocusRef = React.useRef<HTMLElement | null>(null);
@@ -127,7 +130,7 @@ export const DialogContent = React.forwardRef<
         {children}
         <DialogPrimitive.Close ref={closeRef} className="absolute right-4 top-4 rounded-md p-1 text-muted opacity-70 transition-opacity hover:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <X className="size-4" />
-          <span className="sr-only">{closeLabel}</span>
+          <span className="sr-only">{resolvedCloseLabel}</span>
         </DialogPrimitive.Close>
       </DialogPrimitive.Content>
     </DialogPortal>

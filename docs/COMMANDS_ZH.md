@@ -542,7 +542,7 @@ bind vr-a3x9k2
 | `vibe upgrade` | 升级到最新版 |
 | `vibe agent ...` | 管理 Avibe Agent，并直接运行 Agent |
 | `vibe runs ...` | 查看和取消 Agent Run 记录 |
-| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | 谁在等你、你派出了什么、你在等什么（`--all` 加上伙伴和其他所有正在运行或最近 24 小时活跃的；`--session-id` 完整显示一个 Session）。`vibe who set '<line>' \| --clear` 写这个 Session 自己的一行。 |
+| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | 谁在等你、你派出了什么、你在等什么（`--all` 加上伙伴和其他所有正在运行或最近 24 小时活跃的；`--session-id` 完整显示一个 Session）。`vibe who set '<line>' \| --clear` 写这个 Session 自己的一行。`vibe who <地址> --label <词> \| --unlabel <词>` 给一位伙伴（`product`）或联系人（`qa@harbor`）加上或拿掉你的标签，对方看不到。 |
 | `vibe task ...` | 管理定时任务 |
 
 ### `vibe`
@@ -951,7 +951,7 @@ Session 或 fork）设置模型，该 Session 会沿用它。新 Session
 | 子命令 | 作用 |
 | --- | --- |
 | `vibe runs list` | 列出调用方 Session 最近的 run；`--session-id <id>` 查看其他 Session，`--global` 查看所有 Session |
-| `vibe runs show <run_id> [--brief]` | 查看单个 run |
+| `vibe runs show <run_id> [--brief]` | 查看单个 run，用它的 id，或 `vibe send` 打印的地址（`main/57`） |
 | `vibe runs cancel <run_id>` | 请求取消 run；若该 run 的输入已进入正在运行的 Session turn，会像 Session Stop 一样停止整个 turn，同一 turn 中的其他 run 也会一起停止 |
 
 ## 6. 推荐心智模型

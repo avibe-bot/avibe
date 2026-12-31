@@ -20,8 +20,9 @@ def service(monkeypatch):
     seen = SimpleNamespace(running=False, starts=0, code=0, tunnel=True, older=False)
     read_state = remote_rebind.read_state
 
-    def start():
+    def start(**how):
         seen.starts += 1
+        seen.how = how
         if isinstance(seen.code, type):
             raise seen.code("the port is taken") if seen.code is not KeyboardInterrupt else KeyboardInterrupt()
         seen.running = seen.code == 0 or seen.running
@@ -57,6 +58,8 @@ def test_one_link_one_yes_and_avibe_runs(terminal, service, monkeypatch, capsys,
     out = capsys.readouterr().out
     link, account = out.index("https://avibe.bot/connect/ABCD234567"), out.index("Account: actual@fixture.test")
     assert link < account < out.index("[y/N]") < out.index("Binding this computer") < out.index("Bound.") < out.index("Starting Avibe") < out.index("Ready.")
+    # The address of this computer's own page is for whoever sits before it.
+    assert service.how == {"show_local_address": cli._has_screen()}
     # What he reads last is what he does next, and nothing speaks of a name he never had.
     assert out.rstrip().endswith("open https://fixture.avibe.bot\nand sign in as actual@fixture.test.") and "another name" not in out
     assert len(terminal.prompts) == 1 and terminal.peer.decisions == ["owner-id"] and service.starts == 1
@@ -87,14 +90,15 @@ def test_whoever_opened_the_link_gets_nothing_without_the_yes_here(terminal, ser
 
 @pytest.mark.parametrize("argv", [("remote", "login"), ("remote",)])
 def test_a_bound_computer_is_left_exactly_as_it_is(bound_terminal, service, monkeypatch, capsys, argv):
-    before = _binding()
+    before, bound_terminal.answers = _binding(), [""]
     monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a bind request was started"))
 
     assert _command(monkeypatch, *argv) == 0
 
     out = capsys.readouterr().out
     assert "already configured" in out and "vibe remote rebind" in out and "vibe remote pair" not in out
-    assert _binding() == before and not bound_terminal.prompts and not service.starts
+    # Only who typed `login` is asked whether he wants to sign in again: see test_remote_login_bound.
+    assert _binding() == before and len(bound_terminal.prompts) == (argv[-1] == "login") and not service.starts
 
 
 @pytest.mark.parametrize("state", [
@@ -196,9 +200,12 @@ def test_the_address_is_not_called_ready_before_the_tunnel_is_connected(terminal
     assert captured.err.strip() == remote_rebind.TEXT["tunnel_not_running" if meanwhile == "it ends" else "tunnel_not_connected"]
 
 
-@pytest.mark.parametrize("connected", [True, False])
-def test_rebind_names_other_devices_only_once_the_tunnel_is_connected(terminal, monkeypatch, capsys, connected):
+@pytest.mark.parametrize("avibe,connected,said", [
+    ("running", True, "bound_sign_in"), ("running", False, "tunnel_not_connected"), ("not_running", True, "avibe_not_running"),
+    ("not_answering", True, "avibe_not_answering")])
+def test_rebind_names_other_devices_only_once_the_address_opens(terminal, monkeypatch, capsys, avibe, connected, said):
     read_state = remote_rebind.read_state
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: avibe)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: (read_state()[0], True, read_state()[2]))
     monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: connected)
     terminal.answers = ["y"]
@@ -207,8 +214,35 @@ def test_rebind_names_other_devices_only_once_the_tunnel_is_connected(terminal, 
 
     out = capsys.readouterr().out
     assert _binding()[0] == "inst_A"
-    assert (remote_rebind.TEXT["bound_sign_in"] in out) is connected
-    assert (remote_rebind.TEXT["tunnel_not_connected"] in out) is not connected
+    assert [key for key in ("bound_sign_in", "tunnel_not_connected", "avibe_not_running", "avibe_not_answering") if remote_rebind.TEXT[key] in out] == [said]
+
+
+@pytest.mark.parametrize("tunnel", [True, False])
+@pytest.mark.parametrize("requested", [True, False])
+def test_the_one_command_that_opens_the_address_is_named_first(monkeypatch, tunnel, requested):
+    """`vibe start` brings up a tunnel that was asked for, and none that was switched off."""
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: "not_running")
+    monkeypatch.setattr(remote_access, "connector_requested", lambda: requested)
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound", tunnel, None))
+
+    assert remote_rebind.what_keeps_it_closed() == ("avibe_not_running" if tunnel or requested else "tunnel_not_running")
+
+
+@pytest.mark.parametrize("then,said", [("running", None), ("not_running", "avibe_not_running"), (KeyboardInterrupt, "avibe_not_answering")])
+def test_an_avibe_that_is_starting_is_waited_for_and_ctrl_c_ends_the_wait(monkeypatch, capsys, then, said):
+    def state(*, within):
+        if not within:
+            return "not_answering"
+        if then is KeyboardInterrupt:
+            raise KeyboardInterrupt
+        return then
+
+    monkeypatch.setattr(remote_access, "avibe_state", state)
+    monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: True)
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound", True, None))
+
+    assert remote_rebind.what_keeps_it_closed() == said
+    assert remote_rebind.TEXT["tunnel_wait"] in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("enabled", [True, False])
