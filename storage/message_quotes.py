@@ -466,8 +466,10 @@ def _which_of(conn, sid, ref, row):
 
 def heard(conn, sid, content):
     """The line above an input that quotes a message, from the server's own reference and never from a sender's."""
+    from storage.agent_session_rows import bot_handle_for_session
+
     row, = project(conn, [{'session_id': sid, 'content': content}])
-    return line(sid, row['quote']) if 'quote' in row else None
+    return line(bot_handle_for_session(conn, sid) or sid, row['quote']) if 'quote' in row else None
 
 
 def _answered(author, metadata):

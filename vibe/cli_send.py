@@ -994,13 +994,13 @@ def _is_own_room(name: str) -> bool:
     sid = caller.session_id if caller else None
     if is_partner_topic(name) or spoken_in(sid, name):
         return True
-    if not sid or name != sid:
+    if not sid:
         return False
     try:
         from storage.db import get_cached_sqlite_engine
 
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            return bool(spoken_in(sid, as_called(conn, sid, name)))
+            return bool(spoken_in(sid, as_called(conn, sid, name), conn=conn))
     except Exception:
         return False
 

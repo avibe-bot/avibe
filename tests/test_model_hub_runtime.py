@@ -1511,6 +1511,136 @@ def test_installing_projection_matches_live_owner_or_resumable_claim(
     asyncio.run(run())
 
 
+def test_supervisor_status_reads_live_stager_download_progress_without_changing_health(
+    tmp_path: Path,
+) -> None:
+    """Observable contract: supervisor.status() reports live partial-archive bytes written by _EngineStager
+    under the shared installer lock without altering health semantics, and stays null/uncalled when idle or installed.
+    """
+    from vibe.model_hub_runtime.installer import _EngineStager
+
+    installer = EngineRuntimeManager(runtime_dir=tmp_path / "runtime", offline=True)
+    supervisor = EngineSupervisor(
+        installer=installer,
+        state_store=EngineStateStore(tmp_path / "state"),
+    )
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor)
+    schema = json.loads(
+        Path("docs/plans/model-hub-contracts/runtime-dependency.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    validator = Draft7Validator(schema)
+
+    # Idle: no lock held -> download_progress is None.
+    idle = supervisor.status()
+    assert idle["status"]["health"] == "not_installed"
+    assert idle["status"]["download_progress"] is None
+    validator.validate({"contract_version": 23, **idle})
+
+    raw = installer.bundled_manifest_bytes()
+    stager = _EngineStager(runtime_dir=installer.runtime_dir, offline=True, raw=raw)
+    manifest = stager._load_manifest(allow_network=False)
+    assert manifest is not None
+    archive = stager._manifest_archive_for_platform(manifest)
+    assert archive is not None
+    _cached, partial = stager._archive_download_paths(archive)
+    partial.parent.mkdir(parents=True, exist_ok=True)
+
+    lock_acquired = threading.Event()
+    rename_to_cache = threading.Event()
+    renamed_to_cache = threading.Event()
+    release_lock = threading.Event()
+    worker_errors: list[BaseException] = []
+
+    def hold_stager_lock() -> None:
+        lock = stager._acquire_mutation_lock()
+        assert lock is not None
+        try:
+            partial.write_bytes(b"x" * 2_500_000)
+            lock_acquired.set()
+            assert rename_to_cache.wait(timeout=5)
+            partial.replace(_cached)
+            renamed_to_cache.set()
+            assert release_lock.wait(timeout=5)
+        except BaseException as exc:  # noqa: BLE001
+            worker_errors.append(exc)
+        finally:
+            stager._release_mutation_lock(lock)
+
+    worker = threading.Thread(target=hold_stager_lock, daemon=True)
+    worker.start()
+    try:
+        assert lock_acquired.wait(timeout=5)
+        in_flight = supervisor.status()
+        assert in_flight["status"]["health"] == "not_installed"
+        assert in_flight["status"]["download_progress"] == {
+            "downloaded_bytes": 2_500_000,
+            "total_bytes": archive.size,
+        }
+        validator.validate({"contract_version": 23, **in_flight})
+
+        projected = asyncio.run(adapter.status())
+        assert projected.health is EngineHealth.NOT_INSTALLED
+        assert projected.download_progress == {
+            "downloaded_bytes": 2_500_000,
+            "total_bytes": archive.size,
+        }
+
+        # Once the partial archive is renamed into cache, unpacking/verification still
+        # holds the installer lock; progress must stay non-null (full size) so the
+        # setup card never flashes red during unpack.
+        rename_to_cache.set()
+        assert renamed_to_cache.wait(timeout=5)
+        unpacking = supervisor.status()
+        assert unpacking["status"]["health"] == "not_installed"
+        assert unpacking["status"]["download_progress"] == {
+            "downloaded_bytes": archive.size,
+            "total_bytes": archive.size,
+        }
+        validator.validate({"contract_version": 23, **unpacking})
+    finally:
+        rename_to_cache.set()
+        release_lock.set()
+        worker.join(timeout=5)
+    assert not worker_errors
+
+    # Once lock is released, cached archive alone is not reported as active progress.
+    after_release = supervisor.status()
+    assert after_release["status"]["download_progress"] is None
+    validator.validate({"contract_version": 23, **after_release})
+
+
+def test_supervisor_status_skips_download_progress_probe_when_installed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installer = EngineRuntimeManager(runtime_dir=tmp_path / "runtime", offline=True)
+    manifest = installer.bundled_manifest()
+    assert manifest is not None
+    archive = installer._manifest_archive_for_platform(manifest)
+    assert archive is not None
+
+    monkeypatch.setattr(installer, "resolve_binary", lambda: tmp_path / "cli-proxy-api")
+    calls = 0
+
+    def fail_if_called() -> dict[str, int] | None:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("download_progress must not be probed when engine is installed")
+
+    monkeypatch.setattr(installer, "download_progress", fail_if_called)
+    supervisor = EngineSupervisor(
+        installer=installer,
+        state_store=EngineStateStore(tmp_path / "state"),
+    )
+
+    projected = supervisor.status()
+    assert projected["status"]["verified"] is True
+    assert projected["status"]["download_progress"] is None
+    assert calls == 0
+
+
 @pytest.mark.parametrize(
     ("host_platform", "windows_on_arm", "asset_platform", "size_bytes", "archive_sha256", "binary_sha256", "bin_path"),
     [

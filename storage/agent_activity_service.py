@@ -59,7 +59,7 @@ from core.tool_activity import (
     project_response_summary,
 )
 from storage import agent_events_service, context_visibility, messages_service, tool_activity_service
-from storage.agent_session_rows import is_bot_session_id
+from storage.agent_session_rows import is_bot_session, may_be_bot_session
 from storage.db import try_read_index
 from storage.models import agent_events, messages, session_turns
 from storage.rooms import TOPIC_INPUT, shown_id
@@ -1461,7 +1461,7 @@ def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None
     items = _timeline(conn, session_id, include_text=False, topics=topics)
     groups = _build_groups(items, include_rows=False)
     loose = [group for group in groups if group["anchor_message_id"] is None]
-    if topics and loose and is_bot_session_id(session_id):
+    if topics and loose and may_be_bot_session(conn.engine, session_id):
         # What topics began can fill the window alone. It follows the last words said here, however long ago.
         shown = next((item["id"] for item in items if item.get("is_transcript")), None)
         last: list[dict[str, Any]] = []
@@ -1477,16 +1477,25 @@ def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None
 
 
 def private_steps(conn, session_id, context, turn_ids):
-    """A marked partner's tool text belongs to the room owner, live and on expand."""
+    """A marked partner's tool text belongs to the room owner, live and on expand.
+
+    For a chat that was once a partner and returned to an ordinary Project, turns marked
+    ``partner_private`` at removal stay hidden from Viewers independently of current Bot state.
+    """
     from storage.project_access_service import manages
 
-    if not is_bot_session_id(session_id) or manages(context):
+    if manages(context):
         return False
     ids = {tid for tid in turn_ids if isinstance(tid, str) and tid}
+    if not ids:
+        return False
     t = session_turns.c
-    return bool(ids) and conn.scalar(select(t.id).where(
-        t.id.in_(ids), t.session_id == session_id, func.json_type(t.terminal_evidence_json, '$.speaks_by_send') == 'true',
-    ).limit(1)) is not None
+    valid_evidence = case((func.json_valid(t.terminal_evidence_json) == 1, t.terminal_evidence_json), else_="{}")
+    if is_bot_session(conn, session_id):
+        predicate = func.json_type(valid_evidence, "$.speaks_by_send") == "true"
+    else:
+        predicate = func.json_type(valid_evidence, "$.partner_private") == "true"
+    return conn.scalar(select(t.id).where(t.id.in_(ids), t.session_id == session_id, predicate).limit(1)) is not None
 
 
 def get_turn_group(

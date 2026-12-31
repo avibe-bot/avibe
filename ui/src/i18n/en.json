@@ -4556,6 +4556,8 @@
     "sandbox_request_timeout": "There was no answer in time. Please try again.",
     "setup_window_closed": "The setup window closed. Please try again.",
     "sandbox_ready_timeout": "The verified Vault sandbox did not start. Check your connection, update Avibe, and retry.",
+    "context_replay_state_unavailable": "This browser couldn't save a record of this confirmation, so nothing was approved, signed or shown. Check that site storage isn't blocked or full and your device clock is right, then try again.",
+    "context_replay_contention": "Another Avibe window was confirming a Vault step at the same time, so this step didn't finish. Close extra windows or wait a moment, then try again.",
     "vault_passkey_reset_protected_items_exist": "This vault still has Protected items, so the passkey can't be reset.",
     "vault_passkey_reset_conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
     "vault_passkey_not_configured": "No passkey is set up for this vault.",
@@ -6486,7 +6488,9 @@
         "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
-      }
+      },
+      "bodyFromChat": "Its conversation and memory are kept. It goes back to “{{project}}” as the topic “{{title}}”, and you can go on there.",
+      "bodyFromChatNoProject": "Its conversation and memory are kept. It goes back to being the topic “{{title}}”, in no Project, and you can go on there."
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",
     "menu": {
@@ -6638,6 +6642,23 @@
       "failed": "The sample did not play. Tap again.",
       "speaking": "Speaking",
       "unsaved": "It was not saved. Tap again."
+    },
+    "fromChat": {
+      "menu": "Turn into a Bot",
+      "otherProgram": "Only a Vibey topic can become a Bot. This one runs on {{backend}}.",
+      "title": "Turn into a Bot",
+      "description": "Its conversation and memory are kept; this becomes its main chat. It moves from “{{project}}” to your Bots.",
+      "descriptionNoProject": "Its conversation and memory are kept; this becomes its main chat. It appears among your Bots.",
+      "viewersNotice": "Viewers of this Avibe will see this conversation, including what was said before.",
+      "later": "Face and role can be changed later.",
+      "confirm": "Turn into a Bot",
+      "done": "{{name}} is a Bot now",
+      "failed": "It did not work. Try again.",
+      "name": "Name",
+      "namePlaceholder": "e.g. Chief Security Officer",
+      "nameRequired": "Give the Bot a name.",
+      "full": "Up to {{max}} Bots, not counting {{main}}. Remove one to add another.",
+      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {
@@ -7344,6 +7365,7 @@
     "streaming": "Streaming",
     "thinking": "Thinking…",
     "modelRecovery": {
+      "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
       "waiting": "Waiting to retry…",
@@ -9381,9 +9403,11 @@
       "stageLabel": "Providers connect to Model Hub, which routes to assistants",
       "gatewayName": "Model Hub",
       "gatewayTagline": "Connect once, share across assistants",
-      "gatewayInstalling": "Installing Model Hub…",
+      "gatewayInstalling": "Downloading what the models need…",
+      "gatewayInstallingProgress": "Downloading what the models need… {{downloaded}} of {{total}} MB",
       "gatewayStarting": "Starting Model Hub…",
       "gatewayNotReady": "Model Hub is not ready. Try again.",
+      "gatewayDownloadStopped": "The download did not finish. It continues by itself once you are online.",
       "cardKeyDetected": "API key detected {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "In Model Hub",
@@ -9439,6 +9463,7 @@
       "actionContinue": "Continue to assistants",
       "actionAdd": "Add subscription or API Key",
       "later": "Set up later",
+      "actionDownloading": "Downloading…",
       "actionConnecting": "Connecting…",
       "actionChecking": "Checking connection…",
       "addTitle": "Add subscription or API Key",
@@ -10624,6 +10649,7 @@
       "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
       "damagedBeforeActionOrganization": "Your workspace and chats stay.",
       "signInOtherAvibe": "A different Avibe was confirmed on avibe.bot, so nothing changed. Try again.",
+      "signInOtherAccountPlain": "The Avibe this computer used is not under the account you signed in with. Sign in to avibe.bot with the account that owns it, then try again.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
       "nameBack": {

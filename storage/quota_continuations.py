@@ -435,8 +435,12 @@ def render(conn: Connection, owner: Row, language: str) -> Row | None:
 
     history = cuts(owner)
     latest = history[-1]
-    marked = turn_speech.snapshot(conn, owner['session_id'], cut['backend'],
-                                  delivery_ids=[owner['id'], *quota_callers.participants(owner)]) != '{}'
+    marked = turn_speech.speaks_in_snapshot(
+        turn_speech.snapshot(
+            conn, owner['session_id'], cut['backend'],
+            delivery_ids=[owner['id'], *quota_callers.participants(owner)],
+        )
+    )
     if not marked and any(event.get('retry_owner_only') for event in history):
         store.retire_not_written(conn, owner['session_id'], owner['id'], reason='quota_participant_lost')
         return None

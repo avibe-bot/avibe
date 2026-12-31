@@ -64,6 +64,30 @@ def test_pieces_fit_the_road_and_lose_nothing(text):
     assert all(read_aloud._width(piece) >= 7 for piece in pieces[:-1])
 
 
+def test_a_hash_or_an_id_is_no_word_and_a_name_with_a_number_is():
+    said = lambda text: " ".join(read_aloud.pieces(text))  # noqa: E731
+    assert said("两条回信都收到了：run `0453b27da4ed` 和 msg_0065f3c8f8a5，已合入 cbef202c。") == "两条回信都收到了：run 和 ，已合入 。"
+    assert said("看 run-0453b27da4ed、sesq3f9rzz5td 和 1b4e28ba-2fa1-11d2-883f-0016d3cca427 吧。") == "看 run-、和 吧。"
+    kept = "9am-5pm，24h-48h，10k-20k，Dec1-Dec31，Q1-Q4-2026，v2-beta-1，claude-3-5-sonnet-20241022，iOS18-iOS26，decade1，100ms-200ms，qwen3-235b-a22b，1920x1080px，rc49_after_rc50。"
+    assert "".join(said(kept).split()) == kept
+    kept = "iPhone18Pro 和 gemini-4-neon-high 都试过，3.3.0rc7 在 2026-12-31 装好，用了 1234567 字，编号 PR7238。"
+    assert "".join(said(kept).split()) == "".join(kept.split())
+    # Figures and capitals are said one by one, so a piece holds fewer of them.
+    assert max(map(len, read_aloud.pieces("0123456789" * 30))) == 50
+
+
+def test_the_first_piece_is_heard_soon_and_the_second_is_there_in_time():
+    # The first two may end at a comma, no later one.
+    assert read_aloud.pieces("可以，不过先说清楚：我对你的了解还很有限，下面只是基于我们互动的印象，不是人格定论。而且还有一句，它也有逗号，而且还相当长，所以不在逗号处断开。") == [
+        "可以，不过先说清楚：", "我对你的了解还很有限，", "下面只是基于我们互动的印象，不是人格定论。", "而且还有一句，它也有逗号，而且还相当长，所以不在逗号处断开。"]
+    # Half a second of sound would be over long before the next piece is made.
+    assert read_aloud.pieces("好的。" + "接下来的这一句要长得多而且里面没有逗号可以断开。" * 2)[0] == "好的。接下来的这一句要长得多而且里面没有逗号可以断开。"
+    assert read_aloud.pieces("Yes, 3,000 people came at 1:30 pm, and all of them stayed until the very end, which nobody had expected.") == [
+        "Yes, 3,000 people came at 1:30 pm,", "and all of them stayed until the very end,", "which nobody had expected."]
+    # So little is not worth two.
+    assert read_aloud.pieces("已经替你订好了，靠窗的位子，六点半到。") == ["已经替你订好了，靠窗的位子，六点半到。"]
+
+
 @pytest.mark.parametrize("text", ["", "| a |\n|---|\n| 1 |", "```\ncode\n```", "……\n\n——\n\n✅"])
 def test_where_nothing_can_be_said_there_is_no_piece(text):
     assert read_aloud.pieces(text) == []
@@ -76,12 +100,12 @@ def test_nothing_of_a_message_is_lost_but_the_address_itself():
     assert said("写给alice@example.com就好，或者看docs.example.com/start。") == "写给就好，或者看。"
     assert said("See(https://example.com) for details.") == "See() for details."
     assert said("Visit https://example.com/a,then go on. Look at github.com/avibe-bot/avibe/pull/7186.") == "Visit ,then go on. Look at ."
-    assert said("Node.js/Deno, and/or core/read_aloud.py, @types/node: http://127.0.0.1:5123/x?y=1&z=2!") == "Node.js/Deno, and/or core/read_aloud.py, @types/node: !"
+    assert said("Node.js/Deno, and/or core/read_aloud.py, @types/node: http://127.0.0.1:5123/x?y=1&z=2!") == "Node.js/Deno, and/or core/read_aloud.py, @types/node:"
     # A bare name is the subject of its sentence, not a place to go to.
     assert said("avibe.bot 不保存录音，改在 main.py 里。") == "avibe.bot 不保存录音，改在 main.py 里。"
     assert said("It returns List<String> now.\n\nAnd this goes on.") == "It returns List now. And this goes on."
     assert said("<details>\n<summary>more</summary>\n\nInside.\n\n</details>\n\nAfter.") == "Inside. After."
-    assert said("按一下 ` 键，再回车。\n\n好了。") == "按一下 键，再回车。 好了。"
+    assert said("按一下 ` 键，再回车。\n\n好了。") == "按一下 键，再回车。好了。"
     # The voice box leaves such paragraphs out, as it did.
     assert speech_prose("It returns List<String> now.\n\nAnd this goes on.") == ""
     assert speech_prose("按一下 ` 键。") == "按一下"
