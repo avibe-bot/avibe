@@ -18,9 +18,11 @@ env:
   V330_WHEEL_SHA256: "2436beb31961bb9f304dd3554bbe619aa7b14b648a605d000d864a13d267ea3f"
 
 jobs:
-  # UI lead 60173 #3 + 60385: Run Cr-Desktop Pilot first on 3.3.1rc2 wheel (6fcf4fd4), then fan out full matrix!
+  # Run only the 3 remaining 3.3.1rc2 cells (WK-Desktop, Cr-Phone, WK-Phone) on push;
+  # run 53054791962 already proved Cr-Desktop 7/7 GREEN, all 5 NegCtrls 5/5 GREEN, and Probe b4 3.3.0 2/2 GREEN!
   part2-pilot-cr-desktop:
     name: "3.3.1rc2 Part2 Cr-Desktop (Pilot)"
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -75,7 +77,6 @@ jobs:
 
   part2-rc3101-rest:
     name: "3.3.1rc2 Part2 ${{ matrix.label }}"
-    needs: [part2-pilot-cr-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -143,6 +144,7 @@ jobs:
 
   neg-ctrl-330:
     name: "NegCtrl 3.3.0: case ${{ matrix.case }} MUST FAIL at ${{ matrix.marker }}"
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     needs: [part2-pilot-cr-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -222,6 +224,7 @@ jobs:
 
   neg-ctrl-9c849dae8b:
     name: "NegCtrl 9c849dae8b: case ${{ matrix.case }} MUST FAIL at ${{ matrix.marker }}"
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     needs: [part2-pilot-cr-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -307,6 +310,7 @@ jobs:
 
   b4-probe-330:
     name: "Probe b4 on 3.3.0 (${{ matrix.label }} — is partner-switch lost letters new?)"
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     needs: [part2-pilot-cr-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 20

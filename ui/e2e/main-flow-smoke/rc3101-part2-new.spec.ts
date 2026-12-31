@@ -325,7 +325,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const pageErrors: string[] = [];
     const ctx = await makeContext(browser, device, { theme: 'light' });
     const page = await ctx.newPage();
-    page.on('pageerror', (e) => pageErrors.push(e.message));
+    trackPageErrors(page, pageErrors, engine);
 
     try {
       const ordUrl = `${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`;
@@ -462,7 +462,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const pageErrors: string[] = [];
     const ctx = await makeContext(browser, device, { theme: 'light' });
     const page = await ctx.newPage();
-    page.on('pageerror', (e) => pageErrors.push(e.message));
+    trackPageErrors(page, pageErrors, engine);
 
     const openPlusPickPartner = async () => {
       await clickPlusAndPickMainPartner(page);
@@ -586,7 +586,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const pageErrors: string[] = [];
     const ctx = await makeContext(browser, device, { theme: 'light' });
     const page = await ctx.newPage();
-    page.on('pageerror', (e) => pageErrors.push(e.message));
+    trackPageErrors(page, pageErrors, engine);
 
     try {
       let leftChatId = ready.seed.ordinary_chat_id;
@@ -669,7 +669,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const pageErrors: string[] = [];
     const ctx = await makeContext(browser, device, { theme: 'light', fakeMic: true, voiceWorklet: 'real', engine });
     const page = await ctx.newPage();
-    page.on('pageerror', (e) => pageErrors.push(e.message));
+    trackPageErrors(page, pageErrors, engine);
     const consoleErrs: string[] = [];
     page.on('console', (m) => { if (m.type() === 'error') consoleErrs.push(m.text()); });
 
@@ -845,7 +845,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const pageErrors: string[] = [];
     const ctx = await makeContext(browser, device, { theme: 'light' });
     const page = await ctx.newPage();
-    page.on('pageerror', (e) => pageErrors.push(e.message));
+    trackPageErrors(page, pageErrors, engine);
 
     const openPartnerStripPage = async () => {
       await page.goto(`${ready.base_url}/`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
@@ -990,7 +990,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       for (const theme of ['light', 'dark'] as const) {
         const sCtx = await makeContext(browser, device, { theme });
         const sPage = await sCtx.newPage();
-        sPage.on('pageerror', (e) => pageErrors.push(`setup-${theme}: ${e.message}`));
+        trackPageErrors(sPage, pageErrors, engine, `setup-${theme}`);
         try {
           await sPage.goto(setupInst.url, { waitUntil: 'domcontentloaded', timeout: 25_000 });
           await expect(sPage.locator('.onboarding-shell').first()).toBeVisible({ timeout: 20_000 });
@@ -1155,7 +1155,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const pageErrors: string[] = [];
     const ctx = await makeContext(browser, device, { theme: 'light' });
     const page = await ctx.newPage();
-    page.on('pageerror', (e) => pageErrors.push(e.message));
+    trackPageErrors(page, pageErrors, engine);
 
     try {
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
