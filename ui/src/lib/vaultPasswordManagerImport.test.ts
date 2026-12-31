@@ -627,7 +627,7 @@ describe('Bitwarden .csv parser', () => {
   it('parses Bitwarden CSV columns, multiline Key: Value custom fields, and multiple URIs safely', async () => {
     const csv = [
       'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp',
-      `"SKILL:Cloud Ops",0,login,"AWS Console","Root hint","Account ID: 123456789012\nEndpoint: https://sso.example.test:8443/app\nBlankField:",0,"https://a.example.test/x?q=1,2,https://b.example.test",admin,SYNTH_AWS_PW,"${SYNTHETIC_TOTP_URI}"`,
+      `"SKILL:Cloud Ops",0,login,"AWS Console","Root hint","Account ID: 123456789012\nEndpoint: https://sso.example.test:8443/app\nBlankField: ",0,"https://a.example.test/x?q=1,2,https://b.example.test",admin,SYNTH_AWS_PW,"${SYNTHETIC_TOTP_URI}"`,
       ',0,note,Plain Note,"Just a note","",0,,,,',
       ',0,card,My Card,"","",0,,,,',
     ].join('\n');
@@ -648,6 +648,39 @@ describe('Bitwarden .csv parser', () => {
     expect(aws.fields.some((f) => f.fieldName === 'blankfield')).toBe(false);
 
     expect(parsed.skipped).toEqual([{ title: 'My Card', sourceCategory: 'card', reason: 'unsupported_category' }]);
+  });
+
+  it('keeps every line of a custom field of several lines: the empty ones and one that ends in a colon', async () => {
+    const csv = [
+      'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp',
+      `,0,login,"Multi Line","","Token: first\n\nsecond\nends with a colon:\n\nRegion: eu\n",0,https://m.example.test,u,SYNTH_PW,`,
+    ].join('\n');
+
+    const parsed = await parsePasswordManagerImportBytes('bw-lines.csv', new TextEncoder().encode(csv));
+    const fields = parsed.items[0].fields;
+    // Not one byte of a sealed value is dropped: a changed credential is a broken one.
+    expect(fields.find((f) => f.fieldName === 'token')?.value).toBe('first\n\nsecond\nends with a colon:\n');
+    expect(fields.find((f) => f.fieldName === 'region')?.value).toBe('eu\n');
+    expect(fields.some((f) => f.fieldName.startsWith('ends_with'))).toBe(false);
+  });
+
+  it('refuses a CSV with broken quoting whole instead of importing what a guess recovers', async () => {
+    // The password's quote is never closed, so the next row would be read into it.
+    const csv = [
+      'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp',
+      ',0,login,First,"","",0,https://a.example.test,u,"SYNTH_UNTERMINATED_PW,',
+      ',0,login,Second,"","",0,https://b.example.test,u,SYNTH_PW_2,',
+    ].join('\n');
+    await expectImportError(
+      parsePasswordManagerImportBytes('bw-broken.csv', new TextEncoder().encode(csv)),
+      'malformed_csv',
+    );
+
+    const onePassword = ['Title,Username,Password,Notes', 'First,u,"SYNTH"TRAILING,note', 'Second,u,SYNTH_PW_2,'].join('\n');
+    await expectImportError(
+      parsePasswordManagerImportBytes('1p-broken.csv', new TextEncoder().encode(onePassword)),
+      'malformed_csv',
+    );
   });
 });
 
@@ -801,6 +834,39 @@ describe('TOTP validation, fallback, disposal, field caps, names, same-name rule
       expect(item.suggestedName).not.toMatch(/SIGNIN|RAM|CONSOLE|LOGIN_HTM|CALLBACK|PRIVATE|SECRET|MEMBER|ONLINE|ACCOUNTS|12345678|ADMIN/);
       expect(SECRET_NAME_PATTERN.test(item.suggestedName)).toBe(true);
     }
+  });
+
+  it('gives many items of one title their names in order, passing over a name another item has', async () => {
+    const login = (name: string) => ({ type: 1, name, login: { password: 'SYNTH_PW' } });
+    const payload = {
+      encrypted: false,
+      items: [
+        login('Dup 3'),
+        ...Array.from({ length: 5000 }, () => login('Dup')),
+        login('日本'),
+        login('Imported Login 2'),
+        login('中文'),
+        login('한국'),
+      ],
+    };
+
+    const parsed = await parsePasswordManagerImportBytes('same.json', new TextEncoder().encode(JSON.stringify(payload)));
+    const names = parsed.items.map((i) => i.suggestedName);
+    // DUP_3 belongs to the first item, so the run of DUP goes ..., DUP_2, DUP_4, ...
+    expect(names.slice(0, 5)).toEqual(['DUP_3', 'DUP', 'DUP_2', 'DUP_4', 'DUP_5']);
+    expect(names[5000]).toBe('DUP_5001');
+    expect(names.slice(5001)).toEqual(['IMPORTED_LOGIN_1', 'IMPORTED_LOGIN_2', 'IMPORTED_LOGIN_3', 'IMPORTED_LOGIN_4']);
+    expect(new Set(names.map((name) => name.toLowerCase())).size).toBe(names.length);
+
+    // The same holds for names the Vault has: the next free one, each once.
+    const resolved = resolveImportConflicts(
+      [...Array.from({ length: 3000 }, (_, idx) => ({ id: String(idx), suggestedName: 'A' })), { id: 'last', suggestedName: 'a_4' }],
+      ['A', 'a_3'],
+    );
+    expect(resolved.slice(0, 3).map((r) => r.resolvedName)).toEqual(['A_2', 'A_4', 'A_5']);
+    expect(resolved[2999].resolvedName).toBe('A_3002');
+    expect(resolved[3000]).toEqual({ itemId: 'last', originalName: 'a_4', resolvedName: 'a_4_2', conflict: { kind: 'case', existing: 'A_4' } });
+    expect(new Set(resolved.map((r) => r.resolvedName.toLowerCase())).size).toBe(resolved.length);
   });
 
   it('never overwrites a name the Vault has: it marks it and gives the next free name', () => {

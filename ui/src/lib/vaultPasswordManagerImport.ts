@@ -26,7 +26,7 @@
 import Papa from 'papaparse';
 
 import { MAX_VAULT_FIELDS, VAULT_FIELD_PATTERN } from './vaultFields';
-import { nameIssueAmong, type NameIssue } from './vaultNameCheck';
+import type { NameIssue } from './vaultNameCheck';
 import { disposeTotpSpec, isTotpFieldName, isTotpUriValue, parseTotpInput, type ParsedTotpSpec } from './vaultTotp';
 import {
   extractZipTextEntry,
@@ -82,6 +82,7 @@ export type ImportParseErrorCode =
   | 'encrypted_export'
   | 'invalid_json'
   | 'unrecognized_csv'
+  | 'malformed_csv'
   | 'empty_export'
   | 'browser_unsupported';
 
@@ -356,13 +357,39 @@ function mainDomainNameStem(rawUrl: string): string | null {
 }
 
 /**
+ * The names given so far in one parse, and for each base the suffix to try next, so that a thousand
+ * items with one title cost a thousand steps and not a million.
+ */
+type BatchNames = { usedLower: Set<string>; nextSuffix: Map<string, number> };
+
+function newBatchNames(): BatchNames {
+  return { usedLower: new Set(), nextSuffix: new Map() };
+}
+
+/** `base_N` for the lowest N from `firstSuffix` on that is still free; a name taken by another item is passed over. */
+function takeSuffixedName(base: string, firstSuffix: number, names: BatchNames): string {
+  const baseLower = base.toLowerCase();
+  let suffix = names.nextSuffix.get(baseLower) ?? firstSuffix;
+  while (true) {
+    const candidate = `${base}_${suffix}`;
+    const lower = candidate.toLowerCase();
+    suffix += 1;
+    if (!names.usedLower.has(lower)) {
+      names.usedLower.add(lower);
+      names.nextSuffix.set(baseLower, suffix);
+      return candidate;
+    }
+  }
+}
+
+/**
  * Derive a valid `^[A-Za-z_][A-Za-z0-9_]*$` secret name unique case-insensitively across the batch:
  * from the title, or, when the title has no Latin letter or digit, from `siteStem` (see `mainDomainNameStem`).
  */
 function suggestBatchSecretName(
   title: string,
   category: ImportCategory,
-  usedLower: Set<string>,
+  names: BatchNames,
   siteStem: string | null = null,
 ): string {
   const fromTitle = title
@@ -374,17 +401,7 @@ function suggestBatchSecretName(
   const ascii = fromTitle || siteStem || '';
 
   if (!ascii) {
-    const fallbackBase = CATEGORY_FALLBACK_NAMES[category];
-    let index = 1;
-    while (true) {
-      const candidate = `${fallbackBase}_${index}`;
-      const lower = candidate.toLowerCase();
-      if (!usedLower.has(lower)) {
-        usedLower.add(lower);
-        return candidate;
-      }
-      index += 1;
-    }
+    return takeSuffixedName(CATEGORY_FALLBACK_NAMES[category], 1, names);
   }
 
   let base = /^[A-Z_]/.test(ascii) ? ascii : `IMPORTED_${ascii}`;
@@ -392,21 +409,11 @@ function suggestBatchSecretName(
     base = base.slice(0, MAX_SECRET_NAME_BASE_LEN).replace(/_+$/g, '') || CATEGORY_FALLBACK_NAMES[category];
   }
 
-  if (!usedLower.has(base.toLowerCase())) {
-    usedLower.add(base.toLowerCase());
+  if (!names.usedLower.has(base.toLowerCase())) {
+    names.usedLower.add(base.toLowerCase());
     return base;
   }
-
-  let suffix = 2;
-  while (true) {
-    const candidate = `${base}_${suffix}`;
-    const lower = candidate.toLowerCase();
-    if (!usedLower.has(lower)) {
-      usedLower.add(lower);
-      return candidate;
-    }
-    suffix += 1;
-  }
+  return takeSuffixedName(base, 2, names);
 }
 
 function classifyTotpFallbackReason(rawValue: string, error: unknown): string {
@@ -548,7 +555,7 @@ function finalizeParsedItem(params: {
   rawTags: readonly string[];
   rawFields: readonly RawFieldCandidate[];
   hasSkippedPasskey: boolean;
-  usedNamesLower: Set<string>;
+  batchNames: BatchNames;
 }): { item: ParsedImportItem } | { skipped: SkippedImportItem } {
   const nonEmpty = params.rawFields.filter((field) => field.value.length > 0);
   if (nonEmpty.length === 0) {
@@ -615,7 +622,7 @@ function finalizeParsedItem(params: {
   const suggestedName = suggestBatchSecretName(
     params.title,
     params.category,
-    params.usedNamesLower,
+    params.batchNames,
     firstAddress ? mainDomainNameStem(firstAddress.value) : null,
   );
   const defaultField = chooseDefaultField(params.category, fields);
@@ -760,7 +767,7 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
 
   const items: ParsedImportItem[] = [];
   const skipped: SkippedImportItem[] = [];
-  const usedNamesLower = new Set<string>();
+  const batchNames = newBatchNames();
   let totalRawItems = 0;
 
   for (const account of root.accounts) {
@@ -920,7 +927,7 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
           rawTags,
           rawFields: categoryResolution.category === 'payment_card' ? orderCardFields(rawFields) : rawFields,
           hasSkippedPasskey,
-          usedNamesLower,
+          batchNames,
         });
 
         if ('item' in outcome) {
@@ -999,7 +1006,7 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
 
   const items: ParsedImportItem[] = [];
   const skipped: SkippedImportItem[] = [];
-  const usedNamesLower = new Set<string>();
+  const batchNames = newBatchNames();
   let totalRawItems = 0;
 
   for (const rawItem of root.items) {
@@ -1134,7 +1141,7 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
       rawTags,
       rawFields,
       hasSkippedPasskey,
-      usedNamesLower,
+      batchNames,
     });
 
     if ('item' in outcome) {
@@ -1180,10 +1187,18 @@ function parseCsvRows(text: string): string[][] {
     throw new PasswordManagerImportError('empty_export', 'CSV export is empty.');
   }
 
+  // Both products write commas; a guessed delimiter could split a row of secrets in the wrong places.
   const parsed = Papa.parse<string[]>(cleaned, {
     header: false,
+    delimiter: ',',
     skipEmptyLines: 'greedy',
   });
+
+  // The parser recovers from broken quoting by guessing, and a guess can fold the following rows into
+  // one password. Such a file is refused whole rather than imported in part.
+  if (parsed.errors.length > 0) {
+    throw new PasswordManagerImportError('malformed_csv', 'CSV export has broken quoting and cannot be read safely.');
+  }
 
   const rows = parsed.data.filter((row) => Array.isArray(row) && row.some((cell) => cell.length > 0));
   if (rows.length === 0) {
@@ -1243,6 +1258,12 @@ function splitBitwardenCsvUris(raw: string): string[] {
   return results;
 }
 
+/**
+ * The `fields` column of a Bitwarden CSV: one `name: value` a line, as its exporter writes them. A value
+ * of several lines continues on the lines that follow, so a line that does not begin a field belongs to
+ * the value before it, exactly as it stands: empty, or ending in a colon. Only a line shaped like
+ * `name: value` inside a value cannot be told from a new field; the JSON export has no such doubt.
+ */
 function parseBitwardenCsvFieldsColumn(raw: string): Array<{ key: string; value: string }> {
   if (!raw) return [];
   const lines = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
@@ -1250,27 +1271,15 @@ function parseBitwardenCsvFieldsColumn(raw: string): Array<{ key: string; value:
 
   for (const line of lines) {
     const colonSpaceIdx = line.indexOf(': ');
-    if (colonSpaceIdx > 0) {
-      const key = line.slice(0, colonSpaceIdx).trim();
-      const value = line.slice(colonSpaceIdx + 2);
-      if (key) {
-        parsed.push({ key, value });
-        continue;
-      }
-    }
-    const trimmedRight = line.trimEnd();
-    if (trimmedRight.endsWith(':') && trimmedRight.length > 1) {
-      // Explicit empty custom field (`EmptyField:`)
-      parsed.push({ key: trimmedRight.slice(0, -1).trim(), value: '' });
-      continue;
-    }
-    if (parsed.length > 0 && line.length > 0) {
-      const last = parsed[parsed.length - 1];
-      last.value = last.value ? `${last.value}\n${line}` : line;
+    const key = colonSpaceIdx > 0 ? line.slice(0, colonSpaceIdx).trim() : '';
+    if (key) {
+      parsed.push({ key, value: line.slice(colonSpaceIdx + 2) });
+    } else if (parsed.length > 0) {
+      parsed[parsed.length - 1].value += `\n${line}`;
     }
   }
 
-  return parsed.filter((entry) => entry.key.length > 0 && entry.value.length > 0);
+  return parsed.filter((entry) => entry.value.length > 0);
 }
 
 function parseBitwardenCsvRows(headers: readonly string[], dataRows: readonly string[][]): ParsedPasswordManagerImport {
@@ -1291,7 +1300,7 @@ function parseBitwardenCsvRows(headers: readonly string[], dataRows: readonly st
 
   const items: ParsedImportItem[] = [];
   const skipped: SkippedImportItem[] = [];
-  const usedNamesLower = new Set<string>();
+  const batchNames = newBatchNames();
 
   for (const row of dataRows) {
     const title = cell(row, 'name').trim();
@@ -1372,7 +1381,7 @@ function parseBitwardenCsvRows(headers: readonly string[], dataRows: readonly st
       rawTags,
       rawFields,
       hasSkippedPasskey: false,
-      usedNamesLower,
+      batchNames,
     });
 
     if ('item' in outcome) {
@@ -1422,7 +1431,7 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
 
   const items: ParsedImportItem[] = [];
   const skipped: SkippedImportItem[] = [];
-  const usedNamesLower = new Set<string>();
+  const batchNames = newBatchNames();
   let totalRows = 0;
 
   for (const row of dataRows) {
@@ -1533,7 +1542,7 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
       rawTags,
       rawFields,
       hasSkippedPasskey: false,
-      usedNamesLower,
+      batchNames,
     });
 
     if ('item' in outcome) {
@@ -1640,7 +1649,7 @@ export async function parsePasswordManagerImportFile(
 
 /**
  * Give each item the name it is saved under, against the Vault's existing names AND the items before it
- * in the list (case-insensitive via `nameIssueAmong`). A free name stays; a taken one gets the next free
+ * in the list (without regard to case, as `nameIssueAmong` judges it). A free name stays; a taken one gets the next free
  * `_2`, `_3`, ... and `conflict` says why. Nothing here overwrites, and there is no mode that would.
  *
  * Pass the items that are to be saved. The review marks an item whose own name is taken and leaves it
@@ -1650,23 +1659,40 @@ export function resolveImportConflicts(
   items: readonly { id: string; suggestedName: string; targetName?: string }[],
   existingVaultNames: readonly string[],
 ): ImportConflictResolution[] {
-  const taken: string[] = [...existingVaultNames];
+  // Looked up by name, not searched: a list of twenty thousand must not cost its square.
+  const takenExact = new Set<string>(existingVaultNames);
+  const takenByLower = new Map<string, string>();
+  for (const name of existingVaultNames) {
+    const lower = name.toLowerCase();
+    if (!takenByLower.has(lower)) takenByLower.set(lower, name);
+  }
+  const issueWith = (name: string): NameIssue | null => {
+    if (!name) return null;
+    if (takenExact.has(name)) return { kind: 'taken' };
+    const other = takenByLower.get(name.toLowerCase());
+    return other === undefined ? null : { kind: 'case', existing: other };
+  };
+
+  const nextSuffix = new Map<string, number>();
   const resolutions: ImportConflictResolution[] = [];
 
   for (const item of items) {
     const originalName = (item.targetName ?? item.suggestedName).trim();
-    const conflict = nameIssueAmong(originalName, taken);
+    const conflict = issueWith(originalName);
 
     let resolvedName = originalName;
     if (conflict) {
-      let suffix = 2;
+      const baseLower = originalName.toLowerCase();
+      let suffix = nextSuffix.get(baseLower) ?? 2;
       resolvedName = `${originalName}_${suffix}`;
-      while (nameIssueAmong(resolvedName, taken) !== null) {
+      while (issueWith(resolvedName) !== null) {
         suffix += 1;
         resolvedName = `${originalName}_${suffix}`;
       }
+      nextSuffix.set(baseLower, suffix + 1);
     }
-    taken.push(resolvedName);
+    takenExact.add(resolvedName);
+    if (!takenByLower.has(resolvedName.toLowerCase())) takenByLower.set(resolvedName.toLowerCase(), resolvedName);
     resolutions.push({ itemId: item.id, originalName, resolvedName, conflict });
   }
 
