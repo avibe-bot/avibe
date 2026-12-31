@@ -11,7 +11,8 @@ from storage import known_devices
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from core.mobile_health_contract import ChannelRegistryUnavailable
-from storage.models import device_activity_events, remote_device_sessions, remote_known_devices, remote_new_device_mails, state_meta
+from storage.models import (device_activity_events, remote_device_push_links, remote_device_sessions, remote_known_devices, remote_new_device_mails,
+                            state_meta)
 from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
 from tests.test_instance_device_registry import ORIGIN, install, listing, login, report, sign_out  # noqa: F401 - install is a fixture
 from tests.test_remote_access_vibe_cloud import _session_claims
@@ -176,6 +177,28 @@ def test_the_link_ends_exactly_that_device_and_only_when_pressed(install, monkey
     assert kinds().count("firstSignedIn") == 3
     assert ask(reader, "/auth/new-device/end", tokens[key]) == {"state": "gone", "device": None}
     assert listing(stranger)
+
+
+@pytest.mark.parametrize("path", ["one", "others"])
+def test_what_is_signed_out_after_its_sign_in_ran_out_is_forgotten_too(install, monkeypatch, path):
+    """The list still shows a device that only gets notifications. Another account's, and the one that asks, stay known."""
+    owner, phone, guest = new_browser(), new_browser(), new_browser()
+    sign_in(monkeypatch, install, owner)
+    sign_in(monkeypatch, install, guest, "member", role="editor")
+    sign_in(monkeypatch, install, phone)
+    assert phone.post("/api/web-push/subscriptions", base_url=ORIGIN, headers=csrf_headers(phone, ORIGIN), json={
+        "subscription": {"endpoint": "https://example.invalid/phone", "keys": {"auth": "a", "p256dh": "p"}}, "device_id": "phone"}).status_code == 200
+    with get_cached_sqlite_engine().begin() as conn:
+        held = conn.scalar(select(remote_device_push_links.c.device_id))
+        conn.execute(remote_device_sessions.delete().where(remote_device_sessions.c.device_id == held))
+    entry, = [row for row in listing(owner)["mine"] if row["push_only"]]
+    assert sign_out(owner, entry["id"] + "/sign-out" if path == "one" else "sign-out-others").status_code == 200
+    assert sorted(row["standing"] for row in rows(remote_known_devices)) == ["gone", "seen", "seen"]
+    for browser, subject, role in ((owner, "owner", "owner"), (guest, "member", "editor")):
+        sign_in(monkeypatch, install, browser, subject, role=role)
+    assert kinds().count("firstSignedIn") == 3
+    sign_in(monkeypatch, install, phone)
+    assert kinds().count("firstSignedIn") == 4
 
 
 def test_the_link_ends_a_device_that_the_list_files_under_another_id_by_now(install, monkeypatch):
