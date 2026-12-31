@@ -139,6 +139,43 @@ def an_agent_runs_this() -> bool:
         return False
 
 
+def _pages_pane(value: str) -> bool:
+    if not value:
+        return False
+    from core.terminal_service import _tmux_socket_name
+
+    return Path(value.rsplit(',', 2)[0]).name == _tmux_socket_name()
+
+
+def _pages_terminal(process: psutil.Process) -> bool:
+    """The pane's shell and server can both outlive the pages that opened it."""
+    try:
+        if _pages_pane(process.environ().get('TMUX', '')):
+            return True
+    except (psutil.Error, OSError, ValueError):
+        pass  # A parent need not publish its environment.
+    try:
+        if (os.name != 'posix' or process.name().partition(':')[0] != 'tmux'
+                or process.uids().real != os.getuid()):
+            return False
+    except (psutil.Error, OSError):
+        return False
+    from core.terminal_service import _tmux_socket_name
+
+    name = _tmux_socket_name()
+    try:
+        argv = process.cmdline()
+        if '-L' + name in argv or ('-L', name) in zip(argv, argv[1:]):
+            return True
+    except (psutil.Error, OSError, ValueError):
+        pass
+    # Some builds replace their original argument list with a title.
+    try:
+        return any(c.laddr and Path(c.laddr).name == name for c in process.net_connections(kind='unix'))
+    except (psutil.Error, OSError, ValueError, NotImplementedError):
+        return False
+
+
 def _terminal_descent(*, pages_are_local: bool) -> bool:
     """Walk from the command outwards. An unknown live identity raises CallerGone.
 
@@ -147,15 +184,11 @@ def _terminal_descent(*, pages_are_local: bool) -> bool:
     """
     from vibe.runtime import recorded_pid_matches
 
-    if not pages_are_local and (tmux := os.environ.get('TMUX')):
-        from core.terminal_service import _tmux_socket_name
-
-        # The pane and its server can outlive the page that opened them.
-        if Path(tmux.rsplit(',', 2)[0]).name == _tmux_socket_name():
-            return True
+    if not pages_are_local and _pages_pane(os.environ.get('TMUX', '')):
+        return True
 
     service, pages = paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()
-    numbers = {path: _pid(path) for path in (service, pages)}
+    numbers = {path: _pid(path, require_readable=not pages_are_local) for path in (service, pages)}
 
     def recorded(path: Path, pid: int) -> bool:
         if pages_are_local:
@@ -167,7 +200,7 @@ def _terminal_descent(*, pages_are_local: bool) -> bool:
             for path in (pages, service):
                 if each.pid == numbers[path] and recorded(path, each.pid):
                     return path == service or not pages_are_local
-            if _session(each):
+            if _session(each) or (not pages_are_local and _pages_terminal(each)):
                 return True
         return None
 
@@ -193,10 +226,19 @@ def _terminal_descent(*, pages_are_local: bool) -> bool:
         raise CallerGone from exc
 
 
-def _pid(path: Path) -> int | None:
+def _pid(path: Path, *, require_readable: bool = False) -> int | None:
+    from config.atomic_io import read_snapshot
+
     try:
-        return int(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+        pid = int(read_snapshot(path, encoding='utf-8').strip())
+        if require_readable and pid <= 0:
+            raise ValueError('Invalid process number')
+        return pid
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        if require_readable:
+            raise CallerGone from exc
         return None
 
 
