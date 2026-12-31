@@ -350,14 +350,14 @@ describe('Direct-only Antigravity admission', () => {
     expect(entryCandidates(read).map((c) => c.backend)).toEqual(['antigravity']);
   });
 
-  it.each([
+  it.each<readonly [string, RuntimeDependency]>([
     ['actively downloading', {
       ...RUNTIME_OK,
       status: {
         installed_version: null,
         verified: false,
         listening: null,
-        health: 'not_installed' as const,
+        health: 'not_installed',
         download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
       },
     }],
@@ -367,12 +367,12 @@ describe('Direct-only Antigravity admission', () => {
         installed_version: null,
         verified: false,
         listening: null,
-        health: 'down' as const,
+        health: 'down',
         error_reason: 'model_hub_engine_archive_download_failed',
         download_progress: null,
       },
     }],
-  ] as const)('admits a staged Hub route when the first engine is %s on a supported host', (_label, pendingRuntime) => {
+  ])('admits a staged Hub route when the first engine is %s on a supported host', (_label, pendingRuntime) => {
     const read = evidence({
       agents: [VIBEY],
       connections: [hubApplied('vibey')],
@@ -383,21 +383,21 @@ describe('Direct-only Antigravity admission', () => {
     expect(entryCandidates(read).map((c) => c.backend)).toEqual(['vibey']);
   });
 
-  it.each([
+  it.each<readonly [string, RuntimeDependency]>([
     ['platform unsupported', {
       ...RUNTIME_OK,
-      manifest: { name: 'cliproxyapi' as const, resolution: 'unsupported' as const, version: '1', source_sha: 'a'.repeat(40), assets: [] },
-      status: { installed_version: null, verified: false, listening: null, health: 'not_installed' as const },
+      manifest: { name: 'cliproxyapi', resolution: 'unsupported', version: '1', source_sha: 'a'.repeat(40), assets: [] },
+      status: { installed_version: null, verified: false, listening: null, health: 'not_installed' },
     }],
     ['engine disabled', {
       ...RUNTIME_OK,
       enabled: false,
-      status: { installed_version: null, verified: false, listening: null, health: 'not_installed' as const },
+      status: { installed_version: null, verified: false, listening: null, health: 'not_installed' },
     }],
     ['engine withdrawn', {
       ...RUNTIME_OK,
       engine_lifecycle: { state: 'blocked', reason: 'engine_withdrawn' },
-      status: { installed_version: null, verified: false, listening: null, health: 'not_installed' as const },
+      status: { installed_version: null, verified: false, listening: null, health: 'not_installed' },
     }],
     ['non-download install failure (damaged/checksum)', {
       ...RUNTIME_OK,
@@ -405,12 +405,12 @@ describe('Direct-only Antigravity admission', () => {
         installed_version: null,
         verified: false,
         listening: null,
-        health: 'not_installed' as const,
-        error_key: 'settings.models.install.fail.detail' as const,
+        health: 'not_installed',
+        error_key: 'settings.models.install.fail.detail',
         error_reason: 'model_hub_engine_archive_checksum_mismatch',
       },
     }],
-  ] as const)('still refuses Hub entry when %s', (_label, blockedRuntime) => {
+  ])('still refuses Hub entry when %s', (_label, blockedRuntime) => {
     const read = evidence({
       agents: [VIBEY],
       connections: [hubApplied('vibey')],
