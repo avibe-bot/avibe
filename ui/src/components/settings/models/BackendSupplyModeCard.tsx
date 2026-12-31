@@ -259,7 +259,6 @@ export const BackendSupplyModeCard: React.FC<{ backend: AgentBackend }> = ({ bac
         onDecline={migrateOpen === 'switch' ? () => void setMode('hub', false) : undefined}
         onClose={() => setMigrateOpen(null)}
         onApplied={() => {
-          setMigrateOpen(null);
           void load();
           void scan();
         }}

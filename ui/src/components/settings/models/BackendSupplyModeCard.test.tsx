@@ -136,4 +136,27 @@ describe('BackendSupplyModeCard', () => {
     }
     expect(apply).not.toHaveBeenCalled();
   });
+
+  it('keeps MigrationDialog open with the silent-project notice when an import leaves a project out, without declining the switch on close', async () => {
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValue({
+      applied: 1,
+      sources: [],
+      silent_projects: ['Archive'],
+    });
+    const setMode = vi.spyOn(modelsApi, 'setAgentMode');
+    renderCard();
+
+    await userEvent.click(await screen.findByRole('radio', { name: /Managed by Model Hub/ }));
+    const dialog = await screen.findByRole('dialog');
+    await waitFor(() => expect(within(dialog).getByText('Anthropic')).toBeTruthy());
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    // Dialog stays open to show the neutral notice; closing it never triggers the decline switch path.
+    expect(await within(dialog).findByText(
+      '"Archive" didn\'t respond, so the keys in it weren\'t imported this time. They will be listed again once it is back.',
+    )).toBeTruthy();
+    await userEvent.click(within(dialog).getAllByRole('button', { name: 'Close' }).at(-1)!);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(setMode).not.toHaveBeenCalled();
+  });
 });

@@ -3278,7 +3278,13 @@
           "opencode": "OpenCode configuration"
         },
         "detailsLabel": "What an import does",
-        "details": "Subscription sign-ins move into Model Hub. API keys are copied as saved, with the originals kept by default. An import does not test keys online or fetch model lists; whether a key works shows when a model is first called."
+        "details": "Subscription sign-ins move into Model Hub. API keys are copied as saved, with the originals kept by default. An import does not test keys online or fetch model lists; whether a key works shows when a model is first called.",
+        "silentProjects": {
+          "one": "\"{{name}}\" didn't respond, so the keys in it weren't imported this time. They will be listed again once it is back.",
+          "many": "{{count}} projects didn't respond, so the keys in them weren't imported this time. They will be listed again once they are back.",
+          "show": "Show projects",
+          "hide": "Hide projects"
+        }
       },
       "sourceTest": {
         "open": "Test",

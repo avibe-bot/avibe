@@ -2,7 +2,7 @@
 // shared persisted assignments link those boundaries into one consent group.
 import * as React from 'react';
 import type { TFunction } from 'i18next';
-import { ArrowDownToLine, Bot, CheckCircle2, KeyRound, Loader2, Sparkles } from 'lucide-react';
+import { ArrowDownToLine, Bot, CheckCircle2, ChevronDown, KeyRound, Loader2, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
@@ -148,6 +148,97 @@ function blockedMessages(
 }
 
 /**
+ * Neutral notice shown after an import succeeded while one or more project
+ * folders did not respond. One project is named inline; several keep the list
+ * folded behind the design system's ghost button disclosure control.
+ */
+export const SilentProjectsNotice: React.FC<{
+  projects: readonly string[];
+  /** Inline layout for Setup's footer notice; boxed layout for MigrationDialog. */
+  inline?: boolean;
+  /** Optional trailing action placed beside the sentence (e.g. Retry on Setup). */
+  action?: React.ReactNode;
+}> = ({ projects, inline = false, action }) => {
+  const { t } = useTranslation();
+  const names = React.useMemo(
+    () => projects.map((name) => name.trim()).filter(Boolean),
+    [projects],
+  );
+  const [expandedKey, setExpandedKey] = React.useState<string | null>(null);
+  const listId = React.useId();
+
+  if (names.length === 0) return null;
+
+  const single = names.length === 1;
+  const listKey = names.join('\n');
+  const open = !single && expandedKey === listKey;
+  const sentence = single
+    ? t('settings.models.migration.silentProjects.one', { name: names[0] })
+    : t('settings.models.migration.silentProjects.many', { count: names.length });
+
+  const toggle = !single ? (
+    <Button
+      type="button"
+      variant="ghost"
+      size="2xs"
+      className={cn(
+        'text-muted hover:text-foreground',
+        !inline && '-ml-2 self-start',
+      )}
+      aria-expanded={open}
+      aria-controls={listId}
+      onClick={() => setExpandedKey((current) => (current === listKey ? null : listKey))}
+    >
+      <ChevronDown className={cn('size-3.5 transition-transform', open && 'rotate-180')} aria-hidden="true" />
+      {t(open ? 'settings.models.migration.silentProjects.hide' : 'settings.models.migration.silentProjects.show')}
+    </Button>
+  ) : null;
+
+  if (inline) {
+    return (
+      <div className="setup-scan-notice" role="status" aria-live="polite">
+        <div className="setup-scan-notice-row">
+          <span>{sentence}</span>
+          {toggle}
+          {action}
+        </div>
+        {!single && open && (
+          <ul
+            id={listId}
+            className="setup-scan-notice-list list-disc rounded-lg border border-border bg-field py-2 pl-7 pr-3.5 text-left text-[12px] leading-relaxed text-foreground"
+          >
+            {names.map((name, index) => (
+              <li key={`${index}-${name}`} className="break-words">{name}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex flex-col gap-1.5 rounded-lg border border-border bg-field px-3.5 py-2.5 text-left text-[12px] leading-relaxed text-foreground"
+    >
+      <p>{sentence}</p>
+      {toggle}
+      {!single && open && (
+        <ul
+          id={listId}
+          className="flex list-disc flex-col gap-1 border-t border-border/70 pt-2 pl-4 text-[12px] leading-relaxed text-foreground"
+        >
+          {names.map((name, index) => (
+            <li key={`${index}-${name}`} className="break-words">{name}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+};
+
+/**
  * What setup's take-over is doing, and what it landed.
  *
  * It reports rather than promises: the running line names the batch that is in
@@ -160,9 +251,10 @@ const MigrationReport: React.FC<{
   phase: SetupPhase;
   completed: number;
   remaining: number;
+  silentProjects: readonly string[];
   onContinue: () => void;
   onDone: () => void;
-}> = ({ phase, completed, remaining, onContinue, onDone }) => {
+}> = ({ phase, completed, remaining, silentProjects, onContinue, onDone }) => {
   const { t } = useTranslation();
   const running = phase.kind === 'applying';
   return (
@@ -187,6 +279,9 @@ const MigrationReport: React.FC<{
           </span>
         )}
       </div>
+      {!running && silentProjects.length > 0 && (
+        <SilentProjectsNotice projects={silentProjects} />
+      )}
       {!running && (
         <div className="flex items-center justify-end gap-2 border-t border-border pt-4">
           {remaining > 0 && (
@@ -235,7 +330,7 @@ export const MigrationDialog: React.FC<{
   onClose: () => void;
   onDecline?: () => void;
   /** Fired after a successful apply so callers can refresh sources/agents. */
-  onApplied?: (applied: number) => void;
+  onApplied?: (applied: number, silentProjects?: string[]) => void;
   /** Scopes the entry point, then includes every native row and required
    *  backend so shared-file custody and blockers remain explicit. */
   eligible?: (item: MigrationItem) => boolean;
@@ -292,6 +387,11 @@ export const MigrationDialog: React.FC<{
   const [cleanApiKeys, setCleanApiKeys] = React.useState(false);
   /** Everything this dialog session has taken over, across re-entries. */
   const [completed, setCompleted] = React.useState(0);
+  /** Projects left out by the last successful import because their folder did not answer. */
+  const [appliedSilentProjects, setAppliedSilentProjects] = React.useState<string[]>([]);
+  /** In Settings scope, keep the dialog open after apply when silent projects were left out
+   *  so the user reads the notice and closes it themselves. */
+  const [settingsDone, setSettingsDone] = React.useState(false);
   const aliveRef = React.useRef(true);
   React.useEffect(() => {
     aliveRef.current = true;
@@ -306,6 +406,8 @@ export const MigrationDialog: React.FC<{
     setCompleted(0);
     setCleanApiKeys(false);
     setApplyError(null);
+    setAppliedSilentProjects([]);
+    setSettingsDone(false);
   }, [open]);
 
   React.useEffect(() => {
@@ -350,9 +452,9 @@ export const MigrationDialog: React.FC<{
       .map((group) => group.backend),
   );
   const toggle = (backend: AgentBackend) => {
-    // A batch in flight owns its selection, like every other control here: its
-    // outcome, success or refusal, then always describes the rows on screen.
-    if (applying) return;
+    // A batch in flight — or already applied in Settings while showing silent
+    // projects — owns its selection, like every other control here.
+    if (applying || settingsDone) return;
     const group = grouped.find((item) => item.backend === backend);
     if (!group || !groupSelectable(group)) return;
     // The reason explained the batch that was refused, not the one now selected.
@@ -389,7 +491,7 @@ export const MigrationDialog: React.FC<{
     // batch would be sent. The disabled button says the same thing, and this is what
     // makes it true for a press the button did not gate — a keyboard activation that
     // raced the render, or a caller invoking the confirm path some other way.
-    if (!writable || applying || selectedCount === 0) return;
+    if (!writable || applying || settingsDone || selectedCount === 0) return;
     setApplying(true);
     setApplyError(null);
     if (scope === 'setup') setPhase({ kind: 'applying', count: selectedCount });
@@ -397,13 +499,23 @@ export const MigrationDialog: React.FC<{
       const ids = appliable.map((i) => i.id);
       const result = await modelsApi.applyMigration(ids, selectsApiKeys && cleanApiKeys);
       if (!aliveRef.current) return;
+      const silentProjects = (result.silent_projects ?? []).map((name) => name.trim()).filter(Boolean);
       showToast(t('settings.models.migration.applied', { count: result.applied }) as string, 'success');
       setCompleted((prior) => prior + result.applied);
-      onApplied?.(result.applied);
+      setAppliedSilentProjects(silentProjects);
+      if (silentProjects.length > 0) onApplied?.(result.applied, silentProjects);
+      else onApplied?.(result.applied);
       // Setup reports what landed and what is left rather than vanishing; the
-      // caller's refreshed scan is what the remainder is counted from.
-      if (scope === 'setup') setPhase({ kind: 'done' });
-      else onClose();
+      // caller's refreshed scan is what the remainder is counted from. Settings
+      // closes on success as before unless silent projects were left out, in
+      // which case it stays open so the user reads which ones and closes it.
+      if (scope === 'setup') {
+        setPhase({ kind: 'done' });
+      } else if (silentProjects.length > 0) {
+        setSettingsDone(true);
+      } else {
+        onClose();
+      }
     } catch (error) {
       if (aliveRef.current) {
         // The selection is left exactly as it was: a failed batch is retried
@@ -434,7 +546,7 @@ export const MigrationDialog: React.FC<{
   };
 
   return (
-    <Dialog open={open} onOpenChange={(v) => !v && !applying && (phase.kind === 'select' ? decline() : onClose())}>
+    <Dialog open={open} onOpenChange={(v) => !v && !applying && (phase.kind === 'select' && !settingsDone ? decline() : onClose())}>
       <DialogContent className="max-w-[640px] gap-5">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-3 text-[18px] font-bold">
@@ -455,7 +567,11 @@ export const MigrationDialog: React.FC<{
             phase={phase}
             completed={completed}
             remaining={remaining}
-            onContinue={() => setPhase({ kind: 'select' })}
+            silentProjects={appliedSilentProjects}
+            onContinue={() => {
+              setAppliedSilentProjects([]);
+              setPhase({ kind: 'select' });
+            }}
             onDone={onClose}
           />
         ) : loading ? (
@@ -502,7 +618,7 @@ export const MigrationDialog: React.FC<{
                     key={item.id}
                     item={item}
                     checked={!group.blocked && selectedBackends.has(group.backend)}
-                    selectable={!applying && !group.blocked && isImportable(item)}
+                    selectable={!applying && !settingsDone && !group.blocked && isImportable(item)}
                     onToggle={() => toggle(group.backend)}
                   />
                 ))}
@@ -516,7 +632,7 @@ export const MigrationDialog: React.FC<{
                     setCleanApiKeys(checked);
                     setApplyError(null);
                   }}
-                  disabled={applying}
+                  disabled={applying || settingsDone}
                   label={t('settings.models.migration.cleanApiKeys') as string}
                   className="mt-px"
                 />
@@ -526,22 +642,35 @@ export const MigrationDialog: React.FC<{
                 </div>
               </div>
             )}
-            <p className="px-1 text-[12px] leading-relaxed text-muted">{t('settings.models.migration.interruptNotice')}</p>
+            {!settingsDone && (
+              <p className="px-1 text-[12px] leading-relaxed text-muted">{t('settings.models.migration.interruptNotice')}</p>
+            )}
             {applyError && (
               <p role="alert" className="px-1 text-[12px] font-semibold leading-relaxed text-destructive-ink">{t(applyError)}</p>
+            )}
+            {settingsDone && appliedSilentProjects.length > 0 && (
+              <SilentProjectsNotice projects={appliedSilentProjects} />
             )}
           </div>
         )}
 
         {!reporting && (
           <div className="flex items-center justify-end gap-2 border-t border-border pt-4">
-            <Button variant="outline" size="sm" className="h-10 sm:h-9" onClick={decline} disabled={applying}>
-              {t(copy.cancel)}
-            </Button>
-            <Button variant="brand" size="sm" className="h-10 sm:h-9" onClick={() => void apply()} disabled={!writable || selectedCount === 0 || applying}>
-              {applying ? <Loader2 className="size-4 animate-spin" /> : <ArrowDownToLine className="size-4" />}
-              {t(applying ? copy.confirming : copy.confirm)}
-            </Button>
+            {settingsDone ? (
+              <Button variant="brand" size="sm" className="h-10 sm:h-9" onClick={onClose}>
+                {t('common.close')}
+              </Button>
+            ) : (
+              <>
+                <Button variant="outline" size="sm" className="h-10 sm:h-9" onClick={decline} disabled={applying}>
+                  {t(copy.cancel)}
+                </Button>
+                <Button variant="brand" size="sm" className="h-10 sm:h-9" onClick={() => void apply()} disabled={!writable || selectedCount === 0 || applying}>
+                  {applying ? <Loader2 className="size-4 animate-spin" /> : <ArrowDownToLine className="size-4" />}
+                  {t(applying ? copy.confirming : copy.confirm)}
+                </Button>
+              </>
+            )}
           </div>
         )}
       </DialogContent>
