@@ -124,7 +124,7 @@ async function ctrlGet<T = Record<string, unknown>>(controlUrl: string, route: s
   return json;
 }
 
-async function startFreshHome(opts: { poisonReply?: boolean } = {}): Promise<{ ready: FtmReady; stop: () => Promise<void> }> {
+async function startFreshHome(opts: { poisonReply?: boolean; holdEngine?: boolean; useInstallShHome?: boolean } = {}): Promise<{ ready: FtmReady; stop: () => Promise<void> }> {
   const tmpDir = await fs.mkdtemp(path.join(tmpdir(), 'ftm-ready-'));
   const readyFile = path.join(tmpDir, 'ready.json');
   const repoRoot = path.resolve(process.cwd(), '..');
@@ -134,7 +134,15 @@ async function startFreshHome(opts: { poisonReply?: boolean } = {}): Promise<{ r
 
   const stderrBuf: string[] = [];
   const args = [driver, '--ready-file', readyFile, '--vibe-python', vibePython];
+  if (opts.useInstallShHome && process.env.AVIBE_INSTALL_SH_BIN && process.env.AVIBE_INSTALL_SH_HOME) {
+    args.push('--vibe-bin', process.env.AVIBE_INSTALL_SH_BIN, '--existing-avibe-home', process.env.AVIBE_INSTALL_SH_HOME);
+    if (process.env.AVIBE_INSTALL_SH_USER_HOME) args.push('--home-dir', process.env.AVIBE_INSTALL_SH_USER_HOME);
+  }
   if (opts.poisonReply) args.push('--poison-reply');
+  if (opts.holdEngine) {
+    args.push('--hold-engine');
+    if (process.env.FTM_ENGINE_CACHE_DIR) args.push('--engine-cache-dir', process.env.FTM_ENGINE_CACHE_DIR);
+  }
   const child: ChildProcess = spawn(vibePython, args, { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stderr?.on('data', (c: Buffer) => stderrBuf.push(c.toString('utf8')));
   child.stdout?.on('data', (c: Buffer) => stderrBuf.push(c.toString('utf8')));
@@ -374,10 +382,12 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
   // PATH 1: Completely fresh home -> Setup WITH loopback API-key provider (real engine fetch!)
   // ==========================================================================
   {
-    const { ready, stop } = await startFreshHome();
+    const holdEngine = process.env.FTM_HOLD_ENGINE === '1';
+    const useInstallShHome = process.env.FTM_USE_INSTALL_SH_HOME === '1';
+    const { ready, stop } = await startFreshHome({ holdEngine, useInstallShHome });
     const log: ErrorLog = { consoleErrors: [], pageErrors: [], http5xx: [], http4xx: [] };
     const faults: string[] = [];
-    const notes: Record<string, unknown> = { version: ready.version };
+    const notes: Record<string, unknown> = { version: ready.version, holdEngine, useInstallShHome };
     let page: Page | null = null;
     try {
       expect(ready.version).toBe(process.env.TARGET_VERSION || '3.3.0rc9');
@@ -427,7 +437,7 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         await expect(page.getByText(lang === 'zh' ? /添加模型供应商/ : /Add model providers/i).first()).toBeVisible({ timeout: 20_000 });
       }
 
-      // 6. #7239 (rc11): Open Add subscription or API Key IMMEDIATELY (WITHOUT waiting for engine ready!),
+      // 6. #7239: Open Add subscription or API Key IMMEDIATELY (WITHOUT waiting for engine ready!),
       //    capture Subscription tab waiting wording while engine downloads, and enter API key BEFORE engine is ready!
       const tEng0 = Date.now();
       const addSourceBtn = page.getByRole('button', { name: lang === 'zh' ? /添加订阅或 API Key/ : /Add subscription or API Key/i }).first();
@@ -435,12 +445,20 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       const engineButtonWaitMs = Date.now() - tEng0;
       const preDialogText = await page.evaluate(() => document.body.innerText);
       const engineStillDownloadingBeforeKey = /正在安装|正在启动|下载|Installing|Starting|downloading/i.test(preDialogText);
-      notes['keyBeforeEngine7239'] = { engineButtonWaitMs, engineStillDownloadingBeforeKey };
+      notes['keyBeforeEngine7239'] = { engineButtonWaitMs, engineStillDownloadingBeforeKey, holdEngine };
+      if (holdEngine) {
+        expect(engineStillDownloadingBeforeKey, '#7239 hold-engine cell MUST prove engine is still downloading before API key is typed').toBe(true);
+      }
       await captureScreen(page, outWithProvider, '06-providers-before-add-7239');
 
-      // 7. Click Add IMMEDIATELY -> capture Subscription tab (showing download wait explanation if downloading) -> enter API Key -> save!
+      // 7. Click Add IMMEDIATELY -> capture Subscription tab (showing download wait explanation while held!) -> enter API Key -> save!
       await addSourceBtn.click();
       await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outWithProvider, '07-setup');
+      if (holdEngine) {
+        await captureScreen(page, outWithProvider, '07b-key-saved-while-engine-still-held');
+        const rel = await ctrlPost(ready.control_url, '/__control/release-engine', {});
+        notes['engineReleasedAfterKeySaved'] = rel;
+      }
       await expect(page.getByText(lang === 'zh' ? /已接入模型网关|已保存|已连接|个模型/ : /In Model Hub|Saved|Connected|\d+ model/i).first(), 'Provider card must show In Model Hub / Saved / Connected').toBeVisible({ timeout: 120_000 });
       await captureScreen(page, outWithProvider, '08-providers-connected');
 
@@ -680,16 +698,16 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         await expect(partnerBtn, 'Desktop sidebar must offer main partner avatar button to return to same chat').toBeVisible({ timeout: 15_000 });
         await partnerBtn.click();
       } else {
-        // On phone Settings -> Models: exit Settings cleanly (`All settings` / `全部设置` <a|button> -> `Back to app` / `返回应用`) until pathname leaves `/settings`!
+        // On phone Settings -> Models: exit Settings cleanly via SettingsLayout's exact mobile back arrows:
+        // Level 1 (/settings/models -> /settings): aria-label="All settings" / "全部设置" (<a href="/settings">)
+        // Level 2 (/settings -> /): aria-label="Back to Workbench" / "返回工作台" (<a href="/"> or <button>)
         for (let step = 0; step < 4; step++) {
           if (!new URL(page.url()).pathname.startsWith('/settings')) break;
           const exitBtn = page
-            .locator('a[aria-label*="Back to app"], button[aria-label*="Back to app"], a[aria-label*="返回应用"], button[aria-label*="返回应用"], a[aria-label*="Close settings"], button[aria-label*="Close settings"], a[aria-label*="关闭设置"], button[aria-label*="关闭设置"], a[aria-label*="All settings"], button[aria-label*="All settings"], a[aria-label*="全部设置"], button[aria-label*="全部设置"], a[href="/"], a[href="/settings"]')
-            .or(page.getByRole('link', { name: /Back to app|返回应用|All settings|全部设置|Settings|设置/i }))
-            .or(page.getByRole('button', { name: /Back to app|返回应用|All settings|全部设置/i }))
+            .locator('a[aria-label="Back to Workbench"], button[aria-label="Back to Workbench"], a[aria-label="返回工作台"], button[aria-label="返回工作台"], a[aria-label="Back to Avibe"], button[aria-label="Back to Avibe"], a[aria-label="返回应用"], button[aria-label="返回应用"], a[aria-label="All settings"], button[aria-label="All settings"], a[aria-label="全部设置"], button[aria-label="全部设置"]')
             .locator('visible=true')
             .first();
-          await expect(exitBtn, 'Phone Settings must offer visible All settings / Back to app link or button').toBeVisible({ timeout: 10_000 });
+          await expect(exitBtn, 'Phone Settings must offer visible mobile Back arrow (All settings / Back to Workbench)').toBeVisible({ timeout: 10_000 });
           await exitBtn.click();
           await page.waitForTimeout(500);
         }
