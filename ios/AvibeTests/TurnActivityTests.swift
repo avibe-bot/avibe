@@ -1592,6 +1592,44 @@ final class TurnActivityTests: XCTestCase {
         XCTAssertEqual(card.state, .dismissed)
         XCTAssertTrue(card.endedImmediately)
 
+        // 1b. Partner stretch suppression: standing card blocks duplicate start;
+        // replacement by Partner B does NOT consume Partner A's stretch;
+        // user swipe (`dismissed`) DOES consume Partner A's stretch.
+        cards.removeAll()
+        calls.removeAll()
+        var activeTurn: [String: Any] = [
+            "turn_id": "stretch:d:partner-a:0", "phase": "working", "started_at": 1795000000, "confirmed_at": 1795000005, "partner": true,
+        ]
+        let multi = shippedCoordinator(available: true, response: { _, method, path, _ in
+            if path.contains("/turn?") { return .init(status: 200, json: ["turn": activeTurn], redirected: false) }
+            if method == "PUT" { return .init(status: 200, json: ["activity": activeTurn.merging(["status": "tracking"]) { _, n in n }], redirected: false) }
+            return .init(status: 200, json: ["ok": true], redirected: false)
+        })
+        await multi.observe(.init(sessionID: "ses_a", agentName: "A", sessionTitle: nil, running: true, target: target, partner: true, avatar: .mascot))
+        await multi.willDeactivate(registrationID: "registration-1")?.value
+        XCTAssertEqual(cards.count, 1)
+        // Same stretch still standing -> next leave skips.
+        XCTAssertNil(multi.willDeactivate(registrationID: "registration-1"))
+
+        // Switch to Partner B and leave -> B replaces A.
+        activeTurn["turn_id"] = "stretch:d:partner-b:0"
+        await multi.observe(.init(sessionID: "ses_b", agentName: "B", sessionTitle: nil, running: true, target: target, partner: true, avatar: .mascot))
+        await multi.willDeactivate(registrationID: "registration-1")?.value
+        XCTAssertEqual(cards.count, 2)
+
+        // Return to Partner A (same stretch) -> allowed again because A was replaced, not swiped!
+        activeTurn["turn_id"] = "stretch:d:partner-a:0"
+        await multi.observe(.init(sessionID: "ses_a", agentName: "A", sessionTitle: nil, running: true, target: target, partner: true, avatar: .mascot))
+        await multi.willDeactivate(registrationID: "registration-1")?.value
+        XCTAssertEqual(cards.count, 3)
+
+        // User swipes Partner A's card away -> suppressed for the rest of stretch:d:partner-a:0!
+        cards.last?.state = .dismissed
+        cards.last?.stateContinuation?.yield(.dismissed)
+        await multi.reconcile(target: target)
+        XCTAssertNil(multi.willDeactivate(registrationID: "registration-1"))
+        await multi.endAll(reason: "logout")
+
         // 2. New App + Old Home (GET /turn omits `partner`): behaves as today's Turn card with 5-key PUT.
         cards.removeAll()
         calls.removeAll()

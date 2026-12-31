@@ -123,8 +123,8 @@ final class TurnActivityCoordinator {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             records = try values.decode([String: Record].self, forKey: .records)
             shownTurns = try values.decodeIfPresent([String: Int].self, forKey: .shownTurns) ?? [:]
-            // An older build's surviving cards count as already shown, too.
-            for record in records.values { shownTurns[record.turnID] = record.requestedAt }
+            // An older build's surviving temporary-Agent cards count as already shown, too.
+            for record in records.values where !record.isPartner { shownTurns[record.turnID] = record.requestedAt }
         }
     }
     enum ObservationAvatar: Equatable {
@@ -597,7 +597,12 @@ final class TurnActivityCoordinator {
         }
         guard let turn = prefetched else { return .skip(.noTurn) }
         let shownInLedger = ledger.shownTurns[turn.id].map { timestamp - Double($0) < 30 * 86400 } == true
-        let alreadyShown = available ? shownInLedger : (shownInLedger || dryRunShownTurns[turn.id] != nil)
+        let standingSameStretch = turn.serverPartner && activities().contains {
+            $0.attributes.turnID == turn.id && ($0.state == .active || $0.state == .stale)
+        }
+        let alreadyShown = available
+            ? (shownInLedger || standingSameStretch)
+            : (shownInLedger || dryRunShownTurns[turn.id] != nil)
         guard !alreadyShown else { return .skip(.alreadyShown) }
         guard let registrationID else { return .skip(.noPushRegistration) }
         return .start(turn, registrationID)
@@ -730,7 +735,13 @@ final class TurnActivityCoordinator {
                             turnID: turn.id, registrationID: registrationID, requestedAt: requestedAt,
                             isPartner: isPartner)
         ledger.records[record.id] = record
-        ledger.shownTurns[turn.id] = requestedAt
+        // Temporary Agents keep "one Turn, one card". For partners, only user
+        // swipe/dismissal or disabling the setting consumes the stretch ID;
+        // replacement, token timeout, refused PUT, and 8-hour expiry allow a
+        // later departure to start again unless a card for this stretch stands.
+        if !isPartner {
+            ledger.shownTurns[turn.id] = requestedAt
+        }
         save()
         let endBackgroundTask = beginBackgroundTask { [weak self] in self?.departureTask?.cancel() }
         let task = Task { @MainActor in
@@ -823,7 +834,9 @@ final class TurnActivityCoordinator {
         let generation = epoch
         let current = activities()
         for record in Array(ledger.records.values) where !current.contains(where: { $0.id == record.id }) {
-            await remove(record, reason: "dismissed")
+            let expiredLimit = record.isPartner
+                && now().timeIntervalSince1970 >= Double(record.requestedAt + 28800 - 60)
+            await remove(record, reason: expiredLimit ? "system_ended" : "dismissed")
         }
         for activity in current {
             guard generation == epoch else { return }
@@ -1096,6 +1109,9 @@ final class TurnActivityCoordinator {
     }
     private func remove(_ record: Record, reason: String, keepCard: Bool = false) async {
         tokenTasks.removeValue(forKey: record.id)?.cancel()
+        if record.isPartner && (reason == "dismissed" || reason == "disabled") {
+            ledger.shownTurns[record.turnID] = Int(now().timeIntervalSince1970)
+        }
         if !keepCard { ledger.records.removeValue(forKey: record.id) }
         save()
         _ = try? await mutations[record.id]?.value
