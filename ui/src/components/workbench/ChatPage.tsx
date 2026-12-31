@@ -4544,6 +4544,8 @@ export const ChatPage: React.FC = () => {
           if (!removed || !item.text) return;
           const { text } = await api.getSessionDraft(sid);
           const draft = text.trim() ? `${text} ${item.text}` : item.text;
+          if (item.quote?.state === 'ok' && !sessionDraftQuotes.get(sid)) sessionDraftQuotes.set(sid, item.quote);
+          for (const passage of passagesOf(item)) passages.add(sid, passage);
           api.cacheSessionDraft(sid, draft);
           await api.setSessionDraft(sid, draft);
           return;
