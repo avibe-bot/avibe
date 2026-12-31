@@ -37,7 +37,7 @@ _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 _REST_SECONDS = (60, 600, 3600, 21600)
 # How long a Source that has not answered here yet may stay silent after the first write. An answer begins at once
 # (``response.created``); a proxy that takes the connection and knows nothing of it would hold a person for 600 s.
-_FIRST_SIGN_SECONDS = 90
+_FIRST_SIGN_SECONDS = 120
 
 logger = logging.getLogger(__name__)
 
