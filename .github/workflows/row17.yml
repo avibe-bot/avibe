@@ -318,8 +318,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {avibe: "3.2.10", long: "60"}
-          - {avibe: "3.2.12", long: "60"}
+          - {avibe: "3.3.0", long: "120"}
+          - {avibe: "3.2.14", long: "120"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

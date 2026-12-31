@@ -58,12 +58,32 @@ try:
     chat = scene.prepare(service, WORK)
     e.say("the first list", runs="the newer engine", chat_answered_after=scene.answered(service, chat, 1, 90), **a.facts())
 
-    other = service.call("sessions", {"project_id": None, "agent_name": "vibey", "model": scene.tape.MODEL, "title": "Long"})["id"]
+    (Path(WORK) / "long").mkdir(exist_ok=True)
+    made = service.call("projects", {"folder_path": str(Path(WORK) / "long"), "display_name": "Long"})
+    other = service.call("sessions", {"project_id": (made.get("project") or made)["id"], "agent_name": "vibey", "model": scene.tape.MODEL, "title": "Long"})["id"]
     service.call(f"sessions/{other}/messages", {"text": "CASE-M-LONG", "metadata": {"client_message_id": secrets.token_hex(8)}})
     e.until(lambda: service.call(f"sessions/{other}/turn-state")["foreground"] == "running" and any(x["case"] == "M-LONG" for x in scene.tape.SEEN), "the long answer is being written", 60)
     time.sleep(10)
     e.served, began = listed(2, [OLD], [e.tombstone(new_tag, old_tag)]), time.monotonic()
     a.api("/api/dependencies/model-hub-engine/check", {})
+    time.sleep(5)
+    # He writes somewhere else while the long answer keeps the engine.
+    known, wrote = {x["id"] for x in service.rows(chat)}, time.monotonic()
+    service.say(chat, 7)
+    said, over = [], False
+    while time.monotonic() - wrote < 900 and not over:
+        for x in service.rows(chat):
+            if x["id"] not in known:
+                known.add(x["id"])
+                said.append((round(time.monotonic() - wrote, 1), x.get("type"), x["author"], (x.get("text") or "")[:200]))
+                print(f"    the other chat after {said[-1][0]} s: {said[-1][1:]}", flush=True)
+        over = service.call(f"sessions/{chat}/turn-state")["foreground"] == "idle" and any(who != "user" for _, _, who, _ in said)
+        time.sleep(0.5)
+    print(f"    the engine then: {'older' if a.engine() == e.binary(OLD) else 'newer'}", flush=True)
+    answered = any("Answer 7 of" in text for *_, text in said)
+    e.say("he wrote in another chat meanwhile", answered=answered, after=said[-1][0] if said else None, reads=[text for _, _, who, text in said if who != "user"])
+    if not answered:
+        bad.append("a message written during the withdrawal was turned away")
     e.until(lambda: a.engine() == e.binary(OLD), "the older engine runs", 900)
     moved = round(time.monotonic() - began)
     first = scene.answered(service, chat, 2, 90)
