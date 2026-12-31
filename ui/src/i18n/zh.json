@@ -4556,6 +4556,8 @@
     "sandbox_request_timeout": "等了太久没有回应，请重试。",
     "setup_window_closed": "设置窗口被关闭了，请再点一次。",
     "sandbox_ready_timeout": "已验证的保险库沙箱未能启动。请检查网络、更新 Avibe 后重试。",
+    "context_replay_state_unavailable": "浏览器没能保存这次确认的记录，所以没有批准、签名或显示任何内容。请检查浏览器是否禁止了本地存储、空间是否已满、设备时间是否准确，然后再试一次。",
+    "context_replay_contention": "另一个 Avibe 窗口正在确认保险库操作，所以这一步没有完成。请关闭多余的窗口，或者稍等片刻再试一次。",
     "vault_passkey_reset_protected_items_exist": "保险库里还有保护档条目，无法重置通行密钥。",
     "vault_passkey_reset_conversion_in_flight": "有一项转为保护档正在进行，完成或取消后再重置通行密钥。",
     "vault_passkey_not_configured": "这个保险库还没有设置通行密钥。",
