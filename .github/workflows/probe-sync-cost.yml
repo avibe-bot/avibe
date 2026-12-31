@@ -1,4 +1,4 @@
-name: Cold reader-scoped catch-up probe
+name: One synthetic day of journal pruning
 on:
   push:
     branches: [probe/sync-cost-sesr6wx9wm4mc]
@@ -12,12 +12,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 21e6a68d6c0a758b16f892bd988d1221d9d1b1ba
-          path: baseline
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: 91000c87d5888adfe19f88cc618b30f073231ff2
+          ref: 0c134e3013fb441cffde71250d89bf7ff0dec523
           path: candidate
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -27,7 +22,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           uv sync --locked --no-install-project --python 3.12
-      - name: Cold 1.7M-row conversation reads (epoch-4 release build simulation)
+      - name: Prune 60000 rows over 24 bounded ticks
         shell: bash
         run: |
           set -euo pipefail
@@ -38,197 +33,48 @@ jobs:
           export PYTHONPATH=.
           py="$GITHUB_WORKSPACE/candidate/.venv/bin/python"
           cat > "$RUNNER_TEMP/run.py" <<'PY_END'
-          """One fresh interpreter at a time. All code, homes and numbers here are throwaway."""
-          import json
-          import os
+          import os, time, sqlite3, statistics
           from pathlib import Path
-          import shutil
-          import sqlite3
-          import sys
-          from time import perf_counter
-
-          phase = sys.argv[1]
-          import ast
-          migration, = (Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/storage/alembic/versions').glob('*_room_sync.py')
-          revisions = {item.targets[0].id: ast.literal_eval(item.value) for item in ast.parse(migration.read_text()).body
-                       if isinstance(item, ast.Assign) and isinstance(item.targets[0], ast.Name)
-                       and item.targets[0].id in ('revision', 'down_revision')}
-          assert len(revisions) == 2
-          path = Path(os.environ['AVIBE_HOME']) / 'state' / 'vibe.sqlite'
-          path.parent.mkdir(exist_ok=True, parents=True)
-          print('phase', phase, 'free', shutil.disk_usage(path.parent).free, flush=True)
-          if phase == 'stamp':
-              from scripts.sqlite_predecessor_contract import activate_build, BuildCapabilities
-              # Model a release's epoch-4 verified predecessor, never alter the product tree.
-              activate_build(BuildCapabilities(4), source_root=Path.cwd())
-              sys.exit(0)
-          from storage import importer
-          from storage.compatibility import VERIFIED_PREDECESSOR_EPOCH
-
-          if phase != 'stable':
-              assert VERIFIED_PREDECESSOR_EPOCH == 4
-          start = perf_counter()
-          importer.ensure_sqlite_state(db_path=path, state_dir=path.parent)
-          elapsed = perf_counter() - start
-          print('STARTUP', phase, 'registry ensure seconds', round(elapsed, 4), 'size', path.stat().st_size, flush=True)
-          db = sqlite3.connect(path, isolation_level=None)
-          db.executescript('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4096; PRAGMA foreign_keys=ON;')
-          revision = db.execute('SELECT version_num FROM alembic_version').fetchone()[0]
-          print('head', phase, revision, flush=True)
-          count = 1_700_000
-          if phase == 'seed':
-              # A personal registry with completed imports, like tests/test_sqlite_no_copy.py.
-              from tests.test_sqlite_readiness import DATA_MARKER, COMPLETED
-              db.execute('INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json',
-                         (DATA_MARKER, json.dumps(COMPLETED), COMPLETED['updated_at']))
-              assert importer.completed_sqlite_imports(db)
-              db.execute('BEGIN')
-              db.executemany('''INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,status,metadata_json,created_at,updated_at)
-                             VALUES(?1,'vibey','vibey',?1,?1,'active','{}','2026-01-01','2026-01-01')''',
-                             ((f'ses{i:010x}',) for i in range(20_000)))
-              db.execute('COMMIT')
-              for group in range(0, count, 1000):
-                  db.execute('BEGIN')
-                  db.executemany('''INSERT INTO messages(id,session_id,platform,author,type,created_at,updated_at,content_text,content_json,metadata_json)
-                             VALUES(?1,?2,'avibe','agent','result',?3,?3,?4,'{}','{}')''',
-                             ((f'msg_{i:021x}', f'ses{i % 20_000:010x}', f'2026-01-01T00:00:00.{i:07d}Z', 's' * 300) for i in range(group,group+1000)))
-                  db.execute('COMMIT')
-              db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
-              assert db.execute('SELECT count(*) FROM messages').fetchone()[0] >= count
-              print('SEED', count, path.stat().st_size, flush=True)
-          elif phase == 'before':
-              assert revision == revisions['down_revision']
-              assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='sync_changes'").fetchone()
-          elif phase == 'after':
-              assert revision == revisions['revision']
-              assert not db.execute('SELECT 1 FROM sync_changes LIMIT 1').fetchone()
-              print('UPGRADE empty journal', flush=True)
-          db.close()
-          if phase != 'after': sys.exit(0)
-          from collections import Counter
-          import ctypes
-          import importlib._bootstrap as bootstrap
-          import mmap
-          import re
-
-
-          def cold(path):
-              with path.open('r+b') as fh:
-                  os.fsync(fh.fileno())
-                  for attempt in range(5):
-                      os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                      with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_COPY) as pages:
-                          size = len(pages)
-                          vector = (ctypes.c_ubyte * ((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE))()
-                          address = ctypes.addressof(ctypes.c_char.from_buffer(pages))
-                          if ctypes.CDLL(None, use_errno=True).mincore(ctypes.c_void_p(address), ctypes.c_size_t(size), vector):
-                              raise OSError(ctypes.get_errno())
-                          resident = sum(vector)
-                          print('COLD', phase, 'pages resident', resident, '/', len(vector), flush=True)
-                          if not resident:
-                              return
-                      import time
-                      time.sleep(.2)
-              raise RuntimeError('DB not cold')
-
-
           from sqlalchemy import event
-          from storage import projects_service, project_access_service
+          from storage import room_journal, models
           from storage.db import create_sqlite_engine
-          from storage.room_sync import Pull
-          from vibe.authorization import AuthorizationContext
-          import re
 
-          quiet = 'ses0000000000'
-          busy = 'ses0000000001'
-          viewer = AuthorizationContext(is_remote=True, instance_role='viewer', email='viewer@test.invalid', subject='viewer')
-          owner = AuthorizationContext(is_remote=True, instance_role='owner', subject='owner')
+          path = Path(os.environ['AVIBE_HOME']) / 'state/vibe.sqlite'
+          path.parent.mkdir(exist_ok=True, parents=True)
           engine = create_sqlite_engine(path)
-
-          def pull(conn, context):
-              return Pull(conn, context, context.subject, key=b'no-credentials-in-this-synthetic-home')
-
+          models.metadata.create_all(engine)
+          now = int(time.time())
           with engine.begin() as conn:
-              folder = path.parent / 'quiet'
-              folder.mkdir()
-              project = projects_service.create_project(conn, str(folder), display_name='quiet')
-              project_access_service.apply_project_access_intent(conn, {
-                  'project_id':project['id'], 'revision':1, 'mode':'restricted',
-                  'bindings':[{'principal_kind':'email','principal_value':viewer.email,'access_role':'viewer'}]})
-              conn.exec_driver_sql('UPDATE agent_sessions SET scope_id=? WHERE id=?', (project['scope_id'],quiet))
-              assert pull(conn, viewer).visible([quiet,busy])['session_ids']==[quiet]
-              assert pull(conn, owner).visible([quiet,busy])['session_ids']==[quiet,busy]
-              vc = pull(conn, viewer).stamp()['sync_cursor']
-              oc = pull(conn, owner).stamp()['sync_cursor']
-              # A week away at 3000 messages/day. 700 are for one busy room.
-              week = 21000
-              conn.exec_driver_sql('''INSERT INTO messages(id,session_id,platform,author,type,created_at,updated_at,content_text,content_json,metadata_json)
-                  VALUES(?1,?2,'avibe','agent','result',?3,?3,?4,'{}','{}')''',
-                  [(f'week_{i:020x}', busy if i < 700 else f'ses{2 + i % 19998:010x}', f'2026-12-{24 + i//3000:02}T00:00:00.{i:06d}Z', 's' * 300) for i in range(week)])
+              for first in range(0,660000,2000):
+                  conn.exec_driver_sql("INSERT INTO sync_changes(kind,session_id,entity_id,message_type,changed_at) VALUES('message',?,?,'result',?)", [
+                      (f'ses{i%20000:010x}',f'msg_{i:021x}',now-11*86400+1+i*86400//60000) for i in range(first,first+2000)])
           engine.dispose()
-          with sqlite3.connect(path) as raw:
-              raw.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
-          raw.close()
-          print('WEEK',week,'new',path.stat().st_size,flush=True)
-          plans = {}
-          scans = set()
-          for phase, context, cursor, sid, snapshot in [('quiet',viewer,vc,None,False), ('owner',owner,oc,None,False),
-                                                       ('week',owner,oc,busy,False), ('quiet-snapshot',viewer,None,None,True),
-                                                       ('owner-snapshot',owner,None,None,True), ('quiet-room',viewer,vc,quiet,False)]:
-              cold(path)
-              engine = create_sqlite_engine(path)
-              page = 0
-              count = 0
-              times = []
-              total_sql = 0
-              while True:
-                  calls = []
-                  with engine.connect() as conn:
-                      def record(conn,cursor,sql,params,context,many):
-                          if sql.lstrip().upper().startswith(('SELECT','WITH')):
-                              calls.append((sql, params))
-                      event.listen(conn, 'before_cursor_execute',record)
-                      start = perf_counter()
-                      conn.exec_driver_sql('BEGIN')
-                      reader = pull(conn,context)
-                      if sid:
-                          answer = reader.messages(sid,cursor,200)
-                      elif snapshot:
-                          answer = reader.sessions(None,cursor,200)
-                      else:
-                          answer = reader.sessions(cursor,None,200)
-                      conn.rollback()
-                      elapsed=round((perf_counter()-start)*1000,2)
-                      times.append(elapsed)
-                      event.remove(conn, 'before_cursor_execute',record)
-                      total_sql += len(calls)
-                      for sql, params in calls:
-                          shape = re.sub(r'\?(?:,\s*\?)+','?...', ' '.join(sql.split()))
-                          if shape not in plans:
-                              plan = [r[-1] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN '+sql,params)]
-                              plans[shape]=plan
-                              print('READPLAN', len(plans), phase, shape[:125], '|'.join(plan),flush=True)
-                              scans.update(line for line in plan if re.search(r'\bSCAN (?:main\.)?messages\b',line,re.I))
-                  page += 1
-                  count += len(answer['changes'])
-                  if page==1:
-                      print('FIRST',phase,elapsed,'ms',len(calls),'sql',len(answer['changes']),'rows',answer['has_more'],flush=True)
-                  if not answer['has_more']:
-                      break
-                  assert page < 500
-                  cursor=answer['snapshot_after'] if snapshot else answer['next_cursor']
-              engine.dispose()
-              print('RESULT',phase,'pages',page,'changes',count,'sql',total_sql,'first',times[0],'max',max(times),'sum',round(sum(times),2),'ms',flush=True)
-              if phase in ('quiet','quiet-room'): assert count==0
-              if phase=='week': assert count==min(week,700)
-              if phase=='quiet-snapshot': assert count>=1
-          print('READ REPORT',len(plans),'statement shapes, message scans',sorted(scans),flush=True)
-          assert not scans
+          with sqlite3.connect(path) as db:
+              db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+              print('PRE',db.execute('SELECT count(*) FROM sync_changes').fetchone(),path.stat().st_size,flush=True)
+          db.close()
+          holds=[]
+          starts=[]
+          @event.listens_for(engine, 'after_cursor_execute')
+          def locked(conn,cursor,sql,params,ctx,many):
+              if sql == 'BEGIN IMMEDIATE': starts.append(time.perf_counter())
+          @event.listens_for(engine, 'checkin')
+          def released(dbapi,record):
+              if starts: holds.append((time.perf_counter()-starts.pop())*1000)
+          removed=[]
+          from unittest.mock import patch
+          # A fixed schedule presents a new batch of 2,500 expired entries on every tick.
+          for hour in range(24):
+              with patch.object(room_journal,'time') as clock:
+                  clock.time.return_value=now-86400+(hour+1)*3600
+                  removed.append(room_journal.prune(engine))
+          with engine.connect() as conn:
+              remaining=conn.exec_driver_sql('SELECT count(*) FROM sync_changes').scalar_one()
+              floor=room_journal.position(conn).floor
+          print('RESULT expired',sum(removed),'remaining',remaining,'floor',floor,'per tick',removed,'holds',len(holds),'median',round(statistics.median(holds),3),'max',round(max(holds),3),'ms',flush=True)
+          assert sum(removed)==60000 and remaining==600000 and floor==60000
+          assert len(holds)==120 and set(removed)=={2500}
+          engine.dispose()
           PY_END
-          cd baseline
-          "$py" "$RUNNER_TEMP/run.py" stamp
-          "$py" "$RUNNER_TEMP/run.py" seed
-          "$py" "$RUNNER_TEMP/run.py" before
-          cd ../candidate
-          "$py" "$RUNNER_TEMP/run.py" stamp
-          "$py" "$RUNNER_TEMP/run.py" after
+          cd candidate
+          "$py" "$RUNNER_TEMP/run.py"
