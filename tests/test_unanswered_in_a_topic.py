@@ -10,6 +10,7 @@ from tests.agent_core.fakes import assistant
 from tests.test_partner_topic_talk import create, end, send, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_rooms import page
+from tests.test_seen_sign import ANA, chats, ends  # noqa: F401
 from tests.test_vibey_agent import _Harness, engine, published, session  # noqa: F401
 from tests.test_vibey_refusal_notice import _partner_request
 
@@ -139,3 +140,21 @@ async def test_who_may_not_read_the_main_chat_is_not_sent_there(talk, partner, m
     assert _lines(owner, topic)
     monkeypatch.setattr(unanswered, '_may_read', lambda *_: False)
     assert _lines(owner, topic) == []
+
+
+@pytest.mark.parametrize('read', [True, False])
+async def test_a_page_that_stands_open_is_told_when_the_turn_is_over_and_when_it_is_tried_again(chats, ends, read):  # noqa: F811
+    from core import seen
+    from storage.rooms import shown_id
+    from tests.test_seen_sign import _now
+    from tests.two_rooms import begin, wait_here
+
+    engine, topic = chats  # noqa: F811
+    with engine.begin() as conn:
+        asked = wait_here(conn, topic, 'What is it?')
+    turn = await begin(engine, asked)
+    if read:
+        await seen.inputs_went_out(engine, [shown_id(asked['id'])], _now())
+    card = _card(engine, ANA, turn)
+    assert end(engine, turn, 'failed', '')
+    assert [(row['text'], row.get('unanswered')) for row in ends(turn=turn)] == [('What is it?', {'session_id': ANA, 'message_id': card})]
