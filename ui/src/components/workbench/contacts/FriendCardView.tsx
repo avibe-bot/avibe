@@ -2,6 +2,7 @@
 // `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus, UserPlus, X } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -105,6 +106,8 @@ export function FriendCardView({
   backLabel,
 }: FriendCardViewProps) {
   const { t, i18n } = useTranslation();
+  // To another manager it is the owner's other Avibe, not his own.
+  const isOwner = useInstanceAuthorization().capabilities.is_instance_owner;
   const copyFeedback = useCopyAddressFeedback();
   const addressRef = useRef<HTMLSpanElement | null>(null);
   const blockBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -167,7 +170,7 @@ export function FriendCardView({
     : outside
     ? t('contacts.mailFriends.card.kindOutside')
     : friend.same_owner === true
-      ? t('contacts.mailFriends.card.kindOwn')
+      ? t(isOwner ? 'contacts.mailFriends.card.kindOwn' : 'contacts.mailFriends.card.kindOwnManager')
       : friend.same_owner === false
         ? t('contacts.mailFriends.card.kindOther', { avibe: friend.avibe })
         : t('contacts.mailFriends.card.kindUnknown', { avibe: friend.avibe });

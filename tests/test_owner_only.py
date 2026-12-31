@@ -17,10 +17,8 @@ from vibe.authorization import (
 )
 from vibe.cli import _CLI_COMMAND_FLOORS
 
-#: Only step 2 (letters) remains out of master until Product says so.
-WAITING = {
-    r"\w+ /api/mail/.+": (("mail", "log"), ("mail", "purge"), ("who", "add"), ("who", "remove")),
-}
+#: Nothing remains out of master; any new owner-only route or command must stand in ``OWNER_ONLY``.
+WAITING: dict[str, tuple[tuple[str, ...], ...]] = {}
 
 
 def owners_addresses():
@@ -191,3 +189,54 @@ def test_step3_ipc_and_cli_doors_admit_member_refuse_viewer(management_http):  #
         assert mcp_cli._admit("member") is None
     with invocation_authority(viewer_ctx):
         assert mcp_cli._admit("member") == 1
+
+
+def test_step2_managers_letters_admits_personal_member_and_fails_closed():
+    """Step 2 (letters): Personal Member with subject is admitted; Viewer, missing subject,
+    public_instance, delegated remote owner, and Organization fail closed."""
+    from core import web_push_notifications
+    from vibe.authorization import can_receive_workbench_event, require_manager
+    from core.inbox_events import MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT
+
+    personal_member = AuthorizationContext(
+        instance_role="member", subject="sub-m", email="m@example.test",
+        instance_id="inst-1", instance_kind="personal",
+        instance_access_source="email", is_remote=True,
+    )
+    personal_owner = AuthorizationContext(
+        instance_role="owner", subject="sub-o", email="o@example.test",
+        instance_id="inst-1", instance_kind="personal",
+        instance_access_source="owner", is_remote=True,
+    )
+    for ok_ctx in (AuthorizationContext(instance_role="owner"), personal_owner, personal_member):
+        require_manager(ok_ctx)
+        assert can_receive_workbench_event(ok_ctx, MAILBOXES_UPDATED_EVENT)
+        assert can_receive_workbench_event(ok_ctx, MAIL_FRIENDS_UPDATED_EVENT)
+
+    bad_contexts = (
+        None,
+        AuthorizationContext(instance_role="viewer", subject="sub-v", instance_kind="personal", instance_access_source="email", is_remote=True),
+        AuthorizationContext(instance_role="member", subject=None, instance_kind="personal", instance_access_source="email", is_remote=True),
+        AuthorizationContext(instance_role="member", subject="", instance_kind="personal", instance_access_source="email", is_remote=True),
+        AuthorizationContext(instance_role="member", subject="sub-p", instance_kind="personal", instance_access_source="public_instance", is_remote=True),
+        AuthorizationContext(instance_role="owner", subject="sub-s", instance_kind="personal", instance_access_source="organization_group", is_remote=True),
+        AuthorizationContext(instance_role="owner", subject="sub-s", instance_kind="personal", instance_access_source="email", is_remote=True),
+    )
+    for bad in bad_contexts:
+        try:
+            require_manager(bad)
+        except InstanceAuthorizationError:
+            pass
+        else:
+            raise AssertionError(f"expected require_manager refusal for {bad!r}")
+        assert not can_receive_workbench_event(bad, MAILBOXES_UPDATED_EVENT)
+        assert not can_receive_workbench_event(bad, MAIL_FRIENDS_UPDATED_EVENT)
+
+    org_member = AuthorizationContext(
+        instance_role="member", subject="sub-om", instance_id="inst-org",
+        instance_kind="organization", instance_access_source="organization_group", is_remote=True,
+    )
+    # first_letters returns 0 on organization and for refused callers without even touching the DB.
+    assert web_push_notifications.first_letters(None, org_member) == 0
+    for bad in bad_contexts[1:]:
+        assert web_push_notifications.first_letters(None, bad) == 0

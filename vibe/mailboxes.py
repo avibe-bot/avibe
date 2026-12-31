@@ -1,4 +1,4 @@
-"""Owner-only local mailbox settings. No custody operations, and one question to avibe.bot: whether it carries letters for this Avibe."""
+"""Local mailbox settings, for who manages the instance: a person at a page, never an Agent. No custody operations, and one question to avibe.bot: whether it carries letters for this Avibe."""
 
 from __future__ import annotations
 
@@ -17,14 +17,14 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy, retry_sqlite_write
 from vibe.account_session_revoke import pairing_epoch_for_identity
 from vibe.authorization import (
-    AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_room_owner,
+    AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_manager,
 )
 from vibe.binding_admission import reset_in_progress
 from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
 
 
 def authorize(context: AuthorizationContext, local: bool, headers) -> None:
-    require_room_owner(context)
+    require_manager(context)
     if (not (context.is_remote or local) or current_invocation_authority() is not None
             or any(key in headers for key in ("X-Avibe-Delegated-Caller", "X-Vibe-Delegated-Change",
                                               "X-Avibe-Session-Id", "X-Vibe-Session-Id", "X-Session-Id",
@@ -113,7 +113,7 @@ def _offered(engine, context) -> None:
 
 def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict, *, ring=None) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
-    require_room_owner(context)
+    require_manager(context)
     token = None
 
     def attempt():

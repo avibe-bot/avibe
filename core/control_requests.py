@@ -24,7 +24,7 @@ OPERATIONS: dict[str, tuple[str, ...]] = {
     "bot.speaking": ("bot", "speaking"),
     "agent.run": ("agent", "run"),
     "message.send": ("send",),
-    "letter.send": ("mail", "send"),  # Letters retain the owner floor, not send's member floor.
+    "letter.send": ("mail", "send"),
     "letter.retract": ("who", "remove"),
     "mail.propose": ("who", "add"),
     "who.label": ("who", "label"),

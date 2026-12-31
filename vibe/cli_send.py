@@ -126,7 +126,7 @@ def caller_has_mailbox(env: Mapping[str, str] | None = None) -> bool:
         from vibe.authorization import (
             AuthorizationContext,
             current_invocation_authority,
-            require_room_owner,
+            require_manager,
         )
 
         capture = cli._PARSER_CAPTURE.get() if env is None else None
@@ -145,7 +145,7 @@ def caller_has_mailbox(env: Mapping[str, str] | None = None) -> bool:
         if not session:
             return False
         if authority is not None:
-            require_room_owner(authority)
+            require_manager(authority)
         config = V2Config.load(recover=False, persist_migrations=False)
         cloud = config.remote_access.vibe_cloud
         ctx = authority or AuthorizationContext()

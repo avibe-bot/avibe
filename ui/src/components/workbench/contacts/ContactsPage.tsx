@@ -185,13 +185,12 @@ export function ContactsPage({
   const routeActive = useRouteSurfaceActive();
 
   const canManage = capabilities.can_manage_instance === true;
-  const isOwner = capabilities.is_instance_owner === true; // Letters alone, until they open too.
   const canReadBots = capabilities.can_read_instance === true || canManage;
   const canReadWaits = capabilities.can_chat === true;
   const canReadRunning = capabilities.can_use_agents === true;
-  const lettersEnabled = letters === true && isOwner;
+  const lettersEnabled = letters === true && canManage;
 
-  // Friends & quiet mail hooks: all short-circuit with zero requests when `letters !== true` or non-owner.
+  // Friends & quiet mail hooks: all short-circuit with zero requests when `letters !== true` or reader cannot manage.
   const friendsCountState = useFriendsCount();
   const friendsState = useFriends();
   const quietState = useQuietMail();
@@ -1009,7 +1008,7 @@ export function ContactsPage({
     let emailSlot = null;
     if (activePartner && !activeCardNotFound) {
       if (lettersEnabled) {
-        // Owner keeps reading `/api/mail/mailboxes` and ignores `card.addresses`.
+        // Managers keep reading `/api/mail/mailboxes` and ignore `card.addresses`.
         emailSlot = (
           <PartnerMailbox
             bot={activePartner.handle}
@@ -1017,8 +1016,8 @@ export function ContactsPage({
             onNavigate={handleNavigate}
           />
         );
-      } else if (!isOwner && activeCardEntry?.card.addresses?.length) {
-        // Managers and viewers see and copy open addresses from `card.addresses`, nothing else.
+      } else if (!canManage && activeCardEntry?.card.addresses?.length) {
+        // Viewers see and copy open addresses from `card.addresses`, nothing else.
         emailSlot = <PartnerAddressesReadOnly addresses={activeCardEntry.card.addresses} />;
       }
     }

@@ -1371,10 +1371,18 @@ def _badge_count_for_user_key(
 
 
 def first_letters(conn, context: AuthorizationContext | None) -> int:
-    """How many of them stand in his Inbox. They are the owner's alone; no context is this computer."""
+    """How many of them stand in the Inbox. For who manages a Personal Avibe; no context is this computer."""
     from core import mail_key_notices
+    from vibe.authorization import InstanceAuthorizationError, require_manager
 
-    return len(mail_key_notices.rows(conn)) if context is None or context.is_instance_owner else 0
+    if context is not None:
+        if context.instance_kind == "organization":
+            return 0
+        try:
+            require_manager(context)
+        except InstanceAuthorizationError:
+            return 0
+    return len(mail_key_notices.rows(conn))
 
 
 def _owner_delivery_lock(user_key: str):

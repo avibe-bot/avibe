@@ -77,7 +77,7 @@ def _no_exchange(to_addr: str) -> dict:
 def _admitted(store, session_id):
     """The pairing, if this caller has a mailbox to write from."""
     from vibe.mailboxes import availability
-    authority = mail_box.owner()
+    authority = mail_box.manager()
     with store.engine.connect() as conn:
         if not mail_names.letters_released(conn):
             raise MailError("not_offered")

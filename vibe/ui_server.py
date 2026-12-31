@@ -6822,10 +6822,20 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
-def _mail_owner(context) -> None:
+def _mail_person(context) -> None:
     from vibe.mailboxes import authorize
 
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
+
+
+def _can_manage_mail(context) -> bool:
+    from vibe.authorization import InstanceAuthorizationError, require_manager
+
+    try:
+        require_manager(context)
+    except InstanceAuthorizationError:
+        return False
+    return True
 
 
 #: Who may write to whom without being asked, which letter a partner gets in the user's name, and which one avibe.bot reads: only he
@@ -6859,7 +6869,7 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
 
     context = getattr(g, "authorization_context", None)
     try:
-        _mail_owner(context)
+        _mail_person(context)
     except InstanceAuthorizationError:
         return None
     with _projects_engine().connect() as conn:  # A letter belongs to the partner, whichever of its rooms this is.
@@ -6929,7 +6939,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
 
         context, road = _request_authorization_context(), None
         try:
-            await asyncio.to_thread(_mail_owner, context)
+            await asyncio.to_thread(_mail_person, context)
             path = starlette_request.url.path
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
@@ -11736,7 +11746,7 @@ def _session_experiments(context) -> dict[str, bool]:
         with engine.connect() as conn:
             if mailboxes.letters_released(conn):
                 try:
-                    _mail_owner(context)
+                    _mail_person(context)
                 except InstanceAuthorizationError:
                     pass
                 else:
@@ -15311,7 +15321,7 @@ async def _letter_file_response(token: str):
 
     context = _request_authorization_context()
     try:
-        await asyncio.to_thread(_mail_owner, context)
+        await asyncio.to_thread(_mail_person, context)
         found, _ = await asyncio.to_thread(request_friends, _projects_engine, context, "file", {"id": token})
     except InstanceAuthorizationError:
         found = {}
@@ -18442,7 +18452,7 @@ def inbox_list():
             bot_session_ids=bots,
         )
         result["unread_by_category"] = category_counts
-        if context is None or context.is_instance_owner:  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
+        if context is None or (context.instance_kind != "organization" and _can_manage_mail(context)):  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
             from core import mail_key_notices
 
             result["first_letters"] = mail_key_notices.rows(conn)

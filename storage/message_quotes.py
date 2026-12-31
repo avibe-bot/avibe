@@ -600,12 +600,12 @@ def _letters_shown(conn, quotes, context):
                             state='withdrawn')
     with _optional(conn):
         from core.mail_list import quoted
-        from vibe.authorization import InstanceAuthorizationError, require_room_owner
+        from vibe.authorization import InstanceAuthorizationError, require_manager
 
         there = quoted(conn, [ref['letter'] for _, ref in quotes], context)
         try:
-            require_room_owner(context)
-            may = True
+            require_manager(context)
+            may = getattr(context, 'instance_kind', None) != 'organization'
         except InstanceAuthorizationError:
             may = False
         for row, ref in quotes:

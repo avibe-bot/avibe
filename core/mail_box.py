@@ -13,12 +13,12 @@ from storage.models import (
     mail_sending, messages, runtime_records,
 )
 from config.v2_config import V2Config
-from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
+from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_manager
 
 
-def owner():
+def manager():
     authority = current_invocation_authority() or instance_owner_context()
-    require_room_owner(authority)
+    require_manager(authority)
     if authority.instance_kind == "organization":
         raise InstanceAuthorizationError("owner")
     return authority
@@ -26,7 +26,7 @@ def owner():
 
 def offered(conn) -> bool:
     try:
-        authority = owner()
+        authority = manager()
         if not mail_names.letters_released(conn):
             return False
         cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
@@ -337,7 +337,7 @@ def describe(conn, out, bot, *, own=False, group=None, words=()):
 
     try:
         config = V2Config.load(recover=False, persist_migrations=False)
-        if availability(owner(), config):
+        if availability(manager(), config):
             return
     except (OSError, ValueError, InstanceAuthorizationError):
         return
