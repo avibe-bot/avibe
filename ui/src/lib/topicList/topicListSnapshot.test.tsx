@@ -477,4 +477,40 @@ it('falls back to localStore offline for root and uncached expanded projects, wi
   await settle();
   const afterRefuseSaved = await readLocalSnapshot('topics:list', 1, (value) => value as { pages: Record<string, { rows: Array<{ id: string }> }> });
   expect(afterRefuseSaved?.pages?.root?.rows.some((row) => row.id === 'sesghostrefuse1')).toBe(false);
+  cleanup();
+
+  // Intervening archive/move mutations arriving while a failed page read runs are replayed
+  // against offline rows so archived/moved chats are never resurrected into their old place.
+  const raceServer = await visit();
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesarchivedrace1', 'b', 80);
+  await storeTopic('sesmovedrace1', 'b', 81);
+  await storeTopic('seskeptrace1', 'b', 82);
+  setLocalSnapshotPrincipal(null);
+  let failPageB: ((error: Error) => void) | null = null;
+  raceServer.api.readTopicPage = vi.fn(({ place }) => {
+    if (place === 'b') {
+      return new Promise((_, reject) => {
+        failPageB = reject;
+      });
+    }
+    return Promise.reject(new Error('offline'));
+  });
+  raceServer.api.readTopicList = vi.fn().mockRejectedValue(new Error('offline'));
+  const racePage = open(raceServer);
+  await settle();
+  act(() => racePage.list.toggle('b'));
+  await settle();
+  // While page read for 'b' is in flight, archive sesarchivedrace1 and move sesmovedrace1 to root.
+  act(() => {
+    raceServer.activity('sesarchivedrace1', 'archived');
+    raceServer.tell((handler) => handler.onSessionActivity?.({
+      session_id: 'sesmovedrace1', scope_id: null, event: 'moved', project_id: null, previous_project_id: 'b',
+    }));
+  });
+  act(() => {
+    failPageB?.(new Error('offline'));
+  });
+  await settle();
+  expect(racePage.list.group('b').rows?.map((row) => row.id)).toEqual(['seskeptrace1']);
 });

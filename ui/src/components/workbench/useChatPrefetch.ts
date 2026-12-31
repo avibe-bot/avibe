@@ -1,9 +1,8 @@
-import { useContext, useEffect, useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useMatch } from 'react-router-dom';
 
 import type { InboxSession } from '../../context/ApiContext';
 import { useBots } from '../../context/BotsContext';
-import { WorkbenchInboxStoreContext } from '../../context/WorkbenchInboxContext';
 import {
   maxPrefetchCandidatesForOrigin,
   prefetchChatSnapshots,
@@ -15,13 +14,16 @@ type PrefetchInboxRow = Pick<InboxSession, 'session_id'> & Partial<Pick<InboxSes
 /** While a surface shows the Inbox feed, offer its known conversations for
  *  gentle idle-time warming (see lib/chatPrefetch), with the main Bot's
  *  conversation pinned first and all other visible partners/Bots included.
- *  The caller passes the feed it already shows, so this creates no feed demand
- *  of its own; ``ready`` is false while that surface is inactive or a feed
- *  read is out. Each request is authorized by the server, so a row the live
- *  feed would drop costs one refused read at most. */
-export function useChatPrefetch(sessions: readonly PrefetchInboxRow[], ready: boolean): void {
+ *  The caller passes the feed (and optional unread map) it already holds, so
+ *  this creates no feed demand of its own; ``ready`` is false while that
+ *  surface is inactive or a feed read is out. Each request is authorized by
+ *  the server, so a row the live feed would drop costs one refused read at most. */
+export function useChatPrefetch(
+  sessions: readonly PrefetchInboxRow[],
+  ready: boolean,
+  unreadBySession?: Record<string, number>,
+): void {
   const limit = maxPrefetchCandidatesForOrigin();
-  const inboxStore = useContext(WorkbenchInboxStoreContext);
   const { bots, mainBot, mainBotUnavailable } = useBots();
   const pinned = mainBotUnavailable ? null : (mainBot?.session_id ?? null);
   const open = useMatch('/chat/:sessionId')?.params.sessionId ?? null;
@@ -33,6 +35,15 @@ export function useChatPrefetch(sessions: readonly PrefetchInboxRow[], ready: bo
       .join('\n'),
     [sessions, limit],
   );
+  const unreadIdsKey = useMemo(
+    () => (unreadBySession
+      ? Object.entries(unreadBySession)
+        .filter(([, count]) => (count || 0) > 0)
+        .map(([sessionId]) => sessionId)
+        .join('\n')
+      : ''),
+    [unreadBySession],
+  );
   const botIdsKey = useMemo(
     () => (bots ?? [])
       .map((bot) => bot.session_id)
@@ -42,7 +53,7 @@ export function useChatPrefetch(sessions: readonly PrefetchInboxRow[], ready: bo
   );
 
   useEffect(() => {
-    if (!ready || (!inboxCandidatesKey && !botIdsKey && !pinned)) return;
+    if (!ready || (!inboxCandidatesKey && !unreadIdsKey && !botIdsKey && !pinned)) return;
     const candidates: ChatPrefetchCandidate[] = [];
     const seen = new Set<string>();
     if (inboxCandidatesKey) {
@@ -53,16 +64,11 @@ export function useChatPrefetch(sessions: readonly PrefetchInboxRow[], ready: bo
         candidates.push({ sessionId, lastActivityAt: lastActivityAt || null });
       }
     }
-    // Any unread conversation from the server's unread map not already in the
-    // loaded Inbox page is worth warming too (the server's map includes only
-    // readable non-background conversations).
-    const unreadMap = inboxStore?.getSnapshot().unreadBySession;
-    if (unreadMap) {
-      for (const [sessionId, count] of Object.entries(unreadMap)) {
-        if ((count || 0) > 0 && !seen.has(sessionId) && candidates.length < limit) {
-          seen.add(sessionId);
-          candidates.push({ sessionId, lastActivityAt: null });
-        }
+    if (unreadIdsKey) {
+      for (const sessionId of unreadIdsKey.split('\n')) {
+        if (!sessionId || seen.has(sessionId) || candidates.length >= limit) continue;
+        seen.add(sessionId);
+        candidates.push({ sessionId, lastActivityAt: null });
       }
     }
     const otherBots = botIdsKey ? botIdsKey.split('\n') : [];
@@ -71,5 +77,5 @@ export function useChatPrefetch(sessions: readonly PrefetchInboxRow[], ready: bo
       open,
       ...(otherBots.length > 0 ? { bots: otherBots } : {}),
     });
-  }, [inboxCandidatesKey, botIdsKey, ready, pinned, open, inboxStore, limit]);
+  }, [inboxCandidatesKey, unreadIdsKey, botIdsKey, ready, pinned, open, limit]);
 }

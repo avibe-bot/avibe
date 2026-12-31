@@ -302,6 +302,36 @@ export function createTopicListSource() {
     return next;
   };
 
+  /** Replay intervening mutations (`at > read`) against offline fallback rows for
+   *  one place, inside a scratch single-group state so no other group's totals
+   *  are touched, while honoring any archive, move-out, rename, pin, or answer
+   *  that landed while the read or IndexedDB lookup was awaiting. */
+  const replayOfflineRows = (read: number, key: string, rows: TopicRowData[]): TopicRowData[] => {
+    const filtered = rows.filter((row) => {
+      if (chatOvertaken(row.id, read) || list.left.has(row.id)) return false;
+      const knownPlace = placeOf(list.state, row.id);
+      if (knownPlace !== undefined && keyOf(knownPlace) !== key) return false;
+      return true;
+    });
+    if (filtered.length === 0) return [];
+    const allowed = new Set(filtered.map((row) => row.id));
+    const scratch: TopicState = {
+      ...EMPTY_TOPIC_STATE,
+      groups: {
+        [key]: {
+          sessions: filtered,
+          loading: false,
+          loadingMore: false,
+          cursor: null,
+          error: false,
+          total: filtered.length,
+        },
+      },
+    };
+    const replayed = sinceRead(read, (state) => state)(scratch).groups[key]?.sessions ?? [];
+    return replayed.filter((row) => allowed.has(row.id)).sort(compareTopicRows);
+  };
+
   /** The length a place is read at: the one it has, painted and offline-fallback rows aside. */
   const lengthOf = (key: string) => {
     const group = list.state.groups[key];
@@ -421,9 +451,10 @@ export function createTopicListSource() {
       for (const key of open) {
         if (list.state.groups[key]?.sessions) continue;
         const rows = fallbackByPlace.get(key);
-        if (rows && rows.length > 0 && !list.refusedPlaces.has(key)) {
-          rows.sort(compareTopicRows);
-          tell(paintTopicPage(key, { rows, more: false, total: rows.length }));
+        const canApply = list.reads.has(read) && !placeOvertaken(key, read) && !list.refusedPlaces.has(key);
+        const replayed = canApply && rows && rows.length > 0 ? replayOfflineRows(read, key, rows) : [];
+        if (replayed.length > 0) {
+          tell(paintTopicPage(key, { rows: replayed, more: false, total: replayed.length }));
         } else {
           tell(setGroupFlags(key, { loading: false, error: true }));
         }
@@ -532,16 +563,24 @@ export function createTopicListSource() {
         ) {
           return;
         }
-        if (stored.length > 0) {
+        const overtaken = !list.reads.has(read) || placeOvertaken(key, read)
+          || (append && list.state.groups[key]?.cursor !== cursor);
+        if (stored.length > 0 && !overtaken) {
           const localRows = stored.map(topicRowFromLocalStore).sort(compareTopicRows);
           const currentGroup = list.state.groups[key];
           if (!currentGroup?.sessions) {
-            tell(paintTopicPage(key, { rows: localRows, more: false, total: localRows.length }));
-            return;
-          }
-          if (more) {
+            const replayed = replayOfflineRows(read, key, localRows);
+            if (replayed.length > 0) {
+              tell(paintTopicPage(key, { rows: replayed, more: false, total: replayed.length }));
+              return;
+            }
+          } else if (more) {
             const existingIds = new Set(currentGroup.sessions.map((row) => row.id));
-            const extra = localRows.filter((row) => !existingIds.has(row.id));
+            const extra = replayOfflineRows(
+              read,
+              key,
+              localRows.filter((row) => !existingIds.has(row.id)),
+            );
             if (extra.length > 0) {
               const tracked = list.offlineRowIds.get(key) ?? new Set<string>();
               for (const row of extra) tracked.add(row.id);

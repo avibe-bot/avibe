@@ -2090,7 +2090,7 @@ export function readLocalStoreWarmState(sessionId: string): Promise<LocalStoreWa
     const stored = await settle(tx.objectStore(SESSIONS).get(sessionId) as IDBRequest<StoredSession | undefined>);
     const rangeRecord = await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>);
     if (!stored || !isStoredSessionActive(stored, rangeRecord)) return null;
-    if (!stored.chrome || !rangeRecord || rangeRecord.ranges.length === 0) return null;
+    if (!stored.chrome || !rangeRecord || rangeRecord.ranges.length === 0 || rangeRecord.tailGap) return null;
     const chat = await chatIn(tx, sessionId);
     if (!chat) return null;
     const newest = chat.messages.at(-1);

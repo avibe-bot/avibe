@@ -5,7 +5,6 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { BotsContext, type BotsState } from '../../context/BotsContext';
-import { WorkbenchInboxStoreContext, type WorkbenchInboxTrackedStore } from '../../context/WorkbenchInboxContext';
 import type { Bot } from '../../lib/bots';
 
 const prefetch = vi.hoisted(() => vi.fn());
@@ -21,8 +20,16 @@ import { useChatPrefetch } from './useChatPrefetch';
 // and unread conversations, once that surface is active and its feed read has
 // answered, with the main Bot's conversation pinned and the chat on screen named.
 
-const Probe = ({ rows, ready }: { rows: Array<{ session_id: string; last_activity_at?: string }>; ready: boolean }) => {
-  useChatPrefetch(rows, ready);
+const Probe = ({
+  rows,
+  ready,
+  unreadBySession,
+}: {
+  rows: Array<{ session_id: string; last_activity_at?: string }>;
+  ready: boolean;
+  unreadBySession?: Record<string, number>;
+}) => {
+  useChatPrefetch(rows, ready, unreadBySession);
   return null;
 };
 
@@ -33,18 +40,9 @@ const withProviders = (
   state: Partial<BotsState> | null,
   path: string,
   child: React.ReactNode,
-  unreadBySession?: Record<string, number>,
 ) => {
-  let node: React.ReactNode = <MemoryRouter initialEntries={[path]}>{child}</MemoryRouter>;
-  if (state) node = <BotsContext.Provider value={state as BotsState}>{node}</BotsContext.Provider>;
-  if (unreadBySession) {
-    const store = {
-      getSnapshot: () => ({ unreadBySession }),
-      subscribe: () => () => undefined,
-    } as unknown as WorkbenchInboxTrackedStore;
-    node = <WorkbenchInboxStoreContext.Provider value={store}>{node}</WorkbenchInboxStoreContext.Provider>;
-  }
-  return node;
+  const routed = <MemoryRouter initialEntries={[path]}>{child}</MemoryRouter>;
+  return state ? <BotsContext.Provider value={state as BotsState}>{routed}</BotsContext.Provider> : routed;
 };
 
 const rows = (count: number) =>
@@ -103,14 +101,13 @@ describe('useChatPrefetch', () => {
     });
   });
 
-  it('includes unread conversations from the Inbox store not yet in the loaded page', () => {
+  it('includes unread conversations not yet in the loaded page', () => {
     const feed = rows(2);
     render(
       withProviders(
         null,
         '/inbox',
-        <Probe rows={feed} ready />,
-        { ses_0: 1, ses_unread_deep: 3, ses_read: 0 },
+        <Probe rows={feed} ready unreadBySession={{ ses_0: 1, ses_unread_deep: 3, ses_read: 0 }} />,
       ),
     );
     expect(prefetch).toHaveBeenCalledWith(

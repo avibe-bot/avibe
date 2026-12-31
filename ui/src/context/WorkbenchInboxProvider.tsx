@@ -1047,8 +1047,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     const epochAtStart = offlineFallbackEpochRef.current;
     cursorReadsInFlightRef.current += 1;
     let readAgain = false;
-    const appendOfflinePage = async (preserveServerCursor: string | null): Promise<boolean> => {
-      if (!principalAtStart || refusedByServerRef.current) return false;
+    const appendOfflinePage = async (preserveServerCursor: string | null): Promise<InboxSession[]> => {
+      if (!principalAtStart || refusedByServerRef.current) return [];
       const stored = await listLocalStoreSessions();
       if (
         refusedByServerRef.current
@@ -1056,7 +1056,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         || offlineFallbackEpochRef.current !== epochAtStart
         || !readOwnershipRef.current.isCurrent(read, 'inbox-feed')
       ) {
-        return false;
+        return [];
       }
       const loaded = new Set(inboxSessionsRef.current.map((row) => row.session_id));
       const remaining = stored
@@ -1068,7 +1068,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         if (!preserveServerCursor && cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR) {
           applyNextCursor(null);
         }
-        return false;
+        return [];
       }
       const nextSlice = remaining.slice(0, PAGE_SIZE);
       for (const row of nextSlice) seededIdsRef.current.add(row.session_id);
@@ -1081,11 +1081,16 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       } else {
         applyNextCursor(remaining.length > PAGE_SIZE ? OFFLINE_LOCAL_STORE_CURSOR : null);
       }
-      return true;
+      return nextSlice;
     };
     try {
       if (cursor === OFFLINE_LOCAL_STORE_CURSOR) {
-        await appendOfflinePage(null);
+        const added = await appendOfflinePage(null);
+        pursuit.pages += 1;
+        const shown = pursuit.goal === 'unread'
+          ? added.some((row) => (unreadBySessionRef.current[row.session_id] ?? 0) > 0)
+          : added.length > 0;
+        readAgain = !shown && cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR && pursuit.pages < LOAD_MORE_MAX_PAGES;
         return;
       }
       const asOf = Date.now() - INBOX_READ_CACHE_TTL_MS;

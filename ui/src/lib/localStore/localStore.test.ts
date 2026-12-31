@@ -930,10 +930,21 @@ describe('revision fence in local store', () => {
     expect((await readLocalStoreWarmState('sesproj1'))?.paintable).toBe(true);
     expect(await readLocalStoreWarmState('sesforgotten1')).toBeNull();
 
-    // Stream gap followed by a newer streamed row leaves a tail gap: warm index marks paintable=false.
+    // Stream gap followed by a newer streamed row leaves a tail gap: both warm index
+    // and warm state honor tailGap (even for a details_hidden chat receiving a hidden harness row).
     noteLocalStoreStreamGap();
     await recordLocalStoreStreamRow(row(99, { session_id: 'sesproj1', text: 'after gap' }));
     expect((await readLocalStoreWarmIndex())?.get('sesproj1')?.paintable).toBe(false);
+    expect(await readLocalStoreWarmState('sesproj1')).toBeNull();
+
+    await storeChat('seshidden1', { project_id: null, visibility: 'foreground', last_active_at: at(50) }, [
+      row(50, { session_id: 'seshidden1', text: 'visible reply' }),
+    ], true);
+    expect((await readLocalStoreWarmState('seshidden1'))?.paintable).toBe(true);
+    noteLocalStoreStreamGap();
+    await recordLocalStoreStreamRow(row(55, { session_id: 'seshidden1', author: 'harness', source: 'harness', type: 'harness', text: 'hidden wake after gap' }));
+    expect((await readLocalStoreWarmIndex())?.get('seshidden1')?.paintable).toBe(false);
+    expect(await readLocalStoreWarmState('seshidden1')).toBeNull();
 
     // Reader switch isolates every new read helper immediately.
     setLocalSnapshotPrincipal('remote:bob');
