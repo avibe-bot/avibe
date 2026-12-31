@@ -3242,6 +3242,7 @@
           "dynamic_shell": "The key comes from a command and can't be read.",
           "ambiguous_shell": "The key differs between files.",
           "unreadable": "No permission to read this file.",
+          "silent": "Avibe can't read this project's folder right now.",
           "reference": "The referenced variable has no value.",
           "helper": "The key comes from a script and can't be read.",
           "token": "This login token isn't supported.",
@@ -7339,6 +7340,7 @@
     "forkedEmptyBody": "This topic has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source topic",
+    "unanswered": "This got no answer. See why in the main chat.",
     "seen": "Delivered",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
@@ -8099,6 +8101,7 @@
         "reset": "Reset",
         "resetBadge": "Reset",
         "addSecond": "Add a second one",
+        "addSecondRollbackNote": "Once you add a second passkey, you can no longer go back to 3.2.14: that version cannot open a Vault with two.",
         "statusNone": "Not set up yet",
         "statusEmpty": "Set up · No Protected items",
         "statusProtected_one": "Set up · Protecting {{count}} item",
@@ -9421,6 +9424,7 @@
       "cardRejectedStatus": "Key rejected ({{status}}) · re-enter",
       "cardRejected": "Key rejected · re-enter",
       "cardCheckFailed": "Could not check the key · try again",
+      "cardUnchecked": "Saved. It is checked once you are online.",
       "cardListChanged": "Model list changed · review",
       "cardEditNamed": "Change or remove {{name}}",
       "nothingPassed": "No provider passed the check, so assistants have no model yet.",
@@ -9481,6 +9485,8 @@
       "addDetectedSelectNamed": "Select existing {{name}} configuration",
       "addSignInNamed": "Sign in with {{name}}",
       "addSubscriptionNote": "Authorize with the provider. You do not enter your password in Avibe.",
+      "addSubscriptionWaiting": "What the models need is still downloading. You can sign in here afterwards.",
+      "addSubscriptionWaitingProgress": "What the models need is still downloading ({{downloaded}} of {{total}} MB). You can sign in here afterwards.",
       "addKeyLabelNamed": "{{name}} API Key",
       "addMoreProviders": "More providers",
       "addFooterAddKey": "Add",
@@ -9729,6 +9735,7 @@
       "body": "What you say goes to a third-party AI service to be turned into text, with a little of the current conversation for accuracy.",
       "learnMore": "Learn more",
       "details": "They pass through avibe.bot to Alibaba Cloud Model Studio (Singapore), which transcribes the recording, and a model on the same platform tidies the text. avibe.bot keeps neither. You can change this anytime in Settings › General.",
+      "detailsOrganization": "Recordings and text go through avibe.bot to the speech service your organization has set up. avibe.bot keeps neither; how long that service keeps them is up to your organization and the provider. You can change this anytime in Settings › General.",
       "privacyPolicy": "Privacy policy",
       "allow": "Allow",
       "deny": "Don't allow",
@@ -10149,7 +10156,7 @@
       "domain": "The domain is {{host}}.",
       "cancelOther": "Cancel that one",
       "problem": {
-        "linkRequired": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there; on a server with no browser, run vibe remote rebind in its terminal.",
+        "linkRequired": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there; on a server with no browser, run vibe remote login in its terminal.",
         "organization": "This Avibe belongs to an organization; remote access is not turned on here.",
         "invalidReturn": "Not turned on: the return from avibe.bot did not pass verification, so nothing was bound. Turn it on again.",
         "expired": "The request expired before it was approved. Nothing was bound.",
@@ -10163,11 +10170,20 @@
         "unexplained": "avibe.bot refused this request and gave no reason. Nothing was bound.",
         "otherAccount": "The Avibe this computer used is not under {{email}}. Sign in to avibe.bot with the account that owns it, then try again.",
         "loopbackRequired": "avibe.bot refused: this computer has been bound before, and a computer like that is bound from a browser at its own address. Nothing was bound.",
-        "activeElsewhere": "avibe.bot refused: that Avibe is running on another computer that was active in the last 15 minutes. Nothing was bound. To move it to this computer: quit Avibe on that computer, wait 15 minutes and try again. If that computer is no longer yours to reach: delete that Avibe on avibe.bot and bind again; its access list is lost, and its name is kept for your account for 30 days.",
+        "activeElsewhere": "avibe.bot refused: that Avibe is running on another computer that was active in the last 15 minutes. Nothing was bound. To use its address on this computer: quit Avibe on that computer, wait 15 minutes and try again. If you cannot reach that computer: clear this computer's binding, turn on remote access again here and choose to use an address you already have. The people with access keep it.",
         "bindingChanged": "This computer's binding has just changed. Nothing more was done here.",
         "inProgress": "Another request to bind this computer is already open. Finish or cancel that one first.",
         "unknown": "avibe.bot did not complete this request. Nothing was bound. (code: {{code}})",
         "linkRequiredHere": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there."
+      },
+      "done": {
+        "title": "This computer is bound",
+        "body": "{{host}} is now this computer's address. Once remote access is connected, open it on another device and sign in as {{email}}.",
+        "replaces": "This address was on {{computer}}. That computer can no longer be opened remotely. Its conversations and files stay on it.",
+        "shared": "Everyone else with access to this address can now open this computer and see what is in it.",
+        "organization": "This Avibe belongs to the organization {{organization}}. Its administrators see it in the Console at avibe.bot and can delete it.",
+        "alone": "For now, only you can open this address.",
+        "replacesPerhaps": "This address was on {{computer}}. If that was a different computer, it can no longer be opened remotely. Its conversations and files stay on it."
       }
     },
     "list": {
@@ -10276,7 +10292,8 @@
       "downloadsFrom": "avibe.bot",
       "iphoneSignInPlain": "Open the App and sign in with your Avibe account.",
       "androidSignInPlain": "Sign in with your Avibe account; it appears in this list.",
-      "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances."
+      "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances.",
+      "storageWaiting": "You can open Avibe and chat right away. Alarms, reminders and Health data work once the device link is ready."
     },
     "ownAvibes": {
       "two": "{{first}} and {{second}}",
@@ -10624,7 +10641,7 @@
       "asNewNeedsAttempt": "To bind as a new computer, press Bind again once more in this browser.",
       "asNewAction": "Bind as a new computer",
       "currentDomain": "the current domain",
-      "oldName": "the old name",
+      "oldName": "the old address",
       "confirmTitle": "Bind remote access again?",
       "confirmBody": "This computer registers with avibe.bot again, under the account you sign in with at avibe.bot next. When it is done, the old device key stops working; pages on this computer are not affected. After binding again, devices that are signed in reconnect by themselves. The address usually stays; if it changes, the new address is shown here when it is done, and the old name can be taken back under Change the domain.",
       "copiedData": "If someone may have copied this computer's Avibe data as a whole, delete this Avibe at avibe.bot, bind it again, then take your name back.",
@@ -10644,10 +10661,9 @@
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
       "nameBack": {
-        "title": "Taking the old name back",
-        "kept": "A name that is given up is kept for the account that had it for 30 days; during that time nobody else can claim it.",
-        "until": "The old Avibe gives up its name when it is deleted on avibe.bot. Until then the name stays with it.",
-        "how": "To use {{old}} for this computer: delete the old Avibe on avibe.bot first. Then choose the name when avibe.bot asks you to name this computer's Avibe, or afterwards in Devices, under Change the domain. avibe.bot decides whether the name can be taken; it is not guaranteed."
+        "title": "Taking the old address back",
+        "exists": "If the old Avibe still exists, you can use {{old}} on this computer again: turn on remote access, sign in with the account that owns it, and choose to use an address you already have. The people with access keep it. If the address opens another computer now, that computer can no longer be opened remotely afterwards.",
+        "deleted": "If it was deleted, its name is kept for 30 days for the account that had it, and nobody else can claim it during that time. Choose it when avibe.bot asks for a name. avibe.bot decides whether the name can be taken; it is not guaranteed."
       },
       "toDevices": "Go and turn on remote access",
       "boundTitle": "Bound again",

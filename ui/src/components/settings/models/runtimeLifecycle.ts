@@ -61,6 +61,58 @@ export const runtimeNeedsDownload = (runtime: RuntimeDependency | null | undefin
     || runtime.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
   );
 
+const runtimeIsWithdrawn = (runtime: RuntimeDependency): boolean => {
+  const lifecycle = runtime.engine_lifecycle;
+  if (!lifecycle || typeof lifecycle !== 'object') return false;
+  return lifecycle.reason === 'engine_withdrawn'
+    || lifecycle.blocked === 'engine_withdrawn'
+    || lifecycle.journal_block_reason === 'engine_withdrawn';
+};
+
+/** True when the engine is not installed yet on a supported, enabled, non-withdrawn
+ *  host and is either being fetched, fresh not-yet-failed, or waiting to retry a
+ *  stopped download. Non-download failures (disk full, damaged archive, checksum or
+ *  verification error), withdrawn/unsupported/disabled hosts, and verified crashed
+ *  engines all return false and remain stops. */
+export const runtimePendingFirstInstall = (runtime: RuntimeDependency | null | undefined): boolean => {
+  if (!runtime || runtime.enabled === false || !runtimeCanAttemptInstall(runtime) || runtimeIsWithdrawn(runtime)) {
+    return false;
+  }
+  if (runtime.status.verified) return false;
+  if (runtime.status.health === 'installing' || runtime.status.download_progress != null) {
+    return true;
+  }
+  if (runtime.status.error_reason) {
+    return runtime.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON;
+  }
+  if (runtime.status.health === 'not_installed') {
+    return runtime.status.error_key == null;
+  }
+  return false;
+};
+
+const BYTES_PER_MB = 1_000_000;
+
+export const formatDownloadProgressMb = (
+  progress: RuntimeDependency['status']['download_progress'] | undefined,
+): { downloaded: number; total: number } | null => {
+  if (!progress) return null;
+  const { downloaded_bytes: downloadedBytes, total_bytes: totalBytes } = progress;
+  if (
+    typeof totalBytes !== 'number'
+    || !Number.isFinite(totalBytes)
+    || totalBytes <= 0
+    || typeof downloadedBytes !== 'number'
+    || !Number.isFinite(downloadedBytes)
+    || downloadedBytes < 0
+  ) {
+    return null;
+  }
+  const total = Math.max(1, Math.round(totalBytes / BYTES_PER_MB));
+  const downloaded = Math.min(total, Math.max(0, Math.round(downloadedBytes / BYTES_PER_MB)));
+  return { downloaded, total };
+};
+
 export type InstallAndStartStep = 'install' | 'start' | 'complete';
 
 export const INSTALL_AND_START_STEP = {

@@ -45,6 +45,7 @@ import type { AgentBackend, AgentSupply, RuntimeDependency, RuntimeDownloadProgr
 import { useOnboardingMotion } from '../motion';
 import {
   setupCanAttemptInstall,
+  setupHubPendingInstall,
   setupNavigationReady,
   type SetupScreenHandle,
   type SetupScreenProps,
@@ -78,6 +79,7 @@ import {
   suppliedModelCount,
   toggleSlotSelection,
   unlistedDetected,
+  usableSource,
   type ProviderSlot,
   type SourceCheck,
 } from './providerStage';
@@ -675,7 +677,12 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // engine, and with the configuration enabled, writing to it is fine. That
     // boundary is about installing, not about writing.
     const hubAdmitted = ready && intent.kind === 'running';
+    const enginePendingInstall = ready && !hubAdmitted && setupHubPendingInstall(effectiveRuntimeRead);
     const writeAdmitted = active && hubAdmitted && !gatewayBusy && !verifying;
+    // API keys do not need the engine to save, edit, remove, or list models:
+    // `+` and `Add more` always open while a supported engine is downloading or
+    // waiting to retry an offline download.
+    const apiKeyAdmitted = active && ready && (hubAdmitted || enginePendingInstall) && !verifying;
 
     // The one write on this screen that installs. `apply_native_migration` ensures the
     // runtime dependency before it touches a credential, and it does so unconditionally
@@ -692,9 +699,9 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       && setupCanAttemptInstall(capability, gatewayEnabled, effectiveRuntimeRead);
 
     const openAdd = React.useCallback((more: boolean, vendor: string | null) => {
-      if (!writeAdmitted || sourceRead !== 'read') return;
+      if (!apiKeyAdmitted || sourceRead !== 'read') return;
       setAddDialog({ more, vendor });
-    }, [writeAdmitted, sourceRead]);
+    }, [apiKeyAdmitted, sourceRead]);
 
     // The takeover reads the machine for itself, and can take over a credential an
     // unreadable inventory knows nothing about; an unread source list is no reason to
@@ -732,6 +739,17 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       }
     }, [sourceReads]);
 
+    const dialogOpenRef = React.useRef(false);
+    dialogOpenRef.current = addDialog !== null || importOpen || editing !== null;
+    const activeRef = React.useRef(active);
+    activeRef.current = active;
+    const offlineSuspected = gatewayDownloadStopped
+      || (enginePendingInstall && liveDownloadProgress === null)
+      || (typeof navigator !== 'undefined' && navigator.onLine === false);
+    const offlineSuspectedRef = React.useRef(offlineSuspected);
+    offlineSuspectedRef.current = offlineSuspected;
+    const lateRetryInFlightRef = React.useRef(new Set<string>());
+
     // Saving a key does not ask the provider about it, so a refused key would look
     // exactly like a working one until the next screen came up empty. Listing its
     // models is free and answers that, so every staged key nothing has answered for
@@ -739,10 +757,19 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     //
     // `agreed` is a list change the person confirmed from the card: the listing is
     // sent again with that plan, and a refusal the plan does not cover is asked again.
-    const runCheck = React.useCallback(async (source: Source, agreed: GuardPlan | null = null) => {
+    const runCheck = React.useCallback(async (
+      source: Source,
+      agreed: GuardPlan | null = null,
+      options?: { fromLateRetry?: boolean },
+    ) => {
       const key = sourceCheckKey(source);
-      checkedRef.current.add(key);
-      setChecks((previous) => new Map(previous).set(key, { kind: 'checking' }));
+      if (options?.fromLateRetry) {
+        if (lateRetryInFlightRef.current.has(key)) return;
+        lateRetryInFlightRef.current.add(key);
+      } else {
+        checkedRef.current.add(key);
+        setChecks((previous) => new Map(previous).set(key, { kind: 'checking' }));
+      }
       let result: SourceCheck;
       try {
         const refreshed = await sendAgreed(agreed !== null, agreed, (plan) =>
@@ -750,46 +777,156 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
         result = { kind: 'connected', models: suppliedModelCount(refreshed.source) };
       } catch (error) {
         const plan = unansweredRefusal(error, agreed !== null, agreed);
-        result = plan ? { kind: 'changed', plan } : sourceCheckFailure(apiFailure(error));
+        result = plan
+          ? { kind: 'changed', plan }
+          : sourceCheckFailure(apiFailure(error), {
+            unverifiedApiKey: source.kind === 'api_key' && Boolean(source.verification_pending),
+            offlineSuspected: offlineSuspectedRef.current,
+          });
+      } finally {
+        if (options?.fromLateRetry) {
+          lateRetryInFlightRef.current.delete(key);
+        }
       }
       setChecks((previous) => new Map(previous).set(key, result));
       // The listing rewrote the source's state either way; the stage reads it back.
       await readBack();
+      // If a late automatic check finds a previously unchecked key was rejected, tell
+      // the person at once with the key field open to type it again.
+      if (
+        options?.fromLateRetry
+        && result.kind === 'rejected'
+        && activeRef.current
+        && !dialogOpenRef.current
+      ) {
+        setEditing(source.id);
+      }
     }, [readBack]);
 
-    const checkable = active && hubAdmitted && sourceRead === 'read' && !verifying;
+    const sourceCanCheck = React.useCallback((source: Source): boolean => (
+      source.kind === 'api_key' ? (hubAdmitted || enginePendingInstall) : hubAdmitted
+    ), [hubAdmitted, enginePendingInstall]);
+
+    const checkable = active && sourceRead === 'read' && !verifying;
     React.useEffect(() => {
       if (!checkable) return;
       for (const source of sources) {
-        if (!stagedSource(source) || !sourceNeedsCheck(source)) continue;
+        if (!stagedSource(source) || !sourceNeedsCheck(source) || !sourceCanCheck(source)) continue;
         if (checkedRef.current.has(sourceCheckKey(source))) continue;
         void runCheck(source);
       }
-    }, [checkable, sources, runCheck]);
+    }, [checkable, sources, sourceCanCheck, runCheck]);
 
     /** The check a card shows: its own answer, or 「checking」 for one about to start. */
     const checkFor = (source: Source | undefined): SourceCheck | undefined => {
       if (!source) return undefined;
       const held = checks.get(sourceCheckKey(source));
       if (held) return held;
-      return hubAdmitted && sourceNeedsCheck(source) ? { kind: 'checking' } : undefined;
+      return sourceCanCheck(source) && sourceNeedsCheck(source) ? { kind: 'checking' } : undefined;
     };
-    const checking = hubAdmitted && sources.some((source) =>
+    const checking = sources.some((source) =>
       stagedSource(source) && checkFor(source)?.kind === 'checking');
+    const uncheckedSources = React.useMemo(() => sources.filter((source) => (
+      stagedSource(source)
+      && source.kind === 'api_key'
+      && sourceCanCheck(source)
+      && checks.get(sourceCheckKey(source))?.kind === 'unchecked'
+    )), [sources, checks, sourceCanCheck]);
+    const uncheckedSourcesRef = React.useRef(uncheckedSources);
+    uncheckedSourcesRef.current = uncheckedSources;
+
+    // Automatic late check for keys saved without a net: every 30 s while the page
+    // is active and visible, and at once when the browser reports it is back online.
+    // Never polls while hidden in the background.
+    const hasUnchecked = active && sourceRead === 'read' && !verifying && uncheckedSources.length > 0;
+    React.useEffect(() => {
+      if (!hasUnchecked) return undefined;
+      const CHECK_INTERVAL_MS = 30_000;
+      let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+      let pendingVisibleCheck = false;
+      const isHidden = (): boolean =>
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const clearTimer = () => {
+        if (timer !== undefined) {
+          globalThis.clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      const triggerCheck = () => {
+        if (isHidden()) {
+          pendingVisibleCheck = true;
+          return;
+        }
+        pendingVisibleCheck = false;
+        for (const source of uncheckedSourcesRef.current) {
+          void runCheck(source, null, { fromLateRetry: true });
+        }
+      };
+      const schedule = () => {
+        clearTimer();
+        if (isHidden()) return;
+        timer = globalThis.setTimeout(() => {
+          timer = undefined;
+          triggerCheck();
+          schedule();
+        }, CHECK_INTERVAL_MS);
+      };
+      const onOnline = () => {
+        clearTimer();
+        triggerCheck();
+        schedule();
+      };
+      const onVisibilityChange = () => {
+        if (isHidden()) {
+          clearTimer();
+        } else if (pendingVisibleCheck) {
+          triggerCheck();
+          schedule();
+        } else {
+          schedule();
+        }
+      };
+      if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
+      schedule();
+      return () => {
+        clearTimer();
+        if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
+      };
+    }, [hasUnchecked, runCheck]);
+
+    const hasCheckedSource = sourceRead === 'read' && sources.some((source) => {
+      if (!stagedSource(source) || !usableSource(source)) return false;
+      const check = checkFor(source);
+      if (check?.kind === 'connected') return check.models > 0;
+      if (check?.kind === 'changed') return suppliedModelCount(source) > 0;
+      if (check?.kind === 'checking' || check?.kind === 'unchecked' || check?.kind === 'rejected' || check?.kind === 'failed') {
+        return false;
+      }
+      return !sourceNeedsCheck(source);
+    });
+    const hasUncheckedOnly = hasSource
+      && !hasCheckedSource
+      && sources.some((source) => stagedSource(source) && checkFor(source)?.kind === 'unchecked');
+
     const editingSource = editing === null ? null : sources.find((source) => source.id === editing) ?? null;
     const openEdit = React.useCallback((id: string) => {
-      if (!writeAdmitted || sourceRead !== 'read') return;
+      const target = sources.find((source) => source.id === id);
+      const allowed = target?.kind === 'api_key' ? apiKeyAdmitted : writeAdmitted;
+      if (!allowed || sourceRead !== 'read') return;
       setEditing(id);
-    }, [writeAdmitted, sourceRead]);
+    }, [apiKeyAdmitted, writeAdmitted, sourceRead, sources]);
 
     const action = providerAction({
       pendingCount: pending.length,
       importFailed,
       supply: sourceRead === 'read'
-        ? { kind: 'read', hasSource }
+        ? { kind: 'read', hasSource, hasCheckedSource, hasUncheckedOnly }
         : { kind: sourceRead },
       gatewayBusy,
       gatewayDownloading: gatewayPhase === 'installing',
+      enginePendingInstall,
       // The same admission the dialogs are opened and submitted against, so the footer
       // cannot reach a write the rest of the screen refuses. `gatewayBusy` and
       // `verifying` are answered earlier in that ordering and stay separate facts.
@@ -896,10 +1033,24 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // Said beside Continue rather than discovered on the next screen: every key on the
     // stage has been asked, and none of them can supply a model.
     // A picture the screen could not read keeps its own error and Retry instead.
-    const warnNothingPassed = summary.kind !== 'error' && sourceRead === 'read' && hubAdmitted
+    const warnNothingPassed = summary.kind !== 'error' && sourceRead === 'read' && (hubAdmitted || enginePendingInstall)
       && nothingPassed(sources, checks);
     const summaryTone = summary.kind === 'error' || warnNothingPassed ? 'error' : null;
-    const offerLater = onLater !== undefined && !hasSource;
+    // 「稍后再配」 stays open whenever the person cannot yet continue (no provider,
+    // downloading/stopped engine, or an unchecked offline key), without blinking in
+    // during an ordinary sub-second online key check.
+    const offerLater = onLater !== undefined
+      && !(action.kind === 'continue' && !action.blocked)
+      && !(action.kind === 'checking' && hasSource && !hasUncheckedOnly && hubAdmitted);
+    const dialogEngineWaiting: 'downloading' | 'stopped' | 'starting' | null = writeAdmitted
+      ? null
+      : gatewayPhase === 'installing'
+        ? 'downloading'
+        : gatewayPhase === 'starting'
+          ? 'starting'
+          : gatewayDownloadStopped
+            ? 'stopped'
+            : null;
     const summaryText = warnNothingPassed
       ? t('onboarding.providers.nothingPassed')
       : summary.kind === 'pending'
@@ -997,9 +1148,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
                       {t('common.retry')}
                     </Button>
                   )}
-                  {/* The way out for someone with nothing to add yet: quiet, in the
-                      sentence above the action rather than a second control beside it,
-                      the way the assistants step offers its rescan. */}
+                  {/* Quiet way out whenever the person cannot yet continue (no provider,
+                      engine still downloading/stopped, or an offline unchecked key). */}
                   {offerLater && (
                     <Button type="button" variant="link" size="xs" className="setup-summary-later h-auto p-0"
                       disabled={!active || laterPending} onClick={onLater}>
@@ -1025,6 +1175,9 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             // instead would take down a flow that is mid-authorization and lose the
             // report of what it landed, which is worse than the press it prevents.
             writable={writeAdmitted}
+            apiKeyWritable={apiKeyAdmitted}
+            engineWaiting={dialogEngineWaiting}
+            downloadProgress={liveDownloadProgress}
             isSelected={(slot) => slotSelected(slot, selection.selectedBackends)}
             onToggleDetected={toggleSlot}
             onReviewDetected={() => { setAddDialog(null); openImport(); }}
@@ -1038,7 +1191,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             source={editingSource}
             label={slots.find((slot) => slot.source?.id === editingSource.id)?.label ?? editingSource.display_name}
             check={checkFor(editingSource)}
-            writable={writeAdmitted}
+            writable={editingSource.kind === 'api_key' ? apiKeyAdmitted : writeAdmitted}
+            offlineSuspected={offlineSuspected}
             onReplaced={async (replaced, check) => {
               // The replacement listed the provider's models before it committed, so
               // the card can say what that found without asking a second time.
@@ -1050,7 +1204,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             onChanged={() => landSource(null, false)}
             onRecheck={(agreed) => {
               // A check is a write: it rewrites the source's state.
-              if (!writeAdmitted) return;
+              const allowed = editingSource.kind === 'api_key' ? apiKeyAdmitted : writeAdmitted;
+              if (!allowed) return;
               checkedRef.current.delete(sourceCheckKey(editingSource));
               void runCheck(editingSource, agreed);
             }}

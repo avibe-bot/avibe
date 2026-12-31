@@ -82,6 +82,20 @@ def cmd_runs_list(args):
         return 1
 
 
+def _run_of_address(store, printed: str) -> str:
+    """The Run of a message by what ``vibe send`` printed for it, ``main/57``; as it is where none belongs to it."""
+    from core.send_address import AddressError, parse_address, sender_address
+
+    try:
+        address = parse_address(printed)
+    except AddressError:
+        return printed
+    with (getattr(store, "sqlite_backend", None) or store).engine.connect() as conn:
+        row = conn.exec_driver_sql("SELECT run_id, receiver_session_id FROM agent_messages WHERE number=?", (address.answers,)).first()
+        known = row and row.run_id and address.name in (row.receiver_session_id, sender_address(conn, row.receiver_session_id))
+    return row.run_id if known else printed
+
+
 def cmd_runs_show(args):
     from vibe import cli
     try:
@@ -94,7 +108,7 @@ def cmd_runs_show(args):
         cli._print_task_error(exc, help_command="vibe runs show --help")
         return 1
     store = cli._task_request_store(read_only=True)
-    run = store.get_run(run_id)
+    run = store.get_run(_run_of_address(store, run_id) if "/" in run_id else run_id)
     if run is None:
         cli._print_task_error(cli.TaskCliError(f"run '{run_id}' not found", code="run_not_found", details={"run_id": run_id}))
         return 1

@@ -103,6 +103,7 @@ async def _until(ready):
     pytest.fail("it never came")
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_messages_sent_while_the_own_sign_in_cools_wait_in_order_and_start_by_themselves(cooling_chat, monkeypatch):
     """MH-OWN-SIGN-IN-COOLING-001."""
     chat, state = cooling_chat, {}
@@ -134,6 +135,7 @@ def test_messages_sent_while_the_own_sign_in_cools_wait_in_order_and_start_by_th
     assert page(owner, SESSION, "bootstrap")["turn_state"]["model_recovery"] == drawn
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_after_three_rounds_it_is_told_once_and_the_chat_is_free(cooling_chat, monkeypatch):
     chat, rounds = cooling_chat, []
     monkeypatch.setattr(internal_client, "dispatch_async", AsyncMock(return_value={"status_code": 202, "body": {"ok": True}}))

@@ -10,8 +10,8 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable
-from concurrent.futures import Future, wait
+from collections.abc import Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,6 +51,7 @@ class FolderTimeout(TimeoutError):
 
 
 _T = TypeVar("_T")
+_K = TypeVar("_K")
 _Listener = Callable[[str, FolderSilence | None], None]
 _listener: _Listener | None = None
 _silent: dict[str, FolderSilence] = {}
@@ -482,6 +483,16 @@ async def read_folder(root: str | Path | None, operation: Callable[[], _T], *, t
             access.detach(abandon, timeout=False)
         raise
     return access.result.result()
+
+
+def side_by_side(look: Callable[[_K], _T], roots: Iterable[_K]) -> list[_T]:
+    """Bounded looks at many folders, eight at a time. Four that hang below one parent spare the others there the
+    wait (``_silent_area``). For synchronous callers."""
+    roots = list(roots)
+    if not roots:
+        return []
+    with ThreadPoolExecutor(min(8, len(roots)), thread_name_prefix="folder-look") as pool:
+        return list(pool.map(look, roots))
 
 
 def read_folder_sync(root: str | Path, operation: Callable[[], _T], *, timeout: float = 3.0,

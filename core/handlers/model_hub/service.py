@@ -63,6 +63,7 @@ from core.agent_auth_service import BackendLoginInProgressError
 from core.agent_core.ai.openai_chat import tool_reasoning_history
 from core.agent_core.ai.registry import sent_effort
 from core.agent_core.messages import HostedCost
+from core.folder_health import read_folder_sync, side_by_side
 from core.model_hub_engine_manifest import EngineManifestError, release_revision
 from core.os_errors import format_os_errno, local_error_detail
 from core.services.settings import default_config
@@ -2860,7 +2861,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             confirmed_remove_hops=confirmed_remove_hops,
             confirmed_interruptions=confirmed_interruptions,
         )
+        seeded_vibey = (
+            discovered is not None
+            and updated.vibey_supply_pending
+            and self._seed_vibey(updated)
+        )
         await self._commit_synced(previous, updated)
+        if seeded_vibey:
+            await self._announce_vibey_seed()
         if discovered is not None:
             await run_owned_in_thread(record_listing, source, discovered)
             await run_owned_in_thread(record_context, source, discovered)
@@ -5356,6 +5364,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             await self._refresh_native_source(asked)
             source = self._source_payload(self._source(self.store.load(), source_id))
             return {"source": source, "removed_hops": [], "interrupted": []}
+        if self.store.load().vibey_supply_pending:
+            await asyncio.to_thread(self._ensure_models_dev_copy)
         async with self._mutation_lock:
             previous = self.store.load()
             config = self._clone_config(previous)
@@ -5376,6 +5386,19 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             except ModelHubError as exc:
                 if (exc.code != "discovery_failed" or source.state.detail_key == _REVOKED_DETAIL
                         or await self._confirmed_subscription_expiry(source)):
+                    raise
+                # A transport failure while checking a never-verified API key (for example
+                # while the machine is offline) is not a verdict against the key: leave it
+                # standby/unverified so a later check can run once online. Keys that were
+                # already verified, or checks that got an upstream HTTP status, keep
+                # existing behaviour.
+                if (
+                    source.kind == "api_key"
+                    and source.verification_pending is not None
+                    and source.state.status == "standby"
+                    and exc.detail != "modelHub.errors.authentication_failed"
+                    and not (isinstance(exc.data, Mapping) and exc.data.get("upstream_status") is not None)
+                ):
                     raise
                 source.state = ModelHubSourceStateConfig(
                     status="error",
@@ -6368,7 +6391,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self.store.native_auth_snapshot((backend,))
                 if isinstance(self.store, V2ModelHubConfigStore) else None
             ),
-            project_roots=self.migration_project_roots(),
+            project_roots=await asyncio.to_thread(self.migration_project_roots),
             clean_native_stores=completed.get("clean_native_stores"),
             retained_native_ids=completed.get("retained_native_ids"),
         )
@@ -6487,22 +6510,37 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """
 
         agent = config.agents["vibey"]
-        if not any(self._eligible_for_agent(source, "vibey") for source in config.sources):
+        if agent.models or agent.removed_model_ids:
+            # The user has already configured (or intentionally emptied) Vibey's
+            # catalog: never overwrite their choice on a later discovery.
+            config.vibey_supply_pending = False
+            return False
+        placeable = [
+            source
+            for source in config.sources
+            if self._eligible_for_agent(source, "vibey")
+            and (source.kind != "subscription" or self._subscription_serves_backend(agent, source, "vibey"))
+        ]
+        if not placeable:
+            return False
+        # A starting model is one a placed Source's own inventory lists; a
+        # route, passthrough included, is no evidence. If eligible Source(s)
+        # exist (for example an API key saved while offline) without any
+        # discovered models yet, keep `vibey_supply_pending` set so the first
+        # discovery that returns models seeds Vibey once.
+        listed = {
+            model.id
+            for source in placeable
+            for model in source.models
+            if not model.retired
+        }
+        if not listed:
             return False
         # Startup prefetches outside the mutation lock. A seed that still has
         # no copy uses the existing catalog backfill when one arrives.
         config.vibey_supply_pending = False
         for source in config.sources:
             self._apply_source_placement(config, source, ("vibey",))
-        # A starting model is one a placed Source's own inventory lists; a
-        # route, passthrough included, is no evidence.
-        listed = {
-            model.id
-            for source in config.sources
-            if source.id in agent.sources.order
-            for model in source.models
-            if not model.retired
-        }
         selections = self.builtin_agent_models_override() if self.builtin_agent_models_override else ()
         model_ids: list[str] = []
         for backend, selected in selections:
@@ -6631,22 +6669,36 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         async with self._mutation_lock:
             previous = self.store.load()
             vibey = previous.agents["vibey"]
-            if previous.vibey_supply_pending or vibey.models or vibey.removed_model_ids:
+            if vibey.models or vibey.removed_model_ids:
                 return []
-            starting = self._vibey_starting_model(previous)
-            if starting is None:
-                return []
-            config = self._clone_config(previous)
-            config.agents["vibey"].models = [starting]
-            try:
-                # As for the seed, an engine that is not up must not undo the start: the
-                # config is saved first, and the Agent still has to hear about it.
-                await self._commit_synced(previous, config, rollback_on_sync_failure=False)
-            except ModelHubError:
-                if not self.store.load().agents["vibey"].models:
-                    raise
+            if previous.vibey_supply_pending:
+                config = self._clone_config(previous)
+                if not self._seed_vibey(config):
+                    return []
+                try:
+                    # An engine that is not up must not undo the seed: the config is
+                    # saved first, and the engine takes it on its next demand.
+                    await self._commit_synced(previous, config, rollback_on_sync_failure=False)
+                except ModelHubError:
+                    if self.store.load().vibey_supply_pending:
+                        raise
+                seeded_ids = [model.id for model in config.agents["vibey"].models]
+            else:
+                starting = self._vibey_starting_model(previous)
+                if starting is None:
+                    return []
+                config = self._clone_config(previous)
+                config.agents["vibey"].models = [starting]
+                try:
+                    # As for the seed, an engine that is not up must not undo the start: the
+                    # config is saved first, and the Agent still has to hear about it.
+                    await self._commit_synced(previous, config, rollback_on_sync_failure=False)
+                except ModelHubError:
+                    if not self.store.load().agents["vibey"].models:
+                        raise
+                seeded_ids = [starting.id]
         await self._announce_vibey_seed()
-        return [starting.id]
+        return seeded_ids
 
     def _ensure_models_dev_copy(self) -> None:
         """Fetch models.dev in the foreground, bounded, when no copy is cached.
@@ -7593,6 +7645,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if model.id not in ordered_ids and model.id in merged_by_id:
                         ordered_ids.append(model.id)
             agent.models = [merged_by_id[model_id] for model_id in ordered_ids]
+            if agent.backend == "vibey" and config.vibey_supply_pending and (
+                agent.models or agent.removed_model_ids
+            ):
+                config.vibey_supply_pending = False
+                for source in config.sources:
+                    self._apply_source_placement(config, source, ("vibey",))
             for model_id in caller_added_model_ids:
                 if model_id in agent.removed_model_ids:
                     agent.removed_model_ids = [
@@ -10767,6 +10825,15 @@ def _recovery_cause(reason: str | None) -> dict[str, str] | None:
     return {"cause": reason} if reason else None
 
 
+def _project_root(folder: str) -> Path:
+    """Where a project really lies. One that does not answer keeps the name it has, and its files count as unreadable."""
+    root = Path(folder).expanduser().absolute()
+    try:
+        return read_folder_sync(root, root.resolve)
+    except OSError:
+        return root
+
+
 def create_default_service(
     *,
     adapter: Optional[EngineAdapter] = None,
@@ -10805,14 +10872,14 @@ def create_default_service(
     def migration_project_roots() -> tuple[Path, ...]:
         # This owner-only operation covers registered local projects and the
         # default workdir, never an unbounded home/filesystem walk.
-        roots: set[Path] = set()
+        folders: set[str] = set()
         try:
             config = V2Config.load()
         except FileNotFoundError:
             pass
         else:
             if config.runtime.default_cwd:
-                roots.add(Path(config.runtime.default_cwd).expanduser().resolve())
+                folders.add(config.runtime.default_cwd)
         if paths.get_sqlite_state_path().exists():
             from storage.db import get_cached_sqlite_engine
             from storage.projects_service import list_projects
@@ -10823,11 +10890,8 @@ def create_default_service(
                     connection, include_archived=True,
                     authorization_context=instance_owner_context(),
                 )
-            roots.update(
-                Path(project["folder_path"]).expanduser().resolve()
-                for project in projects if project.get("folder_path")
-            )
-        return tuple(sorted(roots))
+            folders.update(project["folder_path"] for project in projects if project.get("folder_path"))
+        return tuple(sorted(set(side_by_side(_project_root, folders))))
 
     return ModelHubService(
         store=V2ModelHubConfigStore(),

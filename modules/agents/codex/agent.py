@@ -342,6 +342,7 @@ class CodexAgent(BaseAgent):
         # Keep its exact thread/session addressing briefly so a lost RPC response
         # can still be reconciled after the live turn registry is cleaned up.
         self._steer_reconciliation_targets: dict[str, _CodexSteerReconciliationTarget] = {}
+        self._steered_inputs: dict[str, tuple[str, ...]] = {}
         # base_session_id → (thread_id, developer_instructions)
         self._thread_developer_instructions: Dict[str, tuple[str, str]] = {}
         # base_session_id → (thread_id, collaboration | fallback |
@@ -955,6 +956,13 @@ class CodexAgent(BaseAgent):
             return None
         return self._turn_registry.get_active_turn(active_request.base_session_id)
 
+    def _note_steered_inputs(self, request: SteerRequest) -> None:
+        """What to say is read when Codex begins its userMessage item. Of those it never took in the last ones are kept."""
+        steered = self.__dict__.setdefault("_steered_inputs", {})
+        steered[request.attempt_id] = request.input_ids
+        while len(steered) > 200:
+            steered.pop(next(iter(steered)))
+
     def _prune_steer_reconciliation_targets(self) -> None:
         targets = getattr(self, "_steer_reconciliation_targets", None)
         if not targets:
@@ -1114,6 +1122,7 @@ class CodexAgent(BaseAgent):
             # lets recovery prove whether an acknowledgement-ambiguous write
             # landed without matching by text or replaying the input.
             steer_params["clientUserMessageId"] = request.attempt_id
+            self._note_steered_inputs(request)
 
         try:
             response = await transport.send_request(

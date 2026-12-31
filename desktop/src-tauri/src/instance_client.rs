@@ -5,7 +5,7 @@ use avibe_runtime_host::{
     instance_client::{
         account::{Passkeys, SystemBrowser},
         coordinator::{
-            claims::{ClaimAction, ClaimCaller, ClaimDocument, ClaimRequest},
+            claims::{ClaimAction, ClaimCaller, ClaimDocument, ClaimRequest, DeliveredClaim},
             AccountRecoveryRequest, ClientView, Coordinator, ShowAccountSource, ShowDelivery, ShowDeparture,
             ShowEffect, ShowReceipt,
         },
@@ -1584,6 +1584,7 @@ pub(crate) async fn desktop_claim_review(
     }
     let cancel = request.action.cancels();
     let opens_document = request.action.opens_document();
+    let elsewhere = matches!(&request.action, ClaimAction::OpenElsewhere { .. });
     let locale = receipt
         .destination
         .query_pairs()
@@ -1596,15 +1597,17 @@ pub(crate) async fn desktop_claim_review(
         let _windows = if cancel {
             None
         } else {
-            Some(client.view.windows.try_lock().map_err(|_| deny())?)
+            Some(client.view.windows.try_lock().map_err(|_| {
+                if elsewhere {
+                    ClientError::new("claim_in_progress")
+                } else {
+                    deny()
+                }
+            })?)
         };
         let mut views = client.view.views.lock().expect("views");
         let presentation = client.view.presentation.lock().expect("presentation");
-        if shell.exit_cleanup_started.load(std::sync::atomic::Ordering::SeqCst)
-            || !presentation.account
-            || presentation.staging
-            || presentation.pending_commit.is_some()
-        {
+        if shell.exit_cleanup_started.load(std::sync::atomic::Ordering::SeqCst) || !presentation.account {
             return Err(deny());
         }
         let role = views
@@ -1612,6 +1615,13 @@ pub(crate) async fn desktop_claim_review(
             .as_mut()
             .filter(|a| a.private_receipt(window.label(), &client.view.bundle, observe).as_ref() == Some(&receipt))
             .ok_or_else(deny)?;
+        if presentation.staging || presentation.pending_commit.is_some() {
+            return Err(if elsewhere {
+                ClientError::new("claim_in_progress")
+            } else {
+                deny()
+            });
+        }
         if open && !role.sheet_open.take(generation, receipt.visibility) {
             return Err(deny());
         }
@@ -1626,7 +1636,9 @@ pub(crate) async fn desktop_claim_review(
                     .map_err(|_| deny())?,
             );
         }
-        role.claim.as_ref().ok_or_else(deny)?.caller().map_err(|_| deny())?
+        let doc = role.claim.as_ref().ok_or_else(deny)?;
+        doc.caller()
+            .map_err(|_| if elsewhere { ClientError::new("expired") } else { deny() })?
     };
     // The short opening lease exists already, even before observation dispatch.
     // Monitor the original physical window during I/O, not just after it returns.
@@ -1637,14 +1649,25 @@ pub(crate) async fn desktop_claim_review(
         .coordinator
         .claim_review(&shell.host, &caller, &locale, request)
         .await;
-    let reply = reply.map_err(|_| {
-        if opens_document {
-            caller.retire(); // this invocation owns its fresh opening lease
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) => {
+            if opens_document {
+                caller.retire(); // this invocation owns its fresh opening lease
+            }
+            if elsewhere
+                && matches!(
+                    error.code.as_str(),
+                    "claim_in_progress" | "expired" | "stale_generation" | "decision_changed"
+                )
+            {
+                return Err(error);
+            }
+            // An unadmitted action owns no result or ongoing operation. In particular,
+            // presentation contention cannot let it revoke another action's receipt.
+            return Err(deny());
         }
-        // An unadmitted action owns no result or ongoing operation. In particular,
-        // presentation contention cannot let it revoke another action's receipt.
-        deny()
-    })?;
+    };
     // This read cannot carry a reply through a replacement or into a hidden window.
     if !visible()
         || window.url().ok().as_ref() != Some(&receipt.destination)
@@ -1654,44 +1677,124 @@ pub(crate) async fn desktop_claim_review(
         caller.retire();
         return Err(deny());
     }
-    let _windows = if cancel {
-        None
-    } else {
-        Some(client.view.windows.try_lock().map_err(|_| {
-            caller.retire();
-            deny()
-        })?)
-    };
-    let mut views = client.view.views.lock().expect("views");
-    let state = client.view.presentation.lock().expect("presentation");
-    if !(state.account
-        && !state.staging
-        && state.pending_commit.is_none()
-        && views
-            .account
-            .as_ref()
-            .and_then(|a| a.private_receipt(window.label(), &client.view.bundle, observe))
-            .as_ref()
-            == Some(&receipt))
-    {
-        caller.retire();
-        return Err(deny());
-    }
+    let (_windows, mut views, state) = admit_claim_delivery(
+        ClaimDeliveryLocks {
+            windows: &client.view.windows,
+            views: &client.view.views,
+            presentation: &client.view.presentation,
+            bundle: &client.view.bundle,
+        },
+        &caller,
+        window.label(),
+        &receipt,
+        ClaimDeliveryAction {
+            observe,
+            cancel,
+            elsewhere,
+        },
+    )?;
     // Only an admitted, qualified private reply can carry account-specific
     // errors or retry information. Admission failures carry no such facts.
-    let delivered = reply.deliver().inspect_err(|error| {
+    let delivered = reply.deliver_action().inspect_err(|error| {
         if error.code == avibe_runtime_host::instance_client::machine::TOO_OLD {
             // Published after this command lets go of the presentation locks.
             let coordinator = client.coordinator.clone();
             tauri::async_runtime::spawn(async move { coordinator.note_runtime_too_old() });
         }
     })?;
-    if observe && account_view(&receipt.destination, &client.view.bundle) == Some("claim") {
-        let role = views.account.as_mut().ok_or_else(deny)?;
-        role.sheet_open
-            .observed(generation, receipt.visibility, delivered.as_ref());
-    }
+    let delivered = match delivered {
+        DeliveredClaim::Json(value) => {
+            if observe && account_view(&receipt.destination, &client.view.bundle) == Some("claim") {
+                let role = views.account.as_mut().ok_or_else(deny)?;
+                role.sheet_open.observed(generation, receipt.visibility, value.as_ref());
+            }
+            value
+        }
+        DeliveredClaim::OpenElsewhere(origin) => {
+            drop(state);
+            drop(views);
+            drop(_windows);
+            let url = elsewhere_settings_url(&origin);
+            tauri_plugin_opener::open_url(url.as_str(), None::<&str>)
+                .map_err(|_| ClientError::new("browser_unavailable"))?;
+            None
+        }
+    };
     Ok(delivered)
+}
+
+struct ClaimDeliveryLocks<'a> {
+    windows: &'a tokio::sync::Mutex<()>,
+    views: &'a Mutex<Views>,
+    presentation: &'a Mutex<Presentation>,
+    bundle: &'a Url,
+}
+
+#[derive(Clone, Copy)]
+struct ClaimDeliveryAction {
+    observe: bool,
+    cancel: bool,
+    elsewhere: bool,
+}
+
+type ClaimDeliveryGuards<'a> = (
+    Option<tokio::sync::MutexGuard<'a, ()>>,
+    std::sync::MutexGuard<'a, Views>,
+    std::sync::MutexGuard<'a, Presentation>,
+);
+
+/// Re-acquires the presentation locks for delivering a `desktop_claim_review` reply.
+/// `OpenElsewhere` never borrowed the active claim at admission, so transient presentation
+/// contention (`windows.try_lock`, `staging`, `pending_commit`) must not retire another
+/// action's claim; only an actually departed document retires `caller`.
+fn admit_claim_delivery<'a>(
+    locks: ClaimDeliveryLocks<'a>,
+    caller: &ClaimCaller,
+    label: &str,
+    receipt: &ClaimReceipt,
+    action: ClaimDeliveryAction,
+) -> Result<ClaimDeliveryGuards<'a>, ClientError> {
+    let deny = || ClientError::new("untrusted_desktop_caller");
+    let windows = if action.cancel {
+        None
+    } else {
+        Some(locks.windows.try_lock().map_err(|_| {
+            if action.elsewhere {
+                ClientError::new("claim_in_progress")
+            } else {
+                caller.retire();
+                deny()
+            }
+        })?)
+    };
+    let views = locks.views.lock().expect("views");
+    let state = locks.presentation.lock().expect("presentation");
+    let document_live = state.account
+        && views
+            .account
+            .as_ref()
+            .and_then(|a| a.private_receipt(label, locks.bundle, action.observe))
+            .as_ref()
+            == Some(receipt);
+    if !document_live {
+        caller.retire();
+        return Err(deny());
+    }
+    if state.staging || state.pending_commit.is_some() {
+        if action.elsewhere {
+            return Err(ClientError::new("claim_in_progress"));
+        }
+        caller.retire();
+        return Err(deny());
+    }
+    Ok((windows, views, state))
+}
+
+fn elsewhere_settings_url(origin: &LoopbackOrigin) -> Url {
+    origin
+        .navigation_url()
+        .join("/settings/remote-access")
+        .expect("fixed settings path on validated origin")
 }
 // Native close/replacement/reload revoke synchronously. OS-level Hide/Minimize need
 // not generate a Tauri visibility event on either desktop. While this one attempt
@@ -5942,5 +6045,204 @@ mod tests {
         assert!(cleared_lock.is_ok());
         assert!(views.lock().unwrap().retired.is_empty());
         assert!(!locked_path.exists());
+    }
+
+    #[test]
+    fn elsewhere_delivery_contention_never_retires_caller_while_departed_document_does() {
+        use avibe_runtime_host::instance_client::{
+            account::Passkeys,
+            coordinator::ClientView,
+            storage::{ConnectionStore, Credentials},
+            transport::{NativeRendezvous, Request, Response, Transport},
+        };
+
+        struct Dummy;
+        impl Credentials for Dummy {
+            fn read(&self, _: &str) -> Result<Option<Vec<u8>>, ClientError> {
+                Ok(None)
+            }
+            fn write(&self, _: &str, _: &[u8]) -> Result<(), ClientError> {
+                Ok(())
+            }
+            fn erase(&self, _: &str) -> Result<(), ClientError> {
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Passkeys for Dummy {
+            async fn assert(&self, _: serde_json::Value, _: Epoch) -> Result<serde_json::Value, ClientError> {
+                Err(ClientError::new("passkey_unavailable"))
+            }
+        }
+        #[async_trait]
+        impl Transport for Dummy {
+            async fn send(&self, _: Request) -> Result<Response, ClientError> {
+                Err(ClientError::new("network_unavailable"))
+            }
+        }
+        #[async_trait]
+        impl ClientView for Dummy {
+            fn changed(&self, _: &ClientState) {}
+            fn invalidate(&self, _: u64) {}
+            async fn commit(
+                &self,
+                _: Epoch,
+                _: ClientTarget,
+                _: Vec<cookie::Cookie<'static>>,
+                _: NativeRendezvous,
+            ) -> Result<(), ClientError> {
+                Ok(())
+            }
+            async fn restore(&self, _: Epoch, _: ClientTarget, _: RestoreDestination) -> Result<(), ClientError> {
+                Ok(())
+            }
+            async fn signed_out(&self, _: Epoch, _: ClientTarget, _: bool) -> Result<(), ClientError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::new(dir.path().join("state.json"));
+        let record = store.load("fixture").unwrap();
+        let state = ClientState::new("fixture".into(), "0.1.0".into(), serde_json::json!({}));
+        let coordinator = Coordinator::new(
+            state,
+            record,
+            store,
+            Arc::new(Dummy),
+            Arc::new(Dummy),
+            Arc::new(Dummy),
+            Arc::new(Dummy),
+        );
+        let generation = coordinator.state().generation;
+        let bundle = Url::parse("tauri://localhost/").unwrap();
+        let url = account_url(&bundle, "claim", Some("en")).unwrap();
+        let make_role = || AccountDocument {
+            show_entry: None,
+            show_departure: None,
+            claim: None,
+            claim_visibility: 1,
+            sheet_open: SheetOpen::default(),
+            label: "main-account-1".into(),
+            window: 2,
+            destination: url.clone(),
+            document: 1,
+            admitted: true,
+            loaded: true,
+            shown: true,
+            token: Some("fixture-document".into()),
+            returning: Some(("main-runtime-1".into(), 4)),
+            owner: 2,
+        };
+        let role = make_role();
+        let receipt = role.claim_receipt("main-account-1", &bundle).unwrap();
+        let windows = tokio::sync::Mutex::new(());
+        let views = Mutex::new(Views {
+            next: 1,
+            runtime: None,
+            account: Some(role),
+            candidate: None,
+            retired: vec![],
+            terminal: None,
+        });
+        let presentation = Mutex::new(Presentation {
+            state: coordinator.state(),
+            account: true,
+            remote: None,
+            staging: false,
+            pending_commit: None,
+            locale: Some("en".into()),
+        });
+
+        let locks = || ClaimDeliveryLocks {
+            windows: &windows,
+            views: &views,
+            presentation: &presentation,
+            bundle: &bundle,
+        };
+        let elsewhere_action = ClaimDeliveryAction {
+            observe: false,
+            cancel: false,
+            elsewhere: true,
+        };
+        let ordinary_action = ClaimDeliveryAction {
+            observe: false,
+            cancel: false,
+            elsewhere: false,
+        };
+
+        let doc = coordinator.claim_document(generation).unwrap();
+        let caller = doc.caller().unwrap();
+
+        // 1. windows.try_lock() contention for OpenElsewhere returns claim_in_progress WITHOUT retiring caller.
+        let held = windows.try_lock().unwrap();
+        let err = admit_claim_delivery(locks(), &caller, "main-account-1", &receipt, elsewhere_action)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "claim_in_progress");
+        assert!(
+            caller.check().is_ok(),
+            "OpenElsewhere contention must not retire caller"
+        );
+        // For non-elsewhere actions, windows.try_lock() contention keeps retiring caller as before.
+        let err = admit_claim_delivery(locks(), &caller, "main-account-1", &receipt, ordinary_action)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "untrusted_desktop_caller");
+        assert!(caller.check().is_err());
+        drop(held);
+        drop(doc);
+
+        // 2. Transient staging / pending_commit while document is still live: OpenElsewhere returns
+        //    claim_in_progress WITHOUT retiring caller; non-elsewhere still retires caller.
+        let doc = coordinator.claim_document(generation).unwrap();
+        let caller = doc.caller().unwrap();
+        presentation.lock().unwrap().staging = true;
+        let err = admit_claim_delivery(locks(), &caller, "main-account-1", &receipt, elsewhere_action)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "claim_in_progress");
+        assert!(caller.check().is_ok(), "staging contention must not retire caller");
+        presentation.lock().unwrap().staging = false;
+        presentation.lock().unwrap().pending_commit = Some(9);
+        let err = admit_claim_delivery(locks(), &caller, "main-account-1", &receipt, elsewhere_action)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "claim_in_progress");
+        assert!(
+            caller.check().is_ok(),
+            "pending_commit contention must not retire caller"
+        );
+        presentation.lock().unwrap().pending_commit = None;
+        // Non-elsewhere actions still retire caller on staging contention.
+        presentation.lock().unwrap().staging = true;
+        let err = admit_claim_delivery(locks(), &caller, "main-account-1", &receipt, ordinary_action)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "untrusted_desktop_caller");
+        assert!(caller.check().is_err());
+        presentation.lock().unwrap().staging = false;
+        drop(doc);
+
+        // 3. When the claim document really has departed (!state.account), OpenElsewhere DOES retire caller.
+        let doc = coordinator.claim_document(generation).unwrap();
+        let caller = doc.caller().unwrap();
+        presentation.lock().unwrap().account = false;
+        let err = admit_claim_delivery(locks(), &caller, "main-account-1", &receipt, elsewhere_action)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "untrusted_desktop_caller");
+        assert!(caller.check().is_err());
+        drop(doc);
+
+        // 4. Literal loopback URL construction for IPv4 and IPv6 origins.
+        assert_eq!(
+            elsewhere_settings_url(&LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap()).as_str(),
+            "http://127.0.0.1:5123/settings/remote-access"
+        );
+        assert_eq!(
+            elsewhere_settings_url(&LoopbackOrigin::parse("http://[::1]:5123").unwrap()).as_str(),
+            "http://[::1]:5123/settings/remote-access"
+        );
     }
 }

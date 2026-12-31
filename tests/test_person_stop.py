@@ -37,6 +37,7 @@ def _fact(turn):
     return f"[Stopped by the person at {stamp[:-6]} UTC{stamp[-6:]}, before this Turn finished.]"
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("next_input,late", [("What is 2+2?", True), ("Continue", False), ("Continue, but use Rust instead", False)])
 async def test_stop_history_precedes_the_next_request(engine, session, tmp_path, published, next_input, late):
     from tests.test_vibey_agent import FakeTool, ToolResult
@@ -555,6 +556,7 @@ async def test_stop_requires_accepted_start_and_live_control(managers, guard):
         assert "ending" not in json.loads(turn["terminal_evidence_json"])
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_context_marker_is_neither_activity_nor_new_work(engine, session, tmp_path):
     from storage.agent_transcript import _turn_origin, committed_final
     from tests.agent_core.fakes import assistant
@@ -590,6 +592,7 @@ def _fail_pending_read(engine, session_id, *, at=1, error=RuntimeError):
     event.listen(engine, "before_cursor_execute", fail)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("case", ["ordinary", "stopped", "read", "recheck"])
 async def test_stop_read_cannot_cost_vibey_an_answer(engine, session, tmp_path, caplog, case):
     harness = _Harness(engine, tmp_path, "avibe", _tool_turn())
