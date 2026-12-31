@@ -67,6 +67,20 @@ def caller_for_pid(pid: int) -> Caller:
     return Caller(name)
 
 
+def agent_at_terminal() -> bool:
+    """Whether this very program, run at a terminal, descends from an Agent, or from the terminal of the pages, which opens from afar too.
+
+    What the system merely keeps together says nothing here: he may have started Avibe from the login he sits at now.
+    """
+    try:
+        process = psutil.Process()
+        line = process.parents()
+    except psutil.Error as exc:
+        raise CallerGone from exc
+    roots = _roots() - {process.pid}
+    return any(each.pid in roots for each in line) or any(map(_session, [process, *line])) or _leader_is_ours(process.pid, roots)
+
+
 def _end(address) -> tuple[str, int]:
     return address[0].removeprefix("::ffff:"), address[1]
 

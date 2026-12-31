@@ -1,5 +1,5 @@
 import en from '../../src/i18n/en.json' with { type: 'json' };
-import { expect, stubVoiceWorklet, type Browser, type BrowserContext, type Page } from '../support/browserTest';
+import { devices, expect, stubVoiceWorklet, type Browser, type BrowserContext, type Page } from '../support/browserTest';
 import {
   assertZeroLoopbackViolations,
   installBrowserLoopbackGuard,
@@ -31,7 +31,11 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
   let phone: Page;
 
   const open = async (browser: Browser, during?: (context: BrowserContext) => Promise<void>) => {
-    const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'en-US' });
+    const context = await browser.newContext({
+      ignoreHTTPSErrors: true, locale: 'en-US',
+      // The project's own user agent is Chrome's, for every engine.
+      ...(browser === stranger && { userAgent: devices['Desktop Safari'].userAgent }),
+    });
     await stubVoiceWorklet(context);
     violations.push(...await installBrowserLoopbackGuard(context));
     await during?.(context);
@@ -117,7 +121,20 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
     await other.context().close();
   });
 
+  test('off again, a new device comes in by itself', async () => {
+    await phone.goto(`${origin}/settings/remote-access`);
+    await phone.getByRole('switch', { name: guard.title }).click();
+    await expect(phone.getByRole('switch', { name: guard.title })).toHaveAttribute('aria-checked', 'false');
+    const page = await open(stranger);
+    await page.goto(`${origin}/`);
+    await isIn(page);
+    await page.context().close();
+  });
+
+  // Last, these two: an Agent may not answer at the computer, so they stand only where no Agent runs them, as in CI.
   test('without any confirmed device the terminal of the computer opens it', async () => {
+    await phone.getByRole('switch', { name: guard.title }).click();
+    await expect(phone.locator('[data-guard-just-on]')).toBeVisible();
     // The cookies of his only device at hand are cleared: to his Avibe he is new.
     await phone.context().clearCookies();
     await phone.goto(`${origin}/`);
@@ -129,20 +146,7 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
     evidence.push({ id: 'BSMOKE-009', kind: 'positive', engine: 'chromium', status: 'passed', observed: { terminal_lets_in: true } });
   });
 
-  test('off again, a new device comes in by itself', async () => {
-    await phone.goto(`${origin}/settings/remote-access`);
-    await phone.getByRole('switch', { name: guard.title }).click();
-    await expect(phone.getByRole('switch', { name: guard.title })).toHaveAttribute('aria-checked', 'false');
-    const page = await open(stranger);
-    await page.goto(`${origin}/`);
-    await isIn(page);
-    await page.context().close();
-  });
-
-  // Last: an Agent may not answer at the computer, so this one stands only where no Agent runs it, as in CI.
   test('without any confirmed device the screen of the computer opens it', async ({ browser }) => {
-    await phone.getByRole('switch', { name: guard.title }).click();
-    await expect(phone.locator('[data-guard-just-on]')).toBeVisible();
     // The clock of the new device is two years ahead.
     const travelled = await knock((context) => context.clock.setSystemTime(Date.now() + 2 * 365 * 86_400_000));
     const screen = await open(browser);

@@ -1,5 +1,6 @@
 """「New devices need my confirmation」: a new device waits without a session until a known one, or this computer, says yes."""
 
+import os
 import time
 
 import pytest
@@ -196,10 +197,28 @@ def test_an_agent_answers_neither_here_nor_at_the_terminal(install, monkeypatch,
     assert len(waiting(his)) == 1
 
 
+def test_the_terminal_refuses_whatever_descends_from_an_agent(install, monkeypatch, his, capsys):  # noqa: F811
+    from vibe import local_caller
+
+    knock(install, monkeypatch)
+    monkeypatch.setattr("vibe.remote_rebind._interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _question: pytest.fail("it was asked"))
+    parent, nobody = os.getppid(), lambda _process: None
+    for roots, session in (({os.getpid(), parent}, nobody), ({os.getpid()}, lambda process: "ses1" if process.pid == parent else None)):
+        monkeypatch.setattr(local_caller, "_roots", lambda roots=roots: set(roots))
+        monkeypatch.setattr(local_caller, "_session", session)
+        assert remote_allow.run() == 1 and "by hand only" in capsys.readouterr().err
+    monkeypatch.setattr(local_caller, "_roots", lambda: {os.getpid()})
+    monkeypatch.setattr(local_caller, "_session", nobody)
+    assert not local_caller.agent_at_terminal(), "the command itself is no mark, nor the login Avibe was started from"
+    assert len(waiting(his)) == 1
+
+
 def test_the_terminal_lets_one_in(install, monkeypatch, his, capsys):  # noqa: F811
     first, second = knock(install, monkeypatch), knock(install, monkeypatch)
     said = iter(["yes", "no"])
     monkeypatch.setattr("vibe.remote_rebind._interactive", lambda: True)
+    monkeypatch.setattr("vibe.local_caller.agent_at_terminal", lambda: False)
     monkeypatch.setattr("builtins.input", lambda _question: next(said))
     assert remote_allow.waiting_count(install) == 2 and remote_allow.run() == 0
     assert (stands(first)["state"], stands(second)["state"]) == ("in", "refused")
