@@ -959,22 +959,446 @@ function Install-VibeFromSources {
     }
 }
 
+function Test-PathModificationOptOut {
+    $raw = $env:UV_NO_MODIFY_PATH
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        return $false
+    }
+    return $raw.Trim().ToLowerInvariant() -notin @("0", "false", "no", "off")
+}
+
+function Get-NormalizedPathDirectory {
+    param(
+        [string]$Path,
+        [bool]$ExpandEnvironment = $false
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $null
+    }
+    $candidate = $Path.Trim()
+    if ($candidate.Length -ge 2 -and $candidate.StartsWith('"') -and $candidate.EndsWith('"')) {
+        $candidate = $candidate.Substring(1, $candidate.Length - 2).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        return $null
+    }
+    if ($ExpandEnvironment) {
+        $realProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
+        if (-not [string]::IsNullOrWhiteSpace($realProfile)) {
+            $candidate = [regex]::Replace(
+                $candidate,
+                '%USERPROFILE%',
+                [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $realProfile },
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+        }
+        $candidate = [System.Environment]::ExpandEnvironmentVariables($candidate)
+    }
+    if (-not (Test-FullyQualifiedPath $candidate)) {
+        return $null
+    }
+    try {
+        $full = [System.IO.Path]::GetFullPath($candidate)
+    } catch {
+        return $null
+    }
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($root -and $full.Length -gt $root.Length) {
+        $full = $full.TrimEnd("\", "/")
+    }
+    return $full
+}
+
+function Test-RawPathContainsDirectory {
+    param(
+        [string]$RawPath,
+        [string]$TargetDirectory,
+        [bool]$ExpandEnvironment = $false
+    )
+
+    $normalizedTarget = Get-NormalizedPathDirectory -Path $TargetDirectory -ExpandEnvironment:$false
+    if (-not $normalizedTarget -or [string]::IsNullOrEmpty($RawPath)) {
+        return $false
+    }
+    foreach ($segment in ($RawPath -split ";")) {
+        $entry = Get-NormalizedPathDirectory -Path $segment -ExpandEnvironment:$ExpandEnvironment
+        if ($entry -and $entry.Equals($normalizedTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Add-DirectoryToRawPath {
+    param(
+        [string]$RawPath,
+        [string]$Directory
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RawPath) -or [string]::IsNullOrWhiteSpace($RawPath.Trim(";"))) {
+        return $Directory
+    }
+    if ($RawPath.EndsWith(";")) {
+        return "$RawPath$Directory"
+    }
+    return "$RawPath;$Directory"
+}
+
+function Read-RegistryPathEntry {
+    param(
+        [ValidateSet("Machine", "User")]
+        [string]$Scope
+    )
+
+    $key = $null
+    try {
+        if ($Scope -eq "Machine") {
+            $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+                "SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                $false
+            )
+        } else {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $false)
+        }
+        if ($null -eq $key) {
+            return @{
+                Exists = $false
+                ValueName = "Path"
+                RawValue = $null
+                Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+                Readable = $true
+                Error = $null
+            }
+        }
+        $valueName = $key.GetValueNames() | Where-Object { $_ -ieq "Path" } | Select-Object -First 1
+        if (-not $valueName) {
+            return @{
+                Exists = $false
+                ValueName = "Path"
+                RawValue = $null
+                Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+                Readable = $true
+                Error = $null
+            }
+        }
+        $kind = $key.GetValueKind($valueName)
+        if ($kind -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
+            return @{
+                Exists = $true
+                ValueName = $valueName
+                RawValue = $null
+                Kind = $kind
+                Readable = $false
+                Error = "registry Path value has unexpected type $kind"
+            }
+        }
+        $raw = $key.GetValue($valueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        return @{
+            Exists = $true
+            ValueName = $valueName
+            RawValue = if ($null -eq $raw) { "" } else { [string]$raw }
+            Kind = $kind
+            Readable = $true
+            Error = $null
+        }
+    } catch {
+        return @{
+            Exists = $false
+            ValueName = "Path"
+            RawValue = $null
+            Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+            Readable = $false
+            Error = $_.Exception.Message
+        }
+    } finally {
+        if ($null -ne $key) {
+            $key.Dispose()
+        }
+    }
+}
+
+function Send-EnvironmentSettingChange {
+    try {
+        if (-not ("AvibeInstaller.NativeMethods" -as [type])) {
+            Add-Type -Namespace AvibeInstaller -Name NativeMethods -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+private static extern System.IntPtr SendMessageTimeoutW(
+    System.IntPtr hWnd,
+    uint Msg,
+    System.UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out System.UIntPtr lpdwResult
+);
+
+public static bool BroadcastEnvironmentChange() {
+    System.UIntPtr result;
+    return SendMessageTimeoutW(
+        new System.IntPtr(0xffff),
+        0x001Au,
+        System.UIntPtr.Zero,
+        "Environment",
+        0x0002u,
+        5000u,
+        out result
+    ) != System.IntPtr.Zero;
+}
+'@
+        }
+        $null = [AvibeInstaller.NativeMethods]::BroadcastEnvironmentChange()
+    } catch {
+        # Best-effort notification to Explorer/shell windows; the registry write
+        # itself is already persisted and verified.
+    }
+}
+
+function Write-UserPathRegistryValue {
+    param(
+        [string]$ValueName,
+        [string]$RawValue,
+        [Microsoft.Win32.RegistryValueKind]$Kind
+    )
+
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+        if ($null -eq $key) {
+            return @{ Success = $false; Error = "could not open HKCU\Environment for writing" }
+        }
+        $key.SetValue($ValueName, $RawValue, $Kind)
+        $readback = $key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $readbackKind = $key.GetValueKind($ValueName)
+        if ([string]$readback -cne $RawValue -or $readbackKind -ne $Kind) {
+            return @{ Success = $false; Error = "Windows did not keep the new value" }
+        }
+    } catch {
+        return @{ Success = $false; Error = $_.Exception.Message }
+    } finally {
+        if ($null -ne $key) {
+            $key.Dispose()
+        }
+    }
+
+    Send-EnvironmentSettingChange
+    return @{ Success = $true; Error = $null }
+}
+
+function Get-UserPathPersistencePolicy {
+    param([string]$StableBin)
+
+    if (Test-PathModificationOptOut) {
+        return @{ ShouldModify = $false; Reason = "UV_NO_MODIFY_PATH is set" }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:UV_TOOL_BIN_DIR)) {
+        return @{ ShouldModify = $false; Reason = "UV_TOOL_BIN_DIR is set" }
+    }
+    $realProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
+    $normalizedRealProfile = Get-NormalizedPathDirectory -Path $realProfile -ExpandEnvironment:$false
+    $normalizedEnvProfile = Get-NormalizedPathDirectory -Path $env:USERPROFILE -ExpandEnvironment:$false
+    if (-not $normalizedRealProfile -or -not $normalizedEnvProfile -or
+        -not $normalizedEnvProfile.Equals($normalizedRealProfile, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return @{ ShouldModify = $false; Reason = "USERPROFILE does not match the current Windows user profile" }
+    }
+    $expectedDefaultBin = Get-NormalizedPathDirectory -Path ([System.IO.Path]::Combine($normalizedRealProfile, ".local\bin")) -ExpandEnvironment:$false
+    $normalizedBin = Get-NormalizedPathDirectory -Path $StableBin -ExpandEnvironment:$false
+    if (-not $expectedDefaultBin -or -not $normalizedBin -or
+        -not $normalizedBin.Equals($expectedDefaultBin, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return @{ ShouldModify = $false; Reason = "launcher directory is outside the default user bin directory" }
+    }
+    return @{ ShouldModify = $true; Reason = $null }
+}
+
+function Find-PersistedVibeCommand {
+    param(
+        [hashtable]$MachineEntry,
+        [hashtable]$UserEntry
+    )
+
+    $extensions = New-Object System.Collections.Generic.List[string]
+    $rawPathExt = if ($env:PATHEXT) { $env:PATHEXT } else { ".COM;.EXE;.BAT;.CMD" }
+    foreach ($ext in ($rawPathExt -split ";") + @(".PS1")) {
+        $trimmed = $ext.Trim()
+        if (-not $trimmed) { continue }
+        if (-not $trimmed.StartsWith(".")) { $trimmed = ".$trimmed" }
+        $lower = $trimmed.ToLowerInvariant()
+        if (-not $extensions.Contains($lower)) {
+            $extensions.Add($lower)
+        }
+    }
+
+    foreach ($entry in @($MachineEntry, $UserEntry)) {
+        if ($null -eq $entry -or -not $entry.Readable -or [string]::IsNullOrEmpty($entry.RawValue)) {
+            continue
+        }
+        $expand = ($entry.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        foreach ($segment in ($entry.RawValue -split ";")) {
+            $dir = Get-NormalizedPathDirectory -Path $segment -ExpandEnvironment:$expand
+            if (-not $dir) { continue }
+            foreach ($ext in $extensions) {
+                $candidate = [System.IO.Path]::Combine($dir, "vibe" + $ext)
+                try {
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction Stop) {
+                        return [System.IO.Path]::GetFullPath($candidate)
+                    }
+                } catch {
+                    # Unavailable mapped drives or offline shares on PATH must not abort verification.
+                    continue
+                }
+            }
+        }
+    }
+    return $null
+}
+
+function Ensure-StableBinOnUserPath {
+    param(
+        [string]$StableBin,
+        [string]$StableLauncher
+    )
+
+    $normalizedBin = Get-NormalizedPathDirectory -Path $StableBin -ExpandEnvironment:$false
+    $normalizedLauncher = [System.IO.Path]::GetFullPath($StableLauncher)
+    $machine = Read-RegistryPathEntry -Scope "Machine"
+    $user = Read-RegistryPathEntry -Scope "User"
+
+    $inMachine = $machine.Readable -and (Test-RawPathContainsDirectory `
+        -RawPath $machine.RawValue `
+        -TargetDirectory $normalizedBin `
+        -ExpandEnvironment:($machine.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString))
+    $inUser = $user.Readable -and (Test-RawPathContainsDirectory `
+        -RawPath $user.RawValue `
+        -TargetDirectory $normalizedBin `
+        -ExpandEnvironment:($user.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString))
+
+    if ($inMachine -or $inUser) {
+        $resolved = Find-PersistedVibeCommand -MachineEntry $machine -UserEntry $user
+        $shadowedBy = if ($resolved -and -not $resolved.Equals($normalizedLauncher, [System.StringComparison]::OrdinalIgnoreCase)) { $resolved } else { $null }
+        return @{
+            Status = "already_present"
+            Reason = $null
+            Error = $null
+            ShadowedBy = $shadowedBy
+            PersistedPathPresent = $true
+        }
+    }
+
+    $policy = Get-UserPathPersistencePolicy -StableBin $StableBin
+    if (-not $policy.ShouldModify) {
+        return @{
+            Status = "skipped"
+            Reason = $policy.Reason
+            Error = $null
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    if (-not $user.Readable) {
+        return @{
+            Status = "failed"
+            Reason = $null
+            Error = if ($user.Error) { $user.Error } else { "could not read User Path from registry" }
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    if (-not $normalizedBin -or $normalizedBin.Contains(";") -or $normalizedBin -match '[\r\n]') {
+        return @{
+            Status = "failed"
+            Reason = $null
+            Error = "launcher directory path contains characters that cannot be stored in Path"
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    $valueName = if ($user.ValueName) { $user.ValueName } else { "Path" }
+    $kind = if ($user.Exists) { $user.Kind } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    $updatedRaw = Add-DirectoryToRawPath -RawPath $user.RawValue -Directory $normalizedBin
+    $writeResult = Write-UserPathRegistryValue -ValueName $valueName -RawValue $updatedRaw -Kind $kind
+    if (-not $writeResult.Success) {
+        return @{
+            Status = "failed"
+            Reason = $null
+            Error = if ($writeResult.Error) { $writeResult.Error } else { "could not update User Path in registry" }
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    $userAfter = Read-RegistryPathEntry -Scope "User"
+    $verified = $userAfter.Readable -and (Test-RawPathContainsDirectory `
+        -RawPath $userAfter.RawValue `
+        -TargetDirectory $normalizedBin `
+        -ExpandEnvironment:($userAfter.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString))
+    if (-not $verified) {
+        return @{
+            Status = "failed"
+            Reason = $null
+            Error = "Windows did not keep the new value"
+            ShadowedBy = $null
+            PersistedPathPresent = $false
+        }
+    }
+
+    $resolved = Find-PersistedVibeCommand -MachineEntry $machine -UserEntry $userAfter
+    $shadowedBy = if ($resolved -and -not $resolved.Equals($normalizedLauncher, [System.StringComparison]::OrdinalIgnoreCase)) { $resolved } else { $null }
+    return @{
+        Status = "added"
+        Reason = $null
+        Error = $null
+        ShadowedBy = $shadowedBy
+        PersistedPathPresent = $true
+    }
+}
+
 function Test-Installation {
     Write-Info "Verifying installation..."
 
     $stableBin = Get-StableBinDirectory
     $stableLauncher = Join-Path $stableBin "vibe.exe"
-    $persistedPath = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-    $env:Path = "$stableBin;$persistedPath"
 
-    if (Test-Path -LiteralPath $stableLauncher) {
-        Write-Success "vibe command is available"
-        Write-Host ""
-        & $stableLauncher --help
-        return $true
+    if (-not (Test-Path -LiteralPath $stableLauncher -PathType Leaf)) {
+        Write-Error "Installation verification failed. vibe command not found."
     }
 
-    Write-Error "Installation verification failed. vibe command not found."
+    Write-Host ""
+    & $stableLauncher --help
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Installation verification failed. $stableLauncher --help exited with code $LASTEXITCODE."
+    }
+
+    $pathState = Ensure-StableBinOnUserPath -StableBin $stableBin -StableLauncher $stableLauncher
+    if ($pathState.Status -eq "failed") {
+        Write-Error "Installed $stableLauncher, but could not add $stableBin to your User Path ($($pathState.Error)). Add $stableBin to your User Path manually, or if you manage Path yourself, set `$env:UV_NO_MODIFY_PATH = '1' and rerun."
+    }
+
+    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    $persistedPath = (@($machinePath, $userPath) | Where-Object { $_ }) -join ";"
+    if ($persistedPath) {
+        $env:Path = "$stableBin;$persistedPath"
+    } else {
+        $env:Path = $stableBin
+    }
+
+    if ($pathState.Status -eq "added") {
+        $hint = if ($pathState.ShadowedBy) { "" } else { " (open a new terminal to use 'vibe')" }
+        Write-Success "Added $stableBin to your User Path$hint"
+    }
+
+    if ($pathState.Status -eq "skipped" -and -not $pathState.PersistedPathPresent) {
+        Write-Warning "Installed $stableLauncher, but did not update your User Path ($($pathState.Reason)). Add $stableBin to your Path to run 'vibe' from new terminals."
+    } elseif ($pathState.ShadowedBy) {
+        Write-Warning "Installed $stableLauncher, but new terminals will run $($pathState.ShadowedBy) because it comes first in your Path. To use this install, run $stableLauncher."
+    } else {
+        Write-Success "vibe command is available"
+    }
+
+    return $true
 }
 
 function Prepare-ShowRuntime {
@@ -1835,6 +2259,26 @@ function Uninstall-Avibe {
     }
 
     Write-RemainingVibe -Launchers $launchers
+
+    $stableBin = Get-StableBinDirectory
+    $stableLauncherPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($stableBin, "vibe.exe"))
+    $removedStableLauncher = $false
+    foreach ($launcher in $launchers) {
+        if ([System.IO.Path]::GetFullPath($launcher).Equals($stableLauncherPath, [System.StringComparison]::OrdinalIgnoreCase) -and
+            -not (Get-DirectoryEntry $launcher)) {
+            $removedStableLauncher = $true
+            break
+        }
+    }
+    if ($removedStableLauncher) {
+        $userPathEntry = Read-RegistryPathEntry -Scope "User"
+        if ($userPathEntry.Readable -and (Test-RawPathContainsDirectory `
+            -RawPath $userPathEntry.RawValue `
+            -TargetDirectory $stableBin `
+            -ExpandEnvironment:($userPathEntry.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString))) {
+            Write-Info "Kept $stableBin in your User Path because other tools (such as uv) may share that directory."
+        }
+    }
 
     Write-Host ""
     if ($failed) {
