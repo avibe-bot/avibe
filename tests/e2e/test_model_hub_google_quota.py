@@ -29,7 +29,7 @@ pytestmark = pytest.mark.e2e_model_hub
 MODEL = "gemini-3-flash"
 # Longer than the shortest rest of a used-up Source (300 s), so Google's own time decides.
 RESET_SECONDS = 320
-CUT_FACT = "Your earlier Turn was cut at "
+CUT_FACT = "ran out before it finished"  # The continuation's own sentence (storage/quota_continuations.py).
 
 
 def _used_up(delay: str) -> dict:
