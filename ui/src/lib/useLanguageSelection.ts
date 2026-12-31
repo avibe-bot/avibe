@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { useApi } from '../context/ApiContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useToast } from '../context/ToastContext';
-import { APP_LANGUAGES, rememberLanguageChoice } from '../i18n/options';
+import { APP_LANGUAGES, forgetInstanceLanguage, keepLanguage, rememberLanguageChoice } from '../i18n/options';
 import { setConfigField } from './configMutations';
 import { useLatestRef } from './useLatestRef';
 
@@ -17,7 +17,7 @@ export interface LanguageSelection {
   languages: LanguageOption[];
   current: LanguageOption;
   /** Apply the pick to this browser immediately, then persist it as the instance
-   *  language when the caller may manage the instance. There is no Save button,
+   *  language when that is the caller's to decide. There is no Save button,
    *  so a failed save is reported where the user can act on it instead of being
    *  swallowed under a page that claims changes save themselves. The local
    *  change still stands: the pick they can see is the one they made. */
@@ -230,7 +230,21 @@ export const adoptPersistedLanguage = (held: LanguageHost, code: unknown): void 
   ask(host, operation, code);
   // The instance's saved language is a stored choice, not a detection: keep it
   // so the next load starts in it rather than in the browser's language.
-  rememberLanguageChoice(code);
+  keepLanguage(code);
+};
+
+/**
+ * The language of a page on somebody else's Avibe: the visitor's own pick here,
+ * else their browser's, which is what the first frame already shows. Only a
+ * browser that an earlier version gave the instance's language still has to
+ * leave it, once.
+ */
+export const followVisitorLanguage = (held: LanguageHost): void => {
+  const host = instanceOf(held);
+  const operation = operationFor(host);
+  if (operation.picks > 0) return;
+  const own = forgetInstanceLanguage();
+  if (own && own !== becoming(host)) ask(host, operation, own);
 };
 
 /**
@@ -241,14 +255,15 @@ export const adoptPersistedLanguage = (held: LanguageHost, code: unknown): void 
 export const useLanguageSelection = (): LanguageSelection => {
   const { i18n, t } = useTranslation();
   const { mutateConfig } = useApi();
-  const { capabilities } = useInstanceAuthorization();
+  const { capabilities, ownsInstance } = useInstanceAuthorization();
   const { showToast } = useToast();
 
   const latest = useLatestRef({
     i18n,
     mutateConfig,
     showToast,
-    canManage: capabilities.can_manage_instance,
+    // A visitor's pick is for their own browser: saved, it would be the owner's language on the next load.
+    canManage: capabilities.can_manage_instance && ownsInstance !== false,
   });
   useEffect(() => serveLanguageOperation(i18n, {
     canPersist: () => latest.current.canManage,

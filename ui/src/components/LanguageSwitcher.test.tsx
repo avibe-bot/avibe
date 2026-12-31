@@ -10,6 +10,7 @@ import { LanguageSwitcher } from './LanguageSwitcher';
 const api = vi.hoisted(() => ({ getConfig: vi.fn(), mutateConfig: vi.fn() }));
 const authorization = vi.hoisted(() => ({
   capabilities: { can_manage_instance: true },
+  ownsInstance: true as boolean | undefined,
 }));
 const i18n = vi.hoisted(() => ({
   language: 'en',
@@ -38,6 +39,7 @@ const renderSwitcher = () => render(
 
 beforeEach(() => {
   authorization.capabilities.can_manage_instance = true;
+  authorization.ownsInstance = true;
   i18n.language = 'en';
   i18n.changeLanguage.mockResolvedValue(undefined);
   api.getConfig.mockResolvedValue({ language: 'en' });
@@ -125,6 +127,20 @@ describe('LanguageSwitcher role-aware persistence', () => {
     expect(i18n.changeLanguage).toHaveBeenCalledWith('zh');
     expect(api.getConfig).not.toHaveBeenCalled();
     expect(api.mutateConfig).not.toHaveBeenCalled();
+  });
+
+  // Saved, it would be the owner's language on the next load.
+  it('keeps the pick of somebody who manages an Avibe that is not theirs in their browser', async () => {
+    authorization.ownsInstance = false;
+    const user = userEvent.setup();
+    renderSwitcher();
+
+    await user.click(screen.getByRole('button', { name: 'language.en' }));
+    await user.click(screen.getByRole('option', { name: 'language.zh' }));
+
+    expect(i18n.changeLanguage).toHaveBeenCalledWith('zh');
+    expect(api.mutateConfig).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem('i18nextLng')).toBe('zh');
   });
 
   it('persists an owner language change to the instance config', async () => {

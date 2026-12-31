@@ -354,6 +354,7 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
         assert body.pop("instance_id") == "inst_123"
         assert body.pop("session_expires_at") == _cookie_payload(cookie)["exp"]
         assert body.pop("capabilities")["is_instance_owner"] is True
+        assert body.pop("owns_instance") is True
         assert re.fullmatch(r"[0-9a-f]{32}", body.pop("access_digest"))
     assert body == released
     # Signed-out readers keep the released shape; local readers also advertise transport.
@@ -366,6 +367,7 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
     assert local.pop("letters") is True
     assert local.pop("revise_latest") is True
     assert local.pop("event_stream_transport") == "websocket-sse-v1"
+    assert local.pop("owns_instance") is True
     assert set(local) == {"remote", "instance_kind", "instance_role", "capabilities", "author_id"}
 
 
@@ -995,6 +997,18 @@ def test_stale_grants_need_confirmation_before_grace(monkeypatch, tmp_path, kind
     assert not calls
     assert remote_access.resolve_current_authorization(config, identity).state == "unavailable"
     assert calls == [("POST", "authorization-context", 8.0)]
+
+
+@pytest.mark.parametrize("role,source,own", [("owner", "owner", True), ("owner", "email", False), ("member", "email", False),
+                                             ("viewer", "public_instance", False)])
+def test_session_says_whether_the_avibe_is_the_readers_own(tmp_path, role, source, own):
+    config = _paired_config(tmp_path)
+    client = app.test_client()
+    client.set_cookie(
+        remote_access.SESSION_COOKIE_NAME, _personal_cookie(config, role=role, source=source), domain="alex.avibe.bot",
+    )
+    session = client.get("/api/session", base_url="https://alex.avibe.bot").get_json()
+    assert (session["authorization_state"], session["instance_role"], session["owns_instance"]) == ("current", role, own)
 
 
 def test_one_check_per_signed_in_person_after_binding_change(monkeypatch, tmp_path):
