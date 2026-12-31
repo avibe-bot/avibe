@@ -4667,7 +4667,8 @@ final class AppModel: ObservableObject {
         // before any load. A capture that is under way is fenced first, so
         // that it cannot bring back what is removed here.
         pageCleanings += 1
-        runtimePageCacheAccess(for: target.runtime)?.remove()
+        let pages = runtimePageCacheAccess(for: target.runtime)
+        pages?.remove()
         let store = websiteDataStore.dataStore
         Task { @MainActor [weak self] in
             let removal = Task { @MainActor in
@@ -4684,10 +4685,12 @@ final class AppModel: ObservableObject {
             }
             await removal.value
             early.cancel()
-            // The fence once more: a page that was loaded while the removal
-            // was under way may have been served by what was still there,
-            // and its capture is not kept either.
+            // The fence once more, and the stored copy once more: a page
+            // that was loaded while the removal was under way may have been
+            // served by what was still there. Its capture is not kept if it
+            // is under way, and removed if it was already written.
             self?.pageCleanings += 1
+            pages?.remove()
             // Always after the removal, also when the page was loaded
             // meanwhile.
             self?.reloadShownPage(of: selection)
