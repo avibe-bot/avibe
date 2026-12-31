@@ -608,6 +608,24 @@ async def test_a_reset_leaves_the_eyes_only_on_what_still_waits(chats, ends):
     assert [_eyes(engine, chat) for chat in (ANA, topic, waits)] == [("main", "over"), ("one", "over"), ("waits", "waits")]
 
 
+async def test_what_the_partner_has_is_said_to_be_taken_and_what_he_took_back_is_not(chats, management_http):  # noqa: F811
+    """He presses 'take back' in the second the partner takes it, or on a second device after the first."""
+    engine, topic = chats
+    owner = management_http()
+    with engine.begin() as conn:
+        one, two = wait_here(conn, topic, "one"), wait_here(conn, topic, "two")
+
+    def take_back(row):
+        return owner("DELETE", f"/api/sessions/{topic}/queue/{shown_id(row['id'])}").get_json()
+
+    assert (take_back(two), take_back(two)) == ({"removed": True}, {"removed": False})
+    turn = topics.start(engine, [one])
+    assert take_back(one) == {"removed": False, "taken": True}
+    with run_update_event_transaction(engine) as conn:
+        assert topics.accept(conn, turn)
+    assert take_back(one) == {"removed": False, "taken": True}
+
+
 @pytest.mark.parametrize("record", ["broken", "null", "[]", "{}"])
 def test_a_sign_costs_no_message(chats, management_http, record):  # noqa: F811
     """MESSAGE-DELIVERY-347: A damaged record stops no message, no taking back and no page. The next message writes it anew."""

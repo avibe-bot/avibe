@@ -918,6 +918,8 @@ export type RuntimeManifest = {
   assets: RuntimeManifestAsset[];
 };
 
+export type RuntimeDownloadFailureCause = 'offline' | 'disk_full' | 'other';
+
 export type RuntimeDownloadProgress = {
   downloaded_bytes: number;
   total_bytes?: number;
@@ -940,6 +942,7 @@ export type RuntimeDependency = {
     last_check?: string | null;
     error_key?: 'settings.models.install.fail.detail' | null;
     error_reason?: string | null;
+    download_failure_cause?: RuntimeDownloadFailureCause | null;
     download_progress?: RuntimeDownloadProgress | null;
   };
 };

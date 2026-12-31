@@ -279,14 +279,14 @@ def test_one_failing_session_does_not_hold_back_other_31_sessions(engine, tmp_pa
 
             monkeypatch.setattr(browser_handover_receipts, "reconcile", flaky_reconcile)
         elif failure_phase == "loop2_recover_raises":
-            orig = chat.turns._recover_restart_cut_vibey_turn
+            orig = chat.turns._recover_restart_cut_turn
 
             async def flaky(turn_id: str, attempt_id: str, **kwargs):
                 if turn_id == broken_tid:
                     raise RuntimeError("injected per-session recovery fault")
                 return await orig(turn_id, attempt_id, **kwargs)
 
-            monkeypatch.setattr(chat.turns, "_recover_restart_cut_vibey_turn", flaky)
+            monkeypatch.setattr(chat.turns, "_recover_restart_cut_turn", flaky)
 
         chat.turns.hold_startup_dispatches()
         recovered = await chat.turns.recover_durable_delivery_state(service_restart=True)

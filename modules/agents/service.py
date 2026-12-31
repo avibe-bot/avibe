@@ -611,10 +611,13 @@ class AgentService:
                     request.vibe_agent_model = selected_model
             if admitted_adapter is not None:
                 await self.controller.backend_restart_coordinator.admit_configured(agent)
-            try:
-                await agent.handle_message(request)
-            except NativeHistoryLost:
-                await self._go_on_from_record(agent, request)
+            if (request.context.platform_specific or {}).get("native_restart"):
+                await self._resume_native(agent, request, gate)
+            else:
+                try:
+                    await agent.handle_message(request)
+                except NativeHistoryLost:
+                    await self._go_on_from_record(agent, request)
             await self._flush_pending_session_bind(request.context)
             if inspect.iscoroutinefunction(remember := getattr(agent, "remember_native_store", None)):
                 kept = asyncio.create_task(remember(request))  # Nobody waits for it.
@@ -749,6 +752,30 @@ class AgentService:
             finally:
                 self.release_runtime_turn(request.context)
             raise
+
+    REOPEN_SECONDS = 30.0
+
+    async def _resume_native(self, agent, request, gate):
+        """Bound reopening, not execution. Stay in the ordinary Stop target task."""
+        from core.native_dispatch_phase import backend_dispatch_attempted
+
+        task = asyncio.current_task()
+        expired = False
+
+        def expire():
+            nonlocal expired
+            if not gate.runtime_started and backend_dispatch_attempted(request.context) is False:
+                expired = task.cancel()
+
+        timer = asyncio.get_running_loop().call_later(self.REOPEN_SECONDS, expire)
+        try:
+            await agent.handle_message(request)
+        except asyncio.CancelledError:
+            if expired and not prewrite_user_stop_requested(request.context):
+                raise TimeoutError("Native conversation did not reopen") from None
+            raise
+        finally:
+            timer.cancel()
 
     async def _emit_exception_terminal_fallback(self, request: AgentRequest) -> None:
         """Best-effort settlement for callers without a visible failure owner."""

@@ -7045,6 +7045,8 @@
     },
     "runsRow": "Run history",
     "emptyWaiting": "Nothing is waiting right now.",
+    "emptyPaused": "Nothing is paused.",
+    "emptyFinished": "Nothing has ended yet.",
     "ownerFilter": {
       "chip": "Only: {{name}}",
       "clear": "Clear filter"
@@ -7368,6 +7370,7 @@
     "thinking": "Thinking…",
     "modelRecovery": {
       "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engineMissingLong": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
       "waiting": "Waiting to retry…",
@@ -7880,6 +7883,7 @@
       "sendDeferred": "Couldn't send into the current turn. Your message is still queued.",
       "attachmentsUnavailable": "An attachment is no longer available. Your message is still queued; upload the attachment again to resend it.",
       "recall": "Recall to input",
+      "alreadySeen": "{{name}} has already seen it. It can't be taken back.",
       "remove": "Remove from queue",
       "unconfirmed": {
         "status": "Delivery not confirmed",
@@ -9411,6 +9415,8 @@
       "gatewayStarting": "Starting Model Hub…",
       "gatewayNotReady": "Model Hub is not ready. Try again.",
       "gatewayDownloadStopped": "The download did not finish. It continues by itself once you are online.",
+      "gatewayDownloadDiskFull": "There is not enough disk space for the download. It continues by itself once there is room.",
+      "gatewayDownloadFailedOther": "The download did not finish. It is tried again by itself.",
       "cardKeyDetected": "API key detected {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "In Model Hub",

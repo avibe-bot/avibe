@@ -250,7 +250,8 @@ def test_a_session_that_is_not_this_lost_chat_is_left_as_it_is(engine, session, 
     ({"backend_base_session_id": "b"}, None, False, False),
     ({}, "s", False, False),
     ({}, None, True, False),
-], ids=["the chat", "routing subagent", "own base", "subagent", "already sent"])
+    ({"native_restart": {"thread_id": NATIVE}}, None, False, False),
+], ids=["the chat", "routing subagent", "own base", "subagent", "already sent", "work a restart interrupted"])
 def test_only_the_chats_own_unsent_message_frees_it(
     engine, session, tmp_path, spec, subagent, attempted, free,  # noqa: F811
 ):

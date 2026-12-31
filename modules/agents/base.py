@@ -217,6 +217,8 @@ class BaseAgent(ABC):
         store, session_id = self.native_store(), self._own_native_row(request)
         if store is None or session_id is None or backend_dispatch_attempted(request.context):
             return False
+        if request.context.platform_specific.get("native_restart"):
+            return False  # Interrupted work goes on in the conversation that did it, or not at all.
         from storage import agent_session_rows as rows
         from storage.db import get_cached_sqlite_engine
 

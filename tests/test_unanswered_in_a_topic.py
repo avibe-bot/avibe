@@ -237,3 +237,29 @@ async def test_nothing_of_it_reads_more_than_the_rows_it_asks_for(talk, partner,
     reads = [step for step, _ in asked if step.startswith(('SEARCH', 'SCAN'))]
     assert len(reads) > 6
     assert not [each for each in asked if 'SCAN' in each[0] or '(state=?' in each[0] or '(platform=?' in each[0]]
+
+
+async def test_a_reader_who_may_not_open_the_main_chat_is_not_told_live_either(talk, partner, management_http, tmp_path, published, monkeypatch):  # noqa: F811
+    import json
+    from dataclasses import replace
+
+    from vibe import ui_server
+    from vibe.authorization import instance_owner_context
+
+    engine, owner, wakes = talk  # noqa: F811
+    topic = create(owner)
+    send(owner, topic, 'What is it?', key='q')
+    await _asks(engine, wakes, partner, tmp_path, 'turn_q', [[ProviderError('server', 'refused', False)]])
+    assert end(engine, 'turn_q', 'failed', '')
+    with engine.connect() as conn:
+        row = messages_service.get_message(conn, next(r['id'] for r in page(owner, topic)['messages'] if r['author'] == 'user'))
+    monkeypatch.setattr(ui_server, '_projects_engine', lambda: engine)
+    reader = replace(instance_owner_context(), instance_role='viewer')
+
+    def told(context):
+        payload = ui_server._workbench_event_payload_for_context(context, 'message.updated', json.dumps({'type': 'message.updated', 'data': row}))
+        return json.loads(payload)['data'].get('unanswered')
+
+    assert told(instance_owner_context()) == row['unanswered']
+    monkeypatch.setattr(unanswered, '_may_read', lambda conn, context, main: context is None or context.instance_role != 'viewer')
+    assert told(reader) is None
