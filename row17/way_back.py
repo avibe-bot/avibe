@@ -36,7 +36,8 @@ def listed(sequence, manifests, revoked=()):
 
 e.patch_url(f"http://127.0.0.1:{server.server_port}/index/model-hub-engine.json")
 Path(e.client.SHIPPED_TRUST_ROOTS_PATH).write_text(json.dumps({"schema_version": 1, "sequence_floor": 1, "roots": [{"key_id": e.KEY, "public_key": signer.public_key}]}))
-e.say("installed", avibe=e.vibe.__version__, own_engine=e.PIN)
+e.say("installed", avibe=e.vibe.__version__, own_engine=e.PIN,
+      with_the_change="Vibey goes on from there" in (Path(e.vibe.__file__).parents[1] / "core/handlers/model_hub/classification.py").read_text())
 bad = []
 a = e.Avibe("one", automatic=True)
 try:
