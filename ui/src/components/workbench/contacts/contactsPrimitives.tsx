@@ -7,6 +7,8 @@ import clsx from 'clsx';
 
 import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 
+import { RowLabels } from './ContactLabels';
+
 /** Anchor that delegates plain left-clicks to SPA navigation while preserving real `href` semantics. */
 export function ContactsActionLink({
   href,
@@ -99,10 +101,13 @@ export function ContactsRow({
   onSelect,
   onNavigate,
   dataHandle,
+  labels,
 }: {
   lead?: ReactNode;
   title: string;
   aside?: string;
+  /** His labels for this one, at the end of the name's line. */
+  labels?: readonly string[];
   line?: string | null;
   tone?: 'default' | 'warning' | 'failed';
   mono?: boolean;
@@ -128,7 +133,7 @@ export function ContactsRow({
     <span className="contents" data-contact-handle={dataHandle}>
       {lead}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex min-w-0 items-center gap-1.5">
+        <span className="flex min-w-0 items-center">
           <span
             className={clsx(
               'min-w-0 shrink truncate font-semibold',
@@ -139,8 +144,9 @@ export function ContactsRow({
             {title}
           </span>
           {aside ? (
-            <span className="ml-0.5 max-w-[45%] shrink truncate text-xs text-muted">{aside}</span>
+            <span className="ml-2 max-w-[45%] shrink truncate text-xs text-muted">{aside}</span>
           ) : null}
+          {labels?.length ? <RowLabels labels={labels} /> : null}
         </span>
         {line ? (
           <span

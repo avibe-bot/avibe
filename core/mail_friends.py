@@ -16,7 +16,7 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_holds, mail_key_notices, mail_lines, mail_names, mail_pins, mail_quiet
+from core import contact_labels, mail, mail_holds, mail_key_notices, mail_lines, mail_names, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import Content, _CONTROL, build_content
 from core.mail_pins import Binding, Peer
@@ -145,6 +145,7 @@ def _let_go(conn, scope, each: Contact) -> None:
     now, who = mail._now(), f"{each.name}@{each.row.instance_id}"
     if each.name and (each.nickname or each.remark):
         _put(conn, scope, WORDS, who, dict(nickname=each.nickname, remark=each.remark), now, due=now + LIFETIME)
+    contact_labels.rest(conn, scope, now, LIFETIME, slot=who if each.name else f"@{each.row.instance_id}")
     conn.execute(work.delete().filter_by(backend_origin="", kind="notice").where(work.c.local_instance_id > "", work.c.slot.in_((f"friend:{who}", f"friend:{each.row.instance_id}"))))
 
 
@@ -628,7 +629,7 @@ class Friends:
     def expire(self) -> None:
         now = mail._now()
         waiting = select(work.c.id).filter_by(**self.scope).where(
-            work.c.kind.in_((*_ENDS, mail_key_notices.RUNG)), work.c.due_at <= now.isoformat())
+            work.c.kind.in_((*_ENDS, contact_labels.KIND, mail_key_notices.RUNG)), work.c.due_at <= now.isoformat())
         due = select(friends.c.instance_id).filter_by(**self.scope, state="ended").where(friends.c.since <= (now - LIFETIME).isoformat())
         older = select(friends.c.instance_id).filter_by(**self.scope).where(friends.c.state.in_(_OLDER)).limit(1)
         # One look by the index for everybody in every round, and nothing is written where nothing of it is left.
@@ -662,6 +663,14 @@ def expire_local(conn, scope, now):
         changed(conn)
         if row.kind == "proposal":
             decline(conn, json.loads(row.payload_json))
+    contact_labels.sweep(conn, scope, now, lambda: _standing(conn, scope))
+
+
+def _standing(conn, scope):
+    """Of an address: whether it is in Contacts, blocked by itself, or a partner's on another Avibe of his, where every one stands."""
+    here = {*contacts(conn, scope), *conn.scalars(select(work.c.slot).filter_by(**scope, kind="blocked"))}
+    own = set(conn.scalars(select(friends.c.instance_id).filter_by(**scope, added_by="@own").where(friends.c.state.in_(_ACTIVE))))
+    return lambda slot: slot in here or slot.rpartition("@")[2] in own
 
 
 def expired(friend, now: datetime) -> bool:

@@ -1116,7 +1116,8 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
         ),
         ("outbox", "withdraw", "--help"): "This is now `vibe send --withdraw ADDRESS/NUMBER`.\n",
         ("who", "--help"): (
-            "usage: vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]\n\n"
+            "usage: vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]\n"
+            "       vibe who ADDRESS [--label WORD] [--unlabel WORD] [--json]\n\n"
             "ADDRESS: one Bot (product) or one Session (sesr3l8q5w2n7); ADDRESS/NUMBER\n"
             "drops the number.\n\n"
             "positional arguments:\n"
@@ -1129,6 +1130,11 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "                   matters and 24 hours of peers\n"
             "  --q WORDS        Search visible Bots and Sessions active in the last 24\n"
             "                   hours matching any of the words\n"
+            "  --label WORD     Give a Bot (product) or a contact (qa@harbor) one of your\n"
+            "                   user's labels, or a new one of at most 16 characters; may\n"
+            "                   be repeated. Your user and the Bots here see it, the other\n"
+            "                   side does not.\n"
+            "  --unlabel WORD   Take a label off again; may be repeated\n"
             "  --bot HANDLE     Show one Bot and the Sessions it dispatched\n"
             "  --session-id ID  Show one Session with every field\n"
             "  --json           Print the result as the JSON envelope.\n"
@@ -1481,6 +1487,8 @@ def test_letter_helps_and_who_mutations_stay_off_fast_cli():
         ["who", "set", "busy"],
         ["who", "add", "qa@harbor", "--say", "why"],
         ["who", "remove", "qa@harbor"],
+        ["who", "qa@harbor", "--label", "Client"],
+        ["who", "--unlabel=Client", "product"],
         ["send", "--help"],
         ["inbox", "--help"],
         ["outbox", "--help"],

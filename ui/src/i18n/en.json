@@ -11104,6 +11104,10 @@
     "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
+    "labels": {
+      "title": "Labels",
+      "new": "New label"
+    },
     "title": "Contacts",
     "partnersHere": "Bots on this Avibe",
     "myFriends": "Contacts",
