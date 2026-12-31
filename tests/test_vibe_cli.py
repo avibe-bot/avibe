@@ -1587,6 +1587,7 @@ def _no_live_runtime_processes(monkeypatch):
 #: Captured at import, before any test replaces it, for the tests that drive
 #: the real UI start underneath an otherwise stubbed `cmd_start`.
 _REAL_START_UI = runtime.start_ui
+_REAL_HAS_SCREEN, _REAL_PLATFORM = cli._has_screen, sys.platform
 _REAL_STOP_UI = runtime.stop_ui
 _REAL_START_SERVICE = runtime.start_service
 
@@ -1636,7 +1637,7 @@ def start_runtime(monkeypatch):
         ui=SimpleNamespace(setup_host="127.0.0.1", setup_port=5123, open_browser=True),
     ))
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
     monkeypatch.setattr(cli, "_open_browser", lambda url: opened.append(url) or True)
     monkeypatch.setattr(runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(runtime, "effective_ui_bind_host", lambda config: "127.0.0.1")
@@ -1653,6 +1654,7 @@ def start_runtime(monkeypatch):
     monkeypatch.setattr(runtime, "maybe_systemd_scope_prefix", lambda: [])
     monkeypatch.setattr(runtime, "wait_for_service_pid", lambda pid, timeout: True)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
     monkeypatch.setattr(runtime, "spawn_service_background_process", spawn_service)
     monkeypatch.setattr(runtime, "spawn_background", spawn_ui)
     # A failed start rolls back the UI and then the service it spawned. The
@@ -1687,6 +1689,59 @@ def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
         "  Run: vibe remote login\n"
         "  It prints a link. Sign in there and choose a name.\n\n"
     )
+
+
+@pytest.mark.parametrize("answers,later,said", [(True, None, False), (False, True, False), (False, False, True)])
+def test_cmd_start_says_only_of_a_page_that_really_does_not_answer_that_it_does_not(
+    monkeypatch, capsys, start_runtime, answers, later, said,
+):
+    waited = []
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *how: waited.append(how) or answers)
+    monkeypatch.setattr(runtime, "ui_server_healthy", lambda *_how: later)
+
+    assert cli.cmd_start(open_browser=False) == 0
+
+    assert waited == [(5678, 1234, "127.0.0.1", 5123)]  # It is ready only with the service behind it.
+    assert capsys.readouterr().err == (cli._AVIBE_BEHIND["not_answering"] + "\n" if said else "")
+
+
+@pytest.mark.parametrize("ends", ["it answers", "the page", "the service", "neither"])
+def test_a_page_and_its_service_are_waited_for_while_both_live(monkeypatch, ends):
+    asked, alive = [], {1: ends != "the page", 2: ends != "the service"}
+    monkeypatch.setattr(runtime, "ui_server_healthy", lambda *_how: asked.append(1) or (ends == "it answers" and len(asked) == 3))
+    monkeypatch.setattr(runtime, "pid_alive", alive.get)
+
+    assert runtime._wait_for_ui_and_service(1, 2, "127.0.0.1", 5123, timeout=0.5) is (ends == "it answers")
+    assert len(asked) == {"it answers": 3, "the page": 1, "the service": 1}.get(ends, len(asked)) and (ends != "neither" or len(asked) > 3)
+
+
+@pytest.mark.parametrize("platform,environment,screen", [
+    ("linux", {}, False), ("linux", {"DISPLAY": ":0"}, True), ("linux", {"WAYLAND_DISPLAY": "wayland-0"}, True),
+    ("linux", {"WSL_DISTRO_NAME": "Ubuntu"}, True), ("linux", {"DISPLAY": ":10", "SSH_CONNECTION": "a b"}, False),
+    ("darwin", {}, True), ("darwin", {"SSH_TTY": "/dev/ttys1"}, False), ("win32", {}, True)])
+def test_a_browser_is_opened_only_where_one_can_open(monkeypatch, capsys, start_runtime, platform, environment, screen):
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(cli, "_has_screen", _REAL_HAS_SCREEN)
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    assert cli._has_screen() is screen
+
+    monkeypatch.setattr(cli, "_has_screen", lambda: screen)
+    monkeypatch.setattr(cli, "_open_browser", lambda _url: False)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
+    monkeypatch.setattr(cli.sys, "platform", _REAL_PLATFORM)
+    assert cli.cmd_start(show_local_address=screen) == 0
+    said = capsys.readouterr().out
+    assert ("Could not auto-open a browser" in said, "http://127.0.0.1:5123" in said) == (screen, screen)
+
+
+def test_prepare_asks_for_no_connector_on_a_computer_without_settings(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "new"))
+
+    assert cli._ensure_cloudflared_during_prepare() == {"ok": True, "skipped": True, "reason": "remote_access_disabled"}
 
 
 def test_cmd_start_does_not_send_a_bound_computer_to_bind_again(monkeypatch, capsys, start_runtime):
@@ -2156,6 +2211,7 @@ def test_cmd_start_reuses_independent_ui_or_recovers_only_unhealthy_ui(monkeypat
     monkeypatch.setattr(runtime, "ui_server_compatible", lambda *args, **kwargs: ui_state == "healthy")
     monkeypatch.setattr(runtime, "process_create_time", lambda pid: 1789010100.0 + pid)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda *args: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
     monkeypatch.setattr(runtime, "current_service_launcher", lambda: SimpleNamespace(python="test-owned-python"))
     monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
 
@@ -2573,7 +2629,7 @@ def test_cmd_start_rolls_both_back_when_opening_the_browser_is_interrupted(monke
     """
 
     started = _ui_refuses_to_start(monkeypatch, reused=False, ui_outcome=5678)
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
 
     def interrupted_open(url):
         raise KeyboardInterrupt
@@ -2810,6 +2866,7 @@ def test_cmd_start_rolls_back_a_real_ui_it_captured_through_its_record(monkeypat
     # reached its entry point when rollback checks its home. Stub only HTTP.
     monkeypatch.setattr(runtime, "SERVICE_SLOW_START_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def stop_ui(**kwargs):
         started.calls.append("stop_ui")
@@ -4867,7 +4924,7 @@ def test_desktop_start_waits_out_a_database_update_longer_than_its_budget(monkey
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
     monkeypatch.setattr(cli, "_open_browser", lambda _url: pytest.fail("desktop mode must not open a browser"))
     monkeypatch.setattr(vibe.runtime, "claim_ready_service", lambda *args, **kwargs: None)
     monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *_args: None)
@@ -4912,7 +4969,7 @@ def test_desktop_receipt_start_shares_readiness_and_does_not_wait_twice(monkeypa
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
     monkeypatch.setattr(cli, "_open_browser", lambda _url: pytest.fail("desktop mode must not open a browser"))
     monkeypatch.setattr(vibe.runtime, "claim_ready_service", lambda *args, **kwargs: None)
     monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *_args: None)
@@ -4967,7 +5024,7 @@ def test_desktop_receipt_budget_starts_after_configuration(monkeypatch):
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: False)
+    monkeypatch.setattr(cli, "_has_screen", lambda: True)
     monkeypatch.setattr(cli, "_open_browser", lambda _url: pytest.fail("desktop mode must not open a browser"))
     monkeypatch.setattr(vibe.runtime, "claim_ready_service", lambda *args, **kwargs: None)
     monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *_args: None)
@@ -5106,7 +5163,7 @@ def test_desktop_receipt_failure_after_commit_keeps_runtime(monkeypatch, capsys,
     monkeypatch.setattr(cli, "_write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "write_status", lambda *args: None)
     monkeypatch.setattr(vibe.runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
-    monkeypatch.setattr(cli, "_in_ssh_session", lambda: True)
+    monkeypatch.setattr(cli, "_has_screen", lambda: False)
     monkeypatch.setattr(vibe.runtime, "start_service", lambda **kwargs: 1234)
     monkeypatch.setattr(vibe.runtime, "start_ui", lambda host, port, **kwargs: 5678)
     monkeypatch.setattr(vibe.runtime, "wait_for_desktop_startup_ready", lambda *args, **kwargs: 1234)
@@ -5875,6 +5932,7 @@ def test_start_ui_never_adopts_a_recorded_pid_it_cannot_identify(tmp_path, monke
     monkeypatch.setattr(runtime, "ui_server_compatible", lambda host, port: ui_answers)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: None)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def fail_stop(pid, timeout=5):
         raise AssertionError(f"a pid that cannot be identified should not be stopped: {pid}")
@@ -5899,6 +5957,7 @@ def test_start_ui_does_not_reuse_unrelated_pid_with_healthy_endpoint(tmp_path, m
     monkeypatch.setattr(runtime, "ui_server_healthy", lambda host, port: True)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: "/usr/bin/unrelated --work" if pid == 12345 else None)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def fail_stop(pid, timeout=5):
         raise AssertionError(f"unrelated pid should not be stopped: {pid}")
@@ -5982,6 +6041,7 @@ def test_start_ui_replaces_stale_live_pid_when_health_check_fails(tmp_path, monk
     )
     monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def fake_spawn(args, pid_path, stdout_name, stderr_name, env=None):
         assert args[3:] == ['127.0.0.1', '5123'] and runtime._is_ui_server_argv(args)
@@ -6005,6 +6065,7 @@ def test_start_ui_does_not_stop_unrelated_reused_pid(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "ui_server_healthy", lambda host, port: False)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: "/usr/bin/unrelated --work" if pid == 12345 else None)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
 
     def fail_stop(pid, timeout=5):
         raise AssertionError(f"unrelated pid should not be stopped: {pid}")
