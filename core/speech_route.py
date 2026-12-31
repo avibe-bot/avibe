@@ -154,6 +154,9 @@ def send_room(controller, request) -> dict | None:
     if is_partner_topic(name) and (other := _whose(engine, name)) not in (None, handle):
         return {'ok': False, 'code': 'room_of_another', 'address': name, 'handle': other}
     if not in_own_room:
+        if call and name == sid and not (args.get('queue') or args.get('later')):
+            # In every command's environment this name stands ready. The words came back to the partner, and he heard nothing.
+            return {'ok': False, 'code': 'room_yourself', 'address': name, 'handle': handle}
         return None  # Another Session, or nobody: a letter.
     if not token and caller.is_a_definitions_command and name == handle:
         return None  # A script says nothing to a person. Its words wake the Session it belongs to, as they always have.

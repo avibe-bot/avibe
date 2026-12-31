@@ -222,6 +222,29 @@ async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk,
 
 
 @pytest.mark.asyncio
+async def test_a_partner_that_writes_to_its_own_session_is_told_where_its_user_is(talk, monkeypatch):
+    """Its id stands in the environment of every command. Taken for an address the words came back to itself, and nobody heard
+    them (a walk on Windows, 2026-12-31)."""
+    from vibe.cli_send import refusal_text
+
+    tid, _, _, call = await _call(talk, main=True)
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    seen = []
+
+    async def execute(_, ctx):
+        for address, more in (('ses_main', {}), ('ses_main/7', {}), ('ses_main', {'queue': True}), ('ses_main', {'later': True})):
+            seen.append(send_room(None, _request(address, speech_call=ctx.env[ENV], operation_key=uuid4().hex, **more)))
+        return ToolResult(())
+
+    await _tool(tid, call, execute)
+    no = {'ok': False, 'code': 'room_yourself', 'address': 'ses_main', 'handle': 'main'}
+    assert seen == [no, no, None, None]  # Meant for later, or for its next Turn, it is a letter to itself.
+    assert send_room(None, _request('ses_main')) is None  # So it is from a script.
+    assert refusal_text('room_yourself', 'ses_main', None, payload=no) == (
+        'ses_main is your own Session: a letter there comes back to you. Your chat with the user is main.')
+
+
+@pytest.mark.asyncio
 async def test_letter_stamp_is_atomic_and_does_not_follow_the_next_invocation(talk):
     from storage.agent_messages import speech_call
 
