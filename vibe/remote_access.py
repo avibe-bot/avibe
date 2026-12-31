@@ -2011,7 +2011,7 @@ def live_direct_status(config: V2Config, *, wait_for_setting: bool = False) -> d
 
 def _local_ui_healthy(config: V2Config) -> bool:
     try:
-        response = requests.get(f"{origin_service_for_pairing(config)}/health", timeout=1.0)
+        response = tunnel_quality.local_get(f"{origin_service_for_pairing(config)}/health", timeout=1.0)
         return response.ok
     except Exception:
         return False
@@ -5126,7 +5126,7 @@ def _reconcile_orphan_candidate() -> bool:
                 return True
             metrics_url = candidate.get("metrics_url")
             try:
-                ready = isinstance(metrics_url, str) and requests.get(
+                ready = isinstance(metrics_url, str) and tunnel_quality.local_get(
                     f"{metrics_url.rstrip('/')}/ready",
                     timeout=0.5,
                 ).ok
