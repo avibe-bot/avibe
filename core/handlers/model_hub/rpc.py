@@ -273,14 +273,18 @@ async def dispatch_model_hub_rpc(
         # Only publish a scan outside that transition. One read-only worker
         # covers discovery (including resolve) and every project; a late
         # result is discarded and keeps its slot until the syscall returns.
-        async with service._migration_lock:
-            try:
+        # The 10 s hold for the wait behind a takeover too.
+        async def scan() -> dict:
+            async with service._migration_lock:
                 return await read_folder(
                     None, service.migration_scan, opaque_key=(dispatch_model_hub_rpc, operation), timeout=10,
                 )
-            except FolderTimeout:
-                # An empty inventory would let the caller proceed to switch modes.
-                raise ModelHubError("migration_item_conflict", status=409) from None
+
+        try:
+            return await asyncio.wait_for(scan(), 10)
+        except (FolderTimeout, asyncio.TimeoutError):
+            # An empty inventory would let the caller proceed to switch modes.
+            raise ModelHubError("migration_item_conflict", status=409) from None
     if operation == "migration_apply":
         return await service.migration_apply(
             payload.get("item_ids"), payload.get("clean_api_keys", False),

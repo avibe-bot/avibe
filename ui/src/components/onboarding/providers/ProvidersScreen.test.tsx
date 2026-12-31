@@ -3182,4 +3182,188 @@ describe('ProvidersScreen — the engine', () => {
       vi.useRealTimers();
     }
   });
+
+  it('distinguishes disk-full and other download failure causes on both the gateway card and the open dialog Subscription tab', async () => {
+    const diskFull = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    });
+    const diskErr = new ApiCallError('engine_down', 'down');
+    diskErr.reason = 'model_hub_engine_archive_download_failed';
+    diskErr.downloadFailureCause = 'disk_full';
+    serve({ runtime: diskFull, sources: [] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    const view = renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(within(gatewayCard()).getByText('There is not enough disk space for the download. It continues by itself once there is room.')).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(gatewayCard()).getByText('磁盘空间不够，下载没有成功。腾出空间以后会自动继续。')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+
+    // Other cause (e.g. TLS cert or server refusal): card and open dialog Subscription tab share the same copy.
+    view.unmount();
+    const otherCause = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'other',
+        download_progress: null,
+      },
+    });
+    const otherErr = new ApiCallError('engine_down', 'down');
+    otherErr.reason = 'model_hub_engine_archive_download_failed';
+    otherErr.downloadFailureCause = 'other';
+    serve({ runtime: otherCause, sources: [] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(otherErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(otherCause);
+
+    const user = userEvent.setup();
+    renderScreen({ runtimeRead: readyRegion(otherCause) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(within(gatewayCard()).getByText('The download did not finish. It is tried again by itself.')).toBeTruthy();
+
+    await user.click(cardFor('openai'));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('The download did not finish. It is tried again by itself.')).toBeTruthy();
+    expect(dialog.querySelector('.setup-add-wait-icon')).toBeNull();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(dialog).getByText('下载没有成功，会自动再试。')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+  });
+
+  it('keeps + and Add open on disk_full while keeping Continue stopped until download progress resumes', async () => {
+    const diskFull = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    });
+    const diskErr = new ApiCallError('engine_down', 'down');
+    diskErr.reason = 'model_hub_engine_archive_download_failed';
+    diskErr.downloadFailureCause = 'disk_full';
+    const checkedKey = source({
+      id: 'src_checked_disk_full',
+      vendor: 'openai',
+      display_name: 'OpenAI',
+      masked_credential: 'sk-ok-…1234',
+      models: [modelOf('gpt-5')],
+    });
+    serve({ runtime: diskFull, sources: [checkedKey] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    const user = userEvent.setup();
+    const view = renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    // Disk full keeps Continue stopped even with a checked key.
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+
+    // Pressing + still opens AddSourceDialog with the disk-full sentence on Subscription.
+    await user.click(cardFor('anthropic'));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('There is not enough disk space for the download. It continues by itself once there is room.')).toBeTruthy();
+    view.unmount();
+
+    // Once space is freed and the server reports live download_progress beside the prior disk_full cause,
+    // the card switches back to downloading progress, + works, and Continue unlocks for the checked key.
+    const retryingWithProgress = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+      },
+    });
+    serve({ runtime: retryingWithProgress, sources: [checkedKey] });
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(retryingWithProgress);
+
+    renderScreen({ runtimeRead: readyRegion(retryingWithProgress) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
+    expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+
+    await user.click(cardFor('anthropic'));
+    const resumedDialog = await screen.findByRole('dialog');
+    expect(within(resumedDialog).getByText(/23 of 54/)).toBeTruthy();
+  });
+
+  it('still checks a saved API key on disk_full (401 -> rejected, good -> connected while Continue stays stopped)', async () => {
+    const diskFull = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    });
+    const diskErr = new ApiCallError('engine_down', 'down');
+    diskErr.reason = 'model_hub_engine_archive_download_failed';
+    diskErr.downloadFailureCause = 'disk_full';
+
+    // 1. Saved key refused with 401 -> card shows rejected (not a green tick) after 1 check.
+    const badKey = savedKey('src_bad_disk_full', 'openai');
+    serve({
+      runtime: diskFull,
+      sources: [badKey],
+      listing: { src_bad_disk_full: rejectedListing(401) },
+    });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    const view = renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(cardFor('openai').dataset.check).toBe('rejected'));
+    expect(vi.mocked(modelsApi.refreshSource)).toHaveBeenCalledTimes(1);
+    expect(within(cardFor('openai')).getByText(/Key rejected \(401\)/)).toBeTruthy();
+    expect(summary()?.dataset.tone).toBe('error');
+    view.unmount();
+
+    // 2. Saved key passes listing -> card shows Connected, while Continue stays disabled on disk_full.
+    vi.clearAllMocks();
+    const goodKey = savedKey('src_good_disk_full', 'openai');
+    serve({
+      runtime: diskFull,
+      sources: [goodKey],
+      listing: { src_good_disk_full: ['gpt-5'] },
+    });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(cardFor('openai').dataset.check).toBe('connected'));
+    expect(within(cardFor('openai')).getByText(/Connected/)).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+  });
 });

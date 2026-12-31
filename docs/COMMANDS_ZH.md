@@ -951,7 +951,7 @@ Session 或 fork）设置模型，该 Session 会沿用它。新 Session
 | 子命令 | 作用 |
 | --- | --- |
 | `vibe runs list` | 列出调用方 Session 最近的 run；`--session-id <id>` 查看其他 Session，`--global` 查看所有 Session |
-| `vibe runs show <run_id> [--brief]` | 查看单个 run |
+| `vibe runs show <run_id> [--brief]` | 查看单个 run，用它的 id，或 `vibe send` 打印的地址（`main/57`） |
 | `vibe runs cancel <run_id>` | 请求取消 run；若该 run 的输入已进入正在运行的 Session turn，会像 Session Stop 一样停止整个 turn，同一 turn 中的其他 run 也会一起停止 |
 
 ## 6. 推荐心智模型

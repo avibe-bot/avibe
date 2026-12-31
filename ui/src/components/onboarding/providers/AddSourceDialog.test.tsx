@@ -94,6 +94,7 @@ type Options = {
   writable?: boolean;
   apiKeyWritable?: boolean;
   engineWaiting?: 'downloading' | 'stopped' | 'starting' | null;
+  downloadFailureCause?: 'offline' | 'disk_full' | 'other' | null;
   downloadProgress?: { downloaded_bytes: number; total_bytes?: number } | null;
 };
 
@@ -107,6 +108,7 @@ const renderDialog = ({
   writable = true,
   apiKeyWritable,
   engineWaiting = null,
+  downloadFailureCause = null,
   downloadProgress = null,
 }: Options = {}) => {
   const view = render(
@@ -119,6 +121,7 @@ const renderDialog = ({
         writable={writable}
         apiKeyWritable={apiKeyWritable}
         engineWaiting={engineWaiting}
+        downloadFailureCause={downloadFailureCause}
         downloadProgress={downloadProgress}
         sources={sources}
         sourceReads={createSourceCollectionReadAuthority()}
@@ -140,6 +143,7 @@ const renderDialog = ({
         writable={next.writable ?? writable}
         apiKeyWritable={next.apiKeyWritable ?? apiKeyWritable}
         engineWaiting={next.engineWaiting !== undefined ? next.engineWaiting : engineWaiting}
+        downloadFailureCause={next.downloadFailureCause !== undefined ? next.downloadFailureCause : downloadFailureCause}
         downloadProgress={next.downloadProgress !== undefined ? next.downloadProgress : downloadProgress}
         sources={next.sources ?? sources}
         sourceReads={createSourceCollectionReadAuthority()}
@@ -952,15 +956,38 @@ describe('AddSourceDialog — what comes back from an authorization', () => {
     });
     expect(within(body()).getByText('What the models need is still downloading. You can sign in here afterwards.')).toBeTruthy();
 
-    // Stopped download reuses the stopped-download wording with NO spinner.
+    // Stopped download reuses the stopped-download wording with NO spinner, by cause.
     rerender({
       vendor: 'openai',
       writable: false,
       apiKeyWritable: true,
       engineWaiting: 'stopped',
+      downloadFailureCause: 'offline',
       downloadProgress: null,
     });
     expect(within(body()).getByText('The download did not finish. It continues by itself once you are online.')).toBeTruthy();
+    expect(body().querySelector('.setup-add-wait-icon')).toBeNull();
+
+    rerender({
+      vendor: 'openai',
+      writable: false,
+      apiKeyWritable: true,
+      engineWaiting: 'stopped',
+      downloadFailureCause: 'disk_full',
+      downloadProgress: null,
+    });
+    expect(within(body()).getByText('There is not enough disk space for the download. It continues by itself once there is room.')).toBeTruthy();
+    expect(body().querySelector('.setup-add-wait-icon')).toBeNull();
+
+    rerender({
+      vendor: 'openai',
+      writable: false,
+      apiKeyWritable: true,
+      engineWaiting: 'stopped',
+      downloadFailureCause: 'other',
+      downloadProgress: null,
+    });
+    expect(within(body()).getByText('The download did not finish. It is tried again by itself.')).toBeTruthy();
     expect(body().querySelector('.setup-add-wait-icon')).toBeNull();
 
     // Starting (between downloaded and running) shows Starting Model Hub with spinner.

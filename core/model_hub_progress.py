@@ -10,6 +10,9 @@ from core.handlers.model_hub.resolver import parse_model_hub_timestamp
 from vibe.i18n import t
 
 
+ENGINE_MISSING_LONG_WAIT_SECONDS = 600
+
+
 def recovery_snapshot(controller: Any, turn_id: str | None) -> list[dict]:
     if not isinstance(turn_id, str) or not turn_id.strip():
         return []
@@ -62,6 +65,8 @@ def recovery_status_text(
             continue
         phase = snapshot.get("phase")
         if snapshot.get("reason") == "engine_missing":
+            if age >= ENGINE_MISSING_LONG_WAIT_SECONDS:
+                return t("modelHub.recovery.engine_missing_long", language)
             return t("modelHub.recovery.engine_missing", language)
         if phase == "attempting":
             return t("modelHub.recovery.attempting", language)

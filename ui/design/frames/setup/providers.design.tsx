@@ -228,6 +228,37 @@ const designFrames = frames([
     errorReason: 'model_hub_engine_archive_download_failed',
     api: offlineUnchecked,
   }, { width: 390, height: 844 }),
+  screen('gateway-download-disk-full', '设置向导 · 模型供应商 · 磁盘空间不够导致下载中断', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'disk_full',
+  }),
+  screen('gateway-download-disk-full-phone', '设置向导 · 模型供应商 · 磁盘空间不够导致下载中断（手机）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'disk_full',
+  }, { width: 390, height: 844 }),
+  screen('gateway-download-other', '设置向导 · 模型供应商 · 其他原因导致下载中断', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'other',
+  }),
+  screen('add-waiting-subscription-other', '设置向导 · 模型供应商 · 其他原因中断打开窗口（订阅页提示）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'other',
+  }, {
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
   screen('scan-silent-folder', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（已有供应商）', {
     sources: [anthropicKey],
     api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
