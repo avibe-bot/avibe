@@ -61,8 +61,12 @@ def test_all_that_failed_stand_in_one_line_behind_what_arrived(files, platform, 
 def test_a_file_that_does_not_exist_is_named_without_its_folder(tmp_path):
     app = App()
     gone = tmp_path / "geheim" / "plan.pdf"
-    _send(app, (str(gone), gone), (f"file://{gone}", gone), ("", gone))
+    names = (str(gone), f"FILE://{gone}", "", "geheim/plan.pdf", r"..\geheim\plan", "Plan (~/geheim/plan.pdf)")
+    _send(app, *((name, gone) for name in names))
     assert app.there == [("T", "文件没发出来：plan.pdf")]
+    app.there.clear()
+    _send(app, ("", f"{tmp_path}/ordner/"), ("", "/"))
+    assert app.there == [("T", "文件没发出来：ordner、/")]
 
 
 def test_a_picture_with_words_for_a_name_gets_its_ending_and_a_long_name_keeps_it(files, tmp_path):
@@ -126,6 +130,32 @@ def test_a_name_is_no_markdown_and_calls_nobody(tmp_path):
     shown = SlackBot(SlackConfig(bot_token="xoxb-t"))._convert_markdown_to_slack_mrkdwn(app.there[0][1])
     shown = shown.replace("\u034f", "")  # What the adapter puts in so that Slack styles nothing.
     assert shown == "文件没发出来：a_b_c *x* &lt;!channel&gt;.pdf"
+
+
+def test_a_name_calls_nobody_in_discord_or_telegram(tmp_path):
+    app = App()
+    _send(app, ("<@123456789> @alice.pdf", tmp_path / "weg.pdf"), platform="discord")
+    ((_, line),) = app.there
+    assert "<@123" not in line and "@alice" not in line and line.replace("\u200b", "").endswith(r"\<@123456789\> @alice.pdf")
+
+
+@pytest.mark.parametrize("answer", [{"ok": True, "file": None, "files": []}, {"ok": True}])
+def test_a_slack_answer_without_an_id_is_no_failure(files, answer):
+    from config.v2_config import SlackConfig
+    from modules.im.slack import SlackBot
+
+    bot, said = SlackBot(SlackConfig(bot_token="xoxb-t")), []
+
+    async def upload(**_kwargs):
+        return answer
+
+    async def send_message(context, text, parse_mode=None, reply_to=None):
+        said.append(text)
+
+    bot._ensure_clients = lambda: None
+    bot.web_client, bot.send_message = type("Web", (), {"files_upload_v2": staticmethod(upload)})(), send_message
+    _send(bot, ("报告.pdf", files["报告.pdf"]))
+    assert said == []
 
 
 def test_a_file_too_large_for_the_real_slack_adapter_is_said(tmp_path):

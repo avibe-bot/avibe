@@ -1218,7 +1218,7 @@ class FeishuBot(BaseIMClient):
 
             if not response.success():
                 raise SendRejected(f"Feishu file message failed: {response.msg}")
-            return response.data.get("message_id")
+            return (response.data or {}).get("message_id") or ""
         except Exception as exc:
             logger.error("Error uploading file to Feishu: %s", exc)
             raise
@@ -1267,7 +1267,7 @@ class FeishuBot(BaseIMClient):
 
             if not response.success():
                 raise SendRejected(f"Feishu image message failed: {response.msg}")
-            return response.data.get("message_id")
+            return (response.data or {}).get("message_id") or ""
         except Exception as exc:
             logger.error("Error uploading image to Feishu: %s", exc)
             raise

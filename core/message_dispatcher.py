@@ -225,13 +225,15 @@ def _written_files(
 
 
 def _file_name_said(link: FileLink, lost: LostFile) -> str:
-    """The name the Agent gave the file, for a line in a chat: never where it lies, and never read as Markdown."""
+    """The name the Agent gave the file, for a line in a chat: never where it lies, never read as Markdown or a mention."""
     name = " ".join(lost.name.split())
-    if (link.path and link.path in name) or re.match(r"(?:file:|~?[/\\]|[A-Za-z]:[/\\])", name):
-        name = re.split(r"[/\\]", link.path.rstrip("/\\"))[-1]
+    if not name or re.search(r"[/\\]", name):  # Whatever way a folder is written, there is a stroke in it.
+        name = re.split(r"[/\\]", link.path.rstrip("/\\"))[-1] or "/"
     if not Path(name).suffix:  # As the file itself is titled.
         name += Path(link.path).suffix
-    return re.sub(r"([\\`*_~\[\]<>|])", r"\\\1", name if len(name) <= 120 else f"{name[:100]}…{name[-19:]}")
+    name = name if len(name) <= 120 else f"{name[:100]}…{name[-19:]}"
+    # Discord and Telegram find a mention behind a backslash too, not one that is cut apart.
+    return re.sub(r"([\\`*_~\[\]<>|])", r"\\\1", name).replace("@", "@\u200b")
 
 
 class ActivityOutputDeliveryError(RuntimeError):
