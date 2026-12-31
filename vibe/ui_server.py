@@ -2437,6 +2437,7 @@ def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
     """
     from sqlalchemy.exc import SQLAlchemyError
     from storage import known_devices
+    from storage.agent_session_rows import try_reserve_write_lock
     from storage.db import get_cached_sqlite_engine
 
     sid = str(identity.get("browser_session_id") or "")
@@ -2455,10 +2456,12 @@ def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
                 token = base64.urlsafe_b64encode(
                     hmac.digest(secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")).rstrip(b"=").decode("ascii")
                 g.new_device_cookie = token
-            with engine.begin() as conn:
-                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            with engine.connect() as conn:
+                if not try_reserve_write_lock(conn):
+                    return  # Somebody is writing. This request does not wait for that; the next one asks again.
                 known_devices.take_over(conn, binding=binding, subject=str(identity["sub"]), session_id=sid,
                                         browser=known_devices.browser_hash(token), now=int(time.time()))
+                conn.commit()
     except (OSError, SQLAlchemyError):
         logger.warning("a signed-in device could not be remembered yet")
         return

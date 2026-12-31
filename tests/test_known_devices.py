@@ -179,6 +179,17 @@ def test_the_link_ends_exactly_that_device_and_only_when_pressed(install, monkey
     assert listing(stranger)
 
 
+def test_an_old_session_never_waits_for_the_store(install, monkeypatch):
+    browser = new_browser()
+    browser.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
+    with get_cached_sqlite_engine().connect() as other:
+        other.exec_driver_sql("BEGIN IMMEDIATE")
+        began = time.monotonic()
+        assert browser.get("/api/devices", base_url=ORIGIN).status_code == 200
+        assert time.monotonic() - began < 2 and not rows(remote_known_devices)
+    assert browser.get("/api/devices", base_url=ORIGIN).status_code == 200 and len(rows(remote_known_devices)) == 1
+
+
 @pytest.mark.parametrize("path", ["one", "others"])
 def test_what_is_signed_out_after_its_sign_in_ran_out_is_forgotten_too(install, monkeypatch, path):
     """The list still shows a device that only gets notifications. Another account's, and the one that asks, stay known."""
@@ -225,7 +236,7 @@ def desktop_run(monkeypatch, install, installation):
 def test_a_desktop_app_that_forgets_its_cookie_is_told_about_once(install, monkeypatch):
     first = desktop_run(monkeypatch, install, "installation-1")
     told, written = owed(), rows(remote_known_devices)[0]
-    assert told["next_at"] > told["created_at"] + 60, "nobody is told before the app could say which computer it is"
+    assert told["next_at"] == told["created_at"], "whoever calls himself a Desktop app gains no time where none was here"
     again = desktop_run(monkeypatch, install, "installation-1")
     device, = rows(remote_known_devices)
     assert owed()["id"] == told["id"] and owed()["device_key"] == device["key"]
@@ -233,6 +244,7 @@ def test_a_desktop_app_that_forgets_its_cookie_is_told_about_once(install, monke
     assert kinds().count("firstSignedIn") == 1 and kinds().count("signedIn") == 1
     # Another computer is another device, and so is this one once it was signed out.
     desktop_run(monkeypatch, install, "installation-2")
+    assert sorted(row["next_at"] - row["created_at"] for row in rows(remote_new_device_mails)) == [0, 25], "time to say which computer it is"
     assert len(rows(remote_new_device_mails)) == 2 and kinds().count("firstSignedIn") == 2
     assert ask(new_browser(), "/auth/new-device/end", told["token"])["state"] == "done"
     for each in (first, again):
