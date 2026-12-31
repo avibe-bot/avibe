@@ -369,6 +369,7 @@ def test_the_job_starts_the_old_program_again_only_when_it_had_stopped_it(monkey
     class Switch:
         def __init__(self, program, *, why):
             assert (program, why) == (NEW, "update")
+            self.came_from = OLD
 
         def go_back(self):
             return stopped
@@ -383,6 +384,7 @@ def test_the_job_starts_the_old_program_again_only_when_it_had_stopped_it(monkey
     assert code != 0 and len(jobs) == runs
     if stopped:
         assert (jobs[1]["trigger"], jobs[1]["delay_seconds"], jobs[1].get("switch")) == ("program-layer-back", 0.0, None)
+        assert jobs[1]["back_to"] == OLD  # The record says so, and no other restart begins beside it.
 
 
 def test_a_change_does_not_start_beside_a_restart_that_is_under_way(monkeypatch, tmp_path):
@@ -428,7 +430,8 @@ def test_the_restart_command_carries_the_program(monkeypatch, tmp_path):
         ({"program": NEW, "state": "running"}, "changing"),
         ({"program": NEW, "state": "failed"}, "failed"),
         ({"program": NEW, "state": "succeeded"}, None),
-        ({"state": "running"}, None),  # An ordinary restart, and the one that brings the old program back.
+        ({"program": OLD, "state": "running"}, "changing"),  # On the way back to it.
+        ({"state": "running"}, None),  # An ordinary restart.
         ({}, None),
     ],
 )
