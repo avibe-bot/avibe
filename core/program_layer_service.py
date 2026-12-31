@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 _INTERVAL_SECONDS = 60.0
 #: After a layer could not be installed: a full disk or a bad download is not asked again every minute.
 _RETRY_SECONDS = 15 * 60.0
+#: After a restart that leaves a withdrawn layer was asked for, and after it was refused.
+_LEAVING_SECONDS = 10 * 60.0
+_LEAVE_AGAIN_SECONDS = 2 * 60.0
 
 
 def takes_prereleases() -> bool:
@@ -47,7 +50,7 @@ class ProgramLayerService:
         self._change = _request_change if change is None else change
         self._task: asyncio.Task | None = None
         self._retry_at = 0.0
-        self._leaving = False
+        self._leave_at = 0.0
 
     def start(self) -> None:
         """Called once this service is ready, which is what the loader's count of failed starts waits for."""
@@ -89,10 +92,8 @@ class ProgramLayerService:
         except (LayerError, DependencyNetworkError, OSError, ValueError) as exc:
             logger.debug("The program layer index was not used: %s", exc)
         if (why := self.layers.must_leave()) is not None:
-            if not self._leaving:
-                logger.warning("Leaving program layer %s: %s", self.layers.active, why)
-                self._leaving = True
-                self._change(self.layers.previous(), "withdrawn")
+            if time.monotonic() >= self._leave_at:
+                self._leave(why)
             return
         self._copy_the_database()
         if not self._wanted() or time.monotonic() < self._retry_at:
@@ -103,6 +104,15 @@ class ProgramLayerService:
         except (LayerError, DependencyNetworkError, OSError) as exc:
             self._retry_at = time.monotonic() + _RETRY_SECONDS
             logger.warning("The offered program layer was not installed: %s", exc)
+
+    def _leave(self, why: str) -> None:
+        logger.warning("Leaving program layer %s: %s", self.layers.active, why)
+        self._leave_at = time.monotonic() + _LEAVE_AGAIN_SECONDS
+        result = self._change(self.layers.previous(), "withdrawn")
+        if result.get("ok") is False:
+            logger.warning("The program layer could not be left yet: %s", result.get("error") or result.get("message"))
+        else:
+            self._leave_at = time.monotonic() + _LEAVING_SECONDS
 
     def _copy_the_database(self) -> None:
         """The day's copy, which a layer needs before it may start."""

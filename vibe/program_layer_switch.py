@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import IO
 
 from core.process_isolation import isolated_subprocess_kwargs
-from core.program_layer import SEALED, LayerError, ProgramLayers, layer_sequence
+from core.program_layer import GONE_BACK_FROM, SEALED, LayerError, ProgramLayers, layer_sequence
 from vibe import runtime, switch_proof
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,8 @@ _ENGINE_LIMIT_SECONDS = 180.0
 _OUTSIDE_LIMIT_SECONDS = 120.0
 _OUTSIDE_PAUSE_SECONDS = 3.0
 _PROBE_LIMIT_SECONDS = 60.0
+#: A withdrawn layer stays this long when even the sealed program did not start.
+_STAY_SECONDS = 60 * 60.0
 
 
 def request_change(program: str, *, why: str) -> dict:
@@ -55,7 +57,7 @@ class ProgramSwitch:
         self.program = program
         self.why = why
         self.layers = ProgramLayers() if layers is None else layers
-        self.came_from = self.layers.active or SEALED
+        self.came_from = self._running() if self.layers.available else SEALED
         self.touches: tuple[str, ...] = ()
         self._secret = secrets.token_hex(32)
         self._stopping = False
@@ -133,19 +135,36 @@ class ProgramSwitch:
             return self._fail(f"not reachable from outside: {missing}")
         self.layers.commit(self.program, came_from=self.came_from, why=self.why)
         if not self._forward and self.came_from != SEALED:
-            self.layers.reject(self.came_from, why="gone back from")
+            self.layers.reject(self.came_from, why=GONE_BACK_FROM)
         return None
 
     def go_back(self) -> bool:
-        """After a failed job: whether the old program has to be started again. The layer is not offered any more."""
+        """After a failed job: whether this job's own program has to be started again.
+
+        A layer that did not start is not offered any more, and back does not lead to it.
+        """
 
         if not self._stopping:
             return False
-        if self._forward:
+        if self.program != SEALED:
             self.layers.reject(self.program, why=self._failure or "did not start")
+        elif self.why == "withdrawn":
+            self.layers.stay(_STAY_SECONDS)
         return True
 
     # ----- how ---------------------------------------------------------------
+
+    def _running(self) -> str:
+        """The program of the service that runs now.
+
+        This job may already be another one: the interpreter that started it
+        refuses a layer whose key was thrown out, and runs the sealed program.
+        """
+
+        from vibe import internal_client
+
+        runs = (internal_client.health_identity_sync() or {}).get("program")
+        return runs if isinstance(runs, str) else self.layers.active or SEALED
 
     @property
     def _forward(self) -> bool:

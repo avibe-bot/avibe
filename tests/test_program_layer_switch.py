@@ -43,6 +43,9 @@ class Layers:
     def reject(self, name, *, why):
         self.records.append(("reject", name, why))
 
+    def stay(self, seconds):
+        self.records.append(("stay",))
+
 
 @pytest.fixture
 def copies(monkeypatch):
@@ -58,9 +61,10 @@ def copies(monkeypatch):
 def switch(tmp_path, monkeypatch, copies):
     monkeypatch.setattr(ProgramSwitch, "_fetch_engine", lambda self, log: "done")
 
-    def make(program=NEW, **about):
+    def make(program=NEW, *, runs=None, why="update", **about):
         layers = Layers(tmp_path, **about)
-        return ProgramSwitch(program, why="update", layers=layers), layers
+        answers(monkeypatch, runs or layers.active)
+        return ProgramSwitch(program, why=why, layers=layers), layers
 
     return make
 
@@ -92,6 +96,24 @@ def test_what_may_not_run_is_refused_before_anything_stops(switch, program, abou
     change, layers = switch(program, **about)
     assert change.prepare(io.StringIO()).startswith("program refused:")
     assert change.go_back() is False and layers.records == []
+
+
+def test_the_program_that_is_left_is_the_one_that_runs_not_the_one_this_job_was_started_as(switch, monkeypatch):
+    # The key of the running layer was thrown out, so the job's own interpreter already runs the sealed program.
+    change, layers = switch(SEALED, runs=NEW, active=None, why="withdrawn")
+    assert change.prepare(io.StringIO()) is None
+    change.stopping()
+    answers(monkeypatch, SEALED)
+    assert change.ready() is None
+    assert layers.records == [("commit", SEALED, NEW, "withdrawn"), ("reject", NEW, "gone back from")]
+
+
+@pytest.mark.parametrize(("program", "record"), [(OLD, ("reject", OLD, "did not start")), (SEALED, ("stay",))])
+def test_when_what_is_gone_back_to_does_not_start_it_is_not_tried_every_minute(switch, program, record):
+    change, layers = switch(program, active=NEW, why="withdrawn")
+    assert change.prepare(io.StringIO()) is None
+    change.stopping()
+    assert change.go_back() is True and layers.records == [record]
 
 
 def test_without_the_days_copy_nothing_stops(switch, monkeypatch):
