@@ -134,6 +134,25 @@ const designFrames = frames([
     render: migration,
   },
   {
+    name: 'silent-one-shell',
+    title: '迁移配置 · 导入完成，1 个项目未回应且保留终端启动文件里的 Key',
+    width: 1000,
+    height: 820,
+    status: 'shipped',
+    fixtures: {
+      api: {
+        ...baseApi,
+        '/api/models/migration/scan': ok({ scan: { items: [...items, silentItem], silent_projects: silentOne } }),
+        '/api/models/migration/apply': ok({ applied: 2, sources: [], added_to: [], silent_projects: silentOne, shell_kept: true }),
+      },
+    },
+    click: [
+      'role=checkbox[name="{t:settings.models.migration.cleanApiKeys}"]',
+      'role=button[name="{t:settings.models.migration.apply}"]',
+    ],
+    render: migration,
+  },
+  {
     name: 'silent-three-closed',
     title: '迁移配置 · 导入完成，3 个项目未回应（收起）',
     width: 1000,

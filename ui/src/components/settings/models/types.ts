@@ -1754,4 +1754,6 @@ export type MigrationApplyResult = {
   sources: Source[];
   /** Projects this import left out because their folder did not answer. */
   silent_projects?: string[];
+  /** True when API-key cleanup was requested and a shell startup line stayed in place for a silent project. */
+  shell_kept?: boolean;
 };

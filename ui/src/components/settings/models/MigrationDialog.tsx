@@ -158,11 +158,14 @@ export const SilentProjectsNotice: React.FC<{
   projects: readonly string[];
   /** `applied` uses the post-import sentence; `scan` reuses `blocked.silent` before apply. */
   mode?: 'applied' | 'scan';
+  /** True when cleanup was chosen and a shell startup line stayed in place for a silent project.
+   *  Shown only inside the dialog/report box (`!inline && mode === 'applied'`), never without silent projects. */
+  shellKept?: boolean;
   /** Inline layout for Setup's footer notice; boxed layout for MigrationDialog. */
   inline?: boolean;
   /** Optional trailing action placed beside the sentence (e.g. Retry on Setup). */
   action?: React.ReactNode;
-}> = ({ projects, mode = 'applied', inline = false, action }) => {
+}> = ({ projects, mode = 'applied', shellKept = false, inline = false, action }) => {
   const { t } = useTranslation();
   const names = React.useMemo(
     () => projects.map((name) => name.trim()).filter(Boolean),
@@ -183,6 +186,13 @@ export const SilentProjectsNotice: React.FC<{
     : single
       ? t('settings.models.migration.silentProjects.one', { name: names[0] })
       : t('settings.models.migration.silentProjects.many', { count: names.length });
+  const shellSentence = !inline && mode === 'applied' && shellKept === true
+    ? t(
+      single
+        ? 'settings.models.migration.silentProjects.shellKeptOne'
+        : 'settings.models.migration.silentProjects.shellKeptMany',
+    )
+    : null;
 
   const toggle = !single ? (
     <Button
@@ -238,6 +248,7 @@ export const SilentProjectsNotice: React.FC<{
       ) : (
         <p>{sentence}</p>
       )}
+      {shellSentence && <p>{shellSentence}</p>}
       {toggle}
       {!single && open && (
         <ul
@@ -267,9 +278,10 @@ const MigrationReport: React.FC<{
   completed: number;
   remaining: number;
   silentProjects: readonly string[];
+  shellKept: boolean;
   onContinue: () => void;
   onDone: () => void;
-}> = ({ phase, completed, remaining, silentProjects, onContinue, onDone }) => {
+}> = ({ phase, completed, remaining, silentProjects, shellKept, onContinue, onDone }) => {
   const { t } = useTranslation();
   const running = phase.kind === 'applying';
   return (
@@ -295,7 +307,7 @@ const MigrationReport: React.FC<{
         )}
       </div>
       {!running && silentProjects.length > 0 && (
-        <SilentProjectsNotice projects={silentProjects} />
+        <SilentProjectsNotice projects={silentProjects} shellKept={shellKept} />
       )}
       {!running && (
         <div className="flex items-center justify-end gap-2 border-t border-border pt-4">
@@ -405,6 +417,8 @@ export const MigrationDialog: React.FC<{
   const [completed, setCompleted] = React.useState(0);
   /** Projects left out by the last successful import because their folder did not answer. */
   const [appliedSilentProjects, setAppliedSilentProjects] = React.useState<string[]>([]);
+  /** Whether the last import left a shell startup line in place for a silent project. */
+  const [appliedShellKept, setAppliedShellKept] = React.useState(false);
   /** In Settings scope, keep the dialog open after apply when silent projects were left out
    *  so the user reads the notice and closes it themselves. */
   const [settingsDone, setSettingsDone] = React.useState(false);
@@ -423,6 +437,7 @@ export const MigrationDialog: React.FC<{
     setCleanApiKeys(false);
     setApplyError(null);
     setAppliedSilentProjects([]);
+    setAppliedShellKept(false);
     setSettingsDone(false);
   }, [open]);
 
@@ -521,9 +536,11 @@ export const MigrationDialog: React.FC<{
       const result = await modelsApi.applyMigration(ids, selectsApiKeys && cleanApiKeys);
       if (!aliveRef.current) return;
       const silentProjects = (result.silent_projects ?? []).map((name) => name.trim()).filter(Boolean);
+      const shellKept = silentProjects.length > 0 && result.shell_kept === true;
       showToast(t('settings.models.migration.applied', { count: result.applied }) as string, 'success');
       setCompleted((prior) => prior + result.applied);
       setAppliedSilentProjects(silentProjects);
+      setAppliedShellKept(shellKept);
       if (silentProjects.length > 0) onApplied?.(result.applied, silentProjects);
       else onApplied?.(result.applied);
       // Setup reports what landed and what is left rather than vanishing; the
@@ -591,8 +608,10 @@ export const MigrationDialog: React.FC<{
             completed={completed}
             remaining={remaining}
             silentProjects={appliedSilentProjects}
+            shellKept={appliedShellKept}
             onContinue={() => {
               setAppliedSilentProjects([]);
+              setAppliedShellKept(false);
               setPhase({ kind: 'select' });
             }}
             onDone={onClose}
@@ -679,7 +698,7 @@ export const MigrationDialog: React.FC<{
               <SilentProjectsNotice mode="scan" projects={scanSilentProjects} />
             )}
             {showPostImportSilent && (
-              <SilentProjectsNotice projects={appliedSilentProjects} />
+              <SilentProjectsNotice projects={appliedSilentProjects} shellKept={appliedShellKept} />
             )}
           </div>
         )}

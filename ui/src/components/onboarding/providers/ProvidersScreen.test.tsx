@@ -3297,6 +3297,7 @@ describe('ProvidersScreen — the engine', () => {
         applied: 1,
         sources: [importedOpenAI],
         silent_projects: ['Archive'],
+        shell_kept: true,
       });
 
       const { handle } = renderScreen();
@@ -3321,11 +3322,15 @@ describe('ProvidersScreen — the engine', () => {
         await Promise.resolve();
       });
 
-      // Inside the setup dialog report, the neutral sentence names the left-out project.
+      // Inside the setup dialog report, the neutral sentence names the left-out project
+      // and includes the shell-kept sentence when shell_kept is true.
       const sentence = '"Archive" didn\'t respond, so the keys in it weren\'t imported this time. They will be listed again once it is back.';
       expect(within(dialog).getByText(sentence)).toBeTruthy();
+      expect(within(dialog).getByText(
+        'The key in your shell startup file was left in place, because that project may still use it. Once the project is back, both are listed again and you can clean them up then.',
+      )).toBeTruthy();
 
-      // Close the dialog: the setup screen shows the same sentence calmly with Retry.
+      // Close the dialog: the setup screen footer shows only the left-out sentence calmly with Retry (never shell_kept).
       fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }));
       await act(async () => {
         await Promise.resolve();
@@ -3335,6 +3340,7 @@ describe('ProvidersScreen — the engine', () => {
       const notice = document.querySelector<HTMLElement>('.setup-scan-notice');
       expect(notice).toBeTruthy();
       expect(within(notice!).getByText(sentence)).toBeTruthy();
+      expect(within(notice!).queryByText(/shell startup file/)).toBeNull();
       expect(within(notice!).getByRole('button', { name: 'Retry' })).toBeTruthy();
 
       // 30s later, Archive comes back: the notice clears and its Anthropic key appears as

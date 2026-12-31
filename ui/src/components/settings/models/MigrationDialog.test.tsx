@@ -1342,4 +1342,116 @@ describe('MigrationDialog — silent projects left out', () => {
     expect(within(notice).getByText('Archive')).toBeTruthy();
     expect(within(notice).getByText("Avibe can't read this project's folder right now.")).toBeTruthy();
   });
+
+  it('shows the shell-kept sentence directly inside the notice box for one silent project, in en and zh, and in the setup report', async () => {
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({
+      items: [CODEX_KEY, SILENT_ROW],
+      silent_projects: ['Archive'],
+    });
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValue({
+      applied: 1,
+      sources: [],
+      silent_projects: ['Archive'],
+      shell_kept: true,
+    });
+    renderDialog();
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('OpenAI');
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    const notice = await within(dialog).findByRole('status');
+    expect(within(notice).getByText(
+      '"Archive" didn\'t respond, so the keys in it weren\'t imported this time. They will be listed again once it is back.',
+    )).toBeTruthy();
+    expect(within(notice).getByText(
+      'The key in your shell startup file was left in place, because that project may still use it. Once the project is back, both are listed again and you can clean them up then.',
+    )).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(within(notice).getByText(
+      '你终端启动文件里的 Key 这次没有清理，因为那个项目可能还在用。项目回来以后会一起列出来，那时再清理。',
+    )).toBeTruthy();
+    await act(async () => { await i18n.changeLanguage('en'); });
+  });
+
+  it('shows the plural shell-kept sentence for several silent projects in both settings dialog and setup report', async () => {
+    const silentProjects = ['Archive', 'Client Labs', 'Studio Backup'];
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValue({
+      applied: 1,
+      sources: [],
+      silent_projects: silentProjects,
+      shell_kept: true,
+    });
+    renderSetup({ scan: [CODEX_KEY, SILENT_ROW], after: [[]] });
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('checkbox', { name: /sk-…9f21/ }));
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    await within(dialog).findByText('Migrated 1 configuration item');
+    expect(within(dialog).getByText(
+      'The key in your shell startup file was left in place, because those projects may still use it. Once those projects are back, all of them are listed again and you can clean them up then.',
+    )).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(within(dialog).getByText(
+      '你终端启动文件里的 Key 这次没有清理，因为这些项目可能还在用。项目回来以后会一起列出来，那时再清理。',
+    )).toBeTruthy();
+    await act(async () => { await i18n.changeLanguage('en'); });
+  });
+
+  it('never shows the shell-kept sentence when shell_kept is false/missing or when there are no silent projects', async () => {
+    // 1. shell_kept: false with a silent project -> no shell-kept sentence.
+    vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({
+      items: [CODEX_KEY, SILENT_ROW],
+      silent_projects: ['Archive'],
+    });
+    vi.spyOn(modelsApi, 'applyMigration').mockResolvedValueOnce({
+      applied: 1,
+      sources: [],
+      silent_projects: ['Archive'],
+      shell_kept: false,
+    });
+    renderDialog();
+    const user = userEvent.setup();
+
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText('OpenAI');
+    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
+
+    const notice = await within(dialog).findByRole('status');
+    expect(within(notice).queryByText(/shell startup file|终端启动文件/)).toBeNull();
+    cleanup();
+
+    // 2. shell_kept: true without any silent projects -> dialog closes normally in settings and shows nothing in setup.
+    const onClose = vi.fn();
+    vi.mocked(modelsApi.scanMigration).mockResolvedValue({ items: [CODEX_KEY] });
+    vi.mocked(modelsApi.applyMigration).mockResolvedValueOnce({
+      applied: 1,
+      sources: [],
+      silent_projects: [],
+      shell_kept: true,
+    });
+    renderDialog({ onClose });
+    const dialog2 = await screen.findByRole('dialog');
+    await within(dialog2).findByText('OpenAI');
+    await user.click(within(dialog2).getByRole('button', { name: 'Start migration' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    cleanup();
+
+    vi.mocked(modelsApi.applyMigration).mockResolvedValueOnce({
+      applied: 1,
+      sources: [],
+      shell_kept: true,
+    });
+    renderSetup({ scan: [CODEX_KEY], after: [[]] });
+    const setupDialog = await screen.findByRole('dialog');
+    await user.click(within(setupDialog).getByRole('checkbox', { name: /sk-…9f21/ }));
+    await user.click(within(setupDialog).getByRole('button', { name: 'Start migration' }));
+    await within(setupDialog).findByText('Migrated 1 configuration item');
+    expect(within(setupDialog).queryByText(/shell startup file|终端启动文件/)).toBeNull();
+  });
 });
