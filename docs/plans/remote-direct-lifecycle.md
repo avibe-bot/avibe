@@ -57,7 +57,11 @@ however long nothing is heard. In silence an endpoint that a yes opened stays
 open with the same key, relay policy included, until 7 days after the **last
 yes** (`SILENCE_MAX_AGE_SECONDS`; sleep counts; a failed request moves nothing).
 Seven days because the backend stops renewing an instance's certificate after as
-long without a report. During the silence nothing is started: no certificate is
+long without a report. **The switch from outside:** a yes may carry
+`direct_silence_max_seconds`, an integer from 0 to our own limit; that yes is
+then kept in silence only so long, and `0` is the old rule (15 minutes without
+an answer close). Anything else in that field is ignored. So the backend can
+shorten or end this for every instance that still hears it, before an outage. During the silence nothing is started: no certificate is
 ordered or fetched, nothing is installed, and the endpoint key's daily
 replacement waits for the next answer, because a new key reaches clients only
 through the public origin. Whatever closes the endpoint meanwhile (the

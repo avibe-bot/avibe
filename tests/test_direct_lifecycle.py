@@ -1769,6 +1769,31 @@ async def test_silence_keeps_the_open_endpoint_and_its_key_until_seven_days_afte
         }
 
 
+@pytest.mark.parametrize('said,limit', [
+    (0, 0),  # the backend ends it: 15 minutes without an answer close, as before
+    (3600, 3600), (module.SILENCE_MAX_AGE_SECONDS, module.SILENCE_MAX_AGE_SECONDS),
+    # Never longer than our own limit, and nothing that is not a plain number.
+    (module.SILENCE_MAX_AGE_SECONDS + 1, None), (-1, None), (True, None), ('3600', None), (3600.0, None), (None, None),
+])
+async def test_the_backend_may_shorten_or_end_the_silence_limit_with_each_yes(reports, monkeypatch, said, limit):
+    clock = _silence_clock(monkeypatch)
+    config = _config()
+    limit = module.SILENCE_MAX_AGE_SECONDS if limit is None else limit
+    async with _owner(config, reports) as (owner, calls, _, rv):
+        await _permission(owner, config, direct_silence_max_seconds=said)
+        await _wait(lambda: owner.status().state == 'running')
+        closes_at = clock[0] + max(limit, module.PERMISSION_MAX_AGE_SECONDS)
+        clock[0] = closes_at - 1
+        await asyncio.sleep(0.05)
+        assert rv.endpoint is not None and 'supervisor_stop' not in calls
+        clock[0] = closes_at
+        await _wait(lambda: owner.status().reason == 'permission_expired')
+        assert rv.endpoint is None
+        # The next yes speaks for itself: one without the number has our own limit again.
+        await _permission(owner, config)
+        assert owner._silence_limit == module.SILENCE_MAX_AGE_SECONDS
+
+
 async def test_a_no_outlives_silence(reports, monkeypatch):
     clock = _silence_clock(monkeypatch)
     config = _config()

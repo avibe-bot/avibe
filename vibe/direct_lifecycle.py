@@ -315,6 +315,8 @@ class DirectAccessLifecycle:
         # The last yes is older than PERMISSION_MAX_AGE_SECONDS and the open
         # endpoint is kept (``_observe_silence``).
         self._silent = False
+        # From the last yes: the backend may shorten the limit, or end it with 0.
+        self._silence_limit = float(SILENCE_MAX_AGE_SECONDS)
         self._resume_required = False
         self._binding_epoch = object()
         self._request_sequence = 0
@@ -469,6 +471,12 @@ class DirectAccessLifecycle:
             self._permission_allowed = True
             self._permission_received_at = received
             self._permission_reason = "permission_allowed"
+            # The switch from outside: every yes may say for how long it may be
+            # kept in silence. Never longer than our own limit; 0 is the old rule.
+            limit = result.get("direct_silence_max_seconds")
+            self._silence_limit = float(
+                limit if type(limit) is int and 0 <= limit <= SILENCE_MAX_AGE_SECONDS else SILENCE_MAX_AGE_SECONDS
+            )
             if self._permission_timer is not None:
                 self._permission_timer.cancel()
             remaining = max(0.0, received + PERMISSION_MAX_AGE_SECONDS - suspend_elapsed())
@@ -532,7 +540,7 @@ class DirectAccessLifecycle:
     def _permission_held(self) -> bool:
         """The right to keep what a fresh yes opened, and to start nothing."""
         return (self._permission_allowed is True and self._permission_received_at is not None
-                and 0 <= suspend_elapsed() - self._permission_received_at < SILENCE_MAX_AGE_SECONDS
+                and 0 <= suspend_elapsed() - self._permission_received_at < self._silence_limit
                 and self._supervisor is not None and self._resource_generation == self._generation)
 
     def _retire_at(self) -> float | None:
