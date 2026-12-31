@@ -625,12 +625,14 @@ exit 0
     out = res.stdout + res.stderr
     assert res.returncode == 0 and "ALL_UNIT_CASES_OK" in out, out
 
-    # End-to-end Test-Installation checks: failure must exit 1 without claiming availability;
-    # skipped/shadowed must warn rather than claiming availability.
+    # End-to-end Test-Installation + Write-NextSteps checks: persistence failure,
+    # opt-out, and shadowing must all finish cleanly with exit 0, warn without
+    # claiming availability, and name the installed launcher by full path.
     fake_bin = tmp_path / "fake-launcher-bin"
     fake_bin.mkdir()
+    fake_launcher = fake_bin / "vibe.exe"
     help_exe = shutil.which("uv") or sys.executable
-    shutil.copy2(help_exe, fake_bin / "vibe.exe")
+    shutil.copy2(help_exe, fake_launcher)
     test_env = dict(env)
     test_env["TEST_FAKE_BIN"] = str(fake_bin)
     test_env["PATH"] = os.pathsep.join([str(Path(help_exe).parent), test_env.get("PATH", "")])
@@ -638,21 +640,21 @@ exit 0
     for mode, expected_rc, must_contain, must_not_contain in [
         (
             "failed",
-            1,
-            ["could not add", r"$env:UV_NO_MODIFY_PATH = '1'"],
-            ["vibe command is available"],
+            0,
+            ["could not add", r"$env:UV_NO_MODIFY_PATH = '1'", str(fake_launcher)],
+            ["vibe command is available", "Run 'vibe' to start"],
         ),
         (
             "skipped",
             0,
-            ["did not update your User Path", "UV_NO_MODIFY_PATH is set"],
-            ["vibe command is available"],
+            ["did not update your User Path", "UV_NO_MODIFY_PATH is set", str(fake_launcher)],
+            ["vibe command is available", "Run 'vibe' to start"],
         ),
         (
             "shadowed",
             0,
-            ["because it comes first in your Path", r"C:\Other\vibe.exe", "To use this install, run"],
-            ["vibe command is available", "open a new terminal"],
+            ["because it comes first in your Path", r"C:\Other\vibe.exe", "To use this install, run", str(fake_launcher)],
+            ["vibe command is available", "open a new terminal", "Run 'vibe' to start"],
         ),
     ]:
         mode_harness = r'''
@@ -667,7 +669,8 @@ function Ensure-StableBinOnUserPath {
     }
     return @{ Status = "added"; Reason = $null; Error = $null; ShadowedBy = "C:\Other\vibe.exe"; PersistedPathPresent = $true }
 }
-Test-Installation
+Test-Installation | Out-Null
+Write-NextSteps
 '''
         mode_script = tmp_path / f"user-path-{mode}.ps1"
         mode_script.write_text(source + mode_harness, encoding="utf-8-sig")
