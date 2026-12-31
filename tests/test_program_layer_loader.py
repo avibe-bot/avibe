@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import py_compile
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -198,6 +199,20 @@ def test_no_other_way_to_the_script_gets_past_the_comparison(app, tmp_path):
     assert [app.run(way) for way in named] == ["layer"] * len(named)
     (app.layer / "vibe/service_main.py").write_text("print('altered')\n", encoding="utf-8")
     assert [app.run(way) for way in named] == ["sealed"] * len(named)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows ends such a start")
+@pytest.mark.parametrize("what", ["the script", "its directory", "the layer"])
+def test_a_link_out_of_the_layer_is_still_the_layers_script(app, tmp_path, what):
+    app.point()
+    outside = tmp_path / "outside" / LAYER
+    write_program(outside, "outside")
+    (outside / "vibe/service_main.py").write_text("print('outside')\n", encoding="utf-8")
+    inner = {"the script": "vibe/service_main.py", "its directory": "vibe", "the layer": "."}[what]
+    place = app.layer / inner
+    place.unlink() if place.is_file() else shutil.rmtree(place)
+    place.symlink_to(outside / inner)
+    assert app.service() == "sealed"
 
 
 @pytest.mark.parametrize("name", ["other.py", "other.txt", "__main__.py"])
