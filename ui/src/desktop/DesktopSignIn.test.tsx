@@ -5,6 +5,7 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { desktopEn as en, desktopZh as zh } from '../i18n/desktop';
+import { pageErrorKey, passkeySignInErrorKey, providerErrorKey } from '../sign-in/errors';
 import type { DesktopClientState } from './bridge';
 import { DesktopSignIn } from './DesktopSignIn';
 
@@ -168,3 +169,15 @@ it.each([['en', en], ['zh', zh]] as const)(
     expect(screen.queryByText(copy.mobileApp.errors.network)).toBeNull();
   },
 );
+
+it('shared sign-in error mapping never returns a desktopAccount key for mobile or unspecified platforms', () => {
+  const err = { code: 'credentials_unavailable', message: 'unavailable' } as const;
+  for (const platform of ['ios', 'android', undefined] as const) {
+    expect(pageErrorKey(err, 'request', platform)).not.toMatch(/^desktopAccount\./);
+    expect(providerErrorKey(err, 'github', platform)).not.toMatch(/^desktopAccount\./);
+    expect(passkeySignInErrorKey(err, platform)).not.toMatch(/^desktopAccount\./);
+  }
+  expect(pageErrorKey(err, 'request', 'desktop')).toBe('desktopAccount.errors.credentialsSignInBlocked');
+  expect(providerErrorKey(err, 'github', 'desktop')).toBe('desktopAccount.errors.credentialsSignInBlocked');
+  expect(passkeySignInErrorKey(err, 'desktop')).toBe('desktopAccount.errors.credentialsSignInBlocked');
+});
