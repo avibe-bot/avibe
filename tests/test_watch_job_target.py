@@ -216,6 +216,59 @@ async def test_copied_job_watch_lets_go_without_stopping_or_reporting_the_origin
         await host.kill(job)
 
 
+@pytest.mark.parametrize('archived', [False, True])
+async def test_late_stop_wakes_only_the_existing_session_once_even_across_restart(tmp_path, monkeypatch, archived):
+    # The ordinary job Watch already finished with the shell. The delayed
+    # failure must join a Turn without waiting for input or replaying the job.
+    from core.agent_core.messages import ToolCallBlock
+    from storage import messages_service
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from tests.agent_core.fakes import assistant, user
+
+    sqlite = SQLiteBackgroundTaskStore()
+    root = tmp_path / 'jobs'
+    monkeypatch.setattr(watches_module, 'agent_jobs_dir', lambda: root)
+    with sqlite.engine.begin() as conn:
+        row = messages_service.append(conn, session_id=SESSION_ID, scope_id=None, platform='avibe',
+                                      author='user', message_type='user', text='go')
+    transcript = SQLiteTranscriptStore(sqlite.engine)
+    await transcript.consume_input(SESSION_ID, row['id'], user('go'))
+    command = 'exit 7 # private_marker'
+    block = ToolCallBlock('toolu_limit', 'bash', {'command': command})
+    entry = await transcript.append_response(SESSION_ID, assistant('', calls=(block,)), final=False)
+    call = CallInstance(SESSION_ID, entry.row_id, entry.context_seq, block.id)
+    host = LocalJobHost(str(root))
+    job = await host.start(command, cwd=str(tmp_path), timeout_s=None, call=call,
+                           env={'PATH': '/bin:/usr/bin', 'AVIBE_SPEECH_CALL': 'private'})
+    assert (await host.wait(job, deadline_s=5)).exit_code == 7
+    if archived:
+        _archive_session()
+    # Recreate the on-disk boundary after a late stop, before controller startup.
+    stopped = root / job / 'stopped'
+    stopped.write_text('processes:810:768\n')
+    pending = root / 'limits' / job
+    pending.parent.mkdir()
+    pending.hardlink_to(stopped)
+    service = _service(ManagedWatchStore())
+    await _start_service(service)
+    try:
+        await _until(lambda: not pending.exists(), 'late stop not reconciled')
+    finally:
+        await service.stop()
+    pending.hardlink_to(stopped)  # Crash after durable enqueue but before unlink.
+    assert not await asyncio.to_thread(_service(ManagedWatchStore())._drain_late_limits)
+    rows = _sql("SELECT session_id, prompt, session_policy, metadata_json FROM agent_runs WHERE source_kind='job_limit'")
+    if archived:
+        assert not rows
+    else:
+        assert len(rows) == 1
+        sid, prompt, policy, metadata = rows[0]
+        assert sid == SESSION_ID and policy == 'existing' and 'steer' in metadata
+        assert job in prompt and 'code 7' in prompt and '810 processes' in prompt and '768' in prompt
+        assert 'private_marker' not in prompt
+    assert not ManagedWatchStore().list_watches()
+
+
 def test_restart_while_a_job_watch_waits_reattaches_and_reports_once(tmp_path: Path) -> None:
     release = tmp_path / "release"
     command = f"while [ ! -e {release} ]; do sleep 0.05; done; echo finished; exit 3"
@@ -1084,7 +1137,8 @@ def test_vibe_stop_ends_draining_children_without_opening_history(tmp_path: Path
 def test_vibe_stop_finds_legacy_orphan_through_its_watch(tmp_path: Path, removed: bool, matching: bool) -> None:
     store = ManagedWatchStore()
     # Recreate the released form: a child inherits only a random marker, not
-    # the job address. Redirecting its output lets the wrapper exit normally.
+    # the job address. Today's wrapper stays after EOF, so retire just the
+    # verified wrapper below to exercise recovery without that authority.
     marker = new_process_identity_marker()
     script = (
         "import os, subprocess, sys; "
@@ -1104,6 +1158,8 @@ def test_vibe_stop_finds_legacy_orphan_through_its_watch(tmp_path: Path, removed
     meta["process"]["worker_fingerprint"] = fingerprint_process_marker(marker if matching else new_process_identity_marker())
     record.write_text(json.dumps(meta))
     try:
+        assert os.getpgid(leader) == leader == os.getpgid(child)
+        os.kill(leader, signal.SIGKILL)
         asyncio.run(_until(lambda: not psutil.pid_exists(leader), "wrapper was not reaped"))
         assert os.getpgid(child) == leader and not _gone(child)
         watch_id = asyncio.run(host.hand_over(job_id))

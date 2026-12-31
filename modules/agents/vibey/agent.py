@@ -2563,6 +2563,10 @@ class VibeyAgent(BaseAgent):
         return row.author_name, metadata.get("turn_id"), metadata.get(RECOVERY_MARKER) is True, metadata.get(_CALL_JOB_SLOT) is True
 
     def _job_route(self, meta: Mapping[str, Any]) -> dict[str, Any]:
+        return self.job_route_for(self._engine, meta)
+
+    @classmethod
+    def job_route_for(cls, engine, meta: Mapping[str, Any]) -> dict[str, Any]:
         """A job Watch's Agent and authorization, from the job's owning Turn (fail closed).
 
         The same rule for every hand-over, in a Turn or at startup: the owning response
@@ -2583,7 +2587,7 @@ class VibeyAgent(BaseAgent):
         if call is None:
             return {"unverifiable_remote": True}
         session_id = call.session_id
-        with self._engine.connect() as conn:
+        with engine.connect() as conn:
             owner = conn.execute(
                 select(messages.c.author_name, messages.c.metadata_json).where(
                     messages.c.id == call.response_id,
@@ -2591,7 +2595,7 @@ class VibeyAgent(BaseAgent):
                     messages.c.context_seq == call.response_seq,
                 )
             ).first()
-            origin = self._turn_initial_input(
+            origin = cls._turn_initial_input(
                 conn, session_id, call.response_seq, turn_id=_json_object(owner.metadata_json).get("turn_id")
             ) if owner else None
         if owner is None or origin is None:
