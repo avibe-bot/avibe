@@ -155,7 +155,9 @@ _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 _STABLE_TAG_RE = re.compile(rf"v{_VERSION}")
 _RC_TAG_RE = re.compile(rf"gh-v{_VERSION}rc(0|[1-9][0-9]*)")
-_OBJECT_ONLY_TAG_RE = re.compile(rf"(?:model-hub-engine|git-runtime|direct-transport)-v{_VERSION}-[1-9][0-9]*")
+_OBJECT_ONLY_TAG_RE = re.compile(
+    rf"(?:model-hub-engine|git-runtime|direct-transport|connector-runtime)-v{_VERSION}-[1-9][0-9]*"
+)
 _ANDROID_TAG_RE = re.compile(rf"android-v{_VERSION}-([1-9][0-9]*)")
 _LATEST_INSTALLER_TARGETS = frozenset({
     "aarch64-apple-darwin.dmg",

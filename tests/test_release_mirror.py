@@ -810,6 +810,7 @@ def test_unsupported_avibe_tags_are_reported_before_looking_at_assets(mirror_cyc
         "install-stable", "other", "v01.2.3", "v1.2.3rc1", "gh-v1.2.3", "gh-v1.2.3rc01",
         "model-hub-engine-v8.1.12-3x", "model-hub-engine-v8.1.12-0",
         "git-runtime-v02.55.0-1", "direct-transport-v0.1.0-01", "iroh-apple-v1.2.0-1",
+        "connector-runtime-v2026.10.3-0", "connector-runtime-v2026.10.3-01", "connector-runtime-2026.10.3-avibe.1",
         "android-v0.1.0", "android-v0.1.0-0", "android-v0.1.0-01", "android-v01.0.0-1",
     )
     items.extend({"tag_name": tag, "draft": False} for tag in denied)  # No assets or usable release metadata.
@@ -830,7 +831,15 @@ def test_unsupported_avibe_tags_are_reported_before_looking_at_assets(mirror_cyc
     assert blobs[legacy] == b"already served"
 
 
-@pytest.mark.parametrize("tag", ["model-hub-engine-v8.1.12-3", "git-runtime-v2.55.0-1", "direct-transport-v0.1.0-4"])
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "model-hub-engine-v8.1.12-3",
+        "git-runtime-v2.55.0-1",
+        "direct-transport-v0.1.0-4",
+        "connector-runtime-v2026.10.3-1",
+    ],
+)
 def test_runtime_objects_are_immutable_but_never_update_candidates(mirror_cycle, capsys, tag):
     run, items, writes, blobs, _ = mirror_cycle
     rc = "gh-v1.2.4rc1"
