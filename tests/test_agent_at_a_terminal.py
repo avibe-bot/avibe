@@ -139,6 +139,56 @@ def test_what_cannot_be_read_is_no_agent(monkeypatch):
     assert not local_caller.an_agent_runs_this()
 
 
+@pytest.mark.parametrize('path_for, token, login_agent, restricted', [
+    (paths.get_runtime_pid_path, 'same', True, True),
+    (paths.get_runtime_ui_pid_path, 'same', False, True),
+    (paths.get_runtime_pid_path, 'different', False, False),
+    (paths.get_runtime_ui_pid_path, 'different', False, False),
+    (paths.get_runtime_pid_path, 'numeric_only', False, False),
+    (paths.get_runtime_ui_pid_path, 'numeric_only', False, False),
+    (paths.get_runtime_pid_path, 'unknown', False, None),
+    (paths.get_runtime_ui_pid_path, 'unknown', False, None),
+])
+def test_terminal_commands_share_one_identity_and_keep_their_own_policy(
+        monkeypatch, path_for, token, login_agent, restricted):
+    """A reused number is not a service. Unreadable live starts are not missing records."""
+    path = path_for()
+    pid = 412
+    monkeypatch.setattr(runtime, 'process_start_token', lambda _pid: 'same')
+    if token == 'numeric_only':
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(pid))
+    else:
+        runtime._write_runtime_pid(path, pid)
+    monkeypatch.setattr(runtime, 'process_start_token', lambda _pid: None if token == 'unknown' else token)
+    monkeypatch.setattr(local_caller.os, 'getsid', lambda _: os.getpid(), raising=False)
+    parent = SimpleNamespace(pid=pid)
+    monkeypatch.setattr(local_caller.psutil, 'Process', lambda *_: SimpleNamespace(pid=os.getpid(), parents=lambda: [parent]))
+    monkeypatch.setattr(local_caller, '_session', lambda _: None)
+    assert local_caller.an_agent_runs_this() is login_agent
+    if restricted is None:
+        with pytest.raises(local_caller.CallerGone):
+            local_caller.agent_at_terminal()
+    else:
+        assert local_caller.agent_at_terminal() is restricted
+
+
+def test_unreadable_parent_and_a_short_chain_are_different(monkeypatch):
+    def unreadable():
+        raise psutil.AccessDenied(33)
+
+    monkeypatch.setattr(local_caller.os, 'getsid', lambda _: os.getpid(), raising=False)
+    monkeypatch.setattr(local_caller, '_session', lambda _: None)
+    for parents in (lambda: [], unreadable):
+        monkeypatch.setattr(local_caller.psutil, 'Process', lambda *_: SimpleNamespace(pid=os.getpid(), parents=parents))
+        assert not local_caller.an_agent_runs_this()
+        if parents is unreadable:
+            with pytest.raises(local_caller.CallerGone):
+                local_caller.agent_at_terminal()
+        else:
+            assert not local_caller.agent_at_terminal()
+
+
 def test_a_record_that_is_being_written_is_no_agent(monkeypatch):
     from storage.lock import MigrationLockTimeout
 
@@ -149,3 +199,16 @@ def test_a_record_that_is_being_written_is_no_agent(monkeypatch):
     monkeypatch.setattr(runtime, "recorded_pid_matches", busy)
     monkeypatch.setattr(local_caller.psutil, "Process", lambda *_: SimpleNamespace(pid=5, parents=lambda: [SimpleNamespace(pid=os.getpid())]))
     assert not local_caller.an_agent_runs_this()
+
+
+@pytest.mark.parametrize('ours', [False, True])
+def test_persistent_terminal_without_the_original_parent(monkeypatch, ours):
+    from core.terminal_service import _tmux_socket_name
+
+    socket = _tmux_socket_name() if ours else 'default'
+    monkeypatch.setenv('TMUX', f'/tmp/a,b/tmux-7/{socket},128,0')
+    monkeypatch.setattr(local_caller, '_session', lambda _: None)
+    monkeypatch.setattr(local_caller.os, 'getsid', lambda _: os.getpid(), raising=False)
+    monkeypatch.setattr(local_caller.psutil, 'Process', lambda *_: SimpleNamespace(pid=os.getpid(), parents=lambda: []))
+    assert local_caller.an_agent_runs_this() is False
+    assert local_caller.agent_at_terminal() is ours

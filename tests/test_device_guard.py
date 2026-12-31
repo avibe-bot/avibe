@@ -200,18 +200,37 @@ def test_an_agent_answers_neither_here_nor_at_the_terminal(install, monkeypatch,
 
 
 def test_the_terminal_refuses_whatever_descends_from_an_agent(install, monkeypatch, his, capsys):  # noqa: F811
-    from vibe import local_caller
+    import subprocess
+    import sys
+    from pathlib import Path
+    from vibe import local_caller, runtime
 
     knock(install, monkeypatch)
     monkeypatch.setattr("vibe.remote_rebind._interactive", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _question: pytest.fail("it was asked"))
-    parent, nobody = os.getppid(), lambda _process: None
-    for roots, session in (({os.getpid(), parent}, nobody), ({os.getpid()}, lambda process: "ses1" if process.pid == parent else None)):
-        monkeypatch.setattr(local_caller, "_roots", lambda roots=roots: set(roots))
-        monkeypatch.setattr(local_caller, "_session", session)
-        assert remote_allow.run() == 1 and "by hand only" in capsys.readouterr().err
-    monkeypatch.setattr(local_caller, "_roots", lambda: {os.getpid()})
-    monkeypatch.setattr(local_caller, "_session", nobody)
+    # The process running this test is the actual parent of each command.
+    check = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from vibe import local_caller, remote_allow, remote_rebind
+assert os.getppid() == int(sys.argv[2])
+assert local_caller.paths.get_runtime_dir() == local_caller.Path(sys.argv[3])
+local_caller._session = lambda _: None
+remote_rebind._interactive = lambda: True
+sys.exit(remote_allow.run())
+"""
+    monkeypatch.delenv('TMUX', raising=False)
+    for path in (local_caller.paths.get_runtime_pid_path(), local_caller.paths.get_runtime_ui_pid_path()):
+        runtime._write_runtime_pid(path, os.getpid())
+        child = subprocess.run([sys.executable, '-IB', '-c', check, str(Path(__file__).resolve().parents[1]),
+                                str(os.getpid()), str(path.parent)], stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=30)
+        assert child.returncode == 1 and 'by hand only' in child.stderr
+        runtime._forget_pid_record(path, os.getpid())
+    parent = os.getppid()
+    monkeypatch.setattr(local_caller, '_session', lambda process: 'ses1' if process.pid == parent else None)
+    assert remote_allow.run() == 1 and "by hand only" in capsys.readouterr().err
+    monkeypatch.setattr(local_caller, '_session', lambda _: None)
     assert not local_caller.agent_at_terminal(), "the command itself is no mark, nor the login Avibe was started from"
     assert len(waiting(his)) == 1
 
