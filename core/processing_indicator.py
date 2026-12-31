@@ -190,7 +190,7 @@ async def bot_im_indicators(controller, context: MessageContext):
         if service:
             # A restart restores an accepted singleton's origin from its Message,
             # not its spent snapshot. Retire a dead runner's reaction on finish.
-            resume = spec.get("vibey_resume")
+            resume = spec.get("vibey_resume") or spec.get("native_restart")
             origins = [spec["im_origin"]] if resume and spec.get("im_origin") else spec.get("bot_im_origins", ())
             for origin in origins:
                 if origin.get("platform") == "avibe":
@@ -975,7 +975,8 @@ class ProcessingIndicatorService:
     def _stale_running_reaction_target(self, handle: ProcessingIndicatorHandle) -> Optional[str]:
         """The message a restart rerun's dead process may have left its 👀 on, unless the
         handle owns that reaction itself (its own end retires it then)."""
-        if (handle.context.platform_specific or {}).get("vibey_resume") is not True:
+        spec = handle.context.platform_specific or {}
+        if spec.get("vibey_resume") is not True and not spec.get("native_restart"):
             return None
         if not self._capabilities(handle.context).supports_reaction_indicator:
             return None

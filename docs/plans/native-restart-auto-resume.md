@@ -66,6 +66,29 @@ Keep the normal script-readable result and the existing Stop boundary.
 Do not infer an Antigravity final from ACP session metadata or an OpenCode
 final from an idle server. OpenCode's existing live poll owner remains responsible.
 
+## Codex: continue the interrupted Turn
+
+A stored final wins. Otherwise require the exact bound thread, latest native
+Turn start, its input and a positive abort, not merely a missing process.
+Never infer rollback from an abort. Reject a live owner, a yielded command,
+ambiguous answer, missing identity, changed authority or uncertain dispatch.
+Stop, cancellation, replacement and an intervening human message win over a
+continuation. Explicit next-Turn inputs retain their place. Leave the existing
+notice and free the queue if the original conversation cannot be reopened.
+
+Rotate only the runtime generation. Use the existing durable dispatch claim
+and recheck the original Agent, thread, model, folder and cancellation at the
+native write. Do not replay an uncertain write. Keep the accepted Deliveries,
+Run, letters and original speech marks, including anything already told. Bound
+reopening, not execution. Count consecutive cuts as for Vibey. Older records
+without a route stay on the interruption path; no new scheduler or migration.
+
+The missing-runtime and completed-answer tests cannot catch a second native
+input after an abort. Exercise real startup with an indexed interrupted rollout,
+including repeated recovery, refusal, cancellation and a changed route. Verify
+one effect separately from one answer with a real command across each of a
+managed restart and controller loss.
+
 ## Remaining seams
 
 1. Reopen only the original conversation with the original Agent, folder, model

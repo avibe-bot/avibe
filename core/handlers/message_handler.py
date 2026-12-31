@@ -514,6 +514,7 @@ class MessageHandler(BaseHandler):
             # semantics remain owned by channel routing.
             if (
                 context.platform == "avibe"
+                and not platform_payload.get("native_restart")
                 and isinstance(session_target, dict)
                 and session_target.get("id")
                 and (
@@ -822,7 +823,7 @@ class MessageHandler(BaseHandler):
             # strips a matched ``name:`` prefix off ``message``, and the echo must show
             # the prompt as it was stored (which is what the Workbench row shows too),
             # including the prefix that names the requested subagent.
-            if source != self.TURN_SOURCE_HUMAN:
+            if source != self.TURN_SOURCE_HUMAN and not (context.platform_specific or {}).get("native_restart"):
                 self._stage_harness_prompt_echo(context, control_message)
 
             user_message = self._get_user_message(context, message)
@@ -849,6 +850,16 @@ class MessageHandler(BaseHandler):
 
             system_prompt = vibe_agent.system_prompt if vibe_agent else None
             spec = context.platform_specific or {}
+            resume = spec.get("native_restart")
+            if resume:
+                if (not vibe_agent or vibe_agent.id != resume["agent_id"] or agent_name != resume["backend"]
+                        or subagent_name or working_path != resume["cwd"]):
+                    raise RuntimeError("original native Turn route unavailable")
+                effective_model = inherited_model = resume.get("selection") or resume["model"]
+                effective_reasoning_effort = inherited_reasoning_effort = resume.get("reasoning_effort")
+                explicit_overrides = {"model", "reasoning_effort"}
+                input_metadata = None
+                user_message = message
             recorded = spec.get("vibey_execution") if spec.get("vibey_resume") is True else None
             if isinstance(recorded, dict):
                 # A Turn rerun after a restart runs with the request it was accepted with, as
@@ -901,8 +912,9 @@ class MessageHandler(BaseHandler):
             )
             if processing_indicator is not None:
                 self.controller.processing_indicator.apply_to_request(request, processing_indicator)
-            await self._attach_backend_handoff(context, agent_name, request)
-            await self._attach_unread_count(context, request)
+            if not resume:
+                await self._attach_backend_handoff(context, agent_name, request)
+                await self._attach_unread_count(context, request)
             try:
                 await self.controller.agent_service.handle_message(agent_name, request)
                 agent_dispatched = True

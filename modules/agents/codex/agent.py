@@ -822,6 +822,9 @@ class CodexAgent(BaseAgent):
 
             # If a turn is active, interrupt it first
             active_turn = self._turn_registry.get_active_turn(request.base_session_id)
+            restart = (getattr(request.context, "platform_specific", None) or {}).get("native_restart")
+            if restart and ((thread_id and thread_id != restart["thread_id"]) or active_turn):
+                raise CodexResumeUnavailableError(restart["thread_id"])
             if active_turn:
                 try:
                     await transport.send_request(
@@ -871,6 +874,7 @@ class CodexAgent(BaseAgent):
             # replace that generation and retry once on a working one.
             if (
                 self._is_recoverable_transport_error(e)
+                and not (getattr(request.context, "platform_specific", None) or {}).get("native_restart")
                 and backend_dispatch_attempted(request.context) is False
             ):
                 logger.warning(
@@ -3928,6 +3932,9 @@ class CodexAgent(BaseAgent):
     ) -> str:
         """Try to resume a persisted thread, fall back to creating a new one."""
         persisted = await self._persisted_thread_id(request)
+        restart = (request.context.platform_specific or {}).get("native_restart")
+        if restart and persisted != restart["thread_id"]:
+            raise CodexResumeUnavailableError(restart["thread_id"])
         if persisted:
             marker = moved_to = None
             try:
@@ -3970,6 +3977,8 @@ class CodexAgent(BaseAgent):
                     resume_params["modelProvider"] = model_provider
                 if model_provider and getattr(request, "_codex_thread_provider", model_provider) != model_provider:
                     # Codex keeps a thread on the provider it began on, but copies it to another one.
+                    if restart:
+                        raise CodexResumeUnavailableError(persisted)
                     moved_to = model_provider
                     _, model, _, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
                     resume_params |= {
@@ -4020,8 +4029,8 @@ class CodexAgent(BaseAgent):
                 detail = codex_words(e)
                 logger.warning("Failed to resume Codex thread %s: %s", persisted, detail)
                 raise CodexResumeUnavailableError(persisted, detail) from None
-            if not thread_id:
-                raise CodexResumeUnavailableError(persisted, detail="thread/resume returned no thread id")
+            if not thread_id or (restart and thread_id != persisted):
+                raise CodexResumeUnavailableError(persisted, detail="thread/resume returned no matching thread id")
             if moved_to:
                 await asyncio.to_thread(self._bind_moved_thread, request, persisted, thread_id, marker)
             self._session_mgr.set_thread_id(request.base_session_id, thread_id)
@@ -4928,7 +4937,7 @@ class CodexAgent(BaseAgent):
     ) -> str:
         """Build input, configure overrides, and send turn/start to Codex."""
         agent_session_id = self._prompt_state_agent_session_id(request)
-        _, effective_model, effective_effort, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
+        effective_agent, effective_model, effective_effort, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
         model_explicit = bool(getattr(request, "vibe_agent_model_explicit", False))
         effort_explicit = bool(
             getattr(request, "vibe_agent_reasoning_effort_explicit", False)
@@ -4940,6 +4949,12 @@ class CodexAgent(BaseAgent):
                 if effective_effort is None and not effort_explicit:
                     effective_effort = cached_model_settings[2]
 
+        spec = getattr(getattr(request, "context", None), "platform_specific", None) or {}
+        resume = spec.get("native_restart")
+        if resume and (effective_agent or (thread_id, effective_model, effective_effort) != (
+            resume["thread_id"], resume["model"], resume.get("reasoning_effort")
+        )):
+            raise CodexResumeUnavailableError(resume["thread_id"])
         turn_params: Dict[str, Any] = {
             "threadId": thread_id,
             "approvalPolicy": "never",
@@ -5080,10 +5095,14 @@ class CodexAgent(BaseAgent):
         if windows is not None:
             request.context._codex_window_start = (windows.epoch, time.monotonic())
             request.context._codex_window_reset = None
+        if resume:
+            await self.controller.session_turns.fence_native_restart(request.context)
         mark_backend_dispatch_attempted(request.context)
         try:
             resp = await transport.send_request("turn/start", turn_params)
         except Exception as exc:
+            if resume:
+                raise
             if prompt_strategy in {
                 "fallback_pending_clear",
                 "fallback_pending_clear_injection",
@@ -5170,6 +5189,14 @@ class CodexAgent(BaseAgent):
         turn_state = self._turn_registry.finalize_turn_start_response(turn_id, request)
         generation = self._generation_for_session(request.base_session_id)
         self.record_run_route(getattr(request, "context", None), effective_model, effective_effort)
+        # The write fence replaced platform_specific; persist on the live payload.
+        spec = getattr(getattr(request, "context", None), "platform_specific", None) or {}
+        if ("run_route" in spec and not effective_agent and not spec.get("routing_subagent")
+                and getattr(request, "vibe_agent_id", None) and getattr(request, "working_path", None)):
+            spec["run_route"].update(
+                thread_id=thread_id, cwd=getattr(request, "working_path", None),
+                agent_id=getattr(request, "vibe_agent_id", None), selection=getattr(request, "vibe_agent_model", None),
+            )
         self._mark_runtime_turn_started(
             getattr(request, "context", None),
             activation_identity=(

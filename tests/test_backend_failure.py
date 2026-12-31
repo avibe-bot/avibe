@@ -65,6 +65,25 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_reopen_failure_keeps_the_localized_interruption_and_private_reason(self):
+        """Before a native rebind, a route refusal is neither an expired conversation nor a new Turn error."""
+        from unittest.mock import AsyncMock
+        from vibe.i18n import t
+
+        for started in (False, True):
+            request = _request()
+            request.context.platform_specific["native_restart"] = {"attempt": "cut"}
+            emit = AsyncMock()
+            controller = SimpleNamespace(config=SimpleNamespace(language="zh"), emit_agent_message=emit,
+                                         agent_service=SimpleNamespace(runtime_turn_started=lambda _: started))
+            await emit_backend_failure(controller, request.context, "codex", "internal refusal", request=request)
+            shown = emit.await_args_list[0].args[2]
+            if started:
+                self.assertIn("internal refusal", shown)
+            else:
+                self.assertEqual(shown, t("turn.interrupted.serviceRestart", "zh"))
+                self.assertEqual(emit.await_args_list[-1].kwargs["terminal_error"], t("harness.run.interrupted.restarted", "zh"))
+
     async def test_turn_without_current_runs_preserves_primary_delivery_for_late_runs(
         self,
     ) -> None:
