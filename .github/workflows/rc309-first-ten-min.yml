@@ -1,0 +1,119 @@
+name: First Ten Minutes Walk (Published 3.3.0rc9 Wheel, Fresh Linux, Clicks Only, Cr+WK)
+
+on:
+  push:
+    branches:
+      - scratch/rc309-first-ten-min
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.0rc9/avibe_os-3.3.0rc9-py3-none-any.whl"
+  WHEEL_BYTES: "25523247"
+  WHEEL_SHA256: "a3e108d2b9214a24081cdc279f450e83e99b6cdea32e4f054a35218ef01ac0ca"
+  TARGET_VERSION: "3.3.0rc9"
+
+jobs:
+  first-ten-min:
+    name: FTM ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Cr-Desktop-zh
+            browser: chromium
+            device: desktop
+            lang: zh
+            mode: full
+          - label: WK-Phone-zh
+            browser: webkit
+            device: phone
+            lang: zh
+            mode: full
+          - label: Cr-Phone-en
+            browser: chromium
+            device: phone
+            lang: en
+            mode: full
+          - label: WK-Desktop-en
+            browser: webkit
+            device: desktop
+            lang: en
+            mode: full
+          - label: NegCtrl-Cr-Desktop-en
+            browser: chromium
+            device: desktop
+            lang: en
+            mode: negctrl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Download & verify published 3.3.0rc9 wheel (fresh clean venv, NO pre-staged engine)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rc309-wheel
+          WHL="/tmp/rc309-wheel/avibe_os-3.3.0rc9-py3-none-any.whl"
+          curl -fsSL "$WHEEL_URL" -o "$WHL"
+          ACTUAL_BYTES=$(stat -c%s "$WHL")
+          ACTUAL_SHA=$(sha256sum "$WHL" | awk '{print $1}')
+          echo "Published 3.3.0rc9 wheel: $WHL bytes=$ACTUAL_BYTES sha256=$ACTUAL_SHA"
+          if [ "$ACTUAL_BYTES" != "$WHEEL_BYTES" ] || [ "$ACTUAL_SHA" != "$WHEEL_SHA256" ]; then
+            echo "Wheel mismatch: expected ($WHEEL_BYTES, $WHEEL_SHA256) got ($ACTUAL_BYTES, $ACTUAL_SHA)" >&2
+            exit 1
+          fi
+          uv venv --python 3.12 .venv-rc9
+          uv pip install --python .venv-rc9/bin/python "$WHL"
+          PY_RC9="$PWD/.venv-rc9/bin/python"
+          (cd /tmp && "$PY_RC9" -c "import vibe, importlib.metadata; print('WHEEL_VIBE:', vibe.__file__, 'VER:', importlib.metadata.version('avibe-os'))")
+          echo "AVIBE_RC9_PYTHON=$PY_RC9" >> "$GITHUB_ENV"
+      - name: Install Playwright deps
+        working-directory: ui
+        run: |
+          if [ ! -d node_modules ]; then
+            npm ci --no-audit --no-fund
+          fi
+      - name: Run First Ten Minutes (${{ matrix.label }})
+        working-directory: ui
+        env:
+          FTM_DEVICE: ${{ matrix.device }}
+          FTM_LANG: ${{ matrix.lang }}
+          FTM_LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          GREP_PAT="FTM Full"
+          if [ "${{ matrix.mode }}" = "negctrl" ]; then
+            GREP_PAT="FTM NegCtrl"
+          fi
+          npx playwright test \
+            --config=playwright.rc37-row5.config.ts \
+            --project="${{ matrix.browser }}" \
+            -g "$GREP_PAT" \
+            e2e/main-flow-smoke/rc309-first-ten-min.spec.ts
+      - name: Upload First Ten Minutes artifacts (${{ matrix.label }})
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ftm-rc309-${{ matrix.label }}
+          path: |
+            ui/e2e/.artifacts/ftm-reports
+            ui/e2e/.artifacts/rc309-ftm-pw
+          retention-days: 7
