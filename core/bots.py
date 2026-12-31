@@ -893,17 +893,17 @@ class BotService:
         agent_name: str,
         *,
         display_name: Any,
-        avatar: Any = None,
+        avatar: Any = ...,
         authorization_context: Any = None,
     ) -> Bot:
         """Make an existing enabled Vibey Agent a Bot (D4 ``set``).
 
         Its handle is its Agent name, or the handle it had if it was a Bot before, which reconnects its Session and
-        directory (D1).
+        directory (D1). So does its avatar, unless one is given; None gives it the default.
         """
         context = require_instance_role(authorization_context, "member")
         name = _clean_display_name(display_name, required=True)
-        avatar_record = clean_emoji_avatar(avatar)
+        avatar_record = None if avatar is ... else clean_emoji_avatar(avatar)
         try:
             normalized = normalize_agent_name(agent_name)
         except ValueError as exc:
@@ -941,7 +941,7 @@ class BotService:
             record = {
                 "handle": handle,
                 "display_name": name,
-                "avatar": avatar_record if avatar is not None else previous.get("avatar"),
+                "avatar": previous.get("avatar") if avatar is ... else avatar_record,
             }
             # Setting a removed Bot again reconnects its conversation as the user left it.
             if isinstance(previous.get("hide_details"), bool):

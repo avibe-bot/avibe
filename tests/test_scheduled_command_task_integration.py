@@ -12,6 +12,7 @@ Hermetic: state, definition store, and the fallback spawn cwd all land in `tmp_p
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -379,3 +380,24 @@ print(json.dumps({{"context": {{key: os.environ[key] for key in keys if key in o
     assert requester.get("session_id") == session_id
     assert delivery.get("session_id") == session_id
     assert calls == []
+
+
+def test_a_command_task_finds_the_tools_its_agent_was_told_of(tmp_path: Path, monkeypatch) -> None:
+    from core import ripgrep_runtime
+
+    _isolate(tmp_path, monkeypatch)
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    rg = managed / ("rg.exe" if os.name == "nt" else "rg")
+    rg.touch(mode=0o755)
+    monkeypatch.setattr(ripgrep_runtime.RipgrepRuntimeManager, "resolve_binary", lambda self: rg)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    task = _store(tmp_path).add_task(
+        session_key="", session_id=None, prompt="", schedule_type="cron",
+        cron="0 * * * *", timezone_name="UTC", cwd=str(tmp_path),
+        command=[sys.executable, "-c", "import shutil; print(shutil.which('rg'))"],
+        metadata={"on_failure": "none"},
+    )
+    run = _fire(_service(tmp_path, []), task)
+    assert run["status"] == "succeeded", run["error"]
+    assert Path(run["stdout"].strip()) == rg

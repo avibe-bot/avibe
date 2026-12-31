@@ -13,7 +13,7 @@ from core.agent_core.tools.base import ToolResult
 from core.control_requests import new_request
 from core.handlers.cli_requests import handle_control_request
 from core.speech import spoken
-from core.speech_route import ENV, send_room
+from core.speech_route import ENV, release_shell, send_room
 from storage import message_deliveries as store, messages_service as messages
 from tests.test_agent_messages import _send
 from tests.test_partner_speech import _call, _running
@@ -219,6 +219,31 @@ async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk,
     await _tool(tid, call, execute, watch=True)
     await _tool(tid, call, execute, name='read')
     assert seen == [None, '', None]
+
+
+@pytest.mark.asyncio
+async def test_a_partner_that_writes_to_its_own_session_is_told_where_its_user_is(talk, monkeypatch):
+    """Its id stands in the environment of every command. Taken for an address the words came back to itself, and nobody heard
+    them (a walk on Windows, 2026-12-31)."""
+    from vibe.cli_send import refusal_text
+
+    tid, _, _, call = await _call(talk, main=True)
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    seen = []
+
+    async def execute(_, ctx):
+        for address, more in (('ses_main', {}), ('ses_main/7', {}), ('ses_main', {'queue': True}), ('ses_main', {'later': True})):
+            seen.append(send_room(None, _request(address, speech_call=ctx.env[ENV], operation_key=uuid4().hex, **more)))
+        release_shell(ctx.env)  # Gone to the background, it has no user to speak to.
+        seen.append(send_room(None, _request('ses_main', speech_call=ctx.env[ENV], operation_key=uuid4().hex)))
+        return ToolResult(())
+
+    await _tool(tid, call, execute)
+    no = {'ok': False, 'code': 'room_yourself', 'address': 'ses_main', 'handle': 'main'}
+    assert seen == [no, no, None, None, None]  # Meant for later, or for its next Turn, it is a letter to itself.
+    assert send_room(None, _request('ses_main')) is None  # So it is from a script.
+    assert refusal_text('room_yourself', 'ses_main', None, payload=no) == (
+        'ses_main is you yourself, the letter would come back. Your chat with the user is main.')
 
 
 @pytest.mark.asyncio

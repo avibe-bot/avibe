@@ -687,6 +687,8 @@ def test_unconfirmed_bot_queue_dismissal_is_scoped_durable_and_never_redispatche
     assert call(sender, "POST", base + "/messages", json=message).status_code == 409
     published = []
     monkeypatch.setattr(broker, "publish", lambda event, payload: published.append((event, payload)))
+    # Its words may have arrived: they are not given back, and the row stays until he dismisses it.
+    assert call(sender, "DELETE", path + "?recall=1").get_json() == {"removed": False}
     assert call(sender, "DELETE", path).get_json() == {"removed": True}
     assert call(sender, "DELETE", path).get_json() == {"removed": False}
     assert published == [("queue.updated", {"session_id": "ses_visible"})]
