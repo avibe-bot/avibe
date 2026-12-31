@@ -37,6 +37,7 @@ def upgrade() -> None:
         sa.Column("about", sa.String(), primary_key=True),
         sa.Column("binding", sa.String(), nullable=False),
         sa.Column("challenge", sa.String()),
+        sa.Column("spent", sa.String()),
         sa.Column("browser", sa.String()),
         sa.Column("user_handle", sa.String()),
         sa.Column("until", sa.Integer(), nullable=False),

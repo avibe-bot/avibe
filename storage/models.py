@@ -2470,12 +2470,14 @@ remote_device_passkeys = Table(
     Column("used_at", Integer),
 )
 
-# One question each: a waiting request (its key), or ``make``. ``challenge``: what the touch has to sign, null once answered.
+# One question each: a waiting request (its key), or ``make``. ``challenge``: what the touch has to sign, null once answered;
+# then it stands in ``spent``, so that the same answer once more is told the same.
 remote_device_passkey_asks = Table(
     "remote_device_passkey_asks", metadata,
     Column("about", String, primary_key=True),
     Column("binding", String, nullable=False),
     Column("challenge", String),
+    Column("spent", String),
     Column("browser", String),
     Column("user_handle", String),
     Column("until", Integer, nullable=False),

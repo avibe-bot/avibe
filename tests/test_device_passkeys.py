@@ -198,6 +198,25 @@ def test_the_same_answer_once_more_is_no_other_wrong_one(install, monkeypatch, d
     assert db.prove(browser, late) == ("yes", None), "let in and not come in yet: what became of it"
 
 
+def test_an_answer_whose_word_was_lost_is_told_the_same(install, monkeypatch, db):  # noqa: F811
+    """Also where the browser it came back to waits for something of its own, or is in by now."""
+    key = Passkey()
+    db.make(key)
+    knock(install, monkeypatch)
+    theirs, _ = db.waits()
+    asked = db.ask(theirs, _)
+    owner = knock(install, monkeypatch)
+    about, browser = next((each["key"], each["browser"]) for each in rows(known) if each["standing"] == "waiting" and each["key"] != theirs)
+    lured = signed(key, asked)
+    assert db.prove(browser, lured)[0] == "stray"
+    assert db.prove(browser, lured) == ("stray", None) and db.standing(about) == "waiting", "his own request is another matter"
+    mine = signed(key, db.ask(about, browser))
+    assert db.prove(browser, mine) == ("yes", None)
+    assert sign_in(monkeypatch, install, owner).headers["Location"] == "/inbox"
+    assert db.prove(browser, mine) == ("yes", None), "a second tab of it that comes late is no stranger"
+    assert db.prove(browser, lured) == ("stray", None)
+
+
 def test_without_any_key_nothing_that_is_brought_is_a_warning(install, monkeypatch, db):  # noqa: F811
     assert db.prove("nobody", signed(Passkey(), b"x" * 32)) == ("none", None)
 
@@ -211,7 +230,7 @@ def test_five_wrong_ones_end_this_way_for_this_request(install, monkeypatch, db)
     assert said == ["again"] * 4 + ["spent"]
     assert db.prove(browser, signed(key, db.ask(about, browser))) == ("spent", None) and db.standing(about) == "waiting"
     # Asking again later, or for another key, forgets none of them.
-    db(passkeys.ask, about=passkeys.MAKE, name=NAME, browser=None, now=int(time.time()) + 999)
+    db(passkeys.ask, about=passkeys.MAKE, name=NAME, browser=None, now=int(time.time()) + 99999)
     assert next(each["wrong"] for each in rows(asks) if each["about"] == about) >= 5
 
 

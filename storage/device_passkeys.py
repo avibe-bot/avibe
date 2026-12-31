@@ -67,7 +67,7 @@ def way(conn, row: Mapping[str, Any]) -> str | None:
 def ask(conn, *, binding: str, about: str, name: str, browser: str | None, now: int) -> Ask:
     """A question good once and for two minutes. A new one ends the one before; the wrong answers go on being counted."""
     waits = select(known.c.key).where(known.c.standing == device_guard.WAITING)
-    conn.execute(asks.delete().where(asks.c.until <= now, asks.c.about.not_in(waits)))
+    conn.execute(asks.delete().where(asks.c.until <= now - 86400, asks.c.about.not_in(waits)))
     raw, user = secrets.token_bytes(32), secrets.token_bytes(16) if about == MAKE else None
     values = dict(binding=binding, challenge=challenge_hash(signs(MAKE if about == MAKE else PROVE, name, raw)), browser=browser,
                   user_handle=user and user.hex(), until=now + ASK_SECONDS)
@@ -95,15 +95,15 @@ def _named(credential: Any) -> str | None:
         return None
 
 
-def _asked(conn, binding: str, credential: Any):
-    """The question this answers."""
+def _asked(conn, binding: str, credential: Any, *, before: bool = False):
+    """The question this answers. ``before``: the one it has answered already."""
     if (challenge := _signed(credential)) is None:
         return None
-    return conn.execute(select(asks).where(asks.c.challenge == challenge, asks.c.binding == binding)).mappings().first()
+    return conn.execute(select(asks).where((asks.c.spent if before else asks.c.challenge) == challenge, asks.c.binding == binding)).mappings().first()
 
 
 def _spend(conn, about: str, *, wrong: bool = False) -> None:
-    conn.execute(asks.update().where(asks.c.about == about).values(challenge=None, wrong=asks.c.wrong + wrong))
+    conn.execute(asks.update().where(asks.c.about == about).values(challenge=None, spent=asks.c.challenge, wrong=asks.c.wrong + wrong))
 
 
 def make(conn, *, binding: str, subject: str, credential: Any, made_on: str | None, now: int, epoch: str) -> tuple[str, str | None]:
@@ -163,11 +163,8 @@ def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tup
     ``none``: nothing was brought, or there is no key it could be of.
     """
     asked = _asked(conn, binding, credential)
-    if asked is None or asked["about"] == MAKE:  # Taken before, or never asked. Not one of the five: it may be the same once more.
-        mine = device_guard.of_browser(conn, binding, browser)
-        if mine is None or not _asks(mine):
-            return ("stray" if _signed(credential) and listed(conn, binding) else "none"), None
-        return {None: _became(mine, now), "ask": "again"}.get(found := way(conn, mine), found), None
+    if asked is None or asked["about"] == MAKE:
+        return _without_question(conn, binding, browser, credential, now), None
     row = device_guard.by_key(conn, binding, asked["about"])
     held = _touched(conn, row, credential, asked["challenge"]) if row is not None else None
     if asked["browser"] != browser:
@@ -190,6 +187,24 @@ def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tup
     conn.execute(keys.update().where(keys.c.key == held["key"]).values(sign_count=held["now"], used_at=now))
     return device_guard.answer(conn, binding=binding, key=row["key"], yes=True, by="passkey", device=None, actor="passkey",
                                actor_subject=row["subject"], now=now), None
+
+
+def _without_question(conn, binding: str, browser: str, credential: Any, now: int) -> str:
+    """To an answer that no open question fits: the same as before where it was judged and the word of it was lost, without
+    the facts; else what this browser asks for itself. None of it is one of the five."""
+    before = _asked(conn, binding, credential, before=True)
+    if before is not None and before["about"] != MAKE:
+        if before["browser"] != browser:
+            return "stray"
+        mine = device_guard.by_key(conn, binding, before["about"])
+    else:
+        mine = device_guard.of_browser(conn, binding, browser)
+        if mine is None or not _asks(mine):
+            return "stray" if _signed(credential) and listed(conn, binding) else "none"
+    if mine is None:
+        return "gone"
+    found = way(conn, mine)
+    return _became(mine, now) if found is None else "again" if found == "ask" else found
 
 
 def _asks(row) -> bool:
