@@ -36,8 +36,9 @@ TRY_ENV = "AVIBE_PROGRAM_LAYER"
 SEALED = "sealed"
 #: This many `vibe start` in a row that never became ready select the sealed program.
 MAX_FAILED_STARTS = 3
+_SITE = os.path.dirname(os.path.abspath(__file__))
 #: The root public keys of this sealed Runtime: only a new signed app changes them.
-ROOTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_avibe_program_layer_roots.json")
+ROOTS_PATH = os.path.join(_SITE, "_avibe_program_layer_roots.json")
 
 _MAX_SMALL = 64 * 1024
 _MAX_LIST = 8 * 1024 * 1024
@@ -307,9 +308,8 @@ def _import_only_what_was_signed(layer):
             raise ImportError("not a directory of the layer", path=path)
         return machinery.FileFinder(path, (SignedLoader, machinery.SOURCE_SUFFIXES))
 
-    here = os.path.dirname(os.path.abspath(__file__))
     sys.path_hooks.insert(0, hook)
-    sys.path.insert(sys.path.index(here) if here in sys.path else len(sys.path), layer.root)
+    sys.path.insert(sys.path.index(_SITE) if _SITE in sys.path else len(sys.path), layer.root)
 
 
 # ----- which program ----------------------------------------------------------
@@ -317,6 +317,38 @@ def _import_only_what_was_signed(layer):
 
 def _command():
     return list(getattr(sys, "orig_argv", None) or ())
+
+
+_SERVICE = os.path.join("vibe", "service_main.py")
+
+
+def _script(command, home):
+    """The script this interpreter was given, when it belongs to one of the programs: `(program, index)`.
+
+    The service is started as `python <program>/vibe/service_main.py`, by a
+    process of that program. Its imports must be that program's too, whatever
+    the pointer says by now: a script of one over the packages of another is
+    neither.
+    """
+    layers = os.path.join(home, "layers") + os.sep
+    for index, part in enumerate(command[1:], 1):
+        if not part.endswith(".py"):
+            continue
+        path = os.path.realpath(part)
+        if path.startswith(layers):
+            return path[len(layers) :].split(os.sep)[0], index
+        if path == os.path.realpath(os.path.join(_SITE, _SERVICE)):
+            return SEALED, index
+    return None, 0
+
+
+def _run_sealed_service(command, index):
+    """Replace this interpreter: it was given the script of a layer that must not run."""
+    command[index] = os.path.join(_SITE, _SERVICE)
+    os.environ[TRY_ENV] = SEALED
+    if os.name == "posix":
+        os.execv(sys.executable, command)
+    os._exit(78)  # Windows cannot replace a process. This start fails, and the next one is sealed throughout.
 
 
 def _is_start(command):
@@ -363,11 +395,32 @@ def _given_up(home, name, starting):
     return count > MAX_FAILED_STARTS
 
 
+def _use(name, command, *, counted):
+    global active
+    layer = Layer(program_home, name)
+    if counted and _given_up(program_home, name, _is_start(command)):
+        raise Refused("the layer did not become ready in %d starts" % MAX_FAILED_STARTS)
+    if _is_long_lived(command, layer):
+        layer.check_all()
+    _import_only_what_was_signed(layer)
+    active = name
+
+
 def _select():
-    global program_home, active, tried
+    global program_home, tried
     tried = os.environ.pop(TRY_ENV, None)
     program_home = _find_home()
-    if program_home is None or tried == SEALED:
+    if program_home is None:
+        return
+    command = _command()
+    program, index = _script(command, program_home)
+    if program is not None and program != SEALED:
+        try:
+            _use(program, command, counted=tried is None)
+        except Exception:  # noqa: BLE001 - whatever is wrong with it, its script must not run
+            _run_sealed_service(command, index)
+        return
+    if SEALED in (program, tried):
         return
     name = tried
     if name is None:
@@ -375,14 +428,7 @@ def _select():
         if not os.path.lexists(pointer):
             return
         name = _read_object(pointer).get("layer")
-    layer = Layer(program_home, name)
-    command = _command()
-    if tried is None and _given_up(program_home, name, _is_start(command)):
-        raise Refused("the layer did not become ready in %d starts" % MAX_FAILED_STARTS)
-    if _is_long_lived(command, layer):
-        layer.check_all()
-    _import_only_what_was_signed(layer)
-    active = name
+    _use(name, command, counted=tried is None)
 
 
 try:

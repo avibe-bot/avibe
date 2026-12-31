@@ -142,7 +142,7 @@ def app(request, tmp_path):
     return SimpleNamespace(
         data=data, home=home, root=root, layer=layer, roots=roots, root_key=root_key, layer_key=layer_key,
         install=install, say_keys=say_keys, point=point, run=run,
-        service=lambda: run(str(layer / "vibe" / "service_main.py")),
+        service=lambda directory=layer, **env: run(str(directory / "vibe" / "service_main.py"), **env),
     )
 
 
@@ -157,6 +157,27 @@ def test_every_way_of_starting_the_interpreter_runs_the_signed_layer(app):
     assert everything(app) == {"layer"}
     assert app.service() == "layer"
     assert app.run("-c", "import _avibe_program_layer as l; print(l.active, l.refused)") == f"{LAYER} None"
+
+
+def test_a_service_runs_the_program_its_script_belongs_to(app):
+    # A process that began before the pointer moved starts the service of its own program.
+    sealed = app.roots.parent
+    other = app.install(NEXT, "next")
+    assert app.service() == "layer"
+    app.point()
+    assert app.service(sealed) == "sealed"
+    assert app.service(other) == "next"
+    assert app.service(AVIBE_PROGRAM_LAYER=NEXT) == "layer"
+
+
+def test_the_script_of_a_refused_layer_never_runs_and_the_sealed_service_starts_instead(app):
+    app.point()
+    (app.layer / "vibe/service_main.py").write_text("print('altered')\n", encoding="utf-8")
+    if os.name == "posix":
+        assert app.service() == "sealed"
+    else:
+        with pytest.raises(AssertionError, match="78"):
+            app.service()
 
 
 def test_the_layer_never_comes_before_the_standard_library(app):

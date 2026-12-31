@@ -73,6 +73,13 @@ script for Node is covered too, and one added file refuses the layer. With a
 real layer (3,588 files) this costs an ordinary command 9 ms and one of those
 starts 137 ms on an M-series Mac.
 
+The service is started with a script of its own program. That script decides,
+not the pointer: a process that began before the pointer moved starts a service
+of its own program, never one program's script over another's packages. When the
+script's layer must not run, the interpreter is replaced by the sealed service
+before the script is read (on Windows that start fails instead, and the next
+one is sealed throughout).
+
 This does not defend against a program that already runs as the user and can
 write there: the sealed tree's own files are as writable. It keeps a damaged,
 half-written, swapped or foreign layer from ever starting.
