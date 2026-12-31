@@ -1156,7 +1156,8 @@ def add_retired_room_parser(subparsers: Any) -> None:
 
 _NO_LINE = "say in one line what the user has to do, as in --todo 'choose A or B'."
 _LONG_LINE = "the line of --todo has {count} characters, and {limit} is the most. The rest belongs in the message."
-_NO_TODO = "{ref} is no to-do. `vibe topic` shows the open ones."
+_NO_TODO = "{ref} is no to-do."
+_SHOWS_TODOS = " `vibe topic` shows {what}."  # Only a partner has it.
 
 
 def _todo_of(args: argparse.Namespace) -> dict[str, str | None] | int | None:
@@ -1185,6 +1186,7 @@ def _change_todo(args: argparse.Namespace) -> int:
     from vibe import internal_client
 
     ref, strikes = args.address.strip(), args.done
+    lists = not ref.startswith("ses")
     refused = "Not struck" if strikes else "Not changed"
     if args.extra or args.no_reply or args.when != "now" or args.reopen or args.urgent or args.no_rush or args.subject or args.files or args.sends_as is not None or (
             args.todo is not None) == strikes:
@@ -1207,7 +1209,8 @@ def _change_todo(args: argparse.Namespace) -> int:
     payload = response["payload"]
     code = str(payload.get("code") or "")
     if response["execution"] == "execution_unknown" or code == "execution_unknown":
-        return _error("Not certain: no clear answer came from the service. `vibe topic` shows how it stands.", code="execution_unknown")
+        return _error("Not certain: no clear answer came from the service." + (
+            _SHOWS_TODOS.format(what="how it stands") if lists else " The same command can be given again."), code="execution_unknown")
     if payload.get("ok"):
         line = f'"{_safe(str(payload.get("line") or ""))}"'
         said = (f"Struck: {_safe(ref)}, {line}." if payload.get("changed") else f"{_safe(ref)} is struck already.") if strikes else (
@@ -1215,7 +1218,7 @@ def _change_todo(args: argparse.Namespace) -> int:
         name, _, number = ref.partition("/")
         _success(name, int(number.partition("-")[0]), run_id=None, human=said)
         return 0
-    sentence = {"no_todo": _NO_TODO, "no_line": _NO_LINE, "line_too_long": _LONG_LINE,
+    sentence = {"no_todo": _NO_TODO + (_SHOWS_TODOS.format(what="the open ones") if lists else ""), "no_line": _NO_LINE, "line_too_long": _LONG_LINE,
                 "no_reason": "say in one sentence why, on standard input. The user can read it.",
                 "invalid_request": "say which to-do, as in product/50414 or product/50414-1."}.get(code) or _UNCHANGED.get(code)
     if sentence is None:
