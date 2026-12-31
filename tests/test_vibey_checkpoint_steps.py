@@ -19,6 +19,9 @@ from tests.test_vibey_agent import SESSION, _Harness, _SCOPES, _insert_session, 
 from tests.test_vibey_agent_context import _texts, _turn, tokens
 
 
+pytestmark = pytest.mark.usefixtures("the_old_way")
+
+
 class Barrier:
     """Awaitable test-side boundary. E.g. use barrier.stream as the second provider script."""
 
