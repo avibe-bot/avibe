@@ -152,8 +152,14 @@ sign-in registry and the Vault's state can be read. No session is used or
 kept. Without all three within two minutes the program that ran before returns
 by itself.
 
-No layer is installed without a database backup of the same day; one is made
-every day and seven are kept.
+No layer is installed without a copy of the database of the same day. One is
+made every day and one more right before each change; the last two of each are
+kept. They are file-system clones beside the database. Measured with a copy of
+27 GB: 8 ms to 0.8 s for one copy, under a second of waiting for a writer, no
+space at first, and about 3.5 GB a day for what changes afterwards. Below 20 GB
+of free space the oldest go; below 10 GB all go, none is made, and no layer is
+installed. They lead back from a bad program; a broken disk
+needs a backup on another one.
 
 ## Pieces
 
