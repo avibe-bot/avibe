@@ -1,4 +1,4 @@
-name: Synthetic SQLite sync cost
+name: Cold SQLite registry probe
 on:
   push:
     branches: [probe/sync-cost-sesr6wx9wm4mc]
@@ -9,168 +9,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - name: Paired synthetic measurements (no checkout, credentials, or network)
-        shell: python
-        run: |
-          import sqlite3
-          from statistics import median
-          from time import perf_counter_ns as clock
-
-          base = r'''
-          CREATE TABLE scopes ( id VARCHAR NOT NULL, platform VARCHAR NOT NULL, scope_type VARCHAR NOT NULL, native_id VARCHAR NOT NULL, parent_scope_id VARCHAR, display_name TEXT, native_type VARCHAR, is_private INTEGER NOT NULL, supports_threads INTEGER NOT NULL, metadata_json TEXT NOT NULL, first_seen_at VARCHAR NOT NULL, last_seen_at VARCHAR NOT NULL, updated_at VARCHAR NOT NULL, PRIMARY KEY (id), CONSTRAINT uq_scopes_platform_type_native UNIQUE (platform, scope_type, native_id), FOREIGN KEY(parent_scope_id) REFERENCES scopes (id) ON DELETE SET NULL );
-          CREATE INDEX ix_scopes_platform_type ON scopes (platform, scope_type);
-          CREATE INDEX ix_scopes_parent ON scopes (parent_scope_id);
-          CREATE TABLE "messages" ( id VARCHAR NOT NULL, scope_id VARCHAR, session_id VARCHAR, platform VARCHAR NOT NULL, author VARCHAR NOT NULL, author_id VARCHAR, author_name TEXT, native_message_id VARCHAR, parent_native_message_id VARCHAR, content_text TEXT, content_json TEXT NOT NULL, metadata_json TEXT NOT NULL, created_at VARCHAR NOT NULL, updated_at VARCHAR NOT NULL, delivered_at VARCHAR, read_at VARCHAR, type VARCHAR DEFAULT 'assistant' NOT NULL, source VARCHAR, context_seq INTEGER, PRIMARY KEY (id), CONSTRAINT fk_messages_scope_id_scopes FOREIGN KEY(scope_id) REFERENCES scopes (id) ON DELETE CASCADE, CONSTRAINT ck_messages_communication_type CHECK (type not in ('queued','pending','draft','harness_dedupe','silent','tool_call')), CONSTRAINT fk_messages_session_id_agent_sessions FOREIGN KEY(session_id) REFERENCES agent_sessions (id) DEFERRABLE INITIALLY DEFERRED );
-          CREATE INDEX ix_messages_author_created ON messages (author, created_at);
-          CREATE INDEX ix_messages_platform_session_created_id ON messages (platform, session_id, created_at, id);
-          CREATE INDEX ix_messages_scope_created ON messages (scope_id, created_at);
-          CREATE INDEX ix_messages_session_created ON messages (session_id, created_at);
-          CREATE INDEX ix_messages_session_created_id ON messages (session_id, created_at, id);
-          CREATE INDEX ix_messages_session_type_created_id ON messages (session_id, type, created_at, id);
-          CREATE INDEX ix_messages_unread_session ON messages (platform, type, author, read_at, session_id);
-          CREATE UNIQUE INDEX uq_messages_platform_scope_native ON messages (platform, scope_id, native_message_id) WHERE scope_id is not null and native_message_id is not null;
-          CREATE UNIQUE INDEX uq_messages_platform_native_unscoped ON messages (platform, native_message_id) WHERE scope_id is null and native_message_id is not null;
-          CREATE INDEX ix_messages_session_transcript_id on messages (session_id, coalesce(delivered_at, created_at), id);
-          CREATE INDEX ix_messages_mark_read on messages (session_id, author, read_at, coalesce(delivered_at, created_at), id);
-          CREATE TABLE "agent_sessions" ( id VARCHAR NOT NULL, scope_id VARCHAR, agent_id VARCHAR, agent_name VARCHAR, agent_backend VARCHAR NOT NULL, agent_variant VARCHAR NOT NULL, model VARCHAR, reasoning_effort VARCHAR, session_anchor VARCHAR NOT NULL, workdir TEXT, native_session_id TEXT NOT NULL, title TEXT, status VARCHAR NOT NULL, metadata_json TEXT NOT NULL, created_at VARCHAR NOT NULL, updated_at VARCHAR NOT NULL, last_active_at VARCHAR, agent_status VARCHAR DEFAULT 'idle' NOT NULL, visibility VARCHAR DEFAULT 'foreground' NOT NULL, pinned INTEGER DEFAULT '0' NOT NULL, composer_draft_text TEXT, composer_draft_updated_at VARCHAR, marked_unread_at VARCHAR, PRIMARY KEY (id), FOREIGN KEY(scope_id) REFERENCES scopes (id) ON DELETE SET NULL );
-          CREATE INDEX ix_agent_sessions_status_activity ON agent_sessions (status, last_active_at);
-          CREATE INDEX ix_agent_sessions_scope_status_pinned_activity ON agent_sessions (scope_id, status, pinned, last_active_at, created_at, id);
-          CREATE UNIQUE INDEX uq_agent_sessions_scope_anchor ON agent_sessions (scope_id, session_anchor);
-          CREATE INDEX ix_agent_sessions_backend_variant ON agent_sessions (agent_backend, agent_variant);
-          CREATE INDEX ix_agent_sessions_scope_anchor_workdir ON agent_sessions (scope_id, session_anchor, workdir);
-          CREATE INDEX ix_agent_sessions_visibility ON agent_sessions (visibility);
-          CREATE INDEX ix_agent_sessions_native_session ON agent_sessions (native_session_id);
-          CREATE INDEX ix_agent_sessions_scope_status_activity ON agent_sessions (scope_id, status, last_active_at, created_at, id);
-          CREATE INDEX ix_messages_inbox_activity on messages (platform, session_id, coalesce(delivered_at, created_at) desc, id desc) where session_id is not null and type in ('user', 'harness', 'agent_initiated', 'annotation', 'output', 'result', 'notify', 'vault', 'error', 'assistant');
-          CREATE INDEX ix_messages_inbox_agent_reply on messages (platform, session_id, coalesce(delivered_at, created_at) desc, id desc) where session_id is not null and type in ('output', 'result', 'notify', 'vault', 'error');
-          CREATE INDEX ix_messages_inbox_user_send on messages (platform, session_id, coalesce(delivered_at, created_at) desc, id desc) where session_id is not null and ((author = 'user' and type = 'user') or (author = 'harness' and type = 'harness') or (author = 'harness' and type = 'agent_initiated') or (author = 'harness' and type = 'annotation'));
-          CREATE UNIQUE INDEX uq_messages_session_context_seq on messages (session_id, context_seq) where context_seq is not null;
-          CREATE INDEX ix_messages_turn_id on messages (CASE WHEN (json_valid(metadata_json) = 1) THEN json_extract(metadata_json, '$.turn_id') END) where (CASE WHEN (json_valid(metadata_json) = 1) THEN json_extract(metadata_json, '$.turn_id') END) is not null;
-          CREATE INDEX ix_messages_vibey_recovery_input on messages (context_seq, session_id, id) where context_seq is null and type in ('user', 'harness', 'agent_initiated', 'annotation') and not (author is 'harness' and type is 'agent_initiated' and source is 'harness' and json_type(case when json_valid(metadata_json) = 1 then metadata_json else '{}' end, '$.vibey_resume') is 'true');
-          CREATE INDEX ix_agent_sessions_agent_status on agent_sessions (agent_status, status);
-          CREATE INDEX ix_agent_sessions_status_visibility_activity ON agent_sessions (status, visibility, last_active_at, created_at, id);
-          CREATE INDEX ix_agent_sessions_scope_status_visibility_activity ON agent_sessions (scope_id, status, visibility, last_active_at, created_at, id);
-          CREATE TABLE session_cache_state ( session_id VARCHAR NOT NULL, provider VARCHAR NOT NULL, model VARCHAR NOT NULL, record_json TEXT NOT NULL, PRIMARY KEY (session_id, provider, model) );
-          CREATE TABLE message_search_dirty ( message_id TEXT NOT NULL, PRIMARY KEY (message_id) );
-          CREATE TABLE message_search_state ( id INTEGER NOT NULL, cursor TEXT, ready INTEGER DEFAULT '0' NOT NULL, PRIMARY KEY (id) );
-          CREATE TRIGGER message_search_insert AFTER INSERT ON messages WHEN EXISTS (SELECT 1 FROM message_search_state WHERE id = 1) BEGIN INSERT OR IGNORE INTO message_search_dirty (message_id) VALUES (new.id); END;
-          CREATE TRIGGER message_search_update AFTER UPDATE OF id, content_text ON messages WHEN EXISTS (SELECT 1 FROM message_search_state WHERE id = 1) BEGIN INSERT OR IGNORE INTO message_search_dirty (message_id) VALUES (old.id); INSERT OR IGNORE INTO message_search_dirty (message_id) VALUES (new.id); END;
-          CREATE TRIGGER message_search_delete AFTER DELETE ON messages WHEN EXISTS (SELECT 1 FROM message_search_state WHERE id = 1) BEGIN INSERT OR IGNORE INTO message_search_dirty (message_id) VALUES (old.id); END;
-          CREATE TRIGGER session_cache_delete AFTER DELETE ON agent_sessions BEGIN DELETE FROM session_cache_state WHERE session_id = OLD.id; END;
-          CREATE TRIGGER session_cache_archive AFTER UPDATE OF status ON agent_sessions WHEN NEW.status = 'archived' BEGIN DELETE FROM session_cache_state WHERE session_id = OLD.id; END;
-          CREATE INDEX ix_who_messages_legacy ON messages (author, session_id, type, delivered_at, created_at, id);
-          CREATE INDEX ix_messages_author_type_created_context ON messages (author, type, created_at, context_seq);
-          CREATE INDEX ix_messages_unread_scope ON messages (platform, type, author, read_at, scope_id, session_id);
-          CREATE TABLE message_search_words ( id INTEGER NOT NULL, message_id TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (id), UNIQUE (message_id) );
-          CREATE TRIGGER message_search_words_insert AFTER INSERT ON messages BEGIN DELETE FROM message_search_words WHERE message_id = new.id; INSERT INTO message_search_words (message_id, text) SELECT new.id, new.content_text WHERE new.content_text != ''; END;
-          CREATE TRIGGER message_search_words_update AFTER UPDATE OF id, content_text ON messages WHEN old.id IS NOT new.id OR old.content_text IS NOT new.content_text BEGIN DELETE FROM message_search_words WHERE message_id IN (old.id, new.id); INSERT INTO message_search_words (message_id, text) SELECT new.id, new.content_text WHERE new.content_text != ''; END;
-          CREATE TRIGGER message_search_words_delete AFTER DELETE ON messages BEGIN DELETE FROM message_search_words WHERE message_id = old.id; END;
-          CREATE INDEX ix_agent_sessions_marked ON agent_sessions (marked_unread_at, id, scope_id, status, visibility) WHERE marked_unread_at IS NOT NULL;
-          '''
-          extra = r'''
-          CREATE TABLE sync_state ( id INTEGER NOT NULL, incarnation TEXT NOT NULL, floor_seq INTEGER NOT NULL, PRIMARY KEY (id) );
-          CREATE TABLE sync_changes ( seq INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, session_id TEXT, entity_id TEXT, message_type TEXT, changed_at INTEGER NOT NULL );
-          CREATE INDEX ix_sync_session_seq ON sync_changes (session_id, seq);
-          CREATE INDEX ix_sync_latest ON sync_changes (session_id, entity_id, kind, message_type);
-          CREATE TRIGGER sync_latest AFTER INSERT ON sync_changes BEGIN DELETE FROM sync_changes WHERE session_id IS new.session_id AND entity_id IS new.entity_id AND kind = new.kind AND message_type IS new.message_type AND seq < new.seq; END;
-          CREATE TRIGGER sync_message_insert AFTER INSERT ON messages BEGIN INSERT INTO sync_changes (kind, session_id, entity_id, message_type, changed_at) VALUES ('message', new.session_id, new.id, new.type, CAST(strftime('%s','now') AS INTEGER)); END;
-          CREATE TRIGGER sync_message_update AFTER UPDATE OF id, session_id, scope_id, type, platform, author, author_id, author_name, source, native_message_id, parent_native_message_id, content_text, content_json, metadata_json, created_at, delivered_at ON messages BEGIN INSERT INTO sync_changes (kind, session_id, entity_id, message_type, changed_at) VALUES ('message', new.session_id, new.id, new.type, CAST(strftime('%s','now') AS INTEGER)); END;
-          CREATE TRIGGER sync_message_move AFTER UPDATE OF id, session_id, type ON messages WHEN old.session_id IS NOT new.session_id OR old.id IS NOT new.id OR old.type IS NOT new.type BEGIN INSERT INTO sync_changes (kind, session_id, entity_id, message_type, changed_at) VALUES ('message', old.session_id, old.id, old.type, CAST(strftime('%s','now') AS INTEGER)); END;
-          CREATE TRIGGER sync_message_delete AFTER DELETE ON messages BEGIN INSERT INTO sync_changes (kind, session_id, entity_id, message_type, changed_at) VALUES ('message', old.session_id, old.id, old.type, CAST(strftime('%s','now') AS INTEGER)); END;
-          CREATE TRIGGER sync_session_insert AFTER INSERT ON agent_sessions BEGIN INSERT INTO sync_changes (kind, session_id, entity_id, message_type, changed_at) VALUES ('session', new.id, NULL, NULL, CAST(strftime('%s','now') AS INTEGER)); END;
-          CREATE TRIGGER sync_session_update AFTER UPDATE OF id, scope_id, agent_id, agent_name, agent_backend, agent_variant, model, reasoning_effort, session_anchor, workdir, native_session_id, title, status, visibility, pinned, agent_status, metadata_json, created_at, updated_at, last_active_at ON agent_sessions BEGIN INSERT INTO sync_changes (kind, session_id, entity_id, message_type, changed_at) VALUES ('session', new.id, NULL, NULL, CAST(strftime('%s','now') AS INTEGER)); END;
-          CREATE TRIGGER sync_session_delete AFTER DELETE ON agent_sessions BEGIN INSERT INTO sync_changes (kind, session_id, entity_id, message_type, changed_at) VALUES ('session', old.id, NULL, NULL, CAST(strftime('%s','now') AS INTEGER)); END;
-          INSERT INTO sync_state VALUES(1, lower(hex(randomblob(16))), 0);
-          '''
-          print('SQLite', sqlite3.sqlite_version)
-          S = 20_000
-          N = 1000
-          DB = []
-          ROOMS = [f'ses{i:010x}' for i in range(S)]
-          for version, name in enumerate(('before', 'after')):
-              db = sqlite3.connect(f'{name}.sqlite', isolation_level=None)
-              DB.append(db)
-              db.executescript('''PRAGMA journal_mode=WAL;
-              PRAGMA synchronous=NORMAL;
-              PRAGMA wal_autocheckpoint=4096;
-              PRAGMA journal_size_limit=67108864;
-              PRAGMA foreign_keys=ON;''')
-              db.executescript(base)
-              if version:
-                  db.executescript(extra)
-              db.execute('INSERT INTO message_search_state(id) VALUES (1)')
-              db.execute('BEGIN')
-              db.executemany('''INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,status,metadata_json,created_at,updated_at)
-                             VALUES(?1,'vibey','vibey',?1,?1,'active','{}','2026-01-01','2026-01-01')''', [(r,) for r in ROOMS])
-              db.execute('COMMIT')
-
-
-          def row(i):
-              sid = ROOMS[(i * 1997) % S]
-              return f'msg_{i:021x}', sid, f'2026-01-01T00:00:00.{i:06d}Z', 'a' * 700, '{"text":"' + 'a' * 700 + '"}'
-
-
-          INSERT = '''INSERT INTO messages(id,session_id,platform,author,type,created_at,updated_at,content_text,content_json,metadata_json)
-                      VALUES(?1,?2,'avibe','agent','result',?3,?3,?4,?5,'{}')'''
-          start = 0
-          for size in (50_000, 500_000):
-              for db in DB:
-                  for group in range(start, size, 1000):
-                      db.execute('BEGIN')
-                      db.executemany(INSERT, (row(i) for i in range(group, group+1000)))
-                      db.execute('COMMIT')
-                  db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
-              start = size
-              print('Journal capacity at size', size, DB[1].execute("SELECT name,sum(pgsize) FROM dbstat WHERE name GLOB '*sync*' GROUP BY name").fetchall())
-              for action in ('insert','update','send','send_with_event'):
-                  rates = [[], []]
-                  worst = [[], []]
-                  for run in range(10):
-                      items = [row(i) for i in range(start, start+N)]
-                      if action == 'update':
-                          items = [row(size) for _ in range(N)]
-                      else:
-                          start += N
-                      for v in (run % 2, 1 - run % 2):
-                          db = DB[v]
-                          longest = 0
-                          then = clock()
-                          for i, item in enumerate(items):
-                              db.execute('BEGIN IMMEDIATE')
-                              acquired = clock()
-                              if action == 'update':
-                                  db.execute('UPDATE messages SET content_json=? WHERE id=?', ('{"n":%d}' % i, item[0]))
-                              else:
-                                  db.execute(INSERT, item)
-                              if action == 'send_with_event' and v == 1:
-                                  assert db.execute("SELECT seq FROM sync_changes WHERE session_id IS ? AND entity_id=? AND kind='message' AND message_type=?", (item[1],item[0],'result')).fetchone()
-                              if action in ('send','send_with_event'):
-                                  db.execute('UPDATE agent_sessions SET last_active_at=? WHERE id=?', (item[2], item[1]))
-                              db.execute('COMMIT')
-                              longest = max(longest, clock() - acquired)
-                          rates[v].append(round(N * 1e9 / (clock() - then)))
-                          worst[v].append(round(longest / 1e6, 3))
-                  for v in (0,1):
-                      print('RESULT', size, action, ('before', 'after')[v], 'rate median min', median(rates[v]), min(rates[v]), 'hold_ms median max', median(worst[v]), max(worst[v]), 'rates', rates[v], 'holds', worst[v], flush=True)
-                  assert DB[1].execute('select count(*) from sync_changes').fetchone() == (S + start,)
-                  assert all(db.execute('select count(*) from messages').fetchone() == (start,) for db in DB)
-          for db in DB:
-              db.close()
-          from pathlib import Path
-          for name in ('before', 'after'):
-              Path(name + '.sqlite').unlink()
-          # Materialize 30 days at 3k new messages/day and 5k rooms/week.
-          db = sqlite3.connect(':memory:')
-          db.executescript(base)
-          db.executescript(extra)
-          S = 21_429
-          ROOMS = [f'ses{i:010x}' for i in range(S)]
-          db.executemany('''INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,status,metadata_json,created_at,updated_at)
-                             VALUES(?1,'vibey','vibey',?1,?1,'active','{}','2026-01-01','2026-01-01')''', [(r,) for r in ROOMS])
-          db.executemany(INSERT, (row(i) for i in range(90_000)))
-          assert db.execute('SELECT COUNT(*) FROM sync_changes').fetchone() == (111429,)
-          print('MONTH 90k messages, 21429 sessions, bytes', db.execute("SELECT SUM(pgsize) FROM dbstat WHERE name GLOB '*sync*'").fetchone()[0], flush=True)
-          db.close()
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -181,11 +19,6 @@ jobs:
           persist-credentials: false
           ref: dc5733566f79732c9bfdcce85ece0b22eeab58c5
           path: candidate
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: f8135a153728018b6629ef9fd9929d5f72e52e8d
-          path: stable
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -194,7 +27,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           uv sync --locked --no-install-project --python 3.12
-      - name: Paired 1.7M-row first registry starts and a released reader roundtrip (epoch-4 release build simulation)
+      - name: Cold 1.7M-row registry starts (epoch-4 release build simulation)
         shell: bash
         run: |
           set -euo pipefail
@@ -234,9 +67,133 @@ jobs:
 
           if phase != 'stable':
               assert VERIFIED_PREDECESSOR_EPOCH == 4
+          from collections import Counter
+          import ctypes
+          import importlib._bootstrap as bootstrap
+          import mmap
+          import re
+
+
+          def cold(path):
+              with path.open('r+b') as fh:
+                  os.fsync(fh.fileno())
+                  for attempt in range(5):
+                      os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                      with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_COPY) as pages:
+                          size = len(pages)
+                          vector = (ctypes.c_ubyte * ((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE))()
+                          address = ctypes.addressof(ctypes.c_char.from_buffer(pages))
+                          if ctypes.CDLL(None, use_errno=True).mincore(ctypes.c_void_p(address), ctypes.c_size_t(size), vector):
+                              raise OSError(ctypes.get_errno())
+                          resident = sum(vector)
+                          print('COLD', phase, 'pages resident', resident, '/', len(vector), flush=True)
+                          if not resident:
+                              return
+                      import time
+                      time.sleep(.2)
+              raise RuntimeError('DB not cold')
+
+
+          class Trace:
+              def __init__(self):
+                  self.sql = Counter()
+                  self.timings = Counter()
+                  self.vm = Counter()
+                  self.imports = Counter()
+                  self.inside = False
+                  self.call = bootstrap._find_and_load
+                  self.connect = sqlite3.connect
+                  self.dbapi = sqlite3.dbapi2.connect
+
+              def load(self, name, *args):
+                  if self.inside:
+                      return self.call(name, *args)
+                  self.inside = True
+                  at = perf_counter()
+                  try:
+                      return self.call(name, *args)
+                  finally:
+                      self.imports[name] += perf_counter() - at
+                      self.inside = False
+
+              def walk(self):
+                  self.vm[self.current] += 1
+                  return 0
+
+              def begin(self, statement):
+                  self.current = ' '.join(statement.split())
+                  self.sql[self.current] += 1
+
+              def start(self):
+                  self.current = ''
+                  trace = self
+                  class Cursor(sqlite3.Cursor):
+                      def execute(self, *args, **kwargs):
+                          at = perf_counter()
+                          try:
+                              return super().execute(*args, **kwargs)
+                          finally:
+                              trace.timings[trace.current] += perf_counter() - at
+
+                  class Connection(sqlite3.Connection):
+                      def cursor(self, *args, **kwargs):
+                          kwargs.setdefault('factory', Cursor)
+                          return super().cursor(*args, **kwargs)
+
+                      def execute(self, *args, **kwargs):
+                          return self.cursor().execute(*args, **kwargs)
+
+                  def connect(*args, **kwargs):
+                      kwargs.setdefault('factory', Connection)
+                      db = self.connect(*args, **kwargs)
+                      db.set_trace_callback(self.begin)
+                      db.set_progress_handler(self.walk, 10000)
+                      return db
+
+                  bootstrap._find_and_load = self.load
+                  sqlite3.connect = sqlite3.dbapi2.connect = connect
+
+              def end(self):
+                  bootstrap._find_and_load = self.call
+                  sqlite3.connect = self.connect
+                  sqlite3.dbapi2.connect = self.dbapi
+                  print('TIMINGS', phase, 'imports', round(sum(self.imports.values()),4), self.imports.most_common(5),
+                        'SQL execute', round(sum(self.timings.values()),4), 'statement count', sum(self.sql.values()),
+                        '10k VM ticks', sum(self.vm.values()), flush=True)
+                  for query, duration in self.timings.most_common(6):
+                      print('SQL_TIME', phase, round(duration,5), self.sql[query], query[:180])
+                  print('MESSAGE_TABLE_SQL', phase, [q[:160] for q in self.sql if re.search(r'\bmessages\b', q, re.I)])
+                  with self.connect('file:' + str(path) + '?mode=ro', uri=True) as conn:
+                      for query in self.sql:
+                          if not re.match('^(?:SELECT|WITH) ',query,re.I):
+                              continue
+                          try:
+                              plan = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query)]
+                          except sqlite3.Error:
+                              continue
+                          if self.vm[query] or re.search(r'\b(messages|state_meta|agent_sessions|alembic_version|sync_changes)\b',query,re.I):
+                              print('PLAN',phase, query[:200], plan[:8])
+                  conn.close()
+
+
+          def disk_bytes():
+              return int(dict(line.split(': ') for line in Path('/proc/self/io').read_text().splitlines())['read_bytes'])
+
+
+          trace = Trace()
+          measuring = phase in ('before','after','second')
+          if measuring:
+              cold(path)
+              trace.start()
+              read_before = disk_bytes()
+
           start = perf_counter()
           importer.ensure_sqlite_state(db_path=path, state_dir=path.parent)
           elapsed = perf_counter() - start
+          if measuring:
+              read_total = disk_bytes() - read_before
+              trace.end()
+              print('DISK',phase,read_total,'bytes read by process')
           print('STARTUP', phase, 'registry ensure seconds', round(elapsed, 4), 'size', path.stat().st_size, flush=True)
           db = sqlite3.connect(path, isolation_level=None)
           db.executescript('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4096; PRAGMA foreign_keys=ON;')
@@ -266,23 +223,10 @@ jobs:
           elif phase == 'before':
               assert revision == revisions['down_revision']
               assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='sync_changes'").fetchone()
-          elif phase == 'after':
+          elif phase in ('after', 'second'):
               assert revision == revisions['revision']
               assert not db.execute('SELECT 1 FROM sync_changes LIMIT 1').fetchone()
               print('UPGRADE empty journal', flush=True)
-          elif phase in ('stable','return'):
-              from storage import messages_service
-              from storage.db import create_sqlite_engine
-              assert revision == revisions['revision']
-              engine = create_sqlite_engine(path)
-              with engine.begin() as conn:
-                  if phase == 'return':
-                      mid = db.execute("SELECT entity_id FROM sync_changes WHERE kind='message' ORDER BY seq DESC LIMIT 1").fetchone()[0]
-                      assert messages_service.get_message(conn,mid)['text'] == 'stable'
-                  sent = messages_service.append(conn, session_id='ses0000000001', scope_id=None, platform='avibe', author='agent', message_type='result', text=phase)
-              assert db.execute("SELECT 1 FROM sync_changes WHERE entity_id=?",(sent['id'],)).fetchone()
-              print('ROUNDTRIP', phase, 'read and write ok', flush=True)
-              engine.dispose()
           db.close()
           PY_END
           cd baseline
@@ -292,7 +236,4 @@ jobs:
           cd ../candidate
           "$py" "$RUNNER_TEMP/run.py" stamp
           "$py" "$RUNNER_TEMP/run.py" after
-          cd ../stable
-          "$py" "$RUNNER_TEMP/run.py" stable
-          cd ../candidate
-          "$py" "$RUNNER_TEMP/run.py" return
+          "$py" "$RUNNER_TEMP/run.py" second
