@@ -50,11 +50,9 @@ def _written(conn: Connection, inputs: Sequence[str]) -> list[str]:
 def said(conn: Connection, inputs: Sequence[str]) -> dict[str, str]:
     """Of these inputs, oldest first, the last message a person wrote in each chat: chat -> message."""
     m = messages.c
-    rows = conn.execute(
-        select(m.id, m.session_id, _place()).where(
-            m.id.in_(_written(conn, inputs)), m.platform == "avibe", m.author == "user", m.type == "user")
-    ).all()
-    return {row.session_id: row.id for row in sorted(rows, key=lambda row: (row.place, row.id))}
+    # Asked for who wrote them too, SQLite reads every message a person ever wrote, from three inputs on.
+    rows = conn.execute(select(m.id, m.session_id, m.platform, m.author, m.type, _place()).where(m.id.in_(_written(conn, inputs)))).mappings().all()
+    return {row["session_id"]: row["id"] for row in sorted(filter(_his, rows), key=lambda row: (row["place"], row["id"]))}
 
 
 def _place():

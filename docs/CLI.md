@@ -8,7 +8,7 @@ vibe start        # Start Avibe if needed (opens web UI)
 vibe start --no-open-browser  # Start/reuse Avibe without opening a browser
 vibe status       # Check service status
 vibe restart      # Restart all services (use --delay-seconds when agent-triggered)
-vibe remote       # Guided Avibe Cloud remote-access setup
+vibe remote       # Bind this computer and turn on remote access
 vibe screenshot   # Capture a local desktop screenshot
 vibe stop         # Stop all services
 ```
@@ -64,8 +64,8 @@ and one output rule.
 - **Operator commands** for a person at a terminal print text. `version`,
   `check-update`, `doctor`, `runtime`, `remote` and `autostart` subcommands,
   `screenshot`, and `data retention` print the JSON envelope with `--json`. The service lifecycle
-  commands `start`, `stop`, `restart`, `upgrade`, and the guided `vibe remote`
-  setup only print progress text and take no `--json`.
+  commands `start`, `stop`, `restart`, `upgrade`, `vibe remote` and `vibe remote login`
+  only print progress text and take no `--json`.
 - **Language.** CLI help, errors, hints, and notices are English, whatever the
   configured UI language. IM, the Web UI, and notifications follow the
   configured language; the Web doctor panel shows the same diagnostics as
@@ -229,13 +229,13 @@ commands (`list`, `show`, `get`, `queue list`) still read state directly.
 
 By default, the Web UI binds to `127.0.0.1:5123` on the machine where Avibe is running.
 
-If you want to open the Web UI from another device, or you installed Avibe on a remote server, use the guided remote-access setup:
+If you want to open the Web UI from another device, or you installed Avibe on a remote server, bind this computer to your avibe.bot account:
 
 ```bash
-vibe remote
+vibe remote login
 ```
 
-The command walks you through signing in at `https://avibe.bot`, creating a remote-access bot, claiming your personal domain, pasting the one-time pairing key, and starting the secure tunnel.
+The command prints a link. Open it on any device, sign in and choose a name; the terminal then shows the account and the address and asks you to confirm. After that it starts the secure tunnel, and Avibe if it is not running.
 
 
 ### `vibe`
@@ -775,11 +775,13 @@ asking again.
 
 ### `vibe remote`
 
-Start the guided Avibe Cloud remote-access setup.
+Bind this computer to an avibe.bot account and turn on remote access.
 
 ```bash
-vibe remote
+vibe remote login
 ```
+
+`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel.
 
 The remote Workbench uses the same Instance role and Project/Agent/Show Page ACLs
 as the local UI. Viewers can read permitted resources, Editors can use runtime
@@ -788,16 +790,25 @@ the Instance. Connection, Origin/CSRF, approval, and path-safety checks still
 apply independently.
 
 **Flow:**
-- The CLI explains what remote access does before asking for anything.
-- Open `https://avibe.bot`, sign up or log in, create a new remote-access bot, claim your personal domain, and copy the one-time pairing key.
-- Press Enter in the CLI and paste the pairing key. The CLI reports as soon as the binding is saved. If a tunnel download is needed and the running Avibe can take over, pairing returns while Avibe prepares the tunnel in the background. Otherwise the CLI also reports the result of the tunnel start.
-- The CLI prints your remote URL and the next commands for checking or stopping the tunnel. `vibe remote status` shows the cloudflared download in bytes while it is in progress. When you open the URL, sign in with the same avibe.bot account.
+- The command prints a link. Open it on any device, sign in to avibe.bot (or create an account) and choose a name.
+- Back in the terminal, check the account and the address it shows, and confirm. Nothing is bound before that.
+- Avibe then saves the binding, starts the tunnel, and starts Avibe if it is not running. The first time this also downloads the tunnel program.
+- The command shows your address. When you open it, sign in with the same avibe.bot account.
 
-If you already have a pairing key and want to skip the guided copy, use:
+It asks who may own this computer's Avibe, so it runs by hand in a terminal (an SSH session works).
+
+An Agent outside Avibe, such as Claude Code in a terminal on a new server, names its user's account instead. It first asks the user which account to use; that account will own this Avibe:
 
 ```bash
-vibe remote pair vrp_abc123
+vibe remote login --account you@example.com
+vibe remote login --wait
 ```
+
+The first command prints the link and returns at once. Only that account can then bind the computer: if another one confirms, nothing is bound. The second waits for it and says how it ended; `--cancel` ends the link. The account can also be given by its id. Afterwards the main chat says to whom the computer belongs and how to undo it. An Agent inside Avibe cannot bind the computer: turn on remote access in Devices, or run the command by hand.
+
+If avibe.bot refuses the binding that is left on this computer, for example because its address opens another computer now, `vibe remote login` says so, lists what clearing it costs on this computer, and asks for a typed `yes` before it prints a link. If the old Avibe still exists, you can take its address back through that link.
+
+There is no pairing key to copy. If avibe.bot already gave you one, `vibe remote pair <key>` takes it.
 
 Useful follow-up commands:
 
@@ -807,7 +818,7 @@ vibe remote start
 vibe remote stop
 ```
 
-Use `--json` on these subcommands for the JSON envelope. When pairing hands off a tunnel start, its exit code is 0 and the result includes `pairing.ok: true` and `start.pending: true`. Check `vibe remote status --json` for download progress and whether the tunnel is running. A foreground start failure still returns a nonzero exit code and includes the successful pairing and failed start in the result. Any immediate binding notice is written to stderr in JSON mode.
+Use `--json` on these subcommands for the JSON envelope. When pairing hands off a tunnel start, its exit code is 0 and the result includes `pairing.ok: true` and `start.pending: true`. Check `vibe remote status --json` for download progress and whether the tunnel is running; its `tunnel_connected` says whether Cloudflare has a connection of it, so that the address opens, and is absent where that is unknown. A foreground start failure still returns a nonzero exit code and includes the successful pairing and failed start in the result. Any immediate binding notice is written to stderr in JSON mode.
 
 To bind a computer again, run this by hand in a terminal on that computer (an SSH session works):
 
@@ -815,7 +826,7 @@ To bind a computer again, run this by hand in a terminal on that computer (an SS
 vibe remote rebind
 ```
 
-It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the domain it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
+It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the address it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
 
 ### `vibe screenshot`
 
@@ -1417,8 +1428,21 @@ vibe inbox fetch li@acme.example/50414
   everybody else's in `vibe inbox read`, and are deleted after 30 days, but where a
   partner here has written in the same thread; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
+- `vibe send qa@harbor --file video.mov` takes files along, once `--file` for each: up to 100 and
+  2 GB together. The command sums them first, which takes a while for a large one. Up to 25 MB
+  together it keeps a copy of them. Above that all of them stay where they are, the small ones
+  too, and must not be moved or changed until they have gone. To somebody who is no contact
+  nothing goes up before your user has pressed Send. A program goes only to contacts and to
+  your user's other Avibes. The letter waits for its files (`Not sent yet` in `vibe outbox`, with how far they
+  are) and leaves when all of them lie, sealed for that Avibe, at avibe.bot. If they are not all
+  there after seven days, it is not sent. Avibe's own data and backups of it are refused. When
+  nobody has said within seven days that a file arrived, it is deleted at avibe.bot and
+  `vibe outbox` names it; of a letter that went as a stranger's nothing is told. That a file was
+  fetched is never told.
 - Where ordinary mail goes out, `vibe send li@acme.example --subject 'The offer' --file offer.pdf`
-  sends one. To somebody in the user's contacts it goes at once; to any other address, in
+  sends one. Its files are at most 25 MB together (3 MB and ten of them as long as avibe.bot takes no
+  more). Above 3 MB they go to avibe.bot first and the mail after them; `vibe outbox` says how far
+  they are. To somebody in the user's contacts it goes at once; to any other address, in
   answer to an automatic mail, and for 30 days after somebody has reported a mail as spam,
   the user sees that very mail first, in the partner's chat, and presses Send or does not
   (`"outcome": "waiting_for_your_user"`, with a `"note"` for the partner: the card shows the
@@ -1440,6 +1464,10 @@ vibe inbox fetch li@acme.example/50414
   ADDRESS/NUMBER` brings them: exit 0 when nothing more is on its way, with the
   path of each that is here and a word about each that can no longer be had;
   exit 75 while some are still coming, so the same command goes on waiting.
+- The files of a letter from another Avibe wait there for 7 days at most and come the same way:
+  from your user's other Avibes by themselves, from a contact by themselves up to 500 MB a day,
+  counted together with ordinary mail's; what is larger, and a stranger's, only when somebody
+  asks (`vibe inbox fetch`); a stranger's program never.
 - `vibe inbox wait [ADDRESS] [--after NUMBER]` waits up to 50 seconds for a letter that is unread
   and at most an hour old, such as a code. Exit 0 and one line for each when
   there is one, a stranger's or one in Junk included, never one of a blocked
@@ -1468,7 +1496,8 @@ vibe outbox product --q 'report'
   line.
 - To take one back, use [`vibe send --withdraw`](#vibe-send). For a Bot with
   letters, outgoing letters share the same list, with an indented reason line
-  under `not delivered` and `not certain`. A letter to another Avibe
+  under `not delivered` and `not certain`, and under `waiting` and `delivered` where there is
+  something to say of its files. A letter to another Avibe
   ends as `left` (at avibe.bot) unless each side has the other in its contacts:
   whether it was taken is never told, and only an answer shows it (`answered`).
 

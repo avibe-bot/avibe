@@ -146,7 +146,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "files_missing": "Not sent: avibe.bot did not have all of its files when it was to go. Send it again with its files.",
     "files_full": "Not sent: too many files already wait for {avibe}. Send it again without its files, or later.",
     "file_changed": "Not sent: one of its files was changed before it had gone up. Send it again with its files.",
-    "takes_no_files": "Not sent: {avibe} cannot take files yet. Send it again without its files, or once {avibe} is updated.",
+    "takes_no_files": "Not sent: its files could not go to {avibe}: it may not be updated yet, or files are switched off there or at avibe.bot. Send it again without them, or later.",
     "not_up": "Not sent: its files could not go up within seven days. Make sure that they are still where they were, then send it again with its files.",
     "file_is_ours": "Not sent: one of its files is among Avibe's own data, which goes to nobody.",
     # Only a stranger's letter: a contact's waits for the next slot.

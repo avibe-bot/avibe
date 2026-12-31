@@ -52,10 +52,10 @@ const frame = (name: string, title: string, size: [number, number], render: () =
   render,
 });
 
-const ask = (screen: 'phone' | 'desktop', expanded = false, both = false) => () => (
+const ask = (screen: 'phone' | 'desktop', expanded = false, both = false, organization = false) => () => (
   <>
     {screen === 'phone' ? <PhoneConversation /> : <DesktopScreen />}
-    <VoiceConsentDialog open both={both} defaultExpanded={expanded} onAllow={noop} onDeny={noop} onClose={noop} />
+    <VoiceConsentDialog open both={both} organization={organization} defaultExpanded={expanded} onAllow={noop} onDeny={noop} onClose={noop} />
   </>
 );
 
@@ -70,6 +70,7 @@ const designFrames = frames([
   frame('d-settings-on-phone', '3 · 同上，已允许，手机', [390, 1760], settings, settingsFixtures(status('granted')), '/settings/general'),
   frame('both-phone', '4 · 消息能念出来的 Avibe：一次问两样', phone, ask('phone', false, true)),
   frame('both-phone-open', '4 · 同上，点「了解详情」', phone, ask('phone', true, true)),
+  frame('both-phone-organization', '4 · 组织的 Avibe：语音服务由组织自己设置，所以不写是哪一家', phone, ask('phone', true, true, true)),
   frame('both-desktop', '4 · 同上，桌面', desktop, ask('desktop', false, true)),
   frame('both-settings', '4 · 设置 › 常规：一个「语音」开关管两样', [1440, 1280], settings, settingsFixtures(status('granted', { read_aloud: true })), '/settings/general'),
 ]);

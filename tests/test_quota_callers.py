@@ -77,6 +77,7 @@ def finish(h, trial, status="succeeded", reply="successor reply"):
     assert [h.requests.get_run(rid)["status"] for rid in ids] == [status] * len(ids)
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_only_the_waiting_sender_gets_the_quota_successor(callers):
     h = callers
     first = dispatch(h)
@@ -102,6 +103,7 @@ def test_only_the_waiting_sender_gets_the_quota_successor(callers):
     assert receipt["session_id"] == "sesA" and receipt["prompt"] == "It is idle now and has not answered the message from here."
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("kind", ["scheduled", "letter"])
 def test_completed_automation_does_not_answer_a_joined_question(callers, kind):
     from core.scheduled_tasks_models import TaskExecutionRequest
@@ -191,6 +193,7 @@ def test_failed_wait_leader_lookup_preserves_the_run(callers, caplog):
     assert h.requests.get_run(run.id)["wait_state"] == "waiting_for_quota"
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_one_claim_one_message_two_live_runs_and_one_outcome_each(callers):
     h = callers
     first, second = dispatch(h), dispatch(h, "sesC")
@@ -621,6 +624,7 @@ async def test_async_reservation_rollback_settles_before_completion(callers, mon
     assert not events(h, "waiting")
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("kind", ["watch", "scheduled"])
 @pytest.mark.parametrize("outcome", ["failed", "succeeded", "silent", "canceled", "external_stop", "self"])
 def test_automatic_fire_uses_original_failure_owner_or_result_destination(callers, kind, outcome):

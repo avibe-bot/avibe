@@ -1489,6 +1489,29 @@ def status(
     return result
 
 
+def connector_connects(*, within: float = 20.0) -> bool:
+    """Whether Cloudflare has registered a connection of a running connector, waiting for one ``within`` seconds.
+
+    Only then does the address open. That the process runs says nothing of it: it goes on dialing for as long as it
+    lives, also for a tunnel that Cloudflare does not know."""
+    deadline = time.monotonic() + within
+    while True:
+        # While one takes over from another, any of them carries the address. No process is no answer yet: `start`
+        # puts a second connector in the place of one that did not connect.
+        for connector in filter(None, map(_state_connector, ("active", "candidate", "draining"))):
+            metrics_url = connector.get("metrics_url")
+            if not isinstance(metrics_url, str) or not _is_cloudflared_pid(connector.get("pid")):
+                continue
+            try:
+                if (tunnel_quality.scrape_metrics(metrics_url).registered_connections or 0) > 0:
+                    return True
+            except Exception:
+                logger.debug("The connector does not say yet how it is connected", exc_info=True)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def _discard_exited_connector_records(pid: int) -> None:
     """Remove an exited connector's records unless a lifecycle change owns them.
 

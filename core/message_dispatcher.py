@@ -1541,14 +1541,17 @@ class ConsolidatedMessageDispatcher:
 
         def show():
             engine, session_id, turn_id, _ = self._whose_slip(context)
-            return engine, closing_slip.bring_out(engine, session_id, turn_id, said, drawn)
+            return engine, closing_slip.bring_out(engine, session_id, turn_id, said, drawn, came_from=context.platform)
 
         try:
             engine, row = await asyncio.to_thread(show)
             if row and row.get(speech.TO_CARRY):  # The Turn waits for the app, and his next message behind it.
-                became = await asyncio.wait_for(speech.send_to_room(self.controller, engine, row, *row[speech.TO_CARRY], heard=False), closing_slip.CARRY_SECONDS)
+                room = row[speech.TO_CARRY]
+                there = (speech.send_out(self.controller, engine, row, context, heard=False) if room is True
+                         else speech.send_to_room(self.controller, engine, row, *room, heard=False))
+                became = await asyncio.wait_for(there, closing_slip.CARRY_SECONDS)
                 if not became["ok"]:
-                    logger.warning("The last words of Turn=%s did not reach the chat app: %s", row[speech.TO_CARRY][0], became.get("code"))
+                    logger.warning("The last words of Turn=%s did not reach the chat app: %s", (context.platform_specific or {}).get("turn_token"), became.get("code"))
         except Exception:
             logger.warning("The last words of Turn=%s could not be shown", (context.platform_specific or {}).get("turn_token"), exc_info=True)
 
@@ -4100,7 +4103,7 @@ class ConsolidatedMessageDispatcher:
                 # ``enhanced`` (extracted file links + quick-reply buttons) was
                 # computed above for persistence; reuse it for delivery.
                 display_text = enhanced.text if enhanced.text.strip() else text
-                if one_try and enhanced.files:  # As in ``say_in_room``. Of words that are nothing but files the names stay.
+                if one_try and one_try.heard and enhanced.files:  # As in ``say_in_room``. Of words that are nothing but files the names stay.
                     kept = process_reply(  # The buttons first: they go out by themselves, wherever the files stand.
                         raw_text, include_quick_replies=quick_replies_on, keep_file_links=True,
                         allow_unseparated_quick_replies=self._supports_quick_replies(quick_reply_target),
@@ -5156,14 +5159,13 @@ class ConsolidatedMessageDispatcher:
             except Exception:
                 logger.warning("Failed to say that %d file(s) were not sent", len(unsaid), exc_info=True)
 
-    async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None, heard: bool = True) -> tuple[int, int]:
+    async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None) -> tuple[int, int]:
         """Words of a partner into a room of a chat app: the text, in as many parts as the app needs, then its files. How many
-        parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them. ``heard``:
-        somebody waits to hear what became of it. Of a file that did not go nobody else would know, so its name stays."""
+        parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them."""
         word = ONE_TRY.get()
         words = without_citation_markers(words)
         said = process_reply(words, include_quick_replies=False)
-        text = process_reply(without_file_lines(words, im_client.shows_title) if heard and said.files else words, include_quick_replies=False).text.strip()
+        text = process_reply(without_file_lines(words, im_client.shows_title) if word.heard and said.files else words, include_quick_replies=False).text.strip()
         if target.platform == "wechat":
             text = await asyncio.to_thread(im_client.format_markdown, text)
         parts = await asyncio.to_thread(self.split_room_reply, target, text) if text else []  # A file without a name of its own.

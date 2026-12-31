@@ -11,6 +11,7 @@ import clsx from 'clsx';
 import type { KeepItem, StruckTodoItem, TodoHurry, TodoItem } from '../../../context/ApiContext';
 import { useBots } from '../../../context/BotsContext';
 import { CONVERSATION_ROW_SURFACE_CLASS } from '../../../lib/conversationRowSummary';
+import { backendDisplayLabel } from '../../../lib/agentBackends';
 import { formatRelativeTime } from '../../../lib/relativeTime';
 import { BotAvatar } from '../../ui/bot-avatar';
 import { Button } from '../../ui/button';
@@ -62,11 +63,19 @@ export function HurryWord({ hurry }: { hurry: TodoHurry }) {
   return null;
 }
 
-function useTodoWho(todo: Pick<TodoItem, 'partner' | 'topic'>) {
+/** Who speaks where a to-do or a saved message stands, and what its row calls the place: a topic, a partner, or an
+ *  ordinary chat by its title. */
+function useTodoWho(todo: Pick<TodoItem, 'partner' | 'topic' | 'title' | 'agent_backend'>) {
+  const { t } = useTranslation();
   const { botForHandle, displayName } = useBots();
-  const bot = botForHandle(todo.partner);
-  const name = bot ? displayName(bot) : todo.partner;
-  return { bot, name, place: todo.topic ?? name };
+  const { partner, topic, title, agent_backend: backend = null } = todo;
+  const bot = partner === null ? undefined : botForHandle(partner);
+  const chat = title?.trim() || t('workbench.untitledSession');
+  const name = partner === null ? (backend ? backendDisplayLabel(backend) : chat) : bot ? displayName(bot) : partner;
+  const face = (inList: boolean) => (partner === null
+    ? <TopicFace topic={{ partner: null, agent_backend: backend }} size={24} />
+    : <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} inList={inList} />);
+  return { name, face, place: topic ?? (partner === null ? chat : name) };
 }
 
 /** Inline read-failure alert matching the shipped mail list (`LettersListView`). */
@@ -189,7 +198,7 @@ function TodoRow({
   onAnswerEnding?: (todo: TodoItem, answer: 'end' | 'stay', keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { bot, name, place } = useTodoWho(todo);
+  const { name, face, place } = useTodoWho(todo);
   const [menu, setMenu] = useState<'sheet' | 'popover' | null>(null);
   const rowLinkRef = useRef<HTMLAnchorElement | null>(null);
   const restoreFocusOnCloseRef = useRef(true);
@@ -229,7 +238,7 @@ function TodoRow({
         }}
       >
         <DialogTitle className="flex items-center gap-2.5 pl-3 pr-9 pb-1.5 text-sm font-semibold">
-          <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} />
+          {face(false)}
           <span className="min-w-0 truncate">{ending ? t('todo.endOne', { topic: place }) : todo.line}</span>
         </DialogTitle>
         <TodoChoices todo={todo} sheet onStrike={onStrike} onAnswerEnding={onAnswerEnding} onDone={() => setMenu(null)} />
@@ -283,7 +292,7 @@ function TodoRow({
           <ConversationRowBody
             face={
               <span className={clsx('inline-flex', answered && 'opacity-60')}>
-                <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} inList />
+                {face(true)}
               </span>
             }
             title={(
@@ -436,7 +445,7 @@ function CrossedRow({
   onPutBack: (crossed: StruckTodoItem, keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { bot, name } = useTodoWho(crossed);
+  const { name, face } = useTodoWho(crossed);
 
   const ended = crossed.struck_by.kind === 'ended';
   const said =
@@ -466,7 +475,7 @@ function CrossedRow({
   const body = (
     <>
       <span className="opacity-60">
-        <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} inList />
+        {face(true)}
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">

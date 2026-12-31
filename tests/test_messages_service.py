@@ -56,6 +56,7 @@ def _seed_session(conn, scope_id: str, session_id: str) -> None:
     )
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_quote_pointer_replays_the_right_revision_and_hides_withdrawn_text(isolated_state):
     from sqlalchemy import event
     from storage import message_quotes

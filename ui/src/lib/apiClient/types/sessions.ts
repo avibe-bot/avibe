@@ -372,6 +372,8 @@ export type WorkbenchMessage = {
   seen_read?: boolean;
   /** The Turn that took it in has ended. */
   seen_over?: boolean;
+  /** His message in a topic, whose work failed and that nobody has answered since: where the card with the reason stands. */
+  unanswered?: { session_id: string; message_id: string };
   /** Emojis put on it, in the order they came. */
   reactions?: MessageReaction[];
   marks?: MessageMark[];

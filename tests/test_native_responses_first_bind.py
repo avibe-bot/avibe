@@ -48,6 +48,7 @@ def local_dispatch(engine, tmp_path):
     return sid, tid, delivery["id"], req
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 async def test_new_local_session_first_bind_then_native_seed(engine, tmp_path, monkeypatch):
     sid, tid, did, req = local_dispatch(engine, tmp_path)

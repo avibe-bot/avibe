@@ -1,6 +1,7 @@
 """A held writer may delay recording a person's Stop, not reaching the live Agent."""
 
 import asyncio
+import gc
 import json
 import threading
 import time
@@ -94,8 +95,17 @@ async def test_writer_cannot_delay_live_stop_or_its_answer(managers, surface, ol
         await asyncio.gather(holder, return_exceptions=True)
 
 
+@pytest.fixture
+def no_collection():
+    """Python 3.15 may look through this whole process at any moment: longer than the 0.15 s a free writer is waited for."""
+    gc.collect()
+    gc.disable()
+    yield
+    gc.enable()
+
+
 @pytest.mark.parametrize("brief_hold", [False, True])
-async def test_free_writer_uses_the_ordinary_claim_before_signal(managers, brief_hold, monkeypatch):
+async def test_free_writer_uses_the_ordinary_claim_before_signal(managers, brief_hold, monkeypatch, no_collection):
     manager, _, engine, other, _ = managers
     tid, _ = await _activate(manager)
     claims = []

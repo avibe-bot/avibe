@@ -70,7 +70,7 @@ async def test_relay_reasoning_on_full_history_retry(native, shape, vendor):
             first = [e async for e in adapter.stream(req, CancelToken())][-1]
             if native and shape == "unverified":
                 # A native commit requires verified provenance; it cannot supply an unverified transcript.
-                assert isinstance(first, ProviderError) and first.kind == "invalid_request"
+                assert isinstance(first, ProviderError) and first.kind == "network"
                 assert len(sent) == 1
                 return
             assert isinstance(first, Done), first

@@ -271,10 +271,10 @@ def for_people(engine: Engine, session_id: str, said: str, *, final: bool, silen
 def _writes_slips(conn: Connection, session_id: str) -> bool:
     """Whether this Session is asked for slips, or has one in its memory, its own or from before it was forked."""
     from storage.agent_transcript import _ancestry
-    from storage.turn_speech import slip_enabled
+    from storage.turn_speech import slip_enabled, speaks
 
     # Before 3.2.15rc47 the mark stood on the text. ``+``: by the Turn, not through all the Session ever wrote.
-    return slip_enabled(conn) or any(conn.execute(sql(
+    return slip_enabled(conn) and speaks(conn, session_id) or any(conn.execute(sql(
         f"SELECT 1 FROM session_turns t WHERE t.session_id = :sid AND json_type(t.terminal_evidence_json, '$.{TAKEN}') IS NOT NULL AND (:until IS NULL OR "
         f" (SELECT max(m.context_seq) FROM messages m WHERE +m.session_id = :sid AND {MESSAGE_TURN_ID_SQL.replace('metadata_json', 'm.metadata_json')} = t.id) <= :until) UNION ALL "
         f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL "
@@ -756,6 +756,8 @@ def end_of_turn(engine: Engine, session_id: str, turn_id: str, said: str, *, aut
             if not (facts or broken or as_ever and not heard_the_news(conn, session_id)):
                 return ended
             goes_on = goes_on or _began_with_the_line(conn, turn_id)
+            if as_ever and not goes_on and lost(conn, turn_id, len(ended.words))[0]:
+                return ended  # The line that he saw nothing comes alone. With the news in one input the answer went into the slip (Claude Code, 2026-12-31).
         with engine.begin() as conn:
             reserve_write_lock(conn)
             if _running(conn, turn_id).get("slip") is not True:
@@ -811,8 +813,6 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     from storage import message_deliveries as store, turn_speech
     from storage.message_revisions import work_of
 
-    if turn_speech.chat_app(conn, session_id):  # Its key is off for everybody (``turn_speech``). To be here before that goes on.
-        return None
     now = _facts(conn, turn_id)
     if now.get("speaks_by_send") is not True:
         return None
@@ -950,8 +950,6 @@ def undrawn(conn: Connection, session_id: str, turn_id: str, said: str, drawn: D
     from storage import turn_speech
     from storage.message_revisions import work_of
 
-    if turn_speech.chat_app(conn, session_id):  # As in ``unsaid``.
-        return None
     if origin := _began_behind(conn, session_id, turn_id):
         asked, heard = _asked(conn, origin)
         about = [turn_id, origin["id"], *([asked["id"]] if asked else [])]
@@ -978,7 +976,7 @@ def undrawn(conn: Connection, session_id: str, turn_id: str, said: str, drawn: D
     return Unsaid(drawn.below(said) if waits else drawn.alone, *_among_fewest(conn, session_id, turns, heard, told), place=None)
 
 
-def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: Drawn | None = None) -> Mapping[str, Any] | None:
+def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: Drawn | None = None, *, came_from: str | None = None) -> Mapping[str, Any] | None:
     """He is shown what nobody has said to him, as an ordinary message where he asked, and once. Its row."""
     from core import speech
     from core.workbench_media import prepare_reply_media
@@ -997,7 +995,7 @@ def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: D
         reserve_write_lock(conn)
         if look(conn) != found:
             return None
-        row = speech.bring_out(conn, session_id, turn_id, found, prepared=prepared)
+        row = speech.bring_out(conn, session_id, turn_id, found, prepared=prepared, came_from=came_from)
     logger.warning("The last words of Turn=%s were shown: the model did not send them", turn_id)
     return row
 

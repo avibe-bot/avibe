@@ -1,5 +1,5 @@
 import i18next from 'i18next';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
@@ -184,10 +184,17 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
       is_owner: true,
     };
 
-    // Stage 1 (default unset or explicit gate off): single-key backup banner stays hidden.
-    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toBeNull();
+    // Default (add enabled): Owner sees the one-time banner until dismissed.
+    vi.unstubAllEnvs();
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toEqual({ kind: 'one' });
     expect(deriveVaultKeyNoticeState(singleOwnerStatus, false)).toBeNull();
-    // Stage 2 (gate on): Owner sees the one-time banner until dismissed.
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toBeNull();
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', '');
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_ADD', 'false');
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toBeNull();
+    vi.unstubAllEnvs();
+    // Explicit enabled: Owner sees the one-time banner until dismissed.
     expect(deriveVaultKeyNoticeState(singleOwnerStatus, true)).toEqual({ kind: 'one' });
     expect(deriveVaultKeyNoticeState({ ...singleOwnerStatus, single_key_notice_dismissed: true }, true)).toBeNull();
     // Non-owner Manager NEVER sees the banner.

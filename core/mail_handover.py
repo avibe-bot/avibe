@@ -174,7 +174,7 @@ def taken(round_, old, new) -> None:
         with round_.store.store._connection(write=True) as conn:
             mail.outbox_end(conn, c.state.in_(mail.NOT_GONE) & (c.backend_origin == scope["backend_origin"])
                             & (c.local_instance_id == scope["local_instance_id"]), "pairing_reset")
-            mail.outbox_end(conn, (c.state == "waiting") & c.row_id.in_(select(mail_sending.c.row_id).where(
+            mail.outbox_end(conn, c.state.in_(("waiting", "files")) & c.row_id.in_(select(mail_sending.c.row_id).where(
                 mail_sending.c.pairing_epoch != round_.scope.pairing_epoch)), "pairing_reset")  # Ordinary mail has its pairing beside it.
             mail_asks.orphans(conn, scope, round_.scope.pairing_epoch)  # Their question too is of the owner before.
             conn.execute(state_meta.delete().filter_by(key=mail_names.SENDING_WORD))  # avibe.bot counts for each owner anew.
