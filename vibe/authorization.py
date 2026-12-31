@@ -127,7 +127,10 @@ INSTANCE_SCOPED_REFETCH_EVENTS = frozenset(
 )
 #: ``voice.consent.updated`` reaches only the account whose answer changed
 #: (``ui_server._workbench_event_visible_to_context``), at the role of the voice routes.
-_MEMBER_WORKBENCH_EVENTS = frozenset({"queue.updated", "voice.consent.updated", "remote_access.quality.changed"}) | INSTANCE_SCOPED_REFETCH_EVENTS
+_MEMBER_WORKBENCH_EVENTS = frozenset({
+    "queue.updated", "voice.consent.updated", "remote_access.quality.changed",
+    MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT,
+}) | INSTANCE_SCOPED_REFETCH_EVENTS
 
 #: Who manages the instance does what its Owner does (owner, 2026-12-26), except these. A matter, the requests it covers
 #: ("METHOD /path", a page read as GET) and the commands. An address nobody has classified is still the Owner's, so nothing
@@ -140,7 +143,7 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         # policy-less Agents under private Organization ACLs. Both change who has access.
         r"|POST /api/wechat/qr_login/(start|poll)|\w+ /api/agent-onboarding", ()),
     "unbinding, transfer and the address": (
-        r"\w+ /api/remote-access/(unbind|rebind|claims|vibe-cloud)(/.+)?|\w+ /api/instance-address(/.+)?",
+        r"\w+ /api/remote-access/(unbind|rebind|claims|vibe-cloud)(/.+)?|\w+ /api/instance-address(/.+)?|POST /api/mail/friends/own",
         (("remote", "login"), ("remote", "pair"), ("remote", "rebind"), ("remote", "reset"))),
     "Passkey and Protected": (
         r"POST /api/vault/(setup|passkey-diagnostics|passkey/.+|authz/factors/webauthn(/options)?|secrets/[^/]+/upgrade-protection/.+)"
@@ -499,6 +502,26 @@ def same_person(one: AuthorizationContext, other: AuthorizationContext) -> bool:
     return one.owns_instance and other.owns_instance or bool(one.subject) and one.subject == other.subject
 
 
+def require_manager(context: AuthorizationContext | Mapping[str, Any] | None) -> None:
+    """``manages``, or refused. Somebody from afar without a name is nobody, whatever role stands beside it.
+
+    Refuses ``public_instance`` and delegated remote ``owner`` claims (``instance_access_source != "owner"``)
+    as defense-in-depth alongside ``avibe-backend#585``.
+    """
+    if context is not None and not isinstance(context, AuthorizationContext):
+        context = context_from_session_payload(context)
+    if not manages(context) or (
+        context.is_remote
+        and (
+            not _optional_string(context.subject)
+            or context.instance_access_source == "public_instance"
+        )
+    ):
+        raise InstanceAuthorizationError("member")
+    if context.is_remote and context.is_instance_owner and context.instance_access_source != "owner":
+        raise InstanceAuthorizationError("owner")
+
+
 def require_room_owner(context: AuthorizationContext | Mapping[str, Any] | None) -> None:
     """Rooms speak for the Owner, not a delegated administrator or an ambient caller."""
     if context is None:
@@ -520,8 +543,6 @@ def required_workbench_event_role(event_type: str) -> str:
     not exposed to remote Members or Viewers before their policy is defined.
     """
 
-    if event_type in {MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT}:
-        return "owner"
     if event_type == 'keeps.changed' or event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
     if event_type == 'todos.changed' or event_type in _MEMBER_WORKBENCH_EVENTS:
@@ -537,7 +558,12 @@ def can_receive_workbench_event(
 
     try:
         if event_type in {MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT}:
-            require_room_owner(context)
+            require_manager(context)
+            resolved = context if isinstance(context, AuthorizationContext) else context_from_session_payload(context)
+            from vibe.mailboxes import is_organization_instance
+
+            if is_organization_instance(resolved):
+                return False
         else:
             require_instance_role(context, required_workbench_event_role(event_type))
     except InstanceAuthorizationError:
@@ -640,6 +666,9 @@ _MEMBER_HTTP_RULES = tuple(
         ("PATCH", r"^/api/settings/assistants/assistant-[0-9a-f]{16}$"),
         ("DELETE", r"^/api/settings/assistants/assistant-[0-9a-f]{16}$"),
         ("POST", r"^/api/settings/assistants/trial$"),
+        # Letters and friends. An organization has none, and no Agent comes this way (vibe/mailboxes.py).
+        ("GET", r"^/api/mail/.+$"),
+        ("POST", r"^/api/mail/.+$"),
         # Partners. Who only reads sees the list, a picture and the card (_VIEWER_HTTP_RULES).
         ("GET", r"^/api/sessions/main$"),
         ("POST", r"^/api/bots(?:/(?:set|from-chat|handle-suggestion))?$"),

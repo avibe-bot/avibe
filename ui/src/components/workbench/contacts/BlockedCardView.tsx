@@ -11,6 +11,7 @@ import { Button } from '@/components/ui/button';
 import type { LetterBlockedEntry } from '@/components/workbench/letters/friendsApi';
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { cn } from '@/lib/utils';
 
 import { CARD_BUTTON, ContactsGroup, ContactsValueRow, PartnerCardBodySkeleton } from './contactsPrimitives';
@@ -64,6 +65,7 @@ export function BlockedCardView({
   backLabel,
 }: BlockedCardViewProps) {
   const { t, i18n } = useTranslation();
+  const isOwner = useInstanceAuthorization().capabilities.is_instance_owner;
   const copyFeedback = useCopyAddressFeedback();
   const addressRef = useRef<HTMLSpanElement | null>(null);
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
@@ -102,7 +104,7 @@ export function BlockedCardView({
 
   const date = formatShortLocalDate(entry.at, i18n.language, now);
   const subtitle = wasOwn
-    ? t('contacts.own.gone.subtitle')
+    ? t(isOwner ? 'contacts.own.gone.subtitle' : 'contacts.own.gone.subtitleManager')
     : date
       ? t('contacts.mailFriends.blocked.subtitle', { date })
       : t('contacts.mailFriends.blocked.subtitlePlain');
@@ -112,7 +114,8 @@ export function BlockedCardView({
   const busy = pending || isUnblocking;
 
   // 「弄错了，是我的」 takes the same road as 「取消拉黑」: one act, the card waits for the list that follows it.
-  const undo = wasOwn ? onMine : onUnblock;
+  // Only the Owner can undo a repudiated own Avibe.
+  const undo = wasOwn ? (isOwner ? onMine : undefined) : onUnblock;
   const handleUnblock = async () => {
     if (!undo || busy) return;
     const targetId = entry.id;
@@ -168,8 +171,8 @@ export function BlockedCardView({
         // What followed, and the one thing letters cannot do for him: an Avibe in his account that is not his
         // means somebody else may be signed in.
         <div className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-foreground shadow-elevation-0">
-          <p>{t('contacts.own.gone.what')}</p>
-          <OwnAccountWarning accountHref={accountHref} />
+          <p>{t(isOwner ? 'contacts.own.gone.what' : 'contacts.own.gone.whatManager')}</p>
+          <OwnAccountWarning accountHref={accountHref} isOwner={isOwner} />
         </div>
       ) : (
         <ContactsGroup>
@@ -217,7 +220,9 @@ export function BlockedCardView({
       ) : null}
 
       {wasOwn ? (
-        <p className="px-1 text-xs leading-relaxed text-muted">{t('contacts.own.gone.fromNowOn')}</p>
+        <p className="px-1 text-xs leading-relaxed text-muted">
+          {t(isOwner ? 'contacts.own.gone.fromNowOn' : 'contacts.own.gone.fromNowOnManager')}
+        </p>
       ) : isBlockedFriend ? (
         <p className="px-1 text-xs leading-relaxed text-muted">
           {t('contacts.mailFriends.blocked.repliesQuiet')}

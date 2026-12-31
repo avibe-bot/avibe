@@ -9,6 +9,7 @@ import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 import { CARD_BUTTON } from '@/components/workbench/contacts/contactsPrimitives';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import { useBots } from '@/context/BotsContext';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { cn } from '@/lib/utils';
@@ -43,6 +44,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
   const { t } = useTranslation();
   const sectionHeadingId = useId();
   const isMobile = useIsMobile();
+  const isOwner = useInstanceAuthorization().capabilities.is_instance_owner;
   const { botForHandle, displayName } = useBots();
   const mailbox = usePartnerMailbox(bot);
   const copyFeedback = useCopyAddressFeedback();
@@ -278,6 +280,7 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
           onSubmit={mailbox.openMailbox}
           onCompleted={focusSectionHeading}
           onNavigate={onNavigate}
+          isOwner={isOwner}
         />
       </section>
     );

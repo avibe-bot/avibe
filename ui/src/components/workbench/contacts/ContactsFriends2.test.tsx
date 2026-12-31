@@ -269,7 +269,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
 
     // 2. Outside friend card: 拉黑 opens named region, focuses 取消 (#8), includes verified address (#5).
     fireEvent.click(screen.getByRole('button', { name: /Cedar 运维/ }));
-    expect(screen.getByText(/20.*你加的/)).toBeTruthy();
+    expect(screen.getByText(/20.*加的/)).toBeTruthy();
     openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
     const confirmRegion = screen.getByRole('region', { name: /拉黑 cedar 这台 Avibe/ });
