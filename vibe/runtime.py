@@ -3778,9 +3778,13 @@ def _ui_health_urls(host: str, port: int) -> tuple[str, ...]:
     return tuple(urls)
 
 
-def _ui_ready_identity_state(response) -> bool | None:
+def _ui_ready_identity_state(response, *, propagate_timeout: bool = False) -> bool | None:
     try:
         payload = json.loads(response.read().decode("utf-8"))
+    except TimeoutError:
+        if propagate_timeout:
+            raise
+        return None
     except (AttributeError, OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
@@ -3846,7 +3850,7 @@ def _ui_server_probe_status(host: str, port: int, timeout: float = 0.5) -> str:
         try:
             with urllib.request.urlopen(health_url, timeout=timeout) as response:
                 if health_url.endswith("/ready"):
-                    state = _ui_ready_identity_state(response)
+                    state = _ui_ready_identity_state(response, propagate_timeout=True)
                     if state is True:
                         return "ready"
                     if state is False:
@@ -3856,7 +3860,10 @@ def _ui_server_probe_status(host: str, port: int, timeout: float = 0.5) -> str:
                     return "incompatible"
         except urllib.error.HTTPError as exc:
             if health_url.endswith("/ready"):
-                state = _ui_ready_identity_state(exc)
+                try:
+                    state = _ui_ready_identity_state(exc, propagate_timeout=True)
+                except TimeoutError:
+                    return "timed_out"
                 if state is True:
                     return "ready"
                 if state is False:

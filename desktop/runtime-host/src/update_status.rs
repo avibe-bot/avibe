@@ -522,16 +522,16 @@ impl UpdateStatusStore {
 /// Persisted marker beside `update-status.json` while the desktop shell is
 /// detached from Avibe and passively reconnecting. Absent whenever the shell
 /// is attached, stopped by the user, or not running.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ShellConnectionRecord {
-    pub schema_version: u32,
-    pub state: String,
-    pub shell_pid: u32,
-    pub started_at: String,
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct ShellConnectionRecord {
+    schema_version: u32,
+    state: String,
+    shell_pid: u32,
+    started_at: String,
 }
 
 impl ShellConnectionRecord {
-    pub fn reconnecting_now() -> Self {
+    fn reconnecting_now() -> Self {
         Self {
             schema_version: SHELL_CONNECTION_SCHEMA_VERSION,
             state: "reconnecting".to_owned(),
@@ -561,16 +561,6 @@ impl ShellConnectionStore {
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn read(&self) -> io::Result<Option<ShellConnectionRecord>> {
-        match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice::<ShellConnectionRecord>(&bytes)
-                .map(Some)
-                .map_err(io::Error::other),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -1050,21 +1040,23 @@ mod tests {
     }
 
     #[test]
-    fn shell_connection_store_writes_reads_and_clears_atomically() {
+    fn shell_connection_store_writes_and_clears_atomically() {
         let dir = scratch_dir("shell-connection");
-        let store = ShellConnectionStore::new(dir.join(SHELL_CONNECTION_FILE));
-        assert_eq!(store.read().unwrap(), None);
+        let path = dir.join(SHELL_CONNECTION_FILE);
+        let store = ShellConnectionStore::new(path.clone());
+        assert!(!path.exists());
         store.clear().unwrap(); // idempotent when absent
 
         store.set_reconnecting().unwrap();
-        let record = store.read().unwrap().expect("reconnecting record present");
-        assert_eq!(record.schema_version, SHELL_CONNECTION_SCHEMA_VERSION);
-        assert_eq!(record.state, "reconnecting");
-        assert_eq!(record.shell_pid, std::process::id());
-        assert!(chrono::DateTime::parse_from_rfc3339(&record.started_at).is_ok());
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("reconnecting marker written")).expect("valid JSON");
+        assert_eq!(record["schema_version"], SHELL_CONNECTION_SCHEMA_VERSION);
+        assert_eq!(record["state"], "reconnecting");
+        assert_eq!(record["shell_pid"], std::process::id());
+        assert!(chrono::DateTime::parse_from_rfc3339(record["started_at"].as_str().expect("started_at")).is_ok());
 
         store.clear().unwrap();
-        assert_eq!(store.read().unwrap(), None);
+        assert!(!path.exists());
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

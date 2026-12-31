@@ -2422,7 +2422,7 @@ def test_fast_desktop_endpoint_origin_fields_matches_effective_ui_bind_host(
     assert desktop_origin(bind_host, port) == desktop_origin(expected_bind_host, 6123)
 
 
-@pytest.mark.parametrize("timeout_stage", ["health", "ready"])
+@pytest.mark.parametrize("timeout_stage", ["health", "ready", "ready_body", "ready_http_error_body"])
 @pytest.mark.parametrize("exc_kind", ["timeout", "url_timeout"])
 @pytest.mark.parametrize("argv_style", ["modern", "legacy"])
 def test_start_ui_keeps_live_ui_on_probe_timeout_only_when_opt_in(
@@ -2444,6 +2444,25 @@ def test_start_ui_keeps_live_ui_on_probe_timeout_only_when_opt_in(
         def __exit__(self, *_args):
             return None
 
+    class StalledBodyResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            raise TimeoutError("timed out reading body")
+
+    class StalledErrorBody(urllib.error.HTTPError):
+        def __init__(self, url: str):
+            super().__init__(url, 503, "Service Unavailable", hdrs=None, fp=None)
+
+        def read(self, *_args, **_kwargs):
+            raise TimeoutError("timed out reading error body")
+
     def raise_timeout():
         if exc_kind == "timeout":
             raise TimeoutError("timed out")
@@ -2455,6 +2474,10 @@ def test_start_ui_keeps_live_ui_on_probe_timeout_only_when_opt_in(
             raise_timeout()
         if timeout_stage == "ready" and url.endswith("/ready"):
             raise_timeout()
+        if timeout_stage == "ready_body" and url.endswith("/ready"):
+            return StalledBodyResponse()
+        if timeout_stage == "ready_http_error_body" and url.endswith("/ready"):
+            raise StalledErrorBody(url)
         return OkResponse()
 
     if argv_style == "modern":

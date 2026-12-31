@@ -473,7 +473,7 @@ struct Shell {
     window_generation: Arc<AtomicU64>,
     monitor_generation: Arc<AtomicU64>,
     reconnecting: Arc<AtomicBool>,
-    connection_clear_pending: Arc<AtomicBool>,
+    connection_sync_pending: Arc<AtomicBool>,
     connection_store: Mutex<Option<avibe_runtime_host::update_status::ShellConnectionStore>>,
     dialog_pending: AtomicBool,
     exit_authorized: AtomicBool,
@@ -492,7 +492,7 @@ impl Shell {
             window_generation: Arc::new(AtomicU64::new(0)),
             monitor_generation: Arc::new(AtomicU64::new(0)),
             reconnecting: Arc::new(AtomicBool::new(false)),
-            connection_clear_pending: Arc::new(AtomicBool::new(false)),
+            connection_sync_pending: Arc::new(AtomicBool::new(false)),
             connection_store: Mutex::new(None),
             dialog_pending: AtomicBool::new(false),
             exit_authorized: AtomicBool::new(false),
@@ -1197,9 +1197,38 @@ fn init_shell_connection_store(app: &AppHandle) {
     let store = avibe_runtime_host::update_status::ShellConnectionStore::new(
         dir.join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE),
     );
-    let _ = store.clear();
-    if let Ok(mut guard) = app.state::<Shell>().connection_store.lock() {
+    let clear_failed = store.clear().is_err();
+    let shell = app.state::<Shell>();
+    if let Ok(mut guard) = shell.connection_store.lock() {
         *guard = Some(store);
+        if clear_failed && !shell.reconnecting.load(Ordering::SeqCst) {
+            shell.connection_sync_pending.store(true, Ordering::SeqCst);
+        }
+    };
+}
+
+fn apply_shell_connection_marker(
+    reconnecting: &AtomicBool,
+    sync_pending: &AtomicBool,
+    effective: bool,
+    write: impl FnOnce() -> std::io::Result<()>,
+    clear: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
+    let previous = reconnecting.swap(effective, Ordering::SeqCst);
+    if previous == effective && effective && !sync_pending.load(Ordering::SeqCst) {
+        return true;
+    }
+    let result = if effective { write() } else { clear() };
+    match result {
+        Ok(()) => {
+            sync_pending.store(false, Ordering::SeqCst);
+            true
+        }
+        Err(error) => {
+            sync_pending.store(true, Ordering::SeqCst);
+            eprintln!("desktop shell connection state: {error}");
+            false
+        }
     }
 }
 
@@ -1211,25 +1240,16 @@ fn set_shell_reconnecting(app: &AppHandle, reconnecting: bool) {
         return;
     };
     let effective = reconnecting && !is_exiting(app);
-    let previous = shell.reconnecting.swap(effective, Ordering::SeqCst);
-    if previous == effective && effective {
-        return;
-    }
     if let Some(store) = guard.as_ref() {
-        if effective {
-            match store.set_reconnecting() {
-                Ok(()) => shell.connection_clear_pending.store(false, Ordering::SeqCst),
-                Err(error) => eprintln!("desktop shell connection state: {error}"),
-            }
-        } else {
-            match store.clear() {
-                Ok(()) => shell.connection_clear_pending.store(false, Ordering::SeqCst),
-                Err(error) => {
-                    shell.connection_clear_pending.store(true, Ordering::SeqCst);
-                    eprintln!("desktop shell connection state: {error}");
-                }
-            }
-        }
+        let _ = apply_shell_connection_marker(
+            &shell.reconnecting,
+            &shell.connection_sync_pending,
+            effective,
+            || store.set_reconnecting(),
+            || store.clear(),
+        );
+    } else {
+        shell.reconnecting.store(effective, Ordering::SeqCst);
     }
 }
 
@@ -1243,52 +1263,63 @@ fn clear_shell_reconnecting_if_generation(app: &AppHandle, observed_generation: 
     if shell.monitor_generation.load(Ordering::SeqCst) != observed_generation {
         return;
     }
-    shell.reconnecting.store(false, Ordering::SeqCst);
     if let Some(store) = guard.as_ref() {
-        match store.clear() {
-            Ok(()) => shell.connection_clear_pending.store(false, Ordering::SeqCst),
-            Err(error) => {
-                shell.connection_clear_pending.store(true, Ordering::SeqCst);
-                eprintln!("desktop shell connection state: {error}");
-            }
-        }
+        let _ = apply_shell_connection_marker(
+            &shell.reconnecting,
+            &shell.connection_sync_pending,
+            false,
+            || store.set_reconnecting(),
+            || store.clear(),
+        );
+    } else {
+        shell.reconnecting.store(false, Ordering::SeqCst);
     }
 }
 
-fn reconcile_shell_connection_clear(
+fn reconcile_shell_connection_marker(
     reconnecting: &AtomicBool,
-    clear_pending: &AtomicBool,
+    sync_pending: &AtomicBool,
+    write: impl FnOnce() -> std::io::Result<()>,
     clear: impl FnOnce() -> std::io::Result<()>,
 ) -> bool {
-    if !clear_pending.load(Ordering::SeqCst) || reconnecting.load(Ordering::SeqCst) {
+    if !sync_pending.load(Ordering::SeqCst) {
         return false;
     }
-    match clear() {
+    let result = if reconnecting.load(Ordering::SeqCst) {
+        write()
+    } else {
+        clear()
+    };
+    match result {
         Ok(()) => {
-            clear_pending.store(false, Ordering::SeqCst);
+            sync_pending.store(false, Ordering::SeqCst);
             true
         }
         Err(error) => {
-            clear_pending.store(true, Ordering::SeqCst);
+            sync_pending.store(true, Ordering::SeqCst);
             eprintln!("desktop shell connection state: {error}");
             false
         }
     }
 }
 
-fn retry_pending_shell_connection_clear(app: &AppHandle) {
+fn retry_pending_shell_connection_sync(app: &AppHandle) {
     let Some(shell) = app.try_state::<Shell>() else {
         return;
     };
-    if !shell.connection_clear_pending.load(Ordering::SeqCst) || shell.reconnecting.load(Ordering::SeqCst) {
+    if !shell.connection_sync_pending.load(Ordering::SeqCst) {
         return;
     }
     let Ok(guard) = shell.connection_store.lock() else {
         return;
     };
     if let Some(store) = guard.as_ref() {
-        let _ =
-            reconcile_shell_connection_clear(&shell.reconnecting, &shell.connection_clear_pending, || store.clear());
+        let _ = reconcile_shell_connection_marker(
+            &shell.reconnecting,
+            &shell.connection_sync_pending,
+            || store.set_reconnecting(),
+            || store.clear(),
+        );
     }
 }
 
@@ -2684,6 +2715,7 @@ fn start_recovery_reconnect_watcher(
     };
 
     tauri::async_runtime::spawn(async move {
+        let probe_app = app.clone();
         let probe_host = host.clone();
         let probe_origin = origin.clone();
         let reattach_host = host.clone();
@@ -2701,6 +2733,7 @@ fn start_recovery_reconnect_watcher(
             || is_exiting(&app),
             || app.state::<Shell>().is_bootstrap_ready(),
             move || {
+                retry_pending_shell_connection_sync(&probe_app);
                 let host = probe_host.clone();
                 let origin = probe_origin.clone();
                 async move {
@@ -2766,6 +2799,7 @@ fn start_external_reconnect_watcher(
     };
 
     tauri::async_runtime::spawn(async move {
+        let probe_app = app.clone();
         let probe_host = host.clone();
         let probe_origin = origin.clone();
         let disarm_app = app.clone();
@@ -2783,6 +2817,7 @@ fn start_external_reconnect_watcher(
             || is_exiting(&app),
             || app.state::<Shell>().is_bootstrap_ready(),
             move || {
+                retry_pending_shell_connection_sync(&probe_app);
                 let host = probe_host.clone();
                 let origin = probe_origin.clone();
                 async move {
@@ -2983,7 +3018,7 @@ fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<A
             {
                 break;
             }
-            retry_pending_shell_connection_clear(&app);
+            retry_pending_shell_connection_sync(&app);
             let ready = host.is_serving(&origin).await;
             // Window recreation or a stop can take over while the probe is
             // pending. The host has already dropped the probe's observation;
@@ -5949,12 +5984,12 @@ mod tests {
     #[tokio::test]
     async fn explicit_stop_cancels_active_reconnect_wait_even_when_origin_later_becomes_ready() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(
-            dir.path()
-                .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE),
-        );
+        let marker_path = dir
+            .path()
+            .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE);
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(marker_path.clone());
         store.set_reconnecting().expect("write reconnecting state");
-        assert!(store.read().expect("read marker").is_some());
+        assert!(marker_path.exists());
 
         let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
         let generation = Arc::new(AtomicU64::new(3));
@@ -6008,7 +6043,7 @@ mod tests {
             store.clear().expect("clear marker");
         }));
         assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_STOP);
-        assert!(store.read().expect("marker cleared on stop").is_none());
+        assert!(!marker_path.exists());
 
         activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
         ready.store(true, Ordering::SeqCst);
@@ -6021,16 +6056,16 @@ mod tests {
         assert_eq!(reattach_calls.load(Ordering::SeqCst), 0);
         assert_eq!(handed_off.load(Ordering::SeqCst), 0);
         assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_IDLE);
-        assert!(store.read().expect("marker stays absent").is_none());
+        assert!(!marker_path.exists());
     }
 
     #[tokio::test]
     async fn failed_bootstrap_arms_reconnecting_before_releasing_activity_so_stop_cannot_be_overwritten() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(
-            dir.path()
-                .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE),
-        );
+        let marker_path = dir
+            .path()
+            .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE);
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(marker_path.clone());
         let activity = Arc::new(AtomicU8::new(ACTIVITY_BOOTSTRAP));
         let generation = Arc::new(AtomicU64::new(4));
 
@@ -6060,14 +6095,14 @@ mod tests {
 
         assert_eq!(observed_generation, 5);
         assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_IDLE);
-        assert!(store.read().expect("marker written before release").is_some());
+        assert!(marker_path.exists());
 
         // Immediately after release, user clicks Stop Runtime before the watcher even starts.
         assert!(claim_stop_and_cancel_reconnect(&activity, &generation, false, || {
             store.clear().expect("clear marker on stop");
         }));
         assert_eq!(generation.load(Ordering::SeqCst), 6);
-        assert!(store.read().expect("marker cleared").is_none());
+        assert!(!marker_path.exists());
         activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
 
         // Even if the watcher is now spawned with the pre-Stop generation and
@@ -6095,10 +6130,7 @@ mod tests {
         .await;
 
         assert_eq!(reattach_calls.load(Ordering::SeqCst), 0);
-        assert!(store
-            .read()
-            .expect("marker remains absent after watcher exit")
-            .is_none());
+        assert!(!marker_path.exists());
 
         // Non-recoverable failure clears before releasing activity and returns None.
         store.set_reconnecting().expect("seed marker");
@@ -6123,7 +6155,7 @@ mod tests {
         );
         assert!(cleared_while_bootstrap.load(Ordering::SeqCst));
         assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_IDLE);
-        assert!(store.read().expect("marker absent").is_none());
+        assert!(!marker_path.exists());
     }
 
     #[tokio::test]
@@ -6356,47 +6388,85 @@ mod tests {
     }
 
     #[test]
-    fn failed_shell_connection_clear_is_retried_while_attached() {
+    fn failed_shell_connection_marker_writes_and_clears_are_retried() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(
-            dir.path()
-                .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE),
-        );
-        store.set_reconnecting().expect("write marker");
-        assert!(store.read().expect("read marker").is_some());
+        let marker_path = dir
+            .path()
+            .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE);
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(marker_path.clone());
 
         let reconnecting = AtomicBool::new(false);
-        let clear_pending = AtomicBool::new(true);
+        let sync_pending = AtomicBool::new(false);
 
-        // If the first retry fails with a transient I/O error, clear_pending stays true.
-        assert!(!reconcile_shell_connection_clear(&reconnecting, &clear_pending, || {
-            Err(std::io::Error::new(
+        // 1. Initial write fails due to transient filesystem error: reconnecting
+        //    becomes true, sync_pending stays true, and a subsequent
+        //    apply_shell_connection_marker(..., true, ...) retries the write
+        //    instead of short-circuiting on `previous == true`.
+        assert!(!apply_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            true,
+            || Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "disk busy")),
+            || unreachable!("should not clear while arming"),
+        ));
+        assert!(reconnecting.load(Ordering::SeqCst));
+        assert!(sync_pending.load(Ordering::SeqCst));
+        assert!(!marker_path.exists());
+
+        assert!(apply_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            true,
+            || store.set_reconnecting(),
+            || unreachable!("should not clear while arming"),
+        ));
+        assert!(!sync_pending.load(Ordering::SeqCst));
+        assert!(marker_path.exists());
+
+        // 2. Passive watcher tick retry also recovers a failed write.
+        store.clear().expect("remove marker");
+        sync_pending.store(true, Ordering::SeqCst);
+        assert!(reconcile_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            || store.set_reconnecting(),
+            || unreachable!("reconnecting is true"),
+        ));
+        assert!(!sync_pending.load(Ordering::SeqCst));
+        assert!(marker_path.exists());
+
+        // 3. Clearing fails once while attaching: sync_pending stays true and
+        //    reconcile_shell_connection_marker retries while attached.
+        assert!(!apply_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            false,
+            || unreachable!("should not write while clearing"),
+            || Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "transient sharing violation",
-            ))
-        }));
-        assert!(clear_pending.load(Ordering::SeqCst));
-        assert!(store.read().expect("marker still on disk").is_some());
+            )),
+        ));
+        assert!(!reconnecting.load(Ordering::SeqCst));
+        assert!(sync_pending.load(Ordering::SeqCst));
+        assert!(marker_path.exists());
 
-        // While reconnecting is true, an attached retry does not delete the marker.
-        reconnecting.store(true, Ordering::SeqCst);
-        assert!(!reconcile_shell_connection_clear(&reconnecting, &clear_pending, || {
-            store.clear()
-        }));
-        assert!(store.read().expect("marker preserved while reconnecting").is_some());
+        assert!(reconcile_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            || unreachable!("reconnecting is false"),
+            || store.clear(),
+        ));
+        assert!(!sync_pending.load(Ordering::SeqCst));
+        assert!(!marker_path.exists());
 
-        // Once attached (reconnecting == false), retry succeeds and clears pending flag.
-        reconnecting.store(false, Ordering::SeqCst);
-        assert!(reconcile_shell_connection_clear(&reconnecting, &clear_pending, || {
-            store.clear()
-        }));
-        assert!(!clear_pending.load(Ordering::SeqCst));
-        assert!(store.read().expect("marker cleared").is_none());
-
-        // Subsequent ticks are a fast no-op.
-        assert!(!reconcile_shell_connection_clear(&reconnecting, &clear_pending, || {
-            unreachable!("no disk I/O once clear_pending is false")
-        }));
+        // 4. Subsequent ticks are a fast no-op once synced.
+        assert!(!reconcile_shell_connection_marker(
+            &reconnecting,
+            &sync_pending,
+            || unreachable!("no disk I/O once synced"),
+            || unreachable!("no disk I/O once synced"),
+        ));
     }
 
     #[derive(Debug, PartialEq, Eq)]
