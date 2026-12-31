@@ -21,8 +21,12 @@ from tests.two_rooms import begin, hear, step
 def chat(talk, tmp_path):  # noqa: F811
     """An ordinary Session of a Project, and the switch that lets it speak."""
     engine, owner, wakes = talk
+    # management_http uses tmp_path as the instance home. Give the project
+    # its own directory so a CLI config read is not a project file read.
+    folder = tmp_path / 'project'
+    folder.mkdir()
     with engine.begin() as conn:
-        project = projects_service.create_project(conn, str(tmp_path), 'Work')
+        project = projects_service.create_project(conn, str(folder), 'Work')
     made = owner('POST', '/api/sessions', payload={'agent_backend': 'vibey', 'project_id': project['id']})
     assert made.status_code in (200, 201), made.text
     sid = made.get_json()['id']
@@ -668,8 +672,9 @@ async def test_what_is_only_shown_as_code_does_not_hold_a_message_and_a_real_pic
     from tests.test_room_revisions import _call
 
     engine, owner, wakes, sid = chat
-    (tmp_path / 'a.txt').write_text('a')
-    link = f'[a]({(tmp_path / "a.txt").as_uri()})'
+    path = tmp_path / 'project' / 'a.txt'
+    path.write_text('a')
+    link = f'[a]({path.as_uri()})'
     send(owner, sid, 'How do you send a file?')
     tid = await begin(engine, wakes[-1])
     _, example = await step(engine, tid, 'a', address=sid, words=f'Write `{link}` and it is there', person=sid)

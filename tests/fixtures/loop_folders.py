@@ -1,9 +1,10 @@
 """Fail the test even if a product exception handler swallows an I/O error.
 
 A guard covers all threads with a running asyncio loop, including a TestClient's
-ASGI thread. Register actual test-owned roots, not a guess from the machine's
-HOME. A hook cannot be uninstalled, so only install it once and scope the
-observations (and the stat wrappers CPython needs) to the requesting test.
+ASGI thread. Remember actual project folders as they pass through the project
+service. Scenarios with other user folders can register them explicitly. The
+hook itself cannot be uninstalled, so install it once and scope observations
+per test.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ _active = None
 
 def _observe(event, path):
     state = _active
-    if state is None or path is None or isinstance(path, int):
+    if state is None or not state[0] or path is None or isinstance(path, int):
         return
     try:
         asyncio.get_running_loop()
@@ -34,7 +35,7 @@ def _observe(event, path):
     except (OSError, ValueError, TypeError):
         return
     roots, violations = state
-    if not any(candidate == root or candidate.startswith(root + os.sep) for root in roots):
+    if not any(candidate == root or candidate.startswith(root + os.sep) for root in tuple(roots)):
         return
     frame = sys._getframe(2)
     while frame is not None:
@@ -67,17 +68,25 @@ def _watch(operation):
     return checked
 
 
-@pytest.fixture
-def guard_loop_folders(monkeypatch):
-    """Call with the user folders of the scenario before invoking the service."""
+@pytest.fixture(autouse=True)
+def _guard_registered_projects(monkeypatch):
+    from storage import projects_service
+
     global _active
     roots, violations = set(), set()
 
     def register(*paths):
         roots.update(os.path.normcase(os.path.abspath(path)) for path in paths)
 
-    for name in ('stat', 'lstat', 'readlink', 'access'):
-        monkeypatch.setattr(os, name, _watch(getattr(os, name)))
+    resolve = projects_service._resolve_folder
+
+    @wraps(resolve)
+    def remember(folder_path):
+        folder = resolve(folder_path)
+        register(folder)
+        return folder
+
+    monkeypatch.setattr(projects_service, '_resolve_folder', remember)
     _active = roots, violations
     try:
         yield register
@@ -85,3 +94,11 @@ def guard_loop_folders(monkeypatch):
         _active = None
         if violations:
             pytest.fail('User folder I/O on an event loop:\n' + '\n'.join(sorted(violations)))
+
+
+@pytest.fixture
+def guard_loop_folders(monkeypatch, _guard_registered_projects):
+    """Also check metadata and roots a test supplies without creating a project."""
+    for name in ('stat', 'lstat', 'readlink', 'access'):
+        monkeypatch.setattr(os, name, _watch(getattr(os, name)))
+    return _guard_registered_projects

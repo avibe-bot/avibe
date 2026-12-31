@@ -72,7 +72,7 @@ import pytest
 
 from tests import credential_guard, network_guard, process_reaper, session_home
 from tests.fake_pid_helpers import PID_LIMIT
-from tests.fixtures.loop_folders import guard_loop_folders  # noqa: F401 -- pytest fixture
+from tests.fixtures.loop_folders import _guard_registered_projects, guard_loop_folders  # noqa: F401 -- pytest fixtures
 from tests.fixtures.post_cut_graph import successor  # noqa: F401 -- pytest fixture
 from tests.fixtures.process_cleanup_api import cleanup as _cleanup_psutil
 
