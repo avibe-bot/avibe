@@ -18,6 +18,15 @@ avault keeps the tunnel token, the instance secret and the session secret. `conf
 - It waits while a pairing, a reset or a restart is under way, and needs no login session. Without avault it stays as it is and is tried again.
 - The release before this one reads the form, so going back one version keeps Remote Access, sign-ins and linked devices.
 
+## Tunnel token renewal (off by default)
+
+`vibe.tunnel_renewal.ENABLED` gates the handoff. Off, there is no worker, request, journal or status field. When enabled, only the UI service's connector monitor starts one, on a requested, running connection after the controller has confirmed startup. It checks all three sealed credentials and verifies a round trip through the Remote Access key file. Windows does not participate. `AVIBE_REMOTE_RENEWAL=off` disables attempts for an isolated copy of a home.
+
+- `state/vault/remote-access/renewal.json` is owner-only. It names a pairing epoch, start time and step, with an avault envelope for the operation ID while open. Readers compare the epoch first. Pairing and reset retire the file. `vibe remote status --json` reports `renewal`: `none`, `open_before_token`, `open_after_token`, `renewed` or `refused`. Only a refusal has `renewal_reason` (`closed` or `renewed_elsewhere`).
+- The monitor retries the same operation after an unanswered POST. It takes binding admission before dispatch and again for publication, never across issuer I/O. A connector reservation lasts at most 30 seconds per call. It checks the request, epoch, credential generations and journal again. Only a verified envelope is published. The journal names the intended generation before the settings rename; until that generation is in settings, the operation is still before the token. A restart gives replay five seconds before an ordinary start; service-initiated installation waits up to ten minutes.
+- While the previous connector serves, a candidate must have four registered lines and an increase in **its own** request counter during at most 30 public health probes. A successful probe alone is not evidence. Promotion publishes the candidate's hash, then drains the old PID. After three unsuccessful proof windows, the next ordinary sole start can finish on readiness. Other candidate starts stand aside for at most one hour after the token commit. Stop, withdrawal and binding changes take precedence.
+- `done` names the active connector from its loopback `/ready`. An unfinished answer is checked again after a minute. Completion removes the operation envelope. A version that reads sealed credentials but does not know the journal uses whichever generation settings name; it cannot replay an outstanding operation.
+
 ## Rules
 
 - Never copy a resolved value to settings, diagnostics or a new identity format. A change in storage alone must not change a cookie, binding, journal, mail scope or push receipt.

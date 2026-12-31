@@ -384,6 +384,9 @@ def _advance(record, *, open_source=None):
                 cfg.remote_access.vibe_cloud = cleared
                 with SystemSecretStore().publishing(base, cfg, {item.key: None for item in REMOTE_FIELDS}):
                     cfg.save()
+            from vibe import tunnel_renewal
+            if tunnel_renewal.ENABLED:
+                tunnel_renewal.retire()
             journal.retire_version(record.get('connection_file'))
     elif phase == 'artifacts':
         from core import binding_notice

@@ -1,0 +1,11 @@
+{
+  "status": 409,
+  "headers": {
+    "cache-control": "no-store",
+    "content-type": "application/json",
+    "referrer-policy": "no-referrer"
+  },
+  "body": {
+    "error": "renewal_closed"
+  }
+}
