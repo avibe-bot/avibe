@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from aiohttp import web
 import pytest
 
-from core import read_aloud
+from core import read_aloud, speech_stream
 from core.handlers.device_voice import speech_prose
 from storage.models import messages
 from tests.test_device_voice import audio, site
@@ -165,8 +165,9 @@ def test_the_answer_to_the_regular_report_says_whether_it_is_offered(tmp_path, m
 
 @pytest.fixture
 async def cloud(monkeypatch):
-    """avibe.bot, as far as speech goes. ``answers`` are the statuses it gives, the last one again and again."""
-    here = SimpleNamespace(asked=[], answers=[200], slow=0, spoken=(audio(), "audio/wav"), accepts=set())
+    """avibe.bot, as far as speech goes. ``answers`` are the statuses it gives, the last one again and again; ``sounds`` what it
+    sends to whoever asks for a stream, and between them what it waits for."""
+    here = SimpleNamespace(asked=[], answers=[200], slow=0, spoken=(audio(), "audio/wav"), accepts=set(), sounds=[], left=0)
     asked, answers = here.asked, here.answers
 
     async def speech(request):
@@ -175,6 +176,19 @@ async def cloud(monkeypatch):
         status = answers.pop(0) if len(answers) > 1 else answers[0]
         here.accepts.add(request.headers.get("Accept"))
         body, kind = here.spoken
+        if status == 200 and here.sounds and request.headers.get("X-Avibe-Speech-Stream") == "1":
+            answer = web.StreamResponse(headers={"Content-Type": "text/event-stream; profile=avibe-speech-v1"})
+            await answer.prepare(request)
+            for each in here.sounds:
+                if isinstance(each, bytes):
+                    await answer.write(each)
+                    continue
+                while not each.is_set():
+                    await asyncio.sleep(.01)
+                    if request.transport is None or request.transport.is_closing():
+                        here.left += 1
+                        return answer
+            return answer
         return web.Response(body=body, content_type=kind) if status == 200 else web.Response(status=status)
 
     app = web.Application()
@@ -189,9 +203,14 @@ async def cloud(monkeypatch):
     await runner.cleanup()
 
 
-async def _aloud(who, room, message_id, piece=0):
+async def _aloud(who, room, message_id, piece=0, **more):
     # On a thread: the page's client waits, and the cloud of this test lives on this loop.
-    return await asyncio.to_thread(who, "POST", f"/api/sessions/{room}/messages/{message_id}/aloud", payload={"piece": piece})
+    return await asyncio.to_thread(who, "POST", f"/api/sessions/{room}/messages/{message_id}/aloud", payload={"piece": piece, **more})
+
+
+MP3 = b"ID3" + bytes(1000)
+STREAMED = [speech_stream.sound(0, MP3[:600]), speech_stream.sound(1, MP3[600:])]
+DONE = speech_stream.event("done", total_bytes=len(MP3))
 
 
 async def test_the_partner_reads_its_message_in_its_own_voice_piece_by_piece(talk, here, published, cloud):  # noqa: F811
@@ -381,3 +400,128 @@ def test_the_month_begins_anew_on_its_first_in_utc(now, first):
     from vibe.ui_read_aloud_routes import _next_month
 
     assert _next_month(datetime.fromisoformat(now)) == first
+
+
+def test_a_page_that_plays_while_it_is_made_gets_whole_sentences():
+    long = "今天下午的会改到四点，地点还是三楼的小会议室，请你把合同带上。" * 4
+    whole, soon = read_aloud.pieces(long, streamed=True), read_aloud.pieces(long)
+    assert "".join(whole) == "".join(soon) == long
+    assert len(whole) < len(soon) and all(piece.endswith("。") for piece in whole)
+    assert max(map(read_aloud._width, whole)) <= 50 and not soon[0].endswith("。")
+
+
+async def test_a_piece_goes_on_to_the_page_as_it_comes(talk, here, published, cloud):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here, words=WORDS)
+    cloud.sounds[:] = [*STREAMED, DONE]
+    piece = await _aloud(owner, here, said["id"], stream=True)
+    assert piece.status_code == 200 and piece.headers["content-type"].startswith("text/event-stream; profile=avibe-speech-v1")
+    assert piece.headers["cache-control"] == "no-store" and "content-length" not in piece.headers
+    assert int(piece.headers["X-Aloud-Pieces"]) == len(read_aloud.pieces(said["text"], streamed=True))
+    assert piece.content == b"".join([*STREAMED, DONE])
+    assert [body["text"] for body, _ in cloud.asked] == read_aloud.pieces(said["text"], streamed=True)[:1]
+    # A page that does not say so gets it in one piece, cut as ever.
+    cloud.spoken = (MP3, "audio/mpeg")
+    for more in ({}, {"stream": "yes"}, {"stream": 1}):
+        plain = await _aloud(owner, here, said["id"], **more)
+        assert (plain.headers["content-type"].split(";")[0], plain.content) == ("audio/mpeg", MP3)
+        assert cloud.asked[-1][0]["text"] == read_aloud.pieces(said["text"])[0]
+
+
+@pytest.mark.parametrize("body, kind", [(MP3, "audio/mpeg"), (audio(), "audio/wav")])
+async def test_where_the_cloud_does_not_stream_the_answers_type_says_so(talk, here, published, cloud, body, kind):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    cloud.spoken = (body, kind)
+    piece = await _aloud(owner, here, said["id"], stream=True)
+    assert (piece.status_code, piece.headers["content-type"], piece.content) == (200, kind, body)
+
+
+@pytest.mark.parametrize("sounds", [
+    STREAMED,  # It just ends.
+    [*STREAMED, speech_stream.event("abort", code="revoked")],
+    [*STREAMED, speech_stream.event("done", total_bytes=1002)],
+    [*STREAMED, speech_stream.sound(1, MP3)],  # Twice the same number,
+    [*STREAMED, speech_stream.sound(3, MP3)],  # or one that is missing.
+    [*STREAMED, speech_stream.sound(2, bytes(9_601))],
+    [*STREAMED, b"event: audio\ndata: {\"seq\":2,\"mp3_b64\":\"%\"}\n\n"],
+    [*STREAMED, b"event: audio\ndata: [2]\n\n"],
+    [*STREAMED, b"event: audio\ndata: " + b"x" * 200_000],
+])
+async def test_a_stream_that_breaks_never_ends_well_and_is_not_asked_for_again(talk, here, published, cloud, sounds):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    cloud.sounds[:] = sounds
+    piece = await _aloud(owner, here, said["id"], stream=True)
+    assert piece.content == b"".join([*STREAMED, speech_stream.event("abort", code="upstream_error")])
+    assert len(cloud.asked) == 1
+
+
+@pytest.mark.parametrize("sounds, asked", [
+    ([speech_stream.sound(0, b"<html>")], 1),
+    ([speech_stream.event("done", total_bytes=0)], 1),
+    ([speech_stream.event("abort", code="upstream_error")], 1),
+])
+async def test_what_breaks_before_the_first_sound_is_a_plain_refusal(talk, here, published, cloud, sounds, asked):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    cloud.sounds[:] = sounds
+    piece = await _aloud(owner, here, said["id"], stream=True)
+    assert (piece.status_code, piece.get_json()["code"], len(cloud.asked)) == (502, "voice_failed", asked)
+    # Too many at once is tried again, a used-up month never, streamed or not.
+    cloud.sounds[:] = [*STREAMED, DONE]
+    for answers, status, times in (([502, 200], 200, 2), ([429], 429, 1)):
+        cloud.asked.clear()
+        cloud.answers[:] = answers
+        assert (await _aloud(owner, here, said["id"], stream=True)).status_code == status
+        assert len(cloud.asked) == times
+
+
+async def test_on_a_real_server_it_goes_out_as_it_comes_and_a_page_that_hangs_up_ends_it(talk, here, published, cloud, monkeypatch):  # noqa: F811
+    import aiohttp
+    import uvicorn
+
+    from vibe import ui_server
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    seen, inside = {}, ui_server.app.middleware_stack
+
+    async def look(scope, receive, send):
+        seen.update(scope)
+        await inside(scope, receive, send)
+
+    monkeypatch.setattr(ui_server.app, "middleware_stack", look)
+    assert (await _aloud(owner, here, said["id"], stream=True)).status_code == 200
+    monkeypatch.setattr(ui_server.app, "middleware_stack", inside)
+    # Around every middleware, and as the same page: only the wire is another.
+    server = uvicorn.Server(uvicorn.Config(ui_server.app, port=0, lifespan="off", log_config=None, timeout_graceful_shutdown=1))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(.01)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    headers = {key.decode(): value.decode() for key, value in seen["headers"] if key != b"content-length"}
+    headers["x-vibe-test-remote-addr"] = "127.0.0.1"
+    later = asyncio.Event()
+    cloud.sounds[:] = [STREAMED[0], later, STREAMED[1], DONE]
+    ask = {"url": f"http://127.0.0.1:{port}{seen['path']}", "json": {"piece": 0, "stream": True}, "headers": headers}
+    try:
+        async with asyncio.timeout(10), aiohttp.ClientSession() as page:
+            async with page.post(**ask) as answer:
+                assert answer.status == 200
+                assert await answer.content.readexactly(len(STREAMED[0])) == STREAMED[0]
+                assert not later.is_set()
+                later.set()
+                assert await answer.read() == STREAMED[1] + DONE
+            later.clear()
+            answer = await page.post(**ask)
+            await answer.content.readexactly(len(STREAMED[0]))
+            assert cloud.left == 0
+            answer.close()
+            while not cloud.left:
+                await asyncio.sleep(.01)
+    finally:
+        later.set()
+        server.should_exit = True
+        await serving
+    assert cloud.left == 1

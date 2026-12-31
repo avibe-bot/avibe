@@ -7,6 +7,9 @@ import base64
 from datetime import datetime, timezone
 import logging
 
+from starlette.responses import StreamingResponse
+
+from core import speech_stream
 from vibe.i18n import t
 from vibe.ui_compat import Response, g, jsonify, request
 
@@ -30,9 +33,28 @@ async def _unless_gone(work):
         await asyncio.wait({answer, gone}, return_when=asyncio.FIRST_COMPLETED)
         return answer.result() if answer.done() else Response(status=499)
     finally:
-        answer.cancel()
-        gone.cancel()
-        await asyncio.gather(answer, gone, return_exceptions=True)
+        await _end(answer, gone)
+
+
+async def _end(*tasks) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _events(mp3: bytes | None, sounds: asyncio.Queue, work: asyncio.Task):
+    """The first sound and what comes after it, until ``work`` is through. A page that hangs up ends this, and it ``work``."""
+    seq = total = 0
+    try:
+        while mp3 is not None:
+            yield speech_stream.sound(seq, mp3)
+            seq, total = seq + 1, total + len(mp3)
+            mp3 = await sounds.get()
+        if failure := work.exception():
+            logger.info("Reading aloud: a piece broke off after %d sounds (%s)", seq, getattr(failure, "detail", failure))
+        yield speech_stream.event("abort", code="upstream_error") if failure else speech_stream.event("done", total_bytes=total)
+    finally:
+        await _end(work)
 
 
 def _next_month(now: datetime) -> str:
@@ -48,6 +70,8 @@ async def _message_aloud(session_id: str, message_id: str):
     """``{"piece": n}`` answers the n-th piece, spoken; ``X-Aloud-Pieces`` says how many there are.
 
     As MP3 where avibe.bot can give it, for every browser: it is less than half the size, and Apple's Lockdown Mode plays no WAV.
+    A page that can play a piece while it is being made says ``"stream": true`` with it and gets events
+    (``core.speech_stream``), unless avibe.bot has it only in one piece: the answer's type says which.
 
     Whoever may write in this chat may ask, and only for what a partner said in it: the page names the message, the words
     are taken from it here. Asked again on every piece, since a right can end while a long message is being read.
@@ -67,6 +91,7 @@ async def _message_aloud(session_id: str, message_id: str):
     number = body.get("piece") if isinstance(body, dict) else None
     if type(number) is not int or number < 0:
         return refuse("invalid_piece", 400)
+    streamed = body.get("stream") is True
 
     def look():
         config = settings_service.load_config()
@@ -83,7 +108,7 @@ async def _message_aloud(session_id: str, message_id: str):
             voice = read_aloud.voice_in_room(conn, session_id)
         if ui_server._voice_consent_for(ui_server._voice_consent_user_key()) != "granted":
             return "voice_consent_required", 403
-        return config, read_aloud.pieces(words), voice
+        return config, read_aloud.pieces(words, streamed=streamed), voice
 
     found = await asyncio.to_thread(look)
     if len(found) == 2:
@@ -94,17 +119,35 @@ async def _message_aloud(session_id: str, message_id: str):
     if number >= len(pieces):
         return refuse("not_found", 404)
 
+    # What sounds, as it comes, and nothing more once all of it is through.
+    sounds: asyncio.Queue[bytes | None] = asyncio.Queue()
+    begun = False
+
+    def on_sound(mp3: bytes) -> None:
+        nonlocal begun
+        begun = True
+        sounds.put_nowait(mp3)
+
     async def speak(again: bool = True):
         try:
-            return await cloud_audio(config, "speech", pieces[number], voice=voice, use=read_aloud.SPEECH_USE, mp3=True)
+            return await cloud_audio(config, "speech", pieces[number], voice=voice, use=read_aloud.SPEECH_USE, mp3=True,
+                                     on_sound=on_sound if streamed else None)
         except VoiceUpstreamFailure as failure:
-            if failure.detail != 502 or not again:
+            # What has begun to sound is paid for: only another tap asks for it again.
+            if failure.detail != 502 or not again or begun:
                 raise
         await asyncio.sleep(_AGAIN_AFTER_SECONDS)
         return await speak(again=False)
 
+    headers = {"X-Aloud-Pieces": str(len(pieces)), "Cache-Control": "no-store"}
+    work = asyncio.create_task(speak())
+    work.add_done_callback(lambda _: sounds.put_nowait(None))
     try:
-        spoken = await speak()
+        first = await sounds.get()
+        if first is not None:
+            events, work = _events(first, sounds, work), None
+            return StreamingResponse(events, media_type=speech_stream.MEDIA_TYPE, headers=headers)
+        spoken = work.result()
     except VoiceUpstreamFailure as failure:
         if failure.detail == 429:
             return refuse("voice_used_up", 429, again_on=_next_month(datetime.now(timezone.utc)))
@@ -113,8 +156,10 @@ async def _message_aloud(session_id: str, message_id: str):
     except ValueError as error:
         logger.info("Reading aloud: no sound for piece %d of %d (%s)", number + 1, len(pieces), error)
         return refuse("voice_failed", 502)
-    return Response(base64.b64decode(spoken["audio"]), mimetype=spoken.get("type", "audio/wav"),
-                    headers={"X-Aloud-Pieces": str(len(pieces)), "Cache-Control": "no-store"})
+    finally:
+        if work:
+            await _end(work)
+    return Response(base64.b64decode(spoken["audio"]), mimetype=spoken.get("type", "audio/wav"), headers=headers)
 
 
 def register_read_aloud_routes(app) -> None:
