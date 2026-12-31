@@ -93,7 +93,7 @@ function LinkPage() {
     return (
       <main className="flex min-h-screen items-center justify-center bg-background px-5 py-8 text-foreground">
         <div className="w-full max-w-md">
-          <p role="alert" className="text-[15px] leading-relaxed">{t('devices.guard.strike.failed')}</p>
+          <p role="alert" className="text-[15px] leading-relaxed">{t('devices.guard.strike.unread')}</p>
           <Button variant="secondary" className="mt-6" onClick={() => void look()}>{t('common.retry')}</Button>
         </div>
       </main>

@@ -10776,6 +10776,7 @@
         "used": "This link has been used.",
         "expired": "This link has expired.",
         "expiredLead": "To sign a device out, open Settings › Devices in Avibe.",
+        "unread": "No connection right now: this link has not been read yet.",
         "gone": "This device is no longer there.",
         "failed": "That did not work. Try again.",
         "titleWaiting": "Refuse this device?",
