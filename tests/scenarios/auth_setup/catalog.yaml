@@ -698,7 +698,7 @@ scenarios:
     reason: The page's own requests at the computer and those of a signed-in device at its address, through the real admission, claim, journal, publication and registry, on a home that knows its address. Another Avibe is declined and changes nothing. Only avibe.bot and avault are peers; the sign-in itself is made at avibe.bot and tested there.
     supporting_tests:
       - tests/test_remote_sign_in_again.py
-  - id: AUTH-SETUP-967
+  - id: AUTH-SETUP-968
     name: A page on the computer binds it into an organisation, and only the browser that began it brings the key
     status: covered
     kind: authorization

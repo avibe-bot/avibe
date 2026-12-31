@@ -716,7 +716,7 @@ async def test_a_damaged_binding_gets_its_avibe_back_by_signing_in(damaged):
 
 
 def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, monkeypatch):
-    """AUTH-SETUP-967: remote access turned on at the computer's own page -> he puts it into his organisation at
+    """AUTH-SETUP-968: remote access turned on at the computer's own page -> he puts it into his organisation at
     avibe.bot -> a browser that did not begin it, and a return without its token, change nothing -> his browser comes
     back with the token -> the ordinary key is redeemed, once -> the page reads where the Avibe belongs -> his
     sign-in opens it at its address, and nobody without one."""
