@@ -79,6 +79,7 @@ describe('the page behind the link in the mail about a new device', () => {
       expect(screen.getByRole('status')).toBeTruthy();
       await act(() => vi.advanceTimersByTimeAsync(20_000));
       expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+      expect(screen.getByText('现在连不上，这个链接还没读到。')).toBeTruthy();
     } finally {
       vi.useRealTimers();
     }
