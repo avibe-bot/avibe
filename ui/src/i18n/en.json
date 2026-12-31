@@ -9728,6 +9728,7 @@
       "body": "What you say goes to a third-party AI service to be turned into text, with a little of the current conversation for accuracy.",
       "learnMore": "Learn more",
       "details": "They pass through avibe.bot to Alibaba Cloud Model Studio (Singapore), which transcribes the recording, and a model on the same platform tidies the text. avibe.bot keeps neither. You can change this anytime in Settings › General.",
+      "detailsOrganization": "Recordings and text go through avibe.bot to the speech service your organization has set up. avibe.bot keeps neither; how long that service keeps them is up to your organization and the provider. You can change this anytime in Settings › General.",
       "privacyPolicy": "Privacy policy",
       "allow": "Allow",
       "deny": "Don't allow",
