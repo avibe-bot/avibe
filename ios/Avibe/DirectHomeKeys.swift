@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import os
 import Security
 
 // The App's own transport key for each account and instance
@@ -291,18 +290,6 @@ final class DirectHomeKeys {
         defaults.bool(forKey: Self.localDialKey)
     }
 
-    /// avibe.bot's last list of the account's instances that this process
-    /// has heard; never stored. An instance that was taken out of the
-    /// account may still answer a dial, and the edge has no line to it
-    /// either: the edge's word counts only for an instance this list names.
-    private var listedNow: (accountID: String, instanceIDs: Set<String>)?
-
-    /// Whether avibe.bot has listed `binding`'s instance for its account
-    /// since this process began.
-    func isListed(_ binding: DirectHomeBinding) -> Bool {
-        listedNow?.accountID == binding.accountID && listedNow?.instanceIDs.contains(binding.instanceID) == true
-    }
-
     func noteLocalDial() {
         defaults.set(true, forKey: Self.localDialKey)
     }
@@ -396,13 +383,11 @@ final class DirectHomeKeys {
     func accountEvent(_ event: HealthAccountEvent) {
         switch event {
         case .signedOut(explicit: true):
-            listedNow = nil
             defaults.set(true, forKey: Self.owedEraseKey)
             defaults.removeObject(forKey: Self.owedListsKey)
         case .signedOut(explicit: false), .authorizationUnavailable:
             return
         case .authenticated(let accountID, let instanceIDs):
-            listedNow = (accountID, Set(instanceIDs))
             // What is owed stays one list, however long the Keychain stays
             // locked. Two lists of one account keep what both list. A list
             // of another account after one that is still owed leaves
@@ -503,7 +488,6 @@ extension DirectIrohMemory {
             remember: { keys.remember($1, for: binding($0), host: $0.host) },
             forget: { keys.forget(binding($0)) },
             reject: { keys.reject($1, for: binding($0)) },
-            listed: { keys.isListed(binding($0)) },
             confirm: { host, endpointID in await confirmer.confirm(host: host, endpointID: endpointID) },
             confirmed: { keys.confirmed($1, for: binding($0)) },
             dialledLocally: { keys.noteLocalDial() },
@@ -522,18 +506,11 @@ enum DirectHomeConfirmation: Equatable, Sendable {
     /// `200 {"current": false}`: the instance there publishes another. The
     /// only no.
     case another
-    /// The edge in front of the instance says, under the public name's own
-    /// certificate, that it has no line to the instance: status 530,
-    /// `Server: cloudflare`, and the body `error code: 1033`. Only that.
-    case edgeDown
-    /// Any other answer under the public name's own certificate: the
-    /// instance publishes nothing just now, refuses for being asked too
-    /// often, does not know the question, or the edge answers something
-    /// else. The public road is there, and has said neither yes nor no.
-    case alive
-    /// No answer under the public name's certificate at all: nothing in
-    /// three seconds, no route, no address, another certificate. Nobody has
-    /// spoken.
+    /// Neither: any other answer (the instance publishes nothing just now,
+    /// refuses for being asked too often, does not know the question; the
+    /// edge in front of it answers in its place), or no answer at all
+    /// (nothing in three seconds, no route, another certificate). Nothing
+    /// is moved, forgotten, begun or ended on it.
     case nothing
 }
 
@@ -549,10 +526,6 @@ enum DirectHomeConfirmation: Equatable, Sendable {
 final class DirectHomeConfirmer: Sendable {
     static let seconds: TimeInterval = 3
     private static let label = Data("avibe-direct-confirm/1".utf8) + Data([0])
-    private static let logger = Logger(
-        subsystem: Bundle.main.bundleIdentifier ?? "com.avibe",
-        category: "DirectTransport"
-    )
 
     /// `SHA-256(label || nonce || endpoint ID)` in lowercase hex.
     static func proof(nonce: Data, endpointID: DirectEndpointID) -> String {
@@ -571,17 +544,10 @@ final class DirectHomeConfirmer: Sendable {
         return components.url
     }
 
-    /// What the edge says when it has no line to the instance, as measured
-    /// against a stopped tunnel on 2027-01-01. Other statuses of the edge
-    /// (502, 504, 520 to 527) are not this: there the line stands and the
-    /// instance behind it does not answer.
-    private static let edgeDownBody = Data("error code: 1033".utf8)
-
-    /// Reads an answer that came under the public name's certificate. Only
-    /// the instance's own two answers are a yes or a no; only the edge's one
-    /// answer is "no line to the instance". Everything else is alive and
-    /// has said neither.
-    static func read(status: Int, server: String?, mimeType: String?, body: Data) -> DirectHomeConfirmation {
+    /// Reads an answer. Only the instance's own two answers are a yes or a
+    /// no: status 200, JSON, exactly `{"current": true}` or
+    /// `{"current": false}`. Everything else is neither.
+    static func read(status: Int, mimeType: String?, body: Data) -> DirectHomeConfirmation {
         let mime = (mimeType ?? "").lowercased()
         let isJSON = mime == "application/json" || mime.hasPrefix("application/json;")
         let object = isJSON && body.count <= 256
@@ -592,17 +558,7 @@ final class DirectHomeConfirmer: Sendable {
         {
             return current.boolValue ? .current : .another
         }
-        if status == 530, (server ?? "").lowercased() == "cloudflare", body.count <= 64,
-           Data(String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).utf8) == edgeDownBody
-        {
-            return .edgeDown
-        }
-        // Which answer it was shows whether the edge has another way of
-        // saying that it has no line: status and server only.
-        logger.info(
-            "Direct home confirm: neither, status \(status, privacy: .public) server \(server ?? "none", privacy: .public)"
-        )
-        return .alive
+        return .nothing
     }
 
     /// A redirect is not the instance's answer: none is followed.
@@ -648,15 +604,10 @@ final class DirectHomeConfirmer: Sendable {
             guard let http = response as? HTTPURLResponse else {
                 return .nothing
             }
-            return Self.read(
-                status: http.statusCode,
-                server: http.value(forHTTPHeaderField: "Server"),
-                mimeType: http.mimeType,
-                body: body
-            )
+            return Self.read(status: http.statusCode, mimeType: http.mimeType, body: body)
         } catch {
-            // No answer under the name's certificate, whatever the reason
-            // (a timeout, no route, another certificate): nobody has spoken.
+            // No answer, whatever the reason (a timeout, no route, another
+            // certificate): neither a yes nor a no.
             return .nothing
         }
     }

@@ -4684,15 +4684,34 @@ final class AppModel: ObservableObject {
             }
             await removal.value
             early.cancel()
+            // The fence once more: a page that was loaded while the removal
+            // was under way may have been served by what was still there,
+            // and its capture is not kept either.
+            self?.pageCleanings += 1
             // Always after the removal, also when the page was loaded
-            // meanwhile: that load may have been served by what was still
-            // there.
+            // meanwhile.
             self?.reloadShownPage(of: selection)
         }
     }
 
+    /// Loads the shown page again if it is still that instance's, of that
+    /// account, on that store. Not by the selection's number: that advances
+    /// with every return from the background, and the page that was shown
+    /// then is still the one to load again.
     private func reloadShownPage(of selection: DirectIrohSelection) {
-        guard directRendezvousWebView(for: selection) != nil else {
+        guard
+            let target = directPathController?.selectedTarget,
+            target.storeIdentifier == websiteDataStore.identifier,
+            route.runtime == target.runtime,
+            sessionCoordinator.isCurrentRuntime(target.runtime)
+        else {
+            return
+        }
+        let shown = DirectIrohSelection(target)
+        guard
+            shown.instanceID == selection.instanceID, shown.host == selection.host,
+            shown.storeIdentifier == selection.storeIdentifier, shown.accountID == selection.accountID
+        else {
             return
         }
         runtimeController?.reloadInstancePage(reason: .other)

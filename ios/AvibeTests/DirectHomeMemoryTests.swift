@@ -178,7 +178,8 @@ final class DirectHomeMemoryTests: XCTestCase {
             XCTAssertNotNil(again.remembered(for: home, host: host))
             again.accountEvent(event)
             XCTAssertNil(launch().remembered(for: home, host: host))
-            XCTAssertFalse(launch().isKept(key.endpointID, for: home) && launch().remembered(for: home, host: host) != nil)
+            // The key itself is gone, not only what was remembered with it.
+            XCTAssertFalse(launch().isKept(key.endpointID, for: home))
         }
         // The public name's no forgets only the endpoint it was asked about.
         let rejecting = remembering()
@@ -211,33 +212,6 @@ final class DirectHomeMemoryTests: XCTestCase {
         XCTAssertNil(launch().remembered(for: home, host: host))
     }
 
-    func testTheEdgesWordCountsOnlyForAnInstanceTheAccountsListOfThisLaunchNames() throws {
-        // Gate deputy, 2027-01-01: an instance that was taken out of the account may still
-        // answer a dial, and the edge has no line to it either. So the edge's word counts only
-        // once avibe.bot has listed the instance for this account since the App began.
-        let keys = remembering()
-        XCTAssertFalse(keys.isListed(home))
-        keys.accountEvent(.authenticated(accountID: "acct_1", instanceIDs: ["inst_1", "inst_2"]))
-        XCTAssertTrue(keys.isListed(home))
-        XCTAssertNotNil(keys.remembered(for: home, host: host))
-        XCTAssertFalse(keys.isListed(DirectHomeBinding(accountID: "acct_2", instanceID: "inst_1")))
-        // Never stored: another launch has heard no list yet.
-        XCTAssertFalse(launch().isListed(home))
-        // A list without the instance: not listed, and what was remembered of it is gone
-        // before anything can be dialled.
-        keys.accountEvent(.authenticated(accountID: "acct_1", instanceIDs: ["inst_2"]))
-        XCTAssertFalse(keys.isListed(home))
-        XCTAssertNil(keys.remembered(for: home, host: host))
-        XCTAssertNil(launch().remembered(for: home, host: host))
-        // Signing out ends it too; a lapsed session says nothing.
-        let again = remembering()
-        again.accountEvent(.authenticated(accountID: "acct_1", instanceIDs: ["inst_1"]))
-        again.accountEvent(.signedOut(explicit: false))
-        XCTAssertTrue(again.isListed(home))
-        again.accountEvent(.signedOut(explicit: true))
-        XCTAssertFalse(again.isListed(home))
-    }
-
     func testAnAddressOrARelayThisBuildWouldNotTakeFromAnAnswerIsNotTakenFromMemory() throws {
         let keys = remembering()
         let name = try XCTUnwrap(keychain.items.keys.first)
@@ -252,59 +226,43 @@ final class DirectHomeMemoryTests: XCTestCase {
 
     // MARK: The public name's word
 
-    func testOnlyTheInstancesTwoAnswersAndTheEdgesOneMeanAnything() {
+    func testOnlyTheInstancesOwnTwoAnswersAreAYesOrANo() {
         let json = "application/json"
-        let read = { (status: Int, server: String?, mime: String?, body: String) in
-            DirectHomeConfirmer.read(status: status, server: server, mimeType: mime, body: Data(body.utf8))
+        let read = { (status: Int, mime: String?, body: String) in
+            DirectHomeConfirmer.read(status: status, mimeType: mime, body: Data(body.utf8))
         }
-        XCTAssertEqual(read(200, "cloudflare", json, #"{"current":true}"#), .current)
-        XCTAssertEqual(read(200, "cloudflare", json, #"{"current": false}"#), .another)
-        XCTAssertEqual(read(200, nil, "application/json; charset=utf-8", #"{"current":false}"#), .another)
-        // The edge's one answer, as measured against a stopped tunnel on 2027-01-01: 530,
-        // Server cloudflare, text/plain, the body "error code: 1033".
-        XCTAssertEqual(read(530, "cloudflare", "text/plain; charset=UTF-8", "error code: 1033"), .edgeDown)
-        XCTAssertEqual(read(530, "Cloudflare", "text/plain", "error code: 1033\n"), .edgeDown)
-        // Everything else under the name's certificate is alive and has said neither.
-        let alive: [(Int, String?, String?, String)] = [
-            // Not the edge's "no line": another status, another server, another code, another body.
-            (502, "cloudflare", "text/plain", "error code: 1033"),
-            (504, "cloudflare", "text/html", "<html>error code: 504</html>"),
-            (522, "cloudflare", "text/plain", "error code: 522"),
-            (524, "cloudflare", "text/plain", "error code: 524"),
-            (530, "nginx", "text/plain", "error code: 1033"),
-            (530, nil, "text/plain", "error code: 1033"),
-            (530, "cloudflare", "text/plain", "error code: 1016"),
-            (530, "cloudflare", "text/html", "<html>error code: 1033</html>"),
-            (530, "cloudflare", "text/plain", "error code: 1033 and more"),
-            (530, "cloudflare", json, #"{"error code":1033}"#),
-            (200, "cloudflare", "text/plain", "error code: 1033"),
-            // The instance's own answers, through the same edge.
-            (503, "cloudflare", json, #"{"ok":false,"error":"direct_not_published"}"#),
-            (404, "cloudflare", json, #"{"ok":false,"error":"not_found"}"#),
-            // The instance's limit, which others can fill from anywhere.
-            (429, "cloudflare", "text/plain", "Too Many Requests"),
-            (429, "cloudflare", json, #"{"ok":false,"error":"rate_limited"}"#),
-            (403, "cloudflare", "text/html", "<html>Forbidden</html>"),
-            (400, "cloudflare", json, #"{"ok":false,"error":"invalid_request"}"#),
-            (500, "cloudflare", "text/html", "<html>Internal Server Error</html>"),
-            // Answers that only look like ours.
-            (200, "cloudflare", "text/html", #"{"current":false}"#),
-            (200, "cloudflare", nil, #"{"current":false}"#),
-            (200, "cloudflare", "application/jsonp", #"{"current":false}"#),
-            (404, "cloudflare", json, #"{"current":false}"#),
-            (302, "cloudflare", "text/html", ""),
-            (200, "cloudflare", json, #"{"current":"false"}"#),
-            (200, "cloudflare", json, #"{"current":0}"#),
-            (200, "cloudflare", json, #"{"current":false,"ok":true}"#),
-            (200, "cloudflare", json, #"[false]"#),
-            (200, "cloudflare", json, ""),
-            (200, "cloudflare", json, String(repeating: " ", count: 300) + #"{"current":false}"#),
+        XCTAssertEqual(read(200, json, #"{"current":true}"#), .current)
+        XCTAssertEqual(read(200, json, #"{"current": false}"#), .another)
+        XCTAssertEqual(read(200, "application/json; charset=utf-8", #"{"current":false}"#), .another)
+        // Everything else is neither, whoever sent it.
+        let neither: [(Int, String?, String)] = [
+            // The instance's own other answers.
+            (503, json, #"{"ok":false,"error":"direct_not_published"}"#),
+            (404, json, #"{"ok":false,"error":"not_found"}"#),
+            (429, "text/plain", "Too Many Requests"),
+            (400, json, #"{"ok":false,"error":"invalid_request"}"#),
+            (500, "text/html", "<html>Internal Server Error</html>"),
+            // The edge in front of it, with the tunnel down and otherwise.
+            (530, "text/plain; charset=UTF-8", "error code: 1033"),
+            (502, "text/html", "<html>Bad Gateway</html>"),
+            (403, "text/html", "<html>Forbidden</html>"),
+            // A portal's page, and answers that only look like ours.
+            (200, "text/html", "<html>Sign in to the hotel network</html>"),
+            (200, "text/html", #"{"current":false}"#),
+            (200, nil, #"{"current":false}"#),
+            (200, "application/jsonp", #"{"current":false}"#),
+            (404, json, #"{"current":false}"#),
+            (302, "text/html", ""),
+            (200, json, #"{"current":"false"}"#),
+            (200, json, #"{"current":0}"#),
+            (200, json, #"{"current":1}"#),
+            (200, json, #"{"current":false,"ok":true}"#),
+            (200, json, #"[false]"#),
+            (200, json, ""),
+            (200, json, String(repeating: " ", count: 300) + #"{"current":false}"#),
         ]
-        for (status, server, mime, body) in alive {
-            XCTAssertEqual(
-                read(status, server, mime, body), .alive,
-                "\(status) \(server ?? "nil") \(mime ?? "nil") \(body.prefix(30))"
-            )
+        for (status, mime, body) in neither {
+            XCTAssertEqual(read(status, mime, body), .nothing, "\(status) \(mime ?? "nil") \(body.prefix(30))")
         }
     }
 
