@@ -100,7 +100,7 @@ codex --version || true
 
 On a server with no screen, set up remote access **before** the setup wizard: without it, nobody can open the wizard from another device. On a computer with a local browser, skip this step unless the user wants remote access now.
 
-**If you are an Agent outside Avibe** (such as Claude Code, Codex, or OpenCode on that machine, with Avibe VERSION_TBD or later):
+**If you are an Agent outside Avibe** (such as Claude Code, Codex, or OpenCode on that machine, with Avibe 3.3.0 or later):
 
 1. Ask the user which avibe.bot account (email address or account id) should own this Avibe. That account can open everything in it.
 2. Start a sign-in link for that account:
@@ -109,7 +109,7 @@ On a server with no screen, set up remote access **before** the setup wizard: wi
    vibe remote login --account <email>
    ```
 
-   It prints a link and returns at once. Give that link only to the user in your conversation (never in a shared room or ticket). Tell the user to open it on any device within 15 minutes, sign in as that account (or create it), and choose an address (a new address, an organization, an Avibe waiting for a computer, or an address they already have). Only that account can bind this computer.
+   It prints a link and returns at once. Give that link only to the user in your conversation (never in a shared room or ticket). Tell the user to open it on any device within 15 minutes, sign in as that account (or create it), and choose a name. Only that account can bind this computer.
 3. Wait for the result:
 
    ```bash
