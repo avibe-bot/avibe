@@ -523,6 +523,8 @@ async def test_dispatch_endpoint_rejects_unknown_caller_env_and_oversized_body(t
         ["watch", "list", "--global"],
         ["task", "list", "--global"],
         ["runs", "list", "--global"],
+        ["who", "--json"],
+        ["who", "--all"],
     ],
 )
 def test_remote_viewer_denial_returns_forbidden_without_fallback(live_fast_daemon, monkeypatch, capsys, argv):
@@ -555,7 +557,7 @@ def test_malformed_remote_caller_fails_closed_without_fallback(live_fast_daemon,
 
 
 def test_remote_viewer_admitted_on_viewer_commands(live_fast_daemon, monkeypatch, capsys):
-    """Remote Viewer stays admitted for viewer-floor commands (who, session list) with exact parity."""
+    """Remote Viewer stays admitted for a viewer-floor command (session list) with exact parity."""
     fixed_now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
 
     class _FixedDatetime(datetime):
@@ -564,7 +566,7 @@ def test_remote_viewer_admitted_on_viewer_commands(live_fast_daemon, monkeypatch
             return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
 
     viewer_env = _remote_caller_env("viewer", session_id=live_fast_daemon.seeded["session_a"])
-    for argv in (["who", "--json"], ["session", "list"]):
+    for argv in (["session", "list"],):
         monkeypatch.setattr(cli, "datetime", _FixedDatetime)
         expected_code, expected_out, expected_err = _invoke_entry(monkeypatch, capsys, cli.main, argv, viewer_env)
         assert expected_code == 0
