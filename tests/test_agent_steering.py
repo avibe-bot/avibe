@@ -1741,6 +1741,72 @@ async def test_opencode_has_taken_a_steer_in_when_a_step_began_with_it(monkeypat
 
 
 @pytest.mark.anyio
+async def test_opencode_took_nothing_in_where_the_turn_only_ended(monkeypatch) -> None:
+    """Its second protocol writes the end of a turn that was stopped or failed as an error that names no message."""
+    primary = _primary_request(backend="opencode")
+    gate_task = await _held_task()
+    server = _OpenCodeServer()
+    agent = _opencode_agent(primary, gate_task, server)
+    controller = _controller_with_active_gate(agent, primary, gate_task)
+    state = agent._steering_states[primary.base_session_id]
+    taken = []
+    monkeypatch.setattr("modules.agents.opencode.agent.taken_into_the_turn", lambda ids: taken.append(tuple(ids)))
+    try:
+        request = replace(_steer_request(state.native_turn_id), input_ids=("dlv_a",))
+        assert (await steer_active_turn(controller, "opencode", request)).outcome is SteerOutcome.ACCEPTED
+        end = {"id": "the-end", "role": "assistant", "time": {"created": 2, "completed": 2}, "error": {"name": "MessageAbortedError"}}
+        server.messages.append({"info": end, "parts": []})
+        server.status = {"type": "idle"}
+        poll_server = _SteeringAwareOpenCodeServer(server, state)
+        shown = await asyncio.wait_for(poll_server.list_messages("opencode-session", primary.working_path), timeout=5)
+        assert shown[-1]["info"]["id"] == "the-end" and taken == []
+    finally:
+        await _cancel_tasks(gate_task)
+
+
+@pytest.mark.anyio
+async def test_opencode_took_a_steer_in_between_the_two_looks_of_a_lost_acknowledgement(monkeypatch) -> None:
+    """The second look is the last one: the turn is over with it, and nothing asks again."""
+    primary = _primary_request(backend="opencode")
+    gate_task = await _held_task()
+
+    def answered(name, parent):
+        info = {"id": name, "role": "assistant", "parentID": parent, "time": {"completed": 1}, "finish": "stop"}
+        return {"info": info, "parts": [{"type": "text", "text": "done"}]}
+
+    class _RunsBetweenTheLooks(_OpenCodeServer):
+        looks = None
+
+        async def list_messages(self, session_id, directory):
+            shown = await super().list_messages(session_id, directory)
+            if self.looks is not None:
+                self.looks += 1
+                if self.looks == 1:
+                    self.messages += [{"info": {"id": "steer-user", "role": "user"}, "parts": [{"type": "text", "text": self.prompt_calls[0]["text"]}]},
+                                      answered("steer-assistant", "steer-user")]
+            return shown
+
+    server = _RunsBetweenTheLooks(
+        error=TimeoutError("response timed out"), messages=[answered("primary-assistant", "primary-user")],
+        status_responses=[{"type": "busy"}], status={"type": "idle"})
+    agent = _opencode_agent(primary, gate_task, server)
+    controller = _controller_with_active_gate(agent, primary, gate_task)
+    state = agent._steering_states[primary.base_session_id]
+    taken = []
+    monkeypatch.setattr("modules.agents.opencode.agent.taken_into_the_turn", lambda ids: taken.append(tuple(ids)))
+    try:
+        request = replace(_steer_request(state.native_turn_id), input_ids=("dlv_a",))
+        assert (await steer_active_turn(controller, "opencode", request)).outcome is SteerOutcome.UNKNOWN
+        server.looks = 0
+        poll_server = _SteeringAwareOpenCodeServer(server, state)
+        shown = await asyncio.wait_for(poll_server.list_messages("opencode-session", primary.working_path), timeout=5)
+        assert server.looks == 2 and shown[-1]["info"]["id"] == "steer-assistant" and state.closing is True
+        assert taken == [("dlv_a",)]
+    finally:
+        await _cancel_tasks(gate_task)
+
+
+@pytest.mark.anyio
 async def test_opencode_regular_turn_streams_snapshot_while_busy() -> None:
     """A plain turn (start-armed, like ``_process_message``) must hand the
     in-progress snapshot back to the poll loop while the native session is

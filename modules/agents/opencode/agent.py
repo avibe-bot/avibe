@@ -492,13 +492,15 @@ class _SteeringAwareOpenCodeServer:
     @classmethod
     def _taken_in(cls, messages: list[Dict[str, Any]], excluded_message_ids: set[str], inserted_user_text: str) -> bool:
         """Whether a step began with this message in it. OpenCode shows the message at once; the step that runs has not got it.
-        A step names the last message of a person it began with, and may stand below a newer one."""
+        A step names the last message of a person it began with, and may stand below a newer one. One that names none and is an
+        error may be no step at all: so the end of a turn is written that was stopped or failed."""
         at = cls._inserted_user_index(messages, excluded_message_ids, inserted_user_text)
         if at < 0:
             return False
         infos = [message.get("info", {}) for message in messages]
         since = {info.get("id") for info in infos[at:] if info.get("role") == "user"}
-        return any(info.get("role") == "assistant" and info.get("parentID", infos[at].get("id")) in since for info in infos[at + 1:])
+        return any(info.get("role") == "assistant" and (info["parentID"] in since if info.get("parentID") else not info.get("error"))
+                   for info in infos[at + 1:])
 
     def _note_taken_in(self, messages: list[Dict[str, Any]]) -> None:
         for each in list(self._state.steered):
@@ -667,7 +669,6 @@ class _SteeringAwareOpenCodeServer:
                 directory,
                 stop_at_ids=stop_at_ids,
             )
-            self._note_taken_in(messages)
             final_snapshot = self._is_final_assistant_snapshot(messages)
             need_status = (
                 pre_awaiting is not None or final_snapshot or pre_reconcile_initial
@@ -714,6 +715,7 @@ class _SteeringAwareOpenCodeServer:
                 except Exception as exc:
                     status_exc = exc
                     status_fetched = True
+            self._note_taken_in(messages)  # The last that was read: it may have been read twice.
 
             async with self._state.lock:
                 if self._state.terminal_status_failure_messages is not None:
