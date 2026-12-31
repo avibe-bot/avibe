@@ -5041,17 +5041,21 @@ async fn startup_account_restoring_flag_is_additive_and_always_ends() {
     let mut replies = first_factor();
     replies.push(("/api/mobile/session", ok(signed_in())));
     let seeded = fixture(replies);
-    assert!(action(
-        &seeded.client,
-        ClientAction::RequestOtp {
-            email: "xiaoming@example.test".into(),
-        }
-    )
-    .await
-    .ok);
-    assert!(action(&seeded.client, ClientAction::VerifyOtp { code: "123456".into() })
+    assert!(
+        action(
+            &seeded.client,
+            ClientAction::RequestOtp {
+                email: "xiaoming@example.test".into(),
+            }
+        )
         .await
-        .ok);
+        .ok
+    );
+    assert!(
+        action(&seeded.client, ClientAction::VerifyOtp { code: "123456".into() })
+            .await
+            .ok
+    );
     let record = seeded.store.load("小明的 Mac").unwrap();
     assert!(record.account_id.is_some());
 
