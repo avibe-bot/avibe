@@ -27,6 +27,7 @@ import shutil
 import stat
 import time
 import zipfile
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.parser import BytesHeaderParser
@@ -43,8 +44,6 @@ BASE_URL = "https://dl.avibe.bot/program"
 #: What a layer can touch that a person has to agree to: it never installs itself.
 TOUCHES = ("database", "vault", "sign-in")
 SEALED = "sealed"
-#: The reason recorded for a layer a person went back from, or that was withdrawn.
-GONE_BACK_FROM = "gone back from"
 
 _USER_AGENT = "avibe-program-layer"
 _FETCH_TIMEOUT_SECONDS = 15.0
@@ -56,6 +55,8 @@ _MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
 _FREE_BYTES_NEEDED = 2 * 1024 * 1024 * 1024
 #: The running layer, the one before it, and the one waiting to be used.
 _KEPT_LAYERS = 3
+#: What `state.json` notes about the last change of program, and what stands there before any.
+_CHANGE_NOTES = {"previous": None, "left": None, "failed": [], "stays_until": 0}
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _NAME_RE = re.compile(r"[0-9]{1,12}-[0-9a-f]{12}")
 
@@ -102,6 +103,15 @@ def sealed_loader() -> Any | None:
     except ImportError:
         return None
     return loader if loader.program_home and loader.PROTOCOL == 1 else None
+
+
+def takes_prereleases() -> bool:
+    """Whether this desktop app is on the pre-release channel, the only one that brings layers."""
+
+    from vibe.desktop_update_status import read_desktop_update_status
+
+    status = read_desktop_update_status()
+    return bool(status and status["prereleases"])
 
 
 def _fetch(url: str, limit: int) -> bytes:
@@ -282,8 +292,14 @@ class ProgramLayers:
             raise LayerError("layer_refused", str(exc)) from exc
 
     def ready(self) -> dict[str, Any] | None:
-        """The newer layer that is installed and waiting, with what it touches."""
+        """The newer layer that is installed and waiting, with what it touches.
 
+        None once pre-releases are switched off: the index is not read any more
+        then, so nobody would hear that the waiting layer was withdrawn.
+        """
+
+        if not takes_prereleases():
+            return None
         offer, withdrawn = self.index()
         if offer is None or not self._fits(offer, withdrawn) or not (self.home / "layers" / f"{offer.name}.json").is_file():
             return None
@@ -477,15 +493,20 @@ class ProgramLayers:
     def commit(self, name: str, *, came_from: str, why: str) -> None:
         """Name the program every later start runs. Called once that program is ready.
 
+        A layer that is gone back from is not offered on this computer again.
         The pointer moves last, and stands as it was when this raises: the
         caller then goes back to the program that ran before.
         """
 
+        state = self._state()
+        failed = state.get("failed", [])
+        if layer_sequence(name) < layer_sequence(came_from):
+            failed = [*(item for item in failed if item != came_from), came_from][-20:]
         left = self._left(came_from, "withdrawn") if why == "withdrawn" else None
         pointer, before = self.home / "current.json", self._pointer()
         after = {"schema_version": 1, "layer": name, "version": self._version_of(name)}
         self.started()
-        self._update(previous=came_from, left=left, stays_until=0)
+        self._update(previous=came_from, left=left, failed=failed, stays_until=0)
         try:
             if name == SEALED:
                 pointer.unlink(missing_ok=True)
@@ -495,17 +516,16 @@ class ProgramLayers:
             # A write can fail after the new file is already in its place.
             if self._pointer() != before:
                 write_atomic(pointer, json.dumps(before)) if before else pointer.unlink(missing_ok=True)
+            with suppress(OSError):
+                self._update(**{key: state.get(key, empty) for key, empty in _CHANGE_NOTES.items()})
             raise
         self.record(came_from, name, why)
 
     def reject(self, name: str, *, why: str) -> None:
-        """Do not offer this layer again on this computer."""
+        """A layer that did not become the program: do not offer it again on this computer."""
 
         failed = [item for item in self._state().get("failed", []) if item != name]
-        changes = {"failed": [*failed, name][-20:]}
-        if why != GONE_BACK_FROM:
-            changes["left"] = self._left(name, "failed")
-        self._update(**changes)
+        self._update(failed=[*failed, name][-20:], left=self._left(name, "failed"))
         self.record(name, None, why)
 
     def _version_of(self, name: str) -> str | None:

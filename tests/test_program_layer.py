@@ -44,6 +44,7 @@ def channel(tmp_path, monkeypatch):
     monkeypatch.setattr(loader, "ROOTS_PATH", str(roots))
     monkeypatch.setattr(loader, "program_home", str(home))
     monkeypatch.setattr(loader, "sealed_version", lambda: SEALED_VERSION)
+    monkeypatch.setattr(program_layer, "takes_prereleases", lambda: True)
     net: dict[str, bytes] = {}
 
     def fetch(url, limit):
@@ -266,7 +267,6 @@ def test_changing_and_going_back_is_recorded_and_the_layer_left_is_not_offered_a
     assert channel.layers.previous() == first
     assert channel.layers.status()["back"]["name"] == first
     channel.layers.commit(first, came_from=second, why="back")
-    channel.layers.reject(second, why="gone back from")
     channel.running(first)
     assert json.loads((channel.home / "current.json").read_text())["layer"] == first
     assert channel.layers.ready() is None and channel.layers.install_offered() is None
@@ -275,7 +275,7 @@ def test_changing_and_going_back_is_recorded_and_the_layer_left_is_not_offered_a
     channel.layers.commit(SEALED, came_from=first, why="back")
     assert not (channel.home / "current.json").exists()
     assert [(line["from"], line["to"], line["why"]) for line in channel.history()] == [
-        (SEALED, first, "update"), (first, second, "update"), (second, first, "back"), (second, None, "gone back from"),
+        (SEALED, first, "update"), (first, second, "update"), (second, first, "back"),
         (first, SEALED, "back"),
     ]
 
@@ -335,7 +335,6 @@ def test_going_back_never_leads_to_a_layer_that_was_left(channel):
     channel.running(second)
     assert channel.layers.previous() == first
     channel.layers.commit(first, came_from=second, why="back")
-    channel.layers.reject(second, why="gone back from")
     channel.running(first)
     assert channel.layers.previous() == SEALED
 
@@ -364,7 +363,6 @@ def test_the_panel_is_told_where_back_leads_and_what_this_computer_left_by_itsel
     status = channel.layers.status()
     assert (status["back"], status["left"]) == ({"name": first, "version": "3.3.0rc11.post7301"}, None)
     channel.layers.commit(first, came_from=third, why="withdrawn")
-    channel.layers.reject(third, why=program_layer.GONE_BACK_FROM)
     channel.running(first)
     assert channel.layers.status()["left"] == {"version": "3.3.0rc11.post7303", "why": "withdrawn"}
     monkeypatch.setattr(channel.loader, "sealed_version", lambda: "3.3.0rc12")
@@ -394,6 +392,8 @@ def test_a_change_that_cannot_be_written_leaves_the_pointer_where_it_was(channel
         channel.layers.commit(second if goes_to == "layer" else SEALED, came_from=first, why="update")
     assert json.loads((channel.home / "current.json").read_text()) == json.loads(before)
     assert broken
+    channel.running(first)
+    assert channel.layers.previous() == SEALED and first not in channel.layers._state()["failed"]
 
 
 def test_a_start_that_was_told_what_to_run_settles_nothing(channel, monkeypatch):
@@ -514,6 +514,17 @@ def test_a_layer_whose_key_was_thrown_out_is_still_named(channel):
         channel.layers.refresh()
     channel.layers.commit(SEALED, came_from=name, why="withdrawn")
     assert channel.layers.status()["left"] == {"version": "3.3.0rc11.post7301", "why": "withdrawn"}
+
+
+def test_a_layer_that_waits_is_not_offered_once_prereleases_are_switched_off(channel, monkeypatch):
+    running = install(channel, 7301)
+    channel.layers.commit(running, came_from=SEALED, why="update")
+    channel.running(running)
+    install(channel, 7302)
+    assert channel.layers.status()["ready"]
+    monkeypatch.setattr(program_layer, "takes_prereleases", lambda: False)
+    status = channel.layers.status()
+    assert (status["ready"], status["active"], status["back"]["name"]) == (None, running, SEALED)
 
 
 def test_somebody_who_takes_no_prereleases_gets_no_layer(channel, copies):
