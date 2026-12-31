@@ -11078,7 +11078,7 @@
     "searchCount_one": "{{count}} ended matching",
     "searchCount_other": "{{count}} ended matching",
     "searchLabel": "Search ended topics",
-    "searchPlaceholder": "Search by title, partner, or project…",
+    "searchPlaceholder": "Search by title, Bot, or project…",
     "searchEmpty": "No matching ended topics.",
     "searchClear": "Clear search",
     "refreshFailed": "Couldn't refresh the list.",
