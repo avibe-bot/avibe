@@ -47,6 +47,9 @@ class _StubIMClient:
     async def upload_video_from_path(self, context, file_path, title=None):
         self.video_uploads.append((context.channel_id, file_path, title))
 
+    async def send_message(self, context, text, parse_mode=None, reply_to=None):
+        return "notice-1"
+
 
 class _FailingWechatIMClient(_StubIMClient):
     def __init__(self):

@@ -224,6 +224,16 @@ def _written_files(
     ]
 
 
+def _file_name_said(link: FileLink, lost: LostFile) -> str:
+    """The name the Agent gave the file, for a line in a chat: never where it lies, and never read as Markdown."""
+    name = " ".join(lost.name.split())
+    if (link.path and link.path in name) or re.match(r"(?:file:|~?[/\\]|[A-Za-z]:[/\\])", name):
+        name = re.split(r"[/\\]", link.path.rstrip("/\\"))[-1]
+    if not Path(name).suffix:  # As the file itself is titled.
+        name += Path(link.path).suffix
+    return re.sub(r"([\\`*_~\[\]<>|])", r"\\\1", name if len(name) <= 120 else f"{name[:100]}…{name[-19:]}")
+
+
 class ActivityOutputDeliveryError(RuntimeError):
     """An Activity result did not complete its local output boundary."""
 
@@ -5027,6 +5037,7 @@ class ConsolidatedMessageDispatcher:
 
         notify_wechat_failure = self._is_wechat_context(context) and not ONE_TRY.get()
 
+        unsaid: list[str] = []  # What failed without a word about it yet.
         for fl, item in files:
             if one_try.over:
                 return
@@ -5037,9 +5048,13 @@ class ConsolidatedMessageDispatcher:
                 item.why = refusal(err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
+                else:
+                    unsaid.append(_file_name_said(fl, item))
                 continue
             except (OSError, ValueError) as err:
                 item.why = _LIVE_DATABASE if isinstance(err, DatabaseReadDenied) else "there is no such file"
+                if not isinstance(err, DatabaseReadDenied):  # About such a file nothing is said in a chat.
+                    unsaid.append(_file_name_said(fl, item))
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
 
@@ -5105,6 +5120,8 @@ class ConsolidatedMessageDispatcher:
                 item.why = refusal(err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
+                else:
+                    unsaid.append(_file_name_said(fl, item))
             except NotImplementedError:
                 logger.debug("IM client does not implement file uploads; skipping")
                 for _, rest in files:
@@ -5121,6 +5138,16 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         file_name=upload_title,
                     )
+                else:
+                    unsaid.append(_file_name_said(fl, item))
+
+        # Avibe's own page opens a file where it lies: nothing is sent there.
+        if unsaid and not ONE_TRY.get() and self._get_platform(context) != "avibe":
+            names = self._t("modelHub.hostedTools.listSeparator").join(dict.fromkeys(unsaid))
+            try:
+                await im_client.send_message(context, self._t("error.filesNotSent", names=names), parse_mode="markdown")
+            except Exception:
+                logger.warning("Failed to say that %d file(s) were not sent", len(unsaid), exc_info=True)
 
     async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None, heard: bool = True) -> tuple[int, int]:
         """Words of a partner into a room of a chat app: the text, in as many parts as the app needs, then its files. How many
