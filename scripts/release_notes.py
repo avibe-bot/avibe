@@ -27,7 +27,7 @@ SUMMARY_BYTES = 3_000  # Serialized JSON, including escapes and quotes.
 FINISH_REASONS = frozenset({"stop", "length", "content_filter", "tool_calls", "function_call"})
 PART_RESPONSE_RETRY = frozenset({"empty_answer", "malformed_json", "invalid_structure", "empty_summary",
                                  "oversized_summary", "malformed_completion", "invalid_encoding", "malformed_response"})
-MAX_API_ATTEMPTS = 48  # All generation attempts, including retries and the final merge.
+MAX_API_ATTEMPTS = 96  # All generation attempts, including retries and the final merge.
 API_TIME_BUDGET = 2_160  # Soft deadline; the workflow step also has a hard timeout.
 PART_TIMEOUT = 40
 FINAL_TIMEOUT = 90
