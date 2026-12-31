@@ -1920,6 +1920,7 @@ _REMOTE_ACCESS_STATUS_PUBLIC_FIELDS = (
     "paired",
     "running",
     "pid_state",
+    "connector_presence",
     "transport_protocol",
     "settings",
     "direct",
