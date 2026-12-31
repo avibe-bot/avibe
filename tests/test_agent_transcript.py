@@ -273,6 +273,7 @@ async def test_stream_continuation_is_context_only(engine) -> None:
         assert committed_final(conn, sid, "turn_cut") is not None
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_every_kind_round_trips_in_one_order_attributed_to_the_turn(engine) -> None:
     with engine.begin() as conn:
         home = _scope(conn, "C-home")
@@ -1176,6 +1177,7 @@ async def test_a_final_commits_as_the_loops_reply_decision_says(engine, replied,
         assert messages_service.mark_session_read(conn, "ses_main") == (0 if row_type == "assistant" else 1)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     ("superseded", "text", "row_type"),
     [(True, "4.", "result"), (True, "<silent>later</silent>", "assistant"), (False, "4.", "assistant")],

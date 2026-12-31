@@ -437,6 +437,7 @@ async def _room_cut(room, q, *, output=False):
         return owner["id"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trial", [False, True])
 async def test_ten_room_callbacks_share_the_ack_across_a_recut(room, room_queue, trial):
@@ -485,6 +486,7 @@ async def test_room_join_only_silences_its_own_empty_automatic_attempt(room, roo
     assert all("continues by itself" in s[2] for s in room.sends)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 async def test_two_room_tasks_after_slash_stop_stay_quiet_and_stoppable(room, room_queue):
     from tests.test_quota_continuation import _im_stop
