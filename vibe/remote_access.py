@@ -148,6 +148,8 @@ CONNECTOR_LIFECYCLE_WAIT_SECONDS = 20.0
 CLEANUP_LOCK_WAIT_SECONDS = 60.0
 RECOVERY_EVALUATION_SECONDS = 45.0
 RECOVERY_DRAIN_SECONDS = 35.0
+UNKNOWN_DRAIN_TIMEOUT_SECONDS = 10 * 60
+DRAIN_START_TIME_SLOP_SECONDS = 2.0
 RECOVERY_MANUAL_DEBOUNCE_SECONDS = 10
 RECOVERY_ADMISSION_RETRY_SECONDS = 60
 TAIL_RECOVERY_COOLDOWN_SECONDS = 3 * tunnel_quality.REQUEST_PATH_WINDOW_SECONDS
@@ -5023,6 +5025,23 @@ def _quality_monitor_loop(
             _QUALITY_MONITOR_STARTED = False
 
 
+def _draining_pid_is_newer(record: dict[str, Any], pid: int) -> bool:
+    value = record.get('started_at')
+    recorded = value if type(value) in (float, int) else _parse_timestamp(value)
+    if recorded is None or not 0 < recorded <= _wall_clock_now():
+        return False
+    # The record is written just after launch; allow timestamp resolution and
+    # small clock skew. Command access is not needed for either independent read.
+    after = recorded + DRAIN_START_TIME_SLOP_SECONDS
+    birth = runtime.process_create_time(pid)
+    if birth is not None and birth > after:
+        return True
+    try:
+        return psutil.boot_time() > after
+    except (OSError, RuntimeError, psutil.Error):
+        return False
+
+
 def _reconcile_draining_connector() -> None:
     if not _state_connector("draining"):
         return
@@ -5039,10 +5058,28 @@ def _reconcile_draining_connector() -> None:
             _replace_state_connector("draining", None)
             return
         draining_state = _cloudflared_pid_state(draining_pid)
-        if draining_state == "unknown":
-            logger.warning("Preserving draining Tunnel connector with unknown identity pid=%s", draining_pid)
-            return
+        if draining_state == 'unknown' and not _draining_pid_is_newer(draining, draining_pid):
+            # Arm the escape only while there is no verified or possible active
+            # connector. Persist the first observation across UI restarts.
+            active_gone = all(_cloudflared_pid_state(pid) in {'dead', 'other'} for pid in (active.get('pid'), _read_pid()))
+            since = draining.get('unknown_since')
+            now = _wall_clock_now()
+            if not active_gone:
+                if 'unknown_since' in draining:
+                    draining.pop('unknown_since')
+                    _replace_state_connector('draining', draining)
+                return
+            if type(since) not in (int, float) or not 0 < since <= now:
+                _replace_state_connector('draining', {**draining, 'unknown_since': now})
+                logger.warning('Waiting to reconcile an unidentifiable draining Tunnel connector pid=%s', draining_pid)
+                return
+            if now - since < UNKNOWN_DRAIN_TIMEOUT_SECONDS:
+                return
+            logger.warning('Releasing unidentifiable draining Tunnel record without signalling pid=%s', draining_pid)
         if draining_state == "cloudflared" and not runtime.stop_pid(draining_pid, timeout=8):
+            if 'unknown_since' in draining:
+                draining.pop('unknown_since')
+                _replace_state_connector('draining', draining)
             logger.warning("Could not stop draining Tunnel connector pid=%s", draining_pid)
             return
         _replace_state_connector("draining", None)

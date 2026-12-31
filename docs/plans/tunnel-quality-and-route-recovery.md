@@ -739,8 +739,13 @@ Connector state writes are atomic. On startup:
 - if active and candidate both remain, retain the active connector and stop the
   orphan candidate;
 - if only the candidate remains and is ready, promote it;
-- retry cleanup of a recorded draining connector without losing its PID when
-  termination cannot be verified;
+- retry cleanup of a recorded draining connector. If its identity is unreadable,
+  a process or system boot clearly newer than the record proves it stale; clear
+  it without sending a signal. Otherwise, keep it tracked while an active
+  connector may still exist. After ten minutes of an unreadable drain and a
+  confirmed absent active connector, release the record without signalling so
+  the regular restart can run. A drain that is still identifiable as ours is
+  never released this way;
 - retain a failed candidate's state and PID marker when process identity cannot
   be verified, so stop/startup reconciliation can safely retry cleanup;
 - reset persisted `evaluating` or `draining` recovery state to a failed

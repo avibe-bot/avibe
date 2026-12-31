@@ -2215,6 +2215,67 @@ def test_status_after_winner_exit_preserves_tracked_drain(monkeypatch, tmp_path,
     assert remote_access._connector_can_start_in_monitor(config)
 
 
+@pytest.mark.parametrize('evidence', ['later_pid', 'later_boot', 'timeout'])
+def test_unidentifiable_drain_releases_exited_connector_lane(monkeypatch, tmp_path, evidence):
+    config, winner, loser, alive = _setup_recovery(monkeypatch, tmp_path, _quality(180))
+    now = time.time()
+    state = remote_access._read_state()
+    state['draining'] = {'pid': loser, 'started_at': (now - 900 if evidence != 'later_boot' else
+                                                    remote_access.tunnel_quality.utc_timestamp(now - 900)),
+                         'metrics_url': 'http://127.0.0.1:29002'}
+    runtime.write_json(remote_access._state_path(), state)
+    alive.remove(winner)
+    command = runtime.get_process_command
+    monkeypatch.setattr(runtime, 'get_process_command', lambda pid: '' if pid == loser else command(pid))
+    monkeypatch.setattr(runtime, 'process_create_time', lambda pid: now - 800 if evidence == 'later_pid' else None)
+    monkeypatch.setattr(remote_access.psutil, 'boot_time', lambda: now - (800 if evidence == 'later_boot' else 1800))
+    clock = [now]
+    monkeypatch.setattr(remote_access, '_wall_clock_now', lambda: clock[0])
+    signalled = []
+    monkeypatch.setattr(runtime, 'stop_pid', lambda pid, **kw: signalled.append(pid))
+
+    assert not remote_access.status(config)['running']
+    assert not remote_access._connector_can_start_in_monitor(config)
+    remote_access._reconcile_connector_lifecycle()
+    if evidence == 'timeout':
+        assert remote_access._state_connector('draining')['pid'] == loser
+        clock[0] += 599
+        remote_access._reconcile_connector_lifecycle()
+        assert not remote_access._connector_can_start_in_monitor(config)
+        clock[0] += 1
+        remote_access._reconcile_connector_lifecycle()
+    assert remote_access._state_connector('draining') is None
+    assert remote_access._connector_can_start_in_monitor(config)
+    assert not signalled
+
+
+@pytest.mark.parametrize('active_alive', [True, False])
+def test_real_drain_is_not_forgotten_to_force_restart(monkeypatch, tmp_path, active_alive):
+    config, winner, loser, alive = _setup_recovery(monkeypatch, tmp_path, _quality(180))
+    now = time.time()
+    state = remote_access._read_state()
+    state['draining'] = {'pid': loser, 'started_at': now - 900, 'metrics_url': 'http://127.0.0.1:29002'}
+    runtime.write_json(remote_access._state_path(), state)
+    command = runtime.get_process_command
+    if active_alive:
+        monkeypatch.setattr(runtime, 'get_process_command', lambda pid: '' if pid == loser else command(pid))
+    else:
+        alive.remove(winner)
+    monkeypatch.setattr(runtime, 'process_create_time', lambda pid: now - 901)
+    monkeypatch.setattr(remote_access.psutil, 'boot_time', lambda: now - 1800)
+    clock = [now]
+    monkeypatch.setattr(remote_access, '_wall_clock_now', lambda: clock[0])
+    attempts = []
+    monkeypatch.setattr(runtime, 'stop_pid', lambda pid, **kw: attempts.append(pid) or False)
+
+    remote_access._reconcile_connector_lifecycle()
+    clock[0] += 601
+    remote_access._reconcile_connector_lifecycle()
+    assert remote_access._state_connector('draining')['pid'] == loser
+    assert not remote_access._connector_can_start_in_monitor(config)
+    assert attempts == ([] if active_alive else [loser, loser])
+
+
 def test_ra_tq_024_pinned_protocol_rejects_stale_tail_evidence(
     monkeypatch,
     tmp_path,
