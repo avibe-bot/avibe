@@ -336,6 +336,8 @@ def rest_by_the_mouse():
     from playwright.sync_api import sync_playwright
 
     fresh(11)
+    shell = s.work / "home/.zshrc"
+    shell.write_text("alias ll='ls -l'\nexport OPENAI_API_KEY=\"sk-inert-shell-0001\"\n")
     shots = Path("shots-disk")
     shots.mkdir(exist_ok=True)
     play = sync_playwright().start().chromium.launch()
@@ -375,7 +377,9 @@ def rest_by_the_mouse():
     says = read("2-after the import, the disk still silent")
     must("「Disk」没有回应，里面的 Key 这次没有导入。它回来以后会重新列出来。" in says and took < 25, f"after {took:.1f} s the rest is imported and he reads which project was left out")
     must(b"sk-ant-inert" not in files[0].read_bytes(), "the key of the project that answers is out of its file")
-    must(count() == had + 1, f"its key is in the Model Hub: {had} source(s) before, {count()} now")
+    must(count() == had + 2, f"its key and the one of the shell are in the Model Hub: {had} source(s) before, {count()} now")
+    must("你终端启动文件里的 Key 这次没有清理，因为那个项目可能还在用。项目回来以后会一起列出来，那时再清理。" in says, "he reads that the line in the shell start file stayed, and why")
+    must("sk-inert-shell-0001" in shell.read_text(), "the line really is still there")
     page.wait_for_timeout(8000)
     must(page.get_by_role("dialog").count() == 1, "the window stays until he closes it")
     page.get_by_role("dialog").get_by_role("button", name="关闭").last.click()
@@ -383,15 +387,26 @@ def rest_by_the_mouse():
     run.set()
     writing.join(70)
     must(max(waits) < 10, f"a chat was answered all the while, the longest wait {max(waits)} s in {len(waits)} messages")
+    rows = scan()[0]
+    must(not any(str(shell) in str(each.get("source_paths")) for each in rows if each["proposed_action"] == "import"), "with the disk silent the shell key is not offered again")
     answers()
+    back = time.monotonic()
     time.sleep(2)
     must(keys_in() == [False, True], f"the key on the disk was not touched: {keys_in()}")
+    disk = again = None
+    while time.monotonic() - back < 150 and not again:
+        paths = str([each.get("source_paths") for each in scan()[0] if each["proposed_action"] == "import"])
+        disk = disk or (str(DISK) in paths and round(time.monotonic() - back, 1))
+        again = str(shell) in paths and round(time.monotonic() - back, 1)
+        time.sleep(1)
+    must(disk and again, f"with the disk back its key is listed after {disk} s and the shell key after {again} s, nobody pressed anything")
     dialog()
     says = read("3-the disk is back")
-    must(str(DISK) in says and "读不到" not in says, "its key is listed again, by itself")
+    must(str(DISK) in says and ".zshrc" in says and "读不到" not in says, "both stand in the window")
     page.get_by_role("dialog").get_by_role("button", name=re.compile("开始迁移")).click()
     page.get_by_role("dialog").wait_for(state="hidden", timeout=30_000)
-    must(keys_in() == [False, False] and count() == had + 2, f"imported as well, the window closed by itself: keys {keys_in()}, {count()} sources")
+    must(keys_in() == [False, False] and count() == had + 3, f"imported as well, the window closed by itself: keys {keys_in()}, {count()} sources")
+    must(shell.read_text().startswith("alias ll='ls -l'\n") and "sk-inert" not in shell.read_text(), f"the shell line is cleaned now, his own line stays: {shell.read_text()!r}")
     numbers.append(f"a new import with the disk silent: done after {took:.1f} s, the other chat at most {max(waits)} s")
     play.close()
 
