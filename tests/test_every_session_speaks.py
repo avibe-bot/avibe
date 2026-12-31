@@ -1,7 +1,7 @@
 """A Session that is no partner speaks with ``vibe send`` too, in its own chat, by its own id.
 
 Owner, 2026-12-24: every Session has one main topic and one way of speaking. It is the way for everybody
-since 3.3.1. An internal key holds these Sessions back for one version more; with it off nothing about them is different.
+since 3.3.0. An internal key holds these Sessions back for one version more; with it off nothing about them is different.
 """
 import json
 from pathlib import Path
