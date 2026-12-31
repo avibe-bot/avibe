@@ -111,7 +111,7 @@ def _setup_recovery(monkeypatch, tmp_path, candidate_quality: dict):
     class ReadyResponse:
         ok = True
 
-    monkeypatch.setattr(remote_access.requests, "get", lambda *args, **kwargs: ReadyResponse())
+    monkeypatch.setattr(remote_access.tunnel_quality, "local_get", lambda *args, **kwargs: ReadyResponse())
 
     def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         pid_path.write_text(str(candidate_pid), encoding="utf-8")
@@ -2044,7 +2044,7 @@ def test_ra_tq_009_restart_promotes_ready_candidate(monkeypatch, tmp_path) -> No
     class ReadyResponse:
         ok = True
 
-    monkeypatch.setattr(remote_access.requests, "get", lambda *args, **kwargs: ReadyResponse())
+    monkeypatch.setattr(remote_access.tunnel_quality, "local_get", lambda *args, **kwargs: ReadyResponse())
     monkeypatch.setattr(remote_access, "_set_recovery_state", lambda **changes: changes)
 
     remote_access._reconcile_orphan_candidate()

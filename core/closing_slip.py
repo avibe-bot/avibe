@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 KEYS = ("doing", "did", "next")
 #: ``author_name`` of the line that comes back. Its row stands in the memory of the Session, not in a chat.
 NET = "closing_net"
+#: Of the line for an answer that its provider broke off (``broken_off``). The work was not done by then, so it is not ``NET``.
+BROKEN_OFF = "broken_off"
 #: Something in brackets that may be JSON. It is a slip if it is an object that opens with one of the keys, or a line that is
 #: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
 _OPENS = re.compile(r'\{(?=\s*["\[{}])|\[(?=\s*(?:["\[\]{}\d-]|true\b|false\b|null\b))')
@@ -271,10 +273,10 @@ def for_people(engine: Engine, session_id: str, said: str, *, final: bool, silen
 def _writes_slips(conn: Connection, session_id: str) -> bool:
     """Whether this Session is asked for slips, or has one in its memory, its own or from before it was forked."""
     from storage.agent_transcript import _ancestry
-    from storage.turn_speech import slip_enabled
+    from storage.turn_speech import slip_enabled, speaks
 
     # Before 3.2.15rc47 the mark stood on the text. ``+``: by the Turn, not through all the Session ever wrote.
-    return slip_enabled(conn) or any(conn.execute(sql(
+    return slip_enabled(conn) and speaks(conn, session_id) or any(conn.execute(sql(
         f"SELECT 1 FROM session_turns t WHERE t.session_id = :sid AND json_type(t.terminal_evidence_json, '$.{TAKEN}') IS NOT NULL AND (:until IS NULL OR "
         f" (SELECT max(m.context_seq) FROM messages m WHERE +m.session_id = :sid AND {MESSAGE_TURN_ID_SQL.replace('metadata_json', 'm.metadata_json')} = t.id) <= :until) UNION ALL "
         f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL "
@@ -463,8 +465,6 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
 
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
-    from storage import messages_service
-
     gone, heard = lost(conn, turn_id, length) if length is not None else (False, None)
     if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
         return None
@@ -475,10 +475,33 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
             conn.execute(sql("UPDATE messages SET content_text = :line WHERE id = :id AND context_seq IS NULL"),
                          {"line": line, "id": left[0]})
         return left[0], line
+    return _keep_line(conn, session_id, turn_id, NET, line)
+
+
+def _keep_line(conn: Connection, session_id: str, turn_id: str, name: str, line: str) -> tuple[str, str]:
+    from storage import messages_service
+
     row = messages_service.append(
-        conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
+        conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=name, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
     return row["id"], line
+
+
+def broken_off(conn: Connection, session_id: str, turn_id: str, *, shows_texts: bool = False) -> tuple[str, str] | None:
+    """The line for an answer the provider of the model broke off for safety, kept as ``bring_back`` keeps its own. Once in a Turn,
+    whatever became of it, also across a restart. None where a person wrote: he is told, and decides. None too where the Turn has
+    said something, with ``shows_texts`` also in a text: then it is not true that nobody has seen anything."""
+    from core.speaking_texts import BROKEN_OFF_LINE
+    from core.speech import spoken
+    from storage.message_revisions import a_person_wrote
+
+    asked = conn.execute(sql(f"SELECT 1 FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :name LIMIT 1"),
+                         {"turn": turn_id, "name": BROKEN_OFF}).first()
+    text = shows_texts and conn.execute(sql(f"SELECT 1 FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author = 'agent' AND trim(content_text) <> '' LIMIT 1"),
+                                        {"turn": turn_id}).first()
+    if asked or text or spoken(conn, turn_id) or a_person_wrote(conn, turn_id) or _open_question(conn, turn_id)[0]:
+        return None
+    return _keep_line(conn, session_id, turn_id, BROKEN_OFF, BROKEN_OFF_LINE)
 
 
 def waits_of(conn: Connection, session_id: str, turn_id: str, said: str) -> tuple[dict[str, Any], bool]:
@@ -756,6 +779,8 @@ def end_of_turn(engine: Engine, session_id: str, turn_id: str, said: str, *, aut
             if not (facts or broken or as_ever and not heard_the_news(conn, session_id)):
                 return ended
             goes_on = goes_on or _began_with_the_line(conn, turn_id)
+            if as_ever and not goes_on and lost(conn, turn_id, len(ended.words))[0]:
+                return ended  # The line that he saw nothing comes alone. With the news in one input the answer went into the slip (Claude Code, 2026-12-31).
         with engine.begin() as conn:
             reserve_write_lock(conn)
             if _running(conn, turn_id).get("slip") is not True:
@@ -811,8 +836,6 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     from storage import message_deliveries as store, turn_speech
     from storage.message_revisions import work_of
 
-    if turn_speech.chat_app(conn, session_id):  # Its key is off for everybody (``turn_speech``). To be here before that goes on.
-        return None
     now = _facts(conn, turn_id)
     if now.get("speaks_by_send") is not True:
         return None
@@ -950,8 +973,6 @@ def undrawn(conn: Connection, session_id: str, turn_id: str, said: str, drawn: D
     from storage import turn_speech
     from storage.message_revisions import work_of
 
-    if turn_speech.chat_app(conn, session_id):  # As in ``unsaid``.
-        return None
     if origin := _began_behind(conn, session_id, turn_id):
         asked, heard = _asked(conn, origin)
         about = [turn_id, origin["id"], *([asked["id"]] if asked else [])]
@@ -978,7 +999,7 @@ def undrawn(conn: Connection, session_id: str, turn_id: str, said: str, drawn: D
     return Unsaid(drawn.below(said) if waits else drawn.alone, *_among_fewest(conn, session_id, turns, heard, told), place=None)
 
 
-def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: Drawn | None = None) -> Mapping[str, Any] | None:
+def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: Drawn | None = None, *, came_from: str | None = None) -> Mapping[str, Any] | None:
     """He is shown what nobody has said to him, as an ordinary message where he asked, and once. Its row."""
     from core import speech
     from core.workbench_media import prepare_reply_media
@@ -997,7 +1018,7 @@ def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: D
         reserve_write_lock(conn)
         if look(conn) != found:
             return None
-        row = speech.bring_out(conn, session_id, turn_id, found, prepared=prepared)
+        row = speech.bring_out(conn, session_id, turn_id, found, prepared=prepared, came_from=came_from)
     logger.warning("The last words of Turn=%s were shown: the model did not send them", turn_id)
     return row
 

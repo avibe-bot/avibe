@@ -856,6 +856,7 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
             assert store.admitted_authority(carry["snapshot_json"]) == sender
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):
     gate, other, engine, _, starts = managers
     first, _ = asyncio.run(_activate(gate))

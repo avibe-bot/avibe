@@ -698,6 +698,16 @@ scenarios:
     reason: The page's own requests at the computer and those of a signed-in device at its address, through the real admission, claim, journal, publication and registry, on a home that knows its address. Another Avibe is declined and changes nothing. Only avibe.bot and avault are peers; the sign-in itself is made at avibe.bot and tested there.
     supporting_tests:
       - tests/test_remote_sign_in_again.py
+  - id: AUTH-SETUP-968
+    name: A page on the computer binds it into an organisation, and only the browser that began it brings the key
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_page_on_the_computer_binds_it_into_an_organisation
+    reason: The page's own requests, the browser's return and a sign-in from afar, through the real admission, claim, journal, publication and session check. Only avibe.bot is a peer; the choice itself is made there and tested there.
+    supporting_tests:
+      - tests/test_page_claim.py
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered
@@ -2081,4 +2091,21 @@ scenarios:
       reads its byte count. The pending start survives a closed terminal and
       honors an explicit Stop. Without a UI owner the CLI shows the binding
       while waiting and reports a download failure separately from the published pairing.
+  - id: AUTH-SETUP-967
+    name: First-run API key saved while engine download is blocked stays standby offline, seeds Vibey on discovery, and admits entry before engine recovery
+    status: covered
+    kind: recovery
+    layer: scenario
+    surface: web
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_hub_api_key_onboarding_while_engine_download_is_blocked
+    notes: >-
+      Real ModelHubService, on-disk config store, and loopback HTTP discovery via
+      probe_models while the engine download is blocked. Proves offline transport
+      failure preserves standby/unverified without burning vibey_supply_pending,
+      later discovery seeds Vibey once and yields a runnable supply while the engine
+      is still pending install, engine recovery keeps the seeded route intact, and a
+      real 401 refusal still marks an unverified key error. Complementary UI unit
+      coverage lives in ProvidersScreen.test.tsx, AddSourceDialog.test.tsx, and
+      entryGate.test.ts.
 next_priority: []

@@ -36,7 +36,7 @@ from core.watch_protocol import (
     WATCH_ID_ENV,
 )
 from core import device_channel_release, watch_worker
-from core.folder_health import read_folder
+from core.folder_health import FolderTimeout, read_folder
 from core.caller_context import background_command_env
 from core.command_runner import SupervisedCommandStartupError, run_supervised_command
 from core.process_isolation import (
@@ -141,6 +141,8 @@ WATCH_CIRCUIT_OUTPUT_LIMIT = 2000
 FOLLOW_UP_SLOT_READY = "ready"
 FOLLOW_UP_SLOT_STOPPED = "stopped"
 FOLLOW_UP_SLOT_LIFETIME_EXPIRED = "lifetime_expired"
+#: Each look costs a row write, so not every second.
+FOLDER_SILENT_RETRY_SECONDS = 5
 WATCH_RECONCILE_INTERVAL_SECONDS = 2.0
 #: Consecutive reconcile store errors that pause reconciliation. A paused lane
 #: stops its fast retries and probes the store once per regular scan instead,
@@ -2922,7 +2924,13 @@ class ManagedWatchService:
             cwd_error = None
             try:
                 if watch.cwd:
-                    cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
+                    try:
+                        cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
+                    except FolderTimeout:
+                        # It does not answer: nothing was started, and nothing is known about it.
+                        await self._sleep_before_retry(
+                            watch, lifetime_started=lifetime_started, delay_override=FOLDER_SILENT_RETRY_SECONDS)
+                        continue
                 if cwd_error:
                     raise FileNotFoundError(cwd_error)
                 if skip_start_write:
@@ -2948,7 +2956,12 @@ class ManagedWatchService:
                         return
                     continue
                 if watch.cwd:
-                    cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
+                    try:
+                        cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
+                    except FolderTimeout:
+                        await self._sleep_before_retry(
+                            watch, lifetime_started=lifetime_started, delay_override=FOLDER_SILENT_RETRY_SECONDS)
+                        continue
                 if cwd_error:
                     await self._stop_watch_for_missing_cwd_async(watch, error_text=cwd_error)
                     return

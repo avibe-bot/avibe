@@ -109,6 +109,7 @@ def _make_manager(ctrl: Controller, *, backend: str = "vibey") -> SessionTurnMan
     return manager
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_async_turn_completion_and_successor_activation_record_zero_loop_writes(
     isolated_terminal_census,
     monkeypatch,
@@ -312,6 +313,7 @@ def test_async_terminal_entrypoints_record_zero_loop_writes(
     assert not manager._pending_terminals
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_concurrent_competing_terminal_writers_serialize_cleanly_without_races(
     isolated_terminal_census,
     monkeypatch,
@@ -775,6 +777,7 @@ def test_deliver_send_now_recovery_and_reset_join_inflight_offloop_terminalize(
     assert new_row is not None and new_row["state"] == "starting"
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_delivered_terminal_arriving_mid_read_is_adopted_before_write(
     isolated_terminal_census,
     monkeypatch,
@@ -1218,6 +1221,7 @@ def test_direct_settlement_without_result_retires_one_shot_job_on_loop_under_can
         assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_agent_initiated_holder_terminalizes_offloop_with_zero_loop_writes(
     isolated_terminal_census,
 ) -> None:

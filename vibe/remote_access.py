@@ -1489,6 +1489,46 @@ def status(
     return result
 
 
+def connector_connects(*, within: float = 20.0) -> bool:
+    """Whether Cloudflare has registered a connection of a running connector, waiting for one ``within`` seconds.
+
+    Only then does the address open. That the process runs says nothing of it: it goes on dialing for as long as it
+    lives, also for a tunnel that Cloudflare does not know."""
+    deadline = time.monotonic() + within
+    while True:
+        # While one takes over from another, any of them carries the address. No process is no answer yet: `start`
+        # puts a second connector in the place of one that did not connect.
+        for connector in filter(None, map(_state_connector, ("active", "candidate", "draining"))):
+            metrics_url = connector.get("metrics_url")
+            if not isinstance(metrics_url, str) or not _is_cloudflared_pid(connector.get("pid")):
+                continue
+            try:
+                if (tunnel_quality.scrape_metrics(metrics_url).registered_connections or 0) > 0:
+                    return True
+            except Exception:
+                logger.debug("The connector does not say yet how it is connected", exc_info=True)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+def avibe_state(*, within: float = 0.0) -> str:
+    """How this computer's own Avibe is: ``running``, ``not_answering`` or ``not_running``.
+
+    Behind a connected tunnel only the first opens. One that starts is waited for ``within`` seconds. The process
+    record decides whether it runs, for another program may answer on its port."""
+    from vibe import runtime
+
+    deadline = time.monotonic() + within
+    while not runtime.recorded_ui_is_gone():
+        if _local_ui_healthy(None):
+            return "running"
+        if time.monotonic() >= deadline:
+            return "not_answering"
+        time.sleep(0.5)
+    return "not_running"
+
+
 def _discard_exited_connector_records(pid: int) -> None:
     """Remove an exited connector's records unless a lifecycle change owns them.
 
@@ -1986,9 +2026,9 @@ def live_direct_status(config: V2Config, *, wait_for_setting: bool = False) -> d
             time.sleep(0.05)
 
 
-def _local_ui_healthy(config: V2Config) -> bool:
+def _local_ui_healthy(config: V2Config | None) -> bool:
     try:
-        response = requests.get(f"{origin_service_for_pairing(config)}/health", timeout=1.0)
+        response = tunnel_quality.local_get(f"{origin_service_for_pairing(config)}/health", timeout=1.0)
         return response.ok
     except Exception:
         return False
@@ -5103,7 +5143,7 @@ def _reconcile_orphan_candidate() -> bool:
                 return True
             metrics_url = candidate.get("metrics_url")
             try:
-                ready = isinstance(metrics_url, str) and requests.get(
+                ready = isinstance(metrics_url, str) and tunnel_quality.local_get(
                     f"{metrics_url.rstrip('/')}/ready",
                     timeout=0.5,
                 ).ok
