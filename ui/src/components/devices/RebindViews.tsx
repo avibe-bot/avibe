@@ -82,9 +82,10 @@ export function RebindRow({ state, canReset, needsBrowser, open, damagedSignIn, 
           {state.rejected && <Line tone="warning">{t(state.tunnelRunning ? 'devices.rebind.rejectedTunnelRunning' : 'devices.rebind.rejected')}</Line>}
           {state.replayRefused && <Line tone="warning">{t('devices.rebind.replayRefused')}</Line>}
           {state.refusal && <Line tone="warning">{rebindRefusalText(t, state.refusal)}</Line>}
+          {state.organization && <Line>{t('devices.rebind.organization')}</Line>}
         </>
       );
-      control = needsBrowser ? inBrowser : bindAgain(state.busy);
+      control = state.organization ? null : needsBrowser ? inBrowser : bindAgain(state.busy);
       break;
     case 'recovering':
       lines = <Line>{t('devices.claim.problem.recovering')}</Line>;

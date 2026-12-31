@@ -781,7 +781,7 @@ Bind this computer to an avibe.bot account and turn on remote access.
 vibe remote login
 ```
 
-`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel.
+`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel. `vibe remote login` on a bound computer then asks whether to sign in again: `y` gives it new keys for the same Avibe, and phones and browsers sign in once more; Enter changes nothing.
 
 The remote Workbench uses the same Instance role and Project/Agent/Show Page ACLs
 as the local UI. Viewers can read permitted resources, Editors can use runtime

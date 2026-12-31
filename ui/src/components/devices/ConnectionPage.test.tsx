@@ -30,10 +30,10 @@ function Where() {
   return <div data-testid="where">{location.pathname}</div>;
 }
 
-function mount(path = '/settings/remote-access/connection', remote = false, letters?: boolean) {
+function mount(path = '/settings/remote-access/connection', remote = false, letters?: boolean, instanceKind: 'personal' | 'organization' = 'personal') {
   const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
   return render(
-    <InstanceAuthorizationContext.Provider value={{ remote, instanceKind: 'personal', instanceRole: 'owner', capabilities, letters }}>
+    <InstanceAuthorizationContext.Provider value={{ remote, instanceKind, instanceRole: 'owner', capabilities, letters }}>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/settings/remote-access/connection" element={<><ConnectionPage /><Where /></>} />
@@ -1009,6 +1009,13 @@ describe('ConnectionPage · binding again', () => {
     expect(follow).not.toHaveBeenCalled();
     expect(readClaimMarker()).toBeNull();
     expect((screen.getByRole('button', { name: '重新绑定' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('names the way in the terminal for an organization, whose Avibe avibe.bot does not bind again from this page', async () => {
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready' });
+    mount(undefined, false, undefined, 'organization');
+    expect(await screen.findByText(said('这个 Avibe 属于一个组织：要重新绑定，请在这台电脑的终端运行 vibe remote login，登录后还是同一个 Avibe。'))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '重新绑定' })).toBeNull();
   });
 
   it('offers nothing after an unexplained refusal, and continues an unfinished attempt instead of starting one', async () => {

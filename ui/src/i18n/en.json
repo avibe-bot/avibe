@@ -10624,6 +10624,7 @@
       "title": "Bind remote access again",
       "hint": "For when you suspect someone changed this computer's remote access: the old device key stops working.",
       "action": "Bind again",
+      "organization": "This Avibe belongs to an organization. To bind it again, run vibe remote login in a terminal on this computer and sign in: it stays the same Avibe.",
       "fromComputer": "Binding remote access again is done on the computer that runs Avibe: open Avibe there and go to Devices, Connection.",
       "rejected": "avibe.bot has refused this computer's binding at least twice in a row. This Avibe may have been deleted on avibe.bot, or bound again from another computer. This computer cannot tell why.",
       "rejectedTunnelRunning": "avibe.bot has refused this computer's binding at least twice in a row. This Avibe may have been deleted on avibe.bot, or bound again from another computer. This computer cannot tell why. The tunnel is still running. That does not mean the binding is accepted.",
