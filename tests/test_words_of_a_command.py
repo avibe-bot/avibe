@@ -1,0 +1,63 @@
+"""What is read out of a command that never ran, for the user who would otherwise be told nothing (``core.words_of_a_command``)."""
+import time
+
+import pytest
+
+from core.words_of_a_command import said_in
+
+
+def _heredoc(words, to='main/1'):
+    return f"vibe send {to} <<'M'\n{words}\nM"
+
+
+HI = "'Hi' | vibe send main/1"
+
+
+@pytest.mark.parametrize('command, said', [
+    (_heredoc('Hi'), 'Hi'), ("@'\n你好\n二\n'@ | vibe send main/1", '你好\n二'), ("vibe send main/1 @'\nHi\n'@", 'Hi'), (HI, 'Hi'), ("'It''s 6.' | vibe send main/1", "It's 6."),
+    ("echo 'Hi' | vibe send main/1", 'Hi'), ('"D 盘还剩 40 GB。" | vibe send main/1', 'D 盘还剩 40 GB。'), ("'One.\nTwo.' | vibe send main/1", 'One.\nTwo.'), (HI + ' 2>&1', 'Hi'),
+    # Nothing in front of them that they could be about.
+    ("cd C:/shop; " + HI, 'Hi'), ("cd '/a b' && " + _heredoc('Hi'), 'Hi'), ("# say it\r\n\r\n  " + HI, 'Hi'), ("$x = 6\n" + HI, 'Hi'), ("export A='b c'\n" + _heredoc('Hi'), 'Hi'),
+    ("$OutputEncoding = [Text.UTF8Encoding]::new(); @'\nHi\n'@ | vibe send main/1", 'Hi'),
+    ("[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" + HI, 'Hi'),
+    # What stands behind them they were not about.
+    (_heredoc('I begin.') + '\nnpm run deploy', 'I begin.'),
+])
+def test_words_that_stand_alone_are_read_as_they_stand(command, said):
+    assert said_in(command) == [('main/1', said)]
+
+
+@pytest.mark.parametrize('command', [
+    # Behind work that never ran: "Deployed, it is live." was shown, and nothing had been deployed.
+    'npm run deploy && ' + _heredoc('Deployed.'), 'npm run deploy; ' + HI, _heredoc('I begin.') + '\nnpm run deploy && ' + _heredoc('Deployed.'), '$x = make; ' + HI, 'x=$(make); ' + _heredoc('Built.'),
+    '$x = (make); ' + HI, 'X=1 make\n' + _heredoc('Built.'), 'cd $(make) && ' + _heredoc('Built.'), "true || " + HI,
+    "if (Test-Path x) { 'It worked.' | vibe send main/1 } else { 'It failed.' | vibe send main/1 }",
+    # Two texts are not one.
+    "$private = @'\nFor me alone.\n'@\n@'\nHi\n'@ | vibe send main/1", "@'\nFor me alone.\n'@\n@'\nHi\n'@ | vibe send main/1",
+    # An example, or a brief for somebody else.
+    "cat > notes.md <<'EOF'\n" + _heredoc('your words') + '\nEOF', "vibe watch add -- " + _heredoc('Hi'),
+    # A shell would have put something else there, or it is a piece of something longer.
+    'vibe send main/1 <<M\nHi $x\nM', '"It is $x." | vibe send main/1', '"One`nTwo" | vibe send main/1', '"C:\\shop" | vibe send main/1', "$x + 'b' | vibe send main/1",
+    "$x -replace 'a','b' | vibe send main/1", "'One.',\n'Two.' | vibe send main/1", "('a' + 'b') | vibe send main/1", "'a'.ToUpper() | vibe send main/1", "'a' | Out-String | vibe send main/1",
+    "& 'C:/shop/report.exe' | vibe send main/1", "cd C:/shop; & 'C:/x y/report.exe' | vibe send main/1", "Get-Content 'a.txt' | vibe send main/1",
+    "vibe send main/1 'Hi'", 'vibe send --react 👍 main/1', 'vibe send main/1 --text-file a.md',
+])
+def test_of_a_command_that_is_not_read_as_a_whole_nothing_is(command):
+    assert said_in(command) is None
+
+
+def test_whom_the_words_were_for():
+    assert said_in('npm run deploy') == []
+    assert said_in(_heredoc('A') + '\n' + _heredoc('B', 'product')) == [('main/1', 'A'), ('product', 'B')]
+    for to in ('--file a.png main/1', "--todo 'a or b' main/1", "main/1 --todo 'a or b' --urgent", '--file=a.png main/1', '--subject x --from me main/1'):
+        assert said_in(_heredoc('Hi', to)) == [('main/1', 'Hi')]
+    # A change, or something for later: nothing new for him now.
+    for to in ('--edit main/3', 'main/3 --edit', '--done main/3', '--when next main', '--when=later main', "main 'x"):
+        assert said_in(_heredoc('Hi', to)) == [(None, 'Hi')]
+
+
+def test_a_long_command_costs_nothing():
+    began = time.monotonic()
+    for long in ("'" * 60000, "'a\n" * 20000, '\n' * 60000 + 'x', 'vibe send ' + 'a ' * 30000, "'x' " * 20000 + '| n', "@'\n" * 20000, "@'\n" + 'a\n' * 30000, 'x=1;' * 20000, '# a\n' * 20000 + 'vibe send', '$a = ' * 20000):
+        said_in(long)
+    assert time.monotonic() - began < 2

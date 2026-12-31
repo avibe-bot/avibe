@@ -53,6 +53,7 @@ from core.agent_core.tools.jobs import (
 from core.agent_core.tools import folder_words
 from core.agent_core.tools.paths import folder_error, os_reason
 from core.folder_health import FolderTimeout, command_silence, read_folder
+from core.words_of_a_command import said_in
 from core.agent_core.tools.output import FINISH_BYTES, JobOutput
 from core.agent_core.tools.shell import BLOCKED, Shell, default_shell
 
@@ -64,8 +65,10 @@ _PROGRESS_INTERVAL_S = 0.1  # Pi's BASH_UPDATE_THROTTLE_MS
 _WATCH_GRACE_S = 0.5
 #: In the record of a command that never began: what it was to say has reached nobody (``core.closing_slip``).
 NEVER_RAN = {"never_ran": True}
-#: ... and what its writer reads of that. The words are shown once his Turn is over.
+#: ... and what its writer reads of that. The words are shown once his Turn is over, where they can be read (``core.words_of_a_command``).
 NEVER_SAID = "If it was to answer the user, end your Turn: they are shown what your last `vibe send` was to say."
+SAY_IT_ALONE = ("If any of it was to answer the user, send those words again, alone in one command, in single quotes or a quoted here-document: "
+                "then they are shown, even if that does not start either.")
 _PERSON_GRACE_S = 5.0
 _MOVED_ASIDE = (
     'Someone wrote to you, so this command was moved aside. It is still running, now as Watch {watch_id}; '
@@ -149,7 +152,7 @@ async def stopped_result(output: JobOutput, status_line: str) -> ToolResult:
     await output.finish_off_loop()
     text, truncation = output.render("")
     details = output.details(truncation)
-    if status_line == WRAPPER_ERROR_LINE and not output.has_output:  # The shell itself could not be started.
+    if status_line == WRAPPER_ERROR_LINE and output.never_began:
         details = {**details, **NEVER_RAN}
     return error_result(_append_status(text, status_line), details=details)
 
@@ -353,10 +356,13 @@ class BashTool:
 
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         result = await self._execute(arguments, ctx)
-        if result.details.get("never_ran") and ctx.env.get("AVIBE_SPEECH_CALL") and "vibe send " in str(arguments.get("command")):
-            # GPT-6.3 wrote the same greeting 28 times and never ended (2026-12-31).
-            return replace(result, content=(*result.content, TextBlock(NEVER_SAID)))
-        return result
+        token, command = ctx.env.get("AVIBE_SPEECH_CALL") or "", str(arguments.get("command"))
+        # Where the token is for rooms alone, the user reads the final message (``core.speech_route.ROOMS_ONLY``).
+        if not result.details.get("never_ran") or not token or token.startswith("rooms:") or "vibe send" not in command:
+            return result
+        # GPT-6.3 wrote the same greeting 28 times and never ended (2026-12-31).
+        said = said_in(command)
+        return replace(result, content=(*result.content, TextBlock(NEVER_SAID if said and said[-1][0] else SAY_IT_ALONE)))
 
     async def _execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         try:
@@ -408,7 +414,8 @@ class BashTool:
             # The wrapper cannot run the command without a go decision from start().
             return replace(folder_error(exc, folder_words.NOT_STARTED), details=NEVER_RAN)
         except JobStartError as exc:
-            return error_result(str(exc), details=NEVER_RAN)
+            # Where this call has a job already, that one may have run.
+            return error_result(str(exc), details=None if isinstance(exc.__cause__, FileExistsError) else NEVER_RAN)
         except OSError as exc:
             logger.warning("Could not start a bash job", exc_info=True)
             return error_result(f"Could not start the command: {os_reason(exc)}.", details=NEVER_RAN)

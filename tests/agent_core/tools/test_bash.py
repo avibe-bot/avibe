@@ -177,7 +177,7 @@ async def test_only_the_recorded_reason_makes_a_gone_job_a_timeout(tmp_path, mak
     result = await asyncio.wait_for(running, timeout=10)
 
     assert host.stop_reason(job_id) == "wrapper_error"
-    assert result.is_error
+    assert result.is_error and "never_ran" not in result.details  # It ran: only what it wrote could not be kept.
     assert result_text(result).endswith("Command ended because the job wrapper running it failed")
 
 
@@ -215,13 +215,32 @@ async def test_a_command_that_cannot_start_has_a_defined_result(tmp_path, make_c
     assert result.details["never_ran"] is True  # What it was to say to somebody has reached nobody.
 
 
-@pytest.mark.parametrize("command, speaks, told", [("vibe send main/1 <<'M'\nHi\nM", True, True), ("vibe send main/1 <<'M'\nHi\nM", False, False), ("ls", True, False)])
-async def test_who_wanted_to_speak_is_told_what_becomes_of_the_words(tmp_path, make_ctx, command, speaks, told):
+SHOWN = "If it was to answer the user, end your Turn: they are shown what your last `vibe send` was to say."
+ALONE = ("If any of it was to answer the user, send those words again, alone in one command, in single quotes or a quoted here-document: "
+         "then they are shown, even if that does not start either.")
+
+
+@pytest.mark.parametrize("command, token, told", [
+    ("vibe send main/1 <<'M'\nHi\nM", "call", SHOWN), ("vibe send main/1 <<'M'\nHi\nM", None, None), ("ls", "call", None),
+    # Nothing is promised that is not kept: these words are not read, and so not shown.
+    ("make && vibe send main/1 <<'M'\nBuilt.\nM", "call", ALONE), ("vibe send main/1 <<M\nHi $x\nM", "call", ALONE), ("vibe send --edit main/3 <<'M'\nHi\nM", "call", ALONE),
+    # There the user reads the final message.
+    ("vibe send main/1 <<'M'\nHi\nM", "rooms:call", None),
+])
+async def test_who_wanted_to_speak_is_told_what_becomes_of_the_words(tmp_path, make_ctx, command, token, told):
     """Else it tries for ever: GPT-6.3 wrote the same greeting 28 times (2026-12-31)."""
     ctx = make_ctx(cwd=str(tmp_path / "gone"))
-    ctx = replace(ctx, env={**ctx.env, **({"AVIBE_SPEECH_CALL": "call"} if speaks else {})})
+    ctx = replace(ctx, env={**ctx.env, **({"AVIBE_SPEECH_CALL": token} if token else {})})
     result = await BashTool(_host(tmp_path)).execute({"command": command}, ctx)
-    assert [block.text for block in result.content][1:] == (["If it was to answer the user, end your Turn: they are shown what your last `vibe send` was to say."] if told else [])
+    assert [block.text for block in result.content][1:] == ([told] if told else [])
+
+
+async def test_a_call_that_has_a_job_already_may_have_run(tmp_path, make_ctx):
+    """As after a restart. The folder was there before it was asked for a second time."""
+    host = _host(tmp_path)
+    first = await BashTool(host).execute({"command": "echo one"}, make_ctx())
+    again = await BashTool(host).execute({"command": "echo one"}, make_ctx())
+    assert not first.is_error and again.is_error and "already has a job" in result_text(again) and "never_ran" not in again.details
 
 
 async def test_a_powershell_that_policy_holds_back_ran_nothing(tmp_path, make_ctx):
