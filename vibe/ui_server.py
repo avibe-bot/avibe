@@ -11868,7 +11868,10 @@ def _devices_waiting(conn, viewer, owner_email):
 
     owner = _guard_owner(conn, viewer)
     rows = device_guard.waiting(conn, viewer[0], None if owner else viewer[1], int(time.time())) if viewer[0] else []
-    return {'guard': {'on': device_guard.is_on(conn), 'can_change': owner and bool(viewer[0])},
+    on = device_guard.is_on(conn)
+    # In an organisation often nobody who reads this can reach the computer: it is not offered there for now.
+    offered = on or _load_remote_access_config().remote_access.vibe_cloud.instance_kind != 'organization'
+    return {'guard': {'on': on, 'can_change': owner and bool(viewer[0]) and offered},
             'waiting': [_waiting_row(row, viewer, device_guard.owner_of(conn), owner_email) for row in rows]}
 
 
@@ -11917,11 +11920,10 @@ def devices_waiting():
 
 @app.route('/api/devices/guard', methods=['PUT'])
 def devices_guard():
-    from core.handlers.mobile_health import remembered_owner
-    from core.mobile_health_contract import MobileError
     from storage import device_guard
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
+    from vibe.remote_allow import remembered
 
     viewer = _device_viewer()
     body = request.json
@@ -11930,23 +11932,18 @@ def devices_guard():
     if not _his_own_answer(viewer):
         return jsonify({'error': 'owner_required'}), 403
     ensure_sqlite_state()
-    owner, named = viewer[1], None
-    if not viewer[3]:
-        try:
-            named = remembered_owner(_load_remote_access_config())[0]
-            owner = named['owner_subject']
-        except MobileError:
-            owner = None  # Nobody named him here yet.
-    known = None
+    config = _load_remote_access_config()
+    named, known = None if viewer[3] else remembered(config), None
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if not _guard_owner(conn, viewer):
             return jsonify({'error': 'owner_required'}), 403
         actor, now = _caller_device(conn, viewer)[0], int(time.time())
-        if named and not owner:
-            owner = device_guard.account_of(conn, viewer[0], named['owner'], now)
         if body['on']:
-            known = device_guard.turn_on(conn, binding=viewer[0], owner=owner, actor=actor, actor_subject=viewer[1], now=now)
+            if config.remote_access.vibe_cloud.instance_kind == 'organization' and not device_guard.is_on(conn):
+                return jsonify({'error': 'not_for_an_organization'}), 409
+            known = device_guard.turn_on(conn, binding=viewer[0], owner=viewer[1], actor=actor, actor_subject=viewer[1], now=now)
+            device_guard.pin(conn, viewer[0], named, now)
         else:
             device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
     _tell_devices_waiting()
@@ -11958,6 +11955,7 @@ def devices_waiting_answer(key):
     from storage import device_guard
     from storage.db import get_cached_sqlite_engine
     from vibe import remote_access
+    from vibe.remote_allow import remembered
 
     viewer = _device_viewer()
     body = request.json
@@ -11966,8 +11964,10 @@ def devices_waiting_answer(key):
     if not _his_own_answer(viewer):
         return jsonify({'error': 'device_access_forbidden'}), 403
     binding = viewer[0]
+    named = None if viewer[3] else remembered(_load_remote_access_config())
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
+        device_guard.pin(conn, binding, named, int(time.time()))
         row = device_guard.by_key(conn, binding, key)
         # Another account's device is the owner's to answer for; to anybody else it is not there.
         if row is None or not (_guard_owner(conn, viewer) or row['subject'] == viewer[1]):

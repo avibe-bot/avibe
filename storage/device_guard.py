@@ -7,25 +7,30 @@ it: that is asked where every request, stream and socket asks whether a session 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 from typing import Any, Mapping
 
-from sqlalchemy import exists, func, literal, select
+from sqlalchemy import exists, func, literal, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from storage import device_activity, known_devices
 from storage.known_devices import GONE, SEEN, Origin
+from storage.models import remote_device_push_links as push_links
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_known_devices as known
 from storage.models import remote_new_device_mails as mails
 from storage.models import state_meta
+from storage.models import web_push_subscriptions as push
 
 KNOWN, WAITING, REFUSED = "known", "waiting", "refused"
 WAIT_SECONDS = 86400
 YES_SECONDS = 3600  # A yes that nobody used by then is none.
+RING_SECONDS = 600  # Between two notices about one account's devices. Later, never left out; the card and the list have each one at once.
 MAX_WAITING = 10  # Of one account: nobody who was invited fills the owner's list.
 _KEY = "remote_access.new_device_guard.v1"  # There: on. Its value only says who the owner was.
+_RUNG = "remote_access.new_device_rung.v1."  # And an account: when its last notice went out.
 
 
 class TooManyWaiting(Exception):
@@ -50,6 +55,26 @@ def holds(conn, session_id: str) -> bool:
 
     Every request asks this. By the session alone: with the standing beside it SQLite walks all confirmed devices instead."""
     return not is_on(conn) or KNOWN in conn.scalars(select(known.c.standing).where(known.c.session_id == session_id))
+
+
+def reaches():
+    """The same for what goes out by itself, a notice or a card on the lock screen: it needs no session, so it asks here."""
+    link = push_links.alias()
+    return or_(
+        ~exists().where(state_meta.c.key == _KEY), ~push.c.user_key.startswith("remote:"),
+        exists().where(link.c.subscription_id == push.c.id, known.c.binding == link.c.binding, known.c.subject == link.c.subject,
+                       known.c.device_id == link.c.device_id, known.c.standing == KNOWN).correlate(push))
+
+
+def pin(conn, binding: str, named: Mapping[str, Any] | None, now: int) -> None:
+    """At the computer, while the switch is on and nobody is pinned: who this Avibe last heard is its owner."""
+    if named and is_on(conn) and owner_of(conn) is None and (owner := named["owner_subject"] or account_of(conn, binding, named["owner"], now)):
+        conn.execute(state_meta.update().where(state_meta.c.key == _KEY).values(value_json=json.dumps({"owner": owner}), updated_at=str(now)))
+
+
+def unpin(conn) -> None:
+    """The pairing ended, and with it who the owner was. The switch stays on."""
+    conn.execute(state_meta.update().where(state_meta.c.key == _KEY).values(value_json="{}"))
 
 
 def turn_on(conn, *, binding: str, owner: str | None, actor: str, actor_subject: str | None, now: int) -> int:
@@ -79,6 +104,7 @@ def turn_off(conn, *, binding: str, actor: str, actor_subject: str | None, now: 
     """Whoever waits is not let in by this: their request ends, and they sign in like anybody else."""
     if not conn.execute(state_meta.delete().where(state_meta.c.key == _KEY)).rowcount:
         return
+    conn.execute(state_meta.delete().where(state_meta.c.key >= _RUNG, state_meta.c.key < _RUNG + "g"))
     waiting = select(known.c.key).where(known.c.binding == binding, known.c.standing == WAITING)
     conn.execute(mails.delete().where(mails.c.device_key.in_(waiting)))
     conn.execute(known.update().where(known.c.binding == binding, known.c.standing == WAITING).values(waits_until=now))
@@ -92,6 +118,16 @@ def admits(conn, *, binding: str, subject: str, browser: str | None, replaces: s
     if browser:
         rows.append(select(known).where(*mine, known.c.browser == browser, known.c.waits_until.is_(None) | (known.c.waits_until > now)))
     return any(row is not None and known_devices.still_known(conn, row, now) for row in (conn.execute(each).mappings().first() for each in rows))
+
+
+def _rung(subject: str) -> str:
+    return _RUNG + hashlib.sha256(subject.encode()).hexdigest()[:32]
+
+
+def rang(conn, subject: str, now: int) -> None:
+    """A notice about a waiting device of this account goes out now: whoever comes again and again rings once in a while only."""
+    conn.execute(insert(state_meta).values(key=_rung(subject), value_json=str(now), updated_at=str(now))
+                 .on_conflict_do_update(index_elements=["key"], set_=dict(value_json=str(now), updated_at=str(now))))
 
 
 def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], origin: Origin,
@@ -114,7 +150,8 @@ def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, devi
         kind=device["kind"], display_name=device["display_name"], standing=WAITING, recorded=1, first_at=now, last_seen=now,
         **origin._asdict(), link_hash=known_devices.link_hash(token), link_until=now + known_devices.LINK_SECONDS, waits_until=now + WAIT_SECONDS))
     if epoch:
-        known_devices.owe(conn, device_key=key, epoch=epoch, kind="asks", token=token, now=now)
+        last = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _rung(subject)))
+        known_devices.owe(conn, device_key=key, epoch=epoch, kind="asks", token=token, now=now, wait=min(RING_SECONDS, max(0, int(last or 0) + RING_SECONDS - now)))
     device_activity.record(conn, kind="asked", binding=binding, subject=subject, device=listed, now=now,
                            name=device["display_name"], origin=origin)
 
@@ -175,9 +212,11 @@ def state_of(row, now: int) -> str:
 
 
 def account_of(conn, binding: str, email: str, now: int) -> str | None:
-    """The account that is signed in here with this address, where it is one."""
-    found = set(conn.scalars(select(sessions.c.subject).where(
-        sessions.c.binding == binding, func.lower(sessions.c.email) == email, sessions.c.cookie_exp > now, sessions.c.expires_at > now)))
+    """The account that is signed in here with this address, or waits, where it is one."""
+    found = {*conn.scalars(select(sessions.c.subject).where(
+        sessions.c.binding == binding, func.lower(sessions.c.email) == email, sessions.c.cookie_exp > now, sessions.c.expires_at > now)),
+        *conn.scalars(select(known.c.subject).where(
+            known.c.binding == binding, known.c.standing == WAITING, known.c.waits_until > now, func.lower(known.c.email) == email))}
     return found.pop() if email and len(found) == 1 else None
 
 

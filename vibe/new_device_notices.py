@@ -63,6 +63,8 @@ def _claim(epoch, now):
                 row["kind"] == "asks" and (device["standing"] != device_guard.WAITING or device["waits_until"] <= now)):
             conn.execute(mails.delete().where(mails.c.id == row["id"]))
             return None
+        if row["kind"] == "asks" and not row["rung"]:
+            device_guard.rang(conn, device["subject"], now)
         # Marked before it rings: cut in between it has not rung, which is better than twice.
         conn.execute(mails.update().where(mails.c.id == row["id"]).values(attempts=row["attempts"] + 1, next_at=now + LEASE, rung=1))
         return row, device

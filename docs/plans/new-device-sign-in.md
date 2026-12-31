@@ -61,13 +61,19 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
 
 - **The rule** (`storage/device_guard.py`). With the switch on, a session counts only while its device is `known`.
   `holds` stands in the one check that requests, streams and sockets share, so it does not matter who wrote the session.
+- **Notices** need no session, so they ask the same (`device_guard.reaches`): message text goes to confirmed devices only. An
+  old subscription that names no device is silent until that device has been here again. Limit: the channel of an
+  iPhone app that was linked before goes on; it carries alarms and reminders with their titles, and health requests, no
+  conversations.
 - **Turning it on** makes every device that is signed in at that moment known, and nobody else. He is shown how many, and
   the list to look through. It pins the owner's account: an owner avibe.bot names later is not believed here.
   Turned on at the computer before anybody could say who the owner is, only the computer itself may turn it or answer for
-  other accounts.
+  other accounts. The pin goes with the pairing: the next owner is named at the computer, when it is turned on or
+  a device is answered there, by whom avibe.bot last named. An organisation's Avibe does not offer the switch for now.
 - **A new device** that signs in correctly gets no session. It is written down as `waiting` for 24 hours, the notice and
   the mail go out, and it shows `/new-device/wait`, which knows its own request by the private cookie and nothing else.
-  At most ten of one account wait at once; the next one reads why it cannot come in.
+  At most ten of one account wait at once; the next one reads why it cannot come in. Notice and mail about one account's
+  devices go out once in ten minutes at most, later and never left out; the card and the list have each at once.
 - **Who answers**: the owner (`vibe_instance_access_source = owner`, the account pinned above) or the person at the
   computer for any device; everybody else for the devices of his own account. Only a confirmed device has a session to
   answer with. An Agent never answers, at this computer neither; nothing that comes through the tunnel is the computer.

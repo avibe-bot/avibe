@@ -11,7 +11,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import device_activity_events, remote_device_sessions, remote_known_devices, remote_new_device_mails, state_meta
 from tests.test_instance_device_registry import ORIGIN, install, listing, login, report, sign_out  # noqa: F401 - install is a fixture
-from tests.test_known_devices import DAY, ask, fresh, kinds, lapse, new_browser, owed, rows, sign_in as whole_sign_in  # noqa: F401
+from tests.test_known_devices import DAY, ask, due_now, fresh, kinds, lapse, new_browser, owed, rows, run_notices, sign_in as whole_sign_in  # noqa: F401
 from tests.test_remote_access_vibe_cloud import _session_claims
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import new_device_notices, remote_access, remote_allow, ui_server
@@ -395,6 +395,106 @@ def test_a_pass_brings_back_nobody_who_was_signed_out(install, monkeypatch, his)
     pass_here = ui_server._device_pass_now(ui_server._device_of_session(sid))
     assert sign_out(his, target + "/sign-out").status_code == 200
     assert sign_in(monkeypatch, install, new_browser(), carry="&carry=" + pass_here).headers["Location"].startswith("/new-device/wait")
+
+
+def takes_notices(browser, name):
+    answer = browser.post("/api/web-push/subscriptions", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={
+        "endpoint": "https://web.push.apple.com/" + name, "keys": {"p256dh": "p", "auth": "a"}, "device_id": name})
+    assert answer.status_code == 200, answer.get_data(as_text=True)
+
+
+def rings(subject="owner"):
+    from storage import web_push_service
+
+    with get_cached_sqlite_engine().connect() as conn:
+        return sorted(row["endpoint"].rsplit("/", 1)[1] for row in web_push_service.list_enabled(conn, user_key="remote:" + subject))
+
+
+def test_notices_reach_only_confirmed_devices(install, monkeypatch):  # noqa: F811
+    """They need no session: who signed in once and is not confirmed would go on reading his messages."""
+    phone, stranger = new_browser(), new_browser()
+    for browser, name in ((phone, "his"), (stranger, "stranger")):
+        sign_in(monkeypatch, install, browser)
+        takes_notices(browser, name)
+    with get_cached_sqlite_engine().begin() as conn:  # Its sign-in ran out before the switch was turned on.
+        conn.execute(remote_device_sessions.update().where(remote_device_sessions.c.session_id == rows(remote_known_devices)[-1]["session_id"])
+                     .values(cookie_exp=1, expires_at=1))
+    assert rings() == ["his", "stranger"]
+    turn(phone)
+    assert rings() == ["his"]
+    lapse(stranger)
+    sign_in(monkeypatch, install, stranger)
+    answer(phone, waiting(phone)[0]["id"], True)
+    sign_in(monkeypatch, install, stranger)
+    takes_notices(stranger, "stranger")
+    assert rings() == ["his", "stranger"]
+    turn(phone, False)
+    assert rings() == ["his", "stranger"]
+
+
+def test_the_owner_goes_with_the_pairing(install, monkeypatch, his):  # noqa: F811
+    """A computer changes hands with the switch on: the new owner is named at the computer, the former one is nobody."""
+    from core.handlers import mobile_health
+    from storage import device_registry
+    from vibe.local_caller import Caller
+
+    monkeypatch.setattr("vibe.local_caller.local_caller", lambda *_a, **_k: Caller("Safari"))
+    device_registry.retire_binding(remote_access.device_binding(install), now=int(time.time()) - 1)
+    cloud = install.remote_access.vibe_cloud
+    cloud.instance_id = "another-pairing"
+    install.save()
+    monkeypatch.setattr(mobile_health, "remembered_owner", lambda _config: ({"owner_subject": None, "owner": "newowner@test.invalid"}, 0))
+    here, new = new_browser(), knock(install, monkeypatch, "newowner")
+    assert stands(new)["invited"] is False
+    assert answer(here, waiting(here, HERE)[0]["id"], True, HERE).get_json() == {"state": "yes"}
+    sign_in(monkeypatch, install, new, "newowner")
+    knock(install, monkeypatch, "member", role="member", source="email")
+    read = new.get("/api/devices/waiting", base_url=ORIGIN).get_json()
+    assert read["guard"] == {"on": True, "can_change": True} and len(read["waiting"]) == 1
+    knock(install, monkeypatch, "owner")
+    assert stands(knock(install, monkeypatch, "owner"))["invited"] is True, "the former owner is somebody else now"
+
+
+def test_an_organization_is_not_offered_the_switch(install, monkeypatch):  # noqa: F811
+    phone = new_browser()
+    sign_in(monkeypatch, install, phone)
+    install.remote_access.vibe_cloud.instance_kind = "organization"
+    install.save()
+    monkeypatch.setattr(ui_server, "_device_viewer", lambda real=ui_server._device_viewer: real())
+    with get_cached_sqlite_engine().begin() as conn:
+        assert not device_guard.is_on(conn)
+    here = new_browser()
+    from vibe.local_caller import Caller
+    monkeypatch.setattr("vibe.local_caller.local_caller", lambda *_a, **_k: Caller("Safari"))
+    assert put_guard(here, True, HERE).status_code == 409
+    assert here.get("/api/devices/waiting", base_url=HERE).get_json()["guard"] == {"on": False, "can_change": False}
+
+
+def test_who_holds_the_account_cannot_keep_the_phone_ringing(install, monkeypatch, his):  # noqa: F811
+    stranger = knock(install, monkeypatch)
+    for _ in range(3):
+        assert stranger.post("/auth/new-device/leave", base_url=ORIGIN, headers=csrf_headers(stranger, ORIGIN), json={}).status_code == 200
+        lapse(stranger)
+        sign_in(monkeypatch, install, stranger)
+        assert len(waiting(his)) == 1, "the card and the list have it at once"
+    # None has rung yet, so the one that waits now rings at once: nobody comes unannounced by leaving in between.
+    due = lambda: [mail["next_at"] - mail["created_at"] for mail in rows(remote_new_device_mails) if mail["kind"] == "asks"]  # noqa: E731
+    assert due() == [0]
+    _, rung = run_notices(monkeypatch, *[(204, None)] * 9)
+    due_now()
+    while rows(remote_new_device_mails):
+        new_device_notices.run_once(lambda: install)
+    told = len(rung)
+    stranger.post("/auth/new-device/leave", base_url=ORIGIN, headers=csrf_headers(stranger, ORIGIN), json={})
+    lapse(stranger)
+    sign_in(monkeypatch, install, stranger)
+    wait, = due()
+    assert 590 <= wait <= 600 and len(waiting(his)) == 1
+    new_device_notices.run_once(lambda: install)
+    assert len(rung) == told
+    due_now()
+    new_device_notices.run_once(lambda: install)
+    assert len(rung) == told + 1, "later, and not left out"
 
 
 @pytest.mark.parametrize("years", [2, -2])

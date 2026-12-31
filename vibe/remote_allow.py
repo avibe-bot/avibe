@@ -31,11 +31,26 @@ TEXT = {
 }
 
 
+def _plain(text: str) -> str:
+    """What comes from outside moves no cursor and writes no line of its own here."""
+    return "".join(char for char in text if char.isprintable())
+
+
 def _facts(row) -> str:
     when = datetime.fromtimestamp(row["first_at"]).strftime("%Y-%m-%d %H:%M")
     origin = " ".join(part for part in (row["country"], row["ip"]) if part)
-    name = "".join(char for char in row["display_name"] or "Unknown device" if char.isprintable())
-    return f"\n  Device:  {name}\n  Account: {row['email']}\n  Time:    {when}" + (f"\n  From:    {origin}" if origin else "")
+    return f"\n  Device:  {_plain(row['display_name'] or 'Unknown device')}\n  Account: {_plain(row['email'])}\n  Time:    {when}" + (f"\n  From:    {origin}" if origin else "")
+
+
+def remembered(config) -> dict | None:
+    """Whom avibe.bot last named as this Avibe's owner. Nothing is asked."""
+    from core.handlers.mobile_health import remembered_owner
+    from core.mobile_health_contract import MobileError
+
+    try:
+        return remembered_owner(config)[0]
+    except MobileError:
+        return None
 
 
 def run() -> int:
@@ -60,7 +75,10 @@ def run() -> int:
         return 1
     ensure_sqlite_state()
     binding, engine = device_binding(config), get_cached_sqlite_engine()
-    with engine.connect() as conn:
+    named = remembered(config)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        device_guard.pin(conn, binding, named, int(time.time()))
         rows = device_guard.waiting(conn, binding, None, int(time.time()))
         on = device_guard.is_on(conn)
         others = {row["key"] for row in rows if device_guard.of_another(conn, row["subject"])}
@@ -70,7 +88,7 @@ def run() -> int:
     for row in rows:
         print(_facts(row))
         try:
-            said = input(TEXT["question_other"].format(email=row["email"]) if row["key"] in others else TEXT["question"]).strip().lower()
+            said = input(TEXT["question_other"].format(email=_plain(row["email"])) if row["key"] in others else TEXT["question"]).strip().lower()
         except (EOFError, KeyboardInterrupt):
             print()
             return 1
