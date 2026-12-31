@@ -49,6 +49,10 @@ timestamp nor a late notification callback proves this. The terminal path does
 not resolve zone files, scan recovery, touch a second store or await I/O. A lost
 signal leaves the durable result awaiting wake. An active conversation must
 finish and acknowledge its matching `conversation/end` before notification.
+A locally recognized farewell ends the active conversation quietly through
+that same handshake, leaving the negotiated link and owner in place for
+standby, eligible results, and the next wake. A missing or mismatched
+acknowledgment still closes the link.
 
 The single production projector partitions the ordered current output revisions
 into covered and skipped (empty `spoken_text`) only. Direct proactive result
