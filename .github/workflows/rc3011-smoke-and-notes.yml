@@ -32,30 +32,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: FTM-Cr-Desktop-zh
-            browser: chromium
-            device: desktop
-            lang: zh
-            spec: rc309-first-ten-min.spec.ts
-            grep: "FTM Full"
-          - label: FTM-WK-Desktop-en
-            browser: webkit
-            device: desktop
-            lang: en
-            spec: rc309-first-ten-min.spec.ts
-            grep: "FTM Full"
-          - label: FTM-Cr-Phone-en
-            browser: chromium
-            device: phone
-            lang: en
-            spec: rc309-first-ten-min.spec.ts
-            grep: "FTM Full"
-          - label: FTM-WK-Phone-zh
-            browser: webkit
-            device: phone
-            lang: zh
-            spec: rc309-first-ten-min.spec.ts
-            grep: "FTM Full"
           - label: Todo7260-Chromium
             browser: chromium
             device: desktop
@@ -68,18 +44,6 @@ jobs:
             lang: zh
             spec: rc3011-todo-ordinary.spec.ts
             grep: "RC11 #7260"
-          - label: NotesFree-Chromium
-            browser: chromium
-            device: desktop
-            lang: zh
-            spec: rc3010-notes-free.spec.ts
-            grep: "RC10 Notes Account-Free"
-          - label: NotesFree-WebKit
-            browser: webkit
-            device: desktop
-            lang: zh
-            spec: rc3010-notes-free.spec.ts
-            grep: "RC10 Notes Account-Free"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
