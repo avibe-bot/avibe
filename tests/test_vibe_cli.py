@@ -5636,6 +5636,26 @@ def test_cmd_remote_pair_missing_key_fails_without_request(monkeypatch, capsys):
     assert "vibe remote login" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("piped", ["vrp_piped", ""])
+def test_cmd_remote_pair_json_takes_the_key_from_a_pipe(tmp_path, piped):
+    """`echo KEY | vibe remote pair --json` in a script: no key in the command line, and stdout holds the answer alone."""
+    script = (
+        "import json, sys\n"
+        "from types import SimpleNamespace\n"
+        "from vibe import cli, remote_access\n"
+        "remote_access.pair_for_cli = lambda key, *_a, **_k: {'ok': True, 'took': key, 'start': {'ok': True}}\n"
+        "sys.exit(cli.cmd_remote_pair(SimpleNamespace(pairing_key=None, backend_url='https://backend.test', device_name='x', json=True)))\n"
+    )
+    done = subprocess.run([sys.executable, "-c", script], input=piped + "\n", capture_output=True, text=True, timeout=60,
+                          cwd=Path(cli.__file__).resolve().parents[1], env={**os.environ, "AVIBE_HOME": str(tmp_path)},
+                          start_new_session=True)  # As under cron or in a container: no terminal to ask.
+    answer = json.loads(done.stdout)
+    if piped:
+        assert (done.returncode, answer["ok"], answer["took"]) == (0, True, piped), done.stderr
+    else:
+        assert (done.returncode, answer["ok"], answer["error"]) == (1, False, "missing_pairing_key"), done.stderr
+
+
 @pytest.mark.parametrize("raw_value", ["nan", "inf", "-inf"])
 def test_restart_parser_rejects_non_finite_delay_seconds(raw_value):
     parser = cli.build_parser()
