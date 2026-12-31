@@ -34,6 +34,10 @@ const FADING: Partial<Record<SetupScreenId, { selector: string; duration: number
   ],
 };
 
+/** A side without a border has the text's colour as its border colour: the flying card would land in a dark frame. */
+const borderOf = (style: CSSStyleDeclaration) => (['Top', 'Right', 'Bottom', 'Left'] as const)
+  .map((side) => (Number.parseFloat(style[`border${side}Width`]) > 0 ? style[`border${side}Color`] : 'transparent')).join(' ');
+
 function capturePiece(element: HTMLElement): Piece {
   const node = element.cloneNode(true) as HTMLElement;
   // A snapshot is presentation only. Duplicate IDs must never enter the live tree.
@@ -54,7 +58,7 @@ export function captureSetupCards(root: HTMLElement, screen: SetupScreenId): Set
       const element = card.querySelector<HTMLElement>(selector);
       return element ? [{ ...capturePiece(element), duration, lift }] : [];
     });
-    return [{ backend: card.dataset.backend ?? null, bounds: card.getBoundingClientRect(), surface: style.backgroundColor, border: style.borderColor,
+    return [{ backend: card.dataset.backend ?? null, bounds: card.getBoundingClientRect(), surface: style.backgroundColor, border: borderOf(style),
       radius: style.borderRadius, shadow: style.boxShadow, icon: capturePiece(icon), name: capturePiece(name), fading }];
   });
   const stage = screen === 'providers' ? root.querySelector<HTMLElement>('.setup-provider-stage') : null;
@@ -158,7 +162,7 @@ export function playSetupHandoff(
       { transform: growing ? scaled : 'scale(1,1)', background: source.surface, borderColor: source.border, borderRadius: source.radius,
         boxShadow: source.shadow === 'none' ? 'none' : 'var(--ob-active-shadow)' },
       { transform: growing ? 'scale(1,1)' : scaled,
-        background: style.backgroundColor, borderColor: style.borderColor, borderRadius: style.borderRadius, boxShadow: 'none' },
+        background: style.backgroundColor, borderColor: borderOf(style), borderRadius: style.borderRadius, boxShadow: 'none' },
     ]);
     for (const [piece, selector] of [[source.icon, hooks(to).icon], [source.name, hooks(to).name]] as const) {
       const child = target.querySelector<HTMLElement>(selector);
