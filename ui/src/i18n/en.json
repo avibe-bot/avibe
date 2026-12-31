@@ -10281,7 +10281,8 @@
       "downloadsFrom": "avibe.bot",
       "iphoneSignInPlain": "Open the App and sign in with your Avibe account.",
       "androidSignInPlain": "Sign in with your Avibe account; it appears in this list.",
-      "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances."
+      "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances.",
+      "storageWaiting": "You can open Avibe and chat right away. Alarms, reminders and Health data work once the device link is ready."
     },
     "ownAvibes": {
       "two": "{{first}} and {{second}}",
