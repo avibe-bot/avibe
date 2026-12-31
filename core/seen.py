@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 from threading import Thread
 from typing import Any
@@ -75,3 +75,35 @@ async def inputs_went_out(engine: Engine, inputs: Sequence[str], at: str) -> Non
             logger.info("Seen: chat=%s message=%s %.1f s after it was sent", row["session_id"], row["id"], _waited(row))
     except Exception:
         logger.warning("Could not say that a message went out to the model", exc_info=True)
+
+
+#: How long to look for the rows of an input whose program was quicker than the record of its receipt.
+_NOT_YET = (0, 0.5, 2, 5)
+_telling: set[asyncio.Task] = set()
+
+
+def taken_into_the_turn(inputs: Sequence[str]) -> None:
+    """A program says that it has taken these into its running Turn: Claude Code echoes them, Codex begins an item with them. The
+    next request to its model holds them. It is noted beside the Turn, which does not wait for it."""
+    if not inputs:
+        return
+    task = asyncio.get_running_loop().create_task(_taken_in(tuple(inputs), datetime.now(timezone.utc).isoformat()))
+    _telling.add(task)
+    task.add_done_callback(_telling.discard)
+
+
+async def _taken_in(inputs: tuple[str, ...], at: str) -> None:
+    from storage.db import get_cached_sqlite_engine
+
+    def stands() -> bool:
+        with engine.connect() as conn:
+            return bool(seen_messages.said(conn, inputs))
+
+    try:
+        engine = get_cached_sqlite_engine()
+        for pause in _NOT_YET:
+            await asyncio.sleep(pause)
+            if await asyncio.to_thread(stands):
+                return await inputs_went_out(engine, inputs, at)
+    except Exception:
+        logger.warning("Could not say that a program took a message in", exc_info=True)

@@ -31,6 +31,7 @@ from core.citations import (
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.run_settlement import SETTLED_BY_STOPPED
 from core.reply_enhancer import add_reply_attachments, strip_silent_blocks
+from core.seen import taken_into_the_turn
 from modules.agents.codex.search_history import (
     SAFE_THREAD_ID_RE,
     HistoryFingerprint,
@@ -345,6 +346,9 @@ class CodexEventHandler:
                     turn_state.pending_assistant = (text, "markdown")
                     turn_state.pending_assistant_phase = phase
                     turn_state.pending_assistant_id = str(item.get("id") or "") or None
+
+        elif item_type == "userMessage":
+            taken_into_the_turn(getattr(self._agent, "_steered_inputs", {}).pop(str(item.get("clientId") or ""), ()))
 
         elif item_type == "commandExecution":
             command = item.get("command", "")

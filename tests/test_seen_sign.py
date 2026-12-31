@@ -210,6 +210,36 @@ async def test_a_backend_that_does_not_tell_when_it_reads(chats, ends, monkeypat
     assert _eyes(engine, topic) == ("second", "over") and topic not in _standing(engine)
 
 
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+@pytest.mark.parametrize("quicker", [False, True])
+async def test_what_joins_a_running_turn_is_read_when_the_program_says_that_it_took_it_in(chats, ends, monkeypatch, backend, quicker):
+    """MESSAGE-DELIVERY-347: Before, its eyes only waited until that Turn was over, though the answer was already on its way.
+    ``quicker``: the program was, than the record that it has accepted the message."""
+    engine, topic = chats  # noqa: F811
+    monkeypatch.setattr(topics, "start", lambda engine, rows, tid: _claim(engine, rows, tid, backend))
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda *_, **__: engine)
+    turn, _ = await _heard(engine, [(topic, "first")])
+    with engine.begin() as conn:
+        second = wait_here(conn, topic, "second")
+    looked = asyncio.Event()
+    monkeypatch.setattr(seen.seen_messages, "said", lambda conn, ids, real=seen.seen_messages.said: (looked.set(), real(conn, ids))[1])
+    if quicker:
+        seen.taken_into_the_turn([second["id"]])
+        await asyncio.wait_for(looked.wait(), 5)
+    await hear(engine, turn, second)
+    if not quicker:
+        _says(engine, topic, "Still about the first")
+        assert _eyes(engine, topic) == ("second", "waits")
+        seen.taken_into_the_turn([second["id"]])
+    await _until(lambda: _eyes(engine, topic) == ("second", "read"))
+    assert topic in _standing(engine)
+    _says(engine, topic, "About the second")
+    assert topic not in _standing(engine)
+    assert end(engine, turn)
+    ends(turn=turn)
+    assert _eyes(engine, topic) == ("second", "over")
+
+
 async def test_a_program_may_have_said_its_first_word_before_it_is_noted_that_it_has_the_message(chats):
     """MESSAGE-DELIVERY-347: Codex answers the start of its Turn late, and Claude Code reads while it is still written to."""
     engine, topic = chats  # noqa: F811
