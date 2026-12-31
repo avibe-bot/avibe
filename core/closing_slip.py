@@ -811,8 +811,6 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     from storage import message_deliveries as store, turn_speech
     from storage.message_revisions import work_of
 
-    if turn_speech.chat_app(conn, session_id):  # Its key is off for everybody (``turn_speech``). To be here before that goes on.
-        return None
     now = _facts(conn, turn_id)
     if now.get("speaks_by_send") is not True:
         return None
@@ -950,8 +948,6 @@ def undrawn(conn: Connection, session_id: str, turn_id: str, said: str, drawn: D
     from storage import turn_speech
     from storage.message_revisions import work_of
 
-    if turn_speech.chat_app(conn, session_id):  # As in ``unsaid``.
-        return None
     if origin := _began_behind(conn, session_id, turn_id):
         asked, heard = _asked(conn, origin)
         about = [turn_id, origin["id"], *([asked["id"]] if asked else [])]
@@ -978,7 +974,7 @@ def undrawn(conn: Connection, session_id: str, turn_id: str, said: str, drawn: D
     return Unsaid(drawn.below(said) if waits else drawn.alone, *_among_fewest(conn, session_id, turns, heard, told), place=None)
 
 
-def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: Drawn | None = None) -> Mapping[str, Any] | None:
+def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: Drawn | None = None, *, came_from: str | None = None) -> Mapping[str, Any] | None:
     """He is shown what nobody has said to him, as an ordinary message where he asked, and once. Its row."""
     from core import speech
     from core.workbench_media import prepare_reply_media
@@ -997,7 +993,7 @@ def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: D
         reserve_write_lock(conn)
         if look(conn) != found:
             return None
-        row = speech.bring_out(conn, session_id, turn_id, found, prepared=prepared)
+        row = speech.bring_out(conn, session_id, turn_id, found, prepared=prepared, came_from=came_from)
     logger.warning("The last words of Turn=%s were shown: the model did not send them", turn_id)
     return row
 

@@ -38,6 +38,8 @@ class OneTry:
     sent: list[str] = field(default_factory=list)
     #: The app has refused a form of it, in its own words.
     refused: str | None = None
+    #: Whether somebody hears what became of it. Else a file's name stays in the words: nobody would know of one that is lost.
+    heard: bool = True
     #: Files of it that did not get there.
     lost_files: list[LostFile] = field(default_factory=list)
     #: Asked before every part: raises where it may not go there any more.

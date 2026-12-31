@@ -25,7 +25,7 @@ _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
 #: keeps its final message.
 OTHER_BACKENDS = NATIVE_CLI_BACKENDS
 _BACKEND = 'experimental.speaks_by_send.backend.'
-#: A Session whose chat is in a chat app says its words there. A key of its own until that has been tried with a real app.
+#: A Session whose chat is in a chat app says its words there. On for everybody since 3.3.0; the key is the way back for one version.
 _CHAT_APPS = 'experimental.speaks_by_send.chat_apps'
 
 
@@ -70,7 +70,7 @@ def set_backend(conn: Connection, backend: str, enabled: bool) -> None:
 
 
 def chat_apps(conn: Connection) -> bool:
-    return bool(enabled_switches(conn, {_CHAT_APPS}))
+    return _on(conn, _CHAT_APPS)
 
 
 def set_chat_apps(conn: Connection, enabled: bool) -> None:
@@ -98,8 +98,12 @@ def set_every_session(conn: Connection, enabled: bool) -> None:
 _ONLY_WHERE_ASKED = os.name == 'nt'
 
 
+def _on(conn: Connection, key: str) -> bool:
+    return bool(enabled_switches(conn, {key}) if _ONLY_WHERE_ASKED else not switched_off(conn, {key}))
+
+
 def every_session(conn: Connection) -> bool:
-    return bool(enabled_switches(conn, {_EVERY_SESSION}) if _ONLY_WHERE_ASKED else not switched_off(conn, {_EVERY_SESSION}))
+    return _on(conn, _EVERY_SESSION)
 
 
 def _a_partners(conn: Connection, session_id: str) -> bool:
