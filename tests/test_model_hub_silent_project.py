@@ -621,3 +621,31 @@ def test_the_waiting_ends_only_for_what_no_later_look_mends(two_projects, monkey
     assert service.migration_blocked_backends == (set() if mended else {"claude"})
     assert caplog.text.count("is tried again") == (1 if mended else 0)
     assert caplog.text.count("cannot be finished") == (0 if mended else 1)
+
+
+def test_a_login_that_cannot_be_confirmed_is_not_tried_for_ever(two_projects, monkeypatch, tmp_path, caplog):
+    """The engine cannot tell a dead login from a line that is down, and each try waits for every running answer."""
+    from core.handlers.model_hub import service_usage_probe
+
+    _write(tmp_path / "native/.claude/.credentials.json", json.dumps({"claudeAiOauth": {"accessToken": "inert", "refreshToken": "inert"}}))
+    service, ids = _unfinished(two_projects, monkeypatch)
+    assert "oauth" in {credential["kind"] for credential in service.migration_journal.load()["credentials"]}
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.05)
+    validate, tries = service.adapter.validate_oauth_credential, []
+
+    async def unknown(ref):
+        tries.append(ref)
+        raise RuntimeError("inconclusive")
+
+    async def scene():
+        _new_process(service)
+        monkeypatch.setattr(service.adapter, "validate_oauth_credential", unknown)
+        service._finish_takeover_later()
+        await asyncio.wait_for(asyncio.shield(service._takeover_task), 10)
+        assert len(tries) == 3 and service.migration_blocked_backends == {"claude"}
+        assert caplog.text.count("cannot be finished") == 1
+        monkeypatch.setattr(service.adapter, "validate_oauth_credential", validate)
+        await service.migration_apply(ids, clean_api_keys=True)  # His own press goes on from there.
+
+    asyncio.run(scene())
+    assert service.migration_journal.load() is None and not service.migration_blocked_backends
