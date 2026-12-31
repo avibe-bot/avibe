@@ -72,6 +72,7 @@ try:
     other = service.call("sessions", {"project_id": (made.get("project") or made)["id"], "agent_name": "vibey", "model": scene.tape.MODEL, "title": "Long"})["id"]
     service.call(f"sessions/{other}/messages", {"text": "CASE-M-LONG", "metadata": {"client_message_id": secrets.token_hex(8)}})
     e.until(lambda: service.call(f"sessions/{other}/turn-state")["foreground"] == "running" and any(x["case"] == "M-LONG" for x in scene.tape.SEEN), "the long answer is being written", 60)
+    scene.tape.SCRIPT["M-LONG"] = [("text", "And this is the rest, from the engine that serves now. THE END.")]  # Whoever asks again.
     time.sleep(10)
     e.served, began = listed(2, [OLD], [e.tombstone(new_tag, old_tag)]), time.monotonic()
     a.api("/api/dependencies/model-hub-engine/check", {})
@@ -99,7 +100,13 @@ try:
     e.until(lambda: a.row().get("active_release") == old_tag, "the page names it", 60)
     e.say("withdrawn", runs="the older engine", seconds=moved, chat_answered_after=first, **a.facts())
     a.shot("way-back.png")
-    e.until(lambda: service.call(f"sessions/{other}/turn-state")["foreground"] == "idle", "the long answer has ended", 900)
+    try:
+        e.until(lambda: service.call(f"sessions/{other}/turn-state")["foreground"] == "idle", "the long answer has ended", 300)
+    except AssertionError as error:
+        bad.append(str(error)[:200])
+    for x in scene.tape.SEEN:
+        if x["case"] == "M-LONG":
+            print(f"    the provider was asked: {x['step']}, to go on: {x['asked_to_go_on']}, {x['t'] - scene.tape.SEEN[0]['t']:.0f} s after the first request", flush=True)
     time.sleep(3)
     rows = [(x.get("type"), x["author"], x.get("text") or "") for x in service.rows(other) if x["author"] != "user"]
     asked = sum(x["case"] == "M-LONG" for x in scene.tape.SEEN)
