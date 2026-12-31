@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 
+from core.agent_core.ai import responses_native
 from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
 from core.agent_core.ai.provider import Done, ProviderError, ThreadObservation
 from core.agent_core.cancel import CancelToken
@@ -74,7 +75,11 @@ async def test_seed_handback_sends_full_request_only_when_no_answer_began(dispos
         assert [a.get("outcome") or a["reason"] for a in attempts] == [disposition, disposition]
     else:
         assert paths == ["/vibey/v1/responses/native"]
-        assert isinstance(result, ProviderError) and not result.retryable and not result.continuable
+        assert isinstance(result, ProviderError)
+        # Without a handback a request that was not sent belongs to somebody else. A lost answer is asked for again.
+        assert (result.retryable, result.continuable) == ((disposition != "not_sent",) * 2)
+        assert result.kind == ("invalid_request" if disposition == "not_sent" else "network")
+        assert (responses_native._parents.pop("session_handback", None) is responses_native._HTTP_NEXT) == result.retryable
 
 
 @pytest.mark.asyncio
@@ -198,6 +203,7 @@ async def test_only_one_still_owned_full_post_may_consume_handback(engine, tmp_p
         elif after_refusal == "settled":
             await settle(engine, hub.controller.model_hub_runtime, turn)
         elif after_refusal == "new-launch":
+            hub.gateway._native.resting.clear()  # A minute later.
             await launch(hub, ctx)
         elif after_refusal == "other-session":
             other = await launch(hub, claim(engine, "ses_other_handback", "turn_other_handback"))

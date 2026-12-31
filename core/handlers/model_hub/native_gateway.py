@@ -6,6 +6,7 @@ import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import json
+import logging
 import secrets
 
 from aiohttp import web
@@ -31,6 +32,11 @@ GRANT_HEADER = "x-avibe-responses-grant"
 HANDBACK_HEADER = "x-avibe-responses-handback"
 FRESH = {"disposition": "not_sent", "require_fresh_grant": True}
 _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+# How long a Source that failed here one, two, three ... times in a row is served over HTTP only. Many relays speak
+# Responses but no WebSocket: without this every request would first try, and a silent one would cost 30 s each time.
+_REST_SECONDS = (60, 600, 3600, 21600)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, repr=False)
@@ -87,6 +93,7 @@ class NativeGateway:
         self.pool = ResponsesSocketPool()
         self.launches: dict[str, _Launch] = {}
         self.pending: set[str] = set()
+        self.resting: dict[str, tuple[int, float]] = {}  # Source identity: failures in a row, and until when.
         self.closed = False
 
     def _live(self, token, turn):
@@ -110,12 +117,10 @@ class NativeGateway:
         service = self.gateway.service
         adapter = service.adapter
         supervisor = getattr(adapter, "supervisor", None)
-        if not getattr(supervisor, "native_responses_opted_in", False):
-            return None  # OFF: no extra authority reads, locks, or request diagnostics.
+        if not getattr(supervisor, "native_responses_enabled", False):
+            return NativeRefusal.NO_GENERATION
         if self.closed:
             return NativeRefusal.GATEWAY_CLOSED
-        if not supervisor.native_responses_enabled:
-            return NativeRefusal.NO_GENERATION
         if not scope.startswith("vibey:"):
             return NativeRefusal.SCOPE
         data = getattr(context, "platform_specific", None) or {}
@@ -123,6 +128,8 @@ class NativeGateway:
         token = launch.gateway_token
         if launch.channel != "hub":
             return NativeRefusal.ROUTE
+        if self.resting.get(launch.source_identity, (0, 0.0))[1] > service.recovery.monotonic():
+            return NativeRefusal.RESTING
         if not token:
             return NativeRefusal.TOKEN
         if self._live(token, turn) is None:
@@ -252,6 +259,26 @@ class NativeGateway:
         if identity_digest(hop.source) != identity:
             return NativeRefusal.IDENTITY
         return hop.source
+
+    def _learn(self, identity, binding, kind, *, parent, sent, failed, frame_bytes=0):
+        """Rest a Source whose connection failed, and forget it with the next answer. An ended parent is no failure."""
+        if kind == "committed":
+            self.resting.pop(identity, None)
+            if parent is not None:
+                logger.info(
+                    "Model Hub sent only what is new: source=%s model=%s bytes=%s",
+                    binding.source, binding.model, frame_bytes,
+                )
+            return
+        if not sent or not (failed or kind == "unknown" or (parent is None and kind in ("not_sent", "not_begun"))):
+            return
+        failures = self.resting.get(identity, (0, 0.0))[0] + 1
+        seconds = _REST_SECONDS[min(failures, len(_REST_SECONDS)) - 1]
+        self.resting[identity] = (failures, self.gateway.service.recovery.monotonic() + seconds)
+        logger.info(
+            "Model Hub sends whole conversations for %s s: source=%s model=%s reason=%s",
+            seconds, binding.source, binding.model, "provider_error" if failed else kind,
+        )
 
     def _revoke(self, grant):
         # A late request must never revoke the successor that now owns the turn.
@@ -558,6 +585,10 @@ class NativeGateway:
                 else:
                     terminal.hand_back()
             kind = disposition["disposition"]
+            self._learn(
+                grant.identity, binding, kind, parent=parent, sent=work is not None and work.attempted, failed=received is not None,
+                frame_bytes=disposition.get("frame_bytes", 0),
+            )
             if kind in ("not_sent", "not_begun"):
                 # No answer has begun. Ordinary HTTP sends the full request, and a refusal is classified,
                 # explained and moved to the next Source there, not a second time here.

@@ -1,24 +1,13 @@
-"""Instance opt-in to a strict first write; neither the switch nor a Source shape proves WS support."""
+"""Which Sources may try the Responses connection that sends only what is new. A shape proves no WS support."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import stat
 from typing import TYPE_CHECKING
-
-from config.paths import get_state_dir
 
 if TYPE_CHECKING:
     from .client import EngineConnection
     from .state import SourceRecord
-
-def instance_opted_in() -> bool:
-    # Same owner-operated instance directory as Claude's disable-message-threads;
-    # positive opt-in here. No file contents, caller flag or persisted Source verdict.
-    try:
-        return stat.S_ISREG((get_state_dir() / "enable-responses-continuation").lstat().st_mode)
-    except (OSError, RuntimeError):
-        return False
 
 
 def eligible_source(source: SourceRecord) -> bool:

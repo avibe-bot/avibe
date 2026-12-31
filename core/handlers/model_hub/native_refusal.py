@@ -33,6 +33,7 @@ class NativeRefusal(Enum):
     IDENTITY = "source_identity_mismatch"
     FIRST_BIND = "first_bind_changed"
     CAPACITY = "launch_capacity"
+    RESTING = "connection_rests"
 
 
 @dataclass(frozen=True, repr=False)
