@@ -439,7 +439,9 @@ def _state(row, now):
         return "not_certain", "expired"
     if row.state in ("waiting", "asks") and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
         return "waiting_for_your_user", row.reason
-    if row.state in ("waiting", "files", "accepted"):
+    if row.state == "accepted":
+        return "on_its_way", None  # It lies at avibe.bot, and the other Avibe has not said that it is there.
+    if row.state in ("waiting", "files"):
         return "waiting", None
     if row.state == "failed" and row.reason == "taken_back":
         return "withdrawn", None
@@ -524,7 +526,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         else:
             notice = row.id in unseen
             state, reason = _state(row, now)
-            if not history and not notice and state != "waiting" and reason != "unconfirmed":
+            if not history and not notice and state not in ("waiting", "on_its_way") and reason != "unconfirmed":
                 end = datetime.fromisoformat(row.ended_at or row.accepted_at or row.queued_at)
                 if row.state == "accepted":
                     end += timedelta(days=14)
