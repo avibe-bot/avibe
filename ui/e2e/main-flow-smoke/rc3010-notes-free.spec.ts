@@ -206,7 +206,9 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
 
     // 首屏2 + 首屏3 + 不同3: 在主伙伴对话点旧消息 -> 引用 + 待办 + 表情 -> 看收件箱「未读」「全部」「待办」
     await page.locator('aside button[aria-label="歪比"], aside button[aria-label*="歪比"]').first().click();
+    await expect.poll(() => new URL(page!.url()).pathname, { timeout: 15_000 }).toBe('/chat/ses_main');
     await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 15_000 });
+    await page.waitForTimeout(500);
     await sendMsg(page, 'FTM_MAIN_HELLO 主伙伴第一句用来测引用待办表情');
     await waitStandin(page, 'FTM_MAIN_HELLO');
     const replyBubble = page.locator('main [data-message-bubble]').filter({ hasText: /FTM_(?:PARTNER_)?REPLY::[^\n]*FTM_MAIN_HELLO/ }).first();

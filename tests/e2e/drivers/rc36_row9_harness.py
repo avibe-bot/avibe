@@ -179,25 +179,29 @@ if _peer_url:
 def _seed_rc3011_todo(inst: Rc35Row6Instance) -> dict[str, Any]:
     """Seed ordinary Vibey chat (no partner) + main partner chat for #7260 待办 a–f."""
     code_str = """
-import json
+import importlib.metadata, json, vibe
+from core.bots import BotService
 from storage.db import get_cached_sqlite_engine
-from storage import projects_service as proj_svc, workbench_sessions_service as sessions, messages_service as svc
-from vibe.authorization import instance_owner_context
+from storage import projects_service, workbench_sessions_service as sessions, messages_service as svc
 
 eng = get_cached_sqlite_engine()
-ctx = instance_owner_context()
+with BotService() as bots:
+    bots.ensure_main_bot()
+
 with eng.begin() as conn:
-    p = proj_svc.create_project(conn, name="待办测试项目", description="RC11 todo test", authorization_context=ctx)
-    pid = p["id"]
+    projs = projects_service.list_projects(conn)
+    proj = projs[0] if projs else None
+    pid = proj["id"] if proj else None
+    ord_scope = proj["scope_id"] if proj else None
     ord_chat = sessions.create_session(
         conn,
-        project_id=pid,
-        title="普通待办测试对话",
+        scope_id=ord_scope,
         agent_backend="vibey",
-        authorization_context=ctx,
+        agent_name="vibey",
+        title="普通待办测试对话",
+        visibility="foreground",
     )
     ord_id = ord_chat["id"]
-    ord_scope = ord_chat["scope_id"]
     svc.append(conn, scope_id=ord_scope, session_id=ord_id, platform="avibe", author="user", message_type="user", text="请总结普通对话的待办要点。")
     m_ord = svc.append(
         conn,
@@ -206,7 +210,7 @@ with eng.begin() as conn:
         platform="avibe",
         author="agent",
         message_type="result",
-        text="这是一条用于测试普通对话待办的回答，其中包含关键选区片段可供划词加入待办。",
+        text="这是一条用于测试普通对话待办的回答，其中包含关键选区片段可供划词加入待办",
     )
     svc.mark_session_read(conn, ord_id)
 
@@ -223,7 +227,6 @@ with eng.begin() as conn:
     )
     svc.mark_session_read(conn, "ses_main")
 
-    import importlib.metadata, vibe
     print(json.dumps({
         "project_id": pid,
         "ordinary_chat_id": ord_id,

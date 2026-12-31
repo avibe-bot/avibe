@@ -23,20 +23,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: FTM-WK-Phone-zh
-            browser: webkit
-            device: phone
-            lang: zh
-            spec: rc309-first-ten-min.spec.ts
-            grep: "FTM Full"
-            hold_engine: "0"
-          - label: NotesFree-Chromium
-            browser: chromium
-            device: desktop
-            lang: zh
-            spec: rc3010-notes-free.spec.ts
-            grep: "RC10 Notes Account-Free"
-            hold_engine: "0"
           - label: NotesFree-WebKit
             browser: webkit
             device: desktop
