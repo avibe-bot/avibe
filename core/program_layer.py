@@ -555,6 +555,23 @@ class ProgramLayers:
             pointer = self._pointer()  # A layer whose key was thrown out can no longer be opened.
             return pointer.get("version") if pointer.get("layer") == name else None
 
+    def unaccepted(self) -> bool:
+        """Whether this process was started on trial and the pointer names another program.
+
+        So it is while its restart job looks at it, and for good once that job
+        was cut off. A pointer that cannot be read now has said nothing.
+        """
+
+        if self.loader is None or self.loader.tried is None:
+            return False
+        try:
+            accepted = json.loads((self.home / "current.json").read_bytes())["layer"]
+        except FileNotFoundError:
+            accepted = SEALED
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        return accepted != (self.active or SEALED)
+
     def stay(self, seconds: float) -> None:
         """Leaving the running layer failed: do not restart again and again for it."""
 

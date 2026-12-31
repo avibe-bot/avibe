@@ -544,9 +544,9 @@ class Changes(list):
         return {"ok": self.ok}
 
 
-def service(channel, *, wanted=True):
+def service(channel, *, wanted=True, under_way=lambda: False):
     changes = Changes()
-    return ProgramLayerService(channel.layers, wanted=lambda: wanted, change=changes), changes
+    return ProgramLayerService(channel.layers, wanted=lambda: wanted, change=changes, under_way=under_way), changes
 
 
 @pytest.fixture
@@ -654,6 +654,41 @@ def test_a_withdrawn_layer_is_left_by_itself_and_once(channel, copies):
     layers.look()
     layers.look()
     assert changes == [(first, "withdrawn")]
+
+
+@pytest.mark.parametrize("on_trial", ["a layer", SEALED])
+def test_a_program_on_trial_whose_restart_job_is_gone_gives_way_to_the_accepted_one(channel, copies, monkeypatch, on_trial):
+    name = install(channel, 7301)
+    if on_trial == SEALED:
+        channel.layers.commit(name, came_from=SEALED, why="update")
+    trial = SEALED if on_trial == SEALED else name
+    channel.running(trial)
+    monkeypatch.setattr(channel.loader, "tried", trial)
+    job = [True]
+    layers, changes = service(channel, wanted=False, under_way=lambda: job[0])
+    layers.look()
+    layers.look()
+    assert changes == []  # Its job still looks at it.
+    job[0] = False
+    layers.look()
+    assert changes == []  # A job that goes back says for a moment that it is over.
+    layers.look()
+    layers.look()
+    assert changes == [(None, "program-layer-cut-off")]
+
+
+def test_a_program_that_was_accepted_or_whose_pointer_cannot_be_read_stays(channel, copies, monkeypatch):
+    name = install(channel, 7301)
+    channel.layers.commit(name, came_from=SEALED, why="update")
+    channel.running(name)
+    monkeypatch.setattr(channel.loader, "tried", name)
+    layers, changes = service(channel)
+    layers.look()
+    layers.look()
+    (channel.home / "current.json").write_bytes(b'{"half')
+    layers.look()
+    layers.look()
+    assert changes == []
 
 
 def test_an_unreachable_channel_keeps_what_runs(channel, copies):

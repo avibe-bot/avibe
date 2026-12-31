@@ -400,6 +400,58 @@ def test_a_persons_word_overtakes_a_layer_and_no_layer_overtakes_it(signer):
 
 
 @needs_312
+def test_a_persons_word_is_written_although_a_layer_wins_the_race_for_the_index(signer, monkeypatch):
+    signer.publish(signer.signed("control", "--action", "resume"))
+    layer, word = signer.signed("sign"), signer.signed("control", "--action", "withdraw", "--name", signer.plan.name)
+    write = signer.bucket.write
+
+    def race(name, body, **about):
+        if name == "index.json":
+            monkeypatch.setattr(signer.bucket, "write", write)
+            signer.publish(layer)  # Between this word's read of the index and its write.
+            raise publisher.LayerError("index.json was not written: it changed since it was read")
+        write(name, body, **about)
+
+    monkeypatch.setattr(signer.bucket, "write", race)
+    signer.publish(word)
+    assert (index_of(signer)["layer"], index_of(signer)["withdrawn"]) == (None, [signer.plan.name])
+
+
+@needs_312
+def test_a_layer_that_loses_the_race_for_the_index_is_not_written_over_the_winner(signer, monkeypatch):
+    signer.publish(signer.signed("control", "--action", "resume"))
+    layer, word = signer.signed("sign"), signer.signed("control", "--action", "stop")
+    write = signer.bucket.write
+
+    def race(name, body, **about):
+        if name == "index.json":
+            monkeypatch.setattr(signer.bucket, "write", write)
+            signer.publish(word)
+            raise publisher.LayerError("index.json was not written: it changed since it was read")
+        write(name, body, **about)
+
+    monkeypatch.setattr(signer.bucket, "write", race)
+    with pytest.raises(publisher.LayerError, match="already published"):
+        signer.publish(layer)
+    assert index_of(signer)["hold"] is True
+
+
+@needs_312
+def test_a_mirror_that_keeps_refusing_ends_the_run(signer, monkeypatch):
+    signer.publish(signer.signed("control", "--action", "resume"))
+    word, asked = signer.signed("control", "--action", "stop"), []
+
+    def refuse(name, _body, **_about):
+        asked.append(name)
+        raise publisher.LayerError("index.json was not written")
+
+    monkeypatch.setattr(signer.bucket, "write", refuse)
+    with pytest.raises(publisher.LayerError, match="was not written"):
+        signer.publish(word)
+    assert asked == ["index.json"] * publisher.INDEX_ATTEMPTS
+
+
+@needs_312
 def test_an_index_made_from_an_older_one_is_not_written_and_a_withdrawal_is_never_forgotten(signer):
     signer.publish(signer.signed("control", "--action", "resume"))
     first, second = signer.signed("sign"), signer.signed("sign")

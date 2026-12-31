@@ -91,6 +91,7 @@ _VERSION_FILE = "vibe/_version.py"
 _NATIVE_MAGIC = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 _NAME_RE = re.compile(r"[0-9]{1,12}-[0-9a-f]{12}")
 _INDEX_CACHE = "public, max-age=30"
+INDEX_ATTEMPTS = 5
 _FILE_CACHE = "public, max-age=31536000, immutable"
 
 
@@ -666,11 +667,20 @@ def publish(
             there = mirror.read(name)
             if there is None or there[0] != body:
                 mirror.write(name, body, etag=there[1] if there else None, cache=_FILE_CACHE, content_type=kind)
-    stored = mirror.read("index.json")
-    if stored is None or stored[0] != envelope:
+    for attempt in range(1, INDEX_ATTEMPTS + 1):
+        stored = mirror.read("index.json")
+        if stored is not None and stored[0] == envelope:
+            break
         if stored is not None:
             may_replace(index, current_index(keys, stored[0]))
-        mirror.write("index.json", envelope, etag=stored[1] if stored else None, cache=_INDEX_CACHE)
+        try:
+            mirror.write("index.json", envelope, etag=stored[1] if stored else None, cache=_INDEX_CACHE)
+            break
+        except LayerError:
+            # Another run wrote in between. A person's word overtakes it; a layer is refused by `may_replace`.
+            if attempt == INDEX_ATTEMPTS:
+                raise
+            sleep(2)
     for _attempt in range(12):
         if public("index.json") == envelope:
             return
