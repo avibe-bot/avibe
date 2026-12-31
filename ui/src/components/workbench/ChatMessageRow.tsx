@@ -5,7 +5,7 @@ import { readHealthRequest } from '../../lib/healthRequests';
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, ChevronRight, Clock, GitFork, Info } from 'lucide-react';
 import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
@@ -336,10 +336,11 @@ function UnansweredMark({ card }: { card: NonNullable<WorkbenchMessage['unanswer
     <Link
       data-unanswered=""
       to={`/chat/${encodeURIComponent(card.session_id)}?msg=${encodeURIComponent(card.message_id)}`}
-      className="flex items-center justify-end gap-1.5 rounded text-right text-[12.5px] text-gold-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:min-h-11 md:text-[11.5px]"
+      className="flex items-center justify-end gap-1.5 rounded text-right text-[12.5px] text-gold-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:-my-3 max-md:min-h-11 md:text-[11.5px]"
     >
       <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
       {t('chat.unanswered')}
+      <ChevronRight aria-hidden className="-ml-1 size-3.5 shrink-0" />
     </Link>
   );
 }
