@@ -597,7 +597,16 @@ eng = get_cached_sqlite_engine()
 with eng.begin() as conn:
     did = store.new_delivery_id()
     snap = store.message_snapshot(scope_id=None, session_id={session_id!r}, platform='avibe', author='user', source='user', text={text!r})
-    store.insert_delivery(conn, delivery_id=did, session_id={session_id!r}, priority='p1', state='reserved', dispatch_text={text!r}, snapshot=snap)
+    store.insert_delivery(
+        conn,
+        delivery_id=did,
+        session_id={session_id!r},
+        priority='p1',
+        state='reserved',
+        dispatch_text={text!r},
+        snapshot=snap,
+        history_event={{'kind': 'admission', 'policy': {{'id': 'default', 'reason': 'source:web_composer'}}}},
+    )
     print(json.dumps({{'delivery_id': did}}))
 """
         sp = subprocess.run([self.vibe_python, "-c", code], cwd="/tmp", env=self._env(self.avibe_home), capture_output=True, text=True, timeout=30)

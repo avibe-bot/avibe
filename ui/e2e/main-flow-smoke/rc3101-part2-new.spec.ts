@@ -696,7 +696,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         const cards = Array.from(document.querySelectorAll('[data-voice-take-card], [data-pending-voice-take], [data-queue-row="true"], [role="dialog"], [role="region"], article, li, div'));
         const countedEls: Element[] = [];
         for (const el of cards) {
-          if (el.closest('main [data-message-id]')) continue;
+          if (el.closest('main [data-message-id]') || el.querySelector('[data-message-id]')) continue;
           if (!isVis(el)) continue;
           const txt = el.textContent || '';
           if (!txt.includes(tok) || /P2_(?:PARTNER_)?REPLY::/.test(txt)) continue;
