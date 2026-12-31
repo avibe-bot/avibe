@@ -1440,4 +1440,3 @@ def test_publish_cli_writes_connector_manifest_proposal_and_keeps_stock_manifest
     assert proposal_path.is_file()
     assert json.loads(proposal_path.read_text(encoding="utf-8")) == fake_receipt["manifest_proposal"]
     assert not (out_dir.parent / "cloudflared_runtime_manifest.proposal.json").exists()
-

@@ -507,4 +507,3 @@ def test_sign_binary_cli_signs_admitted_pe_and_verifies_payload_unchanged(handof
         "sha256": hashlib.sha256(signed_pe(raw)).hexdigest(),
         "signer": certum_signing.SIGNER_VERSION,
     }
-
