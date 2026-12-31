@@ -12157,7 +12157,8 @@ async def thread_settings_post(starlette_request: FastAPIRequest):
         body = await starlette_request.body()
         payload = await starlette_request.json() if body else {}
         try:
-            return api.save_thread_settings(
+            return await asyncio.to_thread(
+                api.save_thread_settings,
                 payload if isinstance(payload, dict) else {},
                 user_context=_request_authorization_context(),
             )
