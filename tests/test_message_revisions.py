@@ -30,10 +30,7 @@ def test_upgrade_leaves_old_messages_and_writers_intact_and_no_history_is_querya
         conn.exec_driver_sql(insert, ('old',))
     command.upgrade(cfg, 'head')
     with engine.begin() as conn:
-        upgraded = conn.exec_driver_sql(ddl).all()
-        journal = {'sync_message_insert', 'sync_message_update', 'sync_message_move', 'sync_message_delete'}
-        assert {name for name, sql in upgraded if name in journal and sql.startswith('CREATE TRIGGER ')} == journal
-        assert [row for row in upgraded if row.name not in journal] == old
+        assert conn.exec_driver_sql(ddl).all() == old
         assert conn.exec_driver_sql("SELECT content_json FROM messages WHERE id='old'").scalar() == '{"text":"old"}'
         conn.exec_driver_sql(insert, ('prior-writer',))
         for name in _TABLES:

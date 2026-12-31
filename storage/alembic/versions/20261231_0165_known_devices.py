@@ -8,7 +8,8 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = "20261231_0165"
-down_revision = "20261231_0164"
+# 0164 was a journal of room changes that never shipped. Test homes may carry it: the number is not used again.
+down_revision = "20261231_0163"
 branch_labels = None
 depends_on = None
 MIGRATION_SAFETY = "additive"

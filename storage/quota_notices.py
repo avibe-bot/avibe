@@ -222,28 +222,6 @@ def refresh_new(engine: Engine, row: Row) -> Row:
         return row
 
 
-def affected(conn: Connection, owner: Row, *, joined: bool = False):
-    """Notice ids that change when the wait moves, ends or becomes a reply."""
-    for cut in quota.cuts(owner)[-2 if joined else -1:]:
-        tid = cut.get("cut_turn_id")
-        if not isinstance(tid, str):
-            continue
-        turn = deliveries.get_turn(conn, tid)
-        if not turn or turn["session_id"] != owner["session_id"]:
-            continue
-        ending = deliveries._json_object(turn["terminal_evidence_json"]).get("ending")
-        notice = ending.get("notice_id") if isinstance(ending, dict) else None
-        ids = [notice] if isinstance(notice, str) and notice else _notice_ids(conn, turn)
-        if ids:
-            yield ids[0]
-
-
-def touch(conn: Connection, owner: Row, *, joined: bool = False) -> None:
-    from storage.room_journal import touch_message
-    for mid in affected(conn, owner, joined=joined):
-        touch_message(conn, mid)
-
-
 def publish(engine: Engine, delivery_id: str, *, joined: bool = False, retired_only: bool = False) -> None:
     """After commit, reload both ends of a join, or just the ending that lost its wait."""
     from core.inbox_events import bus
@@ -255,8 +233,13 @@ def publish(engine: Engine, delivery_id: str, *, joined: bool = False, retired_o
             if not owner or (retired_only and owner["state"] != "retired"):
                 return
             sid = owner["session_id"]
-            for mid in affected(conn, owner, joined=joined):
-                if row := messages_service.get_message(conn, mid, session_id=sid):
+            for cut in quota.cuts(owner)[-2 if joined else -1:]:
+                turn = deliveries.get_turn(conn, cut["cut_turn_id"])
+                if not turn or turn["session_id"] != sid:
+                    continue
+                ending = deliveries._json_object(turn["terminal_evidence_json"]).get("ending") or {}
+                ids = [ending["notice_id"]] if ending.get("notice_id") else _notice_ids(conn, turn)
+                if ids and (row := messages_service.get_message(conn, ids[0], session_id=sid)):
                     bus.publish("message.updated", row)
             if not joined and (inbox := messages_service.get_inbox_session(conn, sid)):
                 bus.publish("inbox.session.updated", inbox)

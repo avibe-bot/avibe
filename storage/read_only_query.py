@@ -40,7 +40,6 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # SQLite's authorizer operates per table/column, so closing the table closes all reads.
 _DENIED_TABLES = frozenset({"agent_messages", "message_search_words", "message_search_words_state", "agent_message_bodies", "session_message_when", "session_envelopes",
                             # Keep marks private even when a newer binary has created the tables.
-                            "sync_changes", "sync_state",
                             "message_todos", "message_keeps",
                             "topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
                             "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
