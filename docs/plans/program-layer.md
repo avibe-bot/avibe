@@ -150,7 +150,8 @@ out. So when the public address led to the sign-in page right before the change,
 it has to do so within two minutes after it, whatever the layer touches, and a
 one-time challenge proves that the answer is the new program's. Else the program
 that ran before returns by itself. An address that was down before judges no
-layer. A layer that touches remote access, sign-in or unlocking has to pass in
+layer. A line that fails in just those two minutes sends a good layer back as
+well, and that one is not offered again; the next is soon there. A layer that touches remote access, sign-in or unlocking has to pass in
 any case, and the new program must also be able to read the sign-in registry and
 the Vault's state. No session is used or kept.
 
