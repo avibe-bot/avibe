@@ -3,6 +3,7 @@ import hashlib
 import json
 import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +12,7 @@ from tests.engine_channel_support import LocalVerifier, Signer, envelope_bytes, 
 
 channel = publish.channel
 A, B = ('model-hub-engine-v8.0.63-1', 'model-hub-engine-v8.0.63-2')
+READ_BY_THE_OLDEST = publish.read_by_the_oldest
 
 
 @pytest.mark.parametrize('role', ['prepare', 'sign', 'upload'])
@@ -34,6 +36,14 @@ def test_root_without_committed_manifest_never_authorizes_publication(tmp_path, 
         with pytest.raises(publish.Error, match='no commissioned manifest'):
             publish.main()
     assert not output.exists()
+
+
+@pytest.fixture(autouse=True)
+def oldest(monkeypatch):
+    """No network: which lists the oldest Avibe has read. Its own reader is tried in a test of its own."""
+    seen = []
+    monkeypatch.setattr(publish, 'read_by_the_oldest', seen.append)
+    return seen
 
 
 @pytest.fixture
@@ -74,7 +84,7 @@ def test_preflight_requires_explicit_permanent_retirement(tmp_path, monkeypatch,
     ('other bytes than its record', 'reviewed record'), ('for older Avibes than its record', 'reviewed record'),
     ('not what that Avibe ships', 'does not ship'), ('without a record', 'git'),
 ])
-def test_an_older_engine_stands_in_the_list_only_as_the_way_back(tmp_path, monkeypatch, revision, case, refused):
+def test_an_older_engine_stands_in_the_list_only_as_the_way_back(tmp_path, monkeypatch, revision, oldest, case, refused):
     old, new = manifest_bytes(build=1), manifest_bytes(build=2)
     record, reviewed = tmp_path / 'patches/model-hub-engine-candidates' / A, old + (b'\n' if case.startswith('other bytes') else b'')
     if case != 'without a record':
@@ -98,6 +108,7 @@ def test_an_older_engine_stands_in_the_list_only_as_the_way_back(tmp_path, monke
     monkeypatch.setattr(publish.q, 'require_published', lambda *_: None)
     if refused is None:
         publish.preflight(tmp_path, base, head, harness=tmp_path)
+        assert [payload.sequence for payload in oldest] == [2]
     else:
         with pytest.raises(Exception, match=refused):
             publish.preflight(tmp_path, base, head, harness=tmp_path)
@@ -117,6 +128,31 @@ def test_the_shipped_engine_is_read_from_the_published_wheel_and_from_no_other(t
     served[0] = body[:-1] + b'x'
     with pytest.raises(publish.Error, match='not the published wheel'):
         publish.shipped_engine('3.2.14')
+
+
+@pytest.mark.parametrize('reads', [True, False])
+def test_a_list_that_the_oldest_avibe_cannot_read_is_never_signed(tmp_path, monkeypatch, reads):
+    """The reader comes from that Avibe's wheel, in a process that knows nothing of this checkout and gets no token."""
+    def wheel(version, work):
+        assert version == '3.2.12'
+        path = Path(work) / 'made.whl'
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('core/__init__.py', '')
+            archive.writestr('core/model_hub_engine_channel.py', (
+                'import json, os, types\n'
+                'def parse_payload(raw):\n'
+                '    assert "GH_TOKEN" not in os.environ\n'
+                + ('    return types.SimpleNamespace(sequence=json.loads(raw)["sequence"])\n' if reads else '    raise ValueError("source is invalid")\n')
+            ))
+        return path
+    monkeypatch.setenv('GH_TOKEN', 'not for the wheel')
+    monkeypatch.setattr(publish, 'published_wheel', wheel)
+    payload = channel.parse_payload(json.dumps(payload_document(7, releases=[release_entry(manifest_bytes(build=1))])).encode())
+    if reads:
+        READ_BY_THE_OLDEST(payload)
+    else:
+        with pytest.raises(publish.Error, match='3.2.12 cannot read this list: ValueError: source is invalid'):
+            READ_BY_THE_OLDEST(payload)
 
 
 class Origin:
