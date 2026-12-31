@@ -7368,6 +7368,7 @@
     "thinking": "思考中…",
     "modelRecovery": {
       "engineMissing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engineMissingLong": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waitingMinutes": "等待重试，预计 {{minutes}} 分钟",
       "waiting": "等待重试…",
@@ -9411,6 +9412,8 @@
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",
       "gatewayDownloadStopped": "下载没有成功，连上网以后会自动继续。",
+      "gatewayDownloadDiskFull": "磁盘空间不够，下载没有成功。腾出空间以后会自动继续。",
+      "gatewayDownloadFailedOther": "下载没有成功，会自动再试。",
       "cardKeyDetected": "检测到 API Key {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "已接入模型网关",
