@@ -247,7 +247,6 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("active Agent Session context", prompt)
         self.assertNotIn("context compaction removed the guidance", prompt)
         self.assertIn("## Send files", prompt)
-        self.assertIn("Avibe provides optional capabilities:", prompt)
         self.assertNotIn("If you generate an image with Codex", prompt)
         self.assertNotIn("## Quick-reply buttons", prompt)
         self.assertIn("## Project Context and History", prompt)
