@@ -59,6 +59,12 @@ def _lasting_keys(rendezvous):
     return [key for key, _, _ in rendezvous.lasting_sessions()]
 
 
+def _verdict(rendezvous, counts, owner=True, key=PHONE):
+    """What the round's worker hands back for ``key``, about exactly what it was asked."""
+    asked = next(asked for found, asked, _ in rendezvous.lasting_sessions() if found == key)
+    return {key: (asked, counts, owner)}
+
+
 def _proven(rendezvous, key=PHONE, session=SESSION, **ask):
     _ask(rendezvous, key, session=session, **ask)
     rendezvous.carried(key, session)
@@ -102,7 +108,7 @@ def test_a_page_cannot_make_a_key_of_its_choosing_last_nor_take_the_phones():
     # The stranger had today's 300 seconds and no more; the phone's key is untouched.
     clock.now += 301
     assert not rendezvous.is_admitted(OTHER) and _lasting_keys(rendezvous) == [PHONE]
-    renewed = rendezvous.renew_lasting({PHONE: (SESSION, True, True)})
+    renewed = rendezvous.renew_lasting(_verdict(rendezvous, True))
     assert renewed == (1, 0, 0) and rendezvous.is_admitted(PHONE) and not rendezvous.is_admitted(OTHER)
     assert (OTHER, 300) in notices and notices[-1] == (PHONE, 300)
 
@@ -125,19 +131,19 @@ def test_a_yes_renews_a_no_ends_and_cannot_tell_renews_nothing():
     _proven(rendezvous)
     clock.now += 200
     del notices[:]
-    assert rendezvous.renew_lasting({PHONE: (SESSION, True, True)}) == (1, 0, 0)
+    assert rendezvous.renew_lasting(_verdict(rendezvous, True)) == (1, 0, 0)
     assert notices == [(PHONE, 300)]
     clock.now += 200  # past the first 300 seconds
     assert rendezvous.is_admitted(PHONE)
     # Cannot tell: nothing is renewed, the admission runs out by itself, and it is counted.
-    assert rendezvous.renew_lasting({PHONE: (SESSION, None, False)}) == (0, 0, 1)
+    assert rendezvous.renew_lasting(_verdict(rendezvous, None, False)) == (0, 0, 1)
     clock.now += 200
     assert not rendezvous.is_admitted(PHONE) and _lasting_keys(rendezvous) == [PHONE]
     # A later round that can tell admits again.
-    assert rendezvous.renew_lasting({PHONE: (SESSION, True, True)}) == (1, 0, 0) and rendezvous.is_admitted(PHONE)
+    assert rendezvous.renew_lasting(_verdict(rendezvous, True)) == (1, 0, 0) and rendezvous.is_admitted(PHONE)
     # A no ends it at once and closes its connections.
     del notices[:]
-    assert rendezvous.renew_lasting({PHONE: (SESSION, False, False)}) == (0, 1, 0)
+    assert rendezvous.renew_lasting(_verdict(rendezvous, False, False)) == (0, 1, 0)
     assert notices == [(PHONE, 0)] and not rendezvous.is_admitted(PHONE) and _lasting_keys(rendezvous) == []
     assert "lasting" not in _ask(rendezvous)["client"]
 
@@ -146,17 +152,50 @@ def test_a_verdict_for_another_session_or_endpoint_changes_nothing():
     rendezvous, _, notices = _rendezvous()
     _proven(rendezvous)
     del notices[:]
-    assert rendezvous.renew_lasting({PHONE: (("binding-1", "sid-old"), False, False)}) == (0, 0, 0)
-    assert rendezvous.renew_lasting({OTHER: (SESSION, True, True)}) == (0, 0, 0)
-    assert rendezvous.renew_lasting({PHONE: (SESSION, False, False)}, publisher=object()) == (0, 0, 0)
+    now = _verdict(rendezvous, False, False)
+    (asked, _, _), = now.values()
+    assert rendezvous.renew_lasting({PHONE: ((("binding-1", "sid-old"), asked[1]), False, False)}) == (0, 0, 0)
+    assert rendezvous.renew_lasting({OTHER: (asked, True, True)}) == (0, 0, 0)
+    assert rendezvous.renew_lasting(now, publisher=object()) == (0, 0, 0)
     assert rendezvous.is_admitted(PHONE) and notices == [] and _lasting_keys(rendezvous) == [PHONE]
+
+
+def test_a_no_about_an_identity_the_session_has_since_renewed_ends_nothing():
+    """Codex on 3e6865c9: a slow round finds the old cookie run out after the App showed a new one."""
+    rendezvous, _, notices = _rendezvous()
+    _proven(rendezvous)
+    stale = _verdict(rendezvous, False, False)
+    _ask(rendezvous)  # the App asks again: the same session, a renewed identity
+    del notices[:]
+    assert rendezvous.renew_lasting(stale) == (0, 0, 0)
+    assert rendezvous.is_admitted(PHONE) and notices == [] and _lasting_keys(rendezvous) == [PHONE]
+    # The next round asks about the identity that stands now, and its verdict counts.
+    assert rendezvous.renew_lasting(_verdict(rendezvous, False, False)) == (0, 1, 0)
+    assert not rendezvous.is_admitted(PHONE)
+
+
+def test_a_key_that_loses_its_place_to_the_admission_limit_is_not_brought_back_round_after_round():
+    """Codex on 3e6865c9: nine lasting keys of one person against eight admissions closed a connection each round."""
+    rendezvous, _, notices = _rendezvous()
+    per_subject = direct_rendezvous._MAX_ADMISSIONS_PER_SUBJECT
+    keys = [f"{index:064x}" for index in range(1, per_subject + 2)]
+    for index, key in enumerate(keys):
+        _proven(rendezvous, key, session=("binding-1", f"sid-p{index}"))  # one person, nine phones
+    # The ninth took the first one's admission, and with it its place among the lasting keys.
+    assert _lasting_keys(rendezvous) == keys[1:] and not rendezvous.is_admitted(keys[0])
+    for _ in range(3):
+        del notices[:]
+        verdicts = {key: (asked, True, True) for key, asked, _ in rendezvous.lasting_sessions()}
+        assert rendezvous.renew_lasting(verdicts) == (per_subject, 0, 0)
+        assert [ttl for _, ttl in notices] == [300] * per_subject  # nobody is closed
+        assert _lasting_keys(rendezvous) == keys[1:] and all(rendezvous.is_admitted(key) for key in keys[1:])
 
 
 def test_under_the_relay_policy_only_the_owner_stays():
     rendezvous, _, _ = _rendezvous(relay_origin=next(iter(direct_rendezvous.PUBLIC_TRIAL_RELAYS)), relay_policy=PUBLIC_TRIAL)
     _proven(rendezvous)
     # Still signed in, and no longer the Owner.
-    assert rendezvous.renew_lasting({PHONE: (SESSION, True, False)}) == (0, 1, 0)
+    assert rendezvous.renew_lasting(_verdict(rendezvous, True, False)) == (0, 1, 0)
     assert not rendezvous.is_admitted(PHONE) and _lasting_keys(rendezvous) == []
 
 
@@ -166,7 +205,7 @@ def test_after_a_sleep_the_first_round_admits_again_before_any_phone_calls():
     clock.now += 8 * 3600
     assert not rendezvous.is_admitted(PHONE)
     del notices[:]
-    assert rendezvous.renew_lasting({PHONE: (SESSION, True, True)}) == (1, 0, 0)
+    assert rendezvous.renew_lasting(_verdict(rendezvous, True)) == (1, 0, 0)
     assert rendezvous.is_admitted(PHONE) and notices == [(PHONE, 300)]
 
 
@@ -189,6 +228,7 @@ def test_a_signed_out_session_loses_its_keys_at_once():
 def test_it_ends_with_the_instances_endpoint_key(change):
     rendezvous, _, _ = _rendezvous()
     _proven(rendezvous)
+    asked_before = _verdict(rendezvous, True)
     if change == "withdrawn":
         rendezvous.publish(None, reason="stopped")
         rendezvous.publish(DirectEndpoint(HOME, ADDRESSES))
@@ -197,7 +237,7 @@ def test_it_ends_with_the_instances_endpoint_key(change):
     else:
         rendezvous.publish(DirectEndpoint(HOME, ADDRESSES, relay_policy=PUBLIC_TRIAL))
     assert _lasting_keys(rendezvous) == [] and not rendezvous.is_admitted(PHONE)
-    assert rendezvous.renew_lasting({PHONE: (SESSION, True, True)}) == (0, 0, 0)
+    assert rendezvous.renew_lasting(asked_before) == (0, 0, 0) and not rendezvous.is_admitted(PHONE)
 
 
 def test_one_key_for_each_session_and_a_fixed_number_for_the_instance():
@@ -334,7 +374,8 @@ def test_the_app_is_told_once_its_key_carried_a_signed_request(home, monkeypatch
 def test_the_renewals_check_is_the_requests_check_and_only_looks(home, monkeypatch):
     config, rendezvous, _ = home
     cookie, browser = _phone(config, rendezvous, monkeypatch)
-    [(key, session, identity)] = rendezvous.lasting_sessions()
+    [(key, asked, identity)] = rendezvous.lasting_sessions()
+    session = asked[0]
     assert key == PHONE and session[1] == remote_access.parse_session_identity(config, cookie)["browser_session_id"]
     engine = get_cached_sqlite_engine()
 
@@ -353,7 +394,7 @@ def test_the_renewals_check_is_the_requests_check_and_only_looks(home, monkeypat
     later = time.time() + 3600
     monkeypatch.setattr(time, "time", lambda: later)
     assert remote_access.session_counts_without_asking(config, identity) == (True, True)
-    assert direct_lifecycle._check_lasting(config, [(key, session, identity)]) == {PHONE: (session, True, True)}
+    assert direct_lifecycle._check_lasting(config, [(key, asked, identity)]) == {PHONE: (asked, True, True)}
     assert row() == before and asked == []
     # No device shows a path because of it: only a live connection does.
     assert rendezvous.session_paths(session[0]) == {}
@@ -362,7 +403,7 @@ def test_the_renewals_check_is_the_requests_check_and_only_looks(home, monkeypat
 def test_signing_the_phone_out_in_devices_closes_its_door_at_once(home, monkeypatch):
     config, rendezvous, notices = home
     cookie, browser = _phone(config, rendezvous, monkeypatch)
-    [(_, session, identity)] = rendezvous.lasting_sessions()
+    [(_, _, identity)] = rendezvous.lasting_sessions()
     assert rendezvous.is_admitted(PHONE)
     other = client(login(config, "owner", "owner", installation="laptop"))
     target = next(row["id"] for row in listing(other)["mine"] if row["id"] != "host" and not row["current"])

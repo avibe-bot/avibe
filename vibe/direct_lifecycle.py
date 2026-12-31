@@ -113,13 +113,13 @@ def _report_fields(state: str, reason: str, certificate: CertificateResult | Non
 BinaryResolver = Callable[[V2Config], str | Path | None]
 
 
-def _check_lasting(config: V2Config, sessions: list[tuple[str, tuple[str, str], dict[str, Any]]]) -> dict[str, tuple]:
+def _check_lasting(config: V2Config, sessions: list[tuple[str, tuple, dict[str, Any]]]) -> dict[str, tuple]:
     """Worker-only: ask the session check about each lasting key's session. A look, never a use."""
     from vibe import remote_access
 
     return {
-        key: (session, *remote_access.session_counts_without_asking(config, identity))
-        for key, session, identity in sessions
+        key: (asked, *remote_access.session_counts_without_asking(config, identity))
+        for key, asked, identity in sessions
     }
 
 

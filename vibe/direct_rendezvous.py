@@ -577,6 +577,9 @@ class _Lasting:
     # The session identity of the last request that named the key: what the
     # renewal asks the session check about. Never renewed by the renewal itself.
     identity: Mapping[str, Any]
+    # Advances whenever ``identity`` is replaced, so that a verdict about an
+    # older one (a cookie since renewed) is told from a verdict about this one.
+    revision: int = 0
 
 
 def key_limited_ttl(retire_at: float | None, ttl: int) -> int:
@@ -790,7 +793,7 @@ class DirectRendezvous:
             return False
         if entry is not None:
             if entry.session == session and entry.subject == subject:
-                entry.identity = dict(identity)
+                entry.identity, entry.revision = dict(identity), entry.revision + 1
                 # Most recently used last: the limit drops the one unused longest.
                 self._lasting[key] = self._lasting.pop(key)
                 return True
@@ -840,22 +843,30 @@ class DirectRendezvous:
                 for key in list(self._lasting):
                     self._end(key)
 
-    def lasting_sessions(self, *, publisher: object | None = None) -> list[tuple[str, tuple[str, str], dict[str, Any]]]:
-        """The lasting keys to ask the session check about: (key, session, identity)."""
+    def lasting_sessions(self, *, publisher: object | None = None) -> list[tuple[str, tuple, dict[str, Any]]]:
+        """The lasting keys to ask the session check about: (key, asked, identity).
+
+        ``asked`` names exactly what the identity belongs to, the session and
+        the revision of its identity; a verdict is applied only while both
+        still stand (``renew_lasting``).
+        """
         with self._lock:
             if publisher is not self._publisher or self._endpoint is None:
                 return []
-            return [(key, held.session, dict(held.identity)) for key, held in self._lasting.items()]
+            return [(key, (held.session, held.revision), dict(held.identity)) for key, held in self._lasting.items()]
 
-    def renew_lasting(self, verdicts: Mapping[str, tuple[tuple[str, str], bool | None, bool]], *,
+    def renew_lasting(self, verdicts: Mapping[str, tuple[tuple, bool | None, bool]], *,
                       publisher: object | None = None) -> tuple[int, int, int]:
         """Apply the session check's verdicts: (renewed, ended, could not tell).
 
-        ``verdicts`` maps a key to the session it was asked for, whether that
-        session still counts (``None``: the check could not tell) and whether
-        it is the Owner's. A yes admits for another 300 seconds; a no ends the
-        admission and closes its connections; "cannot tell" renews nothing, so
-        the admission runs out by itself unless a later round can tell.
+        ``verdicts`` maps a key to what it was asked about (``asked`` of
+        ``lasting_sessions``), whether that session still counts (``None``: the
+        check could not tell) and whether it is the Owner's. A yes admits for
+        another 300 seconds; a no ends the admission and closes its
+        connections; "cannot tell" renews nothing, so the admission runs out by
+        itself unless a later round can tell. A verdict about a session or an
+        identity that was replaced while the check ran says nothing: the
+        session has shown a newer cookie since, and the next round asks about that.
         """
         renewed = ended = unknown = 0
         now = int(self._clock())
@@ -864,10 +875,10 @@ class DirectRendezvous:
             if publisher is not self._publisher or endpoint is None:
                 return 0, 0, 0
             ttl = key_limited_ttl(self._retire_at, RENDEZVOUS_TTL_SECONDS)
-            for key, (session, counts, is_owner) in verdicts.items():
+            for key, (asked, counts, is_owner) in verdicts.items():
                 entry = self._lasting.get(key)
-                if entry is None or entry.session != session:
-                    continue  # Named anew, or ended, while the check ran.
+                if entry is None or (entry.session, entry.revision) != asked:
+                    continue  # Named anew, shown a newer identity, or ended, while the check ran.
                 if counts is None:
                     unknown += 1
                     continue
@@ -981,13 +992,18 @@ class DirectRendezvous:
             if endpoint_id != client_endpoint_id:
                 notifications.append((endpoint_id, 0))
         previous = admissions.pop(client_endpoint_id, None)
+        # A key that loses its place to the limits is lasting no longer: a
+        # renewal that brought it back would push the next one out, and so on
+        # round after round, closing a connection each time.
         own = [key for key, grant in admissions.items() if grant.subject == subject]
         for endpoint_id in own[: max(0, len(own) - _MAX_ADMISSIONS_PER_SUBJECT + 1)]:
             del admissions[endpoint_id]
+            self._lasting.pop(endpoint_id, None)
             notifications.append((endpoint_id, 0))
         while len(admissions) >= _MAX_ADMISSIONS:
             endpoint_id = next(iter(admissions))
             del admissions[endpoint_id]
+            self._lasting.pop(endpoint_id, None)
             notifications.append((endpoint_id, 0))
         if previous and previous.subject == subject and previous.session == session:
             # A renewal preserves the epoch, including zero for a conflict.
