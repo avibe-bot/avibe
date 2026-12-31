@@ -354,6 +354,7 @@ def test_whose_slips_are_a_habit(engine, speech_partner, how, where):  # noqa: F
     else:
         with engine.begin() as conn:
             turn_speech.set_slip(conn, True)
+            turn_speech.set_every_session(conn, True)
     assert _seen(engine, SESSION, SLIP) == 'read the letter'
 
 
