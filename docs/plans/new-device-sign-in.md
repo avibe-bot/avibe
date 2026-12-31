@@ -29,6 +29,8 @@ a new device each time. Nothing avibe.bot says, no name, address or user agent, 
   the session: no session without its device, and the mail that is owed is written in the same step.
 - Devices signed in before this version are taken over at their next request, silently (`recorded = 0`).
 - One whose sign-in had already run out is new at its next sign-in: nothing at home proves it was here.
+- One browser holds one session here. A sign-in of a known browser takes over the session it had, also when it no longer
+  shows that cookie, so nothing stays signed in beside the device that the list and the link name.
 - The origin is what this Avibe itself was told: the address and country Cloudflare reports, or `direct`, which names
   no address. An unknown country is left out. No outside service is asked.
 - `vibe/new_device_notices.py` sends one notice to the owner's devices and one mail through avibe.bot

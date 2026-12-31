@@ -8166,13 +8166,16 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
 
     if not fresh:
         raise PermissionError("session_registration_requires_sign_in")
+    notify_epoch = pairing_epoch(config) if browser else None
+    if browser and not notify_epoch:
+        logger.warning("a sign-in without a device secret: a new device would be recorded and no mail sent")
     replaced = device_registry.record_session(
         device_binding(config), identity, claims['vibe_instance_role'], describe(headers),
         expires_at=identity['auth_time'] + SESSION_ABSOLUTE_TTL_SECONDS, now=int(time.time()), fresh=True,
         epoch=pairing_epoch(config) if account_session_ref else None, reference=account_session_ref,
         account_enroll_before=account_enroll_before, previous=previous,
         owner_signed_out=owner_signed_out, browser=browser, origin=origin,
-        notify_epoch=pairing_epoch(config) if browser else None,
+        notify_epoch=notify_epoch,
     )
     if browser:
         from vibe.new_device_notices import notify_committed as new_device_committed

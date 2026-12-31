@@ -47,21 +47,24 @@ def upgrade() -> None:
     op.create_index("ux_rkd_browser", "remote_known_devices", ["binding", "subject", "browser"], unique=True, if_not_exists=True)
     op.create_index("ix_rkd_session", "remote_known_devices", ["session_id"], if_not_exists=True)
     op.create_index("ix_rkd_seen", "remote_known_devices", ["last_seen"], if_not_exists=True)
+    op.create_index("ix_rkd_ended", "remote_known_devices", ["standing", "last_seen"], if_not_exists=True)
     op.create_index("ix_rkd_waits", "remote_known_devices", ["binding", "standing", "waits_until"], if_not_exists=True)
     op.create_index("ix_rkd_browser", "remote_known_devices", ["browser"], if_not_exists=True)
     op.create_table(
         "remote_new_device_mails",
         sa.Column("id", sa.String(), primary_key=True),
-        sa.Column("device_key", sa.String(), nullable=False, index=True),
+        sa.Column("device_key", sa.String(), nullable=False),
         sa.Column("epoch", sa.String(), nullable=False),
         sa.Column("kind", sa.String(), nullable=False),
         sa.Column("token", sa.String(), nullable=False),
         sa.Column("rung", sa.Integer(), nullable=False),
         sa.Column("attempts", sa.Integer(), nullable=False),
         sa.Column("created_at", sa.Integer(), nullable=False),
-        sa.Column("next_at", sa.Integer(), nullable=False, index=True),
+        sa.Column("next_at", sa.Integer(), nullable=False),
         if_not_exists=True,
     )
+    op.create_index("ix_remote_new_device_mails_device_key", "remote_new_device_mails", ["device_key"], if_not_exists=True)
+    op.create_index("ix_remote_new_device_mails_next_at", "remote_new_device_mails", ["next_at"], if_not_exists=True)
     columns = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("device_activity_events")}
     if "detail" not in columns:
         op.add_column("device_activity_events", sa.Column("detail", sa.Text()))

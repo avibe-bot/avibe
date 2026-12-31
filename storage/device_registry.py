@@ -321,6 +321,19 @@ def _replaced(conn, binding, subject, previous, now):
     return row
 
 
+def _held(conn, binding, subject, browser, now):
+    """The live session that this browser holds and did not show: it lost that cookie and kept the one it is known by.
+
+    Left alone it would stay signed in beside the new one, as a device of its own that no list tells apart."""
+    sid = known_devices.held_by(conn, binding, subject, known_devices.browser_hash(browser))
+    if not sid or _tombstoned(conn, sid, now):
+        return None
+    return conn.execute(select(sessions).where(
+        sessions.c.session_id == sid, sessions.c.binding == binding, sessions.c.subject == subject,
+        sessions.c.cookie_exp > now, sessions.c.expires_at > now,
+    )).mappings().first()
+
+
 def _hand_over(conn, binding, subject, old, new_sid, identity, role, cap, now):
     """Session-level sign-out of `old`, keeping its device row for `new_sid`. No push stop, no
     Health unpair, no settings change, no account sign-out, no signedOut activity."""
@@ -401,6 +414,8 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
                 revoke_late(conn, epoch=epoch, subject=subject, reference=reference, now=locked_now)
                 return ENDED
         old = _replaced(conn, binding, subject, previous, locked_now)
+        if old is None and browser:
+            old = _held(conn, binding, subject, browser, locked_now)
         source = "session"
         key = device_key(binding, subject, source, sid)
         device = dict(device_id=key, identity_source=source)
@@ -443,7 +458,7 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
                                device=device["device_id"], now=now, name=reported["display_name"], origin=origin if first else None)
         if old is not None:
             replaced = old["session_id"], _hand_over(conn, binding, subject, old, sid, identity, role,
-                                                     previous["cap"], now)
+                                                     max(old["expires_at"], previous["cap"] if previous else 0), now)
     return replaced
 
 
@@ -839,8 +854,10 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             conn.execute(account_refs.delete().where(account_refs.c.sid.in_(selected_ids)))
             conn.execute(ext.delete().where(ext.c.session_id.in_(selected_ids)))
             conn.execute(sessions.delete().where(stmt.whereclause))
-            if not address_change:  # Nobody removed a device there: the address went away under all of them.
-                known_devices.forget(conn, ids, now)
+            if address_change:
+                known_devices.address_changed(conn, ids)
+            else:
+                known_devices.forget(conn, ids)
         prune(conn, now)
     from vibe.account_signout_worker import notify_committed
     notify_committed()

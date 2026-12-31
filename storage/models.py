@@ -2433,6 +2433,7 @@ remote_known_devices = Table(
     Index("ux_rkd_browser", "binding", "subject", "browser", unique=True),
     Index("ix_rkd_session", "session_id"),
     Index("ix_rkd_seen", "last_seen"),
+    Index("ix_rkd_ended", "standing", "last_seen"),
     Index("ix_rkd_waits", "binding", "standing", "waits_until"),
     Index("ix_rkd_browser", "browser"),
 )
