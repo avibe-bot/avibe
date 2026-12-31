@@ -270,6 +270,21 @@ def _execute(
         return _submit(deliver, str(target), defer_remote, send_executor)
     if verb not in ("log", "purge"):
         raise MailError("invalid_arguments")
+    authority = mail_box.manager()
+    try:
+        config = store.config or V2Config.load(recover=False, persist_migrations=False)
+    except FileNotFoundError:
+        config = None
+    except (OSError, ValueError):
+        if authority.is_remote:
+            raise MailError("later") from None
+        config = None
+    cloud = config.remote_access.vibe_cloud if config else None
+    if (cloud and cloud.instance_kind == "organization") or authority.instance_kind == "organization":
+        raise MailError("not_offered")
+    if authority.is_remote and (not cloud or not cloud.instance_id or authority.instance_id != cloud.instance_id):
+        from vibe.authorization import InstanceAuthorizationError
+        raise InstanceAuthorizationError("owner")
     store.caller(session_id, owner=True, history=True)
     if verb == "purge":
         # The argument decoder validates types, not argparse's required flags.

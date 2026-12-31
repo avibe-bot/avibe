@@ -5,6 +5,8 @@ either somebody who manages the instance may do it, or it is a new matter for th
 """
 import re
 
+import pytest
+
 from tests.test_member_management_parity import management_http  # noqa: F401
 from vibe import ui_server
 from vibe.authorization import (
@@ -236,7 +238,180 @@ def test_step2_managers_letters_admits_personal_member_and_fails_closed():
         instance_role="member", subject="sub-om", instance_id="inst-org",
         instance_kind="organization", instance_access_source="organization_group", is_remote=True,
     )
-    # first_letters returns 0 on organization and for refused callers without even touching the DB.
+    # Organization Members are excluded from mail SSE events and first_letters.
+    assert not can_receive_workbench_event(org_member, MAILBOXES_UPDATED_EVENT)
+    assert not can_receive_workbench_event(org_member, MAIL_FRIENDS_UPDATED_EVENT)
     assert web_push_notifications.first_letters(None, org_member) == 0
     for bad in bad_contexts[1:]:
         assert web_push_notifications.first_letters(None, bad) == 0
+
+
+def test_step2_indirect_reads_org_and_agent_headers_refused(tmp_path, monkeypatch):
+    """P1 & P2 regression: Agent/delegated headers and Organization config never leak
+    letters flag, first_letters, or mail SSE admission."""
+    from config.v2_settings import SettingsStore
+    from core import mail_key_notices, mail_names, web_push_notifications
+    from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from tests.test_bot_instance_access import BASE, call as signed_call, remote_peer, signed_client
+    from tests.test_member_management_parity import _save_config
+
+    monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
+    monkeypatch.setattr(mail_names, "letters_released", lambda conn: True)
+    fake_first = [{"id": "fl1", "letter": "L1", "address": "stranger@other", "partner": "main", "name": "Main", "at": "2026-12-31T00:00:00Z", "rang_at": "2026-12-31T00:00:00Z", "text": "secret preview"}]
+    monkeypatch.setattr(mail_key_notices, "rows", lambda conn: list(fake_first))
+
+    # 1. Organization instance: neither Owner nor Member gets letters flag or first_letters; local Owner gets 0.
+    org_home = tmp_path / "org"
+    org_home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(org_home))
+    dispose_cached_sqlite_engines()
+    org_cfg = _save_config(org_home, paired=True, instance_kind="organization")
+    ensure_sqlite_state()
+    SettingsStore.reset_instance()
+    for role in ("owner", "member"):
+        client = signed_client(org_cfg, role)
+        assert not signed_call(client, "GET", "/api/session").get_json().get("letters")
+        assert "first_letters" not in signed_call(client, "GET", "/api/inbox?counts_only=1").get_json()
+    with get_cached_sqlite_engine().connect() as conn:
+        assert web_push_notifications.first_letters(conn, None) == 0
+
+    # 2. Personal instance: human Member sees letters + first_letters; Agent headers and Viewer do NOT.
+    personal_home = tmp_path / "personal"
+    personal_home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(personal_home))
+    dispose_cached_sqlite_engines()
+    personal_cfg = _save_config(personal_home, paired=True, instance_kind="personal")
+    ensure_sqlite_state()
+    SettingsStore.reset_instance()
+    member_client = signed_client(personal_cfg, "member")
+    viewer_client = signed_client(personal_cfg, "viewer")
+    assert signed_call(member_client, "GET", "/api/session").get_json().get("letters") is True
+    assert signed_call(member_client, "GET", "/api/inbox?counts_only=1").get_json().get("first_letters") == fake_first
+    for hdr in ({"X-Avibe-Session-Id": "ses_main"}, {"X-Avibe-Delegated-Caller": "1"}):
+        assert not member_client.get("/api/session", headers=hdr, base_url=BASE, environ_base=remote_peer()).get_json().get("letters")
+        assert "first_letters" not in member_client.get("/api/inbox?counts_only=1", headers=hdr, base_url=BASE, environ_base=remote_peer()).get_json()
+    assert not signed_call(viewer_client, "GET", "/api/session").get_json().get("letters")
+    assert "first_letters" not in signed_call(viewer_client, "GET", "/api/inbox?counts_only=1").get_json()
+    dispose_cached_sqlite_engines()
+
+
+@pytest.mark.asyncio
+async def test_step2_sessionless_mail_log_and_purge_fail_closed_without_deleting(tmp_path, monkeypatch):
+    """P1 regression: sessionless mail.log and mail.purge enforce manager + personal + binding checks
+    and never delete letters for refused callers or Agent sessions."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from config.v2_config import V2Config
+    from core import mail
+    from core.control_requests import ControlRequest
+    from core.handlers import cli_requests
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import mail_letters, metadata
+    from tests.test_mail import NOW
+    from vibe import cli
+    import time
+
+    engine = get_cached_sqlite_engine(tmp_path / "mail-purge-guard.db")
+    metadata.create_all(engine)
+    old_date = (NOW - timedelta(days=10)).isoformat()
+    with engine.begin() as conn:
+        conn.execute(mail_letters.insert().values(
+            id="01JOLD0001", message_id="01JOLD0001", thread_id="01JOLD0001",
+            from_addr="alice@local", to_addr="bob@local",
+            from_bot="alice", to_bot="bob", subject="", hops=0, size_bytes=7,
+            content_type="text/plain", headers_json="{}", verified="", route="local",
+            date=old_date, body="keep me", created_at=old_date,
+        ))
+    monkeypatch.setattr(mail, "_now", lambda: NOW)
+    cfg = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(
+        instance_id="inst-personal", instance_kind="personal",
+    )))
+    monkeypatch.setattr(V2Config, "load", classmethod(lambda cls, **kw: cfg))
+    stores = SimpleNamespace(
+        session_engine=engine, bind_loop=lambda loop: None,
+        mail_exchange=None, acquire_mail_send_executor=lambda: None,
+    )
+    controller = SimpleNamespace(cli_control_stores=stores)
+
+    def req(op, args, sid=""):
+        env = {"AVIBE_SESSION_ID": sid} if sid else {}
+        return ControlRequest(op, args, env, "/", time.time() + 60).to_payload()
+
+    purge_args = {"older_than": 1, "yes": True}
+    log_args = {"bot": None, "limit": 20, "full": False}
+    refused_actors = (
+        AuthorizationContext(is_remote=True, instance_role="viewer", subject="v1", instance_id="inst-personal", instance_kind="personal", instance_access_source="email"),
+        AuthorizationContext(is_remote=True, instance_role="member", subject=None, instance_id="inst-personal", instance_kind="personal", instance_access_source="email"),
+        AuthorizationContext(is_remote=True, instance_role="member", subject="p1", instance_id="inst-personal", instance_kind="personal", instance_access_source="public_instance"),
+        AuthorizationContext(is_remote=True, instance_role="owner", subject="s1", instance_id="inst-personal", instance_kind="personal", instance_access_source="organization_group"),
+        AuthorizationContext(is_remote=True, instance_role="member", subject="o1", instance_id="inst-personal", instance_kind="organization", instance_access_source="organization_group"),
+        AuthorizationContext(is_remote=True, instance_role="member", subject="w1", instance_id="wrong-inst", instance_kind="personal", instance_access_source="email"),
+    )
+    for actor in refused_actors:
+        monkeypatch.setattr(cli, "_cli_invocation_authority", lambda env, a=actor: a)
+        for op, args in (("mail.log", log_args), ("mail.purge", purge_args)):
+            res = await cli_requests.handle_control_request(controller, req(op, args))
+            assert res["payload"].get("ok") is not True, (actor, op, res)
+    # Agent session with valid Personal Member authority is still refused.
+    personal_member = AuthorizationContext(
+        is_remote=True, instance_role="member", subject="m1",
+        instance_id="inst-personal", instance_kind="personal", instance_access_source="email",
+    )
+    monkeypatch.setattr(cli, "_cli_invocation_authority", lambda env: personal_member)
+    agent_purge = await cli_requests.handle_control_request(controller, req("mail.purge", purge_args, sid="ses_main"))
+    assert agent_purge["payload"].get("ok") is not True
+    # Assert zero rows deleted by any refused caller or Agent session.
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM mail_letters").scalar() == 1
+    # Sessionless Personal Member CAN read log and purge.
+    ok_log = await cli_requests.handle_control_request(controller, req("mail.log", log_args))
+    assert ok_log["payload"].get("ok") is True and len(ok_log["payload"]["letters"]) == 1
+    ok_purge = await cli_requests.handle_control_request(controller, req("mail.purge", purge_args))
+    assert ok_purge["payload"].get("ok") is True and ok_purge["payload"]["deleted"] == 1
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM mail_letters").scalar() == 0
+
+
+def test_step2_first_letter_badge_reconciliation_fans_out_between_personal_managers(monkeypatch):
+    """P2 regression: clearing a shared first letter reconciles native badges across Personal Owner and Members."""
+    from types import SimpleNamespace
+    from core import web_push, web_push_notifications
+    from storage import web_push_service
+    from vibe.network_position import BindingState
+
+    cfg = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(
+        instance_id="inst-p", instance_kind="personal", enabled=True, has_credential=lambda name: True,
+    )))
+    monkeypatch.setattr(web_push_notifications, "_load_notification_config", lambda: (cfg, None))
+    monkeypatch.setattr(web_push_notifications, "_paired_instance_id", lambda c: "inst-p")
+    monkeypatch.setattr("vibe.network_position.binding_state", lambda c: BindingState.BOUND)
+
+    owner_ctx = AuthorizationContext(is_remote=True, instance_role="owner", subject="owner-1", instance_id="inst-p", instance_kind="personal", instance_access_source="owner")
+    member_ctx = AuthorizationContext(is_remote=True, instance_role="member", subject="member-1", instance_id="inst-p", instance_kind="personal", instance_access_source="email")
+    subs = [
+        {"user_key": "local", "endpoint": "https://apns.test/1"},
+        {"user_key": "remote:owner-1", "endpoint": "https://apns.test/2"},
+        {"user_key": "remote:member-1", "endpoint": "https://apns.test/3"},
+        {"user_key": "remote:viewer-1", "endpoint": "https://apns.test/4"},
+    ]
+    monkeypatch.setattr(web_push, "is_native_relay_subscription", lambda sub: True)
+    monkeypatch.setattr(web_push_service, "list_enabled", lambda conn: subs)
+
+    def fake_verify(conn, config, key):
+        if key == "remote:owner-1":
+            return owner_ctx
+        if key == "remote:member-1":
+            return member_ctx
+        raise web_push_notifications._WorkspaceSkip("not_manager")
+
+    monkeypatch.setattr(web_push_notifications, "_stored_remote_personal_manager", fake_verify)
+    # Member clearing first letter reconciles Owner (remote + local), skipping Viewer.
+    targets_from_member = web_push_notifications._other_personal_manager_badges("remote:member-1")
+    assert set(targets_from_member) == {"local", "remote:owner-1"}
+    # Owner clearing first letter reconciles Member (and local), skipping Viewer.
+    targets_from_owner = web_push_notifications._other_personal_manager_badges("remote:owner-1")
+    assert set(targets_from_owner) == {"local", "remote:member-1"}
+    # Organization Avibe fans out to nobody.
+    cfg.remote_access.vibe_cloud.instance_kind = "organization"
+    assert web_push_notifications._other_personal_manager_badges("remote:owner-1") == {}

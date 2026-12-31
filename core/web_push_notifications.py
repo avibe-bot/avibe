@@ -105,6 +105,7 @@ class _PendingBadgeReconciliation:
     revision: int
     context: AuthorizationContext | None
     expand_owner: bool
+    expand_mail_managers: bool = False
     retry_attempts: int = 0
     delay_seconds: float = BADGE_RECONCILIATION_DELAY_SECONDS
     wakeup: threading.Event = field(default_factory=threading.Event)
@@ -1100,6 +1101,35 @@ def _stored_remote_owner(conn, config, key: str) -> tuple[AuthorizationContext, 
     return context, binding, generation
 
 
+def _stored_remote_personal_manager(conn, config, key: str) -> AuthorizationContext:
+    """Verify a current Personal-instance manager (Owner or Member) from local grant state."""
+    from storage import device_registry, remote_access_authorization_service as grants
+    from vibe import remote_access
+    from vibe.authorization import InstanceAuthorizationError, require_manager
+
+    cloud = config.remote_access.vibe_cloud
+    if cloud.instance_kind == "organization":
+        raise _WorkspaceSkip("workspace_organization_no_mail")
+    subject = key.removeprefix("remote:")
+    binding = remote_access.device_binding(config)
+    generation = grants.instance_binding_generation(
+        instance_id=cloud.instance_id, instance_kind=cloud.instance_kind, conn=conn,
+    )
+    if generation is None or device_registry.binding_retired(conn, binding):
+        raise _WorkspaceSkip("workspace_binding_not_current")
+    account = grants.load_scoped_in_transaction(
+        conn, instance_id=cloud.instance_id, subject=subject, scope_kind="instance", scope_ref=cloud.instance_id,
+    )
+    context = remote_access.accepted_link_account_context(config, account, binding_gate=True)
+    if not context or not context.is_remote or context.subject != subject or context.instance_kind == "organization":
+        raise _WorkspaceSkip("workspace_grant_unavailable")
+    try:
+        require_manager(context)
+    except InstanceAuthorizationError:
+        raise _WorkspaceSkip("workspace_not_manager") from None
+    return context
+
+
 def _workspace_owner_metadata(conn, principal) -> dict[str, Any]:
     """Only local reads, including after waiting for another delivery or the issuer."""
     from vibe.network_position import BindingState, binding_state
@@ -1371,18 +1401,11 @@ def _badge_count_for_user_key(
 
 
 def first_letters(conn, context: AuthorizationContext | None) -> int:
-    """How many of them stand in the Inbox. For who manages a Personal Avibe; no context is this computer."""
+    """How many of them stand in the Inbox. For human Personal managers; no context is this computer."""
     from core import mail_key_notices
-    from vibe.authorization import InstanceAuthorizationError, require_manager
+    from vibe import mailboxes
 
-    if context is not None:
-        if context.instance_kind == "organization":
-            return 0
-        try:
-            require_manager(context)
-        except InstanceAuthorizationError:
-            return 0
-    return len(mail_key_notices.rows(conn))
+    return len(mail_key_notices.rows(conn)) if mailboxes.can_read_letters(context) else 0
 
 
 def _owner_delivery_lock(user_key: str):
@@ -1467,6 +1490,41 @@ def _other_owner_badges(reader: str) -> dict[str, AuthorizationContext | None]:
     return targets
 
 
+def _other_personal_manager_badges(reader: str) -> dict[str, AuthorizationContext | None]:
+    """Other native-push Personal managers whose first-letter badge shares this Avibe's strangers list."""
+    from core.web_push import is_native_relay_subscription
+    from storage.db import sqlite_engine_scope
+    from vibe.network_position import BindingState, binding_state
+
+    config, _ = _load_notification_config()
+    if (not _paired_instance_id(config) or binding_state(config) is not BindingState.BOUND
+            or not config.remote_access.vibe_cloud.has_credential("session_secret")
+            or config.remote_access.vibe_cloud.instance_kind == "organization"):
+        return {}
+    targets: dict[str, AuthorizationContext | None] = {}
+    with sqlite_engine_scope() as engine, engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        if reader != "local":
+            if not reader.startswith("remote:"):
+                return {}
+            try:
+                _stored_remote_personal_manager(conn, config, reader)
+            except _WorkspaceSkip:
+                return {}
+        keys = {sub["user_key"] for sub in web_push_service.list_enabled(conn) if is_native_relay_subscription(sub)}
+        for key in keys - {reader}:
+            if key == "local":
+                targets[key] = None
+            elif key.startswith("remote:"):
+                try:
+                    targets[key] = _stored_remote_personal_manager(conn, config, key)
+                except _WorkspaceSkip:
+                    continue
+                except Exception:
+                    logger.warning("web push badge: could not verify a remote personal manager")
+    return targets
+
+
 def schedule_badge_reconciliation(
     user_key: str,
     context: AuthorizationContext | None,
@@ -1475,7 +1533,21 @@ def schedule_badge_reconciliation(
     _queue_badge_reconciliation(user_key, context, expand_owner=True)
 
 
-def _queue_badge_reconciliation(user_key: str, context: AuthorizationContext | None, *, expand_owner: bool) -> None:
+def schedule_first_letter_badge_reconciliation(
+    user_key: str,
+    context: AuthorizationContext | None,
+) -> None:
+    """Reconcile shared first-letter badge counts across Personal managers (Owner and Members)."""
+    _queue_badge_reconciliation(user_key, context, expand_owner=False, expand_mail_managers=True)
+
+
+def _queue_badge_reconciliation(
+    user_key: str,
+    context: AuthorizationContext | None,
+    *,
+    expand_owner: bool,
+    expand_mail_managers: bool = False,
+) -> None:
     user_key = user_key.strip() if isinstance(user_key, str) else ""
     if not user_key:
         return
@@ -1487,12 +1559,14 @@ def _queue_badge_reconciliation(user_key: str, context: AuthorizationContext | N
                 revision=1,
                 context=context,
                 expand_owner=expand_owner,
+                expand_mail_managers=expand_mail_managers,
             )
             start_worker = True
         else:
             pending.revision += 1
             pending.context = context
             pending.expand_owner |= expand_owner
+            pending.expand_mail_managers |= expand_mail_managers
             pending.retry_attempts = 0
             pending.delay_seconds = BADGE_RECONCILIATION_DELAY_SECONDS
             pending.wakeup.set()
@@ -1532,13 +1606,21 @@ def _badge_reconciliation_worker(user_key: str) -> None:
             context = pending.context
             # Consume only the coalesced read. A retry or a sibling wake must not bounce back.
             expand_owner = pending.expand_owner
+            expand_mail_managers = pending.expand_mail_managers
             pending.expand_owner = False
+            pending.expand_mail_managers = False
         if expand_owner:
             try:
                 for key, owner in _other_owner_badges(user_key).items():
                     _queue_badge_reconciliation(key, owner, expand_owner=False)
             except Exception:
                 logger.warning("web push badge: could not find other owner subscriptions")
+        if expand_mail_managers:
+            try:
+                for key, manager in _other_personal_manager_badges(user_key).items():
+                    _queue_badge_reconciliation(key, manager, expand_owner=False, expand_mail_managers=False)
+            except Exception:
+                logger.warning("web push badge: could not find other personal manager subscriptions")
         retry_after = None
         try:
             retry_after = _reconcile_badge_for_owner(user_key, context)

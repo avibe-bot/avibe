@@ -559,6 +559,9 @@ def can_receive_workbench_event(
     try:
         if event_type in {MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT}:
             require_manager(context)
+            resolved = context if isinstance(context, AuthorizationContext) else context_from_session_payload(context)
+            if resolved.instance_kind == "organization":
+                return False
         else:
             require_instance_role(context, required_workbench_event_role(event_type))
     except InstanceAuthorizationError:

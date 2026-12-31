@@ -3279,6 +3279,18 @@ async def enforce_instance_role_capabilities():
     return None
 
 
+@app.before_request
+async def record_http_mail_admission():
+    """Capture human-browser mail admission on the request context so indirect projections
+    (quoted letters, inbox first-letters, SSE) enforce the same header/org/role guard."""
+    if getattr(g, "mobile_device_route", False):
+        g.mail_human_admitted = False
+        return None
+    context = getattr(g, "authorization_context", None)
+    g.mail_human_admitted = _can_manage_mail(context)
+    return None
+
+
 def _permissions_error_response(error: Exception):
     from storage.migrations import ServiceUpdatePending
     from vibe import permissions
@@ -6829,13 +6841,14 @@ def _mail_person(context) -> None:
 
 
 def _can_manage_mail(context) -> bool:
-    from vibe.authorization import InstanceAuthorizationError, require_manager
+    from vibe.authorization import InstanceAuthorizationError, instance_owner_context
+    from vibe.mailboxes import is_organization_instance
 
     try:
-        require_manager(context)
+        _mail_person(context if context is not None else instance_owner_context())
     except InstanceAuthorizationError:
         return False
-    return True
+    return not is_organization_instance(context)
 
 
 #: Who may write to whom without being asked, which letter a partner gets in the user's name, and which one avibe.bot reads: only he
@@ -6894,7 +6907,9 @@ def _mail_friends(context, action: str, data, *, acts: bool) -> tuple[dict, int]
     before = stand() if acts else 0
     answer = request_friends(_projects_engine, context, action, data)
     if before and stand() != before:
-        web_push_notifications.schedule_badge_reconciliation(_notification_user_key_for_context(context), context)
+        web_push_notifications.schedule_first_letter_badge_reconciliation(
+            _notification_user_key_for_context(context), context,
+        )
     return answer
 
 
@@ -11744,13 +11759,8 @@ def _session_experiments(context) -> dict[str, bool]:
         if engine is None:
             return flags
         with engine.connect() as conn:
-            if mailboxes.letters_released(conn):
-                try:
-                    _mail_person(context)
-                except InstanceAuthorizationError:
-                    pass
-                else:
-                    flags['letters'] = True
+            if mailboxes.letters_released(conn) and _can_manage_mail(context):
+                flags['letters'] = True
     except Exception:
         # Bootstrap also runs before the instance database is available.
         logger.debug('Session experiments unavailable during bootstrap', exc_info=True)
@@ -18149,6 +18159,9 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
 
     stream_via = "direct" if _is_direct_ingress_request() else "other"
     authorization_context = getattr(g, "authorization_context", None)
+    stream_mail_admitted = getattr(g, "mail_human_admitted", None)
+    if stream_mail_admitted is None:
+        stream_mail_admitted = _can_manage_mail(authorization_context)
     remote_session_identity = getattr(g, "remote_session_identity", None)
     remote_session_payload = getattr(g, "remote_session_payload", None)
     fence = getattr(g, "workbench_stream_fence", None)
@@ -18312,6 +18325,11 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                         if event_type == "authorization.session-revoked":
                             await check()
                         continue
+                    if event_type in {MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT}:
+                        from vibe.mailboxes import is_organization_instance
+
+                        if not stream_mail_admitted or is_organization_instance(authorization_context):
+                            continue
                     if not local_owner or not _local_owner_event_passes_through(
                         authorization_context, event_type, payload, topic_engine,
                     ):
@@ -18452,7 +18470,7 @@ def inbox_list():
             bot_session_ids=bots,
         )
         result["unread_by_category"] = category_counts
-        if context is None or (context.instance_kind != "organization" and _can_manage_mail(context)):  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
+        if _can_manage_mail(context):  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
             from core import mail_key_notices
 
             result["first_letters"] = mail_key_notices.rows(conn)

@@ -23,6 +23,41 @@ from vibe.binding_admission import reset_in_progress
 from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
 
 
+def is_organization_instance(context: AuthorizationContext | None = None) -> bool:
+    """True when the caller or this Avibe's configured pairing is an Organization instance."""
+    if context is not None and context.instance_kind == "organization":
+        return True
+    try:
+        cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return bool(context is not None and context.is_remote)
+    return cloud.instance_kind == "organization"
+
+
+def can_read_letters(context: AuthorizationContext | None) -> bool:
+    """True iff a human Personal manager may see letter metadata/previews on this path.
+
+    Honors the active HTTP request's ``g.mail_human_admitted`` decision (blocking Agent/delegated
+    headers such as ``X-Avibe-Session-Id`` or ``X-Avibe-Delegated-Caller``) as well as ambient
+    ``current_invocation_authority()``, role/subject checks, and Organization exclusion.
+    """
+    from vibe.ui_compat import _g_var
+
+    http_g = _g_var.get(None)
+    if http_g is not None and getattr(http_g, "mail_human_admitted", None) is False:
+        return False
+    if current_invocation_authority() is not None:
+        return False
+    if context is not None:
+        try:
+            require_manager(context)
+        except InstanceAuthorizationError:
+            return False
+    return not is_organization_instance(context)
+
+
 def authorize(context: AuthorizationContext, local: bool, headers) -> None:
     require_manager(context)
     if (not (context.is_remote or local) or current_invocation_authority() is not None
