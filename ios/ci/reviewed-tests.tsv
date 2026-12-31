@@ -472,7 +472,6 @@ AvibeTests	DirectPathAppTests	testAColdStartOpensTheLastInstanceBeforeTheAccount
 AvibeTests	DirectPathAppTests	testAColdStartPastTheConfirmationsLifetimeAsksAvibeBotBeforeOpening	GATING	22.2	session lifetime: asks before opening
 AvibeTests	DirectPathAppTests	testADifferentInstanceOpenedMeanwhileRefusesTheLateRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	28.1	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testADropOverASignInPageReopensOnlyWhenTheInstanceIsBack	NIGHTLY	30.3	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testADropOverTheDeviceConfirmationReopensOnlyWhenTheInstanceIsBack	NIGHTLY	30.3	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice	NIGHTLY	27.5	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn	GATING	6.4	restored to gate (#4795): never locked out of an instance by a connection choice: a failed open under direct-only goes back to automatic and opens again, and each Retry on the failure screen tries another way in (the listener, then WebKit's own path)
 AvibeTests	DirectPathAppTests	testAHandOverActsOnlyWhileTheHostsPathIsUsableAndOnlyForTheSoleDocument	NIGHTLY	6.0	other functional flow
@@ -494,7 +493,6 @@ AvibeTests	DirectPathAppTests	testARestoredInstanceOpensAcrossThePushUpdateItSta
 AvibeTests	DirectPathAppTests	testARetryPressedWhileThePortIsSomeoneElsesIsMadeByItselfWhenThePortIsFree	NIGHTLY	17.4	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testAReturnThatCannotBindItsPortKeepsThePageSaysSoAfterTheWaitAndRecoversByItself	NIGHTLY	8.2	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testARevertOverASignInPageLeavesThePage	NIGHTLY	5.7	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testARevertOverTheDeviceConfirmationLeavesThePage	NIGHTLY	5.7	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testARoutedOpenAndRetryAreHeldUntilTheReturnSettles	NIGHTLY	5.9	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testARuntimeAbandonedAtRegistrationEndsItsDirectSelection	NIGHTLY	12.1	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testASignOutDuringTheOpenReturnsToTheList	GATING	14.3	sign-out during open
@@ -601,7 +599,6 @@ AvibeTests	DirectPathAppTests	testTenConsecutiveSwitchesOpenWhenEachProviderUpda
 AvibeTests	DirectPathAppTests	testTenConsecutiveSwitchesOpenWithNotificationsOn	NIGHTLY	65.5	B: demoted (not main path / not a boundary): open an instance, ten times
 AvibeTests	DirectPathAppTests	testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport	NIGHTLY	65.7	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testTheBackgroundCountsTheDirectRelayOnTheIrohTransportsPathOnceInEitherOrder	DELETE	15.5	counts a path under host timing (bind 2.8 s > 2 s wait failed it on CI); the count is covered by DirectIrohTransportTests
-AvibeTests	DirectPathAppTests	testTheDeviceConfirmationKeepsTheOpenSettledThereAndBack	GATING	0.1	a person confirming a new device must not lose the page
 AvibeTests	DirectPathAppTests	testTheDirectOnlyAndMeasureSurface	NIGHTLY	2.0	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testTheDirectPreferenceSurfaceTakesOnlyKnownModes	NIGHTLY	1.9	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testTheEventScriptDispatchesOnlyInADocumentOfItsOrigin	NIGHTLY	2.0	open/recovery flow the owner meets in an RC
@@ -1340,7 +1337,6 @@ AvibeTests	NativePushCoordinatorTests	testUnsubscribeRetryingAPendingRevokeKeeps
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeScopesTheRecordToAccountAndInstanceOrigin	GATING	0.0	class default
 AvibeTests	NavigationPolicyTests	testACachedPageEnforcesTheCSPItWasServedWith	NIGHTLY	2.6	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testADepartedAddressIsRemovedOnlyAfterTwoAnswersADayApart	GATING	0.0	main path / document-trust boundary
-AvibeTests	NavigationPolicyTests	testADeviceConfirmationThatCannotBeReachedLeavesThePageThatSentThere	GATING	2.0	a person confirming a new device must not lose the page
 AvibeTests	NavigationPolicyTests	testALiveDocumentCountsOnlyOnPositiveEvidence	GATING	16.7	restored to gate (#4795): device-link admission: a document is live only on positive evidence (200 for a Workbench URL, no redirect, no service worker)
 AvibeTests	NavigationPolicyTests	testALiveLoadKeepsItsPageOnlyWhenItsSecurityHeadersMatch	NIGHTLY	13.6	page-cache family stays NIGHTLY as a whole: a live load keeps its page only when its security headers match; cached-page behaviour, not the device-link admission
 AvibeTests	NavigationPolicyTests	testAMarkedCachedPageWaitsOutAnUnreachableInstance	NIGHTLY	7.6	navigation/appearance flow
@@ -1412,7 +1408,6 @@ AvibeTests	NavigationPolicyTests	testSignedInFixtureRejectsBootstrapFailureOnThe
 AvibeTests	NavigationPolicyTests	testSubframesUseWebKitDefaultsExceptForExternalApplicationSchemes	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testTheCachedPageConnectsOrLoadsLiveForSignIn	NIGHTLY	7.2	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testTheCachedPageSwitchesInstancesBeforeConnecting	NIGHTLY	1.0	navigation/appearance flow
-AvibeTests	NavigationPolicyTests	testTheDeviceConfirmationStaysInTheViewAndIsNoSignIn	GATING	0.0	boundary: exact origin, no bridge
 AvibeTests	NavigationPolicyTests	testWebViewFactoryUsesTheSameKeyboardLayoutForPrimaryAndChild	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testWorkbenchDrawsUnderTheStatusBarAndChildWindowsKeepTheSafeArea	NIGHTLY	3.6	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testWorkbenchPadsTheHomeIndicatorOnceAndOrdinaryDocumentsKeepTheAutomaticInset	NIGHTLY	2.8	navigation/appearance flow
