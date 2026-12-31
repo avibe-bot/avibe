@@ -383,5 +383,5 @@ def test_without_the_switch_and_without_a_key_nothing_is_offered(install, monkey
 
 
 @pytest.mark.parametrize("body", [{}, {"answer": None}, {"answer": "x"}, {"answer": {}, "more": 1}, {"answer": {"x": "y" * 20000}}])
-def test_what_is_no_answer_is_refused(install, monkeypatch, his, body):  # noqa: F811
+def test_what_is_no_answer_is_refused(install, monkeypatch, his, short_name, body):  # noqa: F811
     assert post(knock(install, monkeypatch), "/auth/new-device/passkey", body or {"nothing": 1}).status_code == 400
