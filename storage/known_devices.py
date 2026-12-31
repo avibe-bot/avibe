@@ -241,9 +241,11 @@ def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: s
 
 
 def retire(conn, binding: str) -> None:
+    from storage import device_passkeys
     from storage.device_guard import unpin
 
     unpin(conn)
+    device_passkeys.retire(conn, binding)
     conn.execute(mails.delete().where(mails.c.device_key.in_(select(known.c.key).where(known.c.binding == binding))))
     conn.execute(known.delete().where(known.c.binding == binding))
 

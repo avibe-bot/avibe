@@ -1,0 +1,182 @@
+"""The owner's passkey as the third way to let in a new device (docs/plans/new-device-sign-in.md, Part 3).
+
+For who is away from home without any confirmed device. The key belongs to a name of its own, ``confirm.avibe.bot``, and never to
+the Vault. A touch signs a word, this Avibe's address and bytes made here for one question of one browser, so that an answer cannot
+be borrowed by another Avibe, another browser or another question. Every function runs under the caller's write lock.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import secrets
+from typing import Any, Mapping, NamedTuple
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.sqlite import insert
+
+from storage import device_guard
+from storage.models import remote_device_passkey_asks as asks
+from storage.models import remote_device_passkeys as keys
+from storage.models import remote_known_devices as known
+from storage.vault_webauthn import WebAuthnVerificationError, b64decode, challenge_hash, passkey_provider, verify_assertion, verify_registration
+
+PAGE, NAME = "https://confirm.avibe.bot", "confirm.avibe.bot"
+MOST, MOST_WRONG = 5, 5
+ASK_SECONDS = 120
+MAKE, PROVE = "make", "prove"
+_ADDRESS = re.compile(r"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.avibe\.bot)")
+
+
+class Ask(NamedTuple):
+    """What the page is handed. ``bytes``: the question's own; ``user``: under which handle a new key is filed."""
+
+    bytes: str
+    user: str | None = None
+
+
+def address(public_url: str | None) -> str | None:
+    """The name the page shows and the touch signs. An Avibe under a domain of its own has no such way."""
+    match = _ADDRESS.fullmatch((public_url or "").rstrip("/").lower())
+    return match[1] if match else None
+
+
+def signs(word: str, name: str, raw: bytes) -> bytes:
+    return hashlib.sha256(f"avibe-confirm:v1:{word}\n{name}\n".encode() + raw).digest()
+
+
+def listed(conn, binding: str) -> list[dict[str, Any]]:
+    return [dict(row) for row in conn.execute(select(keys).where(keys.c.binding == binding).order_by(keys.c.made_at, keys.c.key)).mappings()]
+
+
+def way(conn, row: Mapping[str, Any]) -> str | None:
+    """Whether the waiting page has this way: ``ask``, ``spent`` after too many wrong answers, or None. For the owner's own account only."""
+    if row["standing"] != device_guard.WAITING or row["subject"] != device_guard.owner_of(conn):
+        return None
+    if not conn.scalar(select(func.count()).select_from(keys).where(keys.c.binding == row["binding"])):
+        return None
+    return "spent" if (conn.scalar(select(asks.c.wrong).where(asks.c.about == row["key"])) or 0) >= MOST_WRONG else "ask"
+
+
+def ask(conn, *, binding: str, about: str, name: str, browser: str | None, now: int) -> Ask:
+    """A question good once and for two minutes. A new one ends the one before; the wrong answers go on being counted."""
+    waits = select(known.c.key).where(known.c.standing == device_guard.WAITING)
+    conn.execute(asks.delete().where(asks.c.until <= now, asks.c.about.not_in(waits)))
+    raw, user = secrets.token_bytes(32), secrets.token_bytes(16) if about == MAKE else None
+    values = dict(binding=binding, challenge=challenge_hash(signs(MAKE if about == MAKE else PROVE, name, raw)), browser=browser,
+                  user_handle=user and user.hex(), until=now + ASK_SECONDS)
+    conn.execute(insert(asks).values(about=about, wrong=0, **values).on_conflict_do_update(index_elements=["about"], set_=values))
+    return Ask(_text(raw), user and _text(user))
+
+
+def _text(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _asked(conn, binding: str, credential: Any):
+    """The question this answers, by what was signed. Nothing of it is believed before the signature is checked."""
+    try:
+        said = json.loads(b64decode(credential["response"]["clientDataJSON"]))
+        challenge = challenge_hash(b64decode(said["challenge"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return conn.execute(select(asks).where(asks.c.challenge == challenge, asks.c.binding == binding)).mappings().first()
+
+
+def _spend(conn, about: str, *, wrong: bool = False) -> None:
+    conn.execute(asks.update().where(asks.c.about == about).values(challenge=None, wrong=asks.c.wrong + wrong))
+
+
+def make(conn, *, binding: str, credential: Any, made_on: str | None, now: int) -> str:
+    """Keep a new key. Returns ``made``, ``late`` (its question is gone or too old), ``full`` or ``wrong``."""
+    asked = _asked(conn, binding, credential)
+    if asked is None or asked["about"] != MAKE:
+        return "late"
+    _spend(conn, MAKE)
+    if asked["until"] <= now:
+        return "late"
+    held = listed(conn, binding)
+    if len(held) >= MOST:
+        return "full"
+    try:
+        new = verify_registration(credential, expected_challenge_hash=asked["challenge"], expected_origin=PAGE, rp_id=NAME)
+    except (WebAuthnVerificationError, ValueError):
+        return "wrong"
+    if any(each["credential_id"] == new.credential_id for each in held):
+        return "wrong"
+    ways = credential["response"].get("transports")
+    keeper = passkey_provider(new, [each for each in ways if isinstance(each, str)] if isinstance(ways, list) else [])
+    conn.execute(keys.insert().values(
+        key=secrets.token_hex(16), binding=binding, credential_id=new.credential_id, public_key=new.public_key, alg=new.alg,
+        sign_count=new.sign_count, user_handle=asked["user_handle"], keeper=None if keeper == "unknown" else keeper, made_on=made_on, made_at=now))
+    return "made"
+
+
+def remove(conn, *, binding: str, key: str) -> bool:
+    return bool(conn.execute(keys.delete().where(keys.c.binding == binding, keys.c.key == key)).rowcount)
+
+
+def retire(conn, binding: str) -> None:
+    conn.execute(asks.delete().where(asks.c.binding == binding))
+    conn.execute(keys.delete().where(keys.c.binding == binding))
+
+
+def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tuple[str, Mapping[str, Any] | None]:
+    """An answer that a browser brings back.
+
+    ``yes``: its own request is let in. ``no``, ``expired``, ``gone``: what became of that request meanwhile; a no wins here too.
+    ``again``: this answer was not good, ``spent``: nor will another be. ``late``: the two minutes were over.
+    ``stray``: another browser asked for it, the one sign that somebody else is at the door. That request is ended. With it the
+    request itself, where the touch was by one of his keys: once, for the answer is spent in the same write.
+    """
+    asked = _asked(conn, binding, credential)
+    mine = device_guard.of_browser(conn, binding, browser)
+    if asked is None or asked["about"] == MAKE:
+        if mine is None:
+            return "stray", None
+        if way(conn, mine) is None:
+            return _became(mine, now), None  # The same page once more, after its answer was taken.
+        conn.execute(asks.update().where(asks.c.about == mine["key"]).values(wrong=asks.c.wrong + 1))
+        return ("spent" if way(conn, mine) == "spent" else "again"), None
+    row = device_guard.by_key(conn, binding, asked["about"])
+    held = _touched(conn, binding, credential, asked["challenge"])
+    if asked["browser"] != browser:
+        _spend(conn, asked["about"])
+        if row is None or row["standing"] != device_guard.WAITING:
+            return "stray", None
+        device_guard.answer(conn, binding=binding, key=row["key"], yes=False, by="passkey", device=None, actor="passkey", actor_subject=None, now=now)
+        return "stray", row if held else None
+    if asked["until"] <= now:
+        _spend(conn, asked["about"])
+        return "late", None
+    if row is None:
+        return "gone", None
+    if way(conn, row) != "ask":  # Answered meanwhile, no longer the owner's account, or too often wrong.
+        _spend(conn, row["key"])
+        return _became(row, now), None
+    _spend(conn, row["key"], wrong=held is None)
+    if held is None:
+        return ("spent" if way(conn, row) == "spent" else "again"), None
+    conn.execute(keys.update().where(keys.c.key == held["key"]).values(sign_count=held["now"], used_at=now))
+    return device_guard.answer(conn, binding=binding, key=row["key"], yes=True, by="passkey", device=None, actor="passkey",
+                               actor_subject=row["subject"], now=now), None
+
+
+def _became(row, now: int) -> str:
+    state = device_guard.state_of(row, now)
+    return {"waiting": "spent", "in": "yes", "refused": "no", "none": "gone"}.get(state, state)
+
+
+def _touched(conn, binding: str, credential: Any, challenge: str) -> dict[str, Any] | None:
+    """The key of his that signed this, or None. ``now``: its counter."""
+    for each in listed(conn, binding):
+        try:
+            found = verify_assertion(credential, credential_id=each["credential_id"], public_key=each["public_key"], alg=each["alg"],
+                                     stored_sign_count=each["sign_count"], expected_challenge_hash=challenge, expected_origin=PAGE, rp_id=NAME,
+                                     expected_user_handles=(bytes.fromhex(each["user_handle"]),))
+        except (WebAuthnVerificationError, ValueError, TypeError, AttributeError):
+            continue
+        return {**each, "now": found.sign_count}
+    return None

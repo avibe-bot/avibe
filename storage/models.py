@@ -2453,6 +2453,34 @@ remote_new_device_mails = Table(
     Column("next_at", Integer, nullable=False, index=True),
 )
 
+# The owner's passkeys for letting in a new device: public halves only, under a name of their own, never the Vault's.
+remote_device_passkeys = Table(
+    "remote_device_passkeys", metadata,
+    Column("key", String, primary_key=True),
+    Column("binding", String, nullable=False, index=True),
+    Column("credential_id", String, nullable=False),
+    Column("public_key", String, nullable=False),
+    Column("alg", Integer, nullable=False),
+    Column("sign_count", Integer, nullable=False),
+    Column("user_handle", String, nullable=False),
+    Column("keeper", String),
+    Column("made_on", String),
+    Column("made_at", Integer, nullable=False),
+    Column("used_at", Integer),
+)
+
+# One question each: a waiting request (its key), or ``make``. ``challenge``: what the touch has to sign, null once answered.
+remote_device_passkey_asks = Table(
+    "remote_device_passkey_asks", metadata,
+    Column("about", String, primary_key=True),
+    Column("binding", String, nullable=False),
+    Column("challenge", String),
+    Column("browser", String),
+    Column("user_handle", String),
+    Column("until", Integer, nullable=False),
+    Column("wrong", Integer, nullable=False),
+)
+
 remote_account_revocations = Table(
     "remote_account_revocations", metadata,
     Column("digest", String, primary_key=True),
