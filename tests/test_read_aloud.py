@@ -91,7 +91,7 @@ def test_nothing_of_a_message_is_lost_but_the_address_itself():
     assert said("avibe.bot 不保存录音，改在 main.py 里。") == "avibe.bot 不保存录音，改在 main.py 里。"
     assert said("It returns List<String> now.\n\nAnd this goes on.") == "It returns List now. And this goes on."
     assert said("<details>\n<summary>more</summary>\n\nInside.\n\n</details>\n\nAfter.") == "Inside. After."
-    assert said("按一下 ` 键，再回车。\n\n好了。") == "按一下 键，再回车。 好了。"
+    assert said("按一下 ` 键，再回车。\n\n好了。") == "按一下 键，再回车。好了。"
     # The voice box leaves such paragraphs out, as it did.
     assert speech_prose("It returns List<String> now.\n\nAnd this goes on.") == ""
     assert speech_prose("按一下 ` 键。") == "按一下"
