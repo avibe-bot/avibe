@@ -3,15 +3,19 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
-import { desktopEn as en } from '../i18n/desktop';
+import { desktopEn as en, desktopZh as zh } from '../i18n/desktop';
 import { AccountApp } from './AccountApp';
-import type { InstanceSwitch } from './bridge';
+import type { DesktopClientState, InstanceSwitch } from './bridge';
 
 const send = vi.hoisted(() => vi.fn(async () => null));
 const update = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 const bridge = vi.hoisted(() => ({ failed: false, error: null as string | null }));
 // What the shell reports for the selected instance; absent from a shell that predates it.
-const shown = vi.hoisted(() => ({ instance: undefined as unknown, switching: undefined as InstanceSwitch | undefined }));
+const shown = vi.hoisted(() => ({
+  instance: undefined as unknown,
+  switching: undefined as InstanceSwitch | undefined,
+  stateOverride: null as Partial<DesktopClientState> | null,
+}));
 vi.mock('./useAccountClient', () => ({
   useAccountClient: () => bridge.failed ? { error: 'bridge_unavailable', send, state: null } : ({
     error: bridge.error,
@@ -31,10 +35,11 @@ vi.mock('./useAccountClient', () => ({
       remote_auxiliary: 'disabled_incomplete',
       ...(shown.instance === undefined ? {} : { instance_update: shown.instance }),
       instance_switch: shown.switching,
+      ...shown.stateOverride,
     },
   }),
 }));
-afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); update.value = {}; bridge.failed = false; bridge.error = null; shown.instance = undefined; shown.switching = undefined; window.history.replaceState(null, '', '/'); });
+afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); update.value = {}; bridge.failed = false; bridge.error = null; shown.instance = undefined; shown.switching = undefined; shown.stateOverride = null; window.history.replaceState(null, '', '/'); });
 
 // ui/design: update/panel/trusted-view
 it('AUTH-SETUP-178 the trusted update view acts on this computer\'s desktop app with the same panel', async () => {
@@ -362,3 +367,77 @@ it('shows Opening on This device while returning local and reports failure on it
   expect(localRow.querySelector('[role="alert"]')!.textContent).toBe(en.desktopAccount.errors.request);
   expect(within(localRow as HTMLElement).getByRole('button', { name: en.common.retry })).toBeTruthy();
 });
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable after sign-in says signed in but not remembered, not a network error (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    shown.stateOverride = {
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    expect(screen.getByRole('alert').textContent).toBe(copy.desktopAccount.errors.credentialsNotSaved);
+    expect(screen.queryByText(copy.desktopAccount.errors.request)).toBeNull();
+  },
+);
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable when opening another instance says not opened on that instance row, not a network error (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=instances');
+    shown.stateOverride = {
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: null },
+      catalog: {
+        status: 'ready',
+        instances: [{
+          id: 'studio', name: 'Studio', host: 'studio.avibe.bot', url: 'https://studio.avibe.bot',
+          relationship: 'owner', owner_email: null, available: true,
+        }],
+      },
+    };
+    let finish!: (value: unknown) => void;
+    send.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as never);
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+
+    const studioRow = document.querySelector('[data-instance-id="studio"]')!;
+    fireEvent.click(studioRow.querySelector('button')!);
+    await act(async () => { finish({ ok: false, error: { code: 'credentials_unavailable' }, state: { generation: 4 } }); });
+    expect(studioRow.querySelector('[role="alert"]')!.textContent).toBe(copy.desktopAccount.errors.credentialsSwitchNotSaved);
+    expect(screen.queryByText(copy.desktopAccount.errors.request)).toBeNull();
+  },
+);
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable on switch recovery view (signed in) says not opened, not a network error (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=sign-out');
+    shown.stateOverride = {
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    expect(screen.getByRole('alert').textContent).toBe(copy.desktopAccount.errors.credentialsSwitchNotSaved);
+  },
+);
+
+it.each([['en', en], ['zh', zh]] as const)(
+  'credentials_unavailable when sign-out could not clear says signed out and press Retry, not a network error (%s)',
+  async (lng, copy) => {
+    window.history.replaceState(null, '', '/account/index.html?view=sign-out');
+    shown.stateOverride = {
+      account: { status: 'signed_out', identity: null, email: null, gate: null, methods: [] },
+      connection: { status: 'local', committed: { kind: 'local', name: 'This computer', instance_id: null }, pending: null },
+      enrollment: { status: 'unknown', instance_id: null, error_code: 'credentials_unavailable' },
+    };
+    const i18n = createInstance(); await i18n.init({ lng, resources: { [lng]: { translation: copy } } });
+    render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+    expect(screen.getByRole('alert').textContent).toBe(copy.desktopAccount.errors.credentialsNotCleared);
+    expect(screen.getByRole('button', { name: copy.common.retry })).toBeTruthy();
+    expect(screen.queryByText(copy.desktopAccount.errors.request)).toBeNull();
+  },
+);

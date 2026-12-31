@@ -76,7 +76,11 @@
       "upgrade": "This instance needs to upgrade Avibe before you can open it. Upgrade it on that computer, then retry.",
       "credentials": "The email or password is incorrect. Try again or use an email code.",
       "rateLimit": "Too many attempts. Wait a moment, then try again.",
-      "enrollReset": "Authenticator setup expired. Start again to add it."
+      "enrollReset": "Authenticator setup expired. Start again to add it.",
+      "credentialsNotSaved": "You're signed in, but this computer couldn't remember it. After you quit Avibe you'll need to sign in again.",
+      "credentialsSwitchNotSaved": "Not opened: this computer can't save your sign-in right now, so you're back on this computer. You can try again.",
+      "credentialsNotCleared": "You're signed out, but the sign-in saved on this computer couldn't be removed. Press Retry; you can sign in again once it's gone.",
+      "credentialsSignInBlocked": "This computer can't read or save sign-in data right now, so sign-in wasn't completed. Reopen Avibe and try again."
     },
     "localStatus": "{{name}} · {{status}}",
     "newEmailHelp": "New email addresses are registered automatically. No password needed.",

@@ -22,6 +22,7 @@ export type SignInErrorKey =
   | 'mobileApp.errors.requestNewCode'
   | 'mobileApp.errors.enterNewFactor'
   | 'mobileApp.errors.localRecords'
+  | 'desktopAccount.errors.credentialsSignInBlocked'
   | ProviderErrorKey
   | PasskeySignInErrorKey;
 /** What a Google, GitHub or Apple sign-in that did not finish says on the first step. */
@@ -90,6 +91,9 @@ export const pageErrorKey = (
   if (error.code === 'local_state_unavailable' || error.code === 'local_state_write_failed') {
     return 'mobileApp.errors.localRecords';
   }
+  if (error.code === 'credentials_unavailable') {
+    return 'desktopAccount.errors.credentialsSignInBlocked';
+  }
   if (operation === 'password') {
     if (error.code === 'invalid_credentials') return 'mobileApp.password.invalid';
     if (error.code === 'email_not_confirmed') return 'mobileApp.password.unconfirmed';
@@ -133,6 +137,9 @@ export const providerErrorKey = (
   // The account signed in but this iPhone could not keep its records: retrying cannot help.
   if (error.code === 'local_state_unavailable' || error.code === 'local_state_write_failed') {
     return 'mobileApp.errors.localRecords';
+  }
+  if (error.code === 'credentials_unavailable') {
+    return 'desktopAccount.errors.credentialsSignInBlocked';
   }
   switch (error.code) {
     // A closed window says nothing; so does an attempt that an account change (a sign-out
@@ -178,6 +185,8 @@ export const passkeySignInErrorKey = (error: SignInError): SignInErrorKey | null
     // An attempt an account change ended says nothing: the page follows that change.
     case 'stale_session':
       return null;
+    case 'credentials_unavailable':
+      return 'desktopAccount.errors.credentialsSignInBlocked';
     case 'passkey_cancelled':
       return 'signIn.passkey.incomplete';
     case 'passkey_unavailable':

@@ -531,7 +531,20 @@ export function AccountApp() {
     // Upgraded: native cleared runtime_too_old with the state it answered with; the row is as usual.
     setLocalUpgrade(answer === 'upgraded' ? undefined : 'failed');
   };
-  const explainError = (error: string) => t(error === 'bridge_unavailable' || error === 'bridge_incompatible' ? 'desktopAccount.errors.bridge' : error === 'instance_upgrade_required' ? 'desktopAccount.errors.upgrade' : error === 'invalid_credentials' ? 'desktopAccount.errors.credentials' : error === 'rate_limited' ? 'desktopAccount.errors.rateLimit' : error === 'invalid_otp' || error === 'invalid_code' ? 'desktopAccount.errors.code' : 'desktopAccount.errors.request');
+  const explainError = (error: string, context: 'page' | 'switch' | 'forget' = 'page') => {
+    if (error === 'credentials_unavailable') {
+      if (context === 'switch') return t('desktopAccount.errors.credentialsSwitchNotSaved');
+      if (context === 'page') {
+        if (view === 'sign-out') {
+          return t(state?.account.status === 'signed_in'
+            ? 'desktopAccount.errors.credentialsSwitchNotSaved'
+            : 'desktopAccount.errors.credentialsNotCleared');
+        }
+        if (state?.account.status === 'signed_in') return t('desktopAccount.errors.credentialsNotSaved');
+      }
+    }
+    return t(error === 'bridge_unavailable' || error === 'bridge_incompatible' ? 'desktopAccount.errors.bridge' : error === 'instance_upgrade_required' ? 'desktopAccount.errors.upgrade' : error === 'invalid_credentials' ? 'desktopAccount.errors.credentials' : error === 'rate_limited' ? 'desktopAccount.errors.rateLimit' : error === 'invalid_otp' || error === 'invalid_code' ? 'desktopAccount.errors.code' : 'desktopAccount.errors.request');
+  };
   // An install the instance refused or failed is told by its section (the shell's receipt says `failed`). Any
   // other failed action there, a check or a switch, has no such place, and keeps this page's notice.
   // A refusal that leaves no receipt (the shell busy, a selection under way, the offer changed) keeps it too.
@@ -551,8 +564,8 @@ export function AccountApp() {
   const thisComputer = (state?.local.runtime_too_old && !state.local.instance_id) || localUpgrade ? { line: <LocalTooOldLine phase={localUpgrade} onUpgrade={() => void upgradeLocal()} /> } : null;
   const switcher = state && <InstanceSwitcherView state={state} localInstanceId={state.local.instance_id ?? null} thisComputer={thisComputer}
     busy={busy} pendingId={returningLocal ? 'local' : nativeSwitch ? pendingRemote ?? null : failedPending ? null : state.connection.status === 'switching' ? state.connection.pending?.instance_id ?? null : busy && activeSelection ? activeSelection.id : null}
-    failure={activeSelection?.error && !nativeSwitch ? { instanceId: activeSelection.id, message: explainError(activeSelection.error) } : null}
-    switchError={nativeSwitch?.error_code === 'instance_upgrade_required' ? explainError(nativeSwitch.error_code) : null}
+    failure={activeSelection?.error && !nativeSwitch ? { instanceId: activeSelection.id, message: explainError(activeSelection.error, activeSelection.id === 'local' ? 'page' : 'switch') } : null}
+    switchError={nativeSwitch?.error_code === 'instance_upgrade_required' || nativeSwitch?.error_code === 'credentials_unavailable' ? explainError(nativeSwitch.error_code, 'switch') : null}
     onRetrySwitch={() => void act({ type: 'retry_instance_switch' })}
     returningLocal={returningLocal}
     onSignOut={signOut} onAdd={() => setView('add')} onSelect={(instance_id) => void act({ type: 'select_instance', instance_id })}
@@ -583,7 +596,7 @@ export function AccountApp() {
         onCodeChange={setCode}
         onVerify={() => void act({ type: 'finish_totp_enrollment', code })}
         onEnroll={() => void act({ type: 'begin_totp_enrollment' })} onLocal={() => { if (inClaim) exitClaim(); else void leave('return_local'); }} exitLabel={inClaim ? t('common.cancel') : undefined} />} />
-      {forgetFailure?.generation === state.generation && <p role="alert" className="mx-auto mt-4 w-full max-w-md text-sm leading-6 text-destructive-ink">{explainError(forgetFailure.code)}</p>}</>;
+      {forgetFailure?.generation === state.generation && <p role="alert" className="mx-auto mt-4 w-full max-w-md text-sm leading-6 text-destructive-ink">{explainError(forgetFailure.code, 'forget')}</p>}</>;
   let content: ReactNode;
   let centerLogin = false;
   if (!state) {
