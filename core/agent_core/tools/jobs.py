@@ -919,6 +919,10 @@ class LocalJobHost:
         """Why the host killed the job (``"timeout"``, or the caller's reason), if it did."""
         return _read_text(self._path(job_id, "stopped"))
 
+    def never_began(self, job_id: str) -> bool:
+        """Whether its wrapper has noted that the shell could not be started."""
+        return os.path.exists(self._path(job_id, "unstarted"))
+
     # --- maintenance (J5) -------------------------------------------------
 
     def prepare_prune(self) -> bool:
