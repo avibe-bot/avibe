@@ -920,7 +920,7 @@ def test_managed_watch_service_once_success_enqueues_hook_and_disables(tmp_path:
     # ManagedWatchService enqueues with the dedicated "watch" run_type (core/watches.py),
     # which scheduled_tasks dispatches like a hook_send but tags as trigger_kind="watch".
     assert pending[0].request_type == "watch"
-    assert pending[0].prompt == "The waiter finished.\n\nwaiter output"
+    assert pending[0].prompt == "The waiter finished.\n\n[Printed by its command:]\nwaiter output"
     assert (
         pending[0].metadata[WATCH_HOOK_OUTCOME_METADATA_KEY]
         == WATCH_HOOK_OUTCOME_EVENT
@@ -6563,7 +6563,7 @@ async def test_stateless_poll_wait_uses_requested_delay_without_retrying_notice(
 
     assert delays == [30, 90.0, 90.0]
     pending = request_store.list_pending()
-    assert [req.prompt for req in pending] == ["PR update\n\nPR comment #1"]
+    assert [req.prompt for req in pending] == ["PR update\n\n[Printed by its command:]\nPR comment #1"]
     saved = store.get_watch(watch.id)
     assert saved is not None
     assert saved.metadata.get("watch_retrying_since") is None
@@ -6805,7 +6805,7 @@ async def test_stateless_poll_wait_github_outage_over_one_hour_sends_no_notice_t
 
     assert ticks == 6
     pending = request_store.list_pending()
-    assert [req.prompt for req in pending] == ["PR update\n\nPR comment #99 after recovery"]
+    assert [req.prompt for req in pending] == ["PR update\n\n[Printed by its command:]\nPR comment #99 after recovery"]
     saved = store.get_watch(watch.id)
     assert saved is not None
     assert saved.metadata.get("watch_retrying_since") is None
@@ -7387,13 +7387,13 @@ def test_job_watch_missing_record_puts_report_before_watch_message(tmp_path: Pat
     ],
     ids=["event_exit_0", "forever_done_with_event"],
 )
-def test_real_watch_event_input_is_unchanged_byte_for_byte(
+def test_a_real_watch_event_brings_its_message_and_below_it_what_the_command_printed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
     cycle: _CycleResult,
 ) -> None:
-    """Real Watch events keep the exact byte-for-byte prompt shape (<message>\\n\\n<stdout>)."""
+    """To the byte: whoever reads it tells the note, which the line above names a writer for, from what anybody can have written."""
 
     event_message = "#493 is no longer an open draft at that head (line below)."
     store = ManagedWatchStore(tmp_path / "watches.json")
@@ -7431,4 +7431,4 @@ def test_real_watch_event_input_is_unchanged_byte_for_byte(
 
     pending = request_store.list_pending()
     assert len(pending) == 1
-    assert pending[0].prompt == f"{event_message}\n\n{cycle.stdout}"
+    assert pending[0].prompt == f"{event_message}\n\n[Printed by its command:]\n{cycle.stdout}"

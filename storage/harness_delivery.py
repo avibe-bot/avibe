@@ -221,13 +221,14 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
     A small model took "delete the old drafts", which it had written itself, for the yes the user had not given yet
     (Product, 2026-12-27). The Session that set it is on record with it; one set at a terminal names nobody. The Run took a
     copy along with the words, so a change made since says nothing about these. What a Session waits for says so itself
-    (``storage.matters.whose``). What the command of a Watch printed stands below a line of its own (``core.watches.PRINTED``).
+    (``storage.matters.whose``). Of a Watch that is said of the note alone: what its command printed can be the user's own yes,
+    and stands below a line of its own (``core.watches.PRINTED``).
     """
     from storage.rooms import address_of
 
     result = {}
-    for run_id, metadata, created_at in conn.exec_driver_sql("""
-        SELECT r.id, r.metadata_json, d.created_at
+    for run_id, kind, metadata, created_at in conn.exec_driver_sql("""
+        SELECT r.id, r.run_type, r.metadata_json, d.created_at
         FROM json_each(?) j CROSS JOIN agent_runs r ON r.id = j.value LEFT JOIN run_definitions d ON d.id = r.definition_id
         WHERE (r.run_type, r.source_kind) IN (VALUES ('scheduled', 'scheduler'), ('watch', 'watch'))""", (json.dumps(run_ids),)):
         try:
@@ -238,7 +239,8 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
             when = ""
             with suppress(Exception):  # Without a time that can be read, the writer alone.
                 when = f" {datetime.fromisoformat(words['at'].replace('Z', '+00:00')).astimezone():%m-%d %H:%M}"
-            result[run_id] = f"noted by {'you' if words['by'] == receiver else address_of(words['by'], conn=conn)}{when}"
+            by = f"by {'you' if words['by'] == receiver else address_of(words['by'], conn=conn)}{when}"
+            result[run_id] = f"noted {by}" if kind == "watch" else f"written {by}, not by the user"
         except Exception:
             # What nobody can read must never keep a Task from starting.
             logging.getLogger(__name__).warning("The writer of Run=%s could not be read", run_id, exc_info=True)

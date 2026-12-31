@@ -2394,7 +2394,7 @@ class ManagedWatchService:
             error=None,
             event_detected=True,
             disable=watch.mode == "once",
-            prompt=_build_prompt(watch.message or watch.prefix, result.stdout),
+            prompt=_build_prompt(watch.message or watch.prefix, result.stdout, printed=True),
             metadata_updates=metadata_updates,
             require_activation=require_activation,
         )
@@ -3064,7 +3064,7 @@ class ManagedWatchService:
                     error=None,
                     disable=True,
                     event_detected=event,
-                    prompt=_build_prompt(watch.message or watch.prefix, result.stdout) if event else None,
+                    prompt=_build_prompt(watch.message or watch.prefix, result.stdout, printed=True) if event else None,
                     metadata_updates=_end_retrying(watch),
                     require_activation=cycle_activation,
                 )
@@ -4162,9 +4162,10 @@ def _end_retrying(watch: ManagedWatch) -> dict[str, Any] | None:
 PRINTED = "[Printed by its command:]"
 
 
-def _build_prompt(prefix: Optional[str], body: Optional[str]) -> str:
-    note, printed = (prefix or "").strip(), (body or "").strip()
-    return "\n\n".join(filter(None, (note, f"{PRINTED}\n{printed}" if note and printed else printed)))
+def _build_prompt(prefix: Optional[str], body: Optional[str], *, printed: bool = False) -> str:
+    """``printed``: the body is what the command of the Watch printed, and not a report of Avibe's own about it."""
+    note, text = (prefix or "").strip(), (body or "").strip()
+    return "\n\n".join(filter(None, (note, f"{PRINTED}\n{text}" if printed and note and text else text)))
 
 
 def _is_quiet_cycle(result: "_CycleResult") -> bool:
