@@ -2519,7 +2519,7 @@ def recorded_pid_matches(path: Path, pid: int, *, timeout_seconds: float = 0.5, 
     return token == record.start_token
 
 
-def recorded_pid_reused(path: Path, pid: int, *, timeout_seconds: float = 0.5) -> bool:
+def recorded_pid_reused(path: Path, pid: int, *, timeout_seconds: float = 0.05) -> bool:
     """Whether another program has this number by now: both starts are known, and they differ. What cannot be compared is not."""
     from storage.lock import MigrationLockTimeout
 
