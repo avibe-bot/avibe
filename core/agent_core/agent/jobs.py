@@ -68,6 +68,9 @@ class TrackingJobHost:
     def stop_reason(self, job_id: str) -> Optional[str]:
         return self.host.stop_reason(job_id)
 
+    def never_began(self, job_id: str) -> bool:
+        return self.host.never_began(job_id)
+
     async def hand_over(self, job_id: str) -> str:
         task = asyncio.create_task(self.host.hand_over(job_id))
         try:

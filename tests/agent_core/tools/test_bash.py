@@ -235,9 +235,21 @@ async def test_who_wanted_to_speak_is_told_what_becomes_of_the_words(tmp_path, m
     assert [block.text for block in result.content][1:] == ([told] if told else [])
 
 
+async def test_the_host_an_agent_gives_its_tools_knows_all_that_they_ask(tmp_path, make_ctx):
+    """It passes on only what it names. For want of one name a shell that could not start was a fault of the tool, and nobody was told."""
+    from core.agent_core.tools.base import JobHost
+
+    asked = {name for name, value in vars(JobHost).items() if callable(value) and not name.startswith("_")}
+    assert "never_began" in asked and not [name for name in asked if not callable(getattr(TrackingJobHost, name, None))]
+    host = TrackingJobHost(LocalJobHost(str(tmp_path / "jobs"), shell=Shell(str(tmp_path / "no-such-shell"))))
+    ctx = make_ctx()
+    result = await BashTool(host).execute({"command": "vibe send main/1 <<'M'\nHi\nM"}, replace(ctx, env={**ctx.env, "AVIBE_SPEECH_CALL": "call"}))
+    assert result.is_error and result.details["never_ran"] is True and result.content[-1].text == SHOWN
+
+
 async def test_a_call_that_has_a_job_already_may_have_run(tmp_path, make_ctx):
     """As after a restart. The folder was there before it was asked for a second time."""
-    host = _host(tmp_path)
+    host = TrackingJobHost(_host(tmp_path))
     first = await BashTool(host).execute({"command": "echo one"}, make_ctx())
     again = await BashTool(host).execute({"command": "echo one"}, make_ctx())
     assert not first.is_error and again.is_error and "already has a job" in result_text(again) and "never_ran" not in again.details

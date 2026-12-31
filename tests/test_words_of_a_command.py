@@ -14,7 +14,8 @@ HI = "'Hi' | vibe send main/1"
 
 
 @pytest.mark.parametrize('command, said', [
-    (_heredoc('Hi'), 'Hi'), ("@'\n你好\n二\n'@ | vibe send main/1", '你好\n二'), ("vibe send main/1 @'\nHi\n'@", 'Hi'), (HI, 'Hi'), ("'It''s 6.' | vibe send main/1", "It's 6."),
+    (_heredoc('Hi'), 'Hi'), ("@'\n你好\n二\n'@ | vibe send main/1", '你好\n二'), ("vibe send main/1 @'\nHi\n'@", 'Hi'), ("vibe send main/1 @'\r\nOne.\r\nTwo.\r\n'@\r\n", 'One.\nTwo.'),
+    (_heredoc('One.\r\nTwo.\r'), 'One.\nTwo.'), (HI, 'Hi'), ("'It''s 6.' | vibe send main/1", "It's 6."),
     ("echo 'Hi' | vibe send main/1", 'Hi'), ('"D 盘还剩 40 GB。" | vibe send main/1', 'D 盘还剩 40 GB。'), ("'One.\nTwo.' | vibe send main/1", 'One.\nTwo.'), (HI + ' 2>&1', 'Hi'),
     # Nothing in front of them that they could be about.
     ("cd C:/shop; " + HI, 'Hi'), ("cd '/a b' && " + _heredoc('Hi'), 'Hi'), ("# say it\r\n\r\n  " + HI, 'Hi'), ("$x = 6\n" + HI, 'Hi'), ("export A='b c'\n" + _heredoc('Hi'), 'Hi'),
@@ -32,6 +33,10 @@ def test_words_that_stand_alone_are_read_as_they_stand(command, said):
     'npm run deploy && ' + _heredoc('Deployed.'), 'npm run deploy; ' + HI, _heredoc('I begin.') + '\nnpm run deploy && ' + _heredoc('Deployed.'), '$x = make; ' + HI, 'x=$(make); ' + _heredoc('Built.'),
     '$x = (make); ' + HI, 'X=1 make\n' + _heredoc('Built.'), 'cd $(make) && ' + _heredoc('Built.'), "true || " + HI,
     "if (Test-Path x) { 'It worked.' | vibe send main/1 } else { 'It failed.' | vibe send main/1 }",
+    *(f"{work}; {HI}" for work in ('$null = [IO.File]::Delete($p)', '$null = [System.IO.Directory]::CreateDirectory($d)', '$a = [Diagnostics.Process]::Start($p)',
+                                   '$w = [IO.StreamWriter]::new($p)')),
+    # What stands behind the text changes it.
+    "vibe send main/1 @'\nThere are {0} GB left.\n'@ -f $free", "vibe send main/1 (@'\nThere are {0} GB left.\n'@ -f $free)", "vibe send main/1 @'\nIt is NN.\n'@.Replace('NN', $n)",
     # Two texts are not one.
     "$private = @'\nFor me alone.\n'@\n@'\nHi\n'@ | vibe send main/1", "@'\nFor me alone.\n'@\n@'\nHi\n'@ | vibe send main/1",
     # An example, or a brief for somebody else.

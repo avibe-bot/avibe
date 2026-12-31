@@ -1,7 +1,7 @@
 """What a command that never began was to say with ``vibe send``, and to whom.
 
 It is read from its beginning, statement by statement, and only as a whole. In front of words may stand nothing but ``cd``, a comment, a
-plain assignment and other words: behind any work they can be a claim about it, and "Deployed, it is live." was shown for a chain of
+plain assignment and other words (a PowerShell can do work by ``[Type]::Method()`` too): behind any work they can be a claim about it, and "Deployed, it is live." was shown for a chain of
 which nothing had run (2026-12-31). Everything else is not read at all, and its writer is asked for the words once more.
 """
 from __future__ import annotations
@@ -12,7 +12,8 @@ import shlex
 #: A text as it stands, whatever the shell: in single quotes, or in double ones without a sign that a shell replaces.
 _PLAIN = r"""'[^'\n]*'|"[^"$`\\\n]*\""""
 _STATEMENT = re.compile(rf"""\s*(?:
-      (?:vibe\ send\ (?P<to>[^\n|;&<>]*?)(?:<<'(?P<end>\w+)'[ \t]*\r?\n(?P<words>.*?)\n(?P=end)(?=[ \t]*(?:\r?\n|$)) | @'[ \t]*\r?\n(?P<behind>.*?)\r?\n'@)
+      (?:vibe\ send\ (?P<to>[^\n|;&<>]*?)<<'(?P<end>\w+)'[ \t]*\r?\n(?P<words>.*?)\n(?P=end)(?=[ \t]*(?:\r?\n|$))
+        | vibe\ send\ (?P<before>[^\n|;&<>()]*?)@'[ \t]*\r?\n(?P<behind>(?:(?!\r?\n'@).)*)\r?\n'@(?=[ \t]*(?:;|&&|\r?\n|$))
         | (?:@'[ \t]*\r?\n(?P<piped>(?:(?!\r?\n'@).)*)\r?\n'@
             | (?:(?:echo|Write-Output)[ \t]+)?(?:'(?P<single>(?:[^']|'')*)'|"(?P<double>[^"$`\\]*)"))
           [ \t]*\|[ \t]*vibe\ send\ (?P<heard>[^\n|;&<>]*))
@@ -20,7 +21,7 @@ _STATEMENT = re.compile(rf"""\s*(?:
     | (?:\#[^\n]*
         | (?:cd|Set-Location)[ \t]+(?:{_PLAIN}|[^\s;&|<>'"()`$]+)
         | (?:export[ \t]+)?\w+=(?:{_PLAIN}|[^\s;&|<>'"()`$]*)
-        | (?:(?:\$[\w:]+|\[[\w.]+\]::\w+)[ \t]*=[ \t]*)+(?:{_PLAIN}|\d+|\$\w+|\[[\w.]+\]::\w+(?:\(\$?\w*\))?))
+        | (?:(?:\$[\w:]+|\[[\w.]+\]::\w+)[ \t]*=[ \t]*)+(?:{_PLAIN}|\d+|\$\w+|\[[\w.]*Encoding\]::new\(\$?\w*\)|\[[\w.]+\]::\w+))
       [ \t]*(?:;|&&|\r?\n|$)
     )""", re.DOTALL | re.VERBOSE)
 #: Of the options that take a value the words behind them; with the first four nothing new is said here and now.
@@ -33,10 +34,10 @@ def said_in(command: str) -> list[tuple[str | None, str]] | None:
     at, said = 0, []
     while (found := _STATEMENT.match(command, at)) and found.end() > at:
         at = found.end()
-        arguments = found["to"] if found["to"] is not None else found["heard"]
+        arguments = next((found[each] for each in ("to", "before", "heard") if found[each] is not None), None)
         if arguments is not None:
-            single = (found["single"] or "").replace("''", "'")
-            said.append((_reader(arguments), found["words"] or found["behind"] or found["piped"] or found["double"] or single))
+            words = found["words"] or found["behind"] or found["piped"] or found["double"] or (found["single"] or "").replace("''", "'")
+            said.append((_reader(arguments), words.replace("\r\n", "\n").removesuffix("\r")))
     return None if "vibe send" in command[at:] else said
 
 
