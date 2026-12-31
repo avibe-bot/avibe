@@ -6,6 +6,7 @@ import type {
   DesktopRemoteUpdateResult,
   LogEntry,
   LogSource,
+  ProgramUpdateResult,
   StorageSlimCompactActionResult,
   StorageSlimOnlineActionResult,
   StorageSlimOnlineJob,
@@ -215,6 +216,22 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
         throw new ApiError('Update request failed', res.status, null);
       }
       return payloadJson as UpdateControlResult;
+    },
+    requestProgramUpdate: async (program: string): Promise<ProgramUpdateResult> => {
+      const { res, payloadJson } = await requestJson(
+        '/api/update/program',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ program }),
+        },
+        '/api/update/program',
+        { handleError: false },
+      );
+      if (!res.ok && typeof payloadJson?.error !== 'string') {
+        throw new ApiError('Program update request failed', res.status, null);
+      }
+      return payloadJson as ProgramUpdateResult;
     },
     browseDirectory: (
       path: string,

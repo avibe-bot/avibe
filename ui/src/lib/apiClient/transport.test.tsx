@@ -528,6 +528,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'removeVibeAgent',
   'reorderProjects',
   'requestDesktopUpdate',
+  'requestProgramUpdate',
   'requestUpdateControl',
   'resetVaultPasskey',
   'restartBackend',

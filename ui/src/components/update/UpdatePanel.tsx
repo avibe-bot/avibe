@@ -17,7 +17,8 @@ import { formatRelativeTime } from '@/lib/relativeTime';
 import { Button } from '../ui/button';
 import { badgeVariants } from '../ui/badge-variants';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
-import { isPrereleaseVersion, releaseNotesUrl } from './versions';
+import type { ProgramLayerTouch } from './types';
+import { formatVersion, isLayerVersion, isPrereleaseVersion, releaseNotesUrl } from './versions';
 import * as panelModels from './updatePanelModel';
 import type { UpdatePanelModel, UpdatePanelStatus, UpdateSubject } from './updatePanelModel';
 
@@ -36,6 +37,8 @@ export type UpdatePanelActions = {
   check?: { run: () => void; disabled?: boolean };
   /** Install the offered version (from a browser: ask the host to install it). */
   update?: { run: () => void; disabled?: boolean };
+  /** Switch back to the previous program layer (or sealed app). */
+  back?: { run: () => void; disabled?: boolean };
   /** Restart the standalone Runtime when an installed update could not restart automatically. */
   restart?: { run: () => void; disabled?: boolean };
   /** The desktop app's own prompt: skip this version, or ignore a remote request. */
@@ -85,6 +88,32 @@ function useSlowInstallNotice(enabled: boolean, startedAt?: string | null): bool
   return enabled && slow;
 }
 
+const TOUCH_KEY = {
+  database: 'update.layerTouch.database',
+  vault: 'update.layerTouch.vault',
+  'sign-in': 'update.layerTouch.signIn',
+} as const;
+
+function formatTouchesList(
+  touches: readonly ProgramLayerTouch[],
+  t: (key: typeof TOUCH_KEY[ProgramLayerTouch]) => string,
+  language: string,
+): string {
+  const items: string[] = [];
+  for (const touch of touches) {
+    const key = TOUCH_KEY[touch];
+    if (key) items.push(t(key));
+  }
+  if (items.length === 0) return '';
+  if (language.toLowerCase().startsWith('zh')) return items.join('、');
+  const [first, second] = items;
+  if (first === undefined) return '';
+  if (second === undefined) return first;
+  if (items.length === 2) return `${first} and ${second}`;
+  const last = items[items.length - 1] ?? '';
+  return `${items.slice(0, -1).join(', ')}, and ${last}`;
+}
+
 function useStatusCopy(
   status: UpdatePanelStatus | null,
   subject: UpdateSubject,
@@ -92,7 +121,7 @@ function useStatusCopy(
   installStartedAt?: string | null,
   suppressSlowNotice?: boolean,
 ): Copy | null {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   // Show the slow-network line only for a standalone Runtime while it answers
   // (never for Desktop's own post-download installer or an unreachable host).
   const slowInstall = useSlowInstallNotice(
@@ -107,8 +136,18 @@ function useStatusCopy(
     case 'current':
       // Ahead of the latest stable release on a pre-release: not "up to date", and nothing to downgrade to.
       return { tone: 'success', title: t(status.awaitingStable ? 'dashboard.awaitingStableRelease' : 'update.status.current') };
-    case 'available':
+    case 'available': {
       // Good news, not a warning: orange and red are for failures only.
+      if (status.layer) {
+        const detail = t('update.status.layerAvailableDetail', { count: status.layer.changes });
+        const what = formatTouchesList(status.layer.touches, t, i18n.resolvedLanguage ?? i18n.language ?? 'en');
+        return {
+          tone: 'info',
+          offer: true,
+          title: t('update.status.available'),
+          detail: what ? t('update.status.layerTouches', { detail, what }) : detail,
+        };
+      }
       return {
         tone: 'info',
         offer: true,
@@ -119,6 +158,7 @@ function useStatusCopy(
           : named ? t('update.status.availableAppDetail', { name: named.other })
             : subject === 'runtime' ? undefined : t('update.status.availableDetail'),
       };
+    }
     case 'auto-update-paused':
       // ui/design: update/panel/auto-update-paused
       return { tone: 'neutral', title: t('update.status.autoUpdatePaused'), plain: true };
@@ -163,17 +203,38 @@ function useStatusCopy(
     case 'verifying':
       return { tone: 'info', spin: true, title: t('update.status.verifying') };
     case 'rolled-back':
-      return { tone: 'warning', title: t('update.status.rolledBack', { version: status.version }), plain: true };
-    case 'updated':
+      return {
+        tone: 'warning',
+        title: status.version
+          ? t('update.status.rolledBack', { version: formatVersion(status.version) })
+          : t('update.status.rolledBackNoVersion'),
+        plain: true,
+      };
+    case 'withdrawn':
+      return {
+        tone: 'warning',
+        title: status.version
+          ? t('update.status.withdrawn', { version: formatVersion(status.version) })
+          : t('update.status.withdrawnNoVersion'),
+        plain: true,
+      };
+    case 'updated': {
+      const formatted = status.version ? formatVersion(status.version) : null;
       return {
         tone: 'success',
         // Beside another subject, the result names what was updated.
         title: named
-          ? status.version
-            ? t('update.status.updatedNamedTo', { name: named.name, version: status.version })
+          ? formatted
+            ? t('update.status.updatedNamedTo', { name: named.name, version: formatted })
             : t('update.status.updatedNamed', { name: named.name })
-          : status.version ? t('update.status.updatedTo', { version: status.version }) : t('update.status.updated'),
+          : formatted ? t('update.status.updatedTo', { version: formatted }) : t('update.status.updated'),
         detail: status.restarting ? t('update.status.restarting') : undefined,
+      };
+    }
+    case 'went-back':
+      return {
+        tone: 'success',
+        title: t('update.status.wentBackTo', { version: formatVersion(status.version) }),
       };
     case 'update-failed': {
       const reason = status.reason ?? 'failed';
@@ -207,9 +268,9 @@ function Setting({ label, hint, enabled, onChange, busy }: {
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="flex items-center justify-between gap-3 text-sm">
+    <div className="flex items-start justify-between gap-3 text-sm">
       <span className="shrink-0 text-muted">{label}</span>
-      <span className="flex min-w-0 items-center justify-end gap-1.5 text-right">{children}</span>
+      <span className="flex min-w-0 flex-wrap items-center justify-end gap-x-1.5 gap-y-1 text-right">{children}</span>
     </div>
   );
 }
@@ -218,6 +279,7 @@ function Offered({ model }: { model: UpdatePanelModel }) {
   const { t } = useTranslation();
   const offered = model.latest;
   if (!offered) return null;
+  const displayOffered = formatVersion(offered);
   const labelKey = model.latestIsStable
     ? 'update.row.latestStable'
     : model.latestIsBlocked
@@ -229,14 +291,14 @@ function Offered({ model }: { model: UpdatePanelModel }) {
         <span className={badgeVariants({ variant: 'info' })}>{t('dashboard.prereleaseBadge')}</span>
       )}
       <a
-        href={releaseNotesUrl(offered)}
+        href={model.latestUrl ?? releaseNotesUrl(offered)}
         target="_blank"
         rel="noreferrer"
         className="inline-flex min-w-0 items-center gap-1 rounded-sm font-mono font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         title={t('dashboard.releaseNotes')}
-        aria-label={t('dashboard.releaseNotesFor', { version: offered })}
+        aria-label={t('dashboard.releaseNotesFor', { version: displayOffered })}
       >
-        <span className="break-all">{offered}</span>
+        <span className={isLayerVersion(offered) ? 'whitespace-nowrap' : 'break-all'}>{displayOffered}</span>
         <ExternalLink size={12} className="shrink-0 text-muted" aria-hidden="true" />
       </a>
     </Row>
@@ -407,7 +469,8 @@ export function UpdatePanel({ model, actions, extra, title }: {
     ? actions.restart
       ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
       : null
-    : (status?.kind === 'available' || status?.kind === 'auto-update-paused') && actions.update
+    : (status?.kind === 'available' || status?.kind === 'auto-update-paused'
+      || (status?.kind === 'update-failed' && status.reason === 'disk-full')) && actions.update
       ? { label: t('update.action.update'), run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }
@@ -422,6 +485,14 @@ export function UpdatePanel({ model, actions, extra, title }: {
         }
         : null;
 
+  const back = model.programBack && actions.back
+    ? {
+      label: t('update.action.backTo', { version: formatVersion(model.programBack.version) }),
+      run: actions.back.run,
+      disabled: actions.back.disabled,
+    }
+    : null;
+
   return (
     <div data-update-panel data-update-status={status?.kind ?? 'none'} className="text-popover-foreground">
       <Header title={title ?? t('dashboard.versionAndUpdate')} check={actions.check} checking={checking} checkLabel={checkLabel} close={actions.close} />
@@ -430,7 +501,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
         {model.current && (
           // A source build has no release, only the package version its revision was built as.
           <Row label={t(status ? 'update.row.current' : 'update.row.package')}>
-            <span className="break-all font-mono font-medium text-foreground">{model.current}</span>
+            <span className="break-all font-mono font-medium text-foreground">{formatVersion(model.current)}</span>
           </Row>
         )}
         <Offered model={model} />
@@ -439,7 +510,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
         {model.rolledBackFrom && status?.kind !== 'rolled-back' && (
           <StatusNote
             status={{ kind: 'rolled-back', version: model.rolledBackFrom }}
-            copy={{ tone: 'warning', title: t('update.status.rolledBack', { version: model.rolledBackFrom }), plain: true }}
+            copy={{ tone: 'warning', title: t('update.status.rolledBack', { version: formatVersion(model.rolledBackFrom) }), plain: true }}
           />
         )}
         <StatusNote status={status} copy={copy} />
@@ -457,15 +528,27 @@ export function UpdatePanel({ model, actions, extra, title }: {
         {extra}
       </div>
 
-      {(lead || actions.skip) && (
-        <div className="flex items-center justify-end gap-2 border-t border-border px-4 py-3">
+      {(back || lead || actions.skip) && (
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border px-4 py-3">
+          {back && (
+            <Button
+              variant="ghost"
+              size="xs"
+              className="mr-auto max-w-full min-w-0 text-muted hover:text-foreground"
+              onClick={back.run}
+              disabled={back.disabled}
+              title={back.label}
+            >
+              <span className="truncate">{back.label}</span>
+            </Button>
+          )}
           {actions.skip && (
             <Button variant="ghost" size="xs" onClick={actions.skip.run} disabled={actions.skip.disabled}>
               {t(actions.skip.ignoreRequest ? 'dashboard.desktopRemoteUpdateIgnore' : 'dashboard.skipUpdate')}
             </Button>
           )}
           {lead && (
-            <Button variant="brand" size="xs" onClick={lead.run} disabled={lead.disabled}>
+            <Button variant="brand" size="xs" className="shrink-0" onClick={lead.run} disabled={lead.disabled}>
               {lead.icon}
               {lead.label}
             </Button>

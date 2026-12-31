@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compareVersions, keepCheckedOffer } from './versions';
+import { compareVersions, formatVersion, installRunning, keepCheckedOffer, layerBeatsAppOffer, releaseTag } from './versions';
 import type { UpdateSnapshot } from './types';
 
 describe('compareVersions', () => {
@@ -10,6 +10,53 @@ describe('compareVersions', () => {
     }
     expect(compareVersions('3.2', '3.2.0')).toBe(0);
     expect(compareVersions('3.2.8-rc.1', '3.2.8rc1')).toBe(0);
+    expect(compareVersions('3.3.0rc11.post7305', '3.3.0rc12')).toBeLessThan(0);
+    expect(compareVersions('3.3.0rc11.post7305', '3.3.0')).toBeLessThan(0);
+    expect(compareVersions('3.3.0rc11.post7305', '3.3.0rc11')).toBeGreaterThan(0);
+  });
+});
+
+describe('program layer version helpers', () => {
+  it('formats .post layer versions with a middle dot and leaves other versions unchanged', () => {
+    expect(formatVersion('3.3.0rc11.post7305')).toBe('3.3.0rc11 · 7305');
+    expect(formatVersion('3.3.0-rc.11.post7305')).toBe('3.3.0rc11 · 7305');
+    expect(formatVersion('3.3.0.post42')).toBe('3.3.0 · 42');
+    expect(formatVersion('3.3.0rc11')).toBe('3.3.0rc11');
+    expect(formatVersion('3.3.0')).toBe('3.3.0');
+    expect(formatVersion('3.0.1.dev33+g1df6865a1.d20260608')).toBe('3.0.1.dev33+g1df6865a1.d20260608');
+    // Idempotent when already formatted.
+    expect(formatVersion('3.3.0rc11 · 7305')).toBe('3.3.0rc11 · 7305');
+  });
+
+  it('builds GitHub release tags for pre-releases and stable releases', () => {
+    expect(releaseTag('3.3.0rc11')).toBe('gh-v3.3.0rc11');
+    expect(releaseTag('3.3.0-rc.11')).toBe('gh-v3.3.0rc11');
+    expect(releaseTag('3.3.0')).toBe('v3.3.0');
+  });
+
+  it('lets a ready layer beat no app offer or an older/equal app offer, while a newer app wins', () => {
+    expect(layerBeatsAppOffer('3.3.0rc11.post7305', null)).toBe(true);
+    expect(layerBeatsAppOffer('3.3.0rc11.post7305', '3.3.0rc11')).toBe(true);
+    expect(layerBeatsAppOffer('3.3.0rc11.post7305', '3.3.0rc11.post7305')).toBe(true);
+    expect(layerBeatsAppOffer('3.3.0rc11.post7305', '3.3.0rc12')).toBe(false);
+    expect(layerBeatsAppOffer('3.3.0rc11.post7305', '3.3.0')).toBe(false);
+    expect(layerBeatsAppOffer(null, '3.3.0rc12')).toBe(false);
+  });
+
+  it('treats program_layer.change === changing as a running install', () => {
+    const base: UpdateSnapshot = { current: '3.3.0rc11', latest: null, has_update: false, error: null, managed_by: 'desktop' };
+    expect(installRunning({
+      ...base,
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, back: null, left: null, change: 'changing' },
+    })).toBe(true);
+    expect(installRunning({
+      ...base,
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, back: null, left: null, change: 'failed' },
+    })).toBe(false);
+    expect(installRunning({
+      ...base,
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, back: null, left: null, change: null },
+    })).toBe(false);
   });
 });
 

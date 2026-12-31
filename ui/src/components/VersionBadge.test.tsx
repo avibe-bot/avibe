@@ -13,7 +13,7 @@ import { DESKTOP_CLIENT_STATE_EVENT } from '../desktop/bridge';
 import clientStates from '../desktop/__fixtures__/instance-client-v1/states.json';
 // Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
 import windowsPipFixture from './update/__fixtures__/windows_pip_self_update.json';
-import type { DesktopRemoteUpdateResult, UpdateControlResult, VersionInfo, UpgradeResult } from '../context/ApiContext';
+import type { DesktopRemoteUpdateResult, ProgramUpdateResult, UpdateControlResult, VersionInfo, UpgradeResult } from '../context/ApiContext';
 import { ApiError } from '../lib/apiClient/transport';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
@@ -28,6 +28,7 @@ const api = vi.hoisted(() => ({
   requestDesktopUpdate: vi.fn<(...args: unknown[]) => Promise<DesktopRemoteUpdateResult>>(),
   doUpgrade: vi.fn<(...args: unknown[]) => Promise<UpgradeResult>>(async () => ({ ok: true, message: 'Upgrade successful', output: null, restarting: false })),
   requestUpdateControl: vi.fn<(...args: unknown[]) => Promise<UpdateControlResult>>(async () => ({ ok: true, request_id: 'control-1' })),
+  requestProgramUpdate: vi.fn<(...args: unknown[]) => Promise<ProgramUpdateResult>>(async () => ({ ok: true, restart: {} })),
 }));
 const defaultDesktopInvoke = vi.hoisted(() => async (command: string): Promise<unknown> => {
   if (command === 'desktop_update_state') {
@@ -64,6 +65,7 @@ beforeEach(() => {
   authorization.capabilities.is_instance_owner = true;
   api.getVersion.mockReset().mockResolvedValue({ current: '9.9.9', latest: '10.0.0', has_update: true, managed_by: 'desktop' });
   api.requestDesktopUpdate.mockReset().mockResolvedValue({ ok: true, request_id: 'request-1', delivery: 'prompt' });
+  api.requestProgramUpdate.mockReset().mockResolvedValue({ ok: true, restart: {} });
 });
 
 afterEach(() => {
@@ -2705,5 +2707,298 @@ describe('Windows pip self-update block contract', () => {
     expect(await screen.findByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
     expect(screen.getByText(notice)).toBeTruthy();
     expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_rollback_dismiss');
+  });
+});
+
+describe('program layer updates in VersionBadge', () => {
+  const ready = {
+    name: '7305-ecea7b1e0362',
+    version: '3.3.0rc11.post7305',
+    touches: ['database', 'sign-in'] as ('database' | 'vault' | 'sign-in')[],
+    changes: 4,
+  };
+
+  it('formats active layer in the version chip without version skew, sends POST /api/update/program, waits past 2 min while host answers changing, and reloads on new current', async () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    vi.stubGlobal('location', { ...window.location, reload });
+
+    desktopInvoke.mockImplementation(async (command: string) => {
+      if (command === 'desktop_update_state') {
+        return {
+          phase: 'current',
+          latest: null,
+          channel: 'test',
+          prereleases: true,
+          skippedVersion: null,
+          interactive: false,
+          hostActions: ['check', 'prereleases', 'auto_update', 'install'],
+        };
+      }
+      if (command === 'plugin:event|listen') return 1;
+      return undefined;
+    });
+
+    const initial: VersionInfo = {
+      current: '3.3.0rc11.post7301',
+      latest: null,
+      has_update: false,
+      error: null,
+      managed_by: 'desktop',
+      phase: 'current',
+      desktop_version: '3.3.0-rc.11',
+      prereleases: true,
+      auto_update: false,
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+      program_layer: {
+        active: '7301-aaaa11112222',
+        sealed_version: '3.3.0rc11',
+        ready,
+        back: { name: 'sealed', version: '3.3.0rc11' },
+        left: null,
+        change: null,
+      },
+    };
+    api.getVersion.mockResolvedValue(initial);
+    renderInShell('3.3.0-rc.11', '3.3.0rc11.post7301', null, true, initial);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    const chip = document.querySelector<HTMLButtonElement>('[data-version-chip]')!;
+    expect(chip.textContent).toContain('3.3.0rc11 · 7301');
+    // No version skew tooltip because sealed_version matches shellVersion.
+    expect(chip.title).not.toContain('3.3.0-rc.11');
+    expect(chip.title).toContain('3.3.0rc11 · 7301');
+
+    fireEvent.click(chip);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByRole('button', { name: i18n.t('update.action.backTo', { version: '3.3.0rc11' }) })).toBeTruthy();
+
+    // Host answers `change: "changing"` for 2.5 minutes (e.g. fetching engine), then drops for 4s, then returns on 7305.
+    const changing: VersionInfo = { ...initial, program_layer: { ...initial.program_layer!, change: 'changing' } };
+    const switched: VersionInfo = {
+      ...initial,
+      current: '3.3.0rc11.post7305',
+      program_layer: {
+        active: ready.name,
+        sealed_version: '3.3.0rc11',
+        ready: null,
+        back: { name: '7301-aaaa11112222', version: '3.3.0rc11.post7301' },
+        left: null,
+        change: null,
+      },
+    };
+    api.getVersion.mockResolvedValue(changing);
+
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(api.requestProgramUpdate).toHaveBeenCalledExactlyOnceWith(ready.name);
+    expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_install', expect.anything());
+    expect(screen.getByText(i18n.t('update.status.restarting'))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Back to|换回/ })).toBeNull();
+
+    // 150 s while answering `changing`: still restarting, never times out.
+    await act(async () => { await vi.advanceTimersByTimeAsync(150_000); });
+    expect(screen.getByText(i18n.t('update.status.restarting'))).toBeTruthy();
+    expect(reload).not.toHaveBeenCalled();
+
+    // Brief 4 s outage while service restarts, then answers with 7305.
+    api.getVersion.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(screen.getByText(i18n.t('update.status.restarting'))).toBeTruthy();
+
+    api.getVersion.mockResolvedValue(switched);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.getByText(i18n.t('update.status.updatedTo', { version: '3.3.0rc11 · 7305' }))).toBeTruthy();
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('sends back on Back button press and shows Back on {{version}} + reloads when current changes', async () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    vi.stubGlobal('location', { ...window.location, reload });
+
+    const running: VersionInfo = {
+      current: '3.3.0rc11.post7301',
+      latest: null,
+      has_update: false,
+      error: null,
+      managed_by: 'desktop',
+      phase: 'current',
+      desktop_version: '3.3.0rc11',
+      prereleases: true,
+      auto_update: false,
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+      program_layer: {
+        active: '7301-aaaa11112222',
+        sealed_version: '3.3.0rc11',
+        ready: null,
+        back: { name: 'sealed', version: '3.3.0rc11' },
+        left: null,
+        change: null,
+      },
+    };
+    api.getVersion.mockResolvedValue(running);
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    const chip = document.querySelector<HTMLButtonElement>('[data-version-chip]')!;
+    expect(chip.textContent).toContain('3.3.0rc11 · 7301');
+
+    fireEvent.click(chip);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+
+    api.getVersion.mockResolvedValue({
+      ...running,
+      current: '3.3.0rc11',
+      program_layer: { active: null, sealed_version: '3.3.0rc11', ready, back: null, left: null, change: null },
+    });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.backTo', { version: '3.3.0rc11' }) }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(api.requestProgramUpdate).toHaveBeenCalledExactlyOnceWith('back');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.getByText(i18n.t('update.status.wentBackTo', { version: '3.3.0rc11' }))).toBeTruthy();
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('handles refusal, change=failed, 2-minute outage timeout, post-restart left, and non-manager hiding', async () => {
+    vi.useFakeTimers();
+    const base: VersionInfo = {
+      current: '3.3.0rc11',
+      latest: null,
+      has_update: false,
+      error: null,
+      managed_by: 'desktop',
+      phase: 'current',
+      desktop_version: '3.3.0rc11',
+      prereleases: true,
+      auto_update: false,
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+      program_layer: {
+        active: null,
+        sealed_version: '3.3.0rc11',
+        ready,
+        back: { name: '7298-bbbb33334444', version: '3.3.0rc11.post7298' },
+        left: null,
+        change: null,
+      },
+    };
+
+    // Non-manager sees neither Update nor Back.
+    authorization.capabilities.can_manage_instance = false;
+    api.getVersion.mockResolvedValue(base);
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-version-chip]')!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Back to|换回/ })).toBeNull();
+    cleanup();
+
+    // Refusal `no_update_available` -> gone.
+    authorization.capabilities.can_manage_instance = true;
+    api.requestProgramUpdate.mockResolvedValueOnce({ ok: false, error: 'no_update_available' });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-version-chip]')!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(i18n.t('update.failure.gone.title'))).toBeTruthy();
+    cleanup();
+
+    // `change === "failed"` after press -> "The update didn't finish".
+    api.getVersion.mockResolvedValue(base);
+    api.requestProgramUpdate.mockResolvedValueOnce({ ok: true, restart: {} });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-version-chip]')!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    api.getVersion.mockResolvedValue({ ...base, program_layer: { ...base.program_layer!, change: 'failed' } });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.getByText(i18n.t('update.failure.failed.title'))).toBeTruthy();
+    cleanup();
+
+    // No answer for 2 minutes -> "The update didn't finish".
+    api.getVersion.mockResolvedValue(base);
+    api.requestProgramUpdate.mockResolvedValueOnce({ ok: true, restart: {} });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-version-chip]')!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    api.getVersion.mockRejectedValue(new TypeError('Failed to fetch'));
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000 + 120_000); });
+    expect(screen.getByText(i18n.t('update.failure.failed.title'))).toBeTruthy();
+    cleanup();
+
+    // Post-restart rollback arrives as new `left` with `change: null` -> shows gold rollback note.
+    api.getVersion.mockResolvedValue(base);
+    api.requestProgramUpdate.mockResolvedValueOnce({ ok: true, restart: {} });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-version-chip]')!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    api.getVersion.mockResolvedValue({
+      ...base,
+      program_layer: {
+        active: null,
+        sealed_version: '3.3.0rc11',
+        ready: null,
+        back: null,
+        left: { version: ready.version, why: 'failed' },
+        change: null,
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.3.0rc11 · 7305' }))).toBeTruthy();
+  });
+
+  it('shows Restarting on another open page when program_layer.change === changing and reloads when current changes', async () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    vi.stubGlobal('location', { ...window.location, reload });
+
+    const changing: VersionInfo = {
+      current: '3.3.0rc11',
+      latest: null,
+      has_update: false,
+      error: null,
+      managed_by: 'desktop',
+      phase: 'current',
+      desktop_version: '3.3.0rc11',
+      prereleases: true,
+      auto_update: false,
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+      program_layer: {
+        active: null,
+        sealed_version: '3.3.0rc11',
+        ready,
+        back: null,
+        left: null,
+        change: 'changing',
+      },
+    };
+    api.getVersion.mockResolvedValue(changing);
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-version-chip]')!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByText(i18n.t('update.status.restartingHost'))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+
+    api.getVersion.mockResolvedValue({
+      ...changing,
+      current: '3.3.0rc11.post7305',
+      program_layer: { active: ready.name, sealed_version: '3.3.0rc11', ready: null, back: { name: 'sealed', version: '3.3.0rc11' }, left: null, change: null },
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    expect(reload).toHaveBeenCalledOnce();
   });
 });

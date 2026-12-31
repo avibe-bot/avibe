@@ -43,10 +43,28 @@ export function releasePrecedes(version: string, other: string): boolean {
   return false;
 }
 
+const LAYER_POST = /^(.+?)\.post(\d+)$/;
+
+/** Whether a version string names a program layer (`.post<number>`). */
+export function isLayerVersion(version: string): boolean {
+  return LAYER_POST.test(normalizeVersion(version));
+}
+
+/** Display form of a version: a program layer `3.3.0rc11.post7305` reads `3.3.0rc11 · 7305`;
+ *  versions without `.post` are unchanged. */
+export function formatVersion(version: string): string {
+  const match = LAYER_POST.exec(normalizeVersion(version));
+  return match ? `${match[1]} · ${match[2]}` : version;
+}
+
 /** Release candidates are published as GitHub-only `gh-vX.Y.ZrcN` tags (docs/release.md). */
+export function releaseTag(version: string): string {
+  const normalized = normalizeVersion(version);
+  return isPrereleaseVersion(normalized) ? `gh-v${normalized}` : `v${normalized}`;
+}
+
 export function releaseNotesUrl(version: string): string {
-  const tag = isPrereleaseVersion(version) ? `gh-v${version}` : `v${version}`;
-  return `https://github.com/avibe-bot/avibe/releases/tag/${encodeURIComponent(tag)}`;
+  return `https://github.com/avibe-bot/avibe/releases/tag/${encodeURIComponent(releaseTag(version))}`;
 }
 
 /** PEP 440 order of two versions: negative when `a` precedes `b`; null when either does not parse. */
@@ -99,11 +117,23 @@ export function remoteRequestSettled(request: DesktopRemoteUpdateRequest | null 
     && (request.phase !== 'completed' || normalizeVersion(current) === normalizeVersion(request.target)));
 }
 
+/** Whether a ready program layer is offered over any desktop app update:
+ *  the layer wins unless the app's offered version is strictly newer. */
+export function layerBeatsAppOffer(
+  readyVersion: string | null | undefined,
+  appOfferVersion: string | null | undefined,
+): boolean {
+  if (!readyVersion) return false;
+  if (!appOfferVersion) return true;
+  return (compareVersions(appOfferVersion, readyVersion) ?? 0) <= 0;
+}
+
 /** An install or its restart is under way on this Avibe: an install reported in `install` (standalone
- *  Runtime or host-started desktop install), or a desktop-managed host's unsettled `remote_request`. */
+ *  Runtime or host-started desktop install), a program layer change, or a desktop-managed host's unsettled `remote_request`. */
 export function installRunning(info: UpdateSnapshot | null | undefined): boolean {
   if (!info) return false;
   if (info.install) return true;
+  if (info.program_layer?.change === 'changing') return true;
   // Every phase before the request settles, the host's check and its wait for someone there included.
   return Boolean(info.remote_request && !remoteRequestSettled(info.remote_request, info.current));
 }

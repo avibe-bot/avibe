@@ -3,8 +3,23 @@
 // desktop-managed host), and a standalone Runtime's package check all map onto
 // this one model, so the same computer reads the same on every surface.
 import type { DesktopUpdateState } from '../../lib/desktopShell';
-import type { UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
-import { activeSelfUpdateBlock, isPrereleaseVersion, normalizeVersion, releasePrecedes, remoteRequestSettled } from './versions';
+import type {
+  ProgramLayerReady,
+  ProgramLayerStatus,
+  ProgramLayerTouch,
+  UpdateSnapshot as VersionInfo,
+  UpgradeOutcome,
+} from './types';
+import {
+  activeSelfUpdateBlock,
+  isPrereleaseVersion,
+  layerBeatsAppOffer,
+  normalizeVersion,
+  releaseNotesUrl,
+  releasePrecedes,
+  releaseTag,
+  remoteRequestSettled,
+} from './versions';
 
 export { remoteRequestSettled };
 
@@ -13,12 +28,17 @@ export type UpdateSubject = 'this-desktop' | 'host-desktop' | 'runtime';
 
 export type UpdateFailure =
   | 'failed' | 'install' | 'requires-host' | 'declined' | 'expired' | 'timeout'
-  | 'unreachable' | 'busy' | 'gone' | 'not-managed' | 'rejected' | 'setting';
+  | 'unreachable' | 'busy' | 'gone' | 'not-managed' | 'rejected' | 'setting' | 'disk-full';
 
 export type UpdatePanelStatus =
   | { kind: 'checking' }
   | { kind: 'current'; awaitingStable?: boolean }
-  | { kind: 'available'; version: string }
+  | {
+      kind: 'available';
+      version: string;
+      /** Present when the offered update is a pre-downloaded program layer. */
+      layer?: { name: string; changes: number; touches: ProgramLayerTouch[] };
+    }
   | { kind: 'auto-update-paused'; version: string }
   | { kind: 'not-checked' }
   /** A desktop-managed host whose desktop app has published no result: the only time the neutral line is true. */
@@ -36,8 +56,10 @@ export type UpdatePanelStatus =
   | { kind: 'restart-blocked' }
   | { kind: 'self-update-blocked'; code: string; message: string }
   | { kind: 'verifying' }
-  | { kind: 'rolled-back'; version: string }
+  | { kind: 'rolled-back'; version: string | null }
+  | { kind: 'withdrawn'; version: string | null }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
+  | { kind: 'went-back'; version: string }
   | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean };
 
 export type UpdatePanelModel = {
@@ -45,9 +67,15 @@ export type UpdatePanelModel = {
   current: string | null;
   /** The newer version this computer can install, or the latest stable while running a newer pre-release. */
   latest: string | null;
+  /** Link for `latest` when it is not a GitHub release tag (e.g. a program layer compare view). */
+  latestUrl?: string | null;
   latestIsStable?: boolean;
   /** The newer version cannot be installed in place (`status.kind === 'self-update-blocked'`). */
   latestIsBlocked?: boolean;
+  /** The previous program a desktop-managed host can switch back to immediately. */
+  programBack?: { name: string; version: string } | null;
+  /** The ready program layer offered by this model (absent when the desktop app's own update is offered). */
+  programOffer?: ProgramLayerReady | null;
   prereleases: { enabled: boolean } | null;
   autoUpdate?: { enabled: boolean } | null;
   /** A desktop-managed host whose desktop app is too old to take a check or a setting from here. */
@@ -347,5 +375,200 @@ export function modelFromRuntime(info: VersionInfo, {
       : installing ? installStartedAt : null,
     suppressSlowInstallNotice: disconnected,
     status,
+  };
+}
+
+export type ProgramLayerAction = 'update' | 'back';
+
+/** Container view state for a program layer switch started on this page. */
+export type ProgramLayerView = {
+  requesting: boolean;
+  action?: ProgramLayerAction | null;
+  error: string | null;
+  waiting: boolean;
+  fromVersion?: string | null;
+  timedOut?: boolean;
+};
+
+const PROGRAM_ERRORS: Record<string, UpdateFailure> = {
+  update_in_progress: 'busy',
+  no_update_available: 'gone',
+  not_desktop_managed: 'not-managed',
+  disk_full: 'disk-full',
+};
+
+const APP_INSTALL_KINDS = new Set<UpdatePanelStatus['kind']>([
+  'requesting',
+  'awaiting-host',
+  'downloading',
+  'installing',
+  'restarting',
+  'verifying',
+  'database-migrating',
+]);
+
+function layerRevision(name: string | null | undefined): string | null {
+  if (!name) return null;
+  const dash = name.indexOf('-');
+  if (dash < 0 || dash === name.length - 1) return null;
+  return name.slice(dash + 1);
+}
+
+/** GitHub compare URL from the currently running program (active layer or sealed release tag) to the ready layer. */
+export function programLayerCompareUrl(
+  programLayer: Pick<ProgramLayerStatus, 'active' | 'sealed_version'>,
+  ready: Pick<ProgramLayerReady, 'name' | 'version'>,
+): string {
+  const to = layerRevision(ready.name);
+  const from = layerRevision(programLayer.active) ?? releaseTag(programLayer.sealed_version);
+  if (!to || !from) return releaseNotesUrl(normalizeVersion(ready.version));
+  return `https://github.com/avibe-bot/avibe/compare/${encodeURIComponent(from)}...${encodeURIComponent(to)}`;
+}
+
+/** Layers program-layer state onto any base `UpdatePanelModel`.
+ *  Returns `model` untouched when `programLayer` is absent or null. */
+export function withProgramLayer(
+  model: UpdatePanelModel,
+  programLayer: ProgramLayerStatus | null | undefined,
+  current: string | null | undefined,
+  view?: ProgramLayerView,
+): UpdatePanelModel {
+  if (!programLayer) return model;
+
+  const normalizedCurrent = current ? normalizeVersion(current) : null;
+  const shownCurrent = programLayer.active && normalizedCurrent ? normalizedCurrent : model.current;
+  const appInFlight = Boolean(model.status && APP_INSTALL_KINDS.has(model.status.kind));
+
+  const ready = programLayer.ready;
+  const readyVersion = ready ? normalizeVersion(ready.version) : null;
+  const appOfferVersion = model.status?.kind === 'available' && model.latest ? normalizeVersion(model.latest) : null;
+  const offerLayer = Boolean(ready && readyVersion && !appInFlight && layerBeatsAppOffer(readyVersion, appOfferVersion));
+  const layerUrl = offerLayer && ready ? programLayerCompareUrl(programLayer, ready) : null;
+
+  const rawBack = programLayer.back;
+  const resolvedBackVersion = rawBack
+    ? normalizeVersion(rawBack.version ?? (rawBack.name === 'sealed' ? programLayer.sealed_version : rawBack.name))
+    : null;
+  const programBack = rawBack && resolvedBackVersion && !appInFlight
+    ? { name: rawBack.name, version: resolvedBackVersion }
+    : null;
+
+  // Completed change initiated on this page: `/api/version` answered with another `current` than before.
+  if (view?.action && view.fromVersion && normalizedCurrent && normalizeVersion(view.fromVersion) !== normalizedCurrent) {
+    return {
+      ...model,
+      current: shownCurrent,
+      latest: null,
+      latestUrl: null,
+      programBack: null,
+      programOffer: null,
+      status: view.action === 'back'
+        ? { kind: 'went-back', version: normalizedCurrent }
+        : { kind: 'updated', version: normalizedCurrent },
+    };
+  }
+
+  // Active change: started on this page or reported by the host (`change === 'changing'`).
+  if (view?.requesting || view?.waiting || programLayer.change === 'changing') {
+    return {
+      ...model,
+      current: shownCurrent,
+      latest: null,
+      latestUrl: null,
+      programBack: null,
+      programOffer: null,
+      status: { kind: 'restarting' },
+    };
+  }
+
+  // Refusal returned by `POST /api/update/program`.
+  if (view?.error) {
+    const reason: UpdateFailure = PROGRAM_ERRORS[view.error] ?? 'failed';
+    const retry = reason === 'failed' && view.action === 'update' && offerLayer;
+    return {
+      ...model,
+      current: shownCurrent,
+      ...(offerLayer ? { latest: readyVersion, latestUrl: layerUrl, programOffer: ready } : {}),
+      programBack,
+      status: { kind: 'update-failed', reason, ...(retry ? { retry: true } : {}) },
+    };
+  }
+
+  // Timed out without answer, same version still running after restart, or host reported `change === 'failed'` after a press here.
+  if (view?.timedOut || (Boolean(view?.action) && programLayer.change === 'failed')) {
+    const retry = view?.action === 'update' && offerLayer;
+    return {
+      ...model,
+      current: shownCurrent,
+      ...(offerLayer ? { latest: readyVersion, latestUrl: layerUrl, programOffer: ready } : {}),
+      programBack,
+      status: { kind: 'update-failed', reason: 'failed', ...(retry ? { retry: true } : {}) },
+    };
+  }
+
+  // An in-flight desktop app install keeps control and hides Back.
+  if (appInFlight) {
+    return {
+      ...model,
+      current: shownCurrent,
+      programBack: null,
+      programOffer: null,
+    };
+  }
+
+  // Explicit check in progress: show the checking spinner while preserving current layer version and Back.
+  if (model.status?.kind === 'checking') {
+    return {
+      ...model,
+      current: shownCurrent,
+      programBack,
+      programOffer: offerLayer ? ready : null,
+    };
+  }
+
+  // Ready program layer wins over no-update and older/equal app offers.
+  if (offerLayer && ready && readyVersion) {
+    return {
+      ...model,
+      current: shownCurrent,
+      latest: readyVersion,
+      latestUrl: layerUrl,
+      latestIsStable: false,
+      latestIsBlocked: false,
+      programBack,
+      programOffer: ready,
+      status: {
+        kind: 'available',
+        version: readyVersion,
+        layer: { name: ready.name, changes: ready.changes, touches: ready.touches },
+      },
+    };
+  }
+
+  // Automatic return (`left`) when nothing newer is happening.
+  const idleForLeft = !model.status
+    || ['current', 'not-checked', 'unknown', 'disabled', 'check-failed'].includes(model.status.kind);
+  if (programLayer.left && idleForLeft) {
+    const leftVersion = programLayer.left.version ? normalizeVersion(programLayer.left.version) : null;
+    const leftStatus: UpdatePanelStatus = programLayer.left.why === 'withdrawn'
+      ? { kind: 'withdrawn', version: leftVersion }
+      : { kind: 'rolled-back', version: leftVersion };
+    return {
+      ...model,
+      current: shownCurrent,
+      latest: null,
+      latestUrl: null,
+      programBack,
+      programOffer: null,
+      status: leftStatus,
+    };
+  }
+
+  // Running a layer with nothing newer, or desktop app offers a strictly newer release.
+  return {
+    ...model,
+    current: shownCurrent,
+    programBack,
+    programOffer: null,
   };
 }

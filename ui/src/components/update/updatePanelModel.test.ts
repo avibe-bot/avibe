@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { VersionInfo } from '../../context/ApiContext';
 import type { DesktopUpdateState } from '../../lib/desktopShell';
-import { modelFromDesktopRelay, modelFromDesktopState, modelFromRuntime } from './updatePanelModel';
+import { modelFromDesktopRelay, modelFromDesktopState, modelFromRuntime, programLayerCompareUrl, withProgramLayer } from './updatePanelModel';
+import type { ProgramLayerStatus } from './types';
 import { activeSelfUpdateBlock, selfUpdateBlockFromUpgradeResult } from './versions';
 // Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
 import windowsPipFixture from './__fixtures__/windows_pip_self_update.json';
@@ -301,6 +302,260 @@ describe('a host-started install on a desktop-managed host', () => {
     }), { ...quiet, installTimedOut: true });
     expect(model.status).toEqual({ kind: 'update-failed', reason: 'timeout' });
     expect(model.latest).toBe('3.2.7');
+  });
+});
+
+describe('program layers (withProgramLayer)', () => {
+  const baseRelay = (info: Partial<VersionInfo> = {}) => modelFromDesktopRelay(relay({
+    current: '3.3.0rc11',
+    desktop_version: '3.3.0rc11',
+    prereleases: true,
+    ...info,
+  }), quiet);
+  const layer = (patch: Partial<ProgramLayerStatus> = {}): ProgramLayerStatus => ({
+    active: null,
+    sealed_version: '3.3.0rc11',
+    ready: null,
+    back: null,
+    left: null,
+    change: null,
+    ...patch,
+  });
+  const ready = {
+    name: '7305-ecea7b1e0362',
+    version: '3.3.0rc11.post7305',
+    touches: ['database', 'sign-in'] as ('database' | 'vault' | 'sign-in')[],
+    changes: 4,
+  };
+
+  it('changes nothing when program_layer is absent or null', () => {
+    const base = baseRelay({ phase: 'available', latest: '3.3.0rc12', has_update: true });
+    expect(withProgramLayer(base, undefined, '3.3.0rc11')).toBe(base);
+    expect(withProgramLayer(base, null, '3.3.0rc11')).toBe(base);
+  });
+
+  it('uses current instead of desktop_version when a layer is running (point 1)', () => {
+    const running = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301', desktop_version: '3.3.0rc11' }),
+      layer({ active: '7301-aaaa11112222' }),
+      '3.3.0rc11.post7301',
+    );
+    expect(running.current).toBe('3.3.0rc11.post7301');
+
+    // Sealed app running keeps model.current unchanged.
+    const sealed = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11', desktop_version: '3.3.0rc11' }),
+      layer({ active: null }),
+      '3.3.0rc11',
+    );
+    expect(sealed.current).toBe('3.3.0rc11');
+  });
+
+  it('offers a ready layer with compare link from sealed release tag or active layer hash (point 2)', () => {
+    const fromSealed = withProgramLayer(baseRelay(), layer({ ready }), '3.3.0rc11');
+    expect(fromSealed.latest).toBe('3.3.0rc11.post7305');
+    expect(fromSealed.latestUrl).toBe('https://github.com/avibe-bot/avibe/compare/gh-v3.3.0rc11...ecea7b1e0362');
+    expect(fromSealed.status).toEqual({
+      kind: 'available',
+      version: '3.3.0rc11.post7305',
+      layer: { name: ready.name, changes: 4, touches: ['database', 'sign-in'] },
+    });
+
+    const fromActive = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      layer({ active: '7301-aaaa11112222', ready }),
+      '3.3.0rc11.post7301',
+    );
+    expect(fromActive.latestUrl).toBe('https://github.com/avibe-bot/avibe/compare/aaaa11112222...ecea7b1e0362');
+    expect(programLayerCompareUrl({ active: null, sealed_version: '3.3.0' }, ready))
+      .toBe('https://github.com/avibe-bot/avibe/compare/v3.3.0...ecea7b1e0362');
+  });
+
+  it('exposes back with or without an offered layer (point 3)', () => {
+    const onlyBack = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      layer({ active: '7301-aaaa11112222', back: { name: 'sealed', version: '3.3.0rc11' } }),
+      '3.3.0rc11.post7301',
+    );
+    expect(onlyBack.status).toEqual({ kind: 'current' });
+    expect(onlyBack.programBack).toEqual({ name: 'sealed', version: '3.3.0rc11' });
+
+    const withUpdate = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      layer({ active: '7301-aaaa11112222', ready, back: { name: '7298-bbbb33334444', version: '3.3.0rc11.post7298' } }),
+      '3.3.0rc11.post7301',
+    );
+    expect(withUpdate.status?.kind).toBe('available');
+    expect(withUpdate.programBack).toEqual({ name: '7298-bbbb33334444', version: '3.3.0rc11.post7298' });
+  });
+
+  it('handles changing, completion after update or back, failure, and timeout (point 4)', () => {
+    const fullLayer = layer({
+      active: '7301-aaaa11112222',
+      ready,
+      back: { name: 'sealed', version: '3.3.0rc11' },
+    });
+
+    // Requesting, waiting, or server-reported `change === "changing"` (even without a press here):
+    // restarting state with both buttons hidden.
+    for (const [patch, view] of [
+      [{}, { requesting: true, action: 'update' as const, error: null, waiting: false, fromVersion: '3.3.0rc11.post7301' }],
+      [{}, { requesting: false, action: 'back' as const, error: null, waiting: true, fromVersion: '3.3.0rc11.post7301' }],
+      [{ change: 'changing' as const }, undefined],
+    ] as const) {
+      const m = withProgramLayer(baseRelay({ current: '3.3.0rc11.post7301' }), { ...fullLayer, ...patch }, '3.3.0rc11.post7301', view);
+      expect(m.status).toEqual({ kind: 'restarting' });
+      expect(m.programBack).toBeNull();
+      expect(m.latest).toBeNull();
+    }
+
+    // Updated to a new layer.
+    const updated = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7305' }),
+      layer({ active: ready.name, back: { name: '7301-aaaa11112222', version: '3.3.0rc11.post7301' } }),
+      '3.3.0rc11.post7305',
+      { requesting: false, action: 'update', error: null, waiting: false, fromVersion: '3.3.0rc11.post7301' },
+    );
+    expect(updated.status).toEqual({ kind: 'updated', version: '3.3.0rc11.post7305' });
+    expect(updated.programBack).toBeNull();
+
+    // Went back to sealed.
+    const wentBack = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11' }),
+      layer({ active: null, ready }),
+      '3.3.0rc11',
+      { requesting: false, action: 'back', error: null, waiting: false, fromVersion: '3.3.0rc11.post7301' },
+    );
+    expect(wentBack.status).toEqual({ kind: 'went-back', version: '3.3.0rc11' });
+    expect(wentBack.programBack).toBeNull();
+
+    // Host reports `change === "failed"` after a press on this page -> update-failed.
+    const failedUpdate = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      { ...fullLayer, change: 'failed' },
+      '3.3.0rc11.post7301',
+      { requesting: false, action: 'update', error: null, waiting: false, fromVersion: '3.3.0rc11.post7301' },
+    );
+    expect(failedUpdate.status).toEqual({ kind: 'update-failed', reason: 'failed', retry: true });
+
+    // `action: "back"` never sets `retry: true` (Retry would trigger Update instead of Back).
+    const failedBack = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      { ...fullLayer, change: 'failed' },
+      '3.3.0rc11.post7301',
+      { requesting: false, action: 'back', error: null, waiting: false, fromVersion: '3.3.0rc11.post7301' },
+    );
+    expect(failedBack.status).toEqual({ kind: 'update-failed', reason: 'failed' });
+    expect(failedBack.programBack).toEqual({ name: 'sealed', version: '3.3.0rc11' });
+
+    // Stale `change === "failed"` without a press on this page does not hijack the panel.
+    const unpressedFailed = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      { ...fullLayer, change: 'failed' },
+      '3.3.0rc11.post7301',
+    );
+    expect(unpressedFailed.status?.kind).toBe('available');
+
+    // Timed out after 2 minutes without answer.
+    const timedOut = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301' }),
+      fullLayer,
+      '3.3.0rc11.post7301',
+      { requesting: false, action: 'update', error: null, waiting: false, fromVersion: '3.3.0rc11.post7301', timedOut: true },
+    );
+    expect(timedOut.status).toEqual({ kind: 'update-failed', reason: 'failed', retry: true });
+  });
+
+  it('maps refusal errors to the existing failures (point 5)', () => {
+    const cases: Array<[string, string]> = [
+      ['update_in_progress', 'busy'],
+      ['no_update_available', 'gone'],
+      ['not_desktop_managed', 'not-managed'],
+      ['disk_full', 'disk-full'],
+      ['nothing_before', 'failed'],
+      ['not_available', 'failed'],
+      ['unexpected_error', 'failed'],
+    ];
+    for (const [error, expected] of cases) {
+      const m = withProgramLayer(
+        baseRelay(),
+        layer({ ready }),
+        '3.3.0rc11',
+        { requesting: false, action: 'update', error, waiting: false, fromVersion: '3.3.0rc11' },
+      );
+      expect(m.status).toMatchObject({ kind: 'update-failed', reason: expected });
+    }
+  });
+
+  it('shows gold left note for failed or withdrawn only when nothing newer is happening (point 6)', () => {
+    const failed = withProgramLayer(
+      baseRelay(),
+      layer({ left: { version: '3.3.0rc11.post7303', why: 'failed' } }),
+      '3.3.0rc11',
+    );
+    expect(failed.status).toEqual({ kind: 'rolled-back', version: '3.3.0rc11.post7303' });
+
+    const withdrawn = withProgramLayer(
+      baseRelay(),
+      layer({ left: { version: '3.3.0rc11.post7303', why: 'withdrawn' } }),
+      '3.3.0rc11',
+    );
+    expect(withdrawn.status).toEqual({ kind: 'withdrawn', version: '3.3.0rc11.post7303' });
+
+    const nullVersion = withProgramLayer(
+      baseRelay(),
+      layer({ left: { version: null, why: 'withdrawn' } }),
+      '3.3.0rc11',
+    );
+    expect(nullVersion.status).toEqual({ kind: 'withdrawn', version: null });
+
+    // A ready layer supersedes `left`.
+    const withNewerReady = withProgramLayer(
+      baseRelay(),
+      layer({ ready, left: { version: '3.3.0rc11.post7303', why: 'failed' } }),
+      '3.3.0rc11',
+    );
+    expect(withNewerReady.status?.kind).toBe('available');
+
+    // A newer desktop app update supersedes `left`.
+    const withNewerApp = withProgramLayer(
+      baseRelay({ phase: 'available', latest: '3.3.0rc12', has_update: true }),
+      layer({ left: { version: '3.3.0rc11.post7303', why: 'withdrawn' } }),
+      '3.3.0rc11',
+    );
+    expect(withNewerApp.status).toEqual({ kind: 'available', version: '3.3.0rc12' });
+  });
+
+  it('offers the layer unless the desktop app update is strictly newer (point 7)', () => {
+    // Newer app RC beats ready layer: app update offered exactly as today, while back stays available.
+    const appNewer = withProgramLayer(
+      baseRelay({ current: '3.3.0rc11.post7301', phase: 'available', latest: '3.3.0rc12', has_update: true }),
+      layer({ active: '7301-aaaa11112222', ready, back: { name: 'sealed', version: '3.3.0rc11' } }),
+      '3.3.0rc11.post7301',
+    );
+    expect(appNewer.status).toEqual({ kind: 'available', version: '3.3.0rc12' });
+    expect(appNewer.latest).toBe('3.3.0rc12');
+    expect(appNewer.latestUrl).toBeUndefined();
+    expect(appNewer.programOffer).toBeNull();
+    expect(appNewer.programBack).toEqual({ name: 'sealed', version: '3.3.0rc11' });
+
+    // Older app offer yields to the ready layer.
+    const layerNewer = withProgramLayer(
+      baseRelay({ phase: 'available', latest: '3.3.0rc11', has_update: true }),
+      layer({ ready }),
+      '3.3.0rc11',
+    );
+    expect(layerNewer.latest).toBe('3.3.0rc11.post7305');
+    expect(layerNewer.status?.kind).toBe('available');
+    expect(layerNewer.programOffer).toEqual(ready);
+
+    // Same version yields to the ready layer (layer wins unless app is strictly newer).
+    const equalVersion = withProgramLayer(
+      baseRelay({ phase: 'available', latest: '3.3.0rc11.post7305', has_update: true }),
+      layer({ ready }),
+      '3.3.0rc11',
+    );
+    expect(equalVersion.programOffer).toEqual(ready);
   });
 });
 

@@ -9918,6 +9918,9 @@
       "availableDetail": "Avibe restarts to finish. Your conversations and settings are kept.",
       "availableInstanceDetail": "{{name}} restarts to finish, usually within a minute or two. Running work may be interrupted.",
       "availableAppDetail": "Avibe on this computer restarts to finish. {{name}} is not affected.",
+      "layerAvailableDetail_one": "{{count}} change since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. You can switch back.",
+      "layerAvailableDetail_other": "{{count}} changes since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. You can switch back.",
+      "layerTouches": "{{detail}} It changes {{what}}. The database is backed up first.",
       "instanceUnauthorized": "Can't read {{name}}'s update status here.",
       "notChecked": "Not checked for updates yet",
       "disabled": "This version can't update itself",
@@ -9937,8 +9940,12 @@
       "autoUpdatePaused": "Automatic update didn't succeed and is paused. Press Update to try again.",
       "verifying": "Confirming the new version…",
       "rolledBack": "Avibe {{version}} didn't start, so Avibe went back to this version. No data was deleted.",
+      "rolledBackNoVersion": "Avibe didn't start, so Avibe went back to this version. No data was deleted.",
+      "withdrawn": "Avibe {{version}} was withdrawn, so Avibe went back to this version. No data was deleted.",
+      "withdrawnNoVersion": "Avibe was withdrawn, so Avibe went back to this version. No data was deleted.",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",
+      "wentBackTo": "Back on {{version}}",
       "updatedNamed": "{{name}} updated",
       "updatedNamedTo": "{{name}} updated to {{version}}"
     },
@@ -9990,6 +9997,10 @@
       "setting": {
         "title": "Couldn't change the setting",
         "detail": "The computer running Avibe didn't accept the change. You can try again."
+      },
+      "disk-full": {
+        "title": "Not enough free space to update",
+        "detail": "Less than 10 GB is free, so the database can't be backed up first. Free up some space, then press Update."
       }
     },
     "action": {
@@ -9998,7 +10009,13 @@
       "check": "Check for updates",
       "refreshBuild": "Refresh build information",
       "updateNamed": "Update {{name}}",
-      "updateApp": "Update this app"
+      "updateApp": "Update this app",
+      "backTo": "Back to {{version}}"
+    },
+    "layerTouch": {
+      "database": "the database",
+      "vault": "the Vault",
+      "signIn": "sign-in"
     },
     "setting": {
       "prereleases": "Get pre-release updates",
