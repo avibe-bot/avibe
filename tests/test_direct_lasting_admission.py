@@ -174,6 +174,21 @@ def test_a_no_about_an_identity_the_session_has_since_renewed_ends_nothing():
     assert not rendezvous.is_admitted(PHONE)
 
 
+def test_a_no_asked_before_the_endpoint_was_replaced_ends_nothing_on_the_new_one():
+    """Codex on c0c3948c: the round's worker outlives the endpoint it asked about."""
+    rendezvous, _, notices = _rendezvous()
+    _proven(rendezvous)
+    stale = _verdict(rendezvous, False, False)
+    # Withdrawn and published again with another key; the same phone and session prove themselves anew.
+    rendezvous.publish(None, reason="stopped")
+    rendezvous.publish(DirectEndpoint("b" * 64, ADDRESSES))
+    rendezvous.set_admission_listener(lambda key, ttl, epoch: notices.append((key, ttl)))
+    _proven(rendezvous)
+    del notices[:]
+    assert rendezvous.renew_lasting(stale) == (0, 0, 0)
+    assert rendezvous.is_admitted(PHONE) and notices == [] and _lasting_keys(rendezvous) == [PHONE]
+
+
 def test_a_key_that_loses_its_place_to_the_admission_limit_is_not_brought_back_round_after_round():
     """Codex on 3e6865c9: nine lasting keys of one person against eight admissions closed a connection each round."""
     rendezvous, _, notices = _rendezvous()

@@ -577,8 +577,11 @@ class _Lasting:
     # The session identity of the last request that named the key: what the
     # renewal asks the session check about. Never renewed by the renewal itself.
     identity: Mapping[str, Any]
-    # Advances whenever ``identity`` is replaced, so that a verdict about an
-    # older one (a cookie since renewed) is told from a verdict about this one.
+    # A number no other identity of this process ever had: given when the
+    # entry is made and again whenever ``identity`` is replaced. A verdict
+    # names the one it was asked about, so one about an older identity (a
+    # cookie since renewed) or about an entry of an endpoint since withdrawn
+    # (the same phone and session, proved anew) is told from one about this.
     revision: int = 0
 
 
@@ -617,6 +620,7 @@ class DirectRendezvous:
         # Requests for a lasting admission whose key has not carried its session yet.
         self._asked: dict[str, _Lasting] = {}
         self._lasting_allowed = True
+        self._lasting_revision = 0
         self._admission_listener: AdmissionListener | None = None
 
     def claim_publisher(self) -> object:
@@ -793,7 +797,7 @@ class DirectRendezvous:
             return False
         if entry is not None:
             if entry.session == session and entry.subject == subject:
-                entry.identity, entry.revision = dict(identity), entry.revision + 1
+                entry.identity, entry.revision = dict(identity), self._next_lasting_revision()
                 # Most recently used last: the limit drops the one unused longest.
                 self._lasting[key] = self._lasting.pop(key)
                 return True
@@ -804,8 +808,12 @@ class DirectRendezvous:
             del self._asked[other]
         while len(self._asked) >= _MAX_LASTING:
             del self._asked[next(iter(self._asked))]
-        self._asked[key] = _Lasting(subject, session, dict(identity))
+        self._asked[key] = _Lasting(subject, session, dict(identity), self._next_lasting_revision())
         return False
+
+    def _next_lasting_revision(self) -> int:
+        self._lasting_revision += 1
+        return self._lasting_revision
 
     def carried(self, peer: str, session: tuple[str, str]) -> None:
         """A request of ``session`` was accepted from transport peer ``peer`` on the direct ingress.
