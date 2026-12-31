@@ -39,7 +39,7 @@ import {
 } from '@/lib/vaultPasskeys';
 import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
 import { isValidVaultSessionPolicyShape, setVaultSandboxPolicy } from '@/lib/vaultSandboxPolicy';
-import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
+import { isTwoPasskeysAddEnabled, isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Dialog, DialogContent } from './dialog';
 import {
   VaultPasskeyChangeConfirmingView,
@@ -149,6 +149,7 @@ export const VaultSettingsDialog: React.FC<{
   const vault = useProtectedVault();
   const passkeyHandoff = useVaultPasskeyHandoff();
   const prfFallback = useVaultPasskeyPrfFallback();
+  const addPasskeyEnabled = isTwoPasskeysAddEnabled();
   const twoPasskeysEnabled = isTwoPasskeysManagementEnabled();
 
   const [loading, setLoading] = useState(false);
@@ -538,6 +539,7 @@ export const VaultSettingsDialog: React.FC<{
   };
 
   const needsBrowserForChange = (!twoPasskeysEnabled && isDesktopShell()) || passkeyHandoff !== null || vaultPasskeyNeedsBrowser();
+  const needsBrowserForAdd = passkeyHandoff !== null || vaultPasskeyNeedsBrowser();
   const rawEntryIssue = vaultEntryIssue();
   const nonDesktopEntryIssue =
     rawEntryIssue === 'address' || rawEntryIssue === 'browser' ? rawEntryIssue : null;
@@ -545,13 +547,16 @@ export const VaultSettingsDialog: React.FC<{
   const ownerKeys = passkey?.is_owner && Array.isArray(passkey.keys) ? passkey.keys : [];
 
   /**
-   * Stage-2 direct single-window launcher (ui/design: vault/two-passkeys/* & vault/two-passkeys-window/*):
-   * clicking `[添加第二把]` or `[更换]` opens the security window AT ONCE with zero intermediate
-   * Avibe dialogs, carrying Steps 1 -> 2 -> reload -> 3 and halfway revoke in 4 clicks total.
+   * Direct single-window launcher (ui/design: vault/two-passkeys/* & vault/two-passkeys-window/*):
+   * clicking `[添加第二把]` (or `[更换]` in full Stage 2) opens the security window AT ONCE with
+   * zero intermediate Avibe dialogs. Add never modifies or removes the first passkey; replace/revoke
+   * stays gated behind `twoPasskeysEnabled`.
    */
   const runDirectTwoPasskeysFlow = async (mode: 'add' | 'replace', targetFactorId?: string) => {
     if (changing || unlocking) return;
-    if (needsBrowserForChange) {
+    if (mode === 'add' ? !addPasskeyEnabled : !twoPasskeysEnabled) return;
+    const needsBrowser = mode === 'add' ? needsBrowserForAdd : needsBrowserForChange;
+    if (needsBrowser) {
       openVaultsInBrowser({ kind: mode === 'add' ? 'passkey-add' : 'passkey-change' });
       return;
     }
@@ -756,7 +761,8 @@ export const VaultSettingsDialog: React.FC<{
     if (changing || !stagedChange) return;
     const active = stagedChange;
     const activeMode = active.mode ?? 'replace';
-    if (needsBrowserForChange) {
+    const needsBrowser = activeMode === 'add' ? needsBrowserForAdd : needsBrowserForChange;
+    if (needsBrowser) {
       verifyStagedIdRef.current = null;
       pendingVerifyBeforeIdsRef.current = null;
       void cancelStagedRotation(active.rotationId);
@@ -1003,7 +1009,7 @@ export const VaultSettingsDialog: React.FC<{
         ) : view === 'change-verify' ? (
           <VaultPasskeyChangeVerifyView
             mode={stagedChange?.mode}
-            step={twoPasskeysEnabled ? null : undefined}
+            step={stagedChange?.mode === 'add' || twoPasskeysEnabled ? null : undefined}
             busy={changing}
             error={changeError}
             onCancel={() => void onCancelPasskeyChangeVerify()}
@@ -1028,7 +1034,8 @@ export const VaultSettingsDialog: React.FC<{
             highlightedKeyId={highlightedKeyId}
             error={error}
             twoPasskeysEnabled={twoPasskeysEnabled}
-            needsBrowserForAdd={needsBrowserForChange}
+            addPasskeyEnabled={addPasskeyEnabled}
+            needsBrowserForAdd={needsBrowserForAdd}
             passkeyHandoff={passkeyHandoff}
             prfFallback={prfFallback}
             entryIssue={nonDesktopEntryIssue}

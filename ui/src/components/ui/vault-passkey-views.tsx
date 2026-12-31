@@ -14,7 +14,7 @@ import {
   isPasskeyStandardDrifted,
   isPasskeyStopped,
 } from '@/lib/vaultPasskeys';
-import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
+import { isTwoPasskeysAddEnabled, isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Badge } from './badge';
 import { Button } from './button';
 import { DialogTitle } from './dialog';
@@ -212,6 +212,7 @@ export function VaultPasskeySettingsView({
   highlightedKeyId,
   error,
   twoPasskeysEnabled = isTwoPasskeysManagementEnabled(),
+  addPasskeyEnabled = isTwoPasskeysAddEnabled(),
   needsBrowserForAdd = false,
   passkeyHandoff = null,
   prfFallback = false,
@@ -236,6 +237,7 @@ export function VaultPasskeySettingsView({
   highlightedKeyId?: string | null;
   error: string | null;
   twoPasskeysEnabled?: boolean;
+  addPasskeyEnabled?: boolean;
   needsBrowserForAdd?: boolean;
   passkeyHandoff?: VaultPasskeyHandoff | null;
   prfFallback?: boolean;
@@ -307,6 +309,16 @@ export function VaultPasskeySettingsView({
       && passkey.can_change !== undefined,
   );
   const legacyChangeDisabled = showLegacyChangeButton && passkey?.can_change === false;
+  const showStandaloneAdd = Boolean(
+    addPasskeyEnabled
+      && !showOwnerKeyList
+      && passkey
+      && passkey.configured
+      && passkey.is_owner
+      && passkey.protected_count > 0
+      && keyCount < maxKeys
+      && onStartAdd,
+  );
 
   const keyRowBadgeText =
     rowNote === 'added'
@@ -530,18 +542,23 @@ export function VaultPasskeySettingsView({
                   </div>
 
                   <div className="flex flex-col items-start gap-1">
-                    {allowTwoKeyManagement && keys.length < maxKeys && onStartAdd ? (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="mb-1.5 max-md:h-10"
-                        disabled={passkey.can_add === false || blockedByEntry || anyActionBusy}
-                        onClick={onStartAdd}
-                      >
-                        {actionBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Plus />}
-                        {addButtonLabel}
-                      </Button>
+                    {allowTwoKeyManagement && addPasskeyEnabled && keys.length < maxKeys && onStartAdd ? (
+                      <>
+                        <span className="text-xs leading-relaxed text-muted">
+                          {t('vaults.settings.passkey.addSecondRollbackNote')}
+                        </span>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="mb-1.5 max-md:h-10"
+                          disabled={passkey.can_add === false || blockedByEntry || anyActionBusy}
+                          onClick={onStartAdd}
+                        >
+                          {actionBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Plus />}
+                          {addButtonLabel}
+                        </Button>
+                      </>
                     ) : null}
                     <button
                       type="button"
@@ -583,7 +600,7 @@ export function VaultPasskeySettingsView({
                       variant="outline"
                       size="sm"
                       className="shrink-0 max-md:h-10"
-                      disabled={legacyChangeDisabled}
+                      disabled={legacyChangeDisabled || anyActionBusy}
                       onClick={onStartChange}
                     >
                       {t('vaults.settings.passkey.change')}
@@ -639,7 +656,13 @@ export function VaultPasskeySettingsView({
                   {rowNote === 'interrupted-created' && (
                     <span className="text-muted">{t('vaults.settings.passkey.noteInterruptedCreated')}</span>
                   )}
-                  {showLegacyChangeButton && passkeyHandoff === 'fallback' && (
+                  {(rowNote === 'add-interrupted' || rowNote === 'add-interrupted-created') && (
+                    <span className="text-mint-ink">{t('vaults.settings.passkey.noteAddInterrupted')}</span>
+                  )}
+                  {rowNote === 'add-interrupted-created' && (
+                    <span className="text-muted">{t('vaults.settings.passkey.noteAddInterruptedCreated')}</span>
+                  )}
+                  {(showLegacyChangeButton || showStandaloneAdd) && passkeyHandoff === 'fallback' && (
                     <span className="text-muted">
                       {t(
                         prfFallback
@@ -647,6 +670,37 @@ export function VaultPasskeySettingsView({
                           : 'vaults.settings.passkey.changeDialog.browserFallbackNote',
                       )}
                     </span>
+                  )}
+                  {showStandaloneAdd && entryIssue && !needsBrowserForAdd ? (
+                    <div className="py-1">
+                      <VaultEntryNotice issue={entryIssue} />
+                    </div>
+                  ) : null}
+                  {showStandaloneAdd
+                    && passkey.can_add === false
+                    && Boolean(passkey.add_blocked_reason)
+                    && !(legacyChangeDisabled && passkey.add_blocked_reason === passkey.change_blocked_reason) && (
+                    <span className="text-muted">
+                      {passkeyChangeBlockedMessage(t, passkey.add_blocked_reason, twoPasskeysEnabled)}
+                    </span>
+                  )}
+                  {showStandaloneAdd && (
+                    <div className="mt-1.5 flex flex-col items-start gap-1.5">
+                      <span className="text-muted">
+                        {t('vaults.settings.passkey.addSecondRollbackNote')}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="max-md:h-10"
+                        disabled={passkey.can_add === false || blockedByEntry || anyActionBusy}
+                        onClick={onStartAdd}
+                      >
+                        {actionBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Plus />}
+                        {addButtonLabel}
+                      </Button>
+                    </div>
                   )}
                   {passkey.configured && passkey.is_owner && (
                     <button

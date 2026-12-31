@@ -8099,6 +8099,7 @@
         "reset": "重置",
         "resetBadge": "已重置",
         "addSecond": "添加第二把",
+        "addSecondRollbackNote": "加了第二把以后，就不能再退回 3.2.14 了，那一版打不开有两把钥匙的保险库。",
         "statusNone": "还没有设置",
         "statusEmpty": "已设置 · 没有保护档条目",
         "statusProtected_one": "已设置 · 保护着 {{count}} 个条目",
