@@ -241,6 +241,45 @@ pub(crate) fn spawn_macos_bundle_for_rollback(bundle: &Path) -> std::io::Result<
     .map(|_| ())
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_macos_update_successor(bundle: &Path, selector: Option<&str>) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    let mut args = vec![OsStr::new("-n"), OsStr::new("-g"), bundle.as_os_str()];
+    if let Some(selector) = selector {
+        args.extend([
+            OsStr::new("--args"),
+            OsStr::new(avibe_runtime_host::update_drain::HANDOFF_ARGUMENT),
+            OsStr::new(selector),
+        ]);
+    }
+    let child = spawn_detached_open(Path::new("/usr/bin/open"), &args)?;
+    wait_for_forward_open(child, std::time::Duration::from_secs(3))
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_forward_open(mut child: std::process::Child, budget: std::time::Duration) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + budget;
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(std::io::Error::other(format!("open exited with {status}"))),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => break std::io::Error::new(std::io::ErrorKind::TimedOut, "open did not confirm launch"),
+            Err(error) => break error,
+        }
+    };
+    // Keep the old shell's life bounded. If LaunchServices accepted the first
+    // request before the timeout, single-instance election still keeps only
+    // one successor; a losing launch cannot take its ticket.
+    let _ = child.kill();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Err(result)
+}
+
 /// Caller holds `install_fs_lock()`. Returns the swapped application bundle path
 /// so the caller can finish rollback bookkeeping before spawning `/usr/bin/open`.
 #[cfg(target_os = "macos")]
@@ -259,14 +298,32 @@ pub(crate) fn swap_macos_rollback_bundle(
     Ok(current)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn optional_update_ticket<T>(app: &AppHandle, result: Result<T, String>) -> Option<T> {
+    use tauri::Manager;
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            if let Some(shell) = app.try_state::<super::Shell>() {
+                shell
+                    .diagnostics
+                    .record("update.drain", &[("outcome", "not confirmed".into()), ("error", error)]);
+            }
+            None
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn install_with_before_exit(
     app: &AppHandle,
     bytes: &[u8],
     version: &str,
+    drain: &mut Option<avibe_runtime_host::update_drain::UpdateDrain>,
     before_install: impl FnOnce() -> Result<(), String>,
+    after_drain: impl FnOnce() -> Result<(), String>,
     before_exit: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<Option<std::path::PathBuf>, String> {
     use avibe_runtime_host::update_rollback::*;
     use tauri::Manager;
     let _fs_lock = install_fs_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -281,6 +338,7 @@ pub fn install_with_before_exit(
         .map_err(|e| e.to_string())?;
     let replacement = staging.path().join("Avibe.app");
     verify_macos_bundle(&replacement, version, None)?;
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let (backup, staging_backup) = (
         parent.join(MACOS_ROLLBACK_BACKUP_NAME),
         staging.path().join("previous.app"),
@@ -295,6 +353,19 @@ pub fn install_with_before_exit(
         || {
             before_install()?;
             let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+            if let Some(attempt) = drain.as_mut() {
+                if optional_update_ticket(app, attempt.stage(&dir)).is_some() {
+                    attempt.prepare();
+                } else {
+                    drop(drain.take());
+                }
+            }
+            after_drain()?;
+            if let Some(attempt) = drain.as_mut() {
+                if optional_update_ticket(app, attempt.publish(version, &executable, false)).is_none() {
+                    drop(drain.take());
+                }
+            }
             let store = UpdateRollbackStore::new(dir.join(UPDATE_ROLLBACK_FILE));
             let from_id = app.try_state::<super::Shell>().and_then(|s| s.host.owned_runtime_id());
             store
@@ -314,7 +385,7 @@ pub fn install_with_before_exit(
                 let _ = persisted.map(|s| s.clear());
             }
             before_exit();
-            Ok(())
+            Ok(Some(current))
         }
         Err(error) => {
             let _ = persisted.map(|s| s.clear());
@@ -378,9 +449,11 @@ pub fn install_with_before_exit(
     app: &AppHandle,
     bytes: &[u8],
     version: &str,
+    drain: &mut Option<avibe_runtime_host::update_drain::UpdateDrain>,
     before_install: impl FnOnce() -> Result<(), String>,
+    after_drain: impl FnOnce() -> Result<(), String>,
     before_exit: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<Option<std::path::PathBuf>, String> {
     use avibe_runtime_host::update_rollback::{
         remove_path_no_follow, UpdateRollbackRecord, UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
     };
@@ -434,6 +507,17 @@ pub fn install_with_before_exit(
     if let Some(backup) = &rollback_backup {
         payload["rollbackBackup"] = serde_json::json!(backup);
     }
+    if let Some(attempt) = drain.as_mut() {
+        let staged = data_dir
+            .as_ref()
+            .ok_or_else(|| "update handoff data directory unavailable".into())
+            .and_then(|dir| attempt.stage(dir));
+        if let Some(staged) = optional_update_ticket(app, staged) {
+            payload["handoff"] = serde_json::json!(staged);
+        } else {
+            drop(drain.take());
+        }
+    }
     let mut child = spawn_windows_update_helper(&script, &request, &payload)?;
     let deadline = Instant::now() + Duration::from_secs(600);
     let requires_host = staging.path().join("requires-host");
@@ -457,7 +541,20 @@ pub fn install_with_before_exit(
     }
     // The helper can spend minutes preparing its backup. A busy Runtime or a
     // superseded install request at this final boundary leaves the app running.
-    if let Err(error) = before_install() {
+    let prepare = || {
+        before_install()?;
+        if let Some(attempt) = drain.as_mut() {
+            attempt.prepare();
+        }
+        after_drain()?;
+        if let Some(attempt) = drain.as_mut() {
+            if optional_update_ticket(app, attempt.publish(version, &current, true)).is_none() {
+                drop(drain.take());
+            }
+        }
+        Ok::<(), String>(())
+    };
+    if let Err(error) = prepare() {
         child
             .kill()
             .map_err(|failure| format!("installer cancellation failed: {failure}"))?;
@@ -489,8 +586,14 @@ pub fn install_with_before_exit(
     // The helper has copied the previous install and now waits for this PID.
     // Ownership transfers to it; it reports failures and relaunches the old app.
     let _ = staging.keep();
+    if let Some(drain) = drain.as_mut() {
+        if drain.selector().is_some() {
+            drain.commit();
+        }
+    }
+    drop(drain.take());
     super::exit_shell(app);
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -498,10 +601,13 @@ pub fn install_with_before_exit(
     _app: &AppHandle,
     _bytes: &[u8],
     _version: &str,
+    _drain: &mut Option<avibe_runtime_host::update_drain::UpdateDrain>,
     before_install: impl FnOnce() -> Result<(), String>,
+    after_drain: impl FnOnce() -> Result<(), String>,
     before_exit: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<Option<std::path::PathBuf>, String> {
     drop(before_install);
+    drop(after_drain);
     drop(before_exit);
     Err("unsupported update platform".into())
 }
@@ -768,6 +874,25 @@ pub(crate) fn rollback_and_restart(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn forward_open_reports_an_exited_launcher_failure_after_spawn() {
+        use std::{ffi::OsStr, path::Path, time::Duration};
+        let child =
+            super::spawn_detached_open(Path::new("/bin/sh"), &[OsStr::new("-c"), OsStr::new("exit 17")]).unwrap();
+        let error = super::wait_for_forward_open(child, Duration::from_secs(1)).unwrap_err();
+        assert!(error.to_string().contains("17"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn forward_open_falls_back_when_launchservices_never_confirms() {
+        use std::{ffi::OsStr, path::Path, time::Duration};
+        let child = super::spawn_detached_open(Path::new("/bin/sleep"), &[OsStr::new("5")]).unwrap();
+        let error = super::wait_for_forward_open(child, Duration::from_millis(30)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
     use super::*;
     use avibe_runtime_host::update_rollback::{atomic_swap_forward, remove_path_no_follow, SwapFs};
 

@@ -13461,15 +13461,33 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     from vibe import internal_client
     from vibe.desktop_runtime import desktop_runtime_id
 
+    # Per-launch native receipt: explicitly remove it before spawning either
+    # daemon. It never becomes service configuration or survives an app launch.
+    update_receipt = os.environ.pop("AVIBE_DESKTOP_UPDATE_HANDOFF", None)
     expected_runtime_id = desktop_runtime_id()
     if expected_runtime_id is None:
         return 0
+    cut_context = None
+    if update_receipt is not None:
+        if not allowed or os.environ.get("AVIBE_DESKTOP_SHELL") != "1":
+            return 3
+        cut_context = _parse_desktop_update_cut(update_receipt)
+        if cut_context is None:
+            _log_desktop_update_unconfirmed()
     controller_identity = internal_client.health_identity_sync()
     if controller_identity is None:
-        return 0
-    actual_runtime_id = controller_identity.get("desktop_runtime_id")
-    if actual_runtime_id is None:
-        return 0
+        # When the IPC listener is silent, only the verified forward launch
+        # may name the predecessor, and process provenance still has to agree.
+        if cut_context is None:
+            return 0
+        actual_runtime_id = cut_context["runtime_id"]
+        if runtime.desktop_provenance_refusal(include_ui=False, runtime_ids=frozenset({actual_runtime_id})) is not None:
+            return 3
+        controller_identity = {}
+    else:
+        actual_runtime_id = controller_identity.get("desktop_runtime_id")
+        if actual_runtime_id is None:
+            return 0
     if actual_runtime_id == expected_runtime_id:
         # This caller's own Runtime is reused, as every start does, unless the
         # desktop host launches from a desktop session the Runtime is not in.
@@ -13487,9 +13505,43 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
         return 3
     else:
         superseded = "superseded desktop-managed Avibe Runtime"
+    fresh_handoff = None
+
+    def confirm_cut(service_targets) -> None:
+        nonlocal fresh_handoff
+        pid, start = cut_context.get("owner_pid"), cut_context.get("owner_start_token")
+        owner = (pid, start) if type(pid) is int and pid > 0 and isinstance(start, str) and start else None
+        if not runtime.desktop_update_cut_matches_owner(owner, service_targets):
+            raise _DesktopUpdateOwnerChanged
+        try:
+            fresh_handoff = _confirm_desktop_update_cut(cut_context, actual_runtime_id)
+        except (OSError, TypeError, ValueError):
+            # IPC errors cannot veto a stop that proved the original process.
+            _log_desktop_update_unconfirmed()
+        if not runtime.desktop_update_cut_matches_owner(owner, service_targets):
+            # The optional IPC grace may have waited while the lock changed.
+            raise _DesktopUpdateOwnerChanged
+
     # Health names the Runtime that answered; the stop signals only processes
-    # that carry its id.
-    result = runtime.stop_desktop_runtime(actual_runtime_id)
+    # that carry its id. The optional update check runs after selecting those
+    # process handles, before any of them are signalled.
+    result = None
+    try:
+        if cut_context is None:
+            result = runtime.stop_desktop_runtime(actual_runtime_id)
+        else:
+            result = runtime.stop_desktop_runtime(actual_runtime_id, before_signal=confirm_cut)
+    except _DesktopUpdateOwnerChanged:
+        # This is an ownership refusal, not a broken update eligible for
+        # rollback. In particular, do not retry a stop without the pin.
+        print("Desktop update could not verify the original Controller; it left the service running.", file=sys.stderr)
+        return 3
+    finally:
+        if fresh_handoff is not None and (result is None or result.refusal is not None or result.remaining):
+            token, holder, instance = fresh_handoff
+            internal_client.desktop_update_handoff_sync(
+                "abort", token, runtime_id=actual_runtime_id, holder=holder, instance=instance,
+            )
     if result.refusal is not None:
         print(f"Refused to stop the {superseded}: {result.refusal}", file=sys.stderr)
         return 3
@@ -13516,6 +13568,82 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
             return 2
     # Normal startup still claims the service and UI before reusing either.
     return 0
+
+
+class _DesktopUpdateOwnerChanged(Exception):
+    pass
+
+
+def _log_desktop_update_unconfirmed() -> None:
+    logger.warning("Desktop update handoff not confirmed; using the ordinary Runtime handover.")
+
+
+def _parse_desktop_update_cut(receipt: str) -> dict | None:
+    import re
+    from uuid import UUID
+
+    from vibe.desktop_runtime import DESKTOP_RUNTIME_ID_ENV, desktop_runtime_id
+
+    try:
+        data = json.loads(receipt)
+        if not isinstance(data, dict):
+            return None
+        runtime_id, home, token, holder, instance = (
+            data.get(key) for key in ("runtime_id", "home", "token", "successor_holder", "instance")
+        )
+        if (not isinstance(runtime_id, str) or desktop_runtime_id({DESKTOP_RUNTIME_ID_ENV: runtime_id}) != runtime_id
+                or not isinstance(home, str) or not Path(home).is_absolute()
+                or paths.physical_home(Path(home)) != paths.physical_home(paths.get_vibe_remote_dir())
+                or not isinstance(token, str) or str(UUID(token)) != token
+                or not isinstance(holder, str) or str(UUID(holder)) != holder
+                or not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance)):
+            return None
+        return data
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _confirm_desktop_update_cut(data: dict, runtime_id: str) -> tuple[str, str, str] | None:
+    """A live receipt adds grace after the cut has verified the process pin."""
+    from uuid import uuid4
+
+    from vibe.internal_client import DesktopUpdateHandoffStatus as Status
+    from vibe.internal_client import desktop_update_controller_instance_sync, desktop_update_handoff_sync
+
+    token, holder, instance = (data[key] for key in ("token", "successor_holder", "instance"))
+
+    def check_instance(observed: str | None) -> None:
+        if observed is not None and observed != instance:
+            raise _DesktopUpdateOwnerChanged
+
+    if data["runtime_id"] != runtime_id:
+        raise _DesktopUpdateOwnerChanged
+    observed = desktop_update_controller_instance_sync()
+    check_instance(observed)
+    issued = data.get("issued_unix")
+    if (observed != instance or data.get("lease_confirmed") is not True
+            or type(issued) is not int or not 0 <= int(time.time()) - issued < 15 * 60):
+        _log_desktop_update_unconfirmed()
+        return None
+    options = {"runtime_id": runtime_id, "holder": holder, "instance": instance}
+    renewed, matched = desktop_update_handoff_sync("renew", token, **options)
+    check_instance(matched)
+    check_instance(desktop_update_controller_instance_sync())
+    if renewed == Status.CONFIRMED:
+        return None
+    if renewed == Status.REFUSED and matched == instance:
+        # A cold launch may have lost its lease. Start one fresh grace only on
+        # the original Controller, and only if it could answer the renew.
+        token = str(uuid4())
+        prepared, matched = desktop_update_handoff_sync("prepare", token, **options)
+        check_instance(matched)
+        if prepared == Status.CONFIRMED:
+            check_instance(desktop_update_controller_instance_sync())
+            return token, holder, instance
+        desktop_update_handoff_sync("abort", token, **options)
+        check_instance(desktop_update_controller_instance_sync())
+    _log_desktop_update_unconfirmed()
+    return None
 
 
 _CLI_UPGRADE_RESTART_BLOCKED_MESSAGE = (
@@ -20015,6 +20143,64 @@ def main():
     return cli_text.run(_main)
 
 
+def _desktop_update_drain(argv: list[str]) -> int:
+    """Private owned-launcher bridge: 0 confirmed, 3 refused, 4 unsupported, 5 unconfirmed.
+
+    Never expose this operation through the Web or the public command parser.
+    The service verifies its exact IPC identity and Runtime id at dispatch.
+    """
+    try:
+        from uuid import UUID
+
+        from vibe.authorization import current_invocation_authority
+        from vibe.desktop_runtime import DESKTOP_SHELL_ENV, desktop_caller_provenance
+
+        if current_invocation_authority() is not None or _cli_invocation_authority() is not None:
+            return 3
+        if len(argv) not in (4, 5, 6) or argv[0] not in {"prepare", "renew", "abort"}:
+            return 3
+        operation, token, expected_runtime_id, holder, *rest = argv
+        instance = rest[0] if rest else None
+        next_holder = rest[1] if len(rest) == 2 else None
+        try:
+            if any(str(UUID(v)) != v for v in (token, holder, *([next_holder] if next_holder else []))):
+                return 3
+        except ValueError:
+            return 3
+        if (operation == "prepare" and rest) or (operation != "prepare" and not instance):
+            return 3
+        if next_holder is not None and operation != "renew":
+            return 3
+        if os.environ.get(DESKTOP_SHELL_ENV) != "1" or desktop_caller_provenance() != {expected_runtime_id}:
+            return 3
+        from vibe import internal_client
+
+        helper = getattr(internal_client, "desktop_update_handoff_sync", None)
+        if helper is None:
+            return 4
+        owner = None
+        if operation == "prepare":
+            from vibe import runtime
+
+            owner = runtime.desktop_update_controller_owner(expected_runtime_id)
+            if owner is None:
+                return 5
+        result, generation = helper(
+            operation, token, runtime_id=expected_runtime_id, holder=holder, instance=instance,
+            next_holder=next_holder,
+        )
+        if owner is not None and generation is not None:
+            # The exact process pin is useful even on an ambiguous response.
+            # The launcher can also withdraw a fence that may have been armed.
+            print(json.dumps({"instance": generation, "owner_pid": owner[0], "owner_start_token": owner[1]}))
+            if runtime.desktop_update_controller_owner(expected_runtime_id) != owner:
+                return 5
+        return int(result)
+    except Exception:
+        # A possibly dispatched operation is not proof of an unsupported peer.
+        return 5
+
+
 def _main():
     """Parse static public arguments before loading the executing command's authority.
 
@@ -20025,6 +20211,8 @@ def _main():
     """
 
     argv = sys.argv[1:]
+    if argv[:1] == ["__desktop-update-drain"]:
+        sys.exit(_desktop_update_drain(argv[1:]))
     if argv[:1] == ["__desktop-claim-pipe"]:
         # An internal child protocol, never an argparse/Harness command. Do not
         # echo extra argv or mask an inherited represented invocation as local.

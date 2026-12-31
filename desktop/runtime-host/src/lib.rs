@@ -43,6 +43,7 @@ pub mod status;
 #[cfg(target_os = "macos")]
 mod terminal;
 pub mod trampoline;
+pub mod update_drain;
 pub mod window_frame;
 
 use std::sync::Arc;
