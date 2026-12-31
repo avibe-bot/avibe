@@ -2222,8 +2222,9 @@ mascot, native emoji/initial disc, or compressed <= 1.8 KB HEIC/JPEG thumbnail
 within ActivityKit's 4 KB attribute+state ceiling, falling back to `AvibeMark`),
 its name alone, and bare 「正在忙」 / "At work" without a clock; clean stops dismiss
 immediately with no last card, while 「等你处理」, 「中断了」, and 「已停止」 stay
-up to one hour. Temporary Agent cards keep their title, running clock, and 「已完成」
-card unchanged. Against an older home that omits `partner`, a new App keeps the
+up to one hour. Temporary Agent cards keep their running clock and 「已完成」
+card; neither partners nor temporary Agents show chat titles on the Lock Screen.
+Against an older home that omits `partner`, a new App keeps the
 legacy 5-key PUT and Turn card.
 
 Every departure while a conversation is running records a metadata-only `turn_card`
@@ -2240,7 +2241,8 @@ card and its observers intact. On success, displaced observers stop and the
 replacement is persisted before the callback returns. A UIKit background task
 then ends the old card, sends DELETE `replaced`, waits up to ten
 seconds for the new token, and PUTs. No conversation control, toast, or hint is
-rendered. Agent names and titles stay in immutable phone-local attributes.
+rendered. Agent names stay in immutable phone-local attributes; new cards omit
+chat titles.
 
 The persisted shown-Turn ledger survives dismissal, replacement, timeout,
 logout, and relaunch. For temporary Agents, a Turn cannot create another card;
