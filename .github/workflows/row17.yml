@@ -328,7 +328,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 833f613f00e51b2d2ce4b2c9a60c8bf159edbfc0
+          ref: 7c87c0a2e94eddadd2517e9db5d62b7a6623375a
           path: m
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
