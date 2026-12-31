@@ -114,14 +114,35 @@ class LiveActivityService:
         precomputed = None
         has_precomputed = False
         if operation == "put" and isinstance(payload, dict) and payload.get("scope") == "partner":
-            # Check partner busy state in a read-only BEGIN DEFERRED snapshot
-            # before opening the short writer transaction.
+            # Check authority (config-backed) and partner busy state in a read-only
+            # BEGIN DEFERRED snapshot BEFORE opening the short writer transaction.
             sid = payload.get("session_id")
             tid = payload.get("turn_id")
             if isinstance(sid, str) and isinstance(tid, str):
+                context = None
+                if owner != "local" and authorization is not None:
+                    from core.web_push_notifications import (
+                        _resolve_owner_authorization_decisions,
+                        WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA,
+                    )
+                    decisions = _resolve_owner_authorization_decisions(
+                        {WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA: [authorization]},
+                        allow_sync_retry=False,
+                    )
+                    decision = decisions.get(owner)
+                    if decision is None or not decision.authorized:
+                        return store.response(404, error="session_not_found")
+                    context = decision.context
                 with self.engine.connect() as conn:
                     conn.exec_driver_sql("BEGIN DEFERRED")
                     try:
+                        _, is_partner = store.resolve_person(conn, sid)
+                        if not is_partner:
+                            return store.response(400, error="invalid_request")
+                        try:
+                            store.authorize_session(conn, sid, authorization_context=context)
+                        except LookupError:
+                            return store.response(404, error="session_not_found")
                         existing = store.get(conn, activity_id) if isinstance(activity_id, str) else None
                         precomputed = store.snapshot(
                             conn,
@@ -132,6 +153,7 @@ class LiveActivityService:
                             scope="partner",
                             started_at=existing["started_at"] if existing else None,
                             last_busy_at=existing.get("last_busy_at") if existing else None,
+                            last_turn_id=existing.get("last_turn_id") if existing else None,
                             partner_mode="track" if existing else "put",
                         )
                         has_precomputed = True
@@ -140,31 +162,8 @@ class LiveActivityService:
 
         with self.engine.begin() as conn:
             if operation == "put":
-                # Recheck rights, enrollment, and row eligibility in a short writer transaction.
+                # Short writer transaction: checks only enrollment and tracking row state.
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
-                if (
-                    isinstance(payload, dict)
-                    and payload.get("scope") == "partner"
-                    and isinstance(payload.get("session_id"), str)
-                ):
-                    context = None
-                    if owner != "local" and authorization is not None:
-                        from core.web_push_notifications import (
-                            _resolve_owner_authorization_decisions,
-                            WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA,
-                        )
-                        decisions = _resolve_owner_authorization_decisions(
-                            {WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA: [authorization]},
-                            allow_sync_retry=False,
-                        )
-                        decision = decisions.get(owner)
-                        if decision is None or not decision.authorized:
-                            return store.response(404, error="session_not_found")
-                        context = decision.context
-                    try:
-                        store.authorize_session(conn, payload["session_id"], authorization_context=context)
-                    except LookupError:
-                        return store.response(404, error="session_not_found")
             result = store.handle(
                 conn,
                 operation,
@@ -275,13 +274,16 @@ class LiveActivityService:
                             scope=row["scope"],
                             started_at=row["started_at"],
                             last_busy_at=row.get("last_busy_at"),
+                            last_turn_id=row.get("last_turn_id"),
                             partner_mode="track",
                         )
                         if state is None:
                             stop_reason = "turn_unavailable"
                 # For partner cards, when the partner is removed or the user's authority is
                 # revoked/lowered, END the card immediately on the Lock Screen via push rather
-                # than merely stopping updates (temporary Agents keep stop-only semantics).
+                # than merely stopping updates — overriding even an unsent failed/stopped end
+                # and its retry delay (temporary Agents keep stop-only semantics).
+                forced_immediate_end = False
                 if (
                     row["scope"] == "partner"
                     and stop_reason in ("session_unavailable", "turn_unavailable")
@@ -297,6 +299,7 @@ class LiveActivityService:
                         "partner": True,
                     }
                     stop_reason = None
+                    forced_immediate_end = True
                 deliverable = None
                 if stop_reason is None and subscription is not None:
                     deliverable = web_push_service.get_deliverable_by_endpoint(
@@ -305,30 +308,50 @@ class LiveActivityService:
             finally:
                 conn.rollback()
 
+        def _should_replace(current_queued, current_last_phase) -> bool:
+            if forced_immediate_end and (
+                current_queued is None
+                or current_queued.get("phase") != "done"
+                or not current_queued.get("forced_end")
+            ):
+                return True
+            return (
+                (
+                    current_queued is not None
+                    and current_queued["ended_at"] is None
+                    and (current_queued["phase"] != state["phase"] or state["ended_at"] is not None)
+                )
+                or (
+                    current_queued is None
+                    and (current_last_phase != state["phase"] or state["ended_at"] is not None)
+                )
+            )
+
         queued = json.loads(row["pending_state"]) if row["pending_state"] else None
-        last_busy_changed = (
+        meta_changed = (
             stop_reason is None
+            and not forced_immediate_end
             and row["scope"] == "partner"
             and state is not None
-            and state.get("last_busy_at") != row.get("last_busy_at")
+            and (
+                state.get("last_busy_at") != row.get("last_busy_at")
+                or state.get("last_turn_id") != row.get("last_turn_id")
+            )
         )
         replace = False
         heartbeat_due = False
         if stop_reason is None:
-            replace = (
-                (queued is not None and queued["ended_at"] is None and (queued["phase"] != state["phase"] or state["ended_at"] is not None))
-                or (queued is None and (row["last_phase"] != state["phase"] or state["ended_at"] is not None))
-            )
+            replace = _should_replace(queued, row["last_phase"])
             heartbeat_due = now - max(row["last_timestamp"], self._started_at) >= 900
             if (
-                not last_busy_changed
+                not meta_changed
                 and not replace
                 and not (queued is None and heartbeat_due)
                 and (queued is None or now < row["retry_at"])
             ):
                 return None
 
-        # Step 2: short writer transaction only when a stop, last_busy_at, state update, or send stamp is owed.
+        # Step 2: short writer transaction only when a stop, tracking metadata, state update, or send stamp is owed.
         with self.engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             live_row = store.get(conn, activity_id)
@@ -337,17 +360,23 @@ class LiveActivityService:
             if stop_reason is not None:
                 store.stop(conn, activity_id, stop_reason, now)
                 return None
-            if last_busy_changed:
-                store.update(conn, activity_id, last_busy_at=state.get("last_busy_at"), updated_at=now)
+            if meta_changed:
+                store.update(
+                    conn,
+                    activity_id,
+                    last_busy_at=state.get("last_busy_at"),
+                    last_turn_id=state.get("last_turn_id"),
+                    updated_at=now,
+                )
                 live_row["last_busy_at"] = state.get("last_busy_at")
+                live_row["last_turn_id"] = state.get("last_turn_id")
             queued = json.loads(live_row["pending_state"]) if live_row["pending_state"] else None
-            replace = (
-                (queued is not None and queued["ended_at"] is None and (queued["phase"] != state["phase"] or state["ended_at"] is not None))
-                or (queued is None and (live_row["last_phase"] != state["phase"] or state["ended_at"] is not None))
-            )
+            replace = _should_replace(queued, live_row["last_phase"])
             heartbeat_due = now - max(live_row["last_timestamp"], self._started_at) >= 900
             if replace or (queued is None and heartbeat_due):
                 queued = {**state, "priority": 10 if replace else 5}
+                if forced_immediate_end:
+                    queued["forced_end"] = True
                 store.update(conn, activity_id, pending_state=json.dumps(queued), retry_count=0, retry_at=0)
                 live_row["retry_at"] = 0
             if queued is None or now < live_row["retry_at"]:

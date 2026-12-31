@@ -25,6 +25,7 @@ from storage.models import (
 PHASE_MAP = {"completed": "done", "failed": "failed", "not_written": "failed", "canceled": "stopped"}
 SCOPES = {"turn", "partner"}
 PARTNER_QUIET_SECONDS = 20
+PARTNER_DELIVERY_SCAN_LIMIT = 50
 PARTNER_TURN_PREFIX = "partner:"
 EXPIRY_END_LEAD_SECONDS = 60
 STOP_REASONS = {
@@ -38,7 +39,15 @@ _PARTNER_DELIVERY_SQL = text(
     "SELECT id, session_id, state, turn_id, submitted_at, delivery_history_json "
     "FROM message_deliveries "
     f"WHERE session_id = :session_id AND ({DELIVERY_SESSION_ORDER_PREDICATE}) "
-    "ORDER BY submitted_at, id"
+    "ORDER BY submitted_at, id "
+    "LIMIT :scan_limit"
+)
+
+_PARTNER_ACTIVE_TURN_COLUMNS = (
+    session_turns.c.id,
+    session_turns.c.state,
+    session_turns.c.created_at,
+    session_turns.c.started_at,
 )
 
 _LATEST_TURN_COLUMNS = (
@@ -177,9 +186,32 @@ def _is_person_stop(turn: dict) -> bool:
     return bool(message_deliveries.person_stop_origin(turn))
 
 
+def _partner_active_turn_stmt(person: str):
+    return (
+        select(*_PARTNER_ACTIVE_TURN_COLUMNS)
+        .where(session_turns.c.session_id == person)
+        .where(message_deliveries.live_turn_predicate())
+        .limit(1)
+    )
+
+
+def _partner_active_turn(conn, person: str) -> dict | None:
+    """Narrow active/starting Turn lookup on ``uq_session_turns_live_session``."""
+    row = conn.execute(_partner_active_turn_stmt(person)).mappings().first()
+    return dict(row) if row else None
+
+
 def _next_runnable_delivery(conn, person: str) -> dict | None:
-    """First live or runnable queued delivery owned by ``person``, on ``ix_message_deliveries_session_order``."""
-    result = conn.execute(_PARTNER_DELIVERY_SQL, {"session_id": person})
+    """First live or runnable queued delivery owned by ``person``, bounded to ``PARTNER_DELIVERY_SCAN_LIMIT`` rows.
+
+    Reads at most ``PARTNER_DELIVERY_SCAN_LIMIT`` (50) rows on ``ix_message_deliveries_session_order``.
+    If more than 50 excluded held rows sit ahead of a runnable delivery, this stops at 50 and reports
+    not busy rather than walking unbounded holds.
+    """
+    result = conn.execute(
+        _PARTNER_DELIVERY_SQL,
+        {"session_id": person, "scan_limit": PARTNER_DELIVERY_SCAN_LIMIT},
+    )
     try:
         for mapping in result.mappings():
             state = mapping["state"]
@@ -202,24 +234,24 @@ def _next_runnable_delivery(conn, person: str) -> dict | None:
         result.close()
 
 
+def _latest_partner_turn_stmt(person: str):
+    return (
+        select(*_LATEST_TURN_COLUMNS)
+        .where(session_turns.c.session_id == person)
+        .order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc())
+        .limit(1)
+    )
+
+
 def _latest_partner_turn(conn, person: str) -> dict | None:
     """Single newest Turn of ``person`` on ``ix_session_turns_session_created``."""
-    row = (
-        conn.execute(
-            select(*_LATEST_TURN_COLUMNS)
-            .where(session_turns.c.session_id == person)
-            .order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc())
-            .limit(1)
-        )
-        .mappings()
-        .first()
-    )
+    row = conn.execute(_latest_partner_turn_stmt(person)).mappings().first()
     return dict(row) if row else None
 
 
 def _partner_busy(conn, person: str) -> tuple[dict | None, dict | None]:
-    """Two bounded, indexed yes/no questions: active/starting Turn, or runnable queued delivery."""
-    live = message_deliveries.active_turn(conn, person)
+    """Two bounded, indexed yes/no questions: active/starting Turn, or runnable queued delivery (<=50 rows)."""
+    live = _partner_active_turn(conn, person)
     if live is not None:
         return live, None
     return None, _next_runnable_delivery(conn, person)
@@ -235,6 +267,7 @@ def partner_snapshot(
     mode: str,
     started_at: int | None = None,
     last_busy_at: int | None = None,
+    last_turn_id: str | None = None,
 ) -> dict | None:
     """Compute a partner's Live Activity state without history walks.
 
@@ -243,8 +276,9 @@ def partner_snapshot(
       - ``"put"`` (new PUT): accepted if busy right now or newest Turn ended <20 s ago (not person_stop);
         returns ``None`` otherwise (refused with 409).
       - ``"track"`` (tick / GET /<id> / rotation PUT): updates ``last_busy_at``, folds in short work
-        completed between ticks, ends immediately on ``person_stop`` (when nothing else waits), or
-        after 20 s of quiet using the newest Turn's outcome.
+        completed between ticks (counting each terminal Turn at most once via ``last_turn_id`` so a
+        future ``terminal_at`` after a clock step back never extends quiet), ends immediately on
+        ``person_stop`` (when nothing else waits), or after 20 s of quiet using the newest Turn's outcome.
     """
     partner_turn_id = f"{PARTNER_TURN_PREFIX}{person}"
     live, queued = _partner_busy(conn, person)
@@ -260,6 +294,7 @@ def partner_snapshot(
             "confirmed_at": max(started, now),
             "partner": True,
             "last_busy_at": now,
+            "last_turn_id": last_turn_id,
         }
 
     if mode == "offer":
@@ -277,6 +312,7 @@ def partner_snapshot(
             "confirmed_at": max(started, now),
             "partner": True,
             "last_busy_at": now,
+            "last_turn_id": last_turn_id,
         }
 
     latest_terminal = latest if (latest is not None and latest["state"] == "terminal") else None
@@ -299,21 +335,26 @@ def partner_snapshot(
             "confirmed_at": max(started, now),
             "partner": True,
             "last_busy_at": clamped_end,
+            "last_turn_id": latest_terminal["id"],
         }
 
     # mode == "track": standing card (tick / GET /<id> / token rotation).
     started = started_at if started_at is not None else now
     # Clock stepped back: a future last_busy_at is pulled back to now.
     effective_busy = min(last_busy_at, now) if last_busy_at is not None else now
+    seen_turn_id = last_turn_id
 
-    # Work completed between two ticks counts: fold newest Turn's end into last_busy_at.
+    # Work completed between two ticks counts ONCE per terminal Turn: take min(terminal_at, now)
+    # the first time that Turn is seen and remember its id so a future terminal_at after a
+    # backward clock step never keeps moving last_busy_at forward on later ticks.
     recent_turn = None
-    if latest_terminal is not None and latest_end is not None:
-        clamped_latest_end = min(latest_end, now)
-        if clamped_latest_end >= started:
-            recent_turn = latest_terminal
+    if latest_terminal is not None and latest_end is not None and latest_end >= started:
+        recent_turn = latest_terminal
+        if latest_terminal["id"] != seen_turn_id:
+            clamped_latest_end = min(latest_end, now)
             if clamped_latest_end > effective_busy:
                 effective_busy = clamped_latest_end
+            seen_turn_id = latest_terminal["id"]
 
     # Person-pressed Stop with nothing else waiting: end immediately (no 20 s wait).
     if recent_turn is not None and latest_person_stop:
@@ -326,6 +367,7 @@ def partner_snapshot(
             "confirmed_at": max(started, now, ended),
             "partner": True,
             "last_busy_at": effective_busy,
+            "last_turn_id": seen_turn_id,
         }
 
     if now - effective_busy < PARTNER_QUIET_SECONDS:
@@ -337,6 +379,7 @@ def partner_snapshot(
             "confirmed_at": max(started, now),
             "partner": True,
             "last_busy_at": effective_busy,
+            "last_turn_id": seen_turn_id,
         }
 
     # Quiet for >= 20 s: end with newest Turn's outcome (or clean done if queue-only).
@@ -350,6 +393,7 @@ def partner_snapshot(
         "confirmed_at": max(started, now, ended),
         "partner": True,
         "last_busy_at": effective_busy,
+        "last_turn_id": seen_turn_id,
     }
 
 
@@ -363,6 +407,7 @@ def snapshot(
     scope: str = "turn",
     started_at: int | None = None,
     last_busy_at: int | None = None,
+    last_turn_id: str | None = None,
     partner_mode: str = "track",
 ):
     person, is_partner = resolve_person(conn, session_id)
@@ -383,6 +428,7 @@ def snapshot(
             mode=partner_mode,
             started_at=started_at,
             last_busy_at=last_busy_at,
+            last_turn_id=last_turn_id,
         )
 
     if turn_id:
@@ -470,7 +516,7 @@ def handle(
         )
         if state is None:
             return response(409, error="no_active_turn")
-        turn_body = {k: v for k, v in state.items() if k not in ("ended_at", "last_busy_at")}
+        turn_body = {k: v for k, v in state.items() if k not in ("ended_at", "last_busy_at", "last_turn_id")}
         return response(session_id=payload["session_id"], turn=turn_body)
     if not isinstance(activity_id, str) or not ID_RE.fullmatch(activity_id):
         return response(400, error="invalid_request")
@@ -502,6 +548,7 @@ def handle(
                     scope=row["scope"],
                     started_at=row["started_at"],
                     last_busy_at=row.get("last_busy_at"),
+                    last_turn_id=row.get("last_turn_id"),
                     partner_mode="track",
                 )
                 if state:
@@ -525,9 +572,10 @@ def handle(
         and payload["requested_at"] <= now + 300
     ):
         return response(400, error="invalid_request")
-    person, is_partner = resolve_person(conn, payload["session_id"])
-    if requested_scope == "partner" and not is_partner:
-        return response(400, error="invalid_request")
+    if not has_precomputed_state:
+        person, is_partner = resolve_person(conn, payload["session_id"])
+        if requested_scope == "partner" and not is_partner:
+            return response(400, error="invalid_request")
     if subscription(conn, owner, payload["push_registration_id"]) is None:
         return response(403, error="registration_not_owned")
     if row and (
@@ -569,6 +617,7 @@ def handle(
             scope=requested_scope,
             started_at=row["started_at"] if row else None,
             last_busy_at=row.get("last_busy_at") if row else None,
+            last_turn_id=row.get("last_turn_id") if row else None,
             partner_mode="track" if row else "put",
         )
     if state is None:
@@ -577,6 +626,7 @@ def handle(
     if can_revive and terminal:
         return response(activity=activity(row))
     next_last_busy = state.get("last_busy_at") if requested_scope == "partner" else None
+    next_last_turn = state.get("last_turn_id") if requested_scope == "partner" else None
     if row:
         # Rotation never acknowledges an unsent phase, consumes a heartbeat, or extends the lifetime.
         update(
@@ -584,6 +634,7 @@ def handle(
             activity_id,
             activity_token=payload["activity_token"],
             last_busy_at=next_last_busy,
+            last_turn_id=next_last_turn,
             updated_at=now,
         )
         if terminal:
@@ -627,6 +678,7 @@ def handle(
                 requested_at=payload["requested_at"],
                 scope=requested_scope,
                 last_busy_at=next_last_busy,
+                last_turn_id=next_last_turn,
                 status="ended" if terminal else "tracking",
                 last_phase=state["phase"],
                 started_at=state["started_at"],

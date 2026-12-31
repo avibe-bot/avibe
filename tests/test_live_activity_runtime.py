@@ -1294,16 +1294,53 @@ async def test_partner_two_phones_late_put_clock_back_and_old_app_compatibility(
         "push_registration_id": REGISTRATION, "activity_token": TOKEN, "requested_at": t0 + 31, "scope": "partner",
     }))["status_code"] == 409
 
-    # Clock steps backwards 1 hour: future last_busy_at is pulled back to now so card still ends after 20 s.
+    # Clock steps backwards 1 hour with a future terminal_at (reader's exact probe):
+    # Turn starts 00:55 (t_base + 3300), ends 02:00 (t_base + 7200); clock falls to 01:00 (t_base + 3600).
+    # Future terminal_at is counted ONCE via last_turn_id so last_busy_at stays at 01:00 and card ends at +20!
+    t_base = t0 + 10000
+    t_start = t_base + 3300   # 00:55
+    t_fall = t_base + 3600    # 01:00
+    t_future = t_base + 7200  # 02:00
     with state.begin() as conn:
-        tracking_store.update(conn, "act-late-ok", last_busy_at=now[0] + 3600)
-    await service.tick()
+        _seed_partner_turn(conn, person="ses_main", turn_id="pt-future", delivery_id="pd-future", created_at=iso(t_start), active=True)
+    now[0] = t_start
+    future_token = "fe" * 32
+    assert (await service.handle("put", "local", "act-clock-future", {
+        "session_id": "ses_main", "turn_id": "partner:ses_main",
+        "push_registration_id": REGISTRATION, "activity_token": future_token, "requested_at": t_start, "scope": "partner",
+    }))["status_code"] == 200
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pt-future", outcome="completed", settled_by="terminal_result", evidence_kind="test"
+        )
+        conn.execute(session_turns.update().where(session_turns.c.id == "pt-future").values(terminal_at=iso(t_future)))
+    # Direct partner_snapshot probe at +0, +5, +19, +20:
     with state.connect() as conn:
-        assert tracking_store.get(conn, "act-late-ok")["last_busy_at"] == now[0]
-    now[0] += 20
+        s0 = tracking_store.partner_snapshot(conn, "ses_main", "ses_main", t_fall, False, mode="track", started_at=t_start, last_busy_at=t_future - 10, last_turn_id=None)
+        assert s0["phase"] == "working" and s0["ended_at"] is None and s0["last_busy_at"] == t_fall and s0["last_turn_id"] == "pt-future"
+        s5 = tracking_store.partner_snapshot(conn, "ses_main", "ses_main", t_fall + 5, False, mode="track", started_at=t_start, last_busy_at=s0["last_busy_at"], last_turn_id=s0["last_turn_id"])
+        assert s5["phase"] == "working" and s5["ended_at"] is None and s5["last_busy_at"] == t_fall and s5["last_turn_id"] == "pt-future"
+        s19 = tracking_store.partner_snapshot(conn, "ses_main", "ses_main", t_fall + 19, False, mode="track", started_at=t_start, last_busy_at=s5["last_busy_at"], last_turn_id=s5["last_turn_id"])
+        assert s19["phase"] == "working" and s19["ended_at"] is None and s19["last_busy_at"] == t_fall
+        s20 = tracking_store.partner_snapshot(conn, "ses_main", "ses_main", t_fall + 20, False, mode="track", started_at=t_start, last_busy_at=s19["last_busy_at"], last_turn_id=s19["last_turn_id"])
+        assert s20["phase"] == "done" and s20["ended_at"] == t_fall
+
+    # End-to-end publisher tick probe on act-clock-future:
+    sent.clear()
+    for offset in (0, 5, 19):
+        now[0] = t_fall + offset
+        await service.tick()
+        assert [p for p in sent if p["activity_token"] == future_token and p["event"] == "end"] == []
+        with state.connect() as conn:
+            row = tracking_store.get(conn, "act-clock-future")
+            assert row["last_busy_at"] == t_fall and row["last_turn_id"] == "pt-future"
+    now[0] = t_fall + 20
     await service.tick()
-    done_pushes = [p for p in sent if p["event"] == "end" and p["phase"] == "done"]
-    assert len(done_pushes) >= 1 and all(validate_relay_request(p) for p in done_pushes)
+    future_ends = [p for p in sent if p["activity_token"] == future_token and p["event"] == "end"]
+    assert len(future_ends) == 1
+    assert future_ends[0]["phase"] == "done"
+    assert future_ends[0]["dismiss_at"] == future_ends[0]["ended_at"]
+    assert validate_relay_request(future_ends[0])
 
     # Non-partner Session rejects scope="partner"; legacy 5-key PUT keeps turn scope & 1 h done;
     # temporary Agent starting Turn stays 409 before native acceptance.
@@ -1320,9 +1357,11 @@ async def test_partner_two_phones_late_put_clock_back_and_old_app_compatibility(
 @pytest.mark.asyncio
 async def test_partner_who_sees_it_and_ends_on_viewer_demotion_or_removal(state, monkeypatch, tmp_path):
     """Gate deputy item 1: only readers of partner's MAIN CHAT see a card; Viewer denied on
-    readable Project topic; Member lowered to Viewer or partner removed SENDS immediate-dismiss
-    END push (does not merely stop updating)."""
+    readable Project topic; Member lowered to Viewer, revoked sign-out, or partner removed
+    OVERRIDES even an unsent failed/stopped end (and its retry delay) with an immediate-dismiss
+    END push carrying that card's own distinct token."""
     import httpx
+    import json
     from core import web_push_notifications as notifications
     from core.bots import BotService
     from storage import live_activity_service as tracking_store, projects_service
@@ -1375,45 +1414,97 @@ async def test_partner_who_sees_it_and_ends_on_viewer_demotion_or_removal(state,
         headers=headers,
     ).status_code == 404
 
-    # Member starts tracking, queues a retryable pending push, then is lowered to Viewer ->
-    # MUST send immediate-dismiss END push on next tick so the card ends on the Lock Screen!
+    # 1. Member starts tracking, Turn is stopped while relay is OUT (leaving pending `stopped`
+    # end with a future retry_at), then Member is lowered to Viewer BEFORE retry_at ->
+    # MUST override the pending `stopped` end and send immediate-dismiss `done` NOW!
     owner_key = "remote:user:member"
+    demote_token = "d1" * 32
     with state.begin() as conn:
         web_push_service.upsert_subscription(
             conn, user_key=owner_key,
             payload={"endpoint": f"https://avibe.bot/api/push/apns/{REGISTRATION}", "keys": {"p256dh": "t", "auth": "t"}},
         )
-    current_ctx = [member_ctx]
+    current_decision = [notifications.OwnerAuthorizationDecision(
+        user_key=owner_key, policy="organization", context=member_ctx,
+        authorized=True, disposition="authorized", reason="ok",
+    )]
     monkeypatch.setattr(
         notifications,
         "_resolve_owner_authorization_decisions",
-        lambda *args, **kwargs: {
-            owner_key: notifications.OwnerAuthorizationDecision(
-                user_key=owner_key, policy="organization", context=current_ctx[0],
-                authorized=True, disposition="authorized", reason="ok",
-            )
-        },
+        lambda *args, **kwargs: {owner_key: current_decision[0]},
     )
     assert (await service.handle("put", owner_key, "act-demote", {
         "session_id": topic_id, "turn_id": "partner:ses_main", "push_registration_id": REGISTRATION,
-        "activity_token": TOKEN, "requested_at": t0, "scope": "partner",
+        "activity_token": demote_token, "requested_at": t0, "scope": "partner",
     }, authorization={"user_key": owner_key}))["status_code"] == 200
-    service.pending_question = lambda _sid: True
-    service.sender = lambda **kw: (_ for _ in ()).throw(httpx.ReadTimeout("retry"))
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pturn-auth", outcome="canceled", settled_by="user_stop", evidence_kind="test",
+            evidence={"ending": {"cause": "person_stop"}},
+        )
+        conn.execute(session_turns.update().where(session_turns.c.id == "pturn-auth").values(terminal_at=iso(t0 + 2)))
+    now[0] = t0 + 3
+    service.sender = lambda **kw: (_ for _ in ()).throw(httpx.ReadTimeout("relay out"))
     await service.tick()
-    current_ctx[0] = viewer_ctx
+    with state.connect() as conn:
+        pending_row = tracking_store.get(conn, "act-demote")
+        assert json.loads(pending_row["pending_state"])["phase"] == "stopped"
+        assert pending_row["retry_at"] > now[0]
+    # Lower Member -> Viewer BEFORE retry_at!
+    current_decision[0] = notifications.OwnerAuthorizationDecision(
+        user_key=owner_key, policy="organization", context=viewer_ctx,
+        authorized=True, disposition="authorized", reason="ok",
+    )
+    sent.clear()
     service.sender = lambda **kw: sent.append(kw["body"])
-    now[0] = t0 + 10
+    now[0] = t0 + 4  # still strictly before retry_at!
     await service.tick()
     assert len(sent) == 1
-    assert sent[-1]["event"] == "end" and sent[-1]["phase"] == "done"
-    assert sent[-1]["dismiss_at"] == sent[-1]["ended_at"]
-    assert validate_relay_request(sent[-1])
+    assert sent[0]["activity_token"] == demote_token
+    assert sent[0]["event"] == "end" and sent[0]["phase"] == "done"
+    assert sent[0]["dismiss_at"] == sent[0]["ended_at"]
+    assert validate_relay_request(sent[0])
     with state.connect() as conn:
         assert tracking_store.get(conn, "act-demote")["status"] == "ended"
 
-    # Partner removed -> ENDS card via immediate-dismiss push (not merely silent stop)!
+    # 2. Revoked remote sign-out overrides a pending `failed` end with immediate-dismiss `done`.
+    revoke_token = "d2" * 32
+    current_decision[0] = notifications.OwnerAuthorizationDecision(
+        user_key=owner_key, policy="organization", context=member_ctx,
+        authorized=True, disposition="authorized", reason="ok",
+    )
+    with state.begin() as conn:
+        _seed_partner_turn(conn, person="ses_main", turn_id="pturn-rev", delivery_id="pdel-rev", created_at=iso(now[0]), active=True)
+    assert (await service.handle("put", owner_key, "act-revoke", {
+        "session_id": topic_id, "turn_id": "partner:ses_main", "push_registration_id": REGISTRATION,
+        "activity_token": revoke_token, "requested_at": now[0], "scope": "partner",
+    }, authorization={"user_key": owner_key}))["status_code"] == 200
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pturn-rev", outcome="failed", settled_by="terminal_result", evidence_kind="test"
+        )
+        conn.execute(session_turns.update().where(session_turns.c.id == "pturn-rev").values(terminal_at=iso(now[0] + 1)))
+    now[0] += 25
+    service.sender = lambda **kw: (_ for _ in ()).throw(httpx.ReadTimeout("relay out"))
+    await service.tick()
+    current_decision[0] = notifications.OwnerAuthorizationDecision(
+        user_key=owner_key, policy="organization", context=None,
+        authorized=False, disposition=notifications.WEB_PUSH_DISPOSITION_REVOKED, reason="revoked",
+    )
+    sent.clear()
+    service.sender = lambda **kw: sent.append(kw["body"])
+    now[0] += 1  # before retry_at
+    await service.tick()
+    assert len(sent) == 1
+    assert sent[0]["activity_token"] == revoke_token
+    assert sent[0]["event"] == "end" and sent[0]["phase"] == "done"
+    assert sent[0]["dismiss_at"] == sent[0]["ended_at"]
+    assert validate_relay_request(sent[0])
+
+    # 3. Partner removed while a `failed` end is waiting unsent with relay out (future retry_at) ->
+    # MUST override pending `failed` end and send a NEW immediate-dismiss push with its OWN distinct token!
     local_reg = "l" * 43
+    rem_token = "ee" * 32
     with BotService() as bots:
         helper = bots.create_bot(handle="helper", display_name="Helper", role="help")
     with state.begin() as conn:
@@ -1424,72 +1515,164 @@ async def test_partner_who_sees_it_and_ends_on_viewer_demotion_or_removal(state,
         _seed_partner_turn(conn, person=helper.session_id, turn_id="pt-rem", delivery_id="pd-rem", created_at=iso(now[0]), active=True)
     assert (await service.handle("put", "local", "act-rem", {
         "session_id": helper.session_id, "turn_id": f"partner:{helper.session_id}",
-        "push_registration_id": local_reg, "activity_token": TOKEN, "requested_at": now[0], "scope": "partner",
+        "push_registration_id": local_reg, "activity_token": rem_token, "requested_at": now[0], "scope": "partner",
     }))["status_code"] == 200
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pt-rem", outcome="failed", settled_by="terminal_result", evidence_kind="test"
+        )
+        conn.execute(session_turns.update().where(session_turns.c.id == "pt-rem").values(terminal_at=iso(now[0] + 1)))
+    now[0] += 25
+    service.sender = lambda **kw: (_ for _ in ()).throw(httpx.ReadTimeout("relay out"))
+    await service.tick()
+    with state.connect() as conn:
+        rem_row = tracking_store.get(conn, "act-rem")
+        assert json.loads(rem_row["pending_state"])["phase"] == "failed"
+        assert rem_row["retry_at"] > now[0]
     with BotService() as bots:
         bots.remove_bot("helper")
-    now[0] += 5
+    sent.clear()
+    service.sender = lambda **kw: sent.append(kw["body"])
+    now[0] += 1  # still strictly before retry_at!
     await service.tick()
-    assert sent[-1]["event"] == "end" and sent[-1]["phase"] == "done"
-    assert sent[-1]["dismiss_at"] == sent[-1]["ended_at"]
-    assert validate_relay_request(sent[-1])
+    assert len(sent) == 1
+    assert sent[0]["activity_token"] == rem_token
+    assert sent[0]["event"] == "end" and sent[0]["phase"] == "done"
+    assert sent[0]["dismiss_at"] == sent[0]["ended_at"]
+    assert validate_relay_request(sent[0])
+    with state.connect() as conn:
+        assert tracking_store.get(conn, "act-rem")["status"] == "ended"
 
 
 @pytest.mark.asyncio
-async def test_partner_writer_transaction_bounds_query_plans_and_push_outside_db_lock(state):
-    """Gate deputy item 4: both O(1) busy queries + newest Turn use bounded indexes (cold & warm,
-    no SCAN/TEMP B-TREE), and push HTTP delivery never holds an open SQLite writer transaction."""
-    from storage.models import DELIVERY_SESSION_ORDER_PREDICATE
+async def test_partner_writer_transaction_bounds_query_plans_and_push_outside_db_lock(state, monkeypatch):
+    """Gate deputy item 4: exact production queries use bounded indexes (cold & warm, no SCAN/TEMP B-TREE),
+    excluded held rows are capped at PARTNER_DELIVERY_SCAN_LIMIT (50), remote PUT runs config-backed
+    authority OUTSIDE BEGIN IMMEDIATE, and push HTTP never holds SQLite's writer lock."""
+    import json
+    import time
+    from core import web_push_notifications as notifications
+    from storage import live_activity_service as tracking_store
+    from storage.models import message_deliveries as md_table
+    from vibe.authorization import AuthorizationContext
 
-    with state.connect() as conn:
-        for _ in range(2):  # cold and warm
-            active_plan = [
-                row[3]
-                for row in conn.exec_driver_sql(
-                    "EXPLAIN QUERY PLAN SELECT id FROM session_turns "
-                    "WHERE session_id = ? AND state IN ('starting', 'active') LIMIT 1",
-                    ("ses_main",),
-                ).fetchall()
-            ]
-            assert not any("SCAN session_turns" in line for line in active_plan), active_plan
-            assert not any("TEMP B-TREE" in line for line in active_plan), active_plan
+    _ensure_main_partner()
+    # Seed 200 excluded explicit-Retry held rows in front of a runnable delivery!
+    held_history = json.dumps({
+        "version": 1,
+        "events": [{
+            "kind": "start",
+            "at": "2026-12-31T00:00:01Z",
+            "outcome": "not_written",
+            "receipt": {
+                "kind": "definitive_prewrite_failure",
+                "reason": "permanent_error",
+                "requires_explicit_retry": True,
+            },
+        }],
+    })
+    with state.begin() as conn:
+        for i in range(200):
+            ts = f"2026-12-31T00:{i // 60:02d}:{i % 60:02d}Z"
+            conn.execute(md_table.insert().values(
+                id=f"held-{i:03d}", session_id="ses_main", message_id=None,
+                priority="p1", state="queued", snapshot_sha256="s", dispatch_sha256="d",
+                submitted_at=ts, updated_at=ts, materialized_at=None, delivery_history_json=held_history,
+            ))
+        conn.execute(md_table.insert().values(
+            id="runnable-after-200", session_id="ses_main", message_id=None,
+            priority="p1", state="queued", snapshot_sha256="s", dispatch_sha256="d",
+            submitted_at="2026-12-31T01:00:00Z", updated_at="2026-12-31T01:00:00Z",
+            materialized_at=None,
+        ))
 
-            delivery_plan = [
-                row[3]
-                for row in conn.exec_driver_sql(
-                    "EXPLAIN QUERY PLAN SELECT id, session_id, state, turn_id, submitted_at, delivery_history_json "
-                    f"FROM message_deliveries WHERE session_id = ? AND ({DELIVERY_SESSION_ORDER_PREDICATE}) "
-                    "ORDER BY submitted_at, id",
-                    ("ses_main",),
-                ).fetchall()
-            ]
+    # EXPLAIN QUERY PLAN on the EXACT production statements (fresh connection = cold, second = warm).
+    active_sql = str(
+        tracking_store._partner_active_turn_stmt("ses_main").compile(compile_kwargs={"literal_binds": True})
+    )
+    delivery_sql = str(
+        tracking_store._PARTNER_DELIVERY_SQL.bindparams(
+            session_id="ses_main", scan_limit=tracking_store.PARTNER_DELIVERY_SCAN_LIMIT
+        ).compile(compile_kwargs={"literal_binds": True})
+    )
+    latest_sql = str(
+        tracking_store._latest_partner_turn_stmt("ses_main").compile(compile_kwargs={"literal_binds": True})
+    )
+    for _ in range(2):
+        with state.connect() as conn:
+            active_plan = [r[3] for r in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {active_sql}").fetchall()]
+            assert any("uq_session_turns_live_session" in line for line in active_plan), active_plan
+            assert not any("SCAN session_turns" in line or "TEMP B-TREE" in line for line in active_plan), active_plan
+
+            delivery_plan = [r[3] for r in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {delivery_sql}").fetchall()]
             assert any("ix_message_deliveries_session_order" in line for line in delivery_plan), delivery_plan
-            assert not any("TEMP B-TREE" in line for line in delivery_plan), delivery_plan
-            assert not any("SCAN message_deliveries" in line for line in delivery_plan), delivery_plan
+            assert not any("SCAN message_deliveries" in line or "TEMP B-TREE" in line for line in delivery_plan), delivery_plan
 
-            turn_plan = [
-                row[3]
-                for row in conn.exec_driver_sql(
-                    "EXPLAIN QUERY PLAN SELECT id FROM session_turns "
-                    "WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-                    ("ses_main",),
-                ).fetchall()
-            ]
-            assert any("ix_session_turns_session_created" in line for line in turn_plan), turn_plan
-            assert not any("TEMP B-TREE" in line for line in turn_plan), turn_plan
+            latest_plan = [r[3] for r in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {latest_sql}").fetchall()]
+            assert any("ix_session_turns_session_created" in line for line in latest_plan), latest_plan
+            assert not any("SCAN session_turns" in line or "TEMP B-TREE" in line for line in latest_plan), latest_plan
 
-    # Prove push HTTP runs outside any SQLite writer lock by opening a concurrent BEGIN IMMEDIATE inside sender().
+    # Call the exact production helpers cold (fresh connection) and warm with 200 held rows in front:
+    # cap of 50 stops without walking all 200 holds (returns None).
+    for _ in range(2):
+        with state.connect() as conn:
+            t0_q = time.monotonic()
+            assert tracking_store._partner_active_turn(conn, "ses_main") is None
+            assert tracking_store._next_runnable_delivery(conn, "ses_main") is None
+            _ = tracking_store._latest_partner_turn(conn, "ses_main")
+            assert (time.monotonic() - t0_q) < 0.5
+
+    # When fewer than PARTNER_DELIVERY_SCAN_LIMIT (49) held rows precede a runnable delivery, it IS found.
+    with state.begin() as conn:
+        conn.execute(md_table.delete().where(md_table.c.id.in_([f"held-{i:03d}" for i in range(49, 200)])))
+    with state.connect() as conn:
+        found = tracking_store._next_runnable_delivery(conn, "ses_main")
+        assert found is not None and found["id"] == "runnable-after-200"
+
+    # Prove remote partner PUT runs config-backed authority resolution AND authorize_session
+    # OUTSIDE SQLite's BEGIN IMMEDIATE writer lock (concurrent BEGIN IMMEDIATE succeeds during both!).
     service, now, sent = service_for(state)
     t0 = now[0]
     iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    _ensure_main_partner()
+    owner_key = "remote:user:lockcheck"
+    member_ctx = AuthorizationContext(subject="user:lockcheck", instance_role="member", is_remote=True)
     with state.begin() as conn:
+        web_push_service.upsert_subscription(
+            conn, user_key=owner_key,
+            payload={"endpoint": f"https://avibe.bot/api/push/apns/{REGISTRATION}", "keys": {"p256dh": "t", "auth": "t"}},
+        )
         _seed_partner_turn(conn, person="ses_main", turn_id="pt-lock", delivery_id="pd-lock", created_at=iso(t0 - 2), active=True)
-    assert (await service.handle("put", "local", "act-lock", {
+
+    auth_unlocked = []
+    real_authorize = tracking_store.authorize_session
+
+    def checked_resolve(*args, **kwargs):
+        with state.begin() as probe:
+            probe.exec_driver_sql("BEGIN IMMEDIATE")
+            auth_unlocked.append("resolve")
+        return {
+            owner_key: notifications.OwnerAuthorizationDecision(
+                user_key=owner_key, policy="organization", context=member_ctx,
+                authorized=True, disposition="authorized", reason="ok",
+            )
+        }
+
+    def checked_authorize(conn, session_id, *, authorization_context=None):
+        with state.begin() as probe:
+            probe.exec_driver_sql("BEGIN IMMEDIATE")
+            auth_unlocked.append("authorize_session")
+        return real_authorize(conn, session_id, authorization_context=authorization_context)
+
+    monkeypatch.setattr(notifications, "_resolve_owner_authorization_decisions", checked_resolve)
+    monkeypatch.setattr(tracking_store, "authorize_session", checked_authorize)
+
+    assert (await service.handle("put", owner_key, "act-lock", {
         "session_id": "ses_main", "turn_id": "partner:ses_main",
         "push_registration_id": REGISTRATION, "activity_token": TOKEN, "requested_at": t0, "scope": "partner",
-    }))["status_code"] == 200
+    }, authorization={"user_key": owner_key}))["status_code"] == 200
+    assert auth_unlocked == ["resolve", "authorize_session"]
 
+    # Prove push HTTP runs outside any SQLite writer lock by opening a concurrent BEGIN IMMEDIATE inside sender().
     writer_ok = []
 
     def sender_checks_unlocked(**kw):
