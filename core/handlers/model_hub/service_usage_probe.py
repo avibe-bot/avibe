@@ -8,7 +8,8 @@ import logging
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Final, Literal, Mapping, NamedTuple, Optional, Sequence, cast
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Collection, Final, Literal, Mapping, NamedTuple, Optional, Sequence, cast
 
 from sqlalchemy import func, literal_column, select
 
@@ -2429,7 +2430,7 @@ class _ModelHubUsageAndProbeMixin:
         )
         return {
             "items": [item.to_payload() for item in items],
-            "silent_projects": self.migration_project_names(silent_projects(items, roots)),
+            "silent_projects": self._project_names(silent_projects(items, roots)),
         }
 
     async def migration_apply(self, item_ids: object, clean_api_keys: object = False) -> dict:
@@ -2494,8 +2495,17 @@ class _ModelHubUsageAndProbeMixin:
             "applied": applied,
             "sources": self.list_sources(),
             "added_to": added_to,
-            "silent_projects": await asyncio.to_thread(self.migration_project_names, left_out),
+            "silent_projects": await asyncio.to_thread(self._project_names, left_out.projects),
+            "shell_kept": left_out.shell_kept,
         }
+
+    def _project_names(self, roots: Collection[Path]) -> list[str]:
+        """An import that is done is not reported as failed because a name cannot be looked up."""
+        try:
+            return self.migration_project_names(roots)
+        except Exception:
+            logger.warning("Model Hub could not look up the names of projects", exc_info=True)
+            return [root.name or str(root) for root in roots]
 
 
 __all__ = [

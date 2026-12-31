@@ -850,7 +850,8 @@
         "applied": {"type": "integer", "minimum": 0},
         "sources": {"type": "array", "items": {"$ref": "#/definitions/SourceApi"}},
         "added_to": {"type": "array", "items": {"$ref": "#/definitions/AddedTo"}},
-        "silent_projects": {"type": "array", "items": {"type": "string"}, "description": "Projects this import left out because their folder does not answer."}
+        "silent_projects": {"type": "array", "items": {"type": "string"}, "description": "Projects this import left out because their folder does not answer."},
+        "shell_kept": {"type": "boolean", "description": "Cleaning was chosen, and a line of a shell start file stays because one of these projects may use it. Its key is listed again together with theirs."}
       }
     },
     "ProvenanceResponse": {
