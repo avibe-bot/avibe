@@ -5512,7 +5512,7 @@ def test_every_remote_command_says_when_avibe_itself_keeps_the_address_closed(mo
         out = capsys.readouterr().out
         assert [key for key, line in cli._AVIBE_BEHIND.items() if line in out] == ([state] if state != "running" else [])
     cli._print_remote_already_configured(bound)
-    assert ("\nOpen:\n" in capsys.readouterr().out) is (state == "running")
+    assert ("\nOpen:\n" in capsys.readouterr().out) is (state == "running" and tunnel)
     assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
     assert json.loads(capsys.readouterr().out)["avibe"] == state
 

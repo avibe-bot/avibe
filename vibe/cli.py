@@ -14553,7 +14553,7 @@ def _avibe_behind(result: dict) -> str | None:
 
 _AVIBE_BEHIND = {
     "not_running": "Avibe: not running, so the address does not open. Start it: vibe start",
-    "not_answering": "Avibe: running, but it does not answer yet. If this lasts: vibe restart",
+    "not_answering": "Avibe: running, but it does not answer yet. If this lasts, run: vibe start",
 }
 _OPEN_LATER = {
     "avibe_not_running": "Once Avibe runs, open:",
@@ -14831,7 +14831,8 @@ def _print_remote_already_configured(result: dict) -> None:
     public_url = result.get("public_url")
     if public_url:
         print("")
-        print(_OPEN_LATER.get(f"avibe_{behind}", "Once it is connected, open:" if connected is False else "Open:"))
+        opens = result.get("running") and connected is not False
+        print(_OPEN_LATER.get(f"avibe_{behind}", "Open:" if opens else "Once it is connected, open:"))
         print(f"  {public_url}")
         print("")
         print("When you open this URL, sign in with the same avibe.bot account to access this local Web UI.")
