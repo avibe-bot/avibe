@@ -11534,13 +11534,16 @@ def _install_native_codex(truncate_output, *, mode: str, version: str | None) ->
         return _cli_repair_refusal("codex", conflict=True)
     env = native_bootstrap_env(_command_env_for(None))
     env.update(CODEX_NON_INTERACTIVE="1", CODEX_RELEASE=version or "latest", CODEX_INSTALL_DIR=str(target.parent))
-    env.pop("CODEX_INSTALL_DAEMON_ONLY", None)
-    env.pop("CODEX_INSTALL_DEFER_SELECTION", None)
+    # Interactive installs must not inherit the daemon updater's selection
+    # guards: they can turn the installer into a successful no-op.
+    for key in ("CODEX_INSTALL_DAEMON_ONLY", "CODEX_INSTALL_DEFER_SELECTION", "CODEX_INSTALL_IF_LATEST",
+                "CODEX_INSTALL_IF_CURRENT", "CODEX_UPDATE_FROM_RELEASE"):
+        env.pop(key, None)
     if os.name == "nt":
         powershell = resolve_cli_path("powershell")
         if not powershell:
             return _cli_repair_refusal("codex")
-        cmd = [powershell, "-NoProfile", "-NonInteractive", "-Command",
+        cmd = [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
                "irm https://chatgpt.com/codex/install.ps1 -ErrorAction Stop | iex"]
     else:
         bash, curl = resolve_cli_path("bash"), resolve_cli_path("curl")

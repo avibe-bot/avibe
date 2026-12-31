@@ -108,6 +108,23 @@ chmod 755 "$HOME/.opencode/bin/opencode"
     )
 
 
+def test_native_codex_windows_uses_only_process_policy_and_explicit_release(tmp_path, monkeypatch):
+    target = tmp_path / "bin/codex.exe"
+    guards = {"CODEX_INSTALL_DAEMON_ONLY", "CODEX_INSTALL_DEFER_SELECTION", "CODEX_INSTALL_IF_LATEST",
+              "CODEX_INSTALL_IF_CURRENT", "CODEX_UPDATE_FROM_RELEASE"}
+    monkeypatch.setattr(api, "os", SimpleNamespace(name="nt", path=os.path))
+    monkeypatch.setattr(api, "native_vendor_install_target", lambda _: target)
+    monkeypatch.setattr(api, "_command_env_for", lambda _: dict.fromkeys(guards, "1"))
+    monkeypatch.setattr(api, "resolve_cli_path", lambda name: name + ".exe")
+    monkeypatch.setattr(api, "_run_install_command", lambda name, cmd, truncate, **kw: (cmd, kw))
+    cmd, kwargs = api._install_native_codex(str, mode="install", version="0.180.0")
+    assert cmd == ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                   "irm https://chatgpt.com/codex/install.ps1 -ErrorAction Stop | iex"]
+    assert guards.isdisjoint(kwargs["env"])
+    assert kwargs["env"]["CODEX_RELEASE"] == kwargs["expected_version"] == "0.180.0"
+    assert kwargs["expected_path"] == str(target)
+
+
 def test_native_codex_install_upgrade_and_repair_keep_the_vendor_launcher(native_case, monkeypatch):
     case = native_case
     launcher = case["home"] / ".local/bin/codex"
