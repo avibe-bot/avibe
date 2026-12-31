@@ -107,6 +107,7 @@ class ProcessStartInfo:
     pid: int | None = None
     reused: bool = False
     launch: ServiceLaunch | None = None
+    answers: bool | None = None
 
     def capture(self, pid: int, *, reused: bool) -> int:
         self.pid = pid
@@ -3307,13 +3308,13 @@ def maybe_systemd_scope_prefix() -> list[str]:
     if governance_mode == "disabled":
         return []
     if not _ensure_linger_enabled(allow_enable=governance_mode == "enabled"):
-        logger.warning(
+        logger.info(
             "cgroup scope bootstrap: could not confirm user linger; "
             "starting service without a delegated user scope"
         )
         return []
     if not _systemd_run_self_test_ok():
-        logger.warning(
+        logger.info(
             "cgroup scope bootstrap: systemd-run self-test failed; "
             "starting service without a delegated user scope"
         )
@@ -3832,6 +3833,16 @@ def wait_for_ui_server(host: str, port: int, timeout: float = 5.0) -> bool:
     return ui_server_healthy(host, port)
 
 
+def _wait_for_ui_and_service(ui_pid: int, service_pid: int, host: str, port: int, timeout: float = 30.0) -> bool:
+    """Whether the UI answers with the service behind it. Neither is waited for once it has ended."""
+    deadline = time.monotonic() + timeout
+    while not (healthy := ui_server_healthy(host, port)) and time.monotonic() < deadline:
+        if not pid_alive(ui_pid) or not pid_alive(service_pid):
+            break
+        time.sleep(0.1)
+    return healthy
+
+
 def wait_for_desktop_startup_ready(
     service_pid: int,
     host: str,
@@ -4305,7 +4316,10 @@ def start_ui(
     require_bind: bool = False,
     start_info: ProcessStartInfo | None = None,
     launcher: ServiceLauncher | None = None,
+    service_pid: int | None = None,
 ):
+    """``service_pid``: the service was started just before, and the UI is ready only with it. ``start_info`` then says
+    whether both answer, for the caller to tell the person."""
     from vibe.desktop_runtime import normalize_desktop_port
 
     port = normalize_desktop_port(port)
@@ -4381,7 +4395,9 @@ def start_ui(
         pid = spawn_background(argv, pid_path, "ui_stdout.log", "ui_stderr.log", env=env, **spawn_kwargs)
         if require_bind:
             _wait_for_ui_bind(pid, port, result_path)
-    if wait_for_ready and not wait_for_ui_server(host, port):
+    if wait_for_ready and service_pid is not None and start_info is not None:
+        start_info.answers = _wait_for_ui_and_service(pid, service_pid, host, port)
+    elif wait_for_ready and not wait_for_ui_server(host, port):
         logger.warning(
             "Started UI pid=%s but required health checks did not pass for %s",
             pid,

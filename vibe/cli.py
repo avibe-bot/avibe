@@ -2644,6 +2644,15 @@ def _in_ssh_session() -> bool:
     return any(os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"))
 
 
+def _has_screen() -> bool:
+    """Whether a browser can open where this command was typed: not over SSH, nor on a Linux without a desktop."""
+    if _in_ssh_session():
+        return False
+    # BROWSER: an editor's terminal on another machine opens the page where its person sits.
+    return not sys.platform.startswith("linux") or any(
+        os.environ.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "BROWSER"))
+
+
 def _open_browser(url: str) -> bool:
     """Open a URL in the default browser (best effort).
 
@@ -13666,6 +13675,7 @@ class _ServiceStartFailed(RuntimeError):
 def cmd_start(
     *,
     open_browser: bool | None = None,
+    show_local_address: bool = True,
     hand_over: bool = False,
     desktop_receipt: bool = False,
     desktop_receipt_version: int = 1,
@@ -13812,6 +13822,7 @@ def cmd_start(
             ui_kwargs["wait_for_ready"] = False
         else:
             ui_kwargs["require_bind"] = True
+            ui_kwargs["service_pid"] = service_pid
         ui_pid = runtime.start_ui(bind_host, config.ui.setup_port, **ui_kwargs)
         if ui_pid is None:
             # No pid means start_ui found a stale UI it could not stop and refused
@@ -13819,6 +13830,8 @@ def cmd_start(
             # complete without that pid: the status writes carry it. Fail here and
             # let the region's guard undo the start.
             raise RuntimeError("Vibe UI could not be started because a stale UI process could not be stopped")
+        if ui_start.answers is False and runtime.service_instance_migrating(service_pid):
+            print("Avibe is updating its database. This can take some minutes.", flush=True)
         # The WAIT below is asked unconditionally. The predicate that used to guard
         # it is the lock, which is taken before the database is migrated -- so it is
         # already true of a process that has not finished starting and may never, and
@@ -13881,12 +13894,20 @@ def cmd_start(
             runtime.write_status("error", detail, service_pid, ui_pid)
             raise _ServiceStartFailed(detail)
 
-        ui_url = _local_ui_url(config)
+        # The service may have needed longer than the UI was waited for, so both are asked once more.
+        if not service_ready or ui_start.answers is False and not runtime._wait_for_ui_and_service(
+                ui_pid, service_pid, bind_host, config.ui.setup_port, timeout=5.0):
+            from vibe import remote_access
 
-        # Always print Web UI access instructions.
-        print("Web UI:")
-        print(f"  {ui_url}")
-        print("")
+            # The page may answer while the service behind it does not. `vibe start` would only find it running.
+            starting = "Avibe: still starting. If this lasts, run: vibe restart"
+            print(_AVIBE_BEHIND.get(remote_access.avibe_state() if service_ready else "", starting), file=sys.stderr)
+
+        ui_url = _local_ui_url(config)
+        if show_local_address:
+            print("Web UI:")
+            print(f"  {ui_url}")
+            print("")
         cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
         if not getattr(cloud, "instance_id", ""):
             print("Want to open this Web UI from another device?")
@@ -13894,9 +13915,8 @@ def cmd_start(
             print("  It prints a link. Sign in there and choose a name.")
             print("")
 
-        # If running over SSH, avoid trying to open a browser on the server.
         should_open_browser = config.ui.open_browser if open_browser is None else open_browser
-        if should_open_browser and not _in_ssh_session():
+        if should_open_browser and _has_screen():
             opened = _open_browser(ui_url)
             if not opened:
                 print(f"(Tip) Could not auto-open a browser. Open this URL manually: {ui_url}")
@@ -16463,7 +16483,10 @@ def _ensure_cloudflared_during_prepare(offline: bool | None = None, force: bool 
     from config.v2_config import V2Config
 
     try:
-        config = V2Config.load()
+        try:
+            config = V2Config.load()
+        except FileNotFoundError:
+            config = V2Config.default()  # Installed and never started: remote access is not on.
         cloud = config.remote_access.vibe_cloud
         if not (config.remote_access.provider == "vibe_cloud" and cloud.enabled and cloud.has_credential('tunnel_token')):
             return {"ok": True, "skipped": True, "reason": "remote_access_disabled"}

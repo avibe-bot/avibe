@@ -20,8 +20,9 @@ def service(monkeypatch):
     seen = SimpleNamespace(running=False, starts=0, code=0, tunnel=True, older=False)
     read_state = remote_rebind.read_state
 
-    def start():
+    def start(**how):
         seen.starts += 1
+        seen.how = how
         if isinstance(seen.code, type):
             raise seen.code("the port is taken") if seen.code is not KeyboardInterrupt else KeyboardInterrupt()
         seen.running = seen.code == 0 or seen.running
@@ -57,6 +58,8 @@ def test_one_link_one_yes_and_avibe_runs(terminal, service, monkeypatch, capsys,
     out = capsys.readouterr().out
     link, account = out.index("https://avibe.bot/connect/ABCD234567"), out.index("Account: actual@fixture.test")
     assert link < account < out.index("[y/N]") < out.index("Binding this computer") < out.index("Bound.") < out.index("Starting Avibe") < out.index("Ready.")
+    # The address of this computer's own page is for whoever sits before it.
+    assert service.how == {"show_local_address": cli._has_screen()}
     # What he reads last is what he does next, and nothing speaks of a name he never had.
     assert out.rstrip().endswith("open https://fixture.avibe.bot\nand sign in as actual@fixture.test.") and "another name" not in out
     assert len(terminal.prompts) == 1 and terminal.peer.decisions == ["owner-id"] and service.starts == 1

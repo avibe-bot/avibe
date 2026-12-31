@@ -220,6 +220,8 @@ def start_avibe(**how) -> bool:
         return True
     print()
     print(TEXT["starting"], flush=True)
+    # Without a screen the address of this computer's own page helps nobody here. The one that opens follows.
+    how.setdefault("show_local_address", cli._has_screen())
     try:
         return not cli._generation_downgrade_blocks("start") and not cli._start_from_cli(**how) and _runs()
     except (Exception, KeyboardInterrupt) as exc:
