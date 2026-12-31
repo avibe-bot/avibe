@@ -27,7 +27,9 @@ import type { SessionSpeed, WorkbenchMessage, WorkbenchSession } from '../../con
 import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
 import { botHandleForSessionId, botSessionIdForHandle, isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
 import { isDetailMessage, isTranscriptMessage } from '../chatMessageTypes';
+import type { RowSpeaker, RowSummary } from '../conversationRowSummary';
 import { createIndexedDbOpener } from '../idbOpen';
+import { specFor } from '../messageTypes';
 import {
   getLocalSnapshotPrincipal,
   registerLocalSnapshotClearHook,
@@ -2001,13 +2003,76 @@ export type LocalStoreStoredSession = {
   session: WorkbenchSession;
   lastActiveAt: string;
   canChat: boolean;
-  latestMessage: WorkbenchMessage | null;
+  /** Latest drawn message matching the server's `inboxPreview` policy (Agent/system
+   *  reply). Null when the stored tail holds no previewable reply. */
+  latestPreviewMessage: WorkbenchMessage | null;
+  /** Latest human-visible message for the row's second line (never raw `harness`
+   *  trigger text), with its speaker resolved for the current reader. */
+  latestSummaryMessage: WorkbenchMessage | null;
+  summary: RowSummary | null;
 };
+
+const SUMMARY_SCAN_LIMIT = 50;
+const SUMMARY_MAX_CHARS = 200;
 
 function isStoredSessionActive(stored: StoredSession, rangeRecord: StoredRanges | undefined): boolean {
   if (!stored.row || stored.row.status === 'archived') return false;
   if (rangeRecord?.forgottenAt != null && rangeRecord.forgottenAt >= stored.observedAt) return false;
   return true;
+}
+
+function isHumanSummaryMessage(row: WorkbenchMessage): boolean {
+  const spec = specFor(row.type);
+  return spec.transcript && spec.render !== 'harness' && row.type !== 'interim';
+}
+
+function isInboxPreviewMessage(row: WorkbenchMessage): boolean {
+  const spec = specFor(row.type);
+  return spec.inboxPreview && spec.render !== 'harness';
+}
+
+function speakerForReader(row: WorkbenchMessage, reader: string): RowSpeaker | undefined {
+  const body = row.content && typeof row.content === 'object' ? row.content as Record<string, unknown> : null;
+  const annotation = body?.annotation && typeof body.annotation === 'object'
+    ? body.annotation as Record<string, unknown>
+    : null;
+  const isPerson = row.type === 'annotation'
+    ? annotation?.direction === 'user'
+    : row.type === 'user' && row.author === 'user';
+  if (!isPerson) return undefined;
+  const authorId = typeof row.author_id === 'string' && row.author_id ? row.author_id : null;
+  const normalizedReader = reader.startsWith('remote:') ? reader.slice('remote:'.length) : reader;
+  if (
+    (authorId && (authorId === reader || authorId === normalizedReader))
+    || (reader === 'local' && (!authorId || authorId === 'local'))
+  ) {
+    return { kind: 'you' };
+  }
+  const authorName = typeof row.author_name === 'string' ? row.author_name.trim() : '';
+  return authorName ? { kind: 'person', name: authorName } : undefined;
+}
+
+function summaryForRow(row: WorkbenchMessage, reader: string): RowSummary | null {
+  const speaker = speakerForReader(row, reader);
+  const text = typeof row.text === 'string' ? row.text.replace(/\s+/g, ' ').trim().slice(0, SUMMARY_MAX_CHARS) : '';
+  if (text) {
+    return speaker ? { text, speaker } : { text };
+  }
+  if (row.type === 'annotation') {
+    return speaker ? { text: '', kind: 'annotation', speaker } : { text: '', kind: 'annotation' };
+  }
+  return null;
+}
+
+/** Whether the stored ranges still cover the session's newest stored activity
+ *  without a tail gap (e.g. a streamed row arriving after a stream disconnect). */
+function rangesCoverTailActivity(stored: StoredSession, ranges: readonly CoverageRange[]): boolean {
+  if (ranges.length === 0) return false;
+  const last = ranges[ranges.length - 1];
+  if (tailHolds(last, currentStreamToken())) return true;
+  if (last.to === null) return stored.bytes === 0;
+  if (!stored.lastActiveAt) return true;
+  return stored.lastActiveAt <= last.to.at;
 }
 
 /** Whether ``sessionId`` can paint from the store right now and how fresh it is,
@@ -2035,9 +2100,10 @@ export function readLocalStoreWarmState(sessionId: string): Promise<LocalStoreWa
 }
 
 /** Fast metadata index of stored active sessions for ranking warm candidates
- *  (unstored first, then stale), in one readonly transaction without scanning
- *  message rows or touching the hot set. */
-export function readLocalStoreWarmIndex(): Promise<Map<string, LocalStoreWarmState>> {
+ *  (unstored or tail-gapped first, then stale), in one readonly transaction
+ *  without scanning message rows or touching the hot set. Returns null when
+ *  the store cannot be read or claimed so callers do not warm into a broken store. */
+export function readLocalStoreWarmIndex(): Promise<Map<string, LocalStoreWarmState> | null> {
   return readAsReader([SESSIONS, RANGES], async (tx) => {
     const [sessions, rangeRecords] = await Promise.all([
       settle(tx.objectStore(SESSIONS).getAll() as IDBRequest<StoredSession[]>),
@@ -2048,7 +2114,11 @@ export function readLocalStoreWarmIndex(): Promise<Map<string, LocalStoreWarmSta
     for (const stored of sessions) {
       const rangeRecord = rangesBySession.get(stored.id);
       if (!isStoredSessionActive(stored, rangeRecord)) continue;
-      const paintable = Boolean(stored.chrome && rangeRecord && rangeRecord.ranges.length > 0);
+      const paintable = Boolean(
+        stored.chrome
+        && rangeRecord
+        && rangesCoverTailActivity(stored, rangeRecord.ranges),
+      );
       const lastActiveAt = laterTime(
         stored.lastActiveAt,
         stored.row!.last_active_at || stored.row!.updated_at || '',
@@ -2060,28 +2130,32 @@ export function readLocalStoreWarmIndex(): Promise<Map<string, LocalStoreWarmSta
       });
     }
     return index;
-  }).then((map) => map ?? new Map<string, LocalStoreWarmState>());
+  });
 }
 
-async function latestDrawnMessageIn(
+async function latestMessagesIn(
   tx: IDBTransaction,
   sessionId: string,
   chrome: LocalStoreChatChrome | undefined,
-): Promise<WorkbenchMessage | null> {
+): Promise<{ preview: WorkbenchMessage | null; summary: WorkbenchMessage | null }> {
   const drawn = drawnIn(chrome);
   const range = IDBKeyRange.bound([sessionId], [sessionId, []]);
+  let preview: WorkbenchMessage | null = null;
+  let summary: WorkbenchMessage | null = null;
+  let scanned = 0;
   return new Promise((resolve, reject) => {
     const cursor = tx.objectStore(MESSAGES).index(BY_SESSION).openCursor(range, 'prev');
     cursor.onsuccess = () => {
       const current = cursor.result;
-      if (!current) {
-        resolve(null);
+      if (!current || scanned >= SUMMARY_SCAN_LIMIT || (preview && summary)) {
+        resolve({ preview, summary });
         return;
       }
+      scanned += 1;
       const { row } = current.value as StoredMessage;
       if (drawn(row)) {
-        resolve(row);
-        return;
+        if (!summary && isHumanSummaryMessage(row)) summary = row;
+        if (!preview && isInboxPreviewMessage(row)) preview = row;
       }
       current.continue();
     };
@@ -2111,7 +2185,8 @@ export function listLocalStoreSessions(options: {
   limit?: number;
 } = {}): Promise<LocalStoreStoredSession[]> {
   const filterProject = Object.prototype.hasOwnProperty.call(options, 'projectId');
-  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx, meta) => {
+    const reader = meta.reader ?? '';
     const [sessions, rangeRecords] = await Promise.all([
       settle(tx.objectStore(SESSIONS).getAll() as IDBRequest<StoredSession[]>),
       settle(tx.objectStore(RANGES).getAll() as IDBRequest<StoredRanges[]>),
@@ -2133,13 +2208,16 @@ export function listLocalStoreSessions(options: {
     const bounded = typeof options.limit === 'number' && options.limit >= 0 ? matched.slice(0, options.limit) : matched;
     const out: LocalStoreStoredSession[] = [];
     for (const entry of bounded) {
-      const latestMessage = await latestDrawnMessageIn(tx, entry.id, entry.stored.chrome);
-      const latestAt = latestMessage ? (latestMessage.delivered_at || latestMessage.created_at || '') : '';
+      const { preview, summary: summaryMessage } = await latestMessagesIn(tx, entry.id, entry.stored.chrome);
+      const summaryRow = summaryMessage ?? preview;
+      const latestAt = summaryRow ? (summaryRow.delivered_at || summaryRow.created_at || '') : '';
       out.push({
         session: entry.session,
         lastActiveAt: laterTime(entry.lastActiveAt, latestAt),
         canChat: entry.stored.chrome?.can_chat === true,
-        latestMessage,
+        latestPreviewMessage: preview,
+        latestSummaryMessage: summaryMessage,
+        summary: summaryRow ? summaryForRow(summaryRow, reader) : null,
       });
     }
     return out;

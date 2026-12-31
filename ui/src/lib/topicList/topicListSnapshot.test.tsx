@@ -393,4 +393,52 @@ it('falls back to localStore offline for root and uncached expanded projects, wi
   await settle();
   expect(rootOnly.list.group(null).rows?.map((row) => row.id)).toEqual(['sesrootoffline1']);
   expect(rootOnly.list.group(null).error).toBe(false);
+  cleanup();
+
+  // After a 403 refusal, painted rows are cleared and a subsequent offline error must NOT refill from localStore.
+  const refusedServer = await visit();
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesrefused1', null, 85);
+  setLocalSnapshotPrincipal(null);
+  const authErr = Object.assign(new Error('forbidden'), { status: 403 });
+  refusedServer.api.readTopicList = vi.fn()
+    .mockRejectedValueOnce(authErr)
+    .mockRejectedValueOnce(new Error('offline'));
+  const refusedPage = open(refusedServer);
+  await settle();
+  expect(refusedPage.list.group(null).rows).toBeNull();
+  act(() => refusedPage.list.reload(null));
+  await settle();
+  expect(refusedPage.list.group(null).rows).toBeNull();
+  cleanup();
+
+  // Failed Load-more on a live root keeps server cursor/hasMore intact, never writes offline rows to topics:list, and recovers cleanly.
+  const liveServer = fullServer();
+  for (let i = 2; i <= 15; i += 1) liveServer.put(`r${i + 10}`, { at: at(i) });
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesghostroot1', null, 200);
+  setLocalSnapshotPrincipal(null);
+  const livePage = open(liveServer);
+  await settle();
+  expect(livePage.list.group(null).hasMore).toBe(true);
+  const origReadPage = liveServer.api.readTopicPage;
+  liveServer.api.readTopicPage = vi.fn()
+    .mockRejectedValueOnce(new Error('500 transient'))
+    .mockImplementation(origReadPage);
+  act(() => livePage.list.loadMore(null));
+  await settle();
+  expect(livePage.list.group(null).rows?.some((row) => row.id === 'sesghostroot1')).toBe(true);
+  expect(livePage.list.group(null).hasMore).toBe(true);
+  // Persisting topics:list must NOT include synthetic offline row sesghostroot1.
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+  vi.restoreAllMocks();
+  await settle();
+  const rootSaved = await readLocalSnapshot('topics:list', 1, (value) => value as { pages: Record<string, { rows: Array<{ id: string }> }> });
+  expect(rootSaved?.pages?.root?.rows.some((row) => row.id === 'sesghostroot1')).toBe(false);
+  // Next Load-more retries the server cursor and strips synthetic offline rows.
+  act(() => livePage.list.loadMore(null));
+  await settle();
+  expect(livePage.list.group(null).rows?.some((row) => row.id === 'sesghostroot1')).toBe(false);
+  expect(livePage.list.group(null).rows?.length).toBeGreaterThan(8);
 });

@@ -13,11 +13,14 @@
 //  * Gentle on the device and on the home: concurrency 1, cross-tab Web Locks
 //    lease, ~1 s pause between network reads, and backoff when a response takes
 //    longer than 2 s (or returns 429/503).
-//  * Stops immediately on any touch/pointer/keyboard/wheel input, during any
+//  * Stops on any touch/pointer/keyboard/wheel input (2 s cooldown), during any
 //    voice hold (`lib/backgroundWorkPause`), when hidden or offline, or on a
 //    metered/slow connection (`saveData`, `metered`, `cellular`, `slow-2g`/`2g`/`3g`).
-//  * Every failure is silent; 403/404 forgets that session; 401 pauses warming
-//    until the reader changes. A reader change resets every queue and source.
+//    An in-flight single bootstrap finishes safely under P1; no further read starts.
+//  * Every failure is silent; 403/404 forgets that session (paced); 401 pauses
+//    warming until the reader changes; transient errors (network/429/5xx) back off
+//    exponentially without consuming the per-open budget. A reader change resets
+//    every queue and source. If the local store cannot be read/claimed, nothing warms.
 
 import type { WorkbenchSessionBootstrap } from '../context/ApiContext';
 import { apiFetch } from './apiFetch';
@@ -512,6 +515,12 @@ async function pump(): Promise<void> {
       needsPlan = false;
       const warmIndex = await readLocalStoreWarmIndex();
       if (getLocalSnapshotPrincipal() !== readerAtStart) return;
+      if (warmIndex === null) {
+        // Store cannot be read or claimed (e.g. IndexedDB blocked): never warm
+        // into a store that would drop every fetched response.
+        queue = [];
+        return;
+      }
       if (!environmentAllowsPrefetch()) {
         returnQueueToUntried();
         needsPlan = true;
@@ -619,7 +628,6 @@ async function prefetchOne(item: Queued): Promise<boolean> {
       return;
     }
     attemptedFetch = true;
-    fetchedInDocument += 1;
     // Noted as the request starts, like the chat page's own. The store's fences
     // void the answer if the reader changed, the store was cleared, or the
     // Session was forgotten while it was out, and P1 keeps any newer copy the
@@ -631,6 +639,7 @@ async function prefetchOne(item: Queued): Promise<boolean> {
       const elapsed = Date.now() - startedAt;
       await recordLocalStorePage(stored, { kind: 'tail' }, bootstrap, bootstrap.session, chatChromeFromBootstrap(bootstrap));
       if (getLocalSnapshotPrincipal() !== readerAtStart) return;
+      fetchedInDocument += 1;
       if (elapsed > CHAT_PREFETCH_SLOW_RESPONSE_MS) {
         consecutiveSlow += 1;
         const backoff = Math.min(
@@ -645,23 +654,40 @@ async function prefetchOne(item: Queued): Promise<boolean> {
     } catch (error) {
       if (getLocalSnapshotPrincipal() !== readerAtStart) return;
       const status = errorStatus(error);
+      const elapsed = Date.now() - startedAt;
       if (status === 401) {
         authStopped = true;
         returnQueueToUntried();
         return;
       }
       if (status === 403 || status === 404) {
+        fetchedInDocument += 1;
         await forgetLocalStoreSession(sessionId);
-      } else if (status === 429 || status === 503 || (Date.now() - startedAt) > CHAT_PREFETCH_SLOW_RESPONSE_MS) {
-        consecutiveSlow += 1;
-        const backoff = Math.min(
-          CHAT_PREFETCH_SLOW_BACKOFF_MS * (2 ** (consecutiveSlow - 1)),
-          CHAT_PREFETCH_MAX_SLOW_BACKOFF_MS,
-        );
-        slowBackoffUntil = Date.now() + backoff;
-      } else {
-        paceUntil = Date.now() + CHAT_PREFETCH_PACE_MS;
+        if (getLocalSnapshotPrincipal() !== readerAtStart) return;
+        if (elapsed > CHAT_PREFETCH_SLOW_RESPONSE_MS) {
+          consecutiveSlow += 1;
+          const backoff = Math.min(
+            CHAT_PREFETCH_SLOW_BACKOFF_MS * (2 ** (consecutiveSlow - 1)),
+            CHAT_PREFETCH_MAX_SLOW_BACKOFF_MS,
+          );
+          slowBackoffUntil = Date.now() + backoff;
+        } else {
+          paceUntil = Date.now() + CHAT_PREFETCH_PACE_MS;
+        }
+        return;
       }
+      // Every other failure (unreachable home / network error / 429 / 5xx / etc.):
+      // back off without consuming the per-open budget, and give the attempt back
+      // so warming resumes once the home recovers.
+      consecutiveSlow += 1;
+      const backoff = Math.min(
+        CHAT_PREFETCH_SLOW_BACKOFF_MS * (2 ** (consecutiveSlow - 1)),
+        CHAT_PREFETCH_MAX_SLOW_BACKOFF_MS,
+      );
+      slowBackoffUntil = Date.now() + backoff;
+      attempted.delete(item.attemptKey);
+      if (isPinnedRefresh) refreshed.delete(sessionId);
+      queue.push(item);
     }
   });
 

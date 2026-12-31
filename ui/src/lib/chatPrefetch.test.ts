@@ -423,15 +423,58 @@ describe('conversation prefetch', () => {
     expect(requested()).toEqual(['ses_a', 'ses_b']);
   });
 
-  it('tries a Session once per document, and fails silently', async () => {
-    apiFetch.mockResolvedValue(Response.json({ error: 'unavailable' }, { status: 503 }));
-    prefetch.prefetchChatSnapshots(['ses_a']);
+  it('backs off on transient 502/503/network errors without burning the per-open budget, and paces 403/404 responses', async () => {
+    // 502 backs off for 30 s and does not consume the per-open fetch cap.
+    apiFetch
+      .mockResolvedValueOnce(Response.json({ error: 'bad gateway' }, { status: 502 }))
+      .mockResolvedValueOnce(Response.json({ error: 'forbidden' }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ error: 'not found' }, { status: 404 }))
+      .mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path)));
+
+    prefetch.prefetchChatSnapshots(['ses_a', 'ses_b', 'ses_c']);
     await runIdle();
     expect(requested()).toEqual(['ses_a']);
-    prefetch.prefetchChatSnapshots(['ses_a']);
-    await runIdle(prefetch.CHAT_PREFETCH_SLOW_BACKOFF_MS + 1000);
+    // Still backed off at 10 s.
+    await runIdle(10_000);
     expect(requested()).toEqual(['ses_a']);
-    expect(await titleOf('ses_a')).toBeNull();
+    // After 30 s backoff expires, ses_b gets 403 and is paced by 1 s (no burst).
+    await runIdle(20_500);
+    expect(requested()).toEqual(['ses_a', 'ses_b']);
+    await runIdle(500);
+    expect(requested()).toEqual(['ses_a', 'ses_b']);
+    await runIdle(600);
+    expect(requested()).toEqual(['ses_a', 'ses_b', 'ses_c']);
+    // ses_a was returned to the queue after 502 and now succeeds once the home is back.
+    await runIdle(prefetch.CHAT_PREFETCH_PACE_MS);
+    expect(requested()).toEqual(['ses_a', 'ses_b', 'ses_c', 'ses_a']);
+    expect(await titleOf('ses_a')).toBe('live ses_a');
+  });
+
+  it('does not warm when the local store cannot be read (null warm index)', async () => {
+    const spy = vi.spyOn(messageStore, 'readLocalStoreWarmIndex').mockResolvedValueOnce(null);
+    apiFetch.mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path)));
+    prefetch.prefetchChatSnapshots(['ses_a', 'ses_b']);
+    await runIdle();
+    await runIdle(prefetch.CHAT_PREFETCH_PACE_MS);
+    expect(apiFetch).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it('repairs stored chats that have a tail gap after a stream disconnect', async () => {
+    await storeAs('ses_gapped', 'before gap', '2026-12-31T08:00:00Z');
+    messageStore.noteLocalStoreStreamGap();
+    const streamed = messageStore.recordLocalStoreStreamRow({
+      id: 'msg_after_gap', session_id: 'ses_gapped', type: 'result', author: 'agent', text: 'streamed after gap',
+      content: {}, metadata: {}, created_at: '2026-12-31T09:00:00Z', updated_at: '2026-12-31T09:00:00Z', delivered_at: null,
+    });
+    await vi.advanceTimersByTimeAsync(60);
+    await streamed;
+    apiFetch.mockImplementation(async (path: string) => bootstrapResponse(sessionOf(path), 'repaired', '2026-12-31T09:00:00Z'));
+
+    prefetch.prefetchChatSnapshots([{ sessionId: 'ses_gapped', lastActivityAt: '2026-12-31T09:00:00Z' }]);
+    await runIdle();
+    expect(requested()).toEqual(['ses_gapped']);
+    expect(await titleOf('ses_gapped')).toBe('repaired');
   });
 
   it('stops warming on 401 until the reader changes, and drops prior reader candidates on switch', async () => {

@@ -308,4 +308,81 @@ describe('the Inbox local snapshot', () => {
     expect(state.current!.nextCursor).toBeNull();
     consoleError.mockRestore();
   });
+
+  it('guards refusal persistence, preserves live server cursor across Load-more errors, drops offline-appended rows on reader switch, and sets summary/preview contracts', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const ts1 = '2026-12-31T08:00:00.000Z';
+    const ts2 = '2026-12-31T08:01:00.000Z';
+    setLocalSnapshotPrincipal('remote:alice');
+    // Session with an Agent reply AND a newer user follow-up -> summary is user follow-up ("you"), preview_text is Agent reply.
+    await recordLocalStorePage(
+      beginLocalStoreRead('seswithreply1'),
+      { kind: 'tail' },
+      {
+        messages: [
+          { id: 'msg_1', session_id: 'seswithreply1', type: 'result', author: 'agent', text: 'Agent answer', content: {}, metadata: {}, created_at: ts1, updated_at: ts1, delivered_at: null } as WorkbenchMessage,
+          { id: 'msg_2', session_id: 'seswithreply1', type: 'user', author: 'user', author_id: 'remote:alice', text: 'My follow-up', content: {}, metadata: {}, created_at: ts2, updated_at: ts2, delivered_at: null } as WorkbenchMessage,
+        ],
+        next_before_id: null,
+      },
+      { id: 'seswithreply1', title: 'With Reply', visibility: 'foreground', last_active_at: ts2, updated_at: ts2, created_at: ts1 } as WorkbenchSession,
+      { agents: [], default_agent_name: null, can_chat: true, chat_message_font_size: null },
+    );
+    // Session with ONLY a user message (no Agent inboxPreview reply) -> excluded from offline Inbox.
+    await recordLocalStorePage(
+      beginLocalStoreRead('sesuseronly1'),
+      { kind: 'tail' },
+      {
+        messages: [
+          { id: 'msg_u1', session_id: 'sesuseronly1', type: 'user', author: 'user', author_id: 'remote:alice', text: 'No reply yet', content: {}, metadata: {}, created_at: ts2, updated_at: ts2, delivered_at: null } as WorkbenchMessage,
+        ],
+        next_before_id: null,
+      },
+      { id: 'sesuseronly1', title: 'User Only', visibility: 'foreground', last_active_at: ts2, updated_at: ts2, created_at: ts2 } as WorkbenchSession,
+      { agents: [], default_agent_name: null, can_chat: true, chat_message_font_size: null },
+    );
+    setLocalSnapshotPrincipal(null);
+
+    // 1. After a 403 refusal, a subsequent offline error must NOT refill the feed from localStore.
+    const listInbox = vi.fn()
+      .mockRejectedValueOnce(new ApiError('forbidden', 403, 'instance_access_forbidden'))
+      .mockRejectedValueOnce(new Error('offline'));
+    apiRef.current = {
+      listInbox,
+      markSessionRead: vi.fn(async () => ({ updated: 0 })),
+      connectWorkbenchEvents: () => () => undefined,
+    };
+    const state = mount('remote:alice');
+    await settle();
+    expect(state.current!.inboxSessions).toEqual([]);
+    await act(async () => { await state.current!.refresh(); });
+    await settle();
+    expect(state.current!.inboxSessions).toEqual([]);
+
+    // 2. Once a live read succeeds with server cursor c1, a failed Load-more appends stored
+    //    sessions WITH summary+speaker and omits user-only sessions, while KEEPING cursor c1.
+    listInbox
+      .mockResolvedValueOnce({ sessions: [row('ses_live_1', 0, 0)], next_cursor: 'c1', unread_by_session: {} })
+      .mockRejectedValueOnce(new Error('500 transient'))
+      .mockResolvedValueOnce({ sessions: [row('ses_live_2', 5, 0)], next_cursor: null, unread_by_session: {} });
+    await act(async () => { await state.current!.refresh(); });
+    await settle();
+    expect(state.current!.nextCursor).toBe('c1');
+
+    await act(async () => { await state.current!.loadMore('all'); });
+    await settle();
+    const appended = state.current!.inboxSessions.find((s) => s.session_id === 'seswithreply1');
+    expect(appended?.preview_text).toBe('Agent answer');
+    expect(appended?.summary).toEqual({ text: 'My follow-up', speaker: { kind: 'you' } });
+    expect(state.current!.inboxSessions.some((s) => s.session_id === 'sesuseronly1')).toBe(false);
+    // Server cursor c1 is preserved so the next Load-more retries the server first!
+    expect(state.current!.nextCursor).toBe('c1');
+
+    // 3. Switching reader immediately drops Alice's offline-appended rows and clears the cursor.
+    state.switchReader('remote:bob');
+    await settle();
+    expect(state.current!.inboxSessions.some((s) => s.session_id === 'seswithreply1')).toBe(false);
+    expect(state.current!.nextCursor).toBeNull();
+    consoleError.mockRestore();
+  });
 });

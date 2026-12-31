@@ -69,12 +69,14 @@ function isAuthError(error: unknown): boolean {
 }
 
 function topicRowFromLocalStore(stored: LocalStoreStoredSession): TopicRowData {
-  const { session, lastActiveAt, canChat, latestMessage } = stored;
-  const sortedAt = lastActiveAt || session.last_active_at || session.updated_at || session.created_at;
+  const { session, lastActiveAt, canChat, latestSummaryMessage, latestPreviewMessage, summary } = stored;
+  const summarySource = latestSummaryMessage ?? latestPreviewMessage;
+  const sortedAt = (summarySource ? (summarySource.delivered_at || summarySource.created_at) : null)
+    || lastActiveAt || session.last_active_at || session.updated_at || session.created_at;
   const base = topicRowFrom(session);
-  const messageAt = latestMessage ? (latestMessage.delivered_at || latestMessage.created_at || sortedAt) : sortedAt;
-  const sentence = latestMessage && latestMessage.text
-    ? { text: latestMessage.text, message_id: latestMessage.id, at: messageAt }
+  const messageAt = summarySource ? (summarySource.delivered_at || summarySource.created_at || sortedAt) : sortedAt;
+  const sentence = summary && summarySource
+    ? { ...summary, message_id: summarySource.id, at: messageAt }
     : null;
   return {
     ...base,
@@ -154,6 +156,12 @@ const freshList = () => ({
   reader: null as string | null,
   /** The pages stored on the device that this document has not opened itself. */
   storedPages: {} as Record<string, StoredTopicPage>,
+  /** True after a 401/403 refusal on the whole list: blocks offline fallback until a live read succeeds or the reader changes. */
+  refused: false,
+  /** Places individually refused with 401/403; cleared on a live answer or discard. */
+  refusedPlaces: new Set<string>(),
+  /** Row IDs appended from `localStore` while offline paging a live group: excluded from `topics:list` persistence and stripped on live re-read. */
+  offlineRowIds: new Map<string, Set<string>>(),
 });
 
 export type TopicListSource = ReturnType<typeof createTopicListSource>;
@@ -166,9 +174,11 @@ export function createTopicListSource() {
   const offerLiveTopicsForWarming = (state: TopicState) => {
     if (!state.live) return;
     const candidates: Array<{ sessionId: string; lastActivityAt: string; visibility?: string | null }> = [];
-    for (const group of Object.values(state.groups)) {
+    for (const [key, group] of Object.entries(state.groups)) {
       if (!group.sessions || group.painted) continue;
+      const offline = list.offlineRowIds.get(key);
       for (const row of group.sessions) {
+        if (offline?.has(row.id)) continue;
         candidates.push({
           sessionId: row.id,
           lastActivityAt: row.sorted_at,
@@ -253,10 +263,38 @@ export function createTopicListSource() {
   const firstRows = () => FIRST_ROWS;
   const windowOf = (key: string) => list.windows.get(key) ?? 0;
   const windowChanged = (key: string) => list.windows.set(key, windowOf(key) + 1);
-  /** The length a place is read at: the one it has, painted rows aside. */
+  const stripOfflineRows = (state: TopicState, keys?: Iterable<string>): TopicState => {
+    const targets = keys ? [...keys] : [...list.offlineRowIds.keys()];
+    let next = state;
+    for (const key of targets) {
+      const ids = list.offlineRowIds.get(key);
+      if (!ids || ids.size === 0) continue;
+      list.offlineRowIds.delete(key);
+      const group = next.groups[key];
+      if (!group?.sessions) continue;
+      const filtered = group.sessions.filter((row) => !ids.has(row.id));
+      if (filtered.length !== group.sessions.length) {
+        next = {
+          ...next,
+          groups: {
+            ...next.groups,
+            [key]: { ...group, sessions: filtered },
+          },
+        };
+      }
+    }
+    return next;
+  };
+
+  /** The length a place is read at: the one it has, painted and offline-fallback rows aside. */
   const lengthOf = (key: string) => {
     const group = list.state.groups[key];
-    return Math.max(firstRows(), group?.painted ? 0 : group?.sessions?.length ?? 0);
+    if (!group?.sessions || group.painted) return firstRows();
+    const offline = list.offlineRowIds.get(key);
+    const liveCount = offline?.size
+      ? group.sessions.filter((row) => !offline.has(row.id)).length
+      : group.sessions.length;
+    return Math.max(firstRows(), liveCount);
   };
 
   // ── Reads ───────────────────────────────────────────────────────────────────
@@ -312,7 +350,10 @@ export function createTopicListSource() {
       const since = [...list.windows].filter(([key, version]) => version !== (windows.get(key) ?? 0)).map(([key]) => key);
       if (since.length > 0) list.listAgain = true;
       const recount = countedSince(read);
-      const next = sinceRead(read, applyTopicList(answer, new Set(since)))(list.state);
+      list.refused = false;
+      list.refusedPlaces.clear();
+      const baseState = stripOfflineRows(list.state, [...wanted.keys()].filter((key) => !since.includes(key)));
+      const next = sinceRead(read, applyTopicList(answer, new Set(since)))(baseState);
       list.left.clear();
       for (const key of wanted.keys()) if (!since.includes(key)) saysOf(read, key, []);
       list.listSaid = read;
@@ -324,11 +365,33 @@ export function createTopicListSource() {
       if (recount || isStaleOnScreen()) dueList();
     } catch (error) {
       if (mine !== list) return;
+      if (isAuthError(error)) {
+        list.refused = true;
+        list.storedPages = {};
+        list.offlineRowIds.clear();
+        // Drop any painted rows on auth refusal so stale cached rows never outlive a 401/403.
+        tell((state) => {
+          let changed = false;
+          const nextGroups = { ...state.groups };
+          for (const [key, group] of Object.entries(state.groups)) {
+            if (group.painted) {
+              nextGroups[key] = { ...group, sessions: null, painted: false, loading: false, loadingMore: false, error: true };
+              changed = true;
+            }
+          }
+          return changed ? { ...state, groups: nextGroups } : state;
+        });
+        for (const key of open) {
+          if (!list.state.groups[key]?.sessions) tell(setGroupFlags(key, { loading: false, error: true }));
+        }
+        host.listRead(errorMessage(error) ?? String(error));
+        return;
+      }
       const fallbackByPlace = new Map<string, TopicRowData[]>();
       const currentReader = getLocalSnapshotPrincipal();
-      if (!isAuthError(error) && currentReader) {
+      if (!list.refused && currentReader) {
         const stored = await listLocalStoreSessions({ excludeBots: true });
-        if (mine !== list || getLocalSnapshotPrincipal() !== currentReader) return;
+        if (mine !== list || list.refused || getLocalSnapshotPrincipal() !== currentReader) return;
         for (const entry of stored) {
           const placeKey = keyOf(entry.session.project_id ?? null);
           const rows = fallbackByPlace.get(placeKey) ?? [];
@@ -339,7 +402,7 @@ export function createTopicListSource() {
       for (const key of open) {
         if (list.state.groups[key]?.sessions) continue;
         const rows = fallbackByPlace.get(key);
-        if (rows && rows.length > 0) {
+        if (rows && rows.length > 0 && !list.refusedPlaces.has(key)) {
           rows.sort(compareTopicRows);
           tell(paintTopicPage(key, { rows, more: false, total: rows.length }));
         } else {
@@ -410,14 +473,44 @@ export function createTopicListSource() {
       const recount = crossed || countedSince(read);
       windowChanged(key);
       saysOf(read, append ? null : key, answer.rows.map((row) => row.id));
-      show(sinceRead(read, applyTopicPage(key, answer, cursor))(list.state));
+      list.refusedPlaces.delete(key);
+      const baseState = stripOfflineRows(list.state, [key]);
+      show(sinceRead(read, applyTopicPage(key, answer, cursor))(baseState));
       if (recount || isStaleOnScreen(key)) dueList();
     } catch (error) {
       if (mine !== list) return;
+      if (isAuthError(error)) {
+        const status = (error as { status?: unknown } | null)?.status;
+        if (status === 401) list.refused = true;
+        list.refusedPlaces.add(key);
+        delete list.storedPages[key];
+        list.offlineRowIds.delete(key);
+        tell((state) => {
+          const group = state.groups[key];
+          if (!group?.painted) return state;
+          return {
+            ...state,
+            groups: {
+              ...state.groups,
+              [key]: { ...group, sessions: null, painted: false, loading: false, loadingMore: false, error: true },
+            },
+          };
+        });
+        tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
+        return;
+      }
       const currentReader = getLocalSnapshotPrincipal();
-      if (!isAuthError(error) && currentReader && (key === ROOT || host.inTree(key))) {
+      if (!list.refused && !list.refusedPlaces.has(key) && currentReader && (key === ROOT || host.inTree(key))) {
         const stored = await listLocalStoreSessions({ projectId: placeOfKey(key), excludeBots: true });
-        if (mine !== list || getLocalSnapshotPrincipal() !== currentReader || (key !== ROOT && !host.inTree(key))) return;
+        if (
+          mine !== list
+          || list.refused
+          || list.refusedPlaces.has(key)
+          || getLocalSnapshotPrincipal() !== currentReader
+          || (key !== ROOT && !host.inTree(key))
+        ) {
+          return;
+        }
         if (stored.length > 0) {
           const localRows = stored.map(topicRowFromLocalStore).sort(compareTopicRows);
           const currentGroup = list.state.groups[key];
@@ -429,7 +522,12 @@ export function createTopicListSource() {
             const existingIds = new Set(currentGroup.sessions.map((row) => row.id));
             const extra = localRows.filter((row) => !existingIds.has(row.id));
             if (extra.length > 0) {
+              const tracked = list.offlineRowIds.get(key) ?? new Set<string>();
+              for (const row of extra) tracked.add(row.id);
+              list.offlineRowIds.set(key, tracked);
               const merged = [...currentGroup.sessions, ...extra].sort(compareTopicRows);
+              // Keep live cursor, edge, and painted=false intact so the next Load-more
+              // retries the server cursor first and the list length never collapses.
               tell((state) => ({
                 ...state,
                 groups: {
@@ -438,11 +536,9 @@ export function createTopicListSource() {
                     ...currentGroup,
                     sessions: merged,
                     total: Math.max(currentGroup.total ?? 0, merged.length),
-                    cursor: null,
                     loading: false,
                     loadingMore: false,
                     error: false,
-                    painted: true,
                   },
                 },
               }));
@@ -776,10 +872,15 @@ export function createTopicListSource() {
     if (!answered || answered.reader !== getLocalSnapshotPrincipal() || answered.epoch !== getLocalSnapshotEpoch()) return;
     const pages: Record<string, StoredTopicPage> = {};
     const held = Object.keys(state.groups).filter((key) => state.groups[key].sessions && !state.groups[key].painted);
-    const first = [ROOT, ...held.filter((key) => key !== ROOT && host.isOpen(key)), ...held.filter((key) => !shows(key))];
+    const first = [
+      ...(held.includes(ROOT) ? [ROOT] : []),
+      ...held.filter((key) => key !== ROOT && host.isOpen(key)),
+      ...held.filter((key) => key !== ROOT && !shows(key)),
+    ];
     for (const key of first) {
       const { sessions, cursor, total } = state.groups[key] ?? {};
-      const rows = sessions ?? [];
+      const offline = list.offlineRowIds.get(key);
+      const rows = (sessions ?? []).filter((row) => !offline?.has(row.id));
       pages[key] = {
         // As many as a first read brings, so that its answer does not change the height.
         rows: rows.slice(0, firstRows()).map(({ unread: _unread, ...row }) => row),
@@ -787,10 +888,11 @@ export function createTopicListSource() {
         total: total ?? rows.length,
       };
     }
-    // Pages this document has not opened are kept, without the chats that are known to
-    // stand elsewhere by now.
-    const unopened = Object.entries(list.storedPages).filter(([key]) => !(key in pages) && host.inTree(key));
+    // Pages this document has not opened (or that remain painted) keep their last
+    // server-answered snapshot, without the chats that are known to stand elsewhere by now.
+    const unopened = Object.entries(list.storedPages).filter(([key]) => !(key in pages) && (key === ROOT || host.inTree(key)));
     const all = { ...pages, ...Object.fromEntries(unopened.map(([key, page]) => [key, standing(key, page)])) };
+    if (!(ROOT in all)) return;
     void writeStoredTopicList({
       projects: answered.projects.filter((project) => host.inTree(project.id)),
       pages: Object.fromEntries(Object.entries(all).slice(0, STORED_PLACES)),
@@ -868,6 +970,7 @@ export function createTopicListSource() {
 
     /** The stored list, for a document that has no answer yet. */
     paint(stored: StoredTopicList, reader: string) {
+      if (list.refused) return;
       list.storedPages = stored.pages;
       if (list.state.live) return;
       list.reader = reader;
