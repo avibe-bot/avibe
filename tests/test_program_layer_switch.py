@@ -54,6 +54,7 @@ def copies(monkeypatch):
     made = []
     monkeypatch.setattr(daily_backup, "has_copy_of", lambda day: bool(made))
     monkeypatch.setattr(daily_backup, "make_copy", lambda *, before=None: made.append(before))
+    monkeypatch.setattr(daily_backup, "has_room", lambda: True)
     return made
 
 
@@ -127,6 +128,23 @@ def test_without_the_days_copy_nothing_stops(switch, monkeypatch):
     assert "cannot clone" in change.prepare(io.StringIO())
 
 
+def test_a_full_disk_refuses_at_the_press_and_is_not_held_against_the_layer(switch, monkeypatch):
+    from core import program_layer
+    from storage import daily_backup
+    from vibe import api
+
+    monkeypatch.setattr(daily_backup, "has_room", lambda: False)
+    asked = []
+    monkeypatch.setattr(program_layer_switch, "request_change", lambda program, *, why: asked.append(program) or {"ok": None})
+    layers = SimpleNamespace(available=True, active=OLD, ready=lambda: {"name": NEW}, previous=lambda: SEALED)
+    monkeypatch.setattr(program_layer, "ProgramLayers", lambda: layers)
+    assert api.change_program(NEW) == {"ok": False, "error": "disk_full"}
+    assert api.change_program("back") == {"ok": None} and asked == [SEALED]  # Going back needs no copy.
+    change, records = switch()
+    assert change.prepare(io.StringIO()) == "program refused: the disk is nearly full"
+    assert change.go_back() is False and records.records == []
+
+
 @pytest.mark.parametrize("touches", [(), ("database",)])
 def test_a_layer_that_touches_the_database_does_not_start_without_the_copy_right_before_it(switch, monkeypatch, touches):
     from storage import daily_backup
@@ -155,6 +173,45 @@ def test_a_service_that_runs_another_program_is_not_the_change(switch, monkeypat
     assert SEALED in change.ready()
     assert change.go_back() is True
     assert [record[0] for record in layers.records] == ["reject"]
+
+
+def test_a_change_whose_last_step_fails_goes_back(switch, monkeypatch):
+    change, layers = switch()
+    change.prepare(io.StringIO())
+    change.stopping()
+    answers(monkeypatch, NEW)
+
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(layers, "commit", full)
+    monkeypatch.setattr(layers, "reject", full)
+    assert change.ready().startswith("not accepted: OSError")
+    assert change.go_back() is True
+
+
+@pytest.mark.parametrize(
+    ("started_for", "starting", "active", "foreign"),
+    [
+        (NEW, None, OLD, True),  # The change to NEW was cut off, and OLD is started again.
+        (NEW, None, None, True),
+        (NEW, None, NEW, False),
+        (NEW, NEW, OLD, False),  # The job itself, starting NEW.
+        (None, None, OLD, False),
+    ],
+)
+def test_a_start_does_not_take_over_the_ui_of_a_change_that_was_cut_off(monkeypatch, started_for, starting, active, foreign):
+    from core import program_layer
+    from vibe import runtime
+
+    name = "AVIBE_PROGRAM_LAYER"
+    monkeypatch.setattr(program_layer, "sealed_loader", lambda: SimpleNamespace(TRY_ENV=name, active=active))
+    environ = {name: started_for} if started_for else {}
+    monkeypatch.setattr(runtime.psutil, "Process", lambda pid: SimpleNamespace(environ=lambda: environ))
+    monkeypatch.delenv(name, raising=False)
+    if starting:
+        monkeypatch.setenv(name, starting)
+    assert runtime._ui_of_another_program(1) is foreign
 
 
 def test_only_the_two_processes_of_the_new_program_are_told_what_to_run(switch, monkeypatch, tmp_path):

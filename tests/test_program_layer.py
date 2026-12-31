@@ -423,6 +423,18 @@ def test_a_round_installs_what_is_offered_and_changes_nothing(channel, copies):
     assert channel.layers.ready() and changes == [] and len(copies) == 1
 
 
+def test_a_change_of_keys_does_not_make_the_next_layer_wait(channel, copies):
+    channel.publish(7301)
+    layers, _ = service(channel)
+    layers.look()
+    replacement = Key("layer-2")
+    channel.say_keys(replacement, version=2)
+    layers.look()  # The index here is still by the key that was thrown out.
+    name = channel.publish(7302, sequence=1, signer=replacement)
+    layers.look()
+    assert channel.layers.ready()["name"] == name
+
+
 def test_leaving_is_asked_for_again_after_a_refusal_but_not_while_it_is_under_way(channel, copies, monkeypatch):
     from core import program_layer_service
 
