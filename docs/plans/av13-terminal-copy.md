@@ -390,7 +390,7 @@ The reset could not start. Nothing changed. To try again:
 Bind this computer
 
 Open a link on any device, sign in to avibe.bot and name this computer's Avibe
-there. This terminal then shows the account and the domain and asks you to
+there. This terminal then shows the account and the address and asks you to
 accept them. Nothing is bound before that.
 ```
 
@@ -421,11 +421,11 @@ Waiting for it to be approved on avibe.bot. Ctrl+C stops.
 ```
 avibe.bot reports that this request was approved by:
   Account: {email}
-  Domain:  {host}
+  Address: {host}
 This account becomes the owner of this computer's Avibe and can open
 everything in it from anywhere. If the account or the domain is not what you
 expect, answer no.
-Bind this computer to this account at this domain? [y/N] 
+Bind this computer to this account at this address? [y/N] 
 ```
 
 中文说明：

@@ -1417,6 +1417,7 @@ def test_retry_facts_use_one_short_public_reason(isolated_state, tmp_path, monke
     assert f": {expected}. Retry was requested at " in dispatch.await_args.args[0]["text"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("scenario", ["held", "switched", "legacy_retry", "new_input"])
 async def test_retry_wakes_held_work_through_fifo(isolated_state, tmp_path, published, monkeypatch, scenario):
     """MESSAGE-DELIVERY-026: the controller must send real successors, not the old assistant tail."""

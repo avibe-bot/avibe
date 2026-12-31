@@ -21,10 +21,10 @@ from core.mail import MailError
 from core.mail_sources import Source
 from core.private_fs import ensure_private_directory
 from core.ulid import ulid
-from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox as outbox, state_meta
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox as outbox, mail_sending as sending, state_meta
 
 KIND, STATE = "goes_up", "files"
-OPEN = False  # Asleep, until what goes up can also come down.
+OPEN = True  # `letters.files` = false in the settings stops it on one computer.
 TRIED_FOR = timedelta(days=7)
 COPIED = 25_000_000  # Bytes of all files of a letter together. Above that they stay where they are.
 
@@ -48,6 +48,7 @@ class Row:
     letter_id: str | None
     target_id: str | None
     stranger: bool
+    ordinary: bool = False  # A mail: its files are for our mail server, which puts them into it.
 
     @property
     def left(self) -> int:
@@ -62,6 +63,11 @@ _VAULT = "mail.files.vault"  # Whether the avault here can seal a file, as it wa
 _looked: dict[str, tuple[float, bool]] = {}
 
 
+def switched_off(conn) -> bool:
+    """`letters.files` = false on this computer. Asked before each piece too: what is under way rests, and goes on once it is on again."""
+    return conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.files")) == "false"
+
+
 def can(engine, config) -> bool:
     """Whether this Avibe can take files and send them: one answer for each call to avibe.bot, which tells the others by it. That nobody could look is no "no":
     a letter of that minute would lose its files for good. So the last clear answer stands until there is another one, over restarts too."""
@@ -70,7 +76,7 @@ def can(engine, config) -> bool:
     if not OPEN:
         return False
     with engine.connect() as conn:
-        if conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.files")) == "false":
+        if switched_off(conn):
             return False
         said = conn.scalar(select(state_meta.c.value_json).filter_by(key=_VAULT))
     path = config.agents.avault.cli_path or "avault"
@@ -209,28 +215,40 @@ def next_state(conn, scope: dict, uid: str, now: datetime) -> str:
     return STATE
 
 
+def _of(scope: dict, uid):
+    """The receipt of a letter. That of an ordinary mail names no pairing, but the mail itself does."""
+    c, theirs = outbox.c, select(sending.c.row_id).where(sending.c.row_id == uid, *(sending.c[key] == value for key, value in scope.items()))
+    return (c.row_id == uid) & (and_(*(c[key] == value for key, value in scope.items())) | c.backend_origin.is_(None) & theirs.exists())
+
+
 def all_there(conn, scope: dict, uid: str, now: datetime) -> bool:
     """avibe.bot has said that all of it lies there. From here on it is a letter like every other, and its day begins."""
     said, stamp = payload(conn, scope, uid), now.isoformat()
-    if said is None or conn.execute(outbox.update().filter_by(**scope, row_id=uid, state=STATE).values(state="waiting", queued_at=stamp, waiting_since=stamp)).rowcount != 1:
+    if said is None or conn.execute(outbox.update().where(_of(scope, uid), outbox.c.state == STATE).values(state="waiting", queued_at=stamp, waiting_since=stamp)).rowcount != 1:
         return False
+    from core.mail_sending import TRIED_FOR as a_day
+
+    conn.execute(sending.update().filter_by(**scope, row_id=uid).values(due_at=stamp, tries=0, until=(now + a_day).isoformat()))
     save(conn, scope, uid, dict(said, gone=sum(each["size"] for each in said["files"]), tries=0, why=None), now)
     return True
 
 
 def rows(conn, scope: dict) -> list[Row]:
     o, w = outbox.c, work.c
-    found = conn.execute(select(w.slot, w.created_at, w.due_at, w.payload_json, o.state, o.letter_id, o.target_id, o.stranger).select_from(
+    mails = select(sending.c.row_id).where(sending.c.row_id == w.slot).exists()
+    found = conn.execute(select(w.slot, w.created_at, w.due_at, w.payload_json, o.state, o.letter_id, o.target_id, o.stranger, mails.label("ordinary")).select_from(
         work.outerjoin(outbox, o.row_id == w.slot)).where(
         w.kind == KIND, w.due_at.is_not(None), *(w[key] == value for key, value in scope.items()))).all()
-    return [Row(row.slot, row.created_at, row.due_at, json.loads(row.payload_json), row.state, row.letter_id, row.target_id, bool(row.stranger)) for row in found]
+    return [Row(row.slot, row.created_at, row.due_at, json.loads(row.payload_json), row.state, row.letter_id, row.target_id, bool(row.stranger), row.ordinary) for row in found]
 
 
 def orphans(scope: dict):
     """Its files are not known here any more: an older version has cleared them away. Or it was unpaired under one that does not know this state, and left it
     standing without a pairing."""
     known = select(work.c.id).where(work.c.kind == KIND, work.c.slot == outbox.c.row_id, work.c.due_at.is_not(None), *(work.c[key] == value for key, value in scope.items()))
-    return select(outbox.c.row_id).where(outbox.c.state == STATE, outbox.c.backend_origin.is_(None) | and_(*(outbox.c[key] == value for key, value in scope.items()), ~known.exists()))
+    mails = select(sending.c.row_id).where(sending.c.row_id == outbox.c.row_id)
+    here = and_(*(outbox.c[key] == value for key, value in scope.items())) | mails.where(*(sending.c[key] == value for key, value in scope.items())).exists()
+    return select(outbox.c.row_id).where(outbox.c.state == STATE, outbox.c.backend_origin.is_(None) & ~mails.exists() | here & ~known.exists())
 
 
 #: Why a letter with files did not go, where it was for the files.
@@ -250,6 +268,6 @@ def standing(conn, uid: str, size: int) -> dict:
         return {}
     said = json.loads(row.payload_json or "{}")
     why, ended = said.get("why") or {}, row.state != STATE
-    word = row.reason if ended else why.get("word") or ("not_now" if still(said.get("moved")) else None)
+    word = row.reason if ended else "files_off" if switched_off(conn) else why.get("word") or ("not_now" if still(said.get("moved")) else None)
     return dict(up=dict(gone=said.get("gone", 0), size=size, why=word, name=why.get("name"),
                         until=None if ended else said.get("until"), **(dict(ended=True) if ended else {})))

@@ -1,7 +1,7 @@
 """A Session that is no partner speaks with ``vibe send`` too, in its own chat, by its own id.
 
-Owner, 2026-12-24: every Session has one main topic and one way of speaking. Until their words are proven, an internal
-key holds these Sessions back; with it off nothing about them is different.
+Owner, 2026-12-24: every Session has one main topic and one way of speaking. It is the way for everybody
+since 3.3.0. An internal key holds these Sessions back for one version more; with it off nothing about them is different.
 """
 import json
 from pathlib import Path
@@ -45,6 +45,17 @@ def _react(engine, sid, ref):
 
     return room_reaction(SimpleNamespace(emoji='👍', ref=ref),
                          SimpleNamespace(caller_env={'AVIBE_SESSION_ID': sid}, stores=SimpleNamespace(session_engine=engine)))
+
+
+def test_on_windows_only_a_partner_speaks_until_it_is_switched_on(chat, monkeypatch):
+    """Nobody has seen yet what the PowerShell of each program makes of a Chinese answer that is piped to the command."""
+    engine, _, _, sid = chat[:4]
+    monkeypatch.setattr(turn_speech, '_ONLY_WHERE_ASKED', True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM state_meta WHERE key=?", (turn_speech._EVERY_SESSION,))
+        assert not turn_speech.speaks(conn, sid) and turn_speech.speaks(conn, 'ses_main')
+        turn_speech.set_every_session(conn, True)
+        assert turn_speech.speaks(conn, sid)
 
 
 @pytest.mark.asyncio
@@ -507,9 +518,12 @@ def test_what_holds_it_back_leaves_everything_as_it_was(chat, held):
     with engine.begin() as conn:
         if held == 'key':
             turn_speech.set_every_session(conn, False)
+        elif held == 'backend':
+            turn_speech.set_backend(conn, 'codex', False)
         elif held == 'chat app':
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
             conn.exec_driver_sql("UPDATE agent_sessions SET scope_id='slack::channel::C1' WHERE id=?", (sid,))
+            turn_speech.set_chat_apps(conn, False)
         assert turn_speech.snapshot(conn, sid, 'codex' if held == 'backend' else 'vibey') == '{}'
     if held == 'key':
         send(owner, sid, 'As before')
@@ -754,7 +768,7 @@ def test_the_internal_door(chat):
 
     assert door() == (True, False) and door('off') == (False, True) and door('off') == (False, False) and door('on') == (True, True)
     with engine.connect() as conn:
-        assert turn_speech.every_session(conn) and not turn_speech.slip_enabled(conn)
+        assert turn_speech.every_session(conn) and turn_speech.slip_enabled(conn)
 
 
 def test_its_prompt_says_how_to_speak_and_names_no_session():

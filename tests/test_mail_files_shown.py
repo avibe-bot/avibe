@@ -241,7 +241,7 @@ def test_every_reason_for_a_rest_has_its_words(up, shell, small):
     from core import mail_goes_up_lane as lane
     from vibe import cli_box
 
-    assert cli_box._RESTS.keys() == lane.FULL | {"too_slow", "store_refuses", "store_unknown", "not_now"}
+    assert cli_box._RESTS.keys() == lane.FULL | {"too_slow", "store_refuses", "store_unknown", "not_now", "files_off"}
     up.write(("a.pdf", _data(small)))
     up.no["begin"] = 409, {"error": "receiver_full"}
     up.run()

@@ -116,6 +116,7 @@ async def _accepted_vibey_turn(engine, tmp_path):
     return _turn(request.context)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("failure", ["context", "process", "offline"])
 async def test_vacant_resume_can_retry_until_a_runner_takes_over(engine, session, tmp_path, monkeypatch, failure):
     """MESSAGE-DELIVERY-360: A vacant generation survives a lost launch and transport wait."""
@@ -210,6 +211,7 @@ async def test_vacant_resume_can_retry_until_a_runner_takes_over(engine, session
 @pytest.mark.parametrize("boundary", [
     "status", "startup-gate", "dispatch-guard", "claim", "claim-timeout", "claim-commit-timeout", "withdraw-refused",
 ])
+@pytest.mark.usefixtures("the_old_way")
 async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, session, tmp_path, monkeypatch, boundary):
     """MESSAGE-DELIVERY-360: Drained never precedes a late dispatch or an unconfirmed proof withdrawal."""
     import threading
@@ -446,6 +448,7 @@ async def test_web_stays_online_and_durable_until_managed_supervisor_handoff(iso
     assert starts[-1][1].index('first while online') < starts[-1][1].index('next while online')
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.reap_processes
 @pytest.mark.parametrize('state', ['running', 'watch', 'nonzero', 'lost-receipt'])
 async def test_managed_restart_uses_the_existing_shell_recovery(engine, session, tmp_path, state):

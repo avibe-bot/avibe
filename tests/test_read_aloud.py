@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from aiohttp import web
 import pytest
 
+from config import paths
 from core import read_aloud
 from core.handlers.device_voice import speech_prose
 from storage.models import messages
@@ -68,7 +69,7 @@ def test_a_hash_or_an_id_is_no_word_and_a_name_with_a_number_is():
     said = lambda text: " ".join(read_aloud.pieces(text))  # noqa: E731
     assert said("两条回信都收到了：run `0453b27da4ed` 和 msg_0065f3c8f8a5，已合入 cbef202c。") == "两条回信都收到了：run 和 ，已合入 。"
     assert said("看 run-0453b27da4ed、sesq3f9rzz5td 和 1b4e28ba-2fa1-11d2-883f-0016d3cca427 吧。") == "看 run-、和 吧。"
-    kept = "9am-5pm，24h-48h，10k-20k，Dec1-Dec31，Q1-Q4-2026，v2-beta-1，claude-3-5-sonnet-20241022，iOS18-iOS26，decade1，100ms-200ms，qwen3-235b-a22b，1920x1080px，rc49_after_rc50。"
+    kept = "9am-5pm，24h-48h，10k-20k，Dec1-Dec31，Q1-Q4-2026，v2-beta-1，claude-3-5-sonnet-20241022，iOS18-iOS26，decade1，100ms-200ms，qwen3-235b-a22b，1920x1080px，rc49_after_rc50，1h30m20s，1d12h30m，2h15min30s。"
     assert "".join(said(kept).split()) == kept
     kept = "iPhone18Pro 和 gemini-4-neon-high 都试过，3.3.0rc7 在 2026-12-31 装好，用了 1234567 字，编号 PR7238。"
     assert "".join(said(kept).split()) == "".join(kept.split())
@@ -166,16 +167,20 @@ def test_the_answer_to_the_regular_report_says_whether_it_is_offered(tmp_path, m
 @pytest.fixture
 async def cloud(monkeypatch):
     """avibe.bot, as far as speech goes. ``answers`` are the statuses it gives, the last one again and again."""
-    here = SimpleNamespace(asked=[], answers=[200], slow=0, spoken=(audio(), "audio/wav"), accepts=set())
+    here = SimpleNamespace(asked=[], answers=[200], slow=0, spoken=(audio(), "audio/wav"), accepts=set(),
+                           validators=[])
     asked, answers = here.asked, here.answers
 
     async def speech(request):
         asked.append((await request.json(), request.headers.get("X-Avibe-Speech-Use")))
+        here.validators.append(request.headers.get("X-Avibe-Speech-Config"))
         await asyncio.sleep(here.slow)
         status = answers.pop(0) if len(answers) > 1 else answers[0]
         here.accepts.add(request.headers.get("Accept"))
         body, kind = here.spoken
-        return web.Response(body=body, content_type=kind) if status == 200 else web.Response(status=status)
+        if status != 200:
+            return web.Response(status=status)
+        return web.Response(body=body, content_type=kind, headers={"X-Avibe-Speech-Config": "v1:" + "a" * 64})
 
     app = web.Application()
     app.router.add_post("/v1/audio/speech", speech)
@@ -230,6 +235,8 @@ async def test_a_piece_comes_as_mp3_where_the_cloud_can_give_it(talk, here, publ
     if answered[0] == 200:
         assert piece.content == body
     assert cloud.accepts == {"audio/mpeg"}
+    assert cloud.validators == [None]
+    assert not (paths.get_state_dir() / "device-prompt-cache").exists()
 
 
 async def test_a_mark_without_a_name_is_not_said_and_the_voice_box_asks_as_before(talk, cloud):  # noqa: F811

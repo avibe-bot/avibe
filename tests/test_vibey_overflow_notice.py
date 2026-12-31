@@ -156,6 +156,7 @@ def test_context_exhausted_copy_and_overflow_relieved_key_mapping() -> None:
         assert error_key(other_kind, overflow_relieved=True) == error_key(other_kind, overflow_relieved=False)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("language", ["en", "zh"])
 @pytest.mark.parametrize(
     ("relieved", "has_partial"),

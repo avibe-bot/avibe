@@ -145,10 +145,10 @@ def test_LSYNC_010_expired_prefix_preserves_the_floor_and_never_reuses_a_cursor(
 def test_LSYNC_015_upgrade_old_writer_downgrade_and_recreate(tmp_path):
     """LSYNC-015: a recreated journal does not resume its predecessor."""
     path = tmp_path / "old.sqlite"
-    migrations.run_migrations(path, revision="20261230_0162")
+    migrations.run_migrations(path, revision="20261231_0163")
     with closing(sqlite3.connect(path)) as db, db:
         db.execute(_SESSION, ("old", "foreground"))
-    migrations.run_migrations(path, revision="20261231_0163")
+    migrations.run_migrations(path, revision="20261231_0164")
     with closing(sqlite3.connect(path)) as db, db:
         generation, = db.execute("SELECT incarnation FROM sync_state").fetchone()
         assert not db.execute("SELECT seq FROM sync_changes").fetchall()
@@ -156,18 +156,18 @@ def test_LSYNC_015_upgrade_old_writer_downgrade_and_recreate(tmp_path):
             VALUES ('msg', 'old', 'avibe', 'agent', 'result', '{}', '{}', 'then', 'then')""")
         db.execute("UPDATE messages SET content_text='sent'")
         assert db.execute("SELECT seq, entity_id FROM sync_changes").fetchall() == [(2, "msg")]
-    command.downgrade(migrations.alembic_config(path), "20261230_0162")
+    command.downgrade(migrations.alembic_config(path), "20261231_0163")
     with closing(sqlite3.connect(path)) as db, db:
         assert not db.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'sync_*'").fetchall()
         db.execute("UPDATE messages SET content_text='again'")
-    migrations.run_migrations(path, revision="20261231_0163")
+    migrations.run_migrations(path, revision="20261231_0164")
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT incarnation FROM sync_state").fetchone() != (generation,)
         assert db.execute("SELECT content_text FROM messages").fetchone() == ("again",)
 
 
 def test_only_the_frozen_journal_proves_additive():
-    source = (Path(migrations.__file__).parent / "alembic/versions/20261231_0163_room_sync.py").read_text()
+    source = (Path(migrations.__file__).parent / "alembic/versions/20261231_0164_room_sync.py").read_text()
     assert classify_migration_source(source).permitted == "additive"
     for old, new in (("AFTER INSERT ON messages", "BEFORE INSERT ON messages"),
                      ('sa.Column("session_id", sa.Text())', 'sa.Column("session_id", sa.Text(), nullable=False)'),

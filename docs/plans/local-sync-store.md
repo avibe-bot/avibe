@@ -813,7 +813,7 @@ message store (decision D8).
   instance is upgraded again; this is noted in the release notes for that
   revision. A later upgrade recreates the table with a new incarnation, so
   every client cursor resets (section 5.2).
-- **Revision id.** `20261231_0163` follows `20261230_0162_definition_revisions`.
+- **Revision id.** `20261231_0164` follows `20261231_0163_live_activity_scope`.
 
 ## 6. Security and privacy
 

@@ -369,6 +369,26 @@ def test_a_letter_whose_files_nobody_knows_any_more_ends(up, small, unpaired):
     assert up.state(letter) == "failed"
 
 
+def test_switched_off_here_what_is_under_way_rests_and_goes_on_later(up, small):
+    from vibe.cli_box import _going_up
+
+    letter, row, engine = up.write(("film.mov", _data(6 * small))), models.state_meta, up.homes.services["One"].engine
+    with pytest.raises(AssertionError, match="never rests"):
+        up.run(2)
+    before = len(up.puts)
+    assert 0 < before < 6
+    with engine.begin() as conn:
+        conn.execute(row.insert().values(key="letters.files", value_json="false", updated_at="now"))
+    assert up.run() == 0 and len(up.puts) == before and up.state(letter) == "files"
+    with engine.connect() as conn:
+        way = mail_goes_up.standing(conn, letter.envelope.id, 6 * small)["up"]
+    assert way["why"] == "files_off" and "is switched off on this one. They go on by themselves once it is on again." in _going_up(dict(way, until=None))
+    with engine.begin() as conn:
+        conn.execute(row.delete().where(row.c.key == "letters.files"))
+    up.run()
+    assert up.state(letter) == "waiting" and len(up.puts) == 6
+
+
 def test_asleep_it_does_nothing(up, small, monkeypatch):
     letter = up.write(("a.bin", _data(small)))
     monkeypatch.setattr(mail_goes_up, "OPEN", False)

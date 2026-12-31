@@ -54,6 +54,7 @@ async def test_running_answer_survives_old_project_archive(managers, tmp_path, o
     assert fsm._row(db, queued.delivery_id)["turn_id"] == starts[1][0]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_vibey_live_move_preserves_input_order(engine, session, tmp_path, published):
     started = asyncio.Event()
 

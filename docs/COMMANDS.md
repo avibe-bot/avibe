@@ -616,7 +616,7 @@ to the calling shell. See
 | `vibe restart` | Stop then start again |
 | `vibe status` | Print runtime status as the JSON envelope |
 | `vibe doctor` | Run diagnostics; `vibe doctor repair` applies explicit safe repairs |
-| `vibe remote` | Guided Avibe Cloud remote Web UI setup |
+| `vibe remote` | Bind this computer and turn on remote access |
 | `vibe screenshot` | Capture a local desktop screenshot |
 | `vibe computer ...` | Use the Controller-owned Computer Use surface from an active Agent Turn |
 | `vibe version` | Show installed version |
@@ -741,10 +741,9 @@ vibe doctor repair tmux --yes
 vibe remote
 ```
 
-- starts the guided Avibe Cloud remote-access setup
-- explains what remote access does before asking for a pairing key
-- guides the user to open `https://avibe.bot`, create a remote-access bot, claim a personal domain, and copy the one-time pairing key
-- saves remote-access credentials and starts the secure tunnel after binding
+- on a computer that is not bound yet, does the same as `vibe remote login`: prints a link; open it on any device, sign in and choose a name, then confirm the account and the address in the terminal
+- on a bound computer, shows the address and the state of the tunnel
+- after binding, saves the remote-access credentials, starts the secure tunnel, and starts Avibe if it is not running
 
 Useful follow-up commands:
 
@@ -754,11 +753,7 @@ vibe remote start
 vibe remote stop
 ```
 
-If you already have a pairing key:
-
-```bash
-vibe remote pair vrp_abc123
-```
+There is no pairing key to copy. If avibe.bot already gave you one, `vibe remote pair <key>` takes it.
 
 To bind a computer again, by hand in a terminal on that computer:
 
@@ -1109,7 +1104,7 @@ The Web transcript and Runs view retain the full record.
 | Subcommand | Purpose |
 | --- | --- |
 | `vibe runs list` | List the caller Session's recent runs; `--session-id <id>` for another Session, `--global` for every Session |
-| `vibe runs show <run_id> [--brief]` | Show one run |
+| `vibe runs show <run_id> [--brief]` | Show one run, by its id or by what `vibe send` printed (`main/57`) |
 | `vibe runs cancel <run_id>` | Request cancellation; once the run's input reached the live Session turn, this stops that turn like Session Stop, including other runs sharing it |
 
 ## 6. Recommended Mental Model

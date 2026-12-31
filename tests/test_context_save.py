@@ -90,6 +90,7 @@ async def test_enabled_payload_and_busy(editor, session, engine, transcript, mon
         assert not restore_points.points(conn, session)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_order_mask_and_round_trip(ready, engine, session, transcript, monkeypatch):
     from storage import room_numbers
 
@@ -538,6 +539,7 @@ async def test_cancellation_holds_writer_until_commit(ready, engine, session, mo
         assert conn.exec_driver_sql("SELECT count(*) FROM messages WHERE content_text='once'").scalar() == 1
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, session, transcript):
     from storage import agent_activity_service as activity, agent_events_service
     from tests.test_tool_activity_projection import _mark, _trace
@@ -610,7 +612,8 @@ async def _says(engine, transcript, sid, *words):
         for word in words:
             row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent', source='agent', message_type='result', text=word)
             conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, call_seq) "
-                                 "VALUES (?, ?, ?, 'room', 'room', 0, ?, ?)", (row['id'], sid, sid, row['created_at'], lead.context_seq))
+                                 "VALUES (?, ?, ?, 'room', 'room', 0, ?, ?) ON CONFLICT (room_message_id, receiver_session_id) WHERE room_message_id IS NOT NULL "
+                                 "DO UPDATE SET call_seq=excluded.call_seq", (row['id'], sid, sid, row['created_at'], lead.context_seq))
     for call in calls:
         await transcript.append_tool_result(sid, ToolResultMessage(call.id, call.name, (text('Sent.'),)), details={})
     return lead

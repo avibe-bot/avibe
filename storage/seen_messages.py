@@ -50,11 +50,9 @@ def _written(conn: Connection, inputs: Sequence[str]) -> list[str]:
 def said(conn: Connection, inputs: Sequence[str]) -> dict[str, str]:
     """Of these inputs, oldest first, the last message a person wrote in each chat: chat -> message."""
     m = messages.c
-    rows = conn.execute(
-        select(m.id, m.session_id, _place()).where(
-            m.id.in_(_written(conn, inputs)), m.platform == "avibe", m.author == "user", m.type == "user")
-    ).all()
-    return {row.session_id: row.id for row in sorted(rows, key=lambda row: (row.place, row.id))}
+    # Asked for who wrote them too, SQLite reads every message a person ever wrote, from three inputs on.
+    rows = conn.execute(select(m.id, m.session_id, m.platform, m.author, m.type, _place()).where(m.id.in_(_written(conn, inputs)))).mappings().all()
+    return {row["session_id"]: row["id"] for row in sorted(filter(_his, rows), key=lambda row: (row["place"], row["id"]))}
 
 
 def _place():
@@ -160,6 +158,20 @@ def went_out(conn: Connection, chat: str, message_id: str, at: str) -> bool:
         entries = [{"message_id": message_id, "at": at, "read": True}]
     _hold(conn, chat, person_of(conn, chat) or chat, _pointer(entries), at)
     return entries[0]["message_id"] == message_id
+
+
+def joined(conn: Connection, inputs: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Of the inputs a program took into its running Turn: the messages of those that stand as that Turn's, and the inputs
+    whose acceptance is not noted yet. One whose Turn is over is neither: nothing would ever take its eyes away again."""
+    d, stand, not_yet = message_deliveries.c, [], []
+    for row in conn.execute(select(d.id, d.session_id, d.state, d.turn_id, d.message_id).where(d.id.in_(inputs)).order_by(d.submitted_at, d.id)):
+        if row.state == "accepted":
+            live = active_turn(conn, row.session_id)
+            if live and live["id"] == row.turn_id:
+                stand.append(row.message_id or row.id)
+        elif row.state != "retired":
+            not_yet.append(row.id)
+    return stand, not_yet
 
 
 def turn_over(conn: Connection, session_id: str, turn_id: str | None) -> list[str]:

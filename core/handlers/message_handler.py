@@ -514,6 +514,7 @@ class MessageHandler(BaseHandler):
             # semantics remain owned by channel routing.
             if (
                 context.platform == "avibe"
+                and not platform_payload.get("native_restart")
                 and isinstance(session_target, dict)
                 and session_target.get("id")
                 and (
@@ -565,6 +566,7 @@ class MessageHandler(BaseHandler):
             if durable_delivery_owned:
                 self._restore_reaction_target(context, delivery_context)
 
+            resume = platform_payload.get("native_restart")
             if restored_route is not None:
                 base_session_id = str(
                     restored_route.get("base_session_id") or base_session_id
@@ -582,7 +584,7 @@ class MessageHandler(BaseHandler):
                     spec = dict(context.platform_specific or {})
                     spec["routing_subagent"] = subagent_name
                     context.platform_specific = spec
-            elif agent_name in NATIVE_CLI_BACKENDS:
+            elif not resume and agent_name in NATIVE_CLI_BACKENDS:
                 from modules.agents.subagent_router import (
                     load_antigravity_subagent,
                     load_claude_subagent,
@@ -658,7 +660,7 @@ class MessageHandler(BaseHandler):
                         subagent_message = parsed.message
 
             namespaced_subagent_backend = _uses_namespaced_subagent_session(agent_name)
-            if restored_route is None:
+            if restored_route is None and not resume:
                 if subagent_name and subagent_message:
                     message = subagent_message
                     if namespaced_subagent_backend:
@@ -793,7 +795,9 @@ class MessageHandler(BaseHandler):
                 # posted by AgentService.handle_message after the runtime gate is acquired,
                 # so it only appears once this turn truly starts (not while it is
                 # queued). See _begin_turn_status there.
-                processing_indicator = await self.controller.processing_indicator.start(context, agent_name)
+                # The line that nobody has seen its words is nothing he wrote: no sign that it was received.
+                processing_indicator = await self.controller.processing_indicator.start(
+                    context, agent_name, enabled=(context.platform_specific or {}).get("author_name") != NET)
 
             if is_human and subagent_name and context.message_id:
                 try:
@@ -822,21 +826,31 @@ class MessageHandler(BaseHandler):
             # strips a matched ``name:`` prefix off ``message``, and the echo must show
             # the prompt as it was stored (which is what the Workbench row shows too),
             # including the prefix that names the requested subagent.
-            if source != self.TURN_SOURCE_HUMAN:
+            if source != self.TURN_SOURCE_HUMAN and not resume:
                 self._stage_harness_prompt_echo(context, control_message)
 
-            user_message = self._get_user_message(context, message)
-            # Bot IM audio was transcribed before admission, inside the sender's quote.
-            audio_transcripts = [] if payload.get("im_origin") else await self._transcribe_audio_attachments(
-                context, processed_files or []
-            )
-            if audio_transcripts:
-                message = append_audio_transcripts_to_message(message, audio_transcripts)
-                user_message = append_audio_transcripts_to_message(user_message, audio_transcripts)
-                await self._echo_audio_transcripts_if_enabled(context, audio_transcripts)
+            if resume:
+                if (not vibe_agent or vibe_agent.id != resume["agent_id"] or agent_name != resume["backend"]
+                        or subagent_name or working_path != resume["cwd"]):
+                    raise RuntimeError("original native Turn route unavailable")
+                effective_model = inherited_model = resume.get("selection") or resume["model"]
+                effective_reasoning_effort = inherited_reasoning_effort = resume.get("reasoning_effort")
+                explicit_overrides = {"model", "reasoning_effort"}
+                input_metadata = None
+                user_message = message
+            else:
+                user_message = self._get_user_message(context, message)
+                # Bot IM audio was transcribed before admission, inside the sender's quote.
+                audio_transcripts = [] if payload.get("im_origin") else await self._transcribe_audio_attachments(
+                    context, processed_files or []
+                )
+                if audio_transcripts:
+                    message = append_audio_transcripts_to_message(message, audio_transcripts)
+                    user_message = append_audio_transcripts_to_message(user_message, audio_transcripts)
+                    await self._echo_audio_transcripts_if_enabled(context, audio_transcripts)
 
-            message = self._append_attachment_errors(message, attachment_errors)
-            input_metadata = await self.prepare_input_metadata(context, human=is_human)
+                message = self._append_attachment_errors(message, attachment_errors)
+                input_metadata = await self.prepare_input_metadata(context, human=is_human)
 
             if vibe_agent:
                 spec = dict(context.platform_specific or {})
@@ -901,8 +915,9 @@ class MessageHandler(BaseHandler):
             )
             if processing_indicator is not None:
                 self.controller.processing_indicator.apply_to_request(request, processing_indicator)
-            await self._attach_backend_handoff(context, agent_name, request)
-            await self._attach_unread_count(context, request)
+            if not resume:
+                await self._attach_backend_handoff(context, agent_name, request)
+                await self._attach_unread_count(context, request)
             try:
                 await self.controller.agent_service.handle_message(agent_name, request)
                 agent_dispatched = True

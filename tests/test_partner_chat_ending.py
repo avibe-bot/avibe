@@ -47,6 +47,7 @@ def _shown(engine, sid):  # noqa: F811
         return messages_service.list_session_messages(conn, session_id=sid)["messages"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("room, damaged", [
     *(("main chat", row) for row in ROWS), ("topic", "an answer"), ("ordinary chat", "an answer"),
 ])

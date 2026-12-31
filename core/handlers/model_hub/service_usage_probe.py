@@ -271,6 +271,12 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
                 if status.health in {EngineHealth.NOT_INSTALLED, EngineHealth.DOWN}
                 else None
             ),
+            "download_failure_cause": (
+                status.download_failure_cause
+                if status.health in {EngineHealth.NOT_INSTALLED, EngineHealth.DOWN}
+                and status.download_failure_cause in {"offline", "disk_full", "other"}
+                else None
+            ),
             "download_progress": (
                 dict(status.download_progress)
                 if status.download_progress is not None
@@ -304,6 +310,19 @@ def _resume_cause(error: Exception) -> str:
     return type(cause).__name__ + (f":{code}" if code is not None else "")
 
 
+def _is_disk_full_error(error: Exception) -> bool:
+    from core.dependency_network import DISK_FULL_ERRNOS
+
+    if isinstance(error, ModelHubError) and isinstance(error.data, Mapping):
+        if error.data.get("download_failure_cause") == "disk_full":
+            return True
+    cause = error.__context__ if isinstance(error, ModelHubError) and error.__context__ is not None else error
+    if getattr(cause, "download_failure_cause", None) == "disk_full":
+        return True
+    code = local_os_errno(cause)
+    return isinstance(code, int) and code in DISK_FULL_ERRNOS
+
+
 async def ensure_runtime_dependency(
     adapter: EngineAdapter,
     *,
@@ -311,6 +330,8 @@ async def ensure_runtime_dependency(
     offline: bool = False,
 ) -> EngineEnsureResult:
     """Converge the pinned engine through a controller-owned adapter."""
+
+    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
 
     ensure = getattr(adapter, "ensure_installed", None)
     if not callable(ensure):
@@ -321,10 +342,18 @@ async def ensure_runtime_dependency(
         raise ModelHubError("runtime_platform_unsupported", status=422) from None
     except EngineUnavailableError as exc:
         reason = getattr(exc, "reason", None)
+        failure_cause = getattr(exc, "download_failure_cause", None)
+        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
+        data: dict[str, Any] = {}
+        if isinstance(reason, str) and reason:
+            data["reason"] = reason
+        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
+            data["download_failure_cause"] = failure_cause
         raise ModelHubError(
             "engine_down",
             status=503,
-            data={"reason": reason} if isinstance(reason, str) and reason else None,
+            data=data or None,
             local_error_detail=local_error_detail(exc),
         ) from None
     except ModelHubError:
@@ -336,10 +365,18 @@ async def ensure_runtime_dependency(
             if isinstance(reason, str) and reason.startswith("model_hub_engine_")
             else None
         )
+        failure_cause = getattr(exc, "download_failure_cause", None)
+        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
+        data = {}
+        if safe_reason:
+            data["reason"] = safe_reason
+        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
+            data["download_failure_cause"] = failure_cause
         raise ModelHubError(
             "engine_down",
             status=503,
-            data={"reason": safe_reason} if safe_reason else None,
+            data=data or None,
             local_error_detail=local_error_detail(exc),
         ) from None
 
@@ -367,6 +404,7 @@ class _ModelHubUsageAndProbeMixin:
                 status,
                 health=EngineHealth.DOWN,
                 error_reason=self._engine_preparation_failure_reason or status.error_reason,
+                download_failure_cause=self._engine_preparation_failure_cause or status.download_failure_cause,
             )
         return status
 
@@ -460,7 +498,7 @@ class _ModelHubUsageAndProbeMixin:
                     return  # The service stops, or the Model Hub was switched off meanwhile.
                 if self._runtime_resume_task is asyncio.current_task():
                     self._runtime_resume_failed = True
-                    if cause == ENGINE_DOWNLOAD_FAILED:
+                    if cause == ENGINE_DOWNLOAD_FAILED or _is_disk_full_error(exc):
                         self._resume_when_the_net_is_back()
                 logger.error("Model Hub runtime resume failed; the engine is prepared on demand cause=%s", cause)
                 return
@@ -764,7 +802,10 @@ class _ModelHubUsageAndProbeMixin:
                     _service()._drop_discovered_models(source, disowned)
                 if self._inventory_fingerprint(source) != self._inventory_fingerprint(current):
                     if not self._moves_supply(previous, updated):
+                        seeded_vibey = updated.vibey_supply_pending and self._seed_vibey(updated)
                         await self._commit_synced(previous, updated)
+                        if seeded_vibey:
+                            await self._announce_vibey_seed()
                         self._record_reasoning_tier_overrides(source, overrides)
                     else:
                         # A disowned row may leave on its own when the rest of

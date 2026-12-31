@@ -122,6 +122,7 @@ const sampleTodo = (overrides: Partial<TodoItem> = {}): TodoItem => ({
   session_id: 'top_1',
   partner: 'planner',
   topic: '登录：两步验证',
+  title: '登录：两步验证',
   kind: 'message',
   line: '定下两步验证方案',
   words: null,
@@ -746,7 +747,40 @@ describe('InboxPage third tab and bar permissions', () => {
     }
   });
 
-  it('draws 待办 only in active partner chats for managers, while 收藏 is drawn everywhere', () => {
+  it('names an ordinary chat by its title, and whoever answers there by its program', () => {
+    const store = new TodoStore();
+    store.seed({
+      todos: [
+        sampleTodo({ id: 'm_o:1', message_id: 'm_o', n: 1, session_id: 'ses_ord', partner: null, topic: null, title: '构建脚本', agent_backend: 'claude', line: '安装包留几份', by: { kind: 'me' } }),
+        sampleTodo({ id: 'm_u:1', message_id: 'm_u', n: 1, session_id: 'ses_none', partner: null, topic: null, title: null, agent_backend: null, line: '没有标题的那个' }),
+      ],
+      struckToday: [
+        sampleStruck({ id: 'x_o:0', session_id: 'ses_ord', partner: null, topic: null, title: '构建脚本', agent_backend: 'claude', line: '它自己划掉的', struck_by: { kind: 'partner' }, why: '已经删了' }),
+      ],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={contextFor(store)}>
+              <TodoTab finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    const row = document.querySelector('[data-todo="m_o:1"]')!;
+    expect(row.textContent).toContain('安装包留几份');
+    expect(row.textContent).toContain('构建脚本');
+    expect(row.querySelector('a')?.getAttribute('href')).toBe('/chat/ses_ord?msg=m_o');
+    expect(document.querySelector('[data-todo="m_u:1"]')?.textContent).toMatch(/未命名|新/);
+    fireEvent.click(screen.getByRole('button', { name: /今天划掉的/ }));
+    expect(document.querySelector('[data-crossed="x_o:0"] [data-crossed-why]')?.textContent).toBe('Claude Code划掉的：已经删了');
+  });
+
+  it('draws 待办 in every chat that is not read-only for managers, while 收藏 is drawn everywhere', () => {
     const store = new TodoStore();
     store.seed({ todosStatus: 'loaded', todosLoadedOnce: true, keepsStatus: 'loaded', keepsLoadedOnce: true });
     const msg = {
@@ -765,11 +799,15 @@ describe('InboxPage third tab and bar permissions', () => {
       </I18nextProvider>,
     );
 
-    // 1. Ordinary (non-partner) chat for owner: NO 待办, HAS 收藏.
+    // 1. Ordinary (non-partner) chat for owner: HAS BOTH; archived, only 收藏.
     const ordinary = renderBar({ sessionId: 'ses_ord', partner: null, topic: null, title: 'Build', readOnly: false }, true);
-    expect(document.querySelector('[data-bar-todo]')).toBeNull();
+    expect(document.querySelector('[data-bar-todo]')?.textContent).toContain('To-do');
     expect(document.querySelector('[data-bar-keep]')?.textContent).toContain('Save');
     ordinary.unmount();
+    const archived = renderBar({ sessionId: 'ses_ord', partner: null, topic: null, title: 'Build', readOnly: true }, true);
+    expect(document.querySelector('[data-bar-todo]')).toBeNull();
+    expect(document.querySelector('[data-bar-keep]')?.textContent).toContain('Save');
+    archived.unmount();
 
     // 2. Partner chat for Viewer: NO 待办, HAS 收藏.
     const viewerBar = renderBar({ sessionId: 'top_1', partner: 'planner', topic: 'Login', title: 'Login', readOnly: true }, false);
