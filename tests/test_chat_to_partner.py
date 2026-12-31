@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select, update
@@ -1751,6 +1752,49 @@ def test_what_a_partner_noted_does_not_wake_the_chat_it_becomes(service, home):
     assert (news["kind"], news["matter"], news["next"]["message"]) == ("left", "papers", "go on")
     assert harness_source({"task_trigger_kind": "agent_run", "source_kind": "callback", "source_actor": "matter", "matter": news}) == (
         f'"papers" of {sid} has ended: it is no partner any more; ask it again if you still need this')
+
+
+@pytest.mark.parametrize("in_the_queue", [False, True])
+def test_a_note_on_its_way_does_not_reach_the_chat_the_partner_becomes(service, home, in_the_queue):
+    """It has come due, and waits behind a long Turn of the partner: as a Run, and then as an input in the queue."""
+    from datetime import datetime, timezone
+
+    from core.handlers.matter_news import MatterNews
+    from storage import matters, message_deliveries
+    from storage.background import SQLiteBackgroundTaskStore
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    workdir = str(home / "proj-on-its-way")
+    (home / "proj-on-its-way").mkdir()
+    now = datetime.now(timezone.utc)
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-on-its-way", "On its way", workdir)
+        sid, other = (_create_chat(conn, scope_id=scope_id, workdir=workdir, title=title)["id"] for title in ("Notes", "Other"))
+    bot, _ = service.promote_chat(sid, display_name="WayBot", authorization_context=owner)
+    with service.engine.begin() as conn:
+        matters.hold(conn, other, "t0", {"build": "going on"}, now)
+        matters.wait(conn, sid, "plan", {"after": f"{other}/build", "message": "ZZprivatePlan"}, now)
+        conn.exec_driver_sql("INSERT INTO session_who_lines(session_id, line, set_at) VALUES (?, 'papers: ZZprivateMatter', ?)", (sid, now.isoformat()))
+        matters.hold(conn, other, "t1", {"build": {"done": "it is ready"}}, now)
+        news = conn.exec_driver_sql("SELECT id FROM matter_news").scalar()
+    lane = MatterNews(SimpleNamespace(request_store=SimpleNamespace(sqlite_backend=SQLiteBackgroundTaskStore()), _wake_runtime_work=lambda _: None,
+                                      _t=lambda key, **_: key))
+    lane._tell({"id": news, "session_id": sid})
+    with service.engine.begin() as conn:
+        [(run, words)] = conn.exec_driver_sql("SELECT id, prompt FROM agent_runs WHERE session_id=? AND status='queued'", (sid,)).all()
+        assert words == "ZZprivatePlan"
+        if in_the_queue:
+            row = message_deliveries.enqueue_queued(conn, scope_id=None, session_id=sid, text=words, author_id="matter", message_kind="original")
+            conn.exec_driver_sql("UPDATE agent_runs SET delivery_id=? WHERE id=?", (row["id"], run))
+
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    with service.engine.connect() as conn:
+        [(state, prompt)] = conn.exec_driver_sql("SELECT status, prompt FROM agent_runs WHERE session_id=?", (sid,)).all()
+        waiting = conn.exec_driver_sql("SELECT state, coalesce(dispatch_text, '') FROM message_deliveries WHERE session_id=?", (sid,)).all()
+        assert (state, prompt) == ("canceled", None) and [tuple(row) for row in waiting] == ([("retired", "")] if in_the_queue else [])
+        assert not conn.exec_driver_sql("SELECT count(*) FROM session_who_lines WHERE session_id=?", (sid,)).scalar()
 
 
 def test_returned_chat_retires_private_topic_quota_continuation_instead_of_rendering(service, home, every_chat_speaks):
