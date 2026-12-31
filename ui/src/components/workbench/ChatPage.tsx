@@ -20,7 +20,7 @@ import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarge
 import { BrowserHandovers } from './BrowserHandovers';
 import { composeReady } from './composeReady';
 import type { MessageQuote, SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
-import { nativeDirectPageHidden } from '../../lib/native';
+import { hasNativeCapability, nativeDirectPageHidden } from '../../lib/native';
 import { apiFetch } from '../../lib/apiFetch';
 import { readChatViewMode, writeChatViewMode } from '../../lib/chatViewMemory';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
@@ -6449,12 +6449,26 @@ export const ChatPage: React.FC = () => {
   }, [session, appendMessage, reloadLatestMessages, syncTurnState, t]);
 
   const observationAgentName = conversationBotName ?? agentDisplayName;
-  useLiveActivityObservation(routeSurfaceActive && !partnerTopic && observationAgentName && session && session.id === sessionId && viewState !== 'loading' && viewState !== 'failed' ? {
-    sessionId: session.id,
-    agentName: observationAgentName,
-    sessionTitle: mainChat ? null : session.title || t('chat.untitled'),
-    running: runtimeState.foreground === 'running',
-  } : { sessionId: null });
+  const partnerCardSupported = hasNativeCapability('lockScreenProgress', 2);
+  const observePartnerTopic = !partnerTopic || partnerCardSupported;
+  useLiveActivityObservation(
+    routeSurfaceActive
+      && observePartnerTopic
+      && observationAgentName
+      && session
+      && session.id === sessionId
+      && viewState !== 'loading'
+      && viewState !== 'failed'
+      ? {
+        sessionId: session.id,
+        agentName: observationAgentName,
+        sessionTitle: botConversation ? null : session.title || t('chat.untitled'),
+        running: runtimeState.foreground === 'running',
+        partner: botConversation,
+        avatar: botConversation ? (conversationBot?.avatar ?? null) : null,
+      }
+      : { sessionId: null },
+  );
   if (!sessionId) return <ChatMissing onBack={goBack} />;
   if (isPendingCreate && !pendingTopic) return <Navigate to="/" replace />;
   // Nothing is known of this chat yet, not even its row (opened by a link, or
