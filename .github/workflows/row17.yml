@@ -309,6 +309,41 @@ jobs:
           path: shots-disk
           if-no-files-found: ignore
           retention-days: 3
+  way-back:
+    if: contains(github.event.head_commit.message, '[wayback]')
+    name: An engine is taken back, Avibe ${{ matrix.avibe }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        avibe: ["3.3.0", "3.2.14", "3.2.10"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: v${{ matrix.avibe }}
+          path: src
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "avibe-os==${{ matrix.avibe }}" playwright cryptography
+          "$RUNNER_TEMP/v/bin/playwright" install --with-deps chromium > /dev/null
+          PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v/bin/python" row17/way_back.py "$RUNNER_TEMP/work" src
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: way-back-${{ matrix.avibe }}
+          path: ${{ runner.temp }}/work/out
+          if-no-files-found: ignore
+          retention-days: 3
   mac-app:
     if: contains(github.event.head_commit.message, '[mac-app]')
     name: Mac, the signed App from 3.2.14 (row 17a)

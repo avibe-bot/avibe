@@ -1,0 +1,69 @@
+"""A bad engine is taken back: the list names the older one from the start. way_back.py WORK SOURCE, with the Python of the installed Avibe.
+
+1 the first list, both engines in it: every Avibe runs the newer one, a chat is answered
+2 the second list withdraws the newer one: the older one runs by itself, the same chat is answered, also after a restart
+"""
+import json
+import sys
+import threading
+import time
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORK, SOURCE = sys.argv[1], sys.argv[2]
+OLD, NEW = ((HERE / f"engines/{each}.json").read_bytes() for each in ("v8.1.28-4", "v8.1.37-5"))
+sys.argv = [sys.argv[0], WORK, SOURCE, str(HERE / "engines/v8.1.37-5.json")]
+sys.path[:0] = [str(HERE), str(HERE.parent / "halfb")]
+import engine_channel_e2e as e  # noqa: E402
+import scene  # noqa: E402
+
+old_tag, new_tag = (json.loads(each)["asset_release_tag"] for each in (OLD, NEW))
+signer, server = e.Signer(), ThreadingHTTPServer(("127.0.0.1", 0), e.Index)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def listed(sequence, manifests, revoked=()):
+    payload = e.encode(e.payload_document(sequence, releases=[e.release_entry(m, "3.2.10") for m in manifests], revoked=list(revoked)))
+    return e.envelope_bytes(signer, payload, key_id=e.KEY)
+
+
+e.patch_url(f"http://127.0.0.1:{server.server_port}/index/model-hub-engine.json")
+Path(e.client.SHIPPED_TRUST_ROOTS_PATH).write_text(json.dumps({"schema_version": 1, "sequence_floor": 1, "roots": [{"key_id": e.KEY, "public_key": signer.public_key}]}))
+e.say("installed", avibe=e.vibe.__version__, own_engine=e.PIN)
+bad = []
+a = e.Avibe("one", automatic=True)
+try:
+    a.run("vibe", "runtime", "prepare", check=False, timeout=900)
+    e.served = listed(1, [OLD, NEW])
+    a.start()
+    service = scene.Service(f"http://127.0.0.1:{e.PORT}")
+    a.run_engine()
+    e.until(lambda: a.engine() == e.binary(NEW), "the newer engine runs", 480)
+    chat = scene.prepare(service, WORK)
+    e.say("the first list", runs="the newer engine", chat_answered_after=scene.answered(service, chat, 1, 90), **a.facts())
+
+    e.served, began = listed(2, [OLD], [e.tombstone(new_tag, old_tag)]), time.monotonic()
+    a.api("/api/dependencies/model-hub-engine/check", {})
+    e.until(lambda: a.engine() == e.binary(OLD), "the older engine runs", 480)
+    moved = round(time.monotonic() - began)
+    first = scene.answered(service, chat, 2, 90)
+    e.until(lambda: a.row().get("active_release") == old_tag, "the page names it", 60)
+    e.say("withdrawn", runs="the older engine", seconds=moved, chat_answered_after=first, **a.facts())
+    a.shot("way-back.png")
+    a.stop()
+    a.start()
+    a.run_engine()
+    e.until(lambda: a.engine() == e.binary(OLD), "the older engine after a restart", 240)
+    time.sleep(60)  # The packaged one must not come back.
+    again = scene.answered(scene.Service(f"http://127.0.0.1:{e.PORT}"), chat, 3, 90)
+    e.say("after a restart", still_older=a.engine() == e.binary(OLD), chat_answered_after=again, **a.facts())
+    if None in (first, again) or a.engine() != e.binary(OLD):
+        bad.append("not answered, or the withdrawn engine is back")
+except BaseException as error:  # noqa: BLE001
+    bad.append(f"{type(error).__name__}: {error}"[:1500])
+    print("\n".join(line[:300] for line in a.log().splitlines() if "ngine" in line)[-6000:], flush=True)
+finally:
+    a.stop()
+print(f"RESULT the way back, Avibe {e.vibe.__version__}: " + ("GREEN" if not bad else f"RED {bad}"), flush=True)
+sys.exit(1 if bad else 0)
