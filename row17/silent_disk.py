@@ -88,7 +88,8 @@ def stalls():
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 play = sync_playwright().start().chromium.launch()
-said = [0]
+said, WHILE = [0], {}
+QUIET = "有个项目文件夹暂时读不到|A project folder cannot be read right now"
 
 
 def look(where, name, seconds, at=None):
@@ -107,6 +108,7 @@ def look(where, name, seconds, at=None):
             page.wait_for_timeout(1000)
             if at and time.monotonic() - opened > at:
                 page.screenshot(path=str(shots / f"{name}-after-{at}s.png"), timeout=10_000)
+                WHILE[name] = " ".join(page.evaluate("document.querySelector('main')?.innerText ?? document.body.innerText").split())
                 at = None
             now = page.evaluate("document.querySelector('main')?.innerText ?? document.body.innerText")
             if first is None and re.search("Add model providers|添加模型供应商|Migrate configuration|Add API key", now) and not re.search("Loading|加载中|正在读取", now):
@@ -159,7 +161,7 @@ def round_of(where, name):
     with ThreadPoolExecutor(11) as pool:
         asked = [pool.submit(lambda: (time.sleep(4), scan())[1]) for _ in range(10)]  # The page asks first, as with a person.
         counted = pool.submit(lambda: (time.sleep(20), waiting_threads())[1])
-        text, stands = look(where, f"{name}-2-silent", SILENT_S + 10, at=15)  # It stays open until the disk is back.
+        text, stands = look(where, f"{name}-2-silent", SILENT_S + (40 if where == "/setup" else 10), at=15)  # It stays open until the disk is back.
         stuck = counted.result()
         print(f"    threads that wait in the kernel: {calm} before the page, {stuck} after it and ten looks", flush=True)
         results = [each.result() for each in asked]
@@ -183,7 +185,11 @@ def round_of(where, name):
         must(stuck - calm <= 4, f"{name}: ten looks and the page hold {stuck - calm} threads")
         must(stands is not None and stands < 15, f"{name}: the page stands complete after {stands} s, the disk still silent")
         must(len(text) > 80 and not re.search("could not be read|Loading|加载中", text), f"{name}: the page stands")
-        must(all(isinstance(r[1], str) and "409" in r[1] for r in results), f"{name}: a look that failed is an error, never an empty list")
+        must(all("409" in r[1] if isinstance(r[1], str) else len(r[1]) > 1 for r in results), f"{name}: a look that failed is an error or names what is missing, never an empty list")
+        if where == "/setup":
+            print(f"    THE PAGE {where} after 15 s: {WHILE.get(name, '')[:700]!r}", flush=True)
+            must(bool(re.search(QUIET, WHILE.get(name, ""))), f"{name}: the quiet line stands there while the disk is silent")
+            must(not re.search(QUIET, text), f"{name}: it is gone by itself, half a minute after the disk is back")
     took, after = scan()
     must(after == before, f"{name}: the disk answers again, the same is found under the same names after {took} s" + ("" if after == before else f": {after}"))
     return healthy

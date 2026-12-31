@@ -248,9 +248,9 @@ jobs:
             PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/$1/bin/python" row17/silent_disk.py "$RUNNER_TEMP/work-$1" "$RUNNER_TEMP/$1" "$4" || code=1
           }
           mkdir -p old new
-          (cd old && curl -fsSLO "$OLD_URL"); walk before old/*.whl "$OLD_SUM" freezes
+          if [ -n "${OLD_URL:-}" ]; then (cd old && curl -fsSLO "$OLD_URL"); walk before old/*.whl "$OLD_SUM" freezes; fi
           if [ -n "${NEW_RUN:-}${NEW_URL:-}" ]; then
-            if [ -n "${NEW_RUN:-}" ]; then gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n "$NEW_ARTIFACT" -D ci; cp "$(find ci -name "$NEW_FILE" | head -1)" new/
+            if [ -n "${NEW_RUN:-}" ]; then gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n "$NEW_ARTIFACT" -D ci; cp "$(find ci -name "$NEW_FILE" | head -1)" new/; [ -n "$NEW_SUM" ] || NEW_SUM=$(sha256sum new/*.whl | cut -d' ' -f1)
             else (cd new && curl -fsSLO "$NEW_URL"); fi
             walk after new/*.whl "$NEW_SUM" goes-on
           fi
