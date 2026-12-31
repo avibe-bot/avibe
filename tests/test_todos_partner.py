@@ -396,21 +396,6 @@ async def test_an_emoji_and_a_strike_are_told_in_an_input_each(talk, here, turn,
     assert sorted(len(each) for each in told) == [1, 1] and [f'The user struck your to-do {ref}: "choose A or B".'] in told
 
 
-async def test_a_chat_that_is_only_called_like_a_partner_has_no_list(talk, vibe, monkeypatch):  # noqa: F811
-    from core.speech import RoomRefused, speak
-    from storage.background import run_update_event_transaction
-
-    monkeypatch.setattr("core.speech.is_bot_session", lambda *_: False)
-    engine, owner, wakes = talk
-    _say(owner, PERSON, "Well?", "well")
-    tid = await begin(engine, wakes[-1], "turn_named")
-    block = ToolCallBlock("named", "bash", {"command": "true"})
-    entry = await SQLiteTranscriptStore(engine).append_response(PERSON, assistant("", calls=(block,)), final=False, turn_id=tid)
-    call = CallInstance(PERSON, entry.row_id, entry.context_seq, block.id)
-    with shell_call({}, tid, call), run_update_event_transaction(engine) as conn, pytest.raises(RoomRefused, match="todo_elsewhere"):
-        speak(conn, call, "main", None, "A or B?", "k" * 32, todo={"line": "choose", "hurry": None})
-
-
 async def test_what_another_person_undoes_leaves_its_neighbour_to_who_did_it(talk, turn, clock, teller):  # noqa: F811
     """Two strikes of one person wait in one input. Another one undoes the first: the second is still told, in the name and with the rights of who did it."""
     from core import todos

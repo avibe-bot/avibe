@@ -69,8 +69,16 @@ async def test_saturated_handoff_keeps_exact_reservation_after_disconnect(launch
         async with _socket(runtime, bearer) as socket:
             await _open(socket)
             await _poll(socket, 'second')
-            await _send(socket, third)
-            assert (await _recv(socket))['delivery_id'] == full['delivery_id']
+            # Second is accepted a moment before its handoff lets go of the only slot: retry as the receipt says.
+            async with asyncio.timeout(8):
+                while True:
+                    await _send(socket, third)
+                    again = await _recv(socket)
+                    assert again['delivery_id'] == full['delivery_id']
+                    if again.get('dispatch_error') is None:
+                        break
+                    assert again['retryable']
+                    await asyncio.sleep(.02)
             assert (await _poll(socket, 'third'))['state'] == 'accepted'
         assert consumed == ['Second', 'Third']
     finally:

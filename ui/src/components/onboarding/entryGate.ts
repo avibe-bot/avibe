@@ -1,6 +1,6 @@
 import type { BackendConnectionState, VibeAgentBrief, VibeAgentFull, CliStatus } from '../../context/ApiContext';
 import type { CollectionReadAuthority } from '../settings/models/collectionReadAuthority';
-import { runtimeIsRunning } from '../settings/models/runtimeLifecycle';
+import { runtimeIsRunning, runtimePendingFirstInstall } from '../settings/models/runtimeLifecycle';
 import { isModelHubBackend, type AgentSupply, type RuntimeDependency, type SupplyStatus } from '../settings/models/types';
 import { BUILTIN_BACKENDS, NATIVE_SETUP_BACKENDS, getBackendUiMeta, isBuiltinBackend, type AgentBackendId } from '@/lib/agentBackends';
 import { isSelectableAgent } from '@/lib/bots';
@@ -163,11 +163,17 @@ export const routeRunnable = (supply: AgentSupply | undefined, name: string): st
 /** Every Agent that passes the whole gate, in `ENTRY_ORDER` and then by name. */
 export function entryCandidates(evidence: EntryEvidence): EntryCandidate[] {
   if (!evidence.agentsRead) return [];
-  // Mode alone is not runtime readiness: a Hub backend can be in hub mode while the Hub
-  // that would serve it is down, and then no Hub route on this machine is runnable.
-  // An unread runtime is the same: we did not observe it, so we may not admit on it.
-  // Direct-only backends (outside Model Hub) do not depend on the Hub runtime or supply.
-  const hubReady = Boolean(evidence.runtime && runtimeIsRunning(evidence.runtime) && evidence.suppliesRead);
+  // Mode alone is not runtime readiness: a Hub backend can be in hub mode while a
+  // verified Hub that would serve it is down, and then no Hub route on this machine
+  // is runnable. On a fresh machine whose engine is still being fetched (or waiting
+  // to retry an offline fetch), a saved key is enough to enter — the first message
+  // waits for the engine on its own. An unread runtime or unsupported host is never
+  // admitted. Direct-only backends (outside Model Hub) do not depend on Hub runtime.
+  const hubReady = Boolean(
+    evidence.runtime
+    && (runtimeIsRunning(evidence.runtime) || runtimePendingFirstInstall(evidence.runtime))
+    && evidence.suppliesRead,
+  );
   const connectionOf = new Map(evidence.connections.map((connection) => [connection.backend, connection]));
   const supplyOf = new Map(evidence.supplies.map((supply) => [supply.backend, supply]));
   return ENTRY_ORDER.flatMap((backend) => {

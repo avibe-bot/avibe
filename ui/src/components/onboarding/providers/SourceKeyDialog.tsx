@@ -47,7 +47,10 @@ export const SourceKeyDialog: React.FC<{
   check: SourceCheck | undefined;
   /** Whether the screen still admits a write. See `AddSourceDialog`. */
   writable: boolean;
-  /** A replacement landed: the key behind it passed the check this reports. */
+  /** True when the machine shows an offline signal, so a replacement key saved unverified
+   *  stays calm unchecked and re-checks automatically once online. */
+  offlineSuspected?: boolean;
+  /** A replacement landed: the key behind it passed (or stays pending offline) with this check. */
   onReplaced: (source: Source, check: SourceCheck) => Promise<void>;
   /** The source is gone, or a write's outcome is unknown: re-read the inventory. */
   onChanged: () => Promise<void>;
@@ -55,7 +58,7 @@ export const SourceKeyDialog: React.FC<{
    *  change the card asked about — when there is one. */
   onRecheck: (agreed: GuardPlan | null) => void;
   onClose: () => void;
-}> = ({ source, label, check, writable, onReplaced, onChanged, onRecheck, onClose }) => {
+}> = ({ source, label, check, writable, offlineSuspected = false, onReplaced, onChanged, onRecheck, onClose }) => {
   const { t } = useTranslation();
   const [key, setKey] = React.useState('');
   const [revealed, setRevealed] = React.useState(false);
@@ -79,7 +82,11 @@ export const SourceKeyDialog: React.FC<{
         source.id,
         plan ? { key: value, ...confirmGuardPlan(plan) } : { key: value },
       ));
-      await onReplaced(replaced.source, { kind: 'connected', models: suppliedModelCount(replaced.source) });
+      const models = suppliedModelCount(replaced.source);
+      const nextCheck: SourceCheck = replaced.source.verification_pending && models === 0
+        ? { kind: offlineSuspected ? 'unchecked' : 'failed' }
+        : { kind: 'connected', models };
+      await onReplaced(replaced.source, nextCheck);
       onClose();
     } catch (error) {
       // A key that works but lists fewer models would leave some assistants'
@@ -178,7 +185,7 @@ export const SourceKeyDialog: React.FC<{
             {check?.kind === 'changed' && (
               <p className="setup-add-note">{t('onboarding.providers.editListChanged')}</p>
             )}
-            {(check?.kind === 'failed' || check?.kind === 'changed') && (
+            {(check?.kind === 'failed' || check?.kind === 'unchecked' || check?.kind === 'changed') && (
               <Button
                 type="button"
                 variant="outline"

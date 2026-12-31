@@ -6,7 +6,7 @@ import type {
   VaultPasskeyProviderId,
   VaultPasskeyStatus,
 } from '@/context/ApiContext';
-import { isTwoPasskeysManagementEnabled } from './vaultTwoPasskeysGate';
+import { isTwoPasskeysAddEnabled } from './vaultTwoPasskeysGate';
 
 const LATIN_EDGE = { start: /^(?=\w)/, end: /(?<=\w)$/ };
 const RECORD_ONLY_FIELDS = ['scheme', 'record_meta', 'dek_nonce', 'wrapped_dek'] as const;
@@ -298,7 +298,7 @@ export type VaultKeyNoticeState =
 
 export function deriveVaultKeyNoticeState(
   passkey: VaultPasskeyStatus | null | undefined,
-  twoPasskeysEnabled = isTwoPasskeysManagementEnabled(),
+  twoPasskeysEnabled = isTwoPasskeysAddEnabled(),
 ): VaultKeyNoticeState | null {
   if (!passkey?.configured || !passkey.is_owner) return null;
   const keys = Array.isArray(passkey.keys) ? passkey.keys : [];

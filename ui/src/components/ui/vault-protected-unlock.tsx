@@ -20,7 +20,7 @@ import {
 } from '@/lib/vaultPasskeys';
 import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
 import type { useProtectedVault } from '@/lib/useProtectedVault';
-import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
+import { isTwoPasskeysAddEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Badge } from './badge';
 import { Button } from './button';
 import { Dialog, DialogContent, DialogTitle } from './dialog';
@@ -447,7 +447,7 @@ export const VaultProtectedUnlock: React.FC<{
           <div className="flex flex-col gap-2 rounded-xl border border-gold/40 bg-gold/10 p-3">
             <span className="text-[11.5px] leading-snug text-gold-ink">
               {t(
-                isTwoPasskeysManagementEnabled()
+                isTwoPasskeysAddEnabled()
                   ? 'vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys'
                   : 'vaults.protectedUnlock.passkeyUnrecoverableWarning',
               )}
@@ -456,7 +456,7 @@ export const VaultProtectedUnlock: React.FC<{
               <input type="checkbox" checked={ackLoss} onChange={(e) => setAckLoss(e.target.checked)} className="mt-0.5 shrink-0" />
               <span>
                 {t(
-                  isTwoPasskeysManagementEnabled()
+                  isTwoPasskeysAddEnabled()
                     ? 'vaults.protectedUnlock.passkeyAckTwoKeys'
                     : 'vaults.protectedUnlock.passkeyAck',
                 )}

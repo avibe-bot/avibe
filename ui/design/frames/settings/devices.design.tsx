@@ -552,14 +552,39 @@ const designFrames = frames([
       frame(
         `storage-waiting-phone${suffix}`,
         `设备数据等待重启恢复 · 手机宽度 · ${lang}`,
-        { width: 390, height: 980 },
+        { width: 390, height: 1180 },
         { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting-android-phone${suffix}`,
+        `设备数据等待重启恢复 · 安卓手机页 · 手机宽度 · ${lang}`,
+        { width: 390, height: 1180 },
+        { reach: on, devices: hostOnly, add: 'android', deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting-narrow-phone${suffix}`,
+        `设备数据等待重启恢复 · 320px 最长名字 · ${lang}`,
+        { width: 320, height: 1320 },
+        {
+          reach: { ...on, host: 'alexandra-engineering-workstation-primary.avibe.bot' },
+          viewerAccount: 'alexandra.montgomery-fitzwilliam@engineering-example.com',
+          devices: [macbook({
+            self: true,
+            name: lang === 'en'
+              ? 'Alexandra Montgomery-Fitzwilliam’s MacBook Pro 16-inch Workstation'
+              : '亚历山德拉·蒙哥马利-菲茨威廉的 MacBook Pro 16 英寸工作站',
+          })],
+          deviceStorage: waitingSnap.deviceStorage,
+          deviceClearAction: waitingSnap.deviceClearAction,
+        },
         extra,
       ),
       frame(
         `storage-windows-unavailable-phone${suffix}`,
         `Windows 暂时还用不了手机功能 · 手机宽度 · ${lang}`,
-        { width: 390, height: 980 },
+        { width: 390, height: 1220 },
         { reach: on, devices: windowsHostOnly, deviceStorage: windowsUnavailableSnap.deviceStorage, deviceClearAction: windowsUnavailableSnap.deviceClearAction },
         extra,
       ),
@@ -608,14 +633,28 @@ const designFrames = frames([
       frame(
         `storage-waiting${suffix}`,
         `设备数据等待重启恢复 · 桌面 · ${lang}`,
-        at(740),
+        at(900),
         { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting-android${suffix}`,
+        `设备数据等待重启恢复 · 安卓手机页 · 桌面 · ${lang}`,
+        at(900),
+        { reach: on, devices: hostOnly, add: 'android', deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting-dialog${suffix}`,
+        `设备数据等待重启恢复 · 添加设备弹窗 · 桌面 · ${lang}`,
+        at(820),
+        { reach: on, devices: hostWithPhone, add: 'iphone', deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
         extra,
       ),
       frame(
         `storage-windows-unavailable${suffix}`,
         `Windows 暂时还用不了手机功能 · 桌面 · ${lang}`,
-        at(740),
+        at(920),
         { reach: on, devices: windowsHostOnly, deviceStorage: windowsUnavailableSnap.deviceStorage, deviceClearAction: windowsUnavailableSnap.deviceClearAction },
         extra,
       ),
