@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Lie a layer over its released app before anybody signs it: old, new, a page, an answer, and old again.
+"""Lie a layer over its released app before anybody signs it: old, new, a page, an answer, old again, and withdrawn.
 
 `.github/workflows/program-layer.yml` runs this on Linux, without a secret. It
 lays the released wheel out as the desktop app does, with that release's own
 loader, and offers it the layer from a local address, signed with keys made
 here. The released program then installs the layer and changes to it, and the
-layer's program changes back, by the same commands a person's press uses. The
-full run has tested the program itself; this tests that it lies over that app.
+layer's program changes back, by the same commands a person's press uses.
+
+Then the layer is used once more and withdrawn, and has to leave without a
+press. What reads the index, finds itself withdrawn and asks for the way back is
+the layer's own code: one that broke it could start and answer well, and we
+could never call it back.
+
+The full run has tested the program itself; this tests that it lies over that app.
 """
 
 from __future__ import annotations
@@ -35,7 +41,6 @@ sys.path[:0] = [str(ROOT), str(ROOT / "desktop" / "program-layer")]
 import _avibe_program_layer as loader  # noqa: E402
 from scripts.ipc_row.agent import MODEL, Source  # noqa: E402
 
-BASE_URL = "https://dl.avibe.bot/program"
 _KEYS = """
 from cryptography.hazmat.primitives import serialization as s
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -72,6 +77,8 @@ class App:
         self.plan, self.home = plan, work / "home"
         version = base_wheel.name.split("-")[1]
         self.sealed_version = version
+        self.withdraw: Callable[[], None] = lambda: None
+        self.program = work / "Application Support" / "bot.avibe.desktop" / "program"
         data = work / "Application Support" / "bot.avibe.desktop"
         self.root = data / "runtime" / version / "check"
         self.root.mkdir(parents=True)
@@ -85,10 +92,6 @@ class App:
             shutil.copyfile(sealed_loader / name, self.site / name)
 
         self.port, web = free_port(), free_port()
-        client = self.site / "core" / "program_layer.py"
-        if client.read_text().count(BASE_URL) != 1:
-            raise SystemExit("the released client does not name one address")
-        client.write_text(client.read_text().replace(BASE_URL, f"http://127.0.0.1:{web}/program"))
         (self.root / "bin").mkdir()
         vibe = self.root / "bin" / "vibe"
         vibe.write_text(f'#!/bin/sh\nexec "{self.python}" -I -B -m vibe "$@"\n')
@@ -114,6 +117,7 @@ class App:
             "PATH": f"{self.root / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
             "AVIBE_DESKTOP_MANAGED_RUNTIME": "1", "AVIBE_DESKTOP_RUNTIME_ROOT": str(self.root), "AVIBE_DESKTOP_RUNTIME_ID": runtime_id,
             "AVIBE_DESKTOP_BACKENDS_ROOT": str(data / "backends"), "AVAULT_STORE": "file", "AVAULT_HOME": str(self.home / "avault"),
+            "AVIBE_PROGRAM_LAYER_URL": f"http://127.0.0.1:{web}/program",
             "VIBE_INSTALL_SKIP_SHOW_RUNTIME": "1", "VIBE_INSTALL_SKIP_ASKILL": "1", "VIBE_ASKILL_AUTO_UPDATE": "0",
         }
         self.vibe("desktop", "endpoint", "--json")
@@ -147,7 +151,13 @@ class App:
         (self.served / "layers" / f"{about['name']}.zip").write_bytes(body)
         (self.served / "layers" / f"{about['name']}.json").write_bytes(listing)
         (self.served / "keys.json").write_bytes(seal("keys", root_secret, "check-root", {"version": 1, "keys": [{"key_id": "check", "public_key": public}]}))
-        (self.served / "index.json").write_bytes(seal("index", secret, "check", {"sequence": 1, "layer": layer, "withdrawn": []}))
+
+        def index(**says: Any) -> None:
+            (self.served / "index.part").write_bytes(seal("index", secret, "check", says))
+            os.replace(self.served / "index.part", self.served / "index.json")
+
+        index(sequence=1, layer=layer, withdrawn=[])
+        self.withdraw = lambda: index(sequence=2, layer=None, withdrawn=[about["name"]])
 
     def vibe(self, *arguments: str, **options: Any) -> str:
         return run(self.python, "-I", "-B", "-m", "vibe", *arguments, env=self.env, cwd=self.home, **options)
@@ -185,6 +195,30 @@ class App:
     def runs(self, version: str) -> None:
         self.until(f"runs {version}", lambda: self.ask("GET", "/api/version")["current"] == version)
 
+    def layers(self) -> dict[str, Any]:
+        return self.ask("GET", "/api/version")["program_layer"]
+
+    def use(self) -> None:
+        self.until("the layer is offered", lambda: (self.layers()["ready"] or {}).get("name") == self.plan["name"], 240)
+        self.vibe("desktop", "program", "--use", self.plan["name"])
+        self.runs(self.plan["version"])
+
+    def leaves_by_itself(self) -> None:
+        """Withdrawn, with nobody pressing anything: it reads its index once a minute."""
+
+        state = self.program / "state.json"
+        self.until("going back is noted", lambda: self.plan["name"] in json.loads(state.read_bytes())["failed"] and not self.layers()["change"])
+        # Whoever goes back from a layer is not offered it again; here it has to come a second time.
+        state.write_text(json.dumps({**json.loads(state.read_bytes()), "failed": []}))
+        self.use()
+        self.until("the change is over", lambda: not self.layers()["change"])
+        self.withdraw()
+        self.until("a withdrawn layer leaves by itself", lambda: self.ask("GET", "/api/version")["current"] == self.sealed_version, 240)
+        self.until("and says why", lambda: self.layers()["left"] == {"version": self.plan["version"], "why": "withdrawn"})
+        last = json.loads((self.program / "history.jsonl").read_text().splitlines()[-1])
+        if (last["from"], last["to"], last["why"]) != (self.plan["name"], "sealed", "withdrawn"):
+            raise SystemExit(f"the history says {last}")
+
     def answers(self) -> None:
         """One Turn of Vibey through the Model Hub, with a source that lives in this process."""
 
@@ -218,9 +252,7 @@ def main() -> int:
     try:
         app.vibe("start", "--no-open-browser")
         app.runs(app.sealed_version)
-        app.until("the layer is offered", lambda: (app.ask("GET", "/api/version")["program_layer"]["ready"] or {}).get("name") == plan["name"], 240)
-        app.vibe("desktop", "program", "--use", plan["name"])
-        app.runs(plan["version"])
+        app.use()
         page = app.ask("GET", "/").decode()
         with zipfile.ZipFile(args.layer) as source:
             script = re.search(r'src="(/[^"]+\.js)"', source.read("vibe/ui/dist/index.html").decode())[1]
@@ -230,6 +262,7 @@ def main() -> int:
         app.answers()
         app.vibe("desktop", "program", "--back")
         app.runs(app.sealed_version)
+        app.leaves_by_itself()
     except BaseException:
         for log in sorted((app.home / ".avibe" / "logs").glob("*")):
             if log.is_file():

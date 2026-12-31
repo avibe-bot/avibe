@@ -57,9 +57,13 @@ green. `scripts/program_layer.py` holds its steps:
 | Job | What it does | Secret |
 | --- | --- | --- |
 | `admit` | decides whether this commit becomes a layer and over which released apps; fetches the two wheels | none |
-| `check` | lays the layer over the released app on Linux: old, new, a page, an Agent's answer, old again | none |
+| `check` | lays the layer over the released app on Linux: old, new, a page, an Agent's answer, old again; then new once more, and withdrawn | none |
 | `sign` | admits again, compares again, packs and signs | the layer key |
 | `publish` | writes to the mirror and reads the index back as a Mac does | the mirror's |
+
+**A layer is withdrawn once before it is signed.** What finds a layer withdrawn
+and leaves it is that layer's own code. A merge that broke it could start,
+answer and go back at a press, and nothing could call it back.
 
 **Nothing is built.** A layer is the wheel that this very full run built and
 tested. The signer compares every file of it with Git at that commit and makes
@@ -94,7 +98,9 @@ merges these are.
 index: `stop` offers nothing more, `withdraw` also takes one layer back from
 every computer, and both hold publishing until `resume`. After `rehearse` layers
 are signed as ever and none is published: they stay in the run's artifact, to be
-tried before anybody is offered one. A person's word
+tried before anybody is offered one. Their signatures are real, and anybody can
+download the artifact; it holds what is green on `master`, under a lower number
+than whatever is published later. A person's word
 overtakes a layer that is being published; a layer never overtakes a person.
 Each index names the one it was made from, and no index that forgets a
 withdrawal is written. The first layer ever also waits for `resume`.

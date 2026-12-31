@@ -292,6 +292,10 @@ def _import_only_what_was_signed(layer):
     """Import from the layer's directory through its signed list. Native modules are not looked for."""
     from importlib import machinery
 
+    if _SITE not in sys.path:
+        # Behind the sealed packages the layer would be named and not run.
+        raise Refused("the layer cannot be put before this app's own packages")
+
     class SignedLoader(machinery.SourceFileLoader):
         def get_data(self, path):
             data = super().get_data(path)
@@ -314,7 +318,7 @@ def _import_only_what_was_signed(layer):
         return machinery.FileFinder(path, (SignedLoader, machinery.SOURCE_SUFFIXES))
 
     sys.path_hooks.insert(0, hook)
-    sys.path.insert(sys.path.index(_SITE) if _SITE in sys.path else len(sys.path), layer.root)
+    sys.path.insert(sys.path.index(_SITE), layer.root)
 
 
 # ----- which program ----------------------------------------------------------
