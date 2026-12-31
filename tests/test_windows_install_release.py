@@ -407,3 +407,251 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
         f"ps_rc={info['ps_returncode']} lines_at_exit={count_at_exit} lines_later={count_later}\n"
         f"{ctrlc_text.strip()}"
     )
+
+
+def test_install_ps1_user_path_persistence_static_boundaries():
+    """Protect structural Windows User Path boundaries on every OS CI runner."""
+    source = (ROOT / "install.ps1").read_text(encoding="utf-8")
+    assert "DoNotExpandEnvironmentNames" in source
+    assert "UV_NO_MODIFY_PATH" in source
+    assert "SpecialFolder]::UserProfile" in source
+    assert 'LocalMachine.OpenSubKey(\n                "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",\n                $false' in source
+    assert "LocalMachine.CreateSubKey" not in source
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_powershell_user_path_persistence_preserves_entries_respects_overrides_and_never_claims_false_success(
+    tmp_path, shell
+):
+    """Verify install.ps1 User Path persistence without mutating the runner's real registry.
+
+    Protects the contract that ordinary Windows installs persist %USERPROFILE%\\.local\\bin
+    even when uv was already installed (e.g. via pip), while preserving existing entries,
+    order, and REG_EXPAND_SZ/REG_SZ semantics, avoiding duplicates and transient process PATH
+    leakage, respecting UV_NO_MODIFY_PATH / UV_TOOL_BIN_DIR / redirected USERPROFILE, warning
+    on shadowing, and refusing to claim success when persistence fails.
+    """
+    if shell is None or os.name != "nt":
+        pytest.skip("Windows PowerShell is required for Windows User Path persistence coverage")
+
+    source = (ROOT / "install.ps1").read_text(encoding="utf-8").split("\n# Each option means one thing", 1)[0]
+    harness = r'''
+$realProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
+$defaultBin = [System.IO.Path]::GetFullPath((Join-Path $realProfile ".local\bin")).TrimEnd('\')
+$defaultLauncher = Join-Path $defaultBin "vibe.exe"
+
+# Stub registry I/O so tests never mutate the host account's HKCU\Environment.
+$script:MockMachine = $null
+$script:MockUser = $null
+$script:Writes = New-Object System.Collections.ArrayList
+$script:FailWrite = $false
+$script:CorruptReadback = $false
+
+function Read-RegistryPathEntry {
+    param([ValidateSet("Machine", "User")][string]$Scope)
+    if ($Scope -eq "Machine") { return $script:MockMachine.Clone() }
+    return $script:MockUser.Clone()
+}
+
+function Write-UserPathRegistryValue {
+    param([string]$ValueName, [string]$RawValue, [Microsoft.Win32.RegistryValueKind]$Kind)
+    [void]$script:Writes.Add(@{ ValueName = $ValueName; RawValue = $RawValue; Kind = $Kind.ToString() })
+    if ($script:FailWrite) {
+        return @{ Success = $false; Error = "Access to the registry key is denied." }
+    }
+    if (-not $script:CorruptReadback) {
+        $script:MockUser = @{
+            Exists = $true
+            ValueName = $ValueName
+            RawValue = $RawValue
+            Kind = $Kind
+            Readable = $true
+            Error = $null
+        }
+    }
+    return @{ Success = $true; Error = $null }
+}
+
+function Reset-Case {
+    param(
+        [hashtable]$Machine = @{ Exists = $true; ValueName = "Path"; RawValue = "C:\Windows\System32;C:\Python312\Scripts"; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString; Readable = $true; Error = $null },
+        [hashtable]$User = @{ Exists = $true; ValueName = "Path"; RawValue = "%LOCALAPPDATA%\Microsoft\WindowsApps;C:\PreExisting\Alpha;C:\PreExisting\Beta"; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString; Readable = $true; Error = $null }
+    )
+    $script:MockMachine = $Machine
+    $script:MockUser = $User
+    $script:Writes.Clear()
+    $script:FailWrite = $false
+    $script:CorruptReadback = $false
+    $env:USERPROFILE = $realProfile
+    Remove-Item Env:UV_NO_MODIFY_PATH -ErrorAction SilentlyContinue
+    Remove-Item Env:UV_TOOL_BIN_DIR -ErrorAction SilentlyContinue
+    $env:Path = "C:\Transient\ProcessOnly;" + $env:Path
+}
+
+# 1. Ordinary install with REG_EXPAND_SZ pre-existing entries + transient process PATH
+Reset-Case
+$r1 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r1.Status -ne "added" -or -not $r1.PersistedPathPresent) { throw "case1 status=$($r1.Status)" }
+if ($script:Writes.Count -ne 1) { throw "case1 writes=$($script:Writes.Count)" }
+$expected1 = "%LOCALAPPDATA%\Microsoft\WindowsApps;C:\PreExisting\Alpha;C:\PreExisting\Beta;$defaultBin"
+if ($script:Writes[0].RawValue -cne $expected1) { throw "case1 raw=$($script:Writes[0].RawValue)" }
+if ($script:Writes[0].Kind -ne "ExpandString") { throw "case1 kind=$($script:Writes[0].Kind)" }
+if ($script:Writes[0].RawValue.Contains("C:\Transient\ProcessOnly")) { throw "case1 leaked transient PATH" }
+
+# 2. Repeat install after case 1 must be a zero-write no-op
+$r2 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r2.Status -ne "already_present" -or $script:Writes.Count -ne 1) { throw "case2 repeat wrote again" }
+
+# 3. Already present via %USERPROFILE%\.local\bin in REG_EXPAND_SZ -> zero writes
+Reset-Case -User @{ Exists = $true; ValueName = "Path"; RawValue = "C:\First;%USERPROFILE%\.local\bin;C:\Last"; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString; Readable = $true; Error = $null }
+$r3 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r3.Status -ne "already_present" -or $script:Writes.Count -ne 0) { throw "case3 expand dedup failed" }
+
+# 4. Already present via trailing slash, quotes, or casing -> zero writes
+foreach ($variant in @("$defaultBin\", "`"$defaultBin`"", $defaultBin.ToUpperInvariant(), $defaultBin.Replace('\', '/'))) {
+    Reset-Case -User @{ Exists = $true; ValueName = "Path"; RawValue = "C:\First;$variant;C:\Last"; Kind = [Microsoft.Win32.RegistryValueKind]::String; Readable = $true; Error = $null }
+    $rv = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+    if ($rv.Status -ne "already_present" -or $script:Writes.Count -ne 0) { throw "case4 variant=$variant failed" }
+}
+
+# 5. Already present in Machine Path -> zero writes to User Path
+Reset-Case -Machine @{ Exists = $true; ValueName = "Path"; RawValue = "C:\Windows\System32;$defaultBin"; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString; Readable = $true; Error = $null }
+$r5 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r5.Status -ne "already_present" -or $script:Writes.Count -ne 0) { throw "case5 machine dedup failed" }
+
+# 6. REG_SZ literal %USERPROFILE%\.local\bin is NOT expanded by Windows -> must append concrete dir & keep String kind
+Reset-Case -User @{ Exists = $true; ValueName = "PATH"; RawValue = "%USERPROFILE%\.local\bin;"; Kind = [Microsoft.Win32.RegistryValueKind]::String; Readable = $true; Error = $null }
+$r6 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r6.Status -ne "added" -or $script:Writes.Count -ne 1) { throw "case6 reg_sz literal failed" }
+if ($script:Writes[0].ValueName -cne "PATH") { throw "case6 value name=$($script:Writes[0].ValueName)" }
+if ($script:Writes[0].Kind -ne "String") { throw "case6 kind=$($script:Writes[0].Kind)" }
+if ($script:Writes[0].RawValue -cne "%USERPROFILE%\.local\bin;$defaultBin") { throw "case6 raw=$($script:Writes[0].RawValue)" }
+
+# 7. Missing User Path -> creates Path as ExpandString
+Reset-Case -User @{ Exists = $false; ValueName = "Path"; RawValue = $null; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString; Readable = $true; Error = $null }
+$r7 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r7.Status -ne "added" -or $script:Writes[0].RawValue -cne $defaultBin -or $script:Writes[0].Kind -ne "ExpandString") { throw "case7 missing path failed" }
+
+# 8. Explicit opt-outs & overrides: UV_NO_MODIFY_PATH=1/true, UV_TOOL_BIN_DIR, redirected USERPROFILE -> zero writes
+foreach ($optVal in @("1", "true")) {
+    Reset-Case
+    $env:UV_NO_MODIFY_PATH = $optVal
+    $ro = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+    if ($ro.Status -ne "skipped" -or $script:Writes.Count -ne 0) { throw "case8 optout=$optVal failed" }
+}
+Reset-Case
+$env:UV_NO_MODIFY_PATH = "0"
+$r8false = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r8false.Status -ne "added" -or $script:Writes.Count -ne 1) { throw "case8 UV_NO_MODIFY_PATH=0 must not opt out" }
+
+Reset-Case
+$customBin = Join-Path $env:TEST_TMP "custom-bin"
+$env:UV_TOOL_BIN_DIR = $customBin
+$r8bin = Ensure-StableBinOnUserPath -StableBin $customBin -StableLauncher (Join-Path $customBin "vibe.exe")
+if ($r8bin.Status -ne "skipped" -or $script:Writes.Count -ne 0) { throw "case8 UV_TOOL_BIN_DIR must skip" }
+
+Reset-Case
+$isoProfile = Join-Path $env:TEST_TMP "iso-profile"
+$env:USERPROFILE = $isoProfile
+$isoBin = Join-Path $isoProfile ".local\bin"
+$r8iso = Ensure-StableBinOnUserPath -StableBin $isoBin -StableLauncher (Join-Path $isoBin "vibe.exe")
+if ($r8iso.Status -ne "skipped" -or $script:Writes.Count -ne 0) { throw "case8 redirected USERPROFILE must skip" }
+
+# 9. Corrupt registry Path kind -> failed, zero writes
+Reset-Case -User @{ Exists = $true; ValueName = "Path"; RawValue = $null; Kind = [Microsoft.Win32.RegistryValueKind]::DWord; Readable = $false; Error = "registry Path value has unexpected type DWord" }
+$r9 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r9.Status -ne "failed" -or $script:Writes.Count -ne 0) { throw "case9 corrupt kind must fail without writing" }
+
+# 10. Readback mismatch -> failed
+Reset-Case
+$script:CorruptReadback = $true
+$r10 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r10.Status -ne "failed") { throw "case10 readback mismatch must fail" }
+
+# 11. Shadowing detection when another vibe.exe appears earlier on persisted Path
+$shadowDir = Join-Path $env:TEST_TMP "shadow-bin"
+New-Item -ItemType Directory -Force -Path $shadowDir | Out-Null
+$shadowExe = Join-Path $shadowDir "vibe.exe"
+Set-Content -LiteralPath $shadowExe -Value "other" -Encoding ASCII
+Reset-Case -Machine @{ Exists = $true; ValueName = "Path"; RawValue = $shadowDir; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString; Readable = $true; Error = $null }
+$r11 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r11.Status -ne "added" -or -not $r11.ShadowedBy -or -not $r11.ShadowedBy.Equals($shadowExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "case11 shadowing expected=$shadowExe got=$($r11.ShadowedBy)"
+}
+
+Write-Host "ALL_UNIT_CASES_OK"
+exit 0
+'''
+    script = tmp_path / "user-path-unit.ps1"
+    script.write_text(source + harness, encoding="utf-8-sig")
+    env = {
+        k: v for k, v in os.environ.items()
+        if k.upper() not in {"PSMODULEPATH", "UV_NO_MODIFY_PATH", "UV_TOOL_BIN_DIR"}
+    }
+    env["TEST_TMP"] = str(tmp_path)
+    res = subprocess.run(
+        [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=90,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0 and "ALL_UNIT_CASES_OK" in out, out
+
+    # End-to-end Test-Installation checks: failure must exit 1 without claiming availability;
+    # skipped/shadowed must warn rather than claiming availability.
+    fake_bin = tmp_path / "fake-launcher-bin"
+    fake_bin.mkdir()
+    help_exe = shutil.which("uv") or sys.executable
+    shutil.copy2(help_exe, fake_bin / "vibe.exe")
+    test_env = dict(env)
+    test_env["TEST_FAKE_BIN"] = str(fake_bin)
+    test_env["PATH"] = os.pathsep.join([str(Path(help_exe).parent), test_env.get("PATH", "")])
+
+    for mode, expected_rc, must_contain, must_not_contain in [
+        (
+            "failed",
+            1,
+            ["could not add", "UV_NO_MODIFY_PATH=1"],
+            ["vibe command is available"],
+        ),
+        (
+            "skipped",
+            0,
+            ["did not update your User Path", "UV_NO_MODIFY_PATH is set"],
+            ["vibe command is available"],
+        ),
+        (
+            "shadowed",
+            0,
+            ["appears earlier on your persisted Path", r"C:\Other\vibe.exe"],
+            ["vibe command is available"],
+        ),
+    ]:
+        mode_harness = r'''
+function Get-StableBinDirectory { return $env:TEST_FAKE_BIN }
+function Ensure-StableBinOnUserPath {
+    param([string]$StableBin, [string]$StableLauncher)
+    if ($env:TEST_MODE -eq "failed") {
+        return @{ Status = "failed"; Reason = $null; Error = "Access to the registry key is denied."; ShadowedBy = $null; PersistedPathPresent = $false }
+    }
+    if ($env:TEST_MODE -eq "skipped") {
+        return @{ Status = "skipped"; Reason = "UV_NO_MODIFY_PATH is set"; Error = $null; ShadowedBy = $null; PersistedPathPresent = $false }
+    }
+    return @{ Status = "added"; Reason = $null; Error = $null; ShadowedBy = "C:\Other\vibe.exe"; PersistedPathPresent = $true }
+}
+Test-Installation
+'''
+        mode_script = tmp_path / f"user-path-{mode}.ps1"
+        mode_script.write_text(source + mode_harness, encoding="utf-8-sig")
+        mode_env = dict(test_env)
+        mode_env["TEST_MODE"] = mode
+        mode_res = subprocess.run(
+            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(mode_script)],
+            env=mode_env, cwd=tmp_path, capture_output=True, text=True, timeout=90,
+        )
+        mode_out = mode_res.stdout + mode_res.stderr
+        assert mode_res.returncode == expected_rc, f"mode={mode} rc={mode_res.returncode}\n{mode_out}"
+        for needle in must_contain:
+            assert needle in mode_out, f"mode={mode} missing {needle!r}\n{mode_out}"
+        for forbidden in must_not_contain:
+            assert forbidden not in mode_out, f"mode={mode} unexpectedly contained {forbidden!r}\n{mode_out}"
+
