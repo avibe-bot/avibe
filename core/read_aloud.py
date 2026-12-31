@@ -58,17 +58,23 @@ def _fits(text: str) -> int:
     return min(len(text), MAX_SPEECH_CHARS)
 
 
+#: A UUID, or a run without a hyphen: ``9am-5pm`` and ``claude-3-5-sonnet-20241022`` are names and times joined by one.
+_ID = re.compile(r"(?<!\w)(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\w{7,})(?!\w)", re.ASCII | re.IGNORECASE)
+
+
 def _unless_id(token: re.Match[str]) -> str:
     """A hash or an id, ``c27d518f4bd2`` or ``msg_0065f3c8``, is no word: said, it is a dozen letters and figures. A name with
     a number in it, ``iPhone18Pro``, is one."""
+    if token[0].count("-") == 4:
+        return ""
     kinds = [char.isdigit() for char in token[0] if char.isalnum()]
     turns = sum(a != b for a, b in zip(kinds, kinds[1:]))
-    return "" if turns >= 3 or turns and re.fullmatch(r"[0-9a-f]+", token[0]) else token[0]
+    return "" if turns >= 3 or turns == 2 and re.fullmatch(r"[0-9a-f]+", token[0]) else token[0]
 
 
 def _sayable(text: str) -> str:
     """Without pictures and arrows, which a voice names or stumbles over, and without ids."""
-    text = re.sub(r"(?<![\w-])[\w-]{7,}", _unless_id, text, flags=re.ASCII)
+    text = _ID.sub(_unless_id, text)
     kept = (" " if ord(char) >= 0x2190 and unicodedata.category(char) in {"So", "Sk", "Sm", "Cf", "Mn"} else char for char in text)
     return " ".join("".join(kept).split())
 
