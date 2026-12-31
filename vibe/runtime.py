@@ -2427,23 +2427,32 @@ class _RuntimePidRecord:
     start_token: str | None
 
     @classmethod
-    def read(cls, path: Path, *, timeout_seconds: float | None = 30.0) -> "_RuntimePidRecord | None":
+    def read(cls, path: Path, *, timeout_seconds: float | None = 30.0, require_readable: bool = False) -> "_RuntimePidRecord | None":
         # No record is a valid snapshot; avoid creating a directory just to
         # establish absence. Otherwise take the same gate as both writers.
-        if not path.exists():
+        if require_readable:
+            try:
+                path.stat()
+            except FileNotFoundError:
+                return None
+        elif not path.exists():
             return None
         with _pid_record_lock(path, timeout_seconds=timeout_seconds):
-            return cls._read_locked(path)
+            return cls._read_locked(path, require_readable=require_readable)
 
     @classmethod
-    def _read_locked(cls, path: Path) -> "_RuntimePidRecord | None":
+    def _read_locked(cls, path: Path, *, require_readable: bool = False) -> "_RuntimePidRecord | None":
         try:
             with open_snapshot(path) as stream:
                 pid = int(stream.read().decode("utf-8").strip())
                 stamp = _pid_stamp(os.fstat(stream.fileno()))
-        except (OSError, ValueError):
+            if pid <= 0:
+                raise ValueError('Invalid process number')
+        except FileNotFoundError:
             return None
-        if pid <= 0:
+        except (OSError, ValueError):
+            if require_readable:
+                raise
             return None
         try:
             identities = json.loads(read_snapshot(path.with_suffix(".pid.json"), encoding="utf-8"))
@@ -2476,7 +2485,7 @@ def recorded_ui_matches(pid: int, *, timeout_seconds: float = 0.5) -> bool:
     return recorded_pid_matches(paths.get_runtime_ui_pid_path(), pid, timeout_seconds=timeout_seconds)
 
 
-def recorded_pid_matches(path: Path, pid: int, *, timeout_seconds: float = 0.5) -> bool:
+def recorded_pid_matches(path: Path, pid: int, *, timeout_seconds: float = 0.5, require_readable: bool = False) -> bool:
     """Whether ``pid`` is the process recorded at ``path``, of the service or the UI, by its start token.
 
     The kernel-resolved peer PID must equal the recorded PID and the live process
@@ -2484,7 +2493,9 @@ def recorded_pid_matches(path: Path, pid: int, *, timeout_seconds: float = 0.5) 
     file rewritten without its identity, a malformed identity or an unreadable
     token never matches; neither argv nor ancestry is consulted. The record lock is
     bounded: a busy lock raises ``TimeoutError`` (temporarily unavailable), never a
-    match. This reads same-user files, so it protects against ordinary local
+    match. With require_readable, an error reading the record or a live start
+    token raises OSError; an old record without a token remains a non-match.
+    This reads same-user files, so it protects against ordinary local
     callers, not against a process that rewrites this user's runtime records.
     """
 
@@ -2493,14 +2504,19 @@ def recorded_pid_matches(path: Path, pid: int, *, timeout_seconds: float = 0.5) 
     from storage.lock import MigrationLockTimeout
 
     try:
-        record = _RuntimePidRecord.read(path, timeout_seconds=timeout_seconds)
+        record = _RuntimePidRecord.read(path, timeout_seconds=timeout_seconds, require_readable=require_readable)
     except MigrationLockTimeout:
         raise
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        if require_readable:
+            raise OSError('Cannot check process record') from exc
         return False
     if record is None or record.pid != pid or not isinstance(record.start_token, str):
         return False
-    return process_start_token(pid) == record.start_token
+    token = process_start_token(pid)
+    if token is None and require_readable:
+        raise OSError('Cannot check live process start')
+    return token == record.start_token
 
 
 def _verified_service_stop_lock(pid: int) -> bool:

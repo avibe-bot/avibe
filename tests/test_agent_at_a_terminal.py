@@ -139,6 +139,56 @@ def test_what_cannot_be_read_is_no_agent(monkeypatch):
     assert not local_caller.an_agent_runs_this()
 
 
+@pytest.mark.parametrize('path_for, token, login_agent, restricted', [
+    (paths.get_runtime_pid_path, 'same', True, True),
+    (paths.get_runtime_ui_pid_path, 'same', False, True),
+    (paths.get_runtime_pid_path, 'different', False, False),
+    (paths.get_runtime_ui_pid_path, 'different', False, False),
+    (paths.get_runtime_pid_path, 'numeric_only', False, False),
+    (paths.get_runtime_ui_pid_path, 'numeric_only', False, False),
+    (paths.get_runtime_pid_path, 'unknown', False, None),
+    (paths.get_runtime_ui_pid_path, 'unknown', False, None),
+])
+def test_terminal_commands_share_one_identity_and_keep_their_own_policy(
+        monkeypatch, path_for, token, login_agent, restricted):
+    """A reused number is not a service. Unreadable live starts are not missing records."""
+    path = path_for()
+    pid = 412
+    monkeypatch.setattr(runtime, 'process_start_token', lambda _pid: 'same')
+    if token == 'numeric_only':
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(pid))
+    else:
+        runtime._write_runtime_pid(path, pid)
+    monkeypatch.setattr(runtime, 'process_start_token', lambda _pid: None if token == 'unknown' else token)
+    monkeypatch.setattr(local_caller.os, 'getsid', lambda _: os.getpid(), raising=False)
+    parent = SimpleNamespace(pid=pid, environ=lambda: {}, name=lambda: 'sh')
+    monkeypatch.setattr(local_caller.psutil, 'Process', lambda *_: SimpleNamespace(pid=os.getpid(), parents=lambda: [parent]))
+    monkeypatch.setattr(local_caller, '_session', lambda _: None)
+    assert local_caller.an_agent_runs_this() is login_agent
+    if restricted is None:
+        with pytest.raises(local_caller.CallerGone):
+            local_caller.agent_at_terminal()
+    else:
+        assert local_caller.agent_at_terminal() is restricted
+
+
+def test_unreadable_parent_and_a_short_chain_are_different(monkeypatch):
+    def unreadable():
+        raise psutil.AccessDenied(33)
+
+    monkeypatch.setattr(local_caller.os, 'getsid', lambda _: os.getpid(), raising=False)
+    monkeypatch.setattr(local_caller, '_session', lambda _: None)
+    for parents in (lambda: [], unreadable):
+        monkeypatch.setattr(local_caller.psutil, 'Process', lambda *_: SimpleNamespace(pid=os.getpid(), parents=parents))
+        assert not local_caller.an_agent_runs_this()
+        if parents is unreadable:
+            with pytest.raises(local_caller.CallerGone):
+                local_caller.agent_at_terminal()
+        else:
+            assert not local_caller.agent_at_terminal()
+
+
 def test_a_record_that_is_being_written_is_no_agent(monkeypatch):
     from storage.lock import MigrationLockTimeout
 
@@ -149,3 +199,71 @@ def test_a_record_that_is_being_written_is_no_agent(monkeypatch):
     monkeypatch.setattr(runtime, "recorded_pid_matches", busy)
     monkeypatch.setattr(local_caller.psutil, "Process", lambda *_: SimpleNamespace(pid=5, parents=lambda: [SimpleNamespace(pid=os.getpid())]))
     assert not local_caller.an_agent_runs_this()
+
+
+@pytest.mark.parametrize('ours', [False, True])
+@pytest.mark.parametrize('source', ['command', 'shell', 'server', 'socket', 'leader'])
+def test_persistent_terminal_without_the_original_parent(monkeypatch, ours, source):
+    from core.terminal_service import _tmux_socket_name
+
+    if source not in ('command', 'shell') and os.name != 'posix':
+        pytest.skip('POSIX terminal server')
+    socket = _tmux_socket_name() if ours else 'default'
+    address = f'/tmp/a,b/tmux-7/{socket}'
+    value = f'{address},128,0'
+    monkeypatch.delenv('TMUX', raising=False)
+    if source == 'command':
+        monkeypatch.setenv('TMUX', value)
+
+    def hidden():
+        raise psutil.AccessDenied(128)
+
+    def connections(*, kind):
+        assert kind == 'unix'
+        return [SimpleNamespace(laddr=address, raddr='')]
+
+    server = SimpleNamespace(pid=128, name=lambda: 'tmux: server', environ=hidden,
+                             uids=lambda: SimpleNamespace(real=os.getuid()),
+                             cmdline=lambda: ['tmux', '-L', socket] if source == 'server' else ['tmux: server'],
+                             net_connections=connections if source in ('socket', 'leader') else lambda **_: [])
+    shell = SimpleNamespace(pid=129, name=lambda: 'sh', parents=lambda: [server],
+                            environ=lambda: {'TMUX': value} if source == 'shell' else {})
+    current = SimpleNamespace(pid=os.getpid(), parents=lambda: [] if source in ('command', 'leader') else [shell, server])
+    monkeypatch.setattr(local_caller, '_session', lambda _: None)
+    monkeypatch.setattr(local_caller.os, 'getsid', lambda _: shell.pid if source == 'leader' else os.getpid(), raising=False)
+    monkeypatch.setattr(local_caller.psutil, 'Process', lambda pid=None: shell if pid == shell.pid else current)
+    assert local_caller.an_agent_runs_this() is False
+    assert local_caller.agent_at_terminal() is ours
+
+
+@pytest.mark.parametrize('error', ['not-a-number', '0', 'denied', 'absent'])
+def test_terminal_distinguishes_a_missing_pid_from_an_unreadable_one(monkeypatch, error):
+    path = paths.get_runtime_pid_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if error == 'denied':
+        path.mkdir()  # An existing path which cannot be opened as a file, even as root.
+    elif error != 'absent':
+        path.write_text(error)
+    monkeypatch.delenv('TMUX', raising=False)
+    monkeypatch.setattr(local_caller, '_session', lambda _: None)
+    monkeypatch.setattr(local_caller.os, 'getsid', lambda _: os.getpid(), raising=False)
+    monkeypatch.setattr(local_caller.psutil, 'Process', lambda: SimpleNamespace(pid=os.getpid(), parents=lambda: []))
+    assert not local_caller.an_agent_runs_this()
+    if error == 'absent':
+        assert not local_caller.agent_at_terminal()
+    else:
+        with pytest.raises(local_caller.CallerGone):
+            local_caller.agent_at_terminal()
+
+
+@pytest.mark.parametrize('contents', ['not-a-number', '-1', 'denied'])
+def test_terminal_record_cannot_be_verified_if_reading_it_fails_under_lock(monkeypatch, contents):
+    path = paths.get_runtime_ui_pid_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if contents == 'denied':
+        path.mkdir()
+    else:
+        path.write_text(contents)
+    assert not runtime.recorded_pid_matches(path, 128)
+    with pytest.raises(OSError):
+        runtime.recorded_pid_matches(path, 128, require_readable=True)
