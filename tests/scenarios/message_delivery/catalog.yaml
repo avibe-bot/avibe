@@ -228,7 +228,7 @@ scenarios:
     layer: contract
     test: tests/test_backend_failure_retry.py::test_failure_retry_queue_drain_rechecks_the_boundary
   - id: MESSAGE-DELIVERY-029
-    name: A chat whose conversation is gone in Claude Code, Antigravity or OpenCode says why once, gives the message back and stays free
+    name: A chat whose conversation is gone in Claude Code, Antigravity or OpenCode goes on from Avibe's record, or where it cannot says why once, gives the message back and stays free
     status: covered
     kind: recovery
     layer: contract
@@ -237,6 +237,7 @@ scenarios:
       - tests/test_claude_session_recovery.py::test_missing_session_gives_the_input_back_and_never_replays_it
       - tests/test_unopened_chats.py::test_a_letter_that_meets_it_fails_once_for_its_sender
       - tests/test_antigravity_agent.py::test_a_refused_resume_says_whether_the_conversation_is_gone
+      - tests/test_go_on_from_record.py::test_the_message_goes_on_by_itself_and_the_chat_says_so_once
   - id: MESSAGE-DELIVERY-030
     name: Restart interruption retains its failed Turn binding through delivery and one Web continuation
     status: covered

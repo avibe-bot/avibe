@@ -90,6 +90,15 @@ async def test_session_new_and_streaming_session_updates(tmp_path: Path) -> None
 
         with pytest.raises(ValueError, match="turn already finished"):
             await client.session_prompt(sid, [{"type": "text", "text": "must-not-send"}], before_write=reject_before_write)
+        # A Stop while waiting for the transport lock must still prevent a
+        # continuation. A synchronous rejection cannot expose an unawaited fence.
+        async def reject_restart() -> None:
+            await asyncio.sleep(0)
+            assert client._write_lock.locked()
+            raise ValueError("lost ownership")
+
+        with pytest.raises(ValueError, match="lost ownership"):
+            await client.session_prompt(sid, [{"type": "text", "text": "must-not-send"}], before_write=reject_restart)
         assert client._pending == {} and received == []
         response = await client.session_prompt(sid, [{"type": "text", "text": "recall"}])
         assert response["stopReason"] == "end_turn"

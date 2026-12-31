@@ -5,7 +5,7 @@
 // (see RuntimeNotStartedAction.test.tsx).
 import type { ModelsApi } from './modelsApi';
 import { foldRegionRead, type RegionRead } from './regionRead';
-import type { AgentSupply, RuntimeDependency } from './types';
+import type { AgentSupply, RuntimeDependency, RuntimeDownloadFailureCause } from './types';
 
 const FRESH_RUNTIME: unique symbol = Symbol('model-hub-fresh-runtime');
 
@@ -42,16 +42,41 @@ export const runtimeIsRunning = (runtime: RuntimeDependency): boolean =>
 export const runtimeIsDownloading = (runtime: RuntimeDependency): boolean =>
   runtime.status.health === 'installing' || runtime.status.download_progress != null;
 
+const isDownloadFailureCause = (value: unknown): value is RuntimeDownloadFailureCause =>
+  value === 'offline' || value === 'disk_full' || value === 'other';
+
+const errorDownloadFailureCauseOf = (error: unknown): RuntimeDownloadFailureCause | null => {
+  if (!error || typeof error !== 'object') return null;
+  const cause = (error as { downloadFailureCause?: unknown; download_failure_cause?: unknown }).downloadFailureCause
+    ?? (error as { download_failure_cause?: unknown }).download_failure_cause;
+  return isDownloadFailureCause(cause) ? cause : null;
+};
+
+export const runtimeDownloadFailureCause = (
+  runtime: RuntimeDependency | null | undefined,
+  error?: unknown,
+): RuntimeDownloadFailureCause | null => {
+  if (runtime && (runtimeIsRunning(runtime) || runtimeIsDownloading(runtime) || runtime.status.verified)) {
+    return null;
+  }
+  const fromError = errorDownloadFailureCauseOf(error);
+  if (fromError !== null) return fromError;
+  if (isDownloadFailureCause(runtime?.status.download_failure_cause)) {
+    return runtime.status.download_failure_cause;
+  }
+  if (
+    runtime?.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
+    || errorReasonOf(error) === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
+  ) {
+    return 'offline';
+  }
+  return null;
+};
+
 export const runtimeDownloadStopped = (
   runtime: RuntimeDependency | null | undefined,
   error?: unknown,
-): boolean => {
-  if (runtime && (runtimeIsRunning(runtime) || runtimeIsDownloading(runtime) || runtime.status.verified)) {
-    return false;
-  }
-  return runtime?.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
-    || errorReasonOf(error) === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON;
-};
+): boolean => runtimeDownloadFailureCause(runtime, error) !== null;
 
 export const runtimeNeedsDownload = (runtime: RuntimeDependency | null | undefined): boolean =>
   runtime != null && !runtime.status.verified && (
@@ -59,7 +84,74 @@ export const runtimeNeedsDownload = (runtime: RuntimeDependency | null | undefin
     || runtime.status.health === 'installing'
     || runtime.status.download_progress != null
     || runtime.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
+    || isDownloadFailureCause(runtime.status.download_failure_cause)
   );
+
+const runtimeIsWithdrawn = (runtime: RuntimeDependency): boolean => {
+  const lifecycle = runtime.engine_lifecycle;
+  if (!lifecycle || typeof lifecycle !== 'object') return false;
+  return lifecycle.reason === 'engine_withdrawn'
+    || lifecycle.blocked === 'engine_withdrawn'
+    || lifecycle.journal_block_reason === 'engine_withdrawn';
+};
+
+/** True when the engine is not installed yet on a supported, enabled, non-withdrawn
+ *  host and is either being fetched, fresh not-yet-failed, or waiting to retry a
+ *  stopped download. Non-download failures (disk full, damaged archive, checksum or
+ *  verification error), withdrawn/unsupported/disabled hosts, and verified crashed
+ *  engines all return false and remain stops. */
+export const runtimePendingFirstInstall = (runtime: RuntimeDependency | null | undefined): boolean => {
+  if (!runtime || runtime.enabled === false || !runtimeCanAttemptInstall(runtime) || runtimeIsWithdrawn(runtime)) {
+    return false;
+  }
+  if (runtime.status.verified) return false;
+  if (runtime.status.health === 'installing' || runtime.status.download_progress != null) {
+    return true;
+  }
+  if (runtime.status.download_failure_cause === 'disk_full') return false;
+  if (runtime.status.error_reason) {
+    return runtime.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON;
+  }
+  if (runtime.status.health === 'not_installed') {
+    return runtime.status.error_key == null;
+  }
+  return false;
+};
+
+/** True when adding or editing an API key is admitted while the first engine is not
+ *  running yet. Includes a disk-full download failure so `+`, `Add more`, and the
+ *  primary Add button still open the dialog (and show the disk-full sentence on the
+ *  Subscription tab), while `runtimePendingFirstInstall` keeps Continue and entry
+ *  stopped until room is freed and the download resumes. */
+export const runtimeAdmitsApiKeyDuringFirstInstall = (runtime: RuntimeDependency | null | undefined): boolean => {
+  if (runtimePendingFirstInstall(runtime)) return true;
+  if (!runtime || runtime.enabled === false || !runtimeCanAttemptInstall(runtime) || runtimeIsWithdrawn(runtime)) {
+    return false;
+  }
+  return !runtime.status.verified && runtime.status.download_failure_cause === 'disk_full';
+};
+
+const BYTES_PER_MB = 1_000_000;
+
+export const formatDownloadProgressMb = (
+  progress: RuntimeDependency['status']['download_progress'] | undefined,
+): { downloaded: number; total: number } | null => {
+  if (!progress) return null;
+  const { downloaded_bytes: downloadedBytes, total_bytes: totalBytes } = progress;
+  if (
+    typeof totalBytes !== 'number'
+    || !Number.isFinite(totalBytes)
+    || totalBytes <= 0
+    || typeof downloadedBytes !== 'number'
+    || !Number.isFinite(downloadedBytes)
+    || downloadedBytes < 0
+  ) {
+    return null;
+  }
+  const total = Math.max(1, Math.round(totalBytes / BYTES_PER_MB));
+  const downloaded = Math.min(total, Math.max(0, Math.round(downloadedBytes / BYTES_PER_MB)));
+  return { downloaded, total };
+};
 
 export type InstallAndStartStep = 'install' | 'start' | 'complete';
 

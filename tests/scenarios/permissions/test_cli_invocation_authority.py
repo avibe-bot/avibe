@@ -488,9 +488,10 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     assert commands - set(cli._CLI_COMMAND_FLOORS) == set()
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.
-    # These are no commands of their own: `vibe send` asks the service for them (`--edit`, `--withdraw`, `--react`, `--done`).
-    asked_by_send = {("room", verb) for verb in ("rewrite", "withdraw", "react", "strike", "line")}
-    assert set(cli._CLI_COMMAND_FLOORS) - reachable == asked_by_send <= set(OPERATIONS.values())
+    # These are no commands of their own: `vibe send` asks the service for them (`--edit`, `--withdraw`, `--react`, `--done`),
+    # and `vibe who ADDRESS` (`--label`, `--unlabel`).
+    asked_by_option = {("room", verb) for verb in ("rewrite", "withdraw", "react", "strike", "line")} | {("who", "label")}
+    assert set(cli._CLI_COMMAND_FLOORS) - reachable == asked_by_option <= set(OPERATIONS.values())
     # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
     # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.
     assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("topic",), ("who",)}
@@ -751,8 +752,10 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("viewer", ["session", "list"], ("session", "list"), True),
         ("viewer", ["session", "reset", "--session-id", "ses_main", "--yes"], ("session", "reset"), False),
         ("member", ["who", "--bot", "main"], ("who",), True),
-        ("viewer", ["who"], ("who",), True),
-        ("viewer", ["who", "--session-id", "probe", "--json"], ("who",), True),
+        ("viewer", ["who"], ("who",), False),
+        ("viewer", ["who", "--all"], ("who",), False),
+        ("member", ["who"], ("who",), True),
+        ("viewer", ["who", "--session-id", "probe", "--json"], ("who",), False),
         ("owner", ["who"], ("who",), True),
         ("member", ["who", "set", "working"], ("who", "set"), True),
         ("member", ["who", "set", "--clear"], ("who", "set"), True),
@@ -1025,30 +1028,29 @@ def test_permissions_026_raw_mcp_admission_precedes_help_and_usage(invoke, capsy
     assert output.err == f"error: Instance role '{floor}' is required\n"
 
 
-def test_permissions_026_guided_remote_setup_refuses_before_a_pairing_key_is_solicited(
+def test_permissions_026_bare_remote_answers_a_member_but_binds_only_as_owner(
     monkeypatch, invoke, capsys
 ):
-    """PERMISSIONS-026: ``vibe remote`` reads status at the management floor but pairs only as Owner."""
-    from vibe import remote_access
+    """PERMISSIONS-026: ``vibe remote`` reads status at the management floor but binds only as Owner."""
+    from vibe import personal_claims, remote_access, remote_rebind
 
-    solicited: list[str] = []
-    paired: list[str] = []
-    monkeypatch.setattr(remote_access, "status", lambda: {"ok": True, "paired": False})
-    monkeypatch.setattr(remote_access, "pair", lambda *a, **k: paired.append("pair") or {"ok": True})
-    monkeypatch.setattr(cli, "_wait_for_pairing_key_ready", lambda: solicited.append("key") or False)
+    acted: list[str] = []
+    state = ["unpaired"]
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: (state[0], False, None))
+    monkeypatch.setattr(personal_claims, "run_link", lambda **k: acted.append("link") or {})
+    monkeypatch.setattr(remote_access, "pair", lambda *a, **k: acted.append("pair") or {"ok": True})
 
-    assert invoke(["remote"], caller=_caller_env("member")) == 1
-    payload = _refusal(capsys)
-    assert payload["code"] == "instance_access_forbidden"
-    assert payload["details"]["command"] == "vibe remote pair"
-    # Nothing was solicited and nothing was spent: the refusal is in front of both.
-    assert solicited == []
-    assert paired == []
+    for state[0] in ("unpaired", "binding_rejected", "pairing_recovery_required"):
+        assert invoke(["remote"], caller=_caller_env("member")) == 1
+        payload = _refusal(capsys)
+        assert payload["code"] == "instance_access_forbidden"
+        assert payload["details"]["command"] == "vibe remote login"
 
     # The status branch a Member is admitted for still answers.
+    state[0] = "bound"
     monkeypatch.setattr(remote_access, "status", lambda: {"ok": True, "paired": True, "device_name": "avibe"})
     assert invoke(["remote"], caller=_caller_env("member")) == 0
-    assert paired == []
+    assert acted == []
 
 
 @pytest.fixture

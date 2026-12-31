@@ -29,7 +29,7 @@ import json
 import logging
 import re
 import subprocess
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
@@ -48,6 +48,7 @@ from core.vibe_agents import (
     is_main_bot_agent,
     normalize_agent_name,
 )
+from core import contact_labels
 from core.bot_voices import BOT_VOICES, DEFAULT_BOT_VOICE, voice_in_force
 from core.inbox_events import publish_bots_changed, publish_definitions_updated, publish_mailboxes_updated
 from storage.agent_session_rows import (
@@ -268,6 +269,8 @@ class Bot:
     removal_counts: Optional[dict[str, int]] = None
     #: The voice it speaks with (``core/bot_voices.py``): the one chosen, else the default.
     voice: str = DEFAULT_BOT_VOICE
+    #: The user's own labels on it (``core/contact_labels.py``): the word and when it was made. Read with the display order.
+    labels: Mapping[str, str] = field(default_factory=dict)
     #: Non-None when this partner kept an existing ordinary chat's Session id (``from-chat``).
     kept_session_id: Optional[str] = None
     #: Origin metadata when promoted from an ordinary chat; None for ordinary Bots.
@@ -339,6 +342,8 @@ class Bot:
             "created_at": canonical_message_timestamp(self.agent.created_at),
             "last_user_message_at": self.last_user_message_at,
         }
+        if self.labels:
+            payload["labels"] = dict(self.labels)
         if self.from_chat is not None:
             payload["from_chat"] = {
                 "title": str(self.from_chat.get("title") or "").strip() or None,
@@ -540,6 +545,8 @@ def list_bots_by_recent_use(conn: Connection, *, visible_only: bool = False) -> 
         replace(bot, last_user_message_at=latest[bot.session_id][0]) if bot.session_id in latest else bot
         for bot in bots
     ]
+    labels = contact_labels.here(conn)
+    bots = [replace(bot, labels=labels[bot.handle]) if labels.get(bot.handle) else bot for bot in bots]
     main = [bot for bot in bots if bot.builtin]
     messaged = sorted(
         (bot for bot in bots if not bot.builtin and bot.session_id in latest),
@@ -893,17 +900,17 @@ class BotService:
         agent_name: str,
         *,
         display_name: Any,
-        avatar: Any = None,
+        avatar: Any = ...,
         authorization_context: Any = None,
     ) -> Bot:
         """Make an existing enabled Vibey Agent a Bot (D4 ``set``).
 
         Its handle is its Agent name, or the handle it had if it was a Bot before, which reconnects its Session and
-        directory (D1).
+        directory (D1). So does its avatar, unless one is given; None gives it the default.
         """
         context = require_instance_role(authorization_context, "member")
         name = _clean_display_name(display_name, required=True)
-        avatar_record = clean_emoji_avatar(avatar)
+        avatar_record = None if avatar is ... else clean_emoji_avatar(avatar)
         try:
             normalized = normalize_agent_name(agent_name)
         except ValueError as exc:
@@ -941,7 +948,7 @@ class BotService:
             record = {
                 "handle": handle,
                 "display_name": name,
-                "avatar": avatar_record if avatar is not None else previous.get("avatar"),
+                "avatar": previous.get("avatar") if avatar is ... else avatar_record,
             }
             # Setting a removed Bot again reconnects its conversation as the user left it.
             if isinstance(previous.get("hide_details"), bool):
@@ -975,6 +982,7 @@ class BotService:
         avatar: Any = ...,
         hide_details: Any = ...,
         voice: Any = ...,
+        labels: Any = ...,
         caller_session_id: str | None = None,
         authorization_context: Any = None,
     ) -> Bot:
@@ -1007,6 +1015,11 @@ class BotService:
                     record["voice"] = voice
                 else:
                     raise BotError("bot_voice_invalid", f"No such voice; choose one of {', '.join(BOT_VOICES)}")
+            if labels is not ...:
+                try:
+                    contact_labels.edit_here(conn, bot.handle, labels)
+                except ValueError as exc:
+                    raise BotError("bot_labels_invalid", str(exc)) from None
             self._write_record(conn, bot.agent, record)
             if display_name is not ...:
                 self._sync_session_title(conn, bot.session_id, record["display_name"])
@@ -1361,6 +1374,9 @@ class BotService:
                         )
                     else:
                         md_store.retire_queued_with_run(conn, bot.session_id, str(pending_did))
+                from storage import matters
+
+                matters.session_ended(conn, bot.session_id, how="left")
                 conn.exec_driver_sql(
                     """UPDATE run_definitions
                        SET metadata_json = json_set(
@@ -1374,7 +1390,7 @@ class BotService:
                     (bot.session_id,),
                 )
                 # What has ended and still waits to be told carries the words of a private command: only that it ended is told here.
-                from storage import background as bg_store
+                from storage import background as bg_store, background_turn_runs as bg_runs
                 from storage.job_watch_privacy import only_that_it_ended
                 from storage.models import agent_runs, run_definitions
 
@@ -1386,15 +1402,21 @@ class BotService:
                         run_definitions.c.session_id == bot.session_id,
                         func.json_valid(run_definitions.c.metadata_json) == 1,
                         func.json_type(run_definitions.c.metadata_json, "$.watch_target.partner_private") == "true",
-                        agent_runs.c.status == "queued",
+                        agent_runs.c.run_type != "watch_runtime",  # The command itself, which goes on.
+                        # Behind a long Turn it is claimed, and its words stand in the queue.
+                        agent_runs.c.status.in_(("pending", "queued", "running", "processing")),
                     )
                 ).mappings().all()
                 for run in private_job_runs:
                     told = only_that_it_ended(dict(run), run["definition_id"])
                     if run["delivery_id"]:
                         if not md_store.retire_queued_with_run(conn, bot.session_id, str(run["delivery_id"])):
+                            continue  # The partner has it already.
+                    elif run["status"] in ("running", "processing"):  # On its way into the queue, which asks whether it was cancelled.
+                        if not bg_runs.cancel_bound_run(conn, run["id"], bot.session_id, None):
                             continue
-                        told.update(id=uuid4().hex[:12], delivery_id=None)
+                    if run["delivery_id"] or run["status"] in ("running", "processing"):
+                        told.update(id=uuid4().hex[:12], delivery_id=None, status="queued", started_at=None)
                     bg_store.enqueue_run_in_connection(conn, told)
                 conn.execute(
                     update(agents)

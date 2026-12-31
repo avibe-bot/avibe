@@ -574,6 +574,21 @@ def test_bound_project_base_outside_ascent_limit_is_ignored(tmp_path: Path, monk
     ] == ["local"]
 
 
+def test_the_built_in_skills_stand_on_the_first_page_however_many_somebody_has(tmp_path: Path) -> None:
+    def skill(root: str, name: str, priority: tuple):
+        found = parse_skill_file(_write_skill(tmp_path / root, name, name, f"About {name}"), priority=priority)
+        assert found is not None
+        return found
+
+    theirs = [skill("theirs", f"a-skill-{index:02d}", (1, 0, 1)) for index in range(CATALOG_PAGE_SIZE + 1)]
+    ours = [skill("ours", name, (0, 0, 0)) for name in ("use-show-pages", "delegate-work")]
+
+    names = [each.name for each in catalog_page([*theirs, *ours], 1)[0]]
+    assert names[:3] == ["delegate-work", "use-show-pages", "a-skill-00"] and len(names) == CATALOG_PAGE_SIZE
+    assert "- use-show-pages: " in render_skill_catalog_prompt([*theirs, *ours])
+    assert [each.name for each in catalog_page([*theirs, *ours], 2)[0]] == ["a-skill-23", "a-skill-24", "a-skill-25"]
+
+
 def test_catalog_paginates_stably_without_exposing_directories(tmp_path: Path) -> None:
     skills = []
     for index in reversed(range(CATALOG_PAGE_SIZE + 1)):

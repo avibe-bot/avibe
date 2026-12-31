@@ -17,7 +17,7 @@ from tests.test_reactions import clock, teller  # noqa: F401
 from tests.test_rooms import PERSON, here, page  # noqa: F401
 from tests.test_todos_partner import _one, change, turn  # noqa: F401
 from tests.test_topic_commands import vibe  # noqa: F401
-from tests.two_rooms import hear, open_topic
+from tests.two_rooms import hear, open_topic, step
 
 pytestmark = pytest.mark.asyncio
 
@@ -508,6 +508,7 @@ async def test_the_news_of_the_slip_stands_above_his_next_input_and_counts_once_
         with run_update_event_transaction(engine) as conn:
             assert accept(conn, tid)
         if slip:
+            await step(engine, tid, f'word_{n}', address=here, words=f'Answer {n}')  # He who is owed one is asked about first, and that line comes alone.
             closing_slip.end_of_turn(engine, PERSON, tid, 'As ever.')
         assert end(engine, tid)
         return any(closing_slip.NEWS in line for line in read)

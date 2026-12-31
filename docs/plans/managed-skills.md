@@ -175,7 +175,8 @@ Here `OpenCode` maps to `.opencode/skills` for project discovery and
 `.avibe` family slot is reserved in v1, and Codex `.system` defaults are last.
 A final stable path
 order breaks any remaining tie. Winners are sorted by name before Catalog
-pagination.
+pagination, the built-in ones before all others: by the alphabet `use-*` left the
+first page, and with it the prompt, once somebody had more than 25 Skills.
 
 The agent sees only each winning `name` and `description`. It never sees source
 namespaces, scopes, duplicate candidates, priority details, or compatibility
@@ -233,8 +234,8 @@ vibe skill list
 vibe skill list --page <N>
 ```
 
-The default is page 1. Each page contains at most 25 entries in stable name
-order and prints only Catalog rows:
+The default is page 1. Each page contains at most 25 entries, the built-in ones
+first, each in stable name order, and prints only Catalog rows:
 
 ```text
 - data-analysis: Analyze datasets, generate charts, and create reports.

@@ -265,8 +265,9 @@ def _bounded_prepare(previous, missing_main, deadline):
             code = ('import sys;sys.path.insert(0,sys.argv.pop(1));'
                     'from vibe.device_cutover_handoff import _worker;_worker()')
             from storage.migrations import alembic_dir
-            process = subprocess.Popen([sys.executable, '-IB', '-c', code, root, str(deadline), str(int(missing_main)),
-                                        str(alembic_dir())],
+            argv = [sys.executable, '-IB', '-c', code, root, str(deadline), str(int(missing_main)), str(alembic_dir())]
+            # _parent must see the lock holder, not a Windows venv redirector.
+            process = subprocess.Popen(argv, **runtime._owned_python_options(argv, None),
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                        text=True, encoding='ascii', errors='replace')
             child.append(process)

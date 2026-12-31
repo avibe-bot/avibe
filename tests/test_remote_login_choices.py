@@ -69,14 +69,6 @@ def test_the_ordinary_key_binds_and_is_never_sent_with_a_request_id(claim_peer, 
     assert personal_claims.binding_from(claim_peer.id) is True and not remote_access.pending_pairing_record_exists()
 
 
-def test_asleep_a_link_is_asked_for_as_ever(claim_peer, sent, monkeypatch):
-    """`vibe remote rebind` asks for one too, and an avibe.bot that does not know the new word would refuse it."""
-    monkeypatch.delenv("AVIBE_REMOTE_LOGIN")
-
-    assert personal_claims.run_link(show_link=lambda _: None, confirm=lambda *_a, **_k: True)["state"] == "bound"
-    assert claim_peer.calls[0][1]["mode"] == "link"
-
-
 def test_the_question_says_where_it_belongs_and_who_else_can_open_it(claim_peer, terminal, sent, capsys):
     _chosen(claim_peer, shared=True)
     terminal.answers = ["n"]
@@ -85,7 +77,7 @@ def test_the_question_says_where_it_belongs_and_who_else_can_open_it(claim_peer,
 
     said = capsys.readouterr().out
     assert "Organization: Example Studio" in said and "can delete\nit. They can open it only if you give access to them or to a group" in said
-    assert "Other people already have access" in said and not sent.bodies and not _bound()
+    assert "Other people can already open this Avibe" in said and not sent.bodies and not _bound()
 
 
 def test_an_agent_reads_the_organisation_in_the_result(claim_peer, halves, sent, capsys):
@@ -174,8 +166,10 @@ def test_a_bound_computer_is_not_replaced_after_a_lost_key(claim_peer, terminal,
     sent.lost = 1
     assert not remote_access.pair("vrp_second", "https://avibe.bot")["ok"]
 
-    assert remote_login.state() == "pairing_recovery_required" and not personal_claims.login_may_replace()
-    assert cli.cmd_remote_login(SimpleNamespace()) == 1 and _bound() == "inst_A" and not claim_peer.calls
+    # Not taken for an unbound one: only its owner at a terminal goes on (test_remote_login_bound).
+    assert remote_login.state() == "held_unanswered" and not personal_claims.login_may_replace()
+    # avibe.bot does not say here which Avibe it gives: nothing is accepted.
+    assert cli.cmd_remote_login(SimpleNamespace()) == 1 and _bound() == "inst_A" and claim_peer.decisions == ["decline"]
 
 
 def test_the_record_of_an_ordinary_key_holds_no_request(claim_peer, sent):

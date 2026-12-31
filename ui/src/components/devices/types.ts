@@ -365,10 +365,12 @@ export type RebindRefusal =
 /** What this page can say about binding again. */
 export type RebindState =
   /** Not this computer (or not its owner at it): said, never offered. */
-  | { state: 'remote' }
+  | { state: 'remote'; organization?: boolean }
   | { state: 'unpaired' }
   /** Bound: the quiet row. `rejected`: avibe.bot has refused this binding at least twice. */
-  | { state: 'ready'; rejected?: boolean; tunnelRunning?: boolean; replayRefused?: boolean; refusal?: RebindRefusal; busy?: boolean }
+  | { state: 'ready'; rejected?: boolean; tunnelRunning?: boolean; replayRefused?: boolean; refusal?: RebindRefusal; busy?: boolean;
+    /** avibe.bot binds an organization's Avibe again only through the terminal's sign-in, never from this page. */
+    organization?: boolean }
   /** An earlier attempt may have completed at avibe.bot: it continues, no second one starts. */
   | { state: 'recovering' }
   /** A change of binding or domain is running. */
@@ -453,3 +455,9 @@ export type ThisDeviceMeasure = {
 };
 
 export type { DeviceDirectPath, DeviceUsing };
+
+/** What came of turning remote access on, when it was more than a new address of one's own. `replaces`: the computer the
+ *  address was on; `shared`: others could open it already; `organization`: it belongs there. */
+export type ClaimDone = { host: string; email: string; organization?: string; shared?: boolean; replaces?: string;
+  /** That computer calls itself what this one does: it may be this one. */
+  replacesPerhaps?: boolean };

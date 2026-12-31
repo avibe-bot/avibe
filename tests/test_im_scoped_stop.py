@@ -38,6 +38,7 @@ def _inbox(platform, monkeypatch):
                 socket = SimpleNamespace(send_socket_mode_response=AsyncMock())
                 await bot._handle_socket_mode_request(socket, req)
                 socket.send_socket_mode_response.assert_awaited_once()
+                await asyncio.sleep(0)  # Slack's envelopes each have a task, begun in their order; here the next is sent at once.
             else:
                 kind = "app_mention" if text.startswith("<@") else "message"
                 event = dict(type=kind, user=str(user), channel=chat, thread_ts=thread, ts=mid, text=text)
@@ -175,10 +176,37 @@ async def test_slack_stop_is_registered_during_identity_lookup_and_wait_is_bound
         await stop
 
 
+def _callbacks(owner, monkeypatch, handle, **commands):
+    """What the controller really gives an adapter, with ``handle`` in place of a Turn and of the command's own work."""
+    async def nothing(*args):
+        pass
+
+    async def turn(controller, ctx, text):
+        await handle(ctx, text)
+
+    async def stop(ctx, args=""):
+        await handle(ctx, "stop")
+
+    class Handler:
+        def __init__(self, **own):
+            vars(self).update(own)
+
+        def __getattr__(self, name):
+            return nothing
+
+    given = {}
+    monkeypatch.setattr("core.services.dispatch.dispatch_turn", turn)
+    owner.command_handler = Handler(**{"handle_im_stop": stop, **commands})
+    owner.settings_handler = owner.message_handler = owner.session_handler = Handler()
+    owner.im_client = SimpleNamespace(register_callbacks=lambda **more: given.update(more))
+    owner._setup_callbacks()
+    return {name: given[name] for name in ("on_message", "on_command")}
+
+
 @pytest.fixture
-def controller():
-    """What really stands between an adapter and the message handler, on a loop of its own. A message with "stop" in it is at
-    work until ``release``; ``seen`` is what the handler was done with, by the last word."""
+def controller(monkeypatch):
+    """What really stands between an adapter and the handlers, on a loop of its own. A message with "stop" in it and the command
+    are at work until ``release``; ``seen`` is what the handler was done with, by the last word."""
     owner, loop = Controller.__new__(Controller), asyncio.new_event_loop()
     owner._loop, owner._delivery_recovery_complete = loop, asyncio.Event()
     owner._delivery_recovery_complete.set()
@@ -195,7 +223,10 @@ def controller():
     async def over():
         await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
 
-    held.on_message = owner._dispatch_im_message_to_controller_loop(handle, wait_for_owner_recovery=True)
+    async def new(ctx, args=""):
+        await handle(ctx, "new")
+
+    held.callbacks = _callbacks(owner, monkeypatch, handle, handle_new=new)
     yield held
     held.release.set()
     asyncio.run_coroutine_threadsafe(over(), loop).result(10)
@@ -215,12 +246,14 @@ async def _until(test):
     ("slack", "stop", {}), ("slack", "<@UBOT> stop", {}), ("discord", "stop", {}), ("discord", "<@7> stop", {}), ("lark", "stop", {}),
     ("slack", "stop", dict(thread=None, chat="D1")), ("slack", "<@UBOT> stop", dict(thread=None)), ("slack", "stop", dict(thread=None)),
     ("lark", "stop", dict(thread=None, chat="p2p")), ("lark", "@_user_1 stop", dict(thread=None)), ("lark", "stop", dict(thread=None)),
+    ("slack", "/stop", {}), ("slack", "<@UBOT> /stop", {}), ("slack", "/stop", dict(thread=None)),  # The last is Slack's own command.
+    ("discord", "/stop", {}), ("lark", "/stop", {}), ("lark", "@_user_1 /stop", dict(thread=None)),
 ])
 async def test_the_next_message_waits_until_the_controller_has_stopped(platform, stop, same, controller, monkeypatch):
     """The adapter is rid of both at once. Somebody else, another thread, and a sentence with the word in it wait for nothing.
     At the top of a channel or in a direct chat each message has its own id for a thread: a partner hears them all as one."""
     bot, send = _inbox(platform, monkeypatch)
-    bot.register_callbacks(on_message=controller.on_message)
+    bot.register_callbacks(**controller.callbacks)
     for words, more in ((stop, same), ("next", same), ("after", same), ("elsewhere", dict(thread=11)), ("somebody", dict(user=2)), ("please stop here", dict(user=3))):
         await asyncio.wait_for(send(words, **more), 5)
     await _until(lambda: len(controller.entered) == 4)
@@ -231,10 +264,24 @@ async def test_the_next_message_waits_until_the_controller_has_stopped(platform,
     assert controller.entered[4:] == ["next", "after"] and controller.seen.index("stop") < controller.seen.index("next")
 
 
-async def test_telegram_keeps_the_order_in_its_adapter(controller, monkeypatch):
+@pytest.mark.parametrize("platform,same", [("slack", {}), ("slack", dict(thread=None)), ("discord", {}), ("lark", {})])
+async def test_a_new_chat_passes_a_stop_in_the_controller_and_the_message_behind_both_waits(platform, same, controller, monkeypatch):
+    bot, send = _inbox(platform, monkeypatch)
+    bot.register_callbacks(**controller.callbacks)
+    for words in ("/stop", "/new", "next"):
+        await asyncio.wait_for(send(words, **same), 5)
+    await _until(lambda: controller.seen == ["new"])
+    await asyncio.sleep(0.2)
+    assert sorted(controller.entered) == ["new", "stop"]  # Which of the two is first there, nobody promises.
+    controller.release.set()
+    await _until(lambda: controller.seen == ["new", "stop", "next"])
+
+
+@pytest.mark.parametrize("control", ["stop", "/stop"])
+async def test_telegram_keeps_the_order_in_its_adapter(control, controller, monkeypatch):
     bot, send = _inbox("telegram", monkeypatch)
-    bot.register_callbacks(on_message=controller.on_message)
-    for words in ("stop", "next"):
+    bot.register_callbacks(**controller.callbacks)
+    for words in (control, "next"):
         await send(words)
     await _until(lambda: controller.entered)
     await asyncio.sleep(0.2)
@@ -244,13 +291,15 @@ async def test_telegram_keeps_the_order_in_its_adapter(controller, monkeypatch):
     await bot._drain_background_tasks()
 
 
-@pytest.mark.parametrize("platform", ["slack", "discord", "lark"])
-async def test_a_stop_that_hangs_in_the_controller_holds_the_next_message_not_for_long(platform, controller, monkeypatch):
+@pytest.mark.parametrize("platform,first,second", [
+    ("slack", "stop", "stop"), ("discord", "stop", "/stop"), ("lark", "/stop", "stop"), ("slack", "/stop", "/stop"),
+])
+async def test_a_stop_that_hangs_in_the_controller_holds_the_next_message_not_for_long(platform, first, second, controller, monkeypatch):
     """A second Stop does not wait for the first, and the message behind both goes on after the time there is."""
     bot, send = _inbox(platform, monkeypatch)
     monkeypatch.setattr(SessionTurnManager, "END_ANSWER_SECONDS", 0.3)
-    bot.register_callbacks(on_message=controller.on_message)
-    for words in ("stop", "stop", "next"):
+    bot.register_callbacks(**controller.callbacks)
+    for words in (first, second, "next"):
         await send(words)
     await _until(lambda: controller.entered == ["stop", "stop", "next"])
     assert controller.seen in ([], ["next"])
@@ -336,13 +385,38 @@ async def test_a_stop_that_fails_in_the_controller_lets_the_next_message_go():
     await _until(lambda: seen == ["stop", "next"])
 
 
+@pytest.mark.parametrize("notice", [None, TimeoutError("it may have arrived")])
+@pytest.mark.parametrize("platform", ["telegram", "slack", "discord", "lark"])
+async def test_a_stop_command_that_fails_is_told_once_and_lets_the_next_message_go(platform, notice, monkeypatch):
+    owner, seen, told = Controller.__new__(Controller), [], AsyncMock(side_effect=notice)
+    owner._loop = None
+
+    async def handle(ctx, text):
+        seen.append(text)
+        if text == "stop":
+            await asyncio.sleep(0)
+            raise RuntimeError("failed to stop")
+
+    bot, send = _inbox(platform, monkeypatch)
+    bot.register_callbacks(**_callbacks(owner, monkeypatch, handle, _say_stop_failed=told))
+    for words in ("/stop", "next"):
+        await send(words)
+    await _until(lambda: seen == ["stop", "next"])
+    told.assert_awaited_once()
+    bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("control,thread", [("stop", 10), ("/stop", 10), ("/stop", None)])
 @pytest.mark.parametrize("platform", ["slack", "discord", "lark"])
-def test_a_stop_and_the_message_behind_it_outlive_the_connection(platform, controller, monkeypatch):
+def test_a_stop_and_the_message_behind_it_outlive_the_connection(platform, control, thread, controller, monkeypatch):
     """The app has its receipts and sends neither again: the end of the connection's loop takes nothing along."""
     async def connection():
         bot, send = _inbox(platform, monkeypatch)
-        bot.register_callbacks(on_message=controller.on_message)
-        tasks = [asyncio.create_task(send(words)) for words in ("stop", "next")]
+        bot.register_callbacks(**controller.callbacks)
+        tasks = []
+        for words in (control, "next"):
+            tasks.append(asyncio.create_task(send(words, thread=thread)))
+            await asyncio.sleep(0.01)
         await _until(lambda: controller.entered)
         await asyncio.wait(tasks, timeout=0.5)
 
@@ -351,7 +425,8 @@ def test_a_stop_and_the_message_behind_it_outlive_the_connection(platform, contr
     asyncio.run(_until(lambda: controller.seen == ["stop", "next"]))
 
 
-async def test_slack_closes_at_once_and_keeps_the_order(controller, monkeypatch):
+@pytest.mark.parametrize("control", ["stop", "/stop"])
+async def test_slack_closes_at_once_and_keeps_the_order(control, controller, monkeypatch):
     """A hot removal gives it five seconds, and a Stop may take longer. What Slack itself still has to look up is waited for."""
     bot, _ = _inbox("slack", monkeypatch)
     known = asyncio.Event()
@@ -360,8 +435,8 @@ async def test_slack_closes_at_once_and_keeps_the_order(controller, monkeypatch)
         return await known.wait()
 
     bot._sender_team_matches = verify_team
-    bot.register_callbacks(on_message=controller.on_message)
-    for ts, words in (("11", "stop"), ("12", "next")):
+    bot.register_callbacks(**controller.callbacks)
+    for ts, words in (("11", control), ("12", "next")):
         event = dict(type="message", user="1", channel="C1", thread_ts="10", ts=ts, text=words)
         bot._create_event_task(bot._handle_event(dict(event=event, team_id="T1")))
     closing = asyncio.create_task(bot._drain_event_tasks())

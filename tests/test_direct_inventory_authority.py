@@ -204,6 +204,56 @@ def test_scope_rejects_oversize_codex_config(codex, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_stuck_profile_recheck_releases_the_lease_and_never_publishes_late(codex, tmp_path, monkeypatch):
+    import asyncio
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    from core import native_inventory_refresh as refresh
+    from core.backend_restart import NativeCredentialLease
+    from core.folder_health import folder_silence
+    from core.handlers import direct_inventory_identity as identity
+    from vibe import api
+
+    codex.agents.codex.cli_path = sys.executable
+    codex.save()
+    key = inventory_identity("codex", codex)
+    release = threading.Event()
+    read = identity.read_native_file
+
+    def stalled(path, limit):
+        if path == tmp_path / "auth.json":
+            release.wait(10)
+        return read(path, limit)
+
+    async def reply(*args):
+        monkeypatch.setattr(identity, "read_native_file", stalled)
+        return [PickerModel("late")]
+
+    monkeypatch.setattr(refresh, "discover", reply)
+    worker = refresh.NativeInventoryRefresh(SimpleNamespace(agent_service=SimpleNamespace(is_backend_ready=lambda _: True)))
+    task = asyncio.create_task(worker._refresh(codex, "codex", None))
+    try:
+        await asyncio.wait_for(asyncio.shield(task), 5)
+        assert folder_silence(tmp_path).reason == "hang"
+        with NativeCredentialLease(("codex",)):
+            menu = await asyncio.wait_for(asyncio.to_thread(api.codex_models, schedule_refresh=False), 2)
+            assert "fixture-private" not in menu["models"]
+    finally:
+        release.set()
+        await task
+
+    async def recovered():
+        while folder_silence(tmp_path):
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(recovered(), 2)
+    assert await asyncio.to_thread(inventory_identity, "codex", codex) == key
+    assert [m.id for m in read_menu("codex", key).models] == ["fixture-private"]
+
+
+@pytest.mark.asyncio
 async def test_cold_opencode_is_not_a_failed_attempt(codex, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -214,7 +264,7 @@ async def test_cold_opencode_is_not_a_failed_attempt(codex, monkeypatch):
     codex.model_hub.agents["opencode"].mode = "direct"
     codex.save()
     scope = NativeScope("fixture-scope", "fixture-revision", "opencode")
-    monkeypatch.setattr(refresh, "_source", lambda *_: refresh._Source(scope, "fixture", (1,), "."))
+    monkeypatch.setattr(refresh, "_source", AsyncMock(return_value=refresh._Source(scope, "fixture", (1,), ".")))
     probe = AsyncMock(side_effect=[InventoryNotReady("cold directory"), [PickerModel("fixture/one")]])
     monkeypatch.setattr(refresh, "discover", probe)
     worker = refresh.NativeInventoryRefresh(

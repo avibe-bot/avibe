@@ -276,6 +276,7 @@ async def test_retained_window_and_query_plans_bound_canonical_reads(engine, ses
     assert any("SEARCH agent_events" in plan and "context_seq" in plan for plan in plans), plans
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("proof", [1, 2, 3])
 @pytest.mark.parametrize("platform,background,enabled", [("avibe", False, True), ("avibe", True, True), ("avibe", False, False), ("telegram", False, True)])
 @pytest.mark.usefixtures('historical_parent_graph')
@@ -320,6 +321,7 @@ async def test_real_adapter_links_compatibility_writes_and_publishes_canonical_s
         assert not live
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_queued_tool_events_keep_their_response_when_the_producer_reuses_ids(engine, session, tmp_path, published, monkeypatch):
@@ -456,6 +458,7 @@ async def test_hosted_images_use_the_exact_canonical_registration_without_a_trac
         event.remove(engine, "before_cursor_execute", capture)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_open_turn_pending_call_falls_back_started_at_in_tool_calls_and_activity_with_zero_writes(
     engine, session, tmp_path
 ):

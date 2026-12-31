@@ -3251,7 +3251,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     fireEvent.change(screen.getByPlaceholderText('agents.create.systemPromptPlaceholder'), {
       target: { value: 'x-canceled modal text' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    fireEvent.click(screen.getByRole('button', { name: 'common.close' }));
     expect(updateVibeAgent).not.toHaveBeenCalled();
 
     act(() => handlers?.onConnected?.());

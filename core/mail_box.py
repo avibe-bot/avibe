@@ -5,7 +5,7 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_comes_down, mail_enclosed, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
+from core import contact_labels, mail, mail_comes_down, mail_enclosed, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
 from core.mail_friends import contacts
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
@@ -286,26 +286,28 @@ def _contacts(conn, config, bot, words=()) -> dict:
     origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
     scope = dict(backend_origin=origin, local_instance_id=local)
 
-    def item(address, state, called, note, goes=False, display=None):
-        said = dict(called=called, note=note, display=display, goes=goes)
+    labels = contact_labels.of(conn, scope)
+
+    def item(address, state, called, note, goes=False, display=None, labels=None):
+        said = dict(called=called, note=note, labels=contact_labels.ordered(labels or {}), display=display, goes=goes)
         return dict(address=address, state=state, **{key: value for key, value in said.items() if value})
 
     writes = conn.scalar(select(names.c.name).where(names.c.bot == bot, names.c.closed_at.is_(None), names.c.writes_from).limit(1)) is not None
     # `goes`: blocked, and a letter of ours goes there all the same; not where its key has changed too.
-    items = [item(f"{one.name}@{one.row.label}", "blocked" if one.row.blocked_at else one.row.state, one.nickname, one.remark, bool(one.row.blocked_at) and one.row.state == "friend")
-             for one in contacts(conn, scope).values() if one.name]
+    items = [item(f"{one.name}@{one.row.label}", "blocked" if one.row.blocked_at else one.row.state, one.nickname, one.remark, bool(one.row.blocked_at) and one.row.state == "friend", labels=labels.get(who))
+             for who, one in contacts(conn, scope).items() if one.name]
     items += [item(json.loads(row.payload_json)["address"], "waiting_for_user", None, None)
               for row in conn.execute(select(work.c.payload_json).filter_by(**scope, kind="proposal").where(work.c.due_at > mail._now().isoformat()))]
-    items += [item(f"{each['name']}@{entry['avibe']}", "own", each["called"], each["remark"], display=each["display"])
+    items += [item(f"{each['name']}@{entry['avibe']}", "own", each["called"], each["remark"], display=each["display"], labels=each.get("labels"))
               for entry in mail_own.listed(conn, scope, {})[0] if entry["state"] == "friend" for each in entry["names"]]
     people = []
     if mail_names.outside_released(conn):
         shut = set(conn.scalars(select(work.c.slot).filter_by(**scope, kind="blocked")))
         for row in conn.execute(select(work.c.slot, work.c.payload_json).filter_by(**scope, kind=mail_people.KIND).order_by(work.c.created_at.desc(), work.c.id)):
             data = json.loads(row.payload_json)
-            people.append(item(data["address"], "blocked" if mail_outside.person(row.slot) in shut else "friend", data.get("nickname"), data.get("remark"), display=data.get("name")))
+            people.append(item(data["address"], "blocked" if mail_outside.person(row.slot) in shut else "friend", data.get("nickname"), data.get("remark"), display=data.get("name"), labels=labels.get(row.slot)))
     if words:
-        there = lambda one: any(word in " ".join(one.get(key, "") for key in ("address", "called", "note", "display")).casefold() for word in words)  # noqa: E731
+        there = lambda one: any(word in " ".join([*(one.get(key, "") for key in ("address", "called", "note", "display")), *one.get("labels", ())]).casefold() for word in words)  # noqa: E731
         items, people = list(filter(there, items)), list(filter(there, people))
     shown = dict(can_write=writes, items=sorted(items, key=lambda each: each["address"]))
     if words:
@@ -321,7 +323,7 @@ def _contacts(conn, config, bot, words=()) -> dict:
 
 
 def found(conn, bot, words) -> dict | None:
-    """His contacts that have one of the words in their address, his name for them, his note or their own name: for `vibe who --q`."""
+    """His contacts that have one of the words in their address, his name for them, his note, his labels or their own name: for `vibe who --q`."""
     group: dict = {}
     describe(conn, {}, bot, group=group, words=words)
     friends = group.get("friends")
@@ -439,7 +441,9 @@ def _state(row, now):
         return "not_certain", "expired"
     if row.state in ("waiting", "asks") and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
         return "waiting_for_your_user", row.reason
-    if row.state in ("waiting", "files", "accepted"):
+    if row.state == "accepted":
+        return "on_its_way", None  # It lies at avibe.bot, and the other Avibe has not said that it is there.
+    if row.state in ("waiting", "files"):
         return "waiting", None
     if row.state == "failed" and row.reason == "taken_back":
         return "withdrawn", None
@@ -524,7 +528,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         else:
             notice = row.id in unseen
             state, reason = _state(row, now)
-            if not history and not notice and state != "waiting" and reason != "unconfirmed":
+            if not history and not notice and state not in ("waiting", "on_its_way") and reason != "unconfirmed":
                 end = datetime.fromisoformat(row.ended_at or row.accepted_at or row.queued_at)
                 if row.state == "accepted":
                     end += timedelta(days=14)
@@ -552,9 +556,11 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         for n, uid, body, enclosed in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
             if body := mail_enclosed.beginning(body, enclosed):
                 shown[n]["text"] = next((line.strip()[:80] for line in body.splitlines() if line.strip()), "")
+            if not incoming:
+                shown[n].update(mail_comes_down.way(conn, uid))
             if enclosed and not incoming:  # How far its files are and what they wait for, or which of them nobody fetched.
                 facts = json.loads(enclosed)
-                shown[n].update(mail_comes_down.way(conn, uid), **(dict(unfetched=[facts["files"][at]["name"] for at in facts["unfetched"]]) if "unfetched" in facts else {}))
+                shown[n].update(**(dict(unfetched=[facts["files"][at]["name"] for at in facts["unfetched"]]) if "unfetched" in facts else {}))
     return _ordered(result)
 
 
@@ -737,6 +743,7 @@ def withdraw(conn, bot, number, *, address=None):
             state="failed", reason="taken_back", sealed=None, sealed_at=None, sealed_for=None))
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")
+        conn.execution_options(mail_friends_changed=True)
         conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
         from core.mail_sending import forget_page
 

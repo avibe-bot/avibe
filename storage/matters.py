@@ -198,10 +198,10 @@ def _asked_by(conn: Connection, turn_id: str) -> dict[str, str | None]:
 
 
 def _asked_for_work(conn: Connection, letter: str | None) -> bool:
-    """Whether the maker read ``write back when done`` above it. A matter can be named first in a Turn that began with mere news,
-    or with an answer: whoever wrote that never asked for it."""
-    return conn.execute(sql("SELECT 1 FROM agent_runs WHERE id = :letter AND coalesce(json_extract(metadata_json, '$.no_reply'), 0) = 0 "
-                            "AND json_extract(metadata_json, '$.answers') IS NULL"), {"letter": letter}).first() is not None
+    """Whether the maker read ``write back when done`` above it. A matter can be named first in a Turn that began with mere news:
+    whoever wrote that never asked for it."""
+    return conn.execute(sql("SELECT 1 FROM agent_runs WHERE id = :letter AND coalesce(json_extract(metadata_json, '$.no_reply'), 0) = 0"),
+                        {"letter": letter}).first() is not None
 
 
 def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] | None, began: Mapping[str, Any], stamp: str, whose_words: str | None) -> None:
@@ -539,7 +539,19 @@ def _ring(conn: Connection, start: Mapping[str, Any]) -> list[Mapping[str, Any]]
 
 def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> None:
     """A Session is put away, or its memory was reset (``how="reset"``): what it had in hand goes with it, whoever waited for it is
-    told, and it waits for nothing itself. After a reset it would not know what its own notes mean (Product, 2026-12-29)."""
+    told, and it waits for nothing itself. After a reset it would not know what its own notes mean (Product, 2026-12-29).
+    ``how="left"``: a partner is an ordinary chat again. Its notes were written in private topics too, and one of them would wake
+    a chat that others read, also one that is already on its way and waits behind a Turn."""
+    if how == "left":
+        from storage import message_deliveries
+        from storage.background_turn_runs import cancel_bound_run
+
+        for run, delivery in conn.execute(sql(
+                "SELECT id, delivery_id FROM agent_runs WHERE source_kind = 'callback' AND session_id = :sid AND source_actor = 'matter' "
+                "AND status IN ('pending', 'queued', 'running', 'processing')"), {"sid": session_id}).all():  # Claimed, and still in the queue.
+            if delivery is None or message_deliveries.retire_not_written(conn, session_id, delivery, reason="withdrawn", withdrawn=True):
+                cancel_bound_run(conn, run, session_id, delivery, withdraw=True)
+        conn.execute(sql("DELETE FROM session_who_lines WHERE session_id = :sid"), {"sid": session_id})
     for row in conn.execute(sql("DELETE FROM session_waits WHERE on_session = :sid RETURNING *"), {"sid": session_id}).mappings().all():
         if row["session_id"] != session_id and row["heard"] is None:
             _tell(conn, row["session_id"], {"kind": how, "of": session_id, "matter": row["address"].partition("/")[2], "next": _own(row)},

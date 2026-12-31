@@ -112,6 +112,10 @@ class NativeFileEdit:
             raise TakeoverStateError("invalid takeover snapshot")
         return cls(Path(path), _decoded(payload["before"]), _decoded(payload["after"]), mode, before_mode)
 
+    def look(self) -> None:
+        """Whether the file can be read at all just now, whatever stands in it."""
+        _read_regular(self.path)
+
     def check(self, *, applied: bool = False) -> None:
         expected = self.after if applied else self.before
         mode = (self.mode if applied else self.before_mode) if self.before != self.after else None

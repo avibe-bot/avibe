@@ -29,7 +29,7 @@ from modules.agents.catalog import AGENT_BACKENDS
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
-from modules.im.one_try import NOT_CONFIRMED, ONE_TRY, LostFile, Once, OneTry, refusal
+from modules.im.one_try import NOT_CONFIRMED, ONE_TRY, LostFile, NoId, Once, OneTry, beside, refusal
 from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
@@ -222,6 +222,18 @@ def _written_files(
         )
         for link in files
     ]
+
+
+def _file_name_said(link: FileLink, lost: LostFile) -> str:
+    """The name the Agent gave the file, for a line in a chat: never where it lies, never read as Markdown or a mention."""
+    name = " ".join(lost.name.split())
+    if not name or re.search(r"[/\\]", name):  # Whatever way a folder is written, there is a stroke in it.
+        name = re.split(r"[/\\]", link.path.rstrip("/\\"))[-1] or "/"
+    if not Path(name).suffix:  # As the file itself is titled.
+        name += Path(link.path).suffix
+    name = name if len(name) <= 120 else f"{name[:100]}…{name[-19:]}"
+    # Discord and Telegram find a mention behind a backslash too, not one that is cut apart.
+    return re.sub(r"([\\`*_~\[\]<>|])", r"\\\1", name).replace("@", "@\u200b")
 
 
 class ActivityOutputDeliveryError(RuntimeError):
@@ -1529,14 +1541,17 @@ class ConsolidatedMessageDispatcher:
 
         def show():
             engine, session_id, turn_id, _ = self._whose_slip(context)
-            return engine, closing_slip.bring_out(engine, session_id, turn_id, said, drawn)
+            return engine, closing_slip.bring_out(engine, session_id, turn_id, said, drawn, came_from=context.platform)
 
         try:
             engine, row = await asyncio.to_thread(show)
             if row and row.get(speech.TO_CARRY):  # The Turn waits for the app, and his next message behind it.
-                became = await asyncio.wait_for(speech.send_to_room(self.controller, engine, row, *row[speech.TO_CARRY], heard=False), closing_slip.CARRY_SECONDS)
+                room = row[speech.TO_CARRY]
+                there = (speech.send_out(self.controller, engine, row, context, heard=False) if room is True
+                         else speech.send_to_room(self.controller, engine, row, *room, heard=False))
+                became = await asyncio.wait_for(there, closing_slip.CARRY_SECONDS)
                 if not became["ok"]:
-                    logger.warning("The last words of Turn=%s did not reach the chat app: %s", row[speech.TO_CARRY][0], became.get("code"))
+                    logger.warning("The last words of Turn=%s did not reach the chat app: %s", (context.platform_specific or {}).get("turn_token"), became.get("code"))
         except Exception:
             logger.warning("The last words of Turn=%s could not be shown", (context.platform_specific or {}).get("turn_token"), exc_info=True)
 
@@ -4088,7 +4103,7 @@ class ConsolidatedMessageDispatcher:
                 # ``enhanced`` (extracted file links + quick-reply buttons) was
                 # computed above for persistence; reuse it for delivery.
                 display_text = enhanced.text if enhanced.text.strip() else text
-                if one_try and enhanced.files:  # As in ``say_in_room``. Of words that are nothing but files the names stay.
+                if one_try and one_try.heard and enhanced.files:  # As in ``say_in_room``. Of words that are nothing but files the names stay.
                     kept = process_reply(  # The buttons first: they go out by themselves, wherever the files stand.
                         raw_text, include_quick_replies=quick_replies_on, keep_file_links=True,
                         allow_unseparated_quick_replies=self._supports_quick_replies(quick_reply_target),
@@ -5018,18 +5033,21 @@ class ConsolidatedMessageDispatcher:
             require_non_database_file(resolved)
             return resolved
 
-        one_try = ONE_TRY.get() or OneTry()  # Who said such a word hears what became of each file, and the room does not.
+        one_try = ONE_TRY.get() or OneTry(heard=False)
+        heard = one_try.heard  # Who said such a word hears what became of each file, and the chat does not.
         files = [(fl, LostFile((fl.label or "").strip() or os.path.basename(fl.path))) for fl in files]
         one_try.lost_files.extend(item for _, item in files)
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
             return
 
-        notify_wechat_failure = self._is_wechat_context(context) and not ONE_TRY.get()
+        notify_wechat_failure = self._is_wechat_context(context) and not heard
 
-        for fl, item in files:
-            if one_try.over:
-                return
+        unsaid: list[str] = []  # What failed without a word about it yet.
+        for index, (fl, item) in enumerate(files):
+            if one_try.over:  # Nothing more of the word goes out.
+                unsaid.extend(_file_name_said(*rest) for rest in files[index:])
+                break
             upload_title = item.name
             try:
                 resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
@@ -5037,9 +5055,13 @@ class ConsolidatedMessageDispatcher:
                 item.why = refusal(err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
+                else:
+                    unsaid.append(_file_name_said(fl, item))
                 continue
             except (OSError, ValueError) as err:
                 item.why = _LIVE_DATABASE if isinstance(err, DatabaseReadDenied) else "there is no such file"
+                if not isinstance(err, DatabaseReadDenied):  # About such a file nothing is said in a chat.
+                    unsaid.append(_file_name_said(fl, item))
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
 
@@ -5105,6 +5127,8 @@ class ConsolidatedMessageDispatcher:
                 item.why = refusal(err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
+                else:
+                    unsaid.append(_file_name_said(fl, item))
             except NotImplementedError:
                 logger.debug("IM client does not implement file uploads; skipping")
                 for _, rest in files:
@@ -5121,15 +5145,29 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         file_name=upload_title,
                     )
+                elif not isinstance(err, NoId):  # The app has not refused that one.
+                    unsaid.append(_file_name_said(fl, item))
 
-    async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None, heard: bool = True) -> tuple[int, int]:
+        # Avibe's own page opens a file where it lies: nothing is sent there.
+        if unsaid and not heard and self._get_platform(context) != "avibe":
+            separator, lines = self._t("modelHub.hostedTools.listSeparator"), [""]
+            for name in dict.fromkeys(unsaid):
+                if lines[-1] and len(lines[-1]) + len(name) > 1500:  # Discord takes 2,000 characters.
+                    lines.append("")
+                lines[-1] += (separator if lines[-1] else "") + name
+            try:
+                for names in lines:
+                    await beside(im_client).send_message(context, self._t("error.filesNotSent", names=names), parse_mode="markdown")
+            except Exception:
+                logger.warning("Failed to say that %d file(s) were not sent", len(unsaid), exc_info=True)
+
+    async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None) -> tuple[int, int]:
         """Words of a partner into a room of a chat app: the text, in as many parts as the app needs, then its files. How many
-        parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them. ``heard``:
-        somebody waits to hear what became of it. Of a file that did not go nobody else would know, so its name stays."""
+        parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them."""
         word = ONE_TRY.get()
         words = without_citation_markers(words)
         said = process_reply(words, include_quick_replies=False)
-        text = process_reply(without_file_lines(words, im_client.shows_title) if heard and said.files else words, include_quick_replies=False).text.strip()
+        text = process_reply(without_file_lines(words, im_client.shows_title) if word.heard and said.files else words, include_quick_replies=False).text.strip()
         if target.platform == "wechat":
             text = await asyncio.to_thread(im_client.format_markdown, text)
         parts = await asyncio.to_thread(self.split_room_reply, target, text) if text else []  # A file without a name of its own.
@@ -5235,6 +5273,6 @@ class ConsolidatedMessageDispatcher:
         key = "error.fileAttachmentUploadFailedWithLink" if public_url else "error.fileAttachmentUploadFailedNoLink"
         message = self._t(key, filename=file_name, url=public_url or "")
         try:
-            await im_client.send_message(context, message, parse_mode="plain")
+            await beside(im_client).send_message(context, message, parse_mode="plain")
         except Exception:
             logger.warning("Failed to send file upload failure notice for %s", file_path, exc_info=True)

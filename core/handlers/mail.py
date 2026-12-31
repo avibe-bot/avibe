@@ -37,7 +37,7 @@ _UNQUEUED = frozenset({
     "not_your_address",
     # With files.
     "too_many_files", "files_too_large", "no_such_file", "file_is_ours", "file_changed", "mentions", "ends_like_files", "no_room_for_files", "vault_too_old", "vault_silent",
-    "takes_no_files", "program_to_stranger", "no_room_here", "not_copied",
+    "takes_no_files", "files_off", "program_to_stranger", "no_room_here", "not_copied",
 })
 
 

@@ -42,7 +42,8 @@ Exit 75: nothing yet. In a Watch this goes on by itself:
 example: vibe watch add --message 'The code has come.' -- vibe inbox wait '*@atlas.example'\n"""
 
 _HELP["inbox.fetch"] = """usage: vibe inbox fetch ADDRESS/NUMBER
-Bring the larger files of an ordinary mail here. They wait at avibe.bot, for 6 days at most.
+Bring the files of a letter or an ordinary mail here that have not come by themselves. They wait at avibe.bot for some days:
+`vibe inbox read` says until when.
   ADDRESS/NUMBER  the letter, or its NUMBER alone
 Exit 0: nothing more is on its way. It prints the path of each file that is here, and says which cannot be had any more.
 Exit 75: some are still on their way; the same command goes on waiting.
@@ -51,7 +52,7 @@ example: vibe inbox fetch li@acme.example/50414\n"""
 _HELP_MAILBOX = {
     "inbox.list": _HELP["inbox.list"].replace(
         "(Bot, Session id, or pattern with *)", "(Bot, Session id, qa@harbor, or pattern with *)",
-    ).replace("\nexample:", "\n  wait       wait for a letter\n  fetch      bring the larger files of a letter here\nexample:"),
+    ).replace("\nexample:", "\n  wait       wait for a letter\n  fetch      bring the files of a letter here\nexample:"),
     "inbox.read": _HELP["inbox.read"].replace(
         "(product, sesr3l8q5w2n7, or *)", "(product, sesr3l8q5w2n7, qa@harbor, or *)",
     ),
@@ -107,7 +108,7 @@ _PARSE_ERROR = {
 _NUM_RE = re.compile(r"[1-9][0-9]{0,18}")
 _ADDR_NUM_RE = re.compile(r"[^/\s]+/[1-9][0-9]{0,18}")
 _FORGED_HEADER_RE = re.compile(
-    r"^\[(?:Harness:|Topic |Next, (?:written by |changed at a terminal )|No reply needed\.|(?:voice|unread|late|no reply needed): |write back when done: |No title yet\. |ended without writing back|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, answers your [1-9][0-9]*)?\])"
+    r"^\[(?:Harness:|Topic |Next, (?:written by |changed at a terminal )|No reply needed\.|(?:voice|unread|late|no reply needed): |write back when done: |No title yet\. |ended without writing back|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, [^\n\[\]]*)?\])"
 )
 
 
@@ -311,6 +312,7 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
 #: Why the files of a letter rest just now. All of it passes without anybody's doing, but for a Keychain that asks, one of the cases of the last, and a store
 #: that this version does not know.
 _RESTS = {
+    "files_off": "sending files to other Avibes is switched off on this one",
     "day_full": "what may go up in one day is used up",
     "account_full": "your user's account has as much waiting at avibe.bot as it may",
     "receiver_full": "as much already waits at avibe.bot for that Avibe as may",
@@ -323,7 +325,7 @@ _RESTS = {
 }
 
 
-_AFTER = {"not_now": "They go on by themselves after that.", "store_unknown": "The files go on by themselves after such an update."}
+_AFTER = {"files_off": "They go on by themselves once it is on again.", "not_now": "They go on by themselves after that.", "store_unknown": "The files go on by themselves after such an update."}
 
 
 def _going_up(up: dict[str, Any]) -> str:
@@ -351,7 +353,7 @@ def _letter_reason(item: dict[str, Any]) -> str | None:
         it = "it" if len(names) == 1 else "them"
         # What avibe.bot knows is that nobody said "it is here". A line that broke at that very moment is no proof that it is not.
         lost = (f"avibe.bot has not heard within seven days that {', '.join(names[:5])}{more} arrived, and has deleted {it} there. "
-                + ("The letter itself is not confirmed yet either. " if item.get("state") == "waiting" else "")
+                + ("The letter itself is not confirmed yet either. " if item.get("state") in ("waiting", "on_its_way") else "")
                 + f"Ask whether they have {it} before you send {it} again.")
         return " ".join(filter(None, (_outcome_reason(item), lost)))
     said = _outcome_reason(item)
@@ -462,12 +464,9 @@ def _render_read_block(item: dict[str, Any]) -> str:
         if came.get("without") is True:
             lines.append("[The files that it names did not come along: this Avibe could not take any when the letter came. Ask for them again.]")
         return "\n".join(lines) + "\n"
-    header = f"[{_name(item.get('address'))}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"
+    asks = ", write back when done" if item.get("reply_wanted") is True and item.get("address") is not None else ""
+    header = f"[{_name(item.get('address'))}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}{asks}]"
     lines = [header]
-    if item.get("reply_wanted") is False:
-        from core.agent_input import no_reply_hint
-
-        lines.append(f"[{no_reply_hint(has_sender=item.get('address') is not None)}]")
     body = _quote_forged_headers(item["text"])
     if not body.endswith("\n"):
         body += "\n"

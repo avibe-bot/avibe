@@ -11,9 +11,12 @@ import { ExternalLink, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import type { GatewayAdoptionFailure } from '@/components/settings/models/gatewayAdoption';
-import type { RuntimeDownloadProgress } from '@/components/settings/models/types';
+import { formatDownloadProgressMb } from '@/components/settings/models/runtimeLifecycle';
+import type { RuntimeDownloadFailureCause, RuntimeDownloadProgress } from '@/components/settings/models/types';
 import { Button } from '@/components/ui/button';
 import type { TranslationKey } from '@/i18n/types';
+
+import { downloadFailureCopyKey } from './providerStage';
 
 export type GatewayPhase = 'idle' | 'installing' | 'starting' | 'running' | 'failed' | 'unsupported';
 
@@ -27,28 +30,6 @@ const PHASE_LINE = {
 } as const satisfies Record<GatewayPhase, TranslationKey>;
 
 const BUSY: ReadonlySet<GatewayPhase> = new Set<GatewayPhase>(['installing', 'starting']);
-
-const BYTES_PER_MB = 1_000_000;
-
-const formatDownloadProgressMb = (
-  progress: RuntimeDownloadProgress | null | undefined,
-): { downloaded: number; total: number } | null => {
-  if (!progress) return null;
-  const { downloaded_bytes: downloadedBytes, total_bytes: totalBytes } = progress;
-  if (
-    typeof totalBytes !== 'number'
-    || !Number.isFinite(totalBytes)
-    || totalBytes <= 0
-    || typeof downloadedBytes !== 'number'
-    || !Number.isFinite(downloadedBytes)
-    || downloadedBytes < 0
-  ) {
-    return null;
-  }
-  const total = Math.max(1, Math.round(totalBytes / BYTES_PER_MB));
-  const downloaded = Math.min(total, Math.max(0, Math.round(downloadedBytes / BYTES_PER_MB)));
-  return { downloaded, total };
-};
 
 /** Where 「查看安装指南」 goes: the guide the contract names, in the language the
  *  person is reading. It ships a Chinese counterpart, and sending someone who is
@@ -78,17 +59,18 @@ export const GatewayCard: FC<{
   failedStep?: GatewayAdoptionFailure['step'] | null;
   downloadProgress?: RuntimeDownloadProgress | null;
   downloadStopped?: boolean;
+  downloadFailureCause?: RuntimeDownloadFailureCause | null;
   onRetry?: (() => void) | null;
-}> = ({ phase, failedStep, downloadProgress, downloadStopped = false, onRetry }) => {
+}> = ({ phase, failedStep, downloadProgress, downloadStopped = false, downloadFailureCause = null, onRetry }) => {
   const { t, i18n } = useTranslation();
   const busy = BUSY.has(phase);
   const bad = phase === 'failed' || phase === 'unsupported';
   const progressMb = phase === 'installing' ? formatDownloadProgressMb(downloadProgress) : null;
-  const stoppedDownload = phase === 'failed' && downloadStopped;
+  const stoppedDownload = phase === 'failed' && (downloadStopped || downloadFailureCause !== null);
   const liveStatusLine = phase === 'installing'
     ? t('onboarding.providers.gatewayInstalling')
     : stoppedDownload
-      ? t('onboarding.providers.gatewayDownloadStopped')
+      ? t(downloadFailureCopyKey(downloadFailureCause))
       : t(PHASE_LINE[phase]);
   const statusLine = phase === 'installing' && progressMb !== null
     ? t('onboarding.providers.gatewayInstallingProgress', progressMb)

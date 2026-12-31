@@ -17,13 +17,17 @@ from dataclasses import dataclass
 import os
 import re
 import sys
+import time
 from textwrap import indent
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from vibe.personal_claims import SameAvibeSource
 
 COMMAND = "  vibe remote rebind"
 #: The link step leaves an unbound computer: its way on is the command that binds one.
 LOGIN = "  vibe remote login"
-_AGENT_LINK = "A link that an Agent asked for ends with: vibe remote login --cancel\n"
 
 TEXT = {
     "not_interactive": (
@@ -35,7 +39,7 @@ TEXT = {
         "Nothing changed."
     ),
     "heading": "Remote access on this computer",
-    "line_domain": "  Domain:  {url}",
+    "line_domain": "  Address: {url}",
     "line_binding": "  Binding: {state}",
     "line_tunnel_running": "  Tunnel:  running",
     "line_tunnel_stopped": "  Tunnel:  stopped",
@@ -60,6 +64,17 @@ TEXT = {
         "    ssh -L {port}:127.0.0.1:{port} <user>@<this-server>\n"
         "then open http://127.0.0.1:{port} there and go to Devices."
     ),
+    "way_login_title": "1. Sign in again",
+    "way_login_body": (
+        "For the Avibe this computer is bound to now. The address, who can open it, the\n"
+        "workspace and the chats stay. Phones and browsers have to sign in once more:\n"
+        "  vibe remote login"
+    ),
+    "way_login_refused_body": (
+        "This says first what clearing the old binding costs here, and asks. If the Avibe still\n"
+        "exists, you can use its address on this computer again:\n"
+        "  vibe remote login"
+    ),
     "way_browser_effects": (
         "After binding again, devices that are signed in reconnect by themselves.\n"
         "Pages open on this computer are not affected.\n"
@@ -80,6 +95,56 @@ TEXT = {
         "The record of this computer's binding is damaged, so it cannot be bound again\n"
         "as it is. It can be bound as a new computer."
     ),
+    "needs_reentry_again": (
+        "The saved binding of this computer is damaged or missing. To get the same Avibe back, do\n"
+        "not go on here: press Enter at the question below, then run\n"
+        "  vibe remote login\n"
+        "\n"
+        "Go on here only if you cannot sign in to the account that owns it, or if that Avibe was\n"
+        "deleted. This computer is then bound as a new one."
+    ),
+    "again_other": (
+        "What was confirmed at avibe.bot is not the Avibe this computer had, so nothing on this\n"
+        "computer changed. If you made a new Avibe there, it stays there without a computer.\n"
+        "To try again, sign in with the account that owns the old one:\n"
+        "  vibe remote login\n"
+        "If the old Avibe no longer exists, bind this computer as a new one:\n"
+        "  vibe remote rebind"
+    ),
+    "again_other_account": (
+        "The Avibe this computer had is not under {email}. Nothing changed. Sign in with the\n"
+        "account that owns it:\n"
+        "  vibe remote login"
+    ),
+    "held_replaces": (
+        "avibe.bot lists the computer at this address as {computer}. If that is a different\n"
+        "computer, it can no longer be opened remotely once you accept.\n"
+    ),
+    "held_confirm": (
+        "avibe.bot reports that this request was approved by:\n"
+        "  Account: {email}\n"
+        "  Address: {host}\n"
+        "{more}This account owns this computer's Avibe and can open everything in it from\n"
+        "anywhere. If the account or the address is not what you expect, answer no."
+    ),
+    "held_link_question": "Sign this computer in again with this account? [y/N] ",
+    "held_unchanged": "Nothing changed. This computer stays bound as it was.",
+    "held_unfinished": (
+        "Not finished. The earlier sign-in is still open, and until it is finished this\n"
+        "computer's address may not open. To finish it:\n" + LOGIN
+    ),
+    "sign_in_unavailable": "avibe.bot does not offer this sign-in at the moment. Nothing changed on this computer.",
+    "held_stopped_after_accept": (
+        "Stopped after you accepted, so this computer's address may not open. To see where it\n"
+        "stands, and to go on:\n" + LOGIN
+    ),
+    "held_reply_lost": (
+        "The reply from avibe.bot did not arrive whole after you accepted. This computer's\n"
+        "address may not open until you sign in once more:\n" + LOGIN
+    ),
+    "again_health": (
+        "On your iPhone, connect Health once more. The Health data already on this computer stays."
+    ),
     "stale_attempt_note": "Binding as a new computer clears that record.",
     "reset_title": "Bind as a new computer",
     "reset_intro": (
@@ -91,9 +156,9 @@ TEXT = {
         "bindings, and can then be bound as a new computer, to any account."
     ),
     "reset_lose_way_back": (
-        "  - If this computer was bound to an Avibe before, it can no longer be bound\n"
-        "    to that one again. That Avibe's domain and the people with access to it\n"
-        "    do not move to the new binding."
+        "  - If this computer was bound to an Avibe before, its address and the people with\n"
+        "    access to it do not come back by themselves. If that Avibe still exists, its owner\n"
+        "    can choose its address again through the link that follows."
     ),
     "reset_lose_heading": "You lose:",
     "reset_lose_access": "  - Remote access through {host} stops at once.",
@@ -102,8 +167,9 @@ TEXT = {
         "    those devices stop."
     ),
     "reset_lose_people": (
-        "  - Everyone you gave access to loses it. The new binding starts with its\n"
-        "    owner only."
+        "  - Everyone you gave access to can no longer open this computer. If you take the old\n"
+        "    address back in the next step, they can again. A new address starts with its owner\n"
+        "    only."
     ),
     "reset_lose_links": "  - Every link already sent (Show Pages, files) stops working.",
     "reset_lose_health": "  - Health data already synced is deleted; connect Health again on the iPhone.",
@@ -112,8 +178,8 @@ TEXT = {
         "    Letters already here stay; those still on their way to it are lost."
     ),
     "reset_lose_name": (
-        "  - {host} does not move with this computer.\n"
-        "    How to take a name back is shown after this step."
+        "  - {host} no longer opens this computer. How to take the address back is shown\n"
+        "    after this step."
     ),
     "current_domain": "the current domain",
     "reset_keep": (
@@ -166,7 +232,7 @@ TEXT = {
         "open its Avibe from your phone or another computer.\n"
         "\n"
         "You will get a link. Open it on any device, sign in and choose a name. Then come\n"
-        "back here: this terminal shows the account and the domain and asks you to confirm.\n"
+        "back here: this terminal shows the account and the address and asks you to confirm.\n"
         "Nothing is bound before that."
     ),
     "link_show": (
@@ -178,10 +244,10 @@ TEXT = {
     "link_confirm": (
         "avibe.bot reports that this request was approved by:\n"
         "  Account: {email}\n"
-        "  Domain:  {host}\n"
+        "  Address: {host}\n"
         "{more}"
         "This account becomes the owner of this computer's Avibe and can open\n"
-        "everything in it from anywhere. If the account or the domain is not what you\n"
+        "everything in it from anywhere. If the account or the address is not what you\n"
         "expect, answer no."
     ),
     "link_organization": (
@@ -191,21 +257,48 @@ TEXT = {
         "who is in a group.\n"
     ),
     "link_replaces": (
-        "This Avibe is now on {computer}. That computer can no longer be opened from\n"
-        "elsewhere as soon as you answer yes. Its conversations and files stay on it.\n"
+        "This address opens {computer} now. Once this computer is bound, {computer}\n"
+        "can no longer be opened remotely. Its conversations and files stay on it.\n"
+    ),
+    "link_replaces_perhaps": (
+        "This address opens a computer named {computer} now, and this one has the same name. If\n"
+        "that is a different computer, it can no longer be opened remotely once this one is\n"
+        "bound. Its conversations and files stay on it.\n"
     ),
     "link_shared": (
-        "Other people already have access to this Avibe. They will be able to open this\n"
-        "computer too.\n"
+        "Other people can already open this Avibe. They will be able to open this computer\n"
+        "and see what is in it.\n"
     ),
-    "link_question": "Bind this computer to this account at this domain? [y/N] ",
+    "link_question": "Bind this computer to this account at this address? [y/N] ",
     "link_accepted": (
         "Binding this computer and starting the tunnel. The first time, this also\n"
         "downloads the tunnel program."
     ),
     "bound": "Bound. This computer's Avibe is at https://{host}, owned by {email}.",
     "bound_sign_in": "Sign in at that address on your other devices.",
-    "tunnel_not_running": "The tunnel is not running yet. Start it with:\n  vibe remote start",
+    "tunnel_wait": "Checking the connection, up to 20 seconds.",
+    "avibe_not_running": (
+        "This computer is bound, but Avibe is not running yet, so the address does not\n"
+        "open. Start it with:\n"
+        "  vibe start"
+    ),
+    "avibe_not_answering": (
+        "This computer is bound and Avibe is running, but it has not answered yet, so the\n"
+        "address may not open. To look again, run:\n"
+        "  vibe remote status"
+    ),
+    "tunnel_not_running": (
+        "This computer is bound, but its tunnel is not running, so the address does not open.\n"
+        "Start it with:\n"
+        "  vibe remote start"
+    ),
+    "tunnel_not_connected": (
+        "This computer is bound, but its address does not open yet: it has no connection to\n"
+        "Cloudflare, the service that leads visitors to it. It keeps trying. To look again, run:\n"
+        "  vibe remote status\n"
+        "If this lasts more than a few minutes, a firewall may be blocking outgoing port 7844\n"
+        "(TCP and UDP)."
+    ),
     "remote_disabled": "Remote access is disabled in this computer's settings and stays disabled.",
     "link_declined": "Not bound: the answer was not yes, so nothing was bound. To try again:\n" + LOGIN,
     "link_stopped": "Stopped. Nothing was bound; this computer is not bound. To continue:\n" + LOGIN,
@@ -216,28 +309,25 @@ TEXT = {
     "link_expired": "The link expired before it was approved. Nothing was bound. For a new link:\n" + LOGIN,
     "already_bound": "This computer is already bound. Nothing changed.",
     "name_back": (
-        "Taking the old name back\n"
+        "Taking the old address back\n"
         "\n"
-        "A name that is given up is kept for the account that had it for 30 days;\n"
-        "during that time nobody else can claim it.\n"
-        "The old Avibe gives up its name when it is deleted on avibe.bot. Until then\n"
-        "the name stays with it.\n"
-        "To use {old} for this computer:\n"
-        "delete the old Avibe on avibe.bot first. Then choose the name when avibe.bot\n"
-        "asks you to name this computer's Avibe, or afterwards in Devices, under\n"
-        "\"Change the domain\". avibe.bot decides whether the name can be taken; it is\n"
-        "not guaranteed."
+        "If the old Avibe still exists on avibe.bot, you can use {old} on this\n"
+        "computer. Open the link below, signed in with the account that owns that Avibe. Do not\n"
+        "type a new name: below the name field, choose to use an address you already have. The\n"
+        "people with access to it keep it. If the address opens another computer now, that\n"
+        "computer can no longer be opened remotely once this one is bound.\n"
+        "If the old Avibe was deleted, its name is kept for 30 days for the account that had it.\n"
+        "Choose it when avibe.bot asks for a name; it is not guaranteed."
     ),
-    "old_name": "the old name",
-    "name_back_pointer": "Had another name before? See \"Taking the old name back\" in: vibe remote rebind --help",
+    "old_name": "the old address",
+    "name_back_pointer": "Had another address before? See \"Taking the old address back\" in: vibe remote rebind --help",
     "refused_active": (
         "avibe.bot refused: that Avibe is running on another computer that was active in\n"
         "the last 15 minutes. Nothing was bound.\n"
-        "To move it to this computer: quit Avibe on that computer, wait 15 minutes and\n"
-        "try again.\n"
-        "If that computer is no longer yours to reach: delete that Avibe on avibe.bot and\n"
-        "bind again; its access list is lost, and its name is kept for your account for\n"
-        "30 days."
+        "To use its address on this computer: quit Avibe on that computer, wait 15 minutes\n"
+        "and try again.\n"
+        "If you cannot reach that computer, run vibe remote login here and choose to use\n"
+        "an address you already have. The people with access keep it."
     ),
     "refused_loopback": (
         "avibe.bot refused: this computer has been bound before, and a computer like\n"
@@ -275,7 +365,7 @@ TEXT = {
     "claim_in_progress": (
         "Another request to bind this computer is already open, in Avibe on this\n"
         "computer or in another terminal. Finish or cancel that one first.\n"
-        + _AGENT_LINK +
+        "A link that an Agent asked for ends with: vibe remote login --cancel\n"
         "Nothing was bound here."
     ),
     "name_taken": (
@@ -359,8 +449,8 @@ TEXT = {
         "Two unfinished things are on this computer:\n"
         "  - a binding that was approved earlier and can still be completed"
     ),
-    "keep_domain": "      Domain: {host}",
-    "keep_domain_unknown": "      Its domain is shown when it has finished.",
+    "keep_domain": "      Address: {host}",
+    "keep_domain_unknown": "      Its address is shown when it has finished.",
     "keep_body": (
         "  - a reset that was started and cannot be continued: {category}\n"
         "\n"
@@ -400,6 +490,7 @@ STATE_LABELS = {
     "resetting": "a reset is unfinished",
     "reset_repair_required": "a reset cannot finish",
     "damaged": "the binding record on this computer is damaged",
+    "needs_reentry": "the saved binding on this computer is damaged or missing",
 }
 
 # Each link-step refusal maps to one sentence. Codes are the local allowlist
@@ -416,6 +507,7 @@ LINK_REFUSALS = {
     "name_taken": "name_taken",
     "local_binding_changed": "binding_changed",
     "binding_unavailable": "refused_unexplained",
+    "sign_in_unavailable": "sign_in_unavailable",
 }
 # After this proved refusal a computer with no browser cannot be bound as it is.
 # The reset that may follow is a separate choice made at this terminal, never a
@@ -447,6 +539,7 @@ class _Context:
     host: str
     port: int
     bound: bool = False
+    organization: bool = False
 
 
 RESET_COMMAND = "  vibe remote reset"
@@ -460,7 +553,7 @@ TEXT.update({
         "avibe.bot, and a request this computer already sent there is not taken back. It\n"
         "asks first, and runs by hand only: not from an Agent, a Task, a script or a\n"
         "pipe. An SSH session works. To bind the computer again afterwards, run\n"
-        "vibe remote rebind."
+        "vibe remote login."
     ),
     "local_reset_title": "Clear this computer's binding",
     "local_reset_intro": "This clears the binding saved on this computer, and nothing else.",
@@ -481,7 +574,7 @@ TEXT.update({
         "    it was, it is not taken back: avibe.bot may still delete it."
     ),
     "local_reset_question": "Type yes to clear this computer's binding. Press Enter to leave everything as it is: ",
-    "local_reset_again": "To bind it again:\n" + COMMAND,
+    "local_reset_again": "To bind it again:\n" + LOGIN,
     "local_reset_nothing": "This computer is not bound. Nothing changed.",
     "local_reset_busy": (
         "Another change to this computer's binding or domain is running. Nothing changed.\n"
@@ -509,8 +602,8 @@ TEXT.update({
         "    it stops at once."
     ),
     "unbind_lose_name": (
-        "  - {host} does not move with this computer. In those 30 days only the account\n"
-        "    that owns it can take the name back."
+        "  - {host} no longer opens this computer. For 30 days, only the account that\n"
+        "    owns it can take the name back."
     ),
     "unbind_unchanged": (
         "This does not change:\n"
@@ -537,7 +630,7 @@ TEXT.update({
         "To clear this computer's binding here only:\n" + RESET_COMMAND
     ),
     "name_back_deleted": (
-        "Taking the old name back\n"
+        "Taking the old address back\n"
         "\n"
         "A name that is given up is kept for the account that had it for 30 days;\n"
         "during that time nobody else can claim it.\n"
@@ -566,15 +659,8 @@ TEXT.update({
 })
 
 
-def words(key: str) -> str:
-    """While ``vibe remote login`` sleeps, the way on after a link is the command that everybody has."""
-    from vibe import remote_login_release
-
-    return TEXT[key] if remote_login_release.awake() else TEXT[key].replace(_AGENT_LINK, "").replace(LOGIN, COMMAND)
-
-
 def _say(key: str, **values) -> None:
-    print(words(key).format(**values))
+    print(TEXT[key].format(**values))
 
 
 def _interactive() -> bool:
@@ -596,6 +682,7 @@ def _context() -> _Context:
         url = str(cloud.public_url or "")
         port = int(config.ui.setup_port)
         bound = bool(cloud.instance_id and cloud.has_credential('instance_secret'))
+        organization = cloud.instance_kind == "organization"
     except Exception:
         return _Context("", "", 5123)
     host = ""
@@ -604,7 +691,7 @@ def _context() -> _Context:
             host = urlsplit(url).hostname or ""
         except ValueError:
             host = ""
-    return _Context(url if host else "", host, port if 0 < port < 65536 else 5123, bound)
+    return _Context(url if host else "", host, port if 0 < port < 65536 else 5123, bound, organization)
 
 
 def read_state() -> tuple[str, bool, str | None]:
@@ -630,6 +717,36 @@ def read_state() -> tuple[str, bool, str | None]:
     return state, bool(view.get("connector_still_running")), reason if reason == "issuer_replay_refused" else None
 
 
+def what_keeps_it_closed() -> str | None:
+    """Why the address of this bound computer does not open, as a key of TEXT. None once Avibe answers here and
+    Cloudflare has a connection to it."""
+    from vibe.remote_access import avibe_state, connector_connects, connector_requested
+
+    def look(*, avibe: float, connection: float) -> str | None:
+        end = time.monotonic() + connection
+        state, tunnel = avibe_state(within=avibe), read_state()[1]
+        if state == "not_running" and (tunnel or connector_requested()):
+            return "avibe_not_running"  # Its start brings a tunnel up that was asked for.
+        if not tunnel:
+            return "tunnel_not_running"
+        if state != "running":
+            return "avibe_not_answering"
+        if connector_connects(within=max(1.0, end - time.monotonic())):
+            return None
+        # One that has ended meanwhile does not go on trying.
+        return "tunnel_not_connected" if read_state()[1] else "tunnel_not_running"
+
+    closed = look(avibe=0, connection=1)
+    if closed not in ("avibe_not_answering", "tunnel_not_connected"):
+        return closed
+    print(TEXT["tunnel_wait"], flush=True)
+    try:
+        return look(avibe=10, connection=20)
+    except KeyboardInterrupt:  # He need not wait: the binding stands.
+        print()
+        return closed
+
+
 def _print_state(state: str, tunnel: bool, ctx: _Context, reason: str | None = None) -> None:
     _say("heading")
     if ctx.url:
@@ -649,12 +766,13 @@ def _print_state(state: str, tunnel: bool, ctx: _Context, reason: str | None = N
         _say("attempt_refused")
 
 
-def _print_two_ways(ctx: _Context) -> None:
+def _print_two_ways(ctx: _Context, *, refused: bool = False) -> None:
     print()
     _say("two_ways")
     print()
-    _say("way_browser_title")
-    for key in ("way_browser_body", "way_browser_effects", "copied_warning"):
+    # avibe.bot does not take an organization's Avibe from that page.
+    _say("way_login_title" if ctx.organization else "way_browser_title")
+    for key in (("way_login_refused_body" if refused else "way_login_body",) if ctx.organization else ("way_browser_body", "way_browser_effects")) + ("copied_warning",):
         print(indent(TEXT[key].format(port=ctx.port), "   "))
         print()
     _say("way_new_title")
@@ -1108,11 +1226,20 @@ def _offer_keep_binding(view: dict) -> dict | None:
     return result
 
 
+def _where_held() -> str:
+    """What stands on a computer that has an Avibe when signing in again came to nothing, as a key of TEXT."""
+    return "held_unfinished" if read_state()[0] == "pairing_recovery_required" else "held_unchanged"
+
+
 def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, deleted: bool = False,
-          finish: Callable[[str, str], int] | None = None) -> int:
+          finish: Callable[[str, str], int] | None = None, own: type[SameAvibeSource] | None = None) -> int:
+    """``own``: signing in again for the Avibe this computer has or had; what is asked is said by the caller."""
+    import socket
+
     from vibe import personal_claims
 
     accepted = False
+    held = own is not None and not own.damaged  # Whatever goes wrong: it is bound now.
 
     def show(url: str) -> None:
         print()
@@ -1121,12 +1248,14 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     def confirm(email: str, hostname: str, organization: str = "", shared: bool = False, replaces: str = "") -> bool:
         nonlocal accepted
         print()
-        more = "".join((TEXT["link_replaces"].format(computer=replaces) if replaces else "",
+        # Names of servers repeat, and nobody here can tell whether one of the same name is this very computer.
+        leaves = "held_replaces" if held else "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
+        more = "".join((TEXT[leaves].format(computer=replaces) if replaces else "",
                         TEXT["link_organization"].format(organization=organization) if organization else "",
                         TEXT["link_shared"] if shared else ""))
-        _say("link_confirm", email=email, host=hostname, more=more)
+        _say("held_confirm" if held else "link_confirm", email=email, host=hostname, more=more)
         try:
-            answer = input(TEXT["link_question"])
+            answer = input(TEXT["held_link_question" if held else "link_question"])
         except (EOFError, KeyboardInterrupt):
             print()
             return False
@@ -1140,13 +1269,16 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     if after_reset:
         _say("name_back_deleted" if deleted else "name_back", old=ctx.host or TEXT["old_name"])
         print()
-    _say("link_intro")
+    if own is None:
+        _say("link_intro")
     try:
-        view = personal_claims.run_link(show_link=show, confirm=confirm, locale="en")
+        view = personal_claims.run_link(show_link=show, confirm=confirm, locale="en", **({"own": own} if own else {}))
     except KeyboardInterrupt:
         print()
         state = read_state()[0]
-        if state == "pairing_recovery_required":
+        if held:
+            _say("held_stopped_after_accept" if accepted else _where_held())
+        elif state == "pairing_recovery_required":
             _say("recovery_required")
         elif state in ("bound", "binding_rejected"):
             _say("continue_finished", url=_context().url)
@@ -1162,14 +1294,18 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     if state == "bound":
         _say("bound", host=view["hostname"], email=view["account"]["email"])
         if finish is not None:
-            return finish(view["hostname"], view["account"]["email"])
-        _say("bound_sign_in" if read_state()[1] else "tunnel_not_running")
+            ended = finish(view["hostname"], view["account"]["email"])
+            if view.get("health_reconnect"):
+                print()
+                _say("again_health")  # Last: on the iPhone it needs the address to open.
+            return ended
+        _say(what_keeps_it_closed() or "bound_sign_in")
         if not after_reset:
             print()
             _say("name_back_pointer")
         return 0
     if state == "declined":
-        _say("link_declined")
+        _say("again_other" if code == "other_avibe" else _where_held() if held else "link_declined")
         return 1
     if code == "already_bound":
         _say("already_bound")
@@ -1178,7 +1314,22 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         from vibe.personal_claim_client import confirming_email
 
         email = confirming_email(view.get("confirming_account_email"))
+        if own and email:
+            _say("again_other_account", email=email)
+            return 1
         _say("refused_other_account", email=email, port=ctx.port) if email else _say("refused_unexplained")
+        return 1
+    if held:
+        if code == "fresh_claim_required":
+            _say("held_reply_lost")
+            return 1
+        seconds = view.get("retry_after_seconds")
+        _say(LINK_REFUSALS.get(code) or OFFER_NEW_AFTER.get(code, ("link_failed",))[0], port=ctx.port,
+             seconds=seconds if type(seconds) is int and seconds > 0 else 60, code=code if _CODE.fullmatch(code) else "unknown")
+        stands = _where_held()
+        if code != "local_binding_changed" and (code, stands) != ("sign_in_unavailable", "held_unchanged"):  # Both say so themselves.
+            print()
+            _say(stands)
         return 1
     if code in LINK_REFUSALS:
         seconds = view.get("retry_after_seconds")
@@ -1338,11 +1489,13 @@ def _from_state(ctx: _Context, state: str, tunnel: bool, reason: str | None, *, 
         _say("continue_busy")  # It reappeared under another writer; never a second step here.
         return 1
     if state in ("bound", "binding_rejected"):
-        _print_two_ways(ctx)
+        _print_two_ways(ctx, refused=state == "binding_rejected")
         # A refused key cannot delete anything: that computer keeps the local-only question.
         return _after_reset_offer(ctx, _offer_unbind(ctx) if state == "bound" else _offer_reset(ctx))
     if state == "damaged":
         return _after_reset_offer(ctx, _offer_reset(ctx, intro=TEXT["damaged_note"], bound=ctx.bound))
+    if state == "needs_reentry":
+        return _after_reset_offer(ctx, _offer_reset(ctx, intro=TEXT["needs_reentry_again"]))
     if state == "unpaired":
         return _link(ctx, after_reset=False)
     # A state this command does not know is not a reason to reset or to bind.

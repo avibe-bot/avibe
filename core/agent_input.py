@@ -86,11 +86,12 @@ UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
 VOICE_HOW = "[voice: may contain speech-recognition errors]"
 THROUGH_HOW = "[through: a line your user connected; Avibe cannot tell who speaks into it]"
 UNREAD_HOW = "[unread: vibe inbox read prints them]"
-NO_REPLY_HOW = "[no reply needed: if you do not do it, tell the sender]"
 LATE_HOW = "[late: check that it still applies before acting]"
 WRITE_BACK_HOW = ("[write back when done: also when you need a decision or when a problem changes the plan; not for progress. "
                   "vibe send with the address in its line.]")
-HOW_SENTENCES = frozenset({VOICE_HOW, THROUGH_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, WRITE_BACK_HOW})
+#: Of before 3.3.0. Nobody writes it any more; an input stored with it is read again as it was.
+RELEASED_NO_REPLY_HOW = "[no reply needed: if you do not do it, tell the sender]"
+HOW_SENTENCES = frozenset({VOICE_HOW, THROUGH_HOW, UNREAD_HOW, LATE_HOW, WRITE_BACK_HOW, RELEASED_NO_REPLY_HOW})
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "{count} unread {noun} from {origin}. `vibe inbox read` prints {pronoun}."
 def unread_total(unread_senders: Sequence[tuple[str, int]], *, others: int = 0, strangers: int = 0) -> int:
@@ -126,6 +127,11 @@ def mail_failure_notice_text(count: int, unfetched: int = 0) -> str:
     if unfetched:
         said.append(f"avibe.bot has not heard within seven days that the files of {unfetched} {'letter' if unfetched == 1 else 'letters'} you sent arrived, and has deleted those files there.")
     return " ".join([*said, "`vibe outbox` shows which."])
+
+
+def counts_letters(text: str) -> bool:
+    """Whether one of the two above wrote this, now or in any version before. No line about a mailbox or a contact begins like it."""
+    return bool(re.match(r"(Mailbox: )?[0-9]+ (unread )?letters? |avibe\.bot has not heard ", text))
 
 
 @dataclass(frozen=True)
@@ -403,6 +409,8 @@ def _matter(news: Mapping[str, Any]) -> str:
         return f"the user has answered {name}, which you waited for"
     if kind == "reset":
         return f'"{name}" of {who} has ended: its memory was reset; ask it again if you still need this'
+    if kind == "left":
+        return f'"{name}" of {who} has ended: it is no partner any more; ask it again if you still need this'
     if kind == "gone":
         return f"{who} is put away, and {name} with it"
     return f'"{name}" of {who} {"was dropped" if kind == "dropped" else "is done"}{words}{"; nobody waits for it" if kind == "nobody_waits" else ""}'
@@ -430,13 +438,8 @@ def send_command(address: str, *, number: Any = None) -> str:
     return f"`vibe send {address} <<'MSG_END'`"
 
 
-def no_reply_hint(*, has_sender: bool) -> str:
-    """The marker of a message that wants no answer.
-
-    The plain words kept Agents silent even about work they had not done. They remain where
-    no Session sent the message, so that nobody can be told.
-    """
-    return "No reply needed. If you do not do it, tell the sender." if has_sender else "No reply needed."
+#: What a script outside every Session can say of its message. A letter of a Session says nothing where it asks for nothing.
+NO_REPLY_HINT = "No reply needed."
 
 
 def is_workbench_owner(platform: str | None, user_id: str | None, metadata: Any) -> bool:
@@ -468,8 +471,8 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     """Where a dispatched Agent Run's result should be reported.
 
     A Session reports to its sender when it is done, needs a decision, or hits a problem that changes the plan
-    (owner wording, 2026-11-18); ``--no-reply`` says that nothing is asked. ``settles``: the receiver was waiting for a word
-    of this sender, and this is one, whether it names a letter or not (``session_delegations.waited_for``).
+    (owner wording, 2026-11-18). Only where that is asked for: work that ``vibe agent run`` hands out, and a letter with
+    ``--ask``. Of any other nothing is said: no input owes an answer (Product, 2026-12-29).
     """
     if _token(spec.get("task_trigger_kind")) != "agent_run":
         return ""
@@ -485,29 +488,27 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     if sender == receiver:
         sender = ""
     if spec.get("no_reply") is True:
-        return no_reply_hint(has_sender=bool(sender))
+        return NO_REPLY_HINT if source_kind == "cli" else ""
     if not sender:
         return ""
     command = send_command(_token(spec.get("message_sender")) or sender, number=spec.get("message_number"))
-    if spec.get("settles") is True:
-        return f"Write back if something is asked or still open, with {command}."
     return (
         f"Write back with {command} when the work is done, when you need a decision, "
         "or when a problem changes the plan; not for progress."
     )
 
 
-def released_harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
-    """``harness_hint`` as releases before ``vibe send`` guidance wrote it, to recognize it in stored inputs."""
+def released_harness_hints(spec: Mapping[str, Any], *, receiver: Any = None) -> tuple[str, ...]:
+    """What ``harness_hint`` says and what releases before it wrote, to recognize it in stored inputs."""
     hint = harness_hint(spec, receiver=receiver)
-    if hint.startswith("No reply needed."):
-        return no_reply_hint(has_sender=False)
+    if spec.get("no_reply") is True:
+        return hint, NO_REPLY_HINT, f"{NO_REPLY_HINT} If you do not do it, tell the sender."
     if not hint.startswith("Write back with "):
-        return hint
+        return (hint,)
     sender = _token(spec.get("source_actor"))
     bot = _BOT_SESSION.fullmatch(sender)
     target = f"--bot {bot.group(1)}" if bot else f"--session-id {sender}"
-    return (
+    return hint, (
         "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
         f"not for progress. Report to {_mention(sender)} with "
         f"`vibe agent run {target} --message-file - <<'MSG_END'`."
@@ -531,23 +532,15 @@ def harness_members(spec: Mapping[str, Any]) -> tuple[tuple[str, str, str], ...]
     return tuple((str(label), str(hint), str(late)) for label, hint, late in members) if isinstance(members, (list, tuple)) else ()
 
 
-#: The label of a letter that answers one of the reader's own (``harness_source``).
-_ANSWERS = re.compile(r"message from \S+/[0-9]+, answers your [0-9]")
-
-
-def _owed(label: str, hint: str) -> tuple[str, str]:
+def _owed(hint: str) -> tuple[str, str]:
     """What a letter asks of its reader: the fact in its line, and the sentence that explains it.
 
     That somebody waits is a fact: a letter can be in work for hours, and the sentence be condensed away in the meantime.
-    One that answers the reader can be a mere "thank you", for which "when done" made models thank in turn. Or it tells how
-    to go on with a job, and its sender waits for that (Product, 2026-12-27). The record cannot tell the two apart.
     """
-    if hint.startswith("No reply needed."):
-        return "no reply needed", NO_REPLY_HOW if hint != no_reply_hint(has_sender=False) else ""
-    if hint.startswith("Write back if "):
-        return "write back if something is asked or still open", ""
+    if hint == NO_REPLY_HINT:
+        return "no reply needed", ""
     if hint.startswith("Write back with "):
-        return ("write back if something is asked or still open", "") if _ANSWERS.match(label) else ("write back when done", WRITE_BACK_HOW)
+        return "write back when done", WRITE_BACK_HOW
     return "", ""
 
 
@@ -917,7 +910,7 @@ class AgentInputMetadata:
         if len(self.harness_members) < 2:
             return ()
         return tuple(
-            ", ".join(filter(None, (label, late.removesuffix("."), _owed(label, hint)[0])))
+            ", ".join(filter(None, (label, late.removesuffix("."), _owed(hint)[0])))
             for label, hint, late in self.harness_members
         )
 
@@ -978,7 +971,7 @@ class AgentInputMetadata:
             reports = [hint for hint in self.harness_hints if hint.startswith(("No reply needed.", "Write back with ", "Write back if "))]
             members = self.harness_members or ((self.harness_source, reports[0] if reports else "", ""),)
             label, hint, late = members[0]
-            how.extend(sentence for whose, asks, _ in members if (sentence := _owed(whose, asks)[1]))
+            how.extend(sentence for _, asks, _ in members if (sentence := _owed(asks)[1]))
             if self.harness_late_warning:
                 how.append(LATE_HOW)
             own.extend(f"[{line}]" for line in self.harness_hints if line not in reports)
@@ -989,7 +982,7 @@ class AgentInputMetadata:
             else:
                 if label.endswith(_NO_ANSWER):
                     body = ""
-                following = [time, _owed(label, hint)[0], *waiting]
+                following = [time, _owed(hint)[0], *waiting]
                 facts = [label, self.place, late.removesuffix(".") if any(following) else late, *following]
             mark = "[" if label.startswith(_IM_ROOM) else HARNESS_MARKER + " "  # A person in a chat app is none of the Harness.
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")

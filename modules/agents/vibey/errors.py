@@ -115,6 +115,12 @@ def error_text(
     )
 
 
+def sender_text(kind: Optional[str], copy: str, lang: str) -> str:
+    """The reason as whoever sent the work reads it: an Agent or, of a Task or a Watch, the user. For safety it also says what to
+    do next, which the ``copy`` in the chat does not."""
+    return i18n_t("vibeyAgent.error.safetyForSender", lang) if kind == "safety" else copy
+
+
 def refusal_provider_label(provider: Optional[str], lang: str, *, source_name: Optional[str] = None) -> str:
     """Human-readable provider name using existing vendor labels and catalog fallback."""
     raw = (provider or "").strip()

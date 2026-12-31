@@ -535,14 +535,14 @@ bind vr-a3x9k2
 | `vibe restart` | 停止后重新启动 |
 | `vibe status` | 以 JSON 信封输出运行状态 |
 | `vibe doctor` | 运行诊断；`vibe doctor repair` 显式执行安全修复 |
-| `vibe remote` | 引导式配置 Avibe Cloud 远程 Web UI |
+| `vibe remote` | 绑定这台电脑，开启远程访问 |
 | `vibe screenshot` | 截取本机桌面截图 |
 | `vibe version` | 查看当前版本 |
 | `vibe check-update` | 检查是否有新版本 |
 | `vibe upgrade` | 升级到最新版 |
 | `vibe agent ...` | 管理 Avibe Agent，并直接运行 Agent |
 | `vibe runs ...` | 查看和取消 Agent Run 记录 |
-| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | 谁在等你、你派出了什么、你在等什么（`--all` 加上伙伴和其他所有正在运行或最近 24 小时活跃的；`--session-id` 完整显示一个 Session）。`vibe who set '<line>' \| --clear` 写这个 Session 自己的一行。 |
+| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | 谁在等你、你派出了什么、你在等什么（`--all` 加上伙伴和其他所有正在运行或最近 24 小时活跃的；`--session-id` 完整显示一个 Session）。`vibe who set '<line>' \| --clear` 写这个 Session 自己的一行。`vibe who <地址> --label <词> \| --unlabel <词>` 给一位伙伴（`product`）或联系人（`qa@harbor`）加上或拿掉你的标签，对方看不到。 |
 | `vibe task ...` | 管理定时任务 |
 
 ### `vibe`
@@ -659,10 +659,9 @@ vibe doctor repair tmux --yes
 vibe remote
 ```
 
-- 启动 Avibe Cloud 远程访问的引导式配置
-- 先解释远程访问的作用，再请求 pairing key
-- 引导用户打开 `https://avibe.bot`，创建 remote-access bot，领取个人域名，并复制一次性 pairing key
-- 绑定后保存远程访问凭证，并启动安全 tunnel
+- 这台电脑还没有绑定时，和 `vibe remote login` 一样：给出一个链接，在任何设备上打开、登录、取名，再回到终端确认账号和地址
+- 已经绑定时，显示地址和隧道状态
+- 绑定后保存远程访问凭证、启动安全隧道；Avibe 没有运行时一并启动
 
 常用后续命令：
 
@@ -672,11 +671,7 @@ vibe remote start
 vibe remote stop
 ```
 
-如果你已经拿到 pairing key：
-
-```bash
-vibe remote pair vrp_abc123
-```
+不需要复制配对密钥。如果 avibe.bot 已经给过你一个，用 `vibe remote pair <密钥>`。
 
 重新绑定一台电脑，在那台电脑的终端里手动运行：
 
@@ -956,7 +951,7 @@ Session 或 fork）设置模型，该 Session 会沿用它。新 Session
 | 子命令 | 作用 |
 | --- | --- |
 | `vibe runs list` | 列出调用方 Session 最近的 run；`--session-id <id>` 查看其他 Session，`--global` 查看所有 Session |
-| `vibe runs show <run_id> [--brief]` | 查看单个 run |
+| `vibe runs show <run_id> [--brief]` | 查看单个 run，用它的 id，或 `vibe send` 打印的地址（`main/57`） |
 | `vibe runs cancel <run_id>` | 请求取消 run；若该 run 的输入已进入正在运行的 Session turn，会像 Session Stop 一样停止整个 turn，同一 turn 中的其他 run 也会一起停止 |
 
 ## 6. 推荐心智模型

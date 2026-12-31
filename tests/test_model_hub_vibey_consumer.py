@@ -1689,6 +1689,8 @@ async def test_terminal_response_origin_follows_its_carrier(
         headers = {"Authorization": f"Bearer {launch.gateway_token}"}
         if backend == "vibey":
             headers.update(launch.gateway_request_metadata)
+        elif backend == "opencode" and launch.gateway_request_metadata:
+            headers["x-avibe-opencode-route"] = json.dumps(launch.gateway_request_metadata)
         elif launch.gateway_request_metadata:
             headers["x-codex-turn-metadata"] = json.dumps(launch.gateway_request_metadata)
         async with aiohttp.ClientSession() as client:
@@ -1717,10 +1719,6 @@ async def test_terminal_response_origin_follows_its_carrier(
             ([sources[0].id] if fallback else []) + ([] if failure == "pre_admission" else [source.id])
         )
         record = service.provenance.get(turn_id)
-        if backend == "opencode":
-            # The native shared server has no exact turn discriminator.
-            assert record is None
-            return
         _validate("turn-provenance.schema.json", record)
         assert record["outcome"] == ("exhausted" if failure == "exhaustion" else "failed_terminal")
         if cause == "upstream":
@@ -2049,3 +2047,189 @@ def test_vibey_hint_only_names_newly_listed_first_party_chat_models(tmp_path):
     agent.sources.order = [replacement.id]
     assert service.agent_model_candidates("vibey")["new_model_ids"] == ["gpt-new"]
     assert "new_model_ids" not in service.agent_model_candidates("codex")
+
+
+@pytest.mark.asyncio
+async def test_offline_unverified_key_stays_standby_on_transport_error_and_seeds_vibey_once_when_checked(tmp_path):
+    """An API key saved while offline has no models yet: transport failures on refresh keep
+    it standby/unverified (never error), and once discovery later succeeds Vibey is seeded once.
+    """
+    from core.handlers.model_hub.adapter import DiscoveredModel
+    from core.handlers.model_hub.config_store import ModelHubError
+
+    service, store, announced = _seed_service(tmp_path, ModelHubConfig().to_payload(), [])
+    service.models_dev_catalog = lambda: TOOL_CATALOG
+    offline_key = _seed_source("src_offline001", 1, vendor="custom", protocol="openai_chat")
+    offline_key.verification_pending = f"vp_{'a' * 32}"
+    offline_key.credential_ref = "cred_offline_1"
+    await service._commit_new_source_locked(offline_key)
+
+    # Saved with models=[]: vibey_supply_pending stays True so Vibey is not left unseeded forever.
+    assert store.load().vibey_supply_pending is True
+    assert announced == []
+
+    # Offline refresh fails with transport error (no upstream_status): key stays standby/unverified.
+    async def transport_fail(_source, **_kwargs):
+        raise ModelHubError("discovery_failed", status=502)
+
+    service._discover = transport_fail
+    with pytest.raises(ModelHubError) as exc_info:
+        await service.refresh_source("src_offline001")
+    assert exc_info.value.code == "discovery_failed"
+    stored = service._source(store.load(), "src_offline001")
+    assert stored.state.status == "standby"
+    assert stored.verification_pending == f"vp_{'a' * 32}"
+    assert store.load().vibey_supply_pending is True
+
+    # Online refresh succeeds: populates models and seeds Vibey once.
+    async def online_discover(_source, **_kwargs):
+        return [DiscoveredModel(id="chat-1"), DiscoveredModel(id="chat-2")]
+
+    service._discover = online_discover
+    await service.refresh_source("src_offline001")
+    config = store.load()
+    assert config.vibey_supply_pending is False
+    assert config.agents["vibey"].sources.order == ["src_offline001"]
+    assert [m.id for m in config.agents["vibey"].models] == ["chat-1"]
+    assert announced == ["vibey"]
+
+    # A second refresh does not re-seed Vibey.
+    await service.refresh_source("src_offline001")
+    assert [m.id for m in store.load().agents["vibey"].models] == ["chat-1"]
+    assert announced == ["vibey"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_source_still_marks_error_on_rejected_unverified_key_and_verified_key_transport_error(tmp_path):
+    """Preserving standby on offline transport error is scoped strictly to never-verified API keys:
+    a 401/403 rejection on an unverified key and any transport failure on a previously verified key
+    still mark the source error.
+    """
+    from core.handlers.model_hub.config_store import ModelHubError
+
+    unverified = _seed_source("src_unver401", 1, vendor="openai", protocol="openai_responses")
+    unverified.verification_pending = f"vp_{'b' * 32}"
+    unverified.credential_ref = "cred_unver_1"
+    verified = _seed_source("src_verifnet", 2, "gpt-5", vendor="openai", protocol="openai_responses")
+    verified.verification_pending = None
+    verified.credential_ref = "cred_verif_1"
+    service, _store, _announced = _seed_service(tmp_path, ModelHubConfig().to_payload(), [])
+    await service._commit_new_source_locked(unverified)
+    await service._commit_new_source_locked(verified)
+
+    async def auth_rejected(_source, **_kwargs):
+        raise ModelHubError(
+            "discovery_failed",
+            status=502,
+            detail="modelHub.errors.authentication_failed",
+            data={"upstream_status": 401},
+        )
+
+    service._discover = auth_rejected
+    with pytest.raises(ModelHubError):
+        await service.refresh_source("src_unver401")
+    assert service._source(service.store.load(), "src_unver401").state.status == "error"
+
+    async def transport_fail(_source, **_kwargs):
+        raise ModelHubError("discovery_failed", status=502)
+
+    service._discover = transport_fail
+    with pytest.raises(ModelHubError):
+        await service.refresh_source("src_verifnet")
+    assert service._source(service.store.load(), "src_verifnet").state.status == "error"
+
+
+@pytest.mark.asyncio
+async def test_later_discovery_does_not_overwrite_manually_configured_vibey_models(tmp_path):
+    """If a user saves an offline key, leaves setup, and manually configures Vibey models
+    while vibey_supply_pending is still True, a subsequent discovery must not overwrite them.
+    """
+    from vibe.model_hub_runtime.adapter import DiscoveredModel
+
+    service, store, announced = _seed_service(tmp_path, ModelHubConfig().to_payload(), [])
+    service.models_dev_catalog = lambda: TOOL_CATALOG
+    offline_key = _seed_source("src_manual001", 1, vendor="custom", protocol="openai_chat")
+    offline_key.verification_pending = f"vp_{'c' * 32}"
+    offline_key.credential_ref = "cred_manual_1"
+    await service._commit_new_source_locked(offline_key)
+    assert store.load().vibey_supply_pending is True
+
+    # User manually configures Vibey via Settings -> Models while pending was True.
+    await service.set_agent_models(
+        "vibey",
+        [],
+        [{"id": "user-picked-model", "origin": "manual"}],
+    )
+    after_manual = store.load()
+    assert after_manual.vibey_supply_pending is False
+    assert after_manual.agents["vibey"].sources.order == ["src_manual001"]
+    assert [m.id for m in after_manual.agents["vibey"].models] == ["user-picked-model"]
+    assert announced == ["vibey"]
+    announced.clear()
+
+    # Even if vibey_supply_pending were still True (e.g. direct config load), _seed_vibey
+    # must still refuse to overwrite an existing manual Vibey catalog.
+    stale_pending = store.load()
+    stale_pending.vibey_supply_pending = True
+    store.save(stale_pending)
+
+    async def online_discover(_source, **_kwargs):
+        return [DiscoveredModel(id="chat-1"), DiscoveredModel(id="chat-2")]
+
+    service._discover = online_discover
+    await service.refresh_source("src_manual001")
+    after_refresh = store.load()
+    assert after_refresh.vibey_supply_pending is False
+    assert [m.id for m in after_refresh.agents["vibey"].models] == ["user-picked-model"]
+    assert announced == []
+
+
+@pytest.mark.asyncio
+async def test_offline_key_set_up_later_seeds_vibey_on_background_discovery_and_reconcile(tmp_path):
+    """After an offline key is saved with empty models and the user leaves setup ('Set up later'),
+    both background listing discovery and start_vibey_without_models seed Vibey once models arrive.
+    """
+    from vibe.model_hub_runtime.adapter import DiscoveredModel
+
+    service, store, announced = _seed_service(tmp_path, ModelHubConfig().to_payload(), [])
+    service.models_dev_catalog = lambda: TOOL_CATALOG
+    offline_key = _seed_source("src_bgseed001", 1, vendor="custom", protocol="openai_chat")
+    offline_key.verification_pending = f"vp_{'d' * 32}"
+    offline_key.credential_ref = "cred_bgseed_1"
+    await service._commit_new_source_locked(offline_key)
+    assert store.load().vibey_supply_pending is True
+    assert store.load().agents["vibey"].sources.order == []
+
+    # Simulate background listing discovery populating models when the machine comes online.
+    async def bg_discover(_source, **_kwargs):
+        return [DiscoveredModel(id="chat-1")]
+
+    service._discover = bg_discover
+    await service._refresh_listed_source_in_background("src_bgseed001")
+    after_bg = store.load()
+    assert after_bg.vibey_supply_pending is False
+    assert after_bg.agents["vibey"].sources.order == ["src_bgseed001"]
+    assert [m.id for m in after_bg.agents["vibey"].models] == ["chat-1"]
+    assert announced == ["vibey"]
+
+    # Also prove start_vibey_without_models seeds when vibey_supply_pending is still True
+    # and models have already landed on the source.
+    service2, store2, announced2 = _seed_service(tmp_path / "reconcile", ModelHubConfig().to_payload(), [])
+    service2.models_dev_catalog = lambda: TOOL_CATALOG
+    offline_key2 = _seed_source("src_recseed001", 1, vendor="custom", protocol="openai_chat")
+    await service2._commit_new_source_locked(offline_key2)
+    assert store2.load().vibey_supply_pending is True
+
+    populated = store2.load()
+    service2._source(populated, "src_recseed001").models = [
+        ModelHubModelConfig(id="chat-1", provenance="discovered"),
+    ]
+    store2.save(populated)
+
+    seeded = await service2.start_vibey_without_models()
+    assert seeded == ["chat-1"]
+    after_reconcile = store2.load()
+    assert after_reconcile.vibey_supply_pending is False
+    assert after_reconcile.agents["vibey"].sources.order == ["src_recseed001"]
+    assert [m.id for m in after_reconcile.agents["vibey"].models] == ["chat-1"]
+    assert announced2 == ["vibey"]
