@@ -31,7 +31,7 @@ SPEECH_USE = "read-aloud"
 _ROOM = ((10, 10), (22, 10), (50, 14))
 #: The most in any piece: a sentence that is longer is cut, and one that is too short takes the next along up to this.
 _MOST = 50
-#: A letter of an alphabet takes about a third of the time a Chinese character does.
+#: A letter of a word takes about a third of the time a Chinese character does; a figure or a capital is said by itself.
 _LETTER = 0.35
 
 _END = re.compile(r"(?:[。！？!?；;…]+|\.(?=\s|$))[\"'”’」』）)\]]*\s*")
@@ -40,22 +40,35 @@ _GAP = re.compile(r"\s+")
 _CLOSED = re.compile(r"[。！？!?；;…，,、：:.][\"'”’」』）)\]]*$")
 
 
+def _one(char: str) -> float:
+    return 1 if ord(char) >= 0x2E80 or char.isdigit() or char.isupper() else _LETTER
+
+
 def _width(text: str) -> float:
-    return sum(1 if ord(char) >= 0x2E80 else _LETTER for char in text)
+    return sum(map(_one, text))
 
 
 def _fits(text: str) -> int:
     """How many characters of it one piece can hold."""
     room = _MOST
     for n, char in enumerate(text[:MAX_SPEECH_CHARS]):
-        room -= 1 if ord(char) >= 0x2E80 else _LETTER
+        room -= _one(char)
         if room < 0:
             return n
     return min(len(text), MAX_SPEECH_CHARS)
 
 
+def _unless_id(token: re.Match[str]) -> str:
+    """A hash or an id, ``c27d518f4bd2`` or ``msg_0065f3c8``, is no word: said, it is a dozen letters and figures. A name with
+    a number in it, ``iPhone18Pro``, is one."""
+    kinds = [char.isdigit() for char in token[0] if char.isalnum()]
+    turns = sum(a != b for a, b in zip(kinds, kinds[1:]))
+    return "" if turns >= 3 or turns and re.fullmatch(r"[0-9a-f]+", token[0]) else token[0]
+
+
 def _sayable(text: str) -> str:
-    """Without pictures and arrows, which a voice names or stumbles over."""
+    """Without pictures and arrows, which a voice names or stumbles over, and without ids."""
+    text = re.sub(r"(?<![\w-])[\w-]{7,}", _unless_id, text, flags=re.ASCII)
     kept = (" " if ord(char) >= 0x2190 and unicodedata.category(char) in {"So", "Sk", "Sm", "Cf", "Mn"} else char for char in text)
     return " ".join("".join(kept).split())
 

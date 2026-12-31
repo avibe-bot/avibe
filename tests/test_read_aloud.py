@@ -64,6 +64,15 @@ def test_pieces_fit_the_road_and_lose_nothing(text):
     assert all(read_aloud._width(piece) >= 7 for piece in pieces[:-1])
 
 
+def test_a_hash_or_an_id_is_no_word_and_a_name_with_a_number_is():
+    said = lambda text: " ".join(read_aloud.pieces(text))  # noqa: E731
+    assert said("两条回信都收到了：run `0453b27da4ed` 和 msg_0065f3c8f8a5，已合入 cbef202c。") == "两条回信都收到了：run 和 ，已合入 。"
+    kept = "iPhone18Pro 和 gemini-4-neon-high 都试过，3.3.0rc7 在 2026-12-31 装好，用了 1234567 字，编号 PR7238。"
+    assert "".join(said(kept).split()) == "".join(kept.split())
+    # Figures and capitals are said one by one, so a piece holds fewer of them.
+    assert max(map(len, read_aloud.pieces("0123456789" * 30))) == 50
+
+
 def test_the_first_piece_is_heard_soon_and_the_second_is_there_in_time():
     # The first two may end at a comma, no later one.
     assert read_aloud.pieces("可以，不过先说清楚：我对你的了解还很有限，下面只是基于我们互动的印象，不是人格定论。而且还有一句，它也有逗号，而且还相当长，所以不在逗号处断开。") == [
