@@ -2074,7 +2074,7 @@ def test_mh_mig_015_static_keys_migrate_from_saved_configuration_without_upstrea
         # A refused call may resurface only as a generic conflict; name it.
         assert adapter.upstream_calls == []
         assert catalog_requests == []
-    assert set(result) == {"applied", "sources", "added_to"}
+    assert set(result) == {"applied", "sources", "added_to", "silent_projects", "shell_kept"}
     assert result["applied"] == len(items)
     config = _assert_canonical_round_trip(store.config)
     by_id = {source.id: source for source in config.sources}
