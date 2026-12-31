@@ -15,7 +15,7 @@ import pytest
 
 import core.agent_core.agent.loop as loop
 from config.v2_config import ModelHubBackendModelConfig, ModelHubRouteConfig, ModelHubRouteHopConfig
-from core.agent_core.messages import TextBlock
+from core.agent_core.messages import TextBlock, ToolCallBlock
 from core.agent_core.tools.base import ToolResult
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
@@ -55,7 +55,10 @@ def part(index: int, names: list[str]) -> str:
 
 
 class Fenced:
-    """The real tool. A model's words run nothing here, and it reaches the work folder and its own scratch folder only."""
+    """The real tool. A model's words run nothing here, and it reaches the work folder and its own scratch folder only.
+    What it says with ``vibe send`` is written down, and it is told that it was sent."""
+
+    sent: list[str] = []
 
     def __init__(self, real, roots):
         self.real, self.roots, self.spec = real, roots, real.spec
@@ -64,6 +67,10 @@ class Fenced:
         return getattr(self.real, name)
 
     async def execute(self, arguments, context):
+        command = str(arguments.get("command", ""))
+        if self.spec.name == "bash" and re.match(r"\s*vibe send\b", command):
+            self.sent.append(command)
+            return ToolResult((TextBlock(f"Sent as {SESSION}/{900 + len(self.sent)}."),))
         path = self.roots[0] / str(arguments.get("path", ".."))
         if self.spec.name not in ("read", "edit", "write") or not any(root.resolve() in path.resolve().parents for root in self.roots):
             return ToolResult((TextBlock("Not available in this folder. Use read, with the name of a file of this folder."),), is_error=True)
@@ -165,12 +172,14 @@ async def test_compacted_in_the_middle(tmp_path, monkeypatch, engine, session, p
         shape = [(frame["mode"], frame.get("outcome") or frame["reason"]) for frame in frames]
         stale = [index for index, (mode, how) in enumerate(shape) if how == "not_sent" and mode != "direct_full"]
         after = shape[stale[0] + 1:] if stale else []
-        answers = [words(row) for row in rows if row.kind == "response" and re.search(r"TOTAL\W+\d+", words(row))]
+        total = re.compile(r"TOTAL\W+\d+")
+        # With "vibe send" that is what a person reads, else the last words.
+        answers = [each for each in Fenced.sent if total.search(each)] or [words(row) for row in rows if row.kind == "response" and total.search(words(row))]
         everything = "\n".join(logged)
         log = [line for line in logged if "Model Hub sen" in line or "not admitted" in line or "run failed" in line]
-        facts.update(rows=kinds, frames=[f"{mode}:{how}" for mode, how in shape], answers=answers, log=log[:30], terminals=str(h.controller.terminals)[-300:],
+        facts.update(sent=len(Fenced.sent), tools=[block.name for row in rows if row.kind == "response" for block in row.message.content if isinstance(block, ToolCallBlock)], rows=kinds, frames=[f"{mode}:{how}" for mode, how in shape], answers=answers, log=log[:30], terminals=str(h.controller.terminals)[-300:],
                      errors=str(h.controller.terminal_errors)[-600:], commit=subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
-                     engine=manager.bundled_manifest().asset_release_tag, reads=sum(kind == "tool_result" for kind in kinds))
+                     engine=manager.bundled_manifest().payload.get("asset_release_tag"), reads=sum(kind == "tool_result" for kind in kinds))
         verdict.update({
             "the turn came to its end, with the right sum, said once": len(answers) == 1 and str(sum(NUMBERS)) in answers[0] and kinds[-1] == "response",
             "it was compacted in the middle: files were read before it and after it": bool(cuts) and "tool_result" in kinds[:cuts[0]] and "tool_result" in kinds[cuts[-1]:],

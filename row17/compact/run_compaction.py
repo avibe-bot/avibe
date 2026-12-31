@@ -156,8 +156,8 @@ class Forwarder:
 class Pretend:
     """Only for --rehearse: a provider that reads the files one by one, writes the summary, and remembers per connection."""
 
-    def __init__(self, files: int):
-        self.files, self.read, self.rounds, self.n = files, 0, 0, 0
+    def __init__(self, sends: bool):
+        self.sends, self.told, self.rounds, self.n = sends, False, 0, 0
 
     def answer(self, items: list) -> list[dict]:
         whole = json.dumps(items, ensure_ascii=False)
@@ -181,10 +181,12 @@ class Pretend:
             named = re.search(r"THE NEXT PART IS (\S+?\.txt)", last)
             first = re.search(r"Begin with (\S+?\.txt)", whole)
             if named or not outputs:
-                self.read += 1
                 item = call("read", path=(named or first)[1])
+            elif self.sends and not self.told:
+                self.told = True
+                item = call("bash", command=f"vibe send ses_main <<'MSG_END'\nTOTAL {self.total}\nMSG_END")
             else:
-                item = say(f"TOTAL {self.total}")
+                item = say("{}" if self.sends else f"TOTAL {self.total}")
         begun = {**item, "status": "in_progress", **({"arguments": ""} if "arguments" in item else {"content": []})}
         shown = ({"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": item["id"], "delta": item["arguments"]} if "arguments" in item
                  else {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": item["id"], "delta": item["content"][0]["text"]})
@@ -223,7 +225,7 @@ async def serve(handler) -> tuple[web.AppRunner, int]:
 
 
 async def once(tree: Path, out: Path, live: bool, number: int) -> dict:
-    guest, pretend, runners = "sk-made-up-" + secrets.token_hex(16), Pretend(6), []
+    guest, pretend, runners = "sk-made-up-" + secrets.token_hex(16), Pretend(sends=number % 2 == 0), []
     target = RELAY
     if not live:
         runner, port = await serve(pretend.handle)
