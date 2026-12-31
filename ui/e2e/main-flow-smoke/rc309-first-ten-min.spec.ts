@@ -294,7 +294,7 @@ async function fillCustomApiKeyInDialog(
 }
 
 async function sendComposerMessage(page: Page, text: string): Promise<void> {
-  const editor = page.locator('[contenteditable="true"]').first();
+  const editor = page.locator('textarea, [contenteditable="true"]').first();
   await expect(editor, 'Composer must be visible').toBeVisible({ timeout: 20_000 });
   await editor.click();
   await page.keyboard.type(text);
@@ -377,10 +377,12 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
 
       // 4. Press Back to intro -> confirm intro -> go forward to providers again!
       const backIntroBtn = page.getByRole('button', { name: lang === 'zh' ? /返回介绍/ : /Back to introduction/i }).first();
-      await expect(backIntroBtn, 'Providers screen must offer Back to intro button').toBeVisible({ timeout: 10_000 });
+      await expect(backIntroBtn, 'Providers screen must offer Back to intro button').toBeEnabled({ timeout: 15_000 });
+      await page.waitForTimeout(600);
       await backIntroBtn.click();
       await expect(page.getByRole('button', { name: lang === 'zh' ? /立即开始/ : /Get started/i }).first()).toBeVisible({ timeout: 15_000 });
       await captureScreen(page, outWithProvider, '04-back-to-intro');
+      await page.waitForTimeout(500);
       await page.getByRole('button', { name: lang === 'zh' ? /立即开始/ : /Get started/i }).first().click();
       await expect(page.getByText(lang === 'zh' ? /添加模型供应商/ : /Add model providers/i).first()).toBeVisible({ timeout: 20_000 });
 
@@ -443,20 +445,20 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
 
       // 10b. Pick Vibey's recommended model (Claude Sonnet 4.5) so Enter workspace becomes enabled!
       const pickModelBtn = page.locator('button').filter({ hasText: /Claude Sonnet 4\.5|claude-sonnet-4-5/i }).first();
-      if ((await pickModelBtn.count()) > 0 && (await pickModelBtn.isVisible())) {
-        await pickModelBtn.click();
-        await page.waitForTimeout(500);
-      }
+      await expect(pickModelBtn, 'Assistants screen must offer Claude Sonnet 4.5 model button for Vibey').toBeVisible({ timeout: 25_000 });
+      await pickModelBtn.click();
       const enterBtnCheck = page.getByRole('button', { name: lang === 'zh' ? /进入工作台/ : /Enter workspace/i }).first();
       await expect(enterBtnCheck, 'Enter workspace button must be enabled after picking Vibey model').toBeEnabled({ timeout: 20_000 });
       await captureScreen(page, outWithProvider, '11b-assistants-model-picked');
 
       // 11. Press Back to providers -> verify provider still in Model Hub -> go forward to assistants -> model still chosen!
       const backProvBtn = page.getByRole('button', { name: lang === 'zh' ? /返回供应商/ : /Back to providers/i }).first();
-      await expect(backProvBtn, 'Assistants screen must offer Back to providers button').toBeVisible({ timeout: 10_000 });
+      await expect(backProvBtn, 'Assistants screen must offer Back to providers button').toBeEnabled({ timeout: 15_000 });
+      await page.waitForTimeout(500);
       await backProvBtn.click();
       await expect(page.getByText(lang === 'zh' ? /已接入模型网关|已连接|个模型/ : /In Model Hub|Connected|\d+ model/i).first()).toBeVisible({ timeout: 15_000 });
       await captureScreen(page, outWithProvider, '12-back-to-providers');
+      await page.waitForTimeout(500);
       await page.getByRole('button', { name: lang === 'zh' ? /继续，选择 AI 助手/ : /Continue to assistants/i }).first().click();
       await expect(page.getByText(lang === 'zh' ? /选择你的 AI 助手/ : /Choose your AI assistants/i).first()).toBeVisible({ timeout: 20_000 });
 
@@ -470,8 +472,8 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       await captureScreen(page, outWithProvider, '13-remote-access');
       await remoteSkipBtn.click();
 
-      // 13. Land in Workbench / Main chat!
-      await expect(page.locator('[contenteditable="true"]').first(), 'Skipping remote access must land on Workbench with composer ready').toBeVisible({ timeout: 25_000 });
+      // 13. Land in Workbench / Main chat! (Home composer uses <textarea>, chat page uses [contenteditable="true"])
+      await expect(page.locator('textarea, [contenteditable="true"]').first(), 'Skipping remote access must land on Workbench with composer ready').toBeVisible({ timeout: 25_000 });
       await captureScreen(page, outWithProvider, '14-workbench-landed');
 
       // 14. Impatient 1st message the moment composer allows it -> record wait time & waiting state!
@@ -557,7 +559,7 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       }
 
       // Land in Workbench / Main chat without a provider!
-      await expect(page.locator('[contenteditable="true"]').first(), 'Set up later must land in Workbench with composer visible').toBeVisible({ timeout: 25_000 });
+      await expect(page.locator('textarea, [contenteditable="true"]').first(), 'Set up later must land in Workbench with composer visible').toBeVisible({ timeout: 25_000 });
       await captureScreen(page, outSetUpLater, 'L03-later-chat-landed');
 
       // Send 1st message with NO provider configured -> record exact response & button!
@@ -608,7 +610,7 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         }
       }
 
-      await expect(page.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 20_000 });
+      await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 20_000 });
       await expect(page.locator('main').getByText('FTM_LATER_NO_PROVIDER', { exact: false }).first(), 'Returning by clicks must land back in the SAME chat showing the earlier message').toBeVisible({ timeout: 15_000 });
       await captureScreen(page, outSetUpLater, 'L08-later-back-in-same-chat');
 
@@ -677,7 +679,7 @@ test('FTM NegCtrl: poisoned standin reply MUST fail strict reply check while cle
     await negEnter.click();
     const remoteSkip = page.getByRole('button', { name: /Later, go to the workbench|Go to the workbench/i }).first();
     if (await remoteSkip.isVisible({ timeout: 10_000 }).catch(() => false)) await remoteSkip.click();
-    await expect(page.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 25_000 });
+    await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 25_000 });
 
     // 1. Intentional RED: standin returns WRONG_UNRELATED_POISON_TEXT -> strict standin check MUST FAIL!
     await sendComposerMessage(page, 'FTM_NEGCTRL_POISON test poisoned reply');
