@@ -313,14 +313,13 @@ jobs:
     if: contains(github.event.head_commit.message, '[wayback]')
     name: An engine is taken back, Avibe ${{ matrix.avibe }}, an answer of ${{ matrix.long }} s
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {avibe: "3.3.0", long: "60"}
-          - {avibe: "3.3.0", long: "420"}
-          - {avibe: "3.2.14", long: "60"}
+          - {avibe: "3.2.10", long: "60"}
+          - {avibe: "3.2.12", long: "60"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

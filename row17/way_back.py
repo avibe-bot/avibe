@@ -45,7 +45,16 @@ try:
     a.start()
     service = scene.Service(f"http://127.0.0.1:{e.PORT}")
     a.run_engine()
-    e.until(lambda: a.engine() == e.binary(NEW), "the newer engine runs", 480)
+    seen, began = None, time.monotonic()
+    while a.engine() != e.binary(NEW):  # The regular check comes every 12 to 18 minutes.
+        now = {**a.facts(), "list_reads": len(e.requests), "recorded": bool(list(a.data.rglob("channel/state.json")))}
+        if now != seen:
+            print(f"    {time.monotonic() - began:5.0f} s  {json.dumps(now)}", flush=True)
+            seen = now
+        if time.monotonic() - began > 25 * 60:
+            raise SystemExit("the newer engine does not run after 25 minutes")
+        time.sleep(3)
+    print(f"    the newer engine runs after {time.monotonic() - began:.0f} s, nobody touched anything", flush=True)
     chat = scene.prepare(service, WORK)
     e.say("the first list", runs="the newer engine", chat_answered_after=scene.answered(service, chat, 1, 90), **a.facts())
 
