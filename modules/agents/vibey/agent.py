@@ -2896,9 +2896,10 @@ class VibeyAgent(BaseAgent):
                 notice="" if prefix else f"[The folder {unavailable} does not answer. Its AGENTS.md and Skills could not be read.]",
             )
             # Defer the normal PATH check to the command's own folder read.
-            # A busy workspace cannot tell us whether Git is missing.
+            # A busy or silent workspace cannot tell us whether Git is missing,
+            # and it may answer again long before this Turn ends.
             return _FolderInputs(sections, None, (), self._turn_environment(request, None), False,
-                                 key if prefix else None, prefix, defer_command_path=saved_only)
+                                 key if prefix else None, prefix, defer_command_path=True)
 
         unavailable = cwd
         try:
@@ -3731,9 +3732,7 @@ class VibeyAgent(BaseAgent):
         if provenance and provenance['platform_specific'].get('im_origin'):
             return not topic_of(delivery), True
         with suppress(Exception):  # Missing optional origin evidence must not reject an input.
-            from core.show_session_events import SHOW_TRIGGER_KIND
-            page = payload['source'] == payload['author'] == 'harness' and payload['author_name'] in SHOW_TRIGGER_KIND.values()
-            return False, page or delivery_store.person_input(conn, delivery, snapshot=payload)
+            return False, delivery_store.sent_by_person(conn, delivery, payload=payload)
         return False, False
 
     def _waiting_person_at(self, turn_id: str) -> float | None:

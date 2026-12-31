@@ -259,6 +259,22 @@ const designFrames = frames([
     click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
     hover: undefined,
   }),
+  screen('scan-silent-folder', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（已有供应商）', {
+    sources: [anthropicKey],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }),
+  screen('scan-silent-folder-phone', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（已有供应商，手机）', {
+    sources: [anthropicKey],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }, { width: 390, height: 844 }),
+  screen('scan-silent-folder-empty', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（未添加供应商）', {
+    sources: [],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }),
+  screen('scan-silent-folder-empty-phone', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（未添加供应商，手机）', {
+    sources: [],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }, { width: 390, height: 844 }),
 ]);
 
 export default designFrames;

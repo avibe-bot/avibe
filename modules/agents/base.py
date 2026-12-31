@@ -17,7 +17,9 @@ from core.agent_input import AgentInputMetadata, ComposedInput
 from core.agent_session_context import resolve_context_agent_session_target
 from core.agent_output import DeliveryReceipt, Reply, TurnEnd, TurnOutcome, emit_output
 from core.citations import CitationBundle
+from core.folder_health import read_folder
 from core.message_output import MessageOutput, terminal_turn_output
+from core.native_dispatch_phase import backend_dispatch_attempted
 from core.reply_enhancer import strip_silent_blocks
 from core.runtime_activation import RuntimeActivationIdentity
 
@@ -43,6 +45,10 @@ def message_with_files(message: str, files: Sequence[FileAttachment] | None) -> 
             lines.append(f"- {label}: {file.local_path} ({file.mimetype}{size})")
     file_info = "\n".join(lines)
     return f"{message}{file_info}" if message.strip() else file_info.lstrip()
+
+
+class NativeHistoryLost(Exception):
+    """Nothing was sent, and the Session is free of the conversation its program has lost: start the Turn once more."""
 
 
 @dataclass
@@ -147,6 +153,90 @@ class BaseAgent(ABC):
         if callable(getter):
             return getter(context)
         return self.im_client
+
+    def native_store(self) -> Optional[Path]:
+        """The folder this program keeps its conversations in, as its next start uses it. None where that is not known."""
+        return None
+
+    def holds_native(self, native_session_id: str) -> bool:
+        """Whether the store has the conversation, where a message that went out does not prove it. Blocking."""
+        return True
+
+    def _own_native_row(self, request: AgentRequest) -> Optional[str]:
+        """The Session whose own conversation this message goes on, not a subagent's."""
+        payload = getattr(request.context, "platform_specific", None) or {}
+        if payload.get("backend_base_session_id") or self._uses_namespaced_backend_session(
+            request.context, subagent_name=getattr(request, "subagent_name", None),
+        ):
+            return None
+        return str(self._reserved_agent_session_id(request.context) or payload.get("agent_session_id") or "") or None
+
+    async def remember_native_store(self, request: AgentRequest) -> None:
+        """Keep with the chat where its program has its conversation, once a message has gone out to it.
+
+        Only that lets a later start tell a conversation that is gone from one it looks for in another home.
+        """
+        store, session_id = self.native_store(), self._own_native_row(request)
+        if store is None or session_id is None or backend_dispatch_attempted(request.context) is not True:
+            return
+        from storage import agent_session_rows as rows
+        from storage.db import get_cached_sqlite_engine
+
+        seen = self.__dict__.setdefault("_native_stores_seen", {})
+
+        def bound() -> str:
+            with get_cached_sqlite_engine().connect() as conn:
+                return rows.native_of(conn, session_id, self.name)
+
+        def look(native: str) -> Optional[str]:
+            identity = rows.native_store_identity(store)
+            known = seen.get(session_id) == (native, identity)
+            return None if known or not self.holds_native(native) else identity
+
+        def keep(native: str, identity: str) -> None:
+            with get_cached_sqlite_engine().begin() as conn:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                rows.keep_native_store(conn, session_id, self.name, native, identity)
+
+        try:
+            native = await asyncio.to_thread(bound)
+            identity = await read_folder(store, partial(look, native)) if native else None
+            if identity is not None:
+                await asyncio.to_thread(keep, native, identity)
+                seen[session_id] = (native, identity)
+        except Exception:
+            logger.debug("Session %s: its %s store is not kept", session_id, self.name, exc_info=True)
+
+    async def leave_lost_native(self, request: AgentRequest, native_session_id: str) -> bool:
+        """Whether the chat can go on from Avibe's record, now that the program does not have its own.
+
+        The adapter then settles what it holds of this attempt and raises ``NativeHistoryLost``; else it reports the
+        loss as before. The link stays where the program looks in another folder than the one the conversation was
+        seen in, or where that is not known: then it can come back.
+        """
+        store, session_id = self.native_store(), self._own_native_row(request)
+        if store is None or session_id is None or backend_dispatch_attempted(request.context):
+            return False
+        if request.context.platform_specific.get("native_restart"):
+            return False  # Interrupted work goes on in the conversation that did it, or not at all.
+        from storage import agent_session_rows as rows
+        from storage.db import get_cached_sqlite_engine
+
+        def leave(identity: str) -> bool:
+            with get_cached_sqlite_engine().begin() as conn:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                return rows.leave_lost_native(
+                    conn, session_id, backend=self.name, native_session_id=native_session_id, store=identity)
+
+        try:
+            identity = await read_folder(store, partial(rows.native_store_identity, store))
+            left = await asyncio.to_thread(leave, identity)
+        except Exception:
+            logger.warning("Session %s could not leave its lost %s conversation", session_id, self.name, exc_info=True)
+            return False
+        if not left:
+            logger.info("Session %s keeps its %s conversation: it was not seen in the folder that is looked in", session_id, self.name)
+        return left
 
     def render_input(self, text: str, metadata: AgentInputMetadata | None) -> str:
         """Build a native request copy at the last write boundary."""

@@ -105,6 +105,11 @@ class MigrationConflictError(ValueError):
     pass
 
 
+class MigrationPausedError(MigrationConflictError):
+    """A confirmed takeover stands before a folder that does not answer or is away with its drive. Its journal stays,
+    and it goes on from there."""
+
+
 class MigrationCredentialsInvalidError(RuntimeError):
     """Custody transferred, but one or more grants require Hub reauthentication."""
 
@@ -2195,21 +2200,39 @@ def _check_files(edits: Iterable[NativeFileEdit], *, applied: bool = False) -> N
         edit.check(applied=applied)
 
 
+def _read_files(
+    edits: Iterable[NativeFileEdit], read: Callable[[NativeFileEdit], None], silent: type[MigrationConflictError],
+) -> None:
+    """A step that only reads has a limit for each folder. Behind it the caller lets go of its locks: every model
+    request takes them, and a start of Avibe waits for a takeover it finds unfinished."""
+    folders: dict[Path, list[NativeFileEdit]] = {}
+    for edit in edits:
+        folders.setdefault(edit.path.parent, []).append(edit)
+
+    def look(folder: Path) -> None:
+        # A drive that is unplugged takes the folder along. A file somebody changed or removed leaves it behind.
+        if any(edit.before is not None for edit in folders[folder]) and not folder.exists():
+            raise silent
+        for edit in folders[folder]:
+            read(edit)
+
+    try:
+        side_by_side(lambda folder: read_folder_sync(folder, lambda: look(folder)), folders)
+    except FolderTimeout:
+        raise silent from None
+
+
 def _check_applied_files(record: Mapping[str, Any]) -> None:
-    _check_files(map(NativeFileEdit.from_payload, record["files"]), applied=True)
+    _read_files(map(NativeFileEdit.from_payload, record["files"]), lambda edit: edit.check(applied=True), MigrationPausedError)
 
 
 def _compare_files(record: Mapping[str, Any]) -> None:
     """Most files of a record are only compared, one for each project and name. That comes before the first key is taken
-    out, the keychain's too, and with a limit: a project that falls silent now refuses the takeover, also at the next start."""
-    folders: dict[Path, list[NativeFileEdit]] = {}
-    for edit in map(NativeFileEdit.from_payload, record["files"]):
-        if edit.before == edit.after:
-            folders.setdefault(edit.path.parent, []).append(edit)
-    try:
-        side_by_side(lambda folder: read_folder_sync(folder, lambda: _check_files(folders[folder])), folders)
-    except FolderTimeout:
-        raise MigrationConflictError from None
+    out, the keychain's too: a project that falls silent now refuses the takeover, also at the next start."""
+    _read_files(
+        map(NativeFileEdit.from_payload, record["files"]),
+        lambda edit: edit.check() if edit.before == edit.after else edit.look(), MigrationConflictError,
+    )
 
 
 def _apply_files(record: Mapping[str, Any]) -> None:
@@ -2219,12 +2242,12 @@ def _apply_files(record: Mapping[str, Any]) -> None:
 
 
 def _restore_files(record: Mapping[str, Any]) -> None:
-    for raw in reversed(record["files"]):
-        edit = NativeFileEdit.from_payload(raw)
-        # A compare-only guard never owned any bytes. An external edit must
-        # stop forward publication, but cannot prevent rollback of our writes.
-        if edit.before != edit.after:
-            edit.apply(reverse=True)
+    # A compare-only guard never owned any bytes. An external edit must
+    # stop forward publication, but cannot prevent rollback of our writes.
+    ours = [edit for edit in map(NativeFileEdit.from_payload, reversed(record["files"])) if edit.before != edit.after]
+    _read_files(ours, NativeFileEdit.look, MigrationPausedError)
+    for edit in ours:
+        edit.apply(reverse=True)
 
 
 async def _revert_takeover(host: MigrationHost, record: dict[str, Any]) -> None:
@@ -2331,9 +2354,9 @@ async def _resume_takeover(
             # the dependency here cannot publish them. An unavailable runtime
             # must leave a working native login intact.
             await host._ensure_runtime_dependency()
+            await run_owned_in_thread(_compare_files, record)  # Can take seconds, so before the look at who is running.
             await verify_idle()
             await _verify_clean_native_stores(host, record)
-            await run_owned_in_thread(_compare_files, record)
             for edit in record.get("keychain", []):
                 await asyncio.to_thread(apply_keychain_edit, edit)
             await run_owned_in_thread(_apply_files, record)
@@ -2759,12 +2782,13 @@ async def apply_native_migration(
 
 
 async def recover_native_migration(host: MigrationHost) -> None:
-    """Recover confirmed work before CPA runtime recovery or native admission."""
-    record = host.migration_journal.load()
-    if record is None or record["phase"] == "complete":
-        return
-    host.migration_blocked_backends.update(record["backends"])
+    """Recover confirmed work before CPA runtime recovery or native admission, or later than that when it had to wait."""
     async with host._migration_lock:
+        # Read under the lock: a person's own Retry may have settled this very record meanwhile.
+        record = host.migration_journal.load()
+        if record is None or record["phase"] == "complete":
+            return
+        host.migration_blocked_backends.update(record["backends"])
         async with host.migration_guard(tuple(record["backends"])) as verify_idle:
             async with host._mutation_lock:
                 try:
