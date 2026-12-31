@@ -377,7 +377,15 @@ class FirstTenMinController:
         dst = Path(dest)
         if dst.exists():
             shutil.rmtree(dst, ignore_errors=True)
-        shutil.copytree(self.avibe_home, dst, ignore=shutil.ignore_patterns("run", "*.sock", "*.pid"))
+        # Skip live UNIX sockets & the 45MB cli-proxy-api binary (record its verified presence in engine-downloaded.json instead!)
+        shutil.copytree(self.avibe_home, dst, ignore=shutil.ignore_patterns("run", "*.sock", "*.pid", "cli-proxy-api", "*.tar.gz"))
+        eng_dir = self.avibe_home / "runtime" / "model-hub" / "engine"
+        bins = [
+            {"path": str(p.relative_to(self.avibe_home)), "bytes": p.stat().st_size}
+            for p in eng_dir.rglob("cli-proxy-api")
+            if p.is_file()
+        ] if eng_dir.exists() else []
+        (dst / "engine-downloaded.json").write_text(json.dumps({"downloaded_binaries": bins}, indent=2), encoding="utf-8")
         return str(dst)
 
     def cleanup(self) -> None:

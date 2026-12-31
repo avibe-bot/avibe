@@ -178,9 +178,9 @@ async function captureScreen(page: Page, outDir: string, slug: string): Promise<
   await fs.mkdir(outDir, { recursive: true });
   const pngPath = path.join(outDir, `${slug}.png`);
   try {
-    await page.screenshot({ path: pngPath, fullPage: false, animations: 'disabled', timeout: 15_000 });
+    await page.screenshot({ path: pngPath, fullPage: false, animations: 'disabled', timeout: 30_000 });
   } catch {
-    await page.screenshot({ path: pngPath, fullPage: false, timeout: 15_000 });
+    await page.screenshot({ path: pngPath, fullPage: false, timeout: 30_000 }).catch(() => {});
   }
   const snap = await page.evaluate(() => {
     const text = (document.body?.innerText || '').trim();
@@ -551,12 +551,11 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       await captureScreen(page, outSetUpLater, 'L01-providers-later');
       await laterBtn.click();
 
-      // Skip optional Remote Access screen if presented
+      // Skip optional Remote Access screen (strictly wait for it to mount — never use isVisible({timeout})!)
       const remoteSkipBtn = page.getByRole('button', { name: lang === 'zh' ? /以后再说，进入工作台|进入工作台/ : /Later, go to the workbench|Go to the workbench/i }).first();
-      if (await remoteSkipBtn.isVisible({ timeout: 10_000 }).catch(() => false)) {
-        await captureScreen(page, outSetUpLater, 'L02-remote-access');
-        await remoteSkipBtn.click();
-      }
+      await expect(remoteSkipBtn, 'Set up later must reach optional Remote Access step with skip button').toBeVisible({ timeout: 20_000 });
+      await captureScreen(page, outSetUpLater, 'L02-remote-access');
+      await remoteSkipBtn.click();
 
       // Land in Workbench / Main chat without a provider!
       await expect(page.locator('textarea, [contenteditable="true"]').first(), 'Set up later must land in Workbench with composer visible').toBeVisible({ timeout: 25_000 });
@@ -678,7 +677,8 @@ test('FTM NegCtrl: poisoned standin reply MUST fail strict reply check while cle
     await expect(negEnter).toBeEnabled({ timeout: 20_000 });
     await negEnter.click();
     const remoteSkip = page.getByRole('button', { name: /Later, go to the workbench|Go to the workbench/i }).first();
-    if (await remoteSkip.isVisible({ timeout: 10_000 }).catch(() => false)) await remoteSkip.click();
+    await expect(remoteSkip, 'NegCtrl: Remote Access skip button must appear').toBeVisible({ timeout: 20_000 });
+    await remoteSkip.click();
     await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 25_000 });
 
     // 1. Intentional RED: standin returns WRONG_UNRELATED_POISON_TEXT -> strict standin check MUST FAIL!
