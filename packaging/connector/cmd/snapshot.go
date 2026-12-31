@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -71,9 +70,8 @@ func storeFor(dir, epoch, tunnel string) listStore {
 	return listStore{dir, hex.EncodeToString(key[:])}
 }
 
-// Lock the data file itself. Both readers and writers take the same lock.
-// Truncating before writing means an interrupted update cannot replay the
-// list it replaced. An incomplete file is not a usable snapshot.
+// Serialize publications on a stable sibling, not the file being replaced.
+// Its contents identify the committed snapshot, never a second name list.
 func (s listStore) lock() *os.File {
 	if s.scope == "" {
 		return nil
@@ -83,7 +81,7 @@ func (s listStore) lock() *os.File {
 		return nil
 	}
 	defer root.Close()
-	name := "connector-" + s.scope + ".json"
+	name := "connector-" + s.scope + ".lock"
 	if entry, err := root.Lstat(name); err == nil && !entry.Mode().IsRegular() {
 		return nil
 	}
@@ -99,40 +97,73 @@ func (s listStore) lock() *os.File {
 	return f
 }
 
-func encodeSnapshot(s snapshot) []byte {
-	body, _ := json.Marshal(s)
-	digest := sha256.Sum256(body)
-	raw, _ := json.Marshal(struct {
-		List   json.RawMessage `json:"list"`
-		Digest string          `json:"sha256"`
-	}{body, hex.EncodeToString(digest[:])})
-	return raw
-}
-
 func (s listStore) read(f *os.File) (snapshot, bool) {
-	var doc struct {
-		List snapshot `json:"list"`
+	missing := snapshot{Scope: s.scope, Version: -1}
+	var expected [sha256.Size]byte
+	if f == nil {
+		return missing, false
 	}
-	if f != nil {
-		raw, err := io.ReadAll(io.LimitReader(f, maxDocument+1))
-		if err == nil && len(raw) <= maxDocument && json.Unmarshal(raw, &doc) == nil && doc.List.valid(s.scope) && bytes.Equal(raw, encodeSnapshot(doc.List)) {
-			return doc.List, true
-		}
+	if info, err := f.Stat(); err != nil || info.Size() != sha256.Size {
+		return missing, false
 	}
-	return snapshot{Scope: s.scope, Version: -1}, false
+	if _, err := f.ReadAt(expected[:], 0); err != nil {
+		return missing, false
+	}
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return missing, false
+	}
+	defer root.Close()
+	name := "connector-" + s.scope + ".json"
+	if info, err := root.Lstat(name); err != nil || !info.Mode().IsRegular() || info.Size() > maxDocument {
+		return missing, false
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return missing, false
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, maxDocument+1))
+	var list snapshot
+	if err != nil || len(raw) > maxDocument || sha256.Sum256(raw) != expected || json.Unmarshal(raw, &list) != nil || !list.valid(s.scope) {
+		return missing, false
+	}
+	return list, true
 }
 
 func save(f *os.File, next snapshot) bool {
-	if f == nil || f.Truncate(0) != nil {
+	if f == nil || f.Truncate(0) != nil || f.Sync() != nil {
 		return false
 	}
-	raw := encodeSnapshot(next)
-	if len(raw) > maxDocument {
+	// Invalidate the old digest first: an interrupted write must not restore
+	// the previous list or restart its window on the next launch.
+	raw, err := json.Marshal(next)
+	if err != nil || len(raw) > maxDocument || !next.valid(next.Scope) {
 		return false
 	}
-	if _, err := f.WriteAt(raw, 0); err != nil || f.Sync() != nil {
-		_ = f.Truncate(0)
+	root, err := os.OpenRoot(filepath.Dir(f.Name()))
+	if err != nil {
 		return false
 	}
-	return true
+	defer root.Close()
+	name := "connector-" + next.Scope + ".json"
+	temp := name + ".new"
+	if info, err := root.Lstat(temp); err == nil && info.Mode().IsRegular() {
+		_ = root.Remove(temp)
+	}
+	out, err := root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return false
+	}
+	defer root.Remove(temp)
+	_, err = out.Write(raw)
+	written := err == nil && out.Sync() == nil
+	if out.Close() != nil || !written {
+		return false
+	}
+	sum := sha256.Sum256(raw)
+	if _, err := f.WriteAt(sum[:], 0); err != nil || f.Sync() != nil {
+		return false
+	}
+	return root.Rename(temp, name) == nil
 }

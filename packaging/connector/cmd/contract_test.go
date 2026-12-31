@@ -151,6 +151,26 @@ func TestListReadings(t *testing.T) {
 	t.Fatal("missing unreadable list count")
 }
 
+// A status read after a handoff must work without another edge delivery.
+func TestOriginAfterHandoff(t *testing.T) {
+	c, _ := fixture(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") })
+	c.names.store = storeFor(t.TempDir(), strings.Repeat("b", 64), "fixture")
+	c.UpdateConfig(7, []byte(firstList))
+	one, _ := c.names.lookup("one.example.org")
+	two, _ := c.names.lookup("two.example.org")
+	peer := testTable(t, c.names.store)
+	peer.replace(8, []byte(strings.Replace(firstList, "one.example.org", "new.example.org", 1)))
+	w := httptest.NewRecorder()
+	c.status(w, httptest.NewRequest("GET", "/origin?name=one.example.org", nil))
+	var status struct{ Received, Open bool }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil || !status.Received || status.Open || one.Err() == nil || two.Err() != nil {
+		t.Fatal("handoff missed on status read")
+	}
+	if _, ok := c.names.lookup("new.example.org"); ok || c.names.applied != 7 {
+		t.Fatal("adopted a list from another process")
+	}
+}
+
 func TestHTTP2Updates(t *testing.T) {
 	c, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(stamp) != "1" || r.Header.Get("X-Forwarded-Host") != "" {

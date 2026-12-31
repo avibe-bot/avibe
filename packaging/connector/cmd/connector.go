@@ -103,6 +103,7 @@ func (c *connector) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.names.mu.Lock()
+	c.names.reconcile()
 	c.names.expire(time.Now())
 	_, open := c.names.active[name]
 	received, unreadable := c.names.received, c.names.unreadable

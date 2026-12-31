@@ -192,6 +192,38 @@ func (n *nameTable) replace(version int32, raw []byte) (int32, error) {
 	return n.deliver(version, raw, time.Now())
 }
 
+// A newer list from another process can retire names, not deliver new
+// ones or change the revision this process reports to the provider.
+// Called under mu at handoff/status and during a delivery, not per request.
+func (n *nameTable) narrow(saved snapshot) {
+	if n.last.Open == nil || saved.Version <= n.last.Version {
+		return
+	}
+	n.last.Floor = max(n.last.Floor, saved.Version)
+	n.retain(saved.Open)
+}
+
+func (n *nameTable) retain(names map[string]bool) {
+	for name, life := range n.active {
+		if !names[name] {
+			life.cancel()
+			delete(n.active, name)
+		}
+	}
+}
+
+func (n *nameTable) reconcile() {
+	if n.last.Open == nil || len(n.active) == 0 {
+		return
+	}
+	if f := n.store.lock(); f != nil {
+		defer f.Close()
+		if saved, ok := n.store.read(f); ok {
+			n.narrow(saved)
+		}
+	}
+}
+
 // Each connection, including a second process during a handoff, can deliver
 // the same revision. Only a readable update can end an unreadable interval.
 func (n *nameTable) deliver(version int32, raw []byte, now time.Time) (int32, error) {
@@ -202,6 +234,9 @@ func (n *nameTable) deliver(version int32, raw []byte, now time.Time) (int32, er
 		defer f.Close()
 	}
 	saved, ok := n.store.read(f)
+	if ok {
+		n.narrow(saved)
+	}
 	last := int32(-1)
 	if n.hasApplied {
 		last = n.applied
@@ -221,8 +256,8 @@ func (n *nameTable) deliver(version int32, raw []byte, now time.Time) (int32, er
 		n.received, n.unreadable = true, false
 		n.hasApplied, n.applied = true, version
 		n.stopTimer()
-		n.activate(names)
 		n.unwritten = !(ok && sameList(saved, n.last) || save(f, n.last))
+		n.activate(names)
 		return version, err
 	}
 	n.received, n.unreadable = false, true
@@ -245,7 +280,7 @@ func (n *nameTable) deliver(version int32, raw []byte, now time.Time) (int32, er
 		next.Until = next.Start + int64(listWindow/time.Second)
 	}
 	remaining := next.remaining(now)
-	if !n.deadline.IsZero() && n.last.Start == next.Start {
+	if !n.deadline.IsZero() {
 		remaining = min(remaining, n.deadline.Sub(now))
 	}
 	if remaining <= 0 {
@@ -253,13 +288,20 @@ func (n *nameTable) deliver(version int32, raw []byte, now time.Time) (int32, er
 	}
 	durable := sameList(saved, next) || save(f, next)
 	n.unwritten = !durable
+	initial := n.last.Open == nil
 	n.last = next
 	n.stopTimer()
 	if !durable || next.Spent {
 		n.activate(nil)
 	} else {
 		n.deadline = now.Add(remaining)
-		n.activate(next.Open)
+		if initial {
+			n.activate(next.Open)
+		} else {
+			// Only a fresh process restores the previous list. An existing
+			// process retains at most the names it was already serving.
+			n.retain(next.Open)
+		}
 		n.schedule(remaining)
 	}
 	return last, invalidList
@@ -314,11 +356,7 @@ func (n *nameTable) activate(names map[string]bool) {
 		}
 		next[name] = life
 	}
-	for name, life := range n.active {
-		if _, ok := next[name]; !ok {
-			life.cancel()
-		}
-	}
+	n.retain(names)
 	n.active = next
 }
 
