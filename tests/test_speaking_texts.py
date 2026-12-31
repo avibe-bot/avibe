@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 
+import pytest
+
 from core import im_reply, speaking_texts
 from core.agent_core.ai.hosted import record_text
 from core.agent_core.ai.provider import ModelEndpoint
@@ -403,3 +405,36 @@ def test_the_reply_tool_is_offered_for_chat_apps_only(tmp_path, monkeypatch):
                 (now, now),
             )
         assert im_reply.has_bound_room(bots.engine, bot.session_id) is True
+
+
+def _prompt(backend):
+    context = MessageContext(user_id="u", channel_id="c", platform="avibe", platform_specific={"agent_session_id": "sesabc1234567", "speaks_by_send": True, "slip": True})
+    blocks = build_system_prompt_blocks(
+        agent_instructions="My own rule: vibe send main <<'MSG_END'\nwords\nMSG_END", backend=backend, context=context, enabled_agents=_roster(),
+        folder_blocks=(), speaks_by_send=True, topics=True, slip=True)
+    return {block.module_id: block.text for block in blocks}
+
+
+@pytest.mark.parametrize("backend", ["vibey", "codex", "opencode", "antigravity"])
+def test_on_windows_a_command_is_shown_as_a_powershell_takes_it(monkeypatch, backend):
+    """The form a real Codex and a real OpenCode piped a Chinese answer with, whole, in both PowerShells (2026-12-31)."""
+    monkeypatch.setattr(speaking_texts, "os", SimpleNamespace(name="posix"))
+    before = _prompt(backend)
+    monkeypatch.setattr(speaking_texts, "os", SimpleNamespace(name="nt"))
+    shown = _prompt(backend)
+    speaking, letters = shown["base-capabilities-body"], shown["harness-agents-prompt"]
+    assert ("to write there:\n$OutputEncoding = [Text.UTF8Encoding]::new(); @'\nyour words\n'@ | vibe send sesabc1234567/50433\n") in speaking
+    assert "`... | vibe send sesabc1234567 --todo 'choose A or B'` keeps your message" in speaking
+    assert "`... | vibe send sesabc1234567` writes to a Session" in letters
+    assert "`... | vibe agent run --agent <agent> --title '<job>' --message-file -` (see" in letters
+    assert "MSG_END" not in speaking + letters
+    # What is not ours stands as it was written.
+    assert {name for name in shown if shown[name] != before[name]} == {"base-capabilities-body", "harness-agents-prompt"}
+    assert "<<'MSG_END'" in shown["agent-instructions"]
+
+
+def test_claude_code_has_a_bash_on_windows_too(monkeypatch):
+    monkeypatch.setattr(speaking_texts, "os", SimpleNamespace(name="posix"))
+    before = _prompt("claude")
+    monkeypatch.setattr(speaking_texts, "os", SimpleNamespace(name="nt"))
+    assert _prompt("claude") == before and "<<'MSG_END'\nyour words\nMSG_END" in before["base-capabilities-body"]

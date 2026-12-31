@@ -44,6 +44,7 @@ for path resolution but still use isolated homes and credentials.
 from __future__ import annotations
 
 import ast
+import asyncio
 import errno
 import importlib
 import importlib.abc
@@ -218,8 +219,9 @@ def the_old_way(monkeypatch):
     goes out together with the old way.
     """
     from storage import turn_speech
+    from storage.state_switches import enabled_switches
 
-    monkeypatch.setattr(turn_speech, "switched_off", lambda conn, keys: set(keys) - turn_speech.enabled_switches(conn, keys))
+    monkeypatch.setattr(turn_speech, "switched_off", lambda conn, keys: set(keys) - enabled_switches(conn, keys))
 
 
 
@@ -1742,6 +1744,105 @@ def _real_home_tripwire(event: str, args: tuple) -> None:
     pytest.fail(f"refused a write under the real Avibe home: {message}")
 
 
+# Project I/O must not stall another chat. The hook observes every thread with
+# a running loop (including TestClient's ASGI thread). It cannot be uninstalled;
+# scope its observations to each test and fail even if a handler swallowed an error.
+_FOLDER_EVENTS = {
+    'open', 'os.listdir', 'os.scandir', 'os.mkdir', 'os.remove', 'os.rmdir', 'os.rename',
+    'os.link', 'os.symlink', 'os.chmod', 'os.truncate', 'os.chdir', 'sqlite3.connect',
+}
+# (module, function): reason. Do not whitelist a whole module or directory.
+_FOLDER_EXCEPTIONS: dict[tuple[str, str], str] = {}
+_folder_guard = None
+
+
+def _observe_folder(event, path):
+    state = _folder_guard
+    if state is None or not state[0] or path is None or isinstance(path, int):
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    try:
+        candidate = os.path.normcase(os.path.abspath(os.fsdecode(path)))
+    except (OSError, ValueError, TypeError):
+        return
+    roots, violations = state
+    if not any(candidate == root or candidate.startswith(root + os.sep) for root in tuple(roots)):
+        return
+    frame = sys._getframe(2)
+    while frame is not None:
+        module = frame.f_globals.get('__name__') or ''
+        if module.startswith(('tests.', 'test_', '_pytest.', 'asyncio.')):
+            return  # A test preparing its inputs or inspecting the result.
+        if module.startswith(('core.', 'modules.', 'vibe.', 'config.', 'storage.')):
+            function = frame.f_code.co_name
+            if (module, function) not in _FOLDER_EXCEPTIONS:
+                violations.add(f'{module}.{function}:{frame.f_lineno} {event}')
+            return
+        frame = frame.f_back
+
+
+def _folder_tripwire(event, args):
+    if _folder_guard is not None and event in _FOLDER_EVENTS and args:
+        _observe_folder(event, args[0])
+        if event in ('os.rename', 'os.link', 'os.symlink'):
+            _observe_folder(event, args[1])
+
+
+@pytest.fixture(autouse=True)
+def _guard_registered_projects(monkeypatch):
+    from storage import projects_service
+
+    global _folder_guard
+    roots, violations = set(), set()
+
+    def register(*paths):
+        roots.update(os.path.normcase(os.path.abspath(path)) for path in paths)
+
+    resolve = projects_service._resolve_folder
+
+    @wraps(resolve)
+    def remember(folder_path):
+        folder = resolve(folder_path)
+        register(folder)
+        return folder
+
+    monkeypatch.setattr(projects_service, '_resolve_folder', remember)
+    _folder_guard = roots, violations
+    try:
+        yield register
+    finally:
+        _folder_guard = None
+        if violations:
+            pytest.fail('User folder I/O on an event loop:\n' + '\n'.join(sorted(violations)))
+
+
+@pytest.fixture
+def guard_loop_folders(monkeypatch, _guard_registered_projects):
+    """Also check metadata and roots a test supplies without creating a project."""
+    def watch(operation):
+        @wraps(operation)
+        def checked(path, *args, **kwargs):
+            _observe_folder('os.' + operation.__name__, path)
+            return operation(path, *args, **kwargs)
+        return checked
+
+    for name in ('stat', 'lstat', 'readlink', 'access'):
+        monkeypatch.setattr(os, name, watch(getattr(os, name)))
+    return _guard_registered_projects
+
+
+@pytest.fixture
+def tmp_project_folder(tmp_path: Path) -> Path:
+    """Keep the project distinct from the instance home even when the latter is tmp_path."""
+    folder = tmp_path / 'project'
+    folder.mkdir()
+    return folder
+
+
+sys.addaudithook(_folder_tripwire)
 sys.addaudithook(_real_home_tripwire)
 # Installed here, before any product module is imported, for the same reasons.
 sys.addaudithook(network_guard.audit)

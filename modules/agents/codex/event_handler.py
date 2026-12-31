@@ -9,6 +9,7 @@ import hashlib
 import logging
 import os
 import re
+import stat
 import tempfile
 from collections import OrderedDict
 from dataclasses import replace
@@ -19,6 +20,7 @@ from vibe.i18n import t as i18n_t
 from core.agent_output import Narration, Reply, ToolActivity, emit_output
 from core.backend_failure import emit_backend_failure
 from core.closing_slip import DRAWN, Drawn
+from core.folder_health import read_folder
 from core.message_output import MessageOutput
 from core.citations import (
     CitationBundle,
@@ -89,13 +91,13 @@ class CodexEventHandler:
         # nor an eviction loses attribution.
         self._search_sources_by_thread: OrderedDict[str, ThreadSearchState] = OrderedDict()
 
-    def snapshot_generated_images(self, thread_id: str, base_session_id: str) -> None:
-        """Record generated images present before a Codex turn starts."""
+    async def snapshot_generated_images(self, thread_id: str, base_session_id: str) -> None:
+        """Only a complete pre-turn snapshot can establish that an image is new."""
         if thread_id and base_session_id:
-            self._pending_image_snapshots_by_session[base_session_id] = (
-                thread_id,
-                self._list_generated_images(thread_id),
-            )
+            self._pending_image_snapshots_by_session.pop(base_session_id, None)
+            before = await self._read_generated_images(thread_id)
+            if before is not None:
+                self._pending_image_snapshots_by_session[base_session_id] = (thread_id, before)
 
     def bind_generated_image_snapshot(
         self,
@@ -284,7 +286,12 @@ class CodexEventHandler:
         pending_text, citations = await self._register_citations(
             pending_text, params, tracked_request
         )
-        drawn = self._drawn(pending_text, params, tracked_request)
+        drawn = await self._drawn(pending_text, params, tracked_request)
+        if not self._agent._turn_registry.should_emit_result(turn_id):
+            # The turn was stopped or superseded while the folder was answering.
+            self._agent._turn_registry.pop_turn(turn_id)
+            self._release_stream_turn(tracked_request.context)
+            return
         result_text = drawn.below(drawn.said) if drawn else pending_text
         if drawn and (getattr(tracked_request.context, "platform_specific", None) or {}).get("speaks_by_send") is True:
             # Nobody reads that text there. What was drawn is shown all the same (``core.closing_slip``).
@@ -791,7 +798,7 @@ class CodexEventHandler:
             return error.get("message", "Unknown error")
         return str(error)
 
-    def _drawn(self, text: str | None, params: dict[str, Any], request: AgentRequest) -> Drawn | None:
+    async def _drawn(self, text: str | None, params: dict[str, Any], request: AgentRequest) -> Drawn | None:
         """What this Turn has drawn, the oldest first, and its last message."""
         self._claim_generated_image_snapshot(params, request)
         turn_id = self._extract_turn_id(params)
@@ -803,7 +810,9 @@ class CodexEventHandler:
             return None
         thread_id, before = snapshot
 
-        current = self._list_generated_images(thread_id)
+        current = await self._read_generated_images(thread_id)
+        if current is None:
+            return None
         generated = sorted(
             (path for path, signature in current.items() if before.get(path) != signature),
             key=lambda path: current[path][0],
@@ -906,28 +915,37 @@ class CodexEventHandler:
             request.base_session_id,
         )
 
-    def _list_generated_images(self, thread_id: str) -> _ImageSnapshot:
+    async def _read_generated_images(self, thread_id: str) -> _ImageSnapshot | None:
         thread_dir = self._generated_images_dir(thread_id)
-        if thread_dir is None or not thread_dir.is_dir():
-            return {}
-
+        if thread_dir is None:
+            return None
         try:
-            candidates = thread_dir.iterdir()
+            return await read_folder(thread_dir, lambda: self._list_generated_images(thread_dir))
         except OSError as exc:
+            # Includes FolderTimeout. A failed baseline is not an empty folder:
+            # otherwise a later successful read would publish earlier turns' files.
             logger.warning("Failed to list Codex generated images for %s: %s", thread_id, exc)
-            return {}
+            return None
+
+    @staticmethod
+    def _list_generated_images(thread_dir: Path) -> _ImageSnapshot:
+        try:
+            thread_dir.stat()
+        except FileNotFoundError:
+            return {}  # Codex has not created this thread's image directory yet.
 
         images: _ImageSnapshot = {}
-        for path in candidates:
-            if path.is_file() and path.suffix.lower() in _GENERATED_IMAGE_EXTENSIONS:
-                resolved = path.resolve()
-                try:
-                    stat = resolved.stat()
-                except OSError as exc:
-                    logger.warning("Failed to stat Codex generated image %s: %s", resolved, exc)
-                    continue
-                if stat.st_size:
-                    images[resolved] = (stat.st_mtime_ns, stat.st_size)
+        for path in thread_dir.iterdir():
+            if path.suffix.lower() not in _GENERATED_IMAGE_EXTENSIONS:
+                continue
+            try:
+                # A symlink loop raised RuntimeError from resolve() before 3.13.
+                # Stat first so a broken link is handled as a filesystem error.
+                info = path.stat()
+                if stat.S_ISREG(info.st_mode) and info.st_size:
+                    images[path.resolve()] = (info.st_mtime_ns, info.st_size)
+            except FileNotFoundError:
+                continue
         return images
 
     def _generated_images_dir(self, thread_id: str) -> Path | None:

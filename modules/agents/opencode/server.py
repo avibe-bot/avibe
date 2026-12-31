@@ -777,7 +777,11 @@ async def start_generation(
             logger.info("Starting OpenCode generation %s: %s", generation_id, " ".join(cmd))
             picker_proof = None
             if spec.overlay_hash is None and spec.overlay_inline_content is None and os.path.isabs(spec.binary):
-                picker_proof = await asyncio.to_thread(launch_proof, spec.binary, inherited)
+                try:
+                    picker_proof = await read_folder(".", lambda: launch_proof(spec.binary, inherited))
+                except OSError:
+                    # Missing cwd or folder timeout: no proof, but still launch the turn.
+                    pass
             try:
                 process = await asyncio.create_subprocess_exec(
                     *cmd,

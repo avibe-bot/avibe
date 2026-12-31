@@ -5185,7 +5185,46 @@ def _settle_desktop_roles(
     return list(survivors.values())
 
 
-def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
+def desktop_update_controller_owner(runtime_id: str) -> tuple[int, str] | None:
+    """Pin the lock owner independently of when its control endpoint is published."""
+    from vibe.desktop_runtime import desktop_runtime_id
+
+    try:
+        available, pid = service_instance_lock_available()
+        if available or pid is None:
+            return None
+        process = psutil.Process(pid)
+        if desktop_runtime_id(process.environ()) != runtime_id:
+            return None
+        start = process_start_token(pid)
+        if start is not None and process.is_running():
+            return pid, start
+    except (psutil.Error, OSError):
+        pass
+    return None
+
+
+def desktop_update_cut_matches_owner(
+    owner: tuple[int, str] | None, targets: list[psutil.Process],
+) -> bool:
+    """The stop snapshot and any service lock occupant must agree with the pin."""
+    if owner is None:
+        return False
+    pid, start = owner
+    try:
+        if any(p.pid != pid or (p.is_running() and process_start_token(pid) != start) for p in targets):
+            return False
+        available, holder = service_instance_lock_available()
+        # An exited predecessor is fine if the lock is still empty: the stop
+        # will only use its previously captured process handles.
+        return available or (holder == pid and process_start_token(pid) == start)
+    except (psutil.Error, OSError):
+        return False
+
+
+def stop_desktop_runtime(
+    runtime_id: str, *, before_signal: Callable[[list[psutil.Process]], None] | None = None,
+) -> DesktopRuntimeStopResult:
     """Stop only what the desktop Runtime ``runtime_id`` started.
 
     Discovery is one scan of this user's processes for the id they inherited
@@ -5229,8 +5268,13 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     def targets(role: str) -> list[psutil.Process]:
         return [entry.process for entry in found if entry.report.role == role and not entry.lineage]
 
+    # Forward updates bind the handoff to this snapshot, before any signal.
+    # Use the captured process handles even if the owner changes after proof.
+    service_targets = targets("service")
+    if before_signal is not None:
+        before_signal(service_targets)
     with _SERVICE_LOCK:
-        _stop_desktop_processes(targets("service"))
+        _stop_desktop_processes(service_targets)
     _stop_desktop_processes(targets("ui"))
     from vibe.desktop_backends import reap_abandoned_desktop_backend_installs
 

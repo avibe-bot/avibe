@@ -531,7 +531,7 @@ export function AccountApp() {
     // Upgraded: native cleared runtime_too_old with the state it answered with; the row is as usual.
     setLocalUpgrade(answer === 'upgraded' ? undefined : 'failed');
   };
-  const explainError = (error: string) => t(error === 'bridge_unavailable' || error === 'bridge_incompatible' ? 'desktopAccount.errors.bridge' : error === 'instance_upgrade_required' ? 'desktopAccount.errors.upgrade' : error === 'invalid_credentials' ? 'desktopAccount.errors.credentials' : error === 'rate_limited' ? 'desktopAccount.errors.rateLimit' : error === 'invalid_otp' || error === 'invalid_code' ? 'desktopAccount.errors.code' : 'desktopAccount.errors.request');
+  const explainError = (error: string) => t(error === 'bridge_unavailable' || error === 'bridge_incompatible' ? 'desktopAccount.errors.bridge' : error === 'instance_upgrade_required' ? 'desktopAccount.errors.upgrade' : error === 'new_device_waits' ? 'desktopAccount.errors.newDevice' : error === 'invalid_credentials' ? 'desktopAccount.errors.credentials' : error === 'rate_limited' ? 'desktopAccount.errors.rateLimit' : error === 'invalid_otp' || error === 'invalid_code' ? 'desktopAccount.errors.code' : 'desktopAccount.errors.request');
   // An install the instance refused or failed is told by its section (the shell's receipt says `failed`). Any
   // other failed action there, a check or a switch, has no such place, and keeps this page's notice.
   // A refusal that leaves no receipt (the shell busy, a selection under way, the offer changed) keeps it too.
@@ -552,7 +552,7 @@ export function AccountApp() {
   const switcher = state && <InstanceSwitcherView state={state} localInstanceId={state.local.instance_id ?? null} thisComputer={thisComputer}
     busy={busy} pendingId={returningLocal ? 'local' : nativeSwitch ? pendingRemote ?? null : failedPending ? null : state.connection.status === 'switching' ? state.connection.pending?.instance_id ?? null : busy && activeSelection ? activeSelection.id : null}
     failure={activeSelection?.error && !nativeSwitch ? { instanceId: activeSelection.id, message: explainError(activeSelection.error) } : null}
-    switchError={nativeSwitch?.error_code === 'instance_upgrade_required' ? explainError(nativeSwitch.error_code) : null}
+    switchError={nativeSwitch?.error_code === 'instance_upgrade_required' || nativeSwitch?.error_code === 'new_device_waits' ? explainError(nativeSwitch.error_code) : null}
     onRetrySwitch={() => void act({ type: 'retry_instance_switch' })}
     returningLocal={returningLocal}
     onSignOut={signOut} onAdd={() => setView('add')} onSelect={(instance_id) => void act({ type: 'select_instance', instance_id })}
