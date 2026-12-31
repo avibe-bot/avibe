@@ -23,7 +23,7 @@ LINK_SECONDS = 7 * 86400
 SEEN, GONE = "seen", "gone"  # And, for the switch: storage/device_guard.py.
 _CAME_IN = (SEEN, "known")
 _TOUCH_SECONDS = 3600
-_SAYS_WHO_SECONDS = 90
+_SAYS_WHO_SECONDS = 25  # Measured 2026-12-31: 29 of 30 Desktop sign-ins named themselves within 11 seconds, the slowest in 23.
 
 
 class Origin(NamedTuple):
@@ -71,6 +71,14 @@ def still_known(conn, row, now: int) -> bool:
         state_meta.c.key == literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + row["session_id"])))
 
 
+def _had_desktop(conn, binding: str, subject: str, key: str, session_id: str) -> bool:
+    """Whether this account had a Desktop app here before. Anybody can call himself one, and gets no time by that alone."""
+    return bool(conn.scalar(select(exists().where(
+        known.c.binding == binding, known.c.subject == subject, known.c.kind == "desktop_app", known.c.standing.in_(_CAME_IN), known.c.key != key)))
+        or conn.scalar(select(exists().where(
+            sessions.c.binding == binding, sessions.c.subject == subject, sessions.c.kind == "desktop_app", sessions.c.session_id != session_id))))
+
+
 def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], origin: Origin,
            epoch: str | None, now: int, replaces: str | None = None) -> bool:
     """A sign-in of this browser, in the transaction that records its session. True: the first one of this device.
@@ -101,7 +109,8 @@ def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, dev
     conn.execute(known.insert().values(**values, recorded=1, **origin._asdict(), link_hash=link_hash(token), link_until=now + LINK_SECONDS))
     if epoch:
         # A Desktop app that kept no cookie says in a moment which device it is (`continues`).
-        owe(conn, device_key=key, epoch=epoch, kind="signed_in", token=token, now=now, wait=_SAYS_WHO_SECONDS if device["kind"] == "desktop_app" else 0)
+        wait = _SAYS_WHO_SECONDS if device["kind"] == "desktop_app" and _had_desktop(conn, binding, subject, key, sid) else 0
+        owe(conn, device_key=key, epoch=epoch, kind="signed_in", token=token, now=now, wait=wait)
     return True
 
 

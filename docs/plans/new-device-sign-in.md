@@ -31,7 +31,11 @@ a new device each time. Nothing avibe.bot says, no name, address or user agent, 
 - One whose sign-in had already run out is new at its next sign-in: nothing at home proves it was here.
 - The Desktop app up to 3.3.0 keeps nothing of its sign-in to another computer's Avibe between two runs, so each run comes
   without its cookie. It says right after the sign-in, by its installation, which computer it is: what was written down
-  about that one goes on (`known_devices.continues`), and the mail about a Desktop app waits 90 seconds for this word.
+  about that one goes on (`known_devices.continues`). Where the account had a Desktop app here before, mail and notice
+  about another one wait 25 seconds for this word. Limit: whoever signs in as him and calls himself a Desktop app has
+  these seconds before anybody is told, and none where no Desktop app was here.
+- A browser profile, or a Desktop installation, that was copied to a second computer is one device: a sign-in on one of
+  them ends the other's.
 - One browser holds one session here. A sign-in of a known browser takes over the session it had, also when it no longer
   shows that cookie, so nothing stays signed in beside the device that the list and the link name.
 - No session is without its device: a session of this version carries `device_known` and never makes another browser known;
