@@ -386,6 +386,25 @@ def test_the_app_is_told_once_its_key_carried_a_signed_request(home, monkeypatch
     assert "lasting" not in _rendezvous_request(client(login(config, "owner", "owner", installation="old")), OTHER).get_json()["client"]
 
 
+def test_an_answer_that_says_lasting_names_its_sign_in_in_the_same_answer(home, monkeypatch):
+    config, rendezvous, _ = home
+    cookie = login(config, "owner", "owner", installation="phone")
+    browser = client(cookie)
+    first = _rendezvous_request(browser, lasting=True).get_json()["client"]
+    assert "lasting" not in first and len(first["sign_in"]) == 32
+    patch = _through_the_direct_ingress(monkeypatch, PHONE)
+    try:
+        assert browser.get("/api/devices", base_url=ORIGIN).status_code == 200
+    finally:
+        patch.__exit__(None, None, None)
+    # What a client remembers an endpoint under comes with the word that lets it remember.
+    answer = _rendezvous_request(browser, lasting=True).get_json()["client"]
+    assert answer["lasting"] is True and answer["sign_in"] == first["sign_in"]
+    # Another sign-in of the same person that names the key: its own tag, and no lasting.
+    other = _rendezvous_request(client(login(config, "owner", "owner", installation="second")), lasting=True).get_json()["client"]
+    assert "lasting" not in other and len(other["sign_in"]) == 32 and other["sign_in"] != answer["sign_in"]
+
+
 def test_the_renewals_check_is_the_requests_check_and_only_looks(home, monkeypatch):
     config, rendezvous, _ = home
     cookie, browser = _phone(config, rendezvous, monkeypatch)

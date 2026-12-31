@@ -10204,22 +10204,7 @@ def direct_rendezvous():
     return response
 
 
-# Anybody may ask ``/api/direct/confirm``: beside the per-client budget of the
-# unauthenticated routes, the whole process answers this many a minute.
-_DIRECT_CONFIRM_MAX_PER_WINDOW = 600
-_direct_confirm_window = [0.0, 0]
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
-
-
-def _direct_confirm_limited() -> bool:
-    if _auth_rate_limited():
-        return True
-    now = time.monotonic()
-    with _auth_ratelimit_lock:
-        if now - _direct_confirm_window[0] >= _AUTH_RATELIMIT_WINDOW_SECONDS:
-            _direct_confirm_window[:] = [now, 0]
-        _direct_confirm_window[1] += 1
-        return _direct_confirm_window[1] > _DIRECT_CONFIRM_MAX_PER_WINDOW
 
 
 @app.route("/api/direct/confirm", methods=["GET"])
@@ -10241,8 +10226,12 @@ def direct_confirm():
         # Never on the direct ingress: there an instance would confirm itself
         # to the very connection that was dialled from memory.
         return jsonify({"ok": False, "error": "not_found"}), 404
-    # Before any work: anybody may ask, so a flood costs a counter and no more.
-    if _direct_confirm_limited():
+    # Anybody may ask. Each address has the small budget of the unauthenticated
+    # routes, before any work; there is none for the whole process, which
+    # those who ask wrongly could use up and so keep a yes or a no from the
+    # one it is for. An answer costs the pairing fields from their cached
+    # snapshot and one hash.
+    if _auth_rate_limited():
         return _auth_rate_limit_response()
     # The pairing fields from their cached snapshot: no copy of the whole configuration.
     config = _load_remote_access_config(network_only=True)
