@@ -958,7 +958,7 @@ async def test_localized_notice_stage_timing_and_nonsettling_drain(device_runtim
             assert row["kind"] == "notice" and row["outcome"] == "ok"
             assert [row[key] for key in stages] == sorted(row[key] for key in stages)
             print("Actual managed commit-to-notice stage milliseconds (fake TTS, simulated chime):", {key: row[key] for key in stages})
-            assert runtime.speech_texts[-1] == "Vibey办好了。"
+            assert runtime.speech_texts[-1] == "歪比办好了。"
             assert not _pending_window(runtime)["requests"][rid]["settled"]
             await no_wire(ws, .3)
 

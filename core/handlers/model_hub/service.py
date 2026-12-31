@@ -63,6 +63,7 @@ from core.agent_auth_service import BackendLoginInProgressError
 from core.agent_core.ai.openai_chat import tool_reasoning_history
 from core.agent_core.ai.registry import sent_effort
 from core.agent_core.messages import HostedCost
+from core.folder_health import read_folder_sync, side_by_side
 from core.model_hub_engine_manifest import EngineManifestError, release_revision
 from core.os_errors import format_os_errno, local_error_detail
 from core.services.settings import default_config
@@ -6387,7 +6388,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self.store.native_auth_snapshot((backend,))
                 if isinstance(self.store, V2ModelHubConfigStore) else None
             ),
-            project_roots=self.migration_project_roots(),
+            project_roots=await asyncio.to_thread(self.migration_project_roots),
             clean_native_stores=completed.get("clean_native_stores"),
             retained_native_ids=completed.get("retained_native_ids"),
         )
@@ -10739,6 +10740,15 @@ def _recovery_cause(reason: str | None) -> dict[str, str] | None:
     return {"cause": reason} if reason else None
 
 
+def _project_root(folder: str) -> Path:
+    """Where a project really lies. One that does not answer keeps the name it has, and its files count as unreadable."""
+    root = Path(folder).expanduser().absolute()
+    try:
+        return read_folder_sync(root, root.resolve)
+    except OSError:
+        return root
+
+
 def create_default_service(
     *,
     adapter: Optional[EngineAdapter] = None,
@@ -10777,14 +10787,14 @@ def create_default_service(
     def migration_project_roots() -> tuple[Path, ...]:
         # This owner-only operation covers registered local projects and the
         # default workdir, never an unbounded home/filesystem walk.
-        roots: set[Path] = set()
+        folders: set[str] = set()
         try:
             config = V2Config.load()
         except FileNotFoundError:
             pass
         else:
             if config.runtime.default_cwd:
-                roots.add(Path(config.runtime.default_cwd).expanduser().resolve())
+                folders.add(config.runtime.default_cwd)
         if paths.get_sqlite_state_path().exists():
             from storage.db import get_cached_sqlite_engine
             from storage.projects_service import list_projects
@@ -10795,11 +10805,8 @@ def create_default_service(
                     connection, include_archived=True,
                     authorization_context=instance_owner_context(),
                 )
-            roots.update(
-                Path(project["folder_path"]).expanduser().resolve()
-                for project in projects if project.get("folder_path")
-            )
-        return tuple(sorted(roots))
+            folders.update(project["folder_path"] for project in projects if project.get("folder_path"))
+        return tuple(sorted(set(side_by_side(_project_root, folders))))
 
     return ModelHubService(
         store=V2ModelHubConfigStore(),
