@@ -2622,7 +2622,7 @@ def test_ra_tq_024_pinned_protocol_rejects_stale_tail_evidence(
         )
 
 
-@pytest.mark.parametrize('case', ['later_pid', 'pid_file_after_reboot', 'timeout', 'owned_pin'])
+@pytest.mark.parametrize('case', ['later_pid', 'pid_file_after_reboot', 'pid_file_timeout', 'timeout', 'owned_pin'])
 def test_unidentifiable_orphan_candidate_reconciliation(monkeypatch, tmp_path, case):
     from vibe.connection_settings import journal
 
@@ -2631,7 +2631,7 @@ def test_unidentifiable_orphan_candidate_reconciliation(monkeypatch, tmp_path, c
     pid_file = remote_access._candidate_pid_path()
     pid_file.write_text(str(candidate), encoding='utf-8')
     os.utime(pid_file, (now - 900, now - 900))
-    if case != 'pid_file_after_reboot':
+    if case not in {'pid_file_after_reboot', 'pid_file_timeout'}:
         record = {'pid': candidate, 'started_at': now - 900, 'metrics_url': 'http://127.0.0.1:29002'}
         if case == 'owned_pin':
             record['pin_attempt'] = 'owned-pin'
@@ -2639,7 +2639,8 @@ def test_unidentifiable_orphan_candidate_reconciliation(monkeypatch, tmp_path, c
     alive.remove(winner)
     command = runtime.get_process_command
     monkeypatch.setattr(runtime, 'get_process_command', lambda pid: '' if pid == candidate else command(pid))
-    monkeypatch.setattr(runtime, 'process_create_time', lambda pid: now - 800 if case == 'later_pid' else None)
+    birth = {'later_pid': now - 800, 'pid_file_timeout': now - 1000}.get(case)
+    monkeypatch.setattr(runtime, 'process_create_time', lambda pid: birth)
     monkeypatch.setattr(remote_access.psutil, 'boot_time', lambda: now - (800 if case == 'pid_file_after_reboot' else 1800))
     clock = [now]
     monkeypatch.setattr(remote_access, '_wall_clock_now', lambda: clock[0])
@@ -2649,8 +2650,12 @@ def test_unidentifiable_orphan_candidate_reconciliation(monkeypatch, tmp_path, c
 
     assert not remote_access.status(config)['running']
     assert not remote_access._connector_can_start_in_monitor(config)
-    if case == 'timeout':
+    if case in {'timeout', 'pid_file_timeout'}:
         assert remote_access._reconcile_orphan_candidate_when_free() is False
+        if case == 'pid_file_timeout':
+            record = remote_access._state_connector('candidate')
+            assert record['pid'] == candidate and 'metrics_url' not in record
+            assert not remote_access.status(config)['running']
         clock[0] += 599
         assert remote_access._reconcile_orphan_candidate_when_free() is False
         assert pid_file.exists()
@@ -2665,6 +2670,7 @@ def test_unidentifiable_orphan_candidate_reconciliation(monkeypatch, tmp_path, c
         assert remote_access._state_connector('candidate') is None
         assert not pid_file.exists()
         assert remote_access._connector_can_start_in_monitor(config)
+    assert candidate in alive
     assert not signals
 
 
