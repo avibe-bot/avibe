@@ -114,6 +114,7 @@ def test_the_turn_is_found_by_the_turn_id_index_instead_of_a_scan(migrated_engin
 
 
 def test_the_stamp_lands_on_every_row_of_its_turn_and_on_no_other(migrated_engine) -> None:
+    """LSYNC-011: journal only the messages of the stamped turn."""
     _seed(
         migrated_engine,
         {

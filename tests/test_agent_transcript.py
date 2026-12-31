@@ -1069,6 +1069,7 @@ async def test_assistant_step_commits_indexed_and_read_in_one_message_write(engi
 
 @pytest.mark.parametrize("final_type", ["result", "error"])
 async def test_promoting_a_silent_assistant_starts_a_fresh_final_read_state(engine, final_type) -> None:
+    """LSYNC-011: promotion changes the displayed transcript and its journal entry."""
     from core.message_mirror import persist_agent_message
     from core.web_push_notifications import _message_still_unread
     from modules.im import MessageContext

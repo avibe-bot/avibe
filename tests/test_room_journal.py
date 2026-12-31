@@ -30,6 +30,7 @@ _SESSION = """INSERT INTO agent_sessions
 
 @pytest.mark.parametrize("sid, visibility", [("ses_main", "foreground"), ("top0123456789", "topic"), ("sesregular", "foreground")])
 def test_LSYNC_011_writers_and_moves_in_each_room(engine, sid, visibility):
+    """LSYNC-011: each room keeps both sides of a move."""
     with engine.begin() as conn:
         sql = conn.exec_driver_sql
         sql(_SESSION, (sid, visibility))
@@ -110,6 +111,7 @@ def test_session_trigger_covers_the_projection_and_ignores_draft_text(engine):
 
 
 def test_LSYNC_010_expired_prefix_preserves_the_floor_and_never_reuses_a_cursor(engine):
+    """LSYNC-010: pruning advances the floor without reusing a cursor."""
     with engine.begin() as conn:
         before = journal.position(conn)
         sql = conn.exec_driver_sql
@@ -141,6 +143,7 @@ def test_LSYNC_010_expired_prefix_preserves_the_floor_and_never_reuses_a_cursor(
 
 @pytest.mark.no_sqlite_template
 def test_LSYNC_015_upgrade_old_writer_downgrade_and_recreate(tmp_path):
+    """LSYNC-015: a recreated journal does not resume its predecessor."""
     path = tmp_path / "old.sqlite"
     migrations.run_migrations(path, revision="20261230_0162")
     with closing(sqlite3.connect(path)) as db, db:
@@ -173,6 +176,7 @@ def test_only_the_frozen_journal_proves_additive():
 
 
 def test_LSYNC_015_staged_restore_invalidates_even_a_cursor_below_the_new_head(restore_state_dir):
+    """LSYNC-015: a restored home cannot continue the abandoned timeline."""
     # An admissible pre-device rollback point with an additive journal. A
     # post-device backup must still be refused, not made restorable for sync.
     path = restore_state_dir / "vibe.sqlite"
