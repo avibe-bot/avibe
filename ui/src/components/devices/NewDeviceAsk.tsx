@@ -15,6 +15,8 @@ import type { Device } from './types';
 const LET_IN_STANDS_MS = 2_600;
 /** The card comes by itself, maybe under a finger that is on its way to something else: no answer is taken so soon. */
 export const NO_ANSWER_MS = 700;
+/** Who waits could not be read: asked again until it can, for nobody else says it a second time. */
+const READ_AGAIN_MS = 3_000;
 
 export function NewDeviceAsk() {
   const { t } = useTranslation();
@@ -25,12 +27,20 @@ export function NewDeviceAsk() {
   // Put away here; it still waits in 设置 › 设备.
   const [putAway, setPutAway] = useState<readonly string[]>([]);
   const read = useRef(0);
+  const [unread, setUnread] = useState(0);
 
   const load = useCallback(() => {
     const mine = ++read.current;
-    // Unanswered, the next word of the stream, or the next look at the page, asks again.
-    devicesApi.waiting().then((next) => { if (mine === read.current) setWaiting(next); }, () => undefined);
+    devicesApi.waiting().then(
+      (next) => { if (mine === read.current) { setWaiting(next); setUnread(0); } },
+      () => { if (mine === read.current) setUnread(mine); },
+    );
   }, []);
+  useEffect(() => {
+    if (!unread) return undefined;
+    const timer = window.setTimeout(load, READ_AGAIN_MS);
+    return () => window.clearTimeout(timer);
+  }, [load, unread]);
 
   useEffect(() => {
     const again = () => { if (document.visibilityState === 'visible') load(); };

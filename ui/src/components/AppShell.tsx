@@ -37,7 +37,7 @@ import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../lib/us
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
-import { DEVICES_WAITING_EVENT, devicesWaitingAnnounced } from '../lib/devicesWaiting';
+import { useDevicesWaitingAnnounced } from '../lib/devicesWaiting';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
 import { Button } from './ui/button';
@@ -520,12 +520,7 @@ function DesktopTakeoverSlot() {
 
 export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // A new device that waits for a yes: said by the event stream, and only then is the card loaded.
-  const [deviceWaits, setDeviceWaits] = useState(devicesWaitingAnnounced);
-  useEffect(() => {
-    const said = () => setDeviceWaits(true);
-    window.addEventListener(DEVICES_WAITING_EVENT, said);
-    return () => window.removeEventListener(DEVICES_WAITING_EVENT, said);
-  }, []);
+  const deviceWaits = useDevicesWaitingAnnounced();
   useNativeOuterScrollLock();
   const { t, i18n } = useTranslation();
   // The sidebar's own <aside> is hidden below md by CSS, which hides it without

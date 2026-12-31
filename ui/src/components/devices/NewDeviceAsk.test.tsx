@@ -42,6 +42,19 @@ describe('the question about a new device, on whatever page is open', () => {
     expect(card()).toBeNull();
   });
 
+  it('comes also when the first answers to who waits are lost', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    api.waiting.mockRejectedValueOnce(new Error('busy')).mockRejectedValueOnce(new Error('busy'));
+    render(<NewDeviceAsk />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
+    expect([api.waiting.mock.calls.length, card()]).toEqual([2, null]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
+    expect(card()).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    expect(api.waiting).toHaveBeenCalledTimes(3);
+  });
+
   it('keeps what to do next after a no until it is put away', async () => {
     render(<NewDeviceAsk />);
     await screen.findByText('Safari a');
