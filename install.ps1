@@ -1061,6 +1061,15 @@ function Get-NormalizedPathDirectory {
         return $null
     }
     if ($ExpandEnvironment) {
+        $realProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
+        if (-not [string]::IsNullOrWhiteSpace($realProfile)) {
+            $candidate = [regex]::Replace(
+                $candidate,
+                '%USERPROFILE%',
+                [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $realProfile },
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+        }
         $candidate = [System.Environment]::ExpandEnvironmentVariables($candidate)
     }
     if (-not (Test-FullyQualifiedPath $candidate)) {
@@ -1239,7 +1248,7 @@ function Write-UserPathRegistryValue {
         $readback = $key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
         $readbackKind = $key.GetValueKind($ValueName)
         if ([string]$readback -cne $RawValue -or $readbackKind -ne $Kind) {
-            return @{ Success = $false; Error = "User Path readback did not match written value" }
+            return @{ Success = $false; Error = "Windows did not keep the new value" }
         }
     } catch {
         return @{ Success = $false; Error = $_.Exception.Message }
@@ -1260,7 +1269,7 @@ function Get-UserPathPersistencePolicy {
         return @{ ShouldModify = $false; Reason = "UV_NO_MODIFY_PATH is set" }
     }
     if (-not [string]::IsNullOrWhiteSpace($env:UV_TOOL_BIN_DIR)) {
-        return @{ ShouldModify = $false; Reason = "UV_TOOL_BIN_DIR is explicitly set" }
+        return @{ ShouldModify = $false; Reason = "UV_TOOL_BIN_DIR is set" }
     }
     $realProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
     $normalizedRealProfile = Get-NormalizedPathDirectory -Path $realProfile -ExpandEnvironment:$false
@@ -1406,7 +1415,7 @@ function Ensure-StableBinOnUserPath {
         return @{
             Status = "failed"
             Reason = $null
-            Error = "User Path readback did not confirm $normalizedBin"
+            Error = "Windows did not keep the new value"
             ShadowedBy = $null
             PersistedPathPresent = $false
         }
@@ -1441,7 +1450,7 @@ function Test-Installation {
 
     $pathState = Ensure-StableBinOnUserPath -StableBin $stableBin -StableLauncher $stableLauncher
     if ($pathState.Status -eq "failed") {
-        Write-Error "Installed $stableLauncher, but could not add $stableBin to your User Path ($($pathState.Error)). Add $stableBin to your User Path manually, or rerun with UV_NO_MODIFY_PATH=1 if you manage Path yourself."
+        Write-Error "Installed $stableLauncher, but could not add $stableBin to your User Path ($($pathState.Error)). Add $stableBin to your User Path manually, or if you manage Path yourself, set `$env:UV_NO_MODIFY_PATH = '1' and rerun."
     }
 
     $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -1450,13 +1459,14 @@ function Test-Installation {
     $env:Path = if ($persistedPath) { "$stableBin;$persistedPath" } else { $stableBin }
 
     if ($pathState.Status -eq "added") {
-        Write-Success "Added $stableBin to your User Path (open a new terminal to use 'vibe')"
+        $hint = if ($pathState.ShadowedBy) { "" } else { " (open a new terminal to use 'vibe')" }
+        Write-Success "Added $stableBin to your User Path$hint"
     }
 
     if ($pathState.Status -eq "skipped" -and -not $pathState.PersistedPathPresent) {
         Write-Warning "Installed $stableLauncher, but did not update your User Path ($($pathState.Reason)). Add $stableBin to your Path to run 'vibe' from new terminals."
     } elseif ($pathState.ShadowedBy) {
-        Write-Warning "Installed $stableLauncher, but $($pathState.ShadowedBy) appears earlier on your persisted Path and will be used in new terminals."
+        Write-Warning "Installed $stableLauncher, but new terminals will run $($pathState.ShadowedBy) because it comes first in your Path. To use this install, run $stableLauncher."
     } else {
         Write-Success "vibe command is available"
     }

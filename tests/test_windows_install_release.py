@@ -562,12 +562,14 @@ $env:UV_TOOL_BIN_DIR = $customBin
 $r8bin = Ensure-StableBinOnUserPath -StableBin $customBin -StableLauncher (Join-Path $customBin "vibe.exe")
 if ($r8bin.Status -ne "skipped" -or $script:Writes.Count -ne 0) { throw "case8 UV_TOOL_BIN_DIR must skip" }
 
-Reset-Case
+Reset-Case -User @{ Exists = $true; ValueName = "Path"; RawValue = "C:\First;%USERPROFILE%\.local\bin"; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString; Readable = $true; Error = $null }
 $isoProfile = Join-Path $env:TEST_TMP "iso-profile"
 $env:USERPROFILE = $isoProfile
 $isoBin = Join-Path $isoProfile ".local\bin"
 $r8iso = Ensure-StableBinOnUserPath -StableBin $isoBin -StableLauncher (Join-Path $isoBin "vibe.exe")
-if ($r8iso.Status -ne "skipped" -or $script:Writes.Count -ne 0) { throw "case8 redirected USERPROFILE must skip" }
+if ($r8iso.Status -ne "skipped" -or $r8iso.PersistedPathPresent -or $script:Writes.Count -ne 0) {
+    throw "case8 redirected USERPROFILE must skip even when HKCU has %USERPROFILE%\.local\bin (status=$($r8iso.Status) present=$($r8iso.PersistedPathPresent))"
+}
 
 # 9. Corrupt registry Path kind -> failed, zero writes
 Reset-Case -User @{ Exists = $true; ValueName = "Path"; RawValue = $null; Kind = [Microsoft.Win32.RegistryValueKind]::DWord; Readable = $false; Error = "registry Path value has unexpected type DWord" }
@@ -637,7 +639,7 @@ exit 0
         (
             "failed",
             1,
-            ["could not add", "UV_NO_MODIFY_PATH=1"],
+            ["could not add", r"$env:UV_NO_MODIFY_PATH = '1'"],
             ["vibe command is available"],
         ),
         (
@@ -649,8 +651,8 @@ exit 0
         (
             "shadowed",
             0,
-            ["appears earlier on your persisted Path", r"C:\Other\vibe.exe"],
-            ["vibe command is available"],
+            ["because it comes first in your Path", r"C:\Other\vibe.exe", "To use this install, run"],
+            ["vibe command is available", "open a new terminal"],
         ),
     ]:
         mode_harness = r'''
