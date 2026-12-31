@@ -9,7 +9,7 @@ from sqlalchemy import select
 from storage.models import device_activity_events as events
 
 RETENTION_SECONDS = 90 * 86400
-KINDS = frozenset({"signedIn", "firstSignedIn", "signedOut", "remoteAccessOn", "remoteAccessOff"})
+KINDS = frozenset({"signedIn", "firstSignedIn", "signedOut", "asked", "letIn", "keptOut", "guardOn", "guardOff", "remoteAccessOn", "remoteAccessOff"})
 
 
 def record(conn, *, kind, binding, subject, device, now, actor=None, actor_subject=None, name=None, origin=None):

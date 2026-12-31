@@ -209,6 +209,7 @@
     "targetHint": "Enable a Vibey Bot and choose its model in Avibe. Run vibe device voicebox stop, vibe device voicebox target --bot <handle>, then vibe device voicebox doctor."
   },
   "newDevice": {
+    "asks": "A new device is waiting for you to confirm it",
     "signedIn": "A new device signed in",
     "line": "{device}, {country}, {time}",
     "linePlain": "{device}, {time}",

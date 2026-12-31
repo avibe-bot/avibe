@@ -834,6 +834,14 @@ vibe remote rebind
 
 It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page, or with `vibe remote login` if the Avibe belongs to an organization; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the address it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
 
+When "New devices need my confirmation" is on (Settings › Devices) and no confirmed device is at hand, let a new device in at the computer itself. On its screen, open Avibe and tap "It's me". Without a screen, run this by hand in its terminal (an SSH session works):
+
+```bash
+vibe remote allow
+```
+
+It shows each device that waits, with its account, the time and where it came from, and asks for `yes` or `no`. It does not run from an Agent, a Task, a script or a pipe. `vibe remote status` says how many devices wait.
+
 ### `vibe screenshot`
 
 Capture the local desktop as a PNG file.

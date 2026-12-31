@@ -56,9 +56,49 @@ once the mail is sent. A link nobody was given is answered like one whose device
 
 ## Part 2: "New devices need my confirmation" (a switch, off by default)
 
-Follows in its own changes; `standing`, `waits_until` and the `yes_*` columns are for it.
+Against whom: somebody who can sign in as him, by his account or his mailbox. Against avibe.bot itself only the press at
+the computer holds: a yes from a confirmed device travels through a page avibe.bot delivers.
+
+- **The rule** (`storage/device_guard.py`). With the switch on, a session counts only while its device is `known`.
+  `holds` stands in the one check that requests, streams and sockets share, so it does not matter who wrote the session.
+- **Notices** need no session, so they ask the same (`device_guard.reaches`): message text goes to confirmed devices only. An
+  old subscription that names no device is silent until that device has been here again. Limit: the channel of an
+  iPhone app that was linked before goes on; it carries alarms and reminders with their titles, and health requests, no
+  conversations.
+- **Turning it on** makes every device that is signed in at that moment known, and nobody else. He is shown how many, and
+  the list to look through. It pins the owner's account: an owner avibe.bot names later is not believed here.
+  Turned on at the computer before anybody could say who the owner is, only the computer itself may turn it or answer for
+  other accounts. The pin goes with the pairing. The next owner is pinned at the computer: when it is turned on, or by
+  a yes there to a device of the account avibe.bot last named. Only the account that got the yes, never by a no. Retiring any pairing takes
+  the pin, also an old one that is cleared away late; the next yes at the computer brings it back. An organisation's Avibe does not offer the switch for now.
+- **A new device** that signs in correctly gets no session. It is written down as `waiting` for 24 hours, the notice and
+  the mail go out, and it shows `/new-device/wait`, which knows its own request by the private cookie and nothing else.
+  At most ten of one account wait at once; the next one reads why it cannot come in. Notice and mail about one account's
+  devices go out once in ten minutes at most, later and never left out; the card and the list have each at once.
+- **Who answers**: the owner (`vibe_instance_access_source = owner`, the account pinned above) or the person at the
+  computer for any device; everybody else for the devices of his own account. Only a confirmed device has a session to
+  answer with. An Agent never answers, at this computer neither; nothing that comes through the tunnel is the computer.
+- **Ways in**: the card on a confirmed device, the same card at the computer, and `vibe remote allow` in its terminal.
+- **A yes** holds for that browser and that account, for an hour until it is used: the device signs in once more through
+  the ordinary door. A no wins, also when it comes later; then the device is signed out.
+- **What ends a yes**: signed out by itself, from elsewhere or by the mail's link; 400 days without a visit. A sign-in
+  that runs out does not.
+- **Turning it off** lets nobody in silently: who waits has to sign in again.
+- **The address changes**: a browser keeps its cookies per address. The page that is open at the change takes a pass
+  along, good once and for ten minutes; the other devices ask again.
+- **The Desktop app** opening another computer's Avibe names itself by a cookie made from its installation. Up to 3.3.0
+  it has none: with the switch on it cannot come in.
+
+| `standing` | Meaning |
+| --- | --- |
+| `seen` | signed in here; not enough while the switch is on |
+| `waiting` | asked, until `waits_until` |
+| `known` | confirmed: by whom stands in `yes_*`; `waits_until` until the yes is first used |
+| `refused` | a no; the next sign-in asks again |
+| `gone` | signed out from elsewhere |
 
 ## Going back to an older version
 
 Both tables are additive and an older version leaves them alone; it drops the activity kinds it does not know. Nobody is
-signed out in either direction.
+signed out in either direction. The switch means nothing to an older version: there new devices come in unasked. Back
+on this version, whoever came in meanwhile has to be confirmed.

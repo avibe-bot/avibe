@@ -2118,6 +2118,20 @@ scenarios:
       real 401 refusal still marks an unverified key error. Complementary UI unit
       coverage lives in ProvidersScreen.test.tsx, AddSourceDialog.test.tsx, and
       entryGate.test.ts.
+  - id: AUTH-SETUP-969
+    name: With the switch on, a new device waits without a session until a confirmed one says yes
+    status: covered
+    kind: authorization
+    layer: scenario
+    surface: web
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_new_device_scenario.py::test_a_new_device_waits_for_the_owners_yes_and_comes_in
+    reason: >-
+      Two browsers go through the real login, callback, waiting, answer and sign-out routes over the real store. Refused,
+      confirmed, signed out by the owner, and the switch turned off again. Only avibe.bot's answer is a fixture.
+    supporting_tests:
+      - tests/test_device_guard.py
+      - tests/test_known_devices.py
   - id: AUTH-SETUP-970
     name: The mail about a new device signs out exactly that device, once, without a sign-in
     status: covered

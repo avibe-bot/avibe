@@ -14773,6 +14773,8 @@ def _print_remote_status(result: dict) -> None:
         if direct.get("certificate_not_after"):
             print(f"  Direct certificate expiry: {direct['certificate_not_after']}")
         print(f"  Direct transport: {'running' if direct.get('transport_running') else 'stopped'}")
+    if waiting := result.get("new_devices_waiting"):
+        print(f"  New devices: {waiting} waiting for a yes. Answer: vibe remote allow")
     if link := result.get("login"):
         print(f"  Sign-in: a link is waiting until {link['expires_at']}. See: vibe remote login --wait")
     binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
@@ -15174,6 +15176,12 @@ def cmd_remote_rebind(args):
     return remote_rebind.run()
 
 
+def cmd_remote_allow(args):
+    from vibe import remote_allow
+
+    return remote_allow.run()
+
+
 def cmd_remote_reset(args):
     from vibe import remote_login_agent, remote_rebind
 
@@ -15227,8 +15235,10 @@ def cmd_remote_status(args):
             pass  # Keep the generic reset line.
     if binding_state in _REMOTE_BINDING_STATUS_LINES:
         result["binding_state"] = binding_state
-    from vibe import remote_login_agent
+    from vibe import remote_allow, remote_login_agent
 
+    if config is not None and result.get("paired") and (waiting := remote_allow.waiting_count(config)):
+        result["new_devices_waiting"] = waiting
     if link := remote_login_agent.waiting():
         result["login"] = {"state": "waiting", "expires_at": link["expires_at"]}
     if getattr(args, "json", False):
@@ -17424,8 +17434,16 @@ def build_parser(*, account_browser: bool = False):
         error_help_command="vibe remote rebind --help",
     )
 
+    from vibe.remote_allow import TEXT as _allow_text
     from vibe.remote_rebind import TEXT as _rebind_text
 
+    remote_subparsers.add_parser(
+        "allow",
+        help=_allow_text["help"],
+        description=_allow_text["description"],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe remote allow --help",
+    )
     remote_subparsers.add_parser(
         "reset",
         help=_rebind_text["local_reset_help"],
@@ -19858,6 +19876,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "login"): "owner",
     ("remote", "pair"): "owner",
     ("remote", "rebind"): "owner",
+    ("remote", "allow"): "owner",
     ("remote", "reset"): "owner",
     ("remote", "direct", "on"): "member",
     ("remote", "direct", "off"): "member",
@@ -20519,6 +20538,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_remote_pair(args))
         if args.remote_command == "rebind":
             sys.exit(cmd_remote_rebind(args))
+        if args.remote_command == "allow":
+            sys.exit(cmd_remote_allow(args))
         if args.remote_command == "reset":
             sys.exit(cmd_remote_reset(args))
         if args.remote_command == "status":

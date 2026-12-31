@@ -3,13 +3,14 @@
 import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
-import { dayText, healthText, recordFrom } from './format';
+import { dayText, healthText, recordFrom, timeParts } from './format';
 import { instanceUrl } from './paths';
-import type { Device, DeviceActivity, DeviceFunction, RenameDevice, TunnelSetting } from './types';
+import type { Device, DeviceActivity, DeviceFunction, DeviceRecord, RenameDevice, TunnelSetting } from './types';
 
 /** The Avibe App's TestFlight invitation; TestFlight lists the App as 「Avibe OS」. */
 export const TESTFLIGHT_INVITE_URL = 'https://testflight.apple.com/join/HXqwMqeX';
 import { DOMAIN_SUFFIX } from '../DomainField';
+import { compareVersions } from '../update/versions';
 
 /** Every domain this Avibe can claim ends so (one source: DomainField). */
 export { DOMAIN_SUFFIX };
@@ -40,15 +41,19 @@ export const functionControl = (fn: DeviceFunction): 'switch' | 'state' => {
 
 /** My own signed-in devices other than this one and the computer that runs Avibe. */
 export const othersSignedIn = (devices: Device[]) =>
-  devices.filter((each) => each.group === 'mine' && each.kind !== 'host' && !each.self);
+  devices.filter((each) => each.group === 'mine' && each.kind !== 'host' && !each.self && !each.waiting);
 
 /** Every remote device, mine or not (what the computer itself can sign out at once). */
-export const remoteDevices = (devices: Device[]) => devices.filter((each) => each.kind !== 'host');
+/** A Desktop app of another computer that keeps nothing this Avibe could know it by at its next start: it did not up to 3.3.0. */
+export const desktopTooOld = (device: Device) =>
+  device.kind === 'desktop' && !device.waiting && !((compareVersions(device.client.version ?? '', '3.3.0') ?? 0) > 0);
+
+export const remoteDevices = (devices: Device[]) => devices.filter((each) => each.kind !== 'host' && !each.waiting);
 
 /** How many of everyone's devices besides this one turning remote access off locks out: all but
  *  the host. While this device is not known it is one of them, so it is not counted twice. */
 export const lockedOutCount = (devices: Device[]) => {
-  const remote = devices.filter((each) => each.group !== 'unattributed' && each.kind !== 'host' && !each.self && !each.pushOnly);
+  const remote = devices.filter((each) => each.group !== 'unattributed' && each.kind !== 'host' && !each.self && !each.pushOnly && !each.waiting);
   return devices.some((each) => each.self) ? remote.length : Math.max(0, remote.length - 1);
 };
 
@@ -67,10 +72,27 @@ export function activityText(t: TFunction, language: string, item: DeviceActivit
   switch (event.kind) {
     case 'signedIn':
       return device ? t('devices.activity.signedIn', { device }) : t('devices.activity.formerSignedIn');
-    case 'firstSignedIn': {
-      const said = device ? t('devices.guard.activity.firstSignedIn', { device }) : t('devices.guard.activity.formerFirstSignedIn');
+    case 'firstSignedIn':
+    case 'asked': {
+      const said = event.kind === 'asked'
+        ? t('devices.guard.activity.asked', { device: device ?? t('devices.kindName.other') })
+        : device ? t('devices.guard.activity.firstSignedIn', { device }) : t('devices.guard.activity.formerFirstSignedIn');
       const from = recordFrom(t, language, event);
       return from ? t('devices.guard.activity.from', { said, from }) : said;
+    }
+    case 'letIn':
+      return event.actor
+        ? t('devices.guard.activity.letInBy', { device: device ?? t('devices.kindName.other'), actor: event.actor })
+        : t('devices.guard.activity.letIn', { device: device ?? t('devices.kindName.other') });
+    case 'keptOut': {
+      const name = device ?? t('devices.kindName.other');
+      if (event.link) return t('devices.guard.activity.keptOutLink', { device: name });
+      return event.actor ? t('devices.guard.activity.keptOutBy', { device: name, actor: event.actor }) : t('devices.guard.activity.keptOut', { device: name });
+    }
+    case 'guardOn':
+    case 'guardOff': {
+      const said = t(event.kind === 'guardOn' ? 'devices.guard.activity.on' : 'devices.guard.activity.off');
+      return event.actor ? t('devices.guard.activity.by', { said, actor: event.actor }) : said;
     }
     case 'signedOut':
       if (event.link) return device ? t('devices.guard.activity.signedOutLink', { device }) : t('devices.guard.activity.formerSignedOutLink');
@@ -136,3 +158,23 @@ export const renameDevices = (devices: Device[]): RenameDevice[] => devices
   }));
 
 export { instanceUrl };
+
+/** Who said yes. */
+export const recordYes = (t: TFunction, record: DeviceRecord): string | null => {
+  const { yes } = record;
+  if (!yes) return null;
+  if (yes.by === 'device') return t('devices.guard.yesBy.device', { device: yes.device ?? t('devices.kindName.other') });
+  return t(yes.by === 'host' ? 'devices.guard.yesBy.host' : 'devices.guard.yesBy.guardOn');
+};
+
+/** A time that is still to come: today's by its hour, a later day's with its date. */
+export const untilText = (t: TFunction, language: string, iso: string): string => {
+  const parts = timeParts(iso, language);
+  if (!parts) return iso;
+  const sameDay = new Date(parts.at).toDateString() === new Date(Date.now()).toDateString();
+  return sameDay ? t('devices.time.today', { time: parts.time }) : t('devices.time.dated', { date: parts.date, time: parts.time });
+};
+
+/** What the question about a new device is headed with. */
+export const knockTitle = (t: TFunction, account: string, other: boolean) =>
+  other ? t('devices.guard.card.titleOther', { account }) : t('devices.guard.card.title');

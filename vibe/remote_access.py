@@ -8206,6 +8206,10 @@ def device_binding(config: V2Config) -> str:
     return binding_key(cloud.instance_id, cloud.session_secret)
 
 
+class NewDeviceWaits(Exception):
+    """Signed in correctly, and not confirmed here yet: written down, and without a session."""
+
+
 def register_device_session(config, identity, claims, headers, *, fresh=True, account_session_ref=None,
                             account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None):
     from vibe.account_session_revoke import pairing_epoch
@@ -8229,6 +8233,8 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
     if browser:
         from vibe.new_device_notices import notify_committed as new_device_committed
         new_device_committed()
+    if replaced == device_registry.WAITS:
+        raise NewDeviceWaits
     if replaced == device_registry.ENDED:
         from storage.device_account_signout import AccountSignInEnded
         from vibe.account_signout_worker import notify_committed
@@ -8239,6 +8245,39 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
         old_sid, pending = replaced
         publish_browser_session_revoked(old_sid)
         device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
+
+
+def sign_out_as_host(config, binding, device_id, *, actor=None, prepare=None) -> list[str]:
+    """Sign one device out as this computer itself does, avibe.bot's sign-in of it included. Returns the sessions it ended."""
+    from core import device_channel_release
+    from storage import device_registry
+    from vibe.account_session_revoke import pairing_epoch
+
+    epoch, retired, selection = pairing_epoch(config), None, {}
+    if device_channel_release.SHIPS_V1:
+        from storage.device_cutover import open_paired_source
+
+        retired, selection = set(), {"open_source": open_paired_source}
+    ids, _, _, _ = device_registry.sign_out(
+        binding, None, owner=True, caller=None, device_id=device_id, now=int(time.time()),
+        lifetime=SESSION_ABSOLUTE_TTL_SECONDS, delegate=True, host_epoch=epoch, receipt_scope=epoch,
+        by_owner=True, prepare=prepare, actor=actor, retired_channel_devices=retired, **selection)
+    return ids
+
+
+def end_confirmed_device(config, binding, key, *, actor) -> list[str]:
+    """A no that came after a yes: the device is in already, so it is signed out, under whatever id the list has for it now."""
+    from storage import device_guard
+    from storage.db import get_cached_sqlite_engine
+
+    for _ in range(3):
+        with get_cached_sqlite_engine().connect() as conn:
+            row = device_guard.by_key(conn, binding, key)
+        if row is None or not row["session_id"]:
+            return []
+        if ids := sign_out_as_host(config, binding, row["device_id"], actor=actor):
+            return ids
+    raise RuntimeError("the device could not be signed out")
 
 
 def signed_out_session(config: V2Config, cookie_value: str | None) -> dict[str, Any] | None:

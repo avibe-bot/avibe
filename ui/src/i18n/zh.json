@@ -10728,16 +10728,73 @@
       "thatComputer": "运行 Avibe 的那台电脑"
     },
     "guard": {
+      "title": "新设备需要我确认",
+      "lead": "没见过的设备登录后，需要你点「是我」才能进入。",
+      "lastWay": "其他设备都用不了时，只能在运行 Avibe 的电脑上确认新设备。",
+      "desktopFirst": "其他电脑上的 Avibe 桌面应用要先更新，才能再打开这台。",
+      "justOn_one": "下面 {{count}} 台设备现在已登录，从这一刻起视为已确认。请检查一下：有不认识的，点开并退出它。",
+      "justOn_other": "下面 {{count}} 台设备现在已登录，从这一刻起视为已确认。请检查一下：有不认识的，点开并退出它。",
+      "justOnDismiss": "知道了",
+      "failed": "没有完成，请再试一次。",
+      "waiting": "等你确认",
+      "card": {
+        "title": "一台新设备等你确认",
+        "titleOther": "{{account}} 的一台新设备等你确认",
+        "yes": "是我",
+        "no": "不是我",
+        "yesOther": "允许",
+        "noOther": "不允许",
+        "close": "收起",
+        "letIn": "已确认。",
+        "letInOther": "已允许。",
+        "keptOut": "已拒绝。",
+        "then": "有人在用你的账号登录。去 avibe.bot 的「<go>账号安全</go>」，退出其他设备，再改掉登录方式。",
+        "expired": "这个请求已过期。",
+        "failed": "没有完成，请再试一次。",
+        "more_one": "还有 {{count}} 台等你确认",
+        "more_other": "还有 {{count}} 台等你确认"
+      },
       "facts": {
         "device": "设备",
         "account": "账号",
         "time": "时间",
         "from": "来自",
-        "firstCame": "首次登录"
+        "firstCame": "首次登录",
+        "yes": "确认"
       },
       "seen": {
         "direct": "直连，由这台 Avibe 直接记录",
         "tunnel": "经隧道，由 Cloudflare 提供"
+      },
+      "yesBy": {
+        "device": "在 {{device}} 上",
+        "host": "在运行 Avibe 的电脑上",
+        "guardOn": "打开开关时已登录"
+      },
+      "wait": {
+        "title": "这是一台新设备",
+        "lead": "需要你确认，它才能打开这个 Avibe。",
+        "leadInvited": "需要所有者允许，它才能打开这个 Avibe。",
+        "owner": "这个 Avibe 的所有者",
+        "ownerHow": "请对方打开 Avibe，点「允许」",
+        "full": "等待确认的新设备太多了，这一台暂时进不来。请先在常用的设备上，或者在运行 Avibe 的电脑上处理它们，然后重新登录。",
+        "thisDevice": "这台设备",
+        "ways": "下面任何一种方式都可以",
+        "known": "常用的设备",
+        "knownHow": "打开 Avibe，点「是我」",
+        "knownNone": "还没有",
+        "host": "运行 Avibe 的电脑",
+        "hostHow": "打开 Avibe，点「是我」",
+        "noScreen": "那台电脑没有屏幕的话，在它的终端里运行 <command>vibe remote allow</command>。",
+        "listening": "在等你确认",
+        "listeningOwner": "在等所有者允许",
+        "until": "{{time}} 前有效",
+        "signOut": "退出登录",
+        "refused": "这台设备没有获准进入这个 Avibe。",
+        "expired": "这个请求已过期，没有人确认。",
+        "left": "这台设备已退出登录。",
+        "again": "重新登录",
+        "offline": "无法连接。恢复连接后，这一页会自动更新。"
       },
       "strike": {
         "titleIn": "让这台设备退出？",
@@ -10750,14 +10807,34 @@
         "expiredLead": "要退出一台设备，请打开 Avibe 的「设置 › 设备」。",
         "unread": "现在连不上，这个链接还没读到。",
         "gone": "这台设备已经不在了。",
-        "failed": "没有完成，请再试一次。"
+        "failed": "没有完成，请再试一次。",
+        "titleWaiting": "拒绝这台设备？",
+        "leadWaiting": "它还没有进来。拒绝以后，它这一次登录失效。",
+        "actionWaiting": "拒绝它",
+        "doneWaiting": "已拒绝。"
       },
       "activity": {
         "firstSignedIn": "{{device}} 首次登录",
         "from": "{{said}} · {{from}}",
         "formerFirstSignedIn": "一台已不在列表里的设备首次登录",
         "signedOutLink": "{{device}} 已被退出 · 由邮件里的链接操作",
-        "formerSignedOutLink": "一台已不在列表里的设备已被退出 · 由邮件里的链接操作"
+        "formerSignedOutLink": "一台已不在列表里的设备已被退出 · 由邮件里的链接操作",
+        "asked": "{{device}} 等待确认",
+        "letIn": "{{device}} 已确认",
+        "letInBy": "{{device}} 已确认 · 由 {{actor}} 操作",
+        "keptOut": "{{device}} 已被拒绝",
+        "keptOutBy": "{{device}} 已被拒绝 · 由 {{actor}} 操作",
+        "keptOutLink": "{{device}} 已被拒绝 · 由邮件里的链接操作",
+        "on": "「新设备需要我确认」已打开",
+        "off": "「新设备需要我确认」已关闭",
+        "by": "{{said}} · 由 {{actor}} 操作"
+      },
+      "detail": {
+        "signOutOwn": "这台设备会退出 {{account}}，不能再打开你的 Avibe；它再登录时，需要你重新确认。",
+        "signOutMember": "这台设备会退出 {{account}}，不能再打开这个 Avibe；它再登录时，需要重新确认。",
+        "signOutPlain": "这台设备会退出，不能再打开这个 Avibe；它再登录时，需要重新确认。",
+        "signOutPerson": "只结束这台设备的访问。{{person}} 仍在访问名单里；这台设备再登录时，需要重新确认。",
+        "signOutPersonPlain": "只结束这台设备的访问。对方仍在访问名单里；这台设备再登录时，需要重新确认。"
       }
     }
   },

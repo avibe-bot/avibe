@@ -151,9 +151,9 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         (("vault", "key", "export"), ("vault", "key", "import"), ("vault", "key", "authorize"))),
     "switches at his own device": (
         r"\w+ /api/desktop/(local-instance|claim)(/.+)?|\w+ /api/settings/(browser-extension|computer-use/full-desktop)"
-        r"|\w+ /api/devices/host/.+|\w+ /api/settings/experimental/voicebox(/.+)?",
+        r"|\w+ /api/devices/host/.+|PUT /api/devices/guard|\w+ /api/settings/experimental/voicebox(/.+)?",
         (("desktop", "stop-home"), ("autostart", "on"), ("autostart", "off"), ("autostart", "status"),
-         ("device",), ("remote", "direct", "relay", "public-trial"),
+         ("device",), ("remote", "allow"), ("remote", "direct", "relay", "public-trial"),
          ("surface", "invite"), ("surface", "rotate"), ("surface", "revoke"))),
     "reset cards": (r"POST /api/models/sources/[^/]+/reset-cards/use", ()),
     "his phone and its health data": (
@@ -578,6 +578,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/devices$",
         r"^/api/devices/activity$",
         r"^/api/devices/requests/pending$",
+        r"^/api/devices/waiting$",
         r"^/api/devices/[^/]+/health(?:/reads)?$",
         r"^/api/csrf-token$",
         r"^/api/config$",
@@ -629,6 +630,8 @@ _VIEWER_HTTP_MUTATION_RULES = (
     ("PUT", re.compile(r"^/api/devices/[^/]+/(?:notifications|schedule)$")),
     ("POST", re.compile(r"^/api/devices/health/clear$")),
     ("POST", re.compile(r"^/api/devices/(?:self|sign-out-others|[^/]+/sign-out)$")),
+    # His own new device; the handler asks whose it is, and an Agent never answers.
+    ("POST", re.compile(r"^/api/devices/waiting/[^/]+$")),
     ("PUT", re.compile(r"^/api/notifications/preferences$")),
     ("PUT", re.compile(r"^/api/home/preferences$")),
     ("POST", re.compile(r"^/api/sessions/[^/]+/mark-(?:un)?read$")),

@@ -10,8 +10,8 @@ import { Button } from '../ui/button';
 import { StrikePage, type NewDevice, type StrikeState } from './NewDevice';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
-type Answer = { state: StrikeState; device: NewDevice | null; other?: boolean };
-type Kept = { newDevice?: string; pressed?: boolean };
+type Answer = { state: StrikeState; waiting: boolean; device: NewDevice | null; other?: boolean };
+type Kept = { newDevice?: string; pressed?: boolean; waiting?: boolean };
 /** Then the page says that nobody answered, and can be asked again. */
 const DEADLINE_MS = 20_000;
 const STATES: readonly StrikeState[] = ['ask', 'done', 'used', 'expired', 'gone'];
@@ -20,12 +20,13 @@ async function ask(path: string, token: string, unnamed: string): Promise<Answer
   const body = await withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
     const response = await apiFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }), signal });
     if (!response.ok) throw new Error(`new device link: ${response.status}`);
-    return await response.json() as { state?: StrikeState; device?: Record<string, unknown> | null };
+    return await response.json() as { state?: StrikeState; waiting?: boolean; device?: Record<string, unknown> | null };
   });
   if (!body.state || !STATES.includes(body.state)) throw new Error('new device link: unknown answer');
   const record = recordFromWire(body.device);
   return {
     state: body.state,
+    waiting: body.waiting === true,
     device: body.device && record
       ? { name: String(body.device.name || unnamed), kind: deviceKindFromWire(body.device.kind), account: String(body.device.account ?? ''), record }
       : null,
@@ -66,7 +67,7 @@ function LinkPage() {
   const { t } = useTranslation();
   const [token] = useState<string>(() => window.location.hash.slice(1) || kept().newDevice || '');
   // Without a secret there is nothing to ask: the link is over.
-  const [answer, setAnswer] = useState<Answer | null>(() => (token ? null : { state: 'gone', device: null }));
+  const [answer, setAnswer] = useState<Answer | null>(() => (token ? null : { state: 'gone', waiting: false, device: null }));
   const [unread, setUnread] = useState(false);
   const [asked, setAsked] = useState(0);
   const [pressed, setPressed] = useState<'busy' | 'failed' | null>(null);
@@ -85,7 +86,7 @@ function LinkPage() {
 
   const strike = async () => {
     setPressed('busy');
-    keep({ pressed: true });
+    keep({ pressed: true, waiting: answer?.waiting });
     try {
       setAnswer(await ask('/auth/new-device/end', token, unnamed));
       setPressed(null);
@@ -106,6 +107,7 @@ function LinkPage() {
   }
   if (!answer) return <Loading />;
   // Pressed here before, and the answer was lost on its way: it is out, and he reads that.
-  const state = answer.state === 'used' && kept().pressed ? 'done' : answer.state;
-  return <StrikePage device={answer.device} other={answer.other} host={window.location.host} state={pressed ?? state} onStrike={() => void strike()} />;
+  const lost = answer.state === 'used' && kept().pressed === true;
+  const state = lost ? 'done' : answer.state;
+  return <StrikePage device={answer.device} other={answer.other} host={window.location.host} waiting={lost ? kept().waiting : answer.waiting} state={pressed ?? state} onStrike={() => void strike()} />;
 }

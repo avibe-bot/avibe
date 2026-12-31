@@ -14,7 +14,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import remote_device_deadlines as deadlines
 from storage.models import remote_account_refs as account_refs
 from storage.models import remote_device_sessions as sessions
-from storage import device_activity, device_functions, device_health_registry, device_proofs, known_devices
+from storage import device_activity, device_functions, device_guard, device_health_registry, device_proofs, known_devices
 from storage import device_push_registry as device_push
 from storage.models import remote_device_push_links as links, state_meta
 from vibe.authorization import normalize_instance_role
@@ -268,6 +268,8 @@ class SessionNotRegistered(RuntimeError):
 # What `record_session` returns when, instead of recording a session, it finished an owner's
 # sign-out of the browser's old session.
 ENDED = "ended"
+# And when the switch for new devices is on and this one is not confirmed: it waits, without a session.
+WAITS = "waits"
 
 
 def _tombstoned(conn, sid, now):
@@ -427,6 +429,15 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
             device = {k: old[k] for k in _DEVICE_FIELDS}
             if old["identity_source"] == "installation":
                 reported = {k: old[k] for k in _REPORTED_FIELDS}
+        if device_guard.is_on(conn):
+            known_as = known_devices.browser_hash(browser) if browser else None
+            if not device_guard.admits(conn, binding=binding, subject=subject, browser=known_as,
+                                       replaces=old["session_id"] if old is not None else None, now=locked_now):
+                if not known_as:
+                    raise SessionNotRegistered('session_not_registered')
+                device_guard.knock(conn, binding=binding, identity=identity, browser=known_as, device=reported,
+                                   origin=origin or known_devices.Origin(), epoch=notify_epoch, now=locked_now)
+                return WAITS
         prune(conn, now)
         written = conn.execute(
             insert(sessions)
@@ -631,7 +642,7 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
             if path and (not current or (current["kind"] == "tunnel" and path["kind"] != "tunnel")):
                 item["current_path"] = path
         item["current"] |= row["session_id"] == caller
-    first = known_devices.first_comings(conn, binding, [row["session_id"] for row in rows]) if rows else {}
+    first = known_devices.first_comings(conn, [row["session_id"] for row in rows]) if rows else {}
     for row in rows:
         if row["session_id"] in first:
             grouped[row["device_id"]].setdefault("first_seen", first[row["session_id"]])

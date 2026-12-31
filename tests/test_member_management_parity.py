@@ -367,7 +367,12 @@ def test_complete_registered_api_management_inventory():
     # + 3 Owner-only methods for signing in again with a damaged binding (local operator).
     # + 1 turn an ordinary Vibey chat into a partner (POST /api/bots/from-chat).
     # + 1 change of a desktop Runtime's program to the layer that is ready (POST /api/update/program), like an upgrade.
-    assert len(endpoints) == 549
+    # + 3 of the switch for new devices: who waits (Viewer; the handler shows each his own), an answer (Viewer; for another
+    #   account's device the handler requires the Owner himself or this computer), and the switch (Owner, checked the same way).
+    assert len(endpoints) == 552
+    for method, path, role in (("GET", "/api/devices/waiting", "viewer"), ("POST", "/api/devices/waiting/{key}", "viewer"),
+                               ("PUT", "/api/devices/guard", "owner")):
+        assert (method, path) in endpoints and http_authorization_policy(method, path.replace("{key}", "k1")).minimum_role == role
     assert ("POST", "/api/bots/from-chat") in endpoints
     assert http_authorization_policy("POST", "/api/bots/from-chat").minimum_role == "member"
     assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
@@ -552,6 +557,9 @@ def test_complete_registered_api_management_inventory():
         "POST /api/devices/self/health-approval": "viewer",
         "GET /api/devices/activity": "viewer",
         "GET /api/devices/requests/pending": "viewer",
+        # A viewer reads and answers for new devices of his own account only (tests/test_device_guard.py).
+        "GET /api/devices/waiting": "viewer",
+        "POST /api/devices/waiting/example": "viewer",
         "POST /api/devices/health/clear": "viewer",
         "POST /api/devices/storage/clear": "editor",
         "GET /api/devices/example/health": "viewer",

@@ -1,4 +1,4 @@
-"""Tell the owner about a device that signed in for the first time: one notice on his devices, one mail.
+"""Tell the owner about a device that signed in for the first time, or waits for a yes: one notice on his devices, one mail.
 
 The sign-in leaves both as one row in its own transaction and never waits for them. The notice goes out from here; the
 mail goes through avibe.bot, which knows the owner's address and decides the words. What is said is what this instance
@@ -16,7 +16,7 @@ import time
 
 from sqlalchemy import func, select
 
-from storage import known_devices
+from storage import device_guard, known_devices
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_known_devices as known
 from storage.models import remote_new_device_mails as mails
@@ -54,13 +54,20 @@ def _claim(epoch, now):
             logger.warning("a mail about a new device could not be sent within two days and is let go")
         if epoch:
             conn.execute(mails.delete().where(mails.c.epoch != epoch))
-        row = conn.execute(select(mails).where(mails.c.next_at <= now).order_by(mails.c.next_at).limit(1)).mappings().first()
+        row = conn.execute(select(mails).where(mails.c.next_at <= now).order_by(mails.c.next_at, mails.c.created_at).limit(1)).mappings().first()
         if row is None:
             return None
         device = conn.execute(select(known).where(known.c.key == row["device_key"])).mappings().first()
-        if device is None or device["standing"] == known_devices.GONE:
+        # What it would say is not true any more: the device is gone, or somebody has answered.
+        if device is None or device["standing"] == known_devices.GONE or (
+                row["kind"] == "asks" and (device["standing"] != device_guard.WAITING or device["waits_until"] <= now)):
             conn.execute(mails.delete().where(mails.c.id == row["id"]))
             return None
+        if row["kind"] == "asks" and not row["rung"]:
+            if (later := device_guard.rings_at(conn, device["subject"], now)) > now:
+                conn.execute(mails.update().where(mails.c.id == row["id"]).values(next_at=later))
+                return None
+            device_guard.rang(conn, device["subject"], now)
         # Marked before it rings: cut in between it has not rung, which is better than twice.
         conn.execute(mails.update().where(mails.c.id == row["id"]).values(attempts=row["attempts"] + 1, next_at=now + LEASE, rung=1))
         return row, device
@@ -88,7 +95,7 @@ def _country_names() -> dict[str, list[str]]:
     return json.loads((Path(__file__).parent / "data" / "country_names.json").read_text(encoding="utf-8"))
 
 
-def _ring(device, language) -> None:
+def _ring(device, kind, language) -> None:
     from core.web_push_notifications import push_new_device
     from vibe.i18n import t
 
@@ -96,13 +103,14 @@ def _ring(device, language) -> None:
     names = _country_names().get(device["country"] or "")
     line = t("newDevice.line" if names else "newDevice.linePlain", language, device=device["display_name"] or t("newDevice.unknown", language),
              time=clock, **({"country": names[language == "zh"]} if names else {}))
-    key = device["key"]
+    key, asks = device["key"], kind == "asks"
 
     def still_there() -> bool:
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            return conn.scalar(select(known.c.key).where(known.c.key == key, known.c.standing != known_devices.GONE)) is not None
+            standing = conn.scalar(select(known.c.standing).where(known.c.key == key))
+        return standing == device_guard.WAITING if asks else standing not in (None, known_devices.GONE)
 
-    push_new_device(t("newDevice.signedIn", language), line, key, still_there)
+    push_new_device(t("newDevice.asks" if asks else "newDevice.signedIn", language), line, key, still_there)
 
 
 def _words(row, device, language):
@@ -133,7 +141,7 @@ def run_once(load_config) -> None:
     row, device = job
     if not row["rung"]:
         try:
-            _ring(device, config.language if config else "en")
+            _ring(device, row["kind"], config.language if config else "en")
         except Exception:
             logger.warning("the notice about a new device could not be sent", exc_info=True)
     credentials = config.remote_access.vibe_cloud.runtime_credentials() if config and epoch == row["epoch"] else None

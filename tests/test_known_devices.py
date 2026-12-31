@@ -38,19 +38,19 @@ def lapse(browser):
     browser.set_cookie(remote_access.SESSION_COOKIE_NAME, "", domain="alex.avibe.bot")
 
 
-def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, role="owner", holding=None):
+def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, role="owner", holding=None, carry=""):
     """The whole way through /auth/login and /auth/callback; only avibe.bot's answer is made up.
 
     ``holding``: a session this browser got in another tab meanwhile, and proves at the callback."""
     lapse(browser)
-    start = httpx.URL(browser.get("/auth/login?next=/inbox", base_url=ORIGIN).headers["Location"])
+    start = httpx.URL(browser.get("/auth/login?next=/inbox" + carry, base_url=ORIGIN).headers["Location"])
     monkeypatch.setattr(remote_access, "exchange_oauth_code", lambda *_a, **_k: {
         "claims": {"email": f"{subject}@test.invalid", "sub": subject, "nonce": start.params["nonce"]},
         "session_claims": _session_claims(config, role=role)})
     if holding:
         browser.set_cookie(remote_access.SESSION_COOKIE_NAME, holding, domain="alex.avibe.bot")
     answer = browser.get(f"/auth/callback?code=ok&state={start.params['state']}", base_url=ORIGIN, headers={**SAFARI, **headers})
-    assert answer.status_code == 302, answer.get_data(as_text=True)
+    assert answer.status_code == 302, answer.status_code
     return answer
 
 
@@ -441,7 +441,7 @@ def test_the_mail_says_what_home_wrote_down_and_is_tried_until_it_is_taken(insta
     clock = time.strftime("%H:%M", time.localtime(device["first_at"]))
     for country, language, line in (("CN", "zh", f"Safari · iOS，中国，{clock}"), ("US", "en", f"Safari · iOS, United States, {clock}"),
                                     (None, "zh", f"Safari · iOS，{clock}"), ("ZZ9", "en", f"Safari · iOS, {clock}")):
-        new_device_notices._ring({**device, "country": country}, language)
+        new_device_notices._ring({**device, "country": country}, "signed_in", language)
         assert rung[-1][1] == line
     suffix, body = calls[0]
     assert suffix == "/new-device" and all(call == calls[0] for call in calls)
