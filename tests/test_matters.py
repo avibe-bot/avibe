@@ -152,8 +152,8 @@ async def test_done_and_nobody_waits_is_told_to_whoever_asked(h, wrote):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('at_once', [False, True])
-@pytest.mark.parametrize('letter,asked', [('{"no_reply": false}', True), ('{"no_reply": true}', False), ('{"answers": 7}', False)])
-async def test_who_wrote_news_or_an_answer_never_asked_for_what_was_named_then(h, letter, asked, at_once):
+@pytest.mark.parametrize('letter,asked', [('{"no_reply": false}', True), ('{"no_reply": true}', False), ('{"answers": 7}', True), ('{"answers": 7, "no_reply": true}', False)])
+async def test_who_wrote_news_never_asked_for_what_was_named_then(h, letter, asked, at_once):
     """The first slip of a Session names all it has had in hand for days, whatever letter that Turn began with (2026-12-30)."""
     with h.engine.begin() as conn:
         turn(conn, LEAD, 'first', began=WRITER, letter=letter)

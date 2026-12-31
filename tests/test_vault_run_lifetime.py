@@ -145,14 +145,15 @@ def test_standalone_job_lifetime(tmp_path: Path, action: str):
 @pytest.mark.parametrize('mode', ['immediate', 'slow', 'direct_int_then_term'])
 def test_foreground_interrupt(tmp_path, mode):
     import pty
+    import termios
 
     grant = _set_always_ask_standard_grant("ASK_KEY", session_id="ses_cli")
     helper, command, events = (tmp_path / name for name in ("helper.py", "command.py", "events"))
     helper.write_text(_STAND_IN.replace("signal.SIG_DFL", "lambda *_: None") if mode == 'slow' else _STAND_IN)
     command.write_text('''
-import os, signal, subprocess, sys, threading, time
+import os, signal, subprocess, sys, time
 from pathlib import Path
-requested = threading.Event()
+requested = False
 events = Path(sys.argv[1])
 if len(sys.argv) > 2:
     if sys.argv[2] == 'resistant':
@@ -160,38 +161,52 @@ if len(sys.argv) > 2:
     events.with_suffix('.' + sys.argv[2]).write_text(str(os.getpid()))
     time.sleep(20)
     raise SystemExit(0)
-with events.open('w', buffering=1) as log:
+fd = os.open(events, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
+try:
+    def record(line):
+        os.write(fd, line)
     def interrupted(*args):
-        print('INT', file=log)
-        requested.set()
+        global requested
+        record(b'INT\\n')
+        requested = True
     def terminated(*args):
-        print('TERM', file=log)
+        record(b'TERM\\n')
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, terminated)
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    print('ready', file=log)
+    record(b'ready\\n')
     deadline = time.monotonic() + 20
-    while not requested.wait(timeout=0.02):
+    while not requested:
         assert time.monotonic() < deadline
         if events.with_suffix('.start').exists():
             for kind in ('ordinary', 'resistant'):
                 subprocess.Popen([sys.executable, __file__, str(events), kind])
-            assert requested.wait(timeout=12)
+            wait_deadline = time.monotonic() + 12
+            while not requested:
+                assert time.monotonic() < wait_deadline
+                time.sleep(0.02)
+            break
+        time.sleep(0.02)
     time.sleep(4)
-    print('finished', file=log)
+    record(b'finished\\n')
+finally:
+    os.close(fd)
 ''')
     # Acquire the test PTY in a fresh session. A real terminal interrupt
     # reaches the entire foreground job, unlike sending a signal to the CLI.
     setup = 'import fcntl, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n'
     master, slave = pty.openpty()
+    attrs = termios.tcgetattr(slave)
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
     try:
         outer = subprocess.Popen(
             [sys.executable, '-c', setup + _CLI, helper, 'tty', sys.executable, command, events],
             start_new_session=True, stdin=slave,
         )
         deadline = time.monotonic() + 20
-        while not events.exists() or not events.read_text():
+        while not events.exists() or 'ready\n' not in events.read_text():
             assert outer.poll() is None and time.monotonic() < deadline
             time.sleep(0.02)
         if mode == 'direct_int_then_term':

@@ -459,6 +459,30 @@
 .setup-provider-summary[data-later] > .setup-summary-actions { grid-column: 3; justify-self: start; }
 .setup-provider-summary[data-later] .setup-summary-retry { margin-inline-start: 0; }
 .setup-summary-later { font-size: var(--ob-cap-fs); }
+/* When the quiet silent-folder note sits directly beneath the summary, tighten
+   the fixed single-line height so both lines read as one compact status block
+   and stay above the phone's sticky action bar. */
+.setup-provider-summary:has(+ .setup-scan-notice) {
+  height: auto;
+  min-height: 0;
+  padding-top: calc(8 * var(--ob-u));
+  padding-bottom: 2px;
+}
+/* Quiet note when a project folder did not answer the import scan: stays muted,
+   never red, and wraps cleanly beside Retry on narrow screens. */
+.setup-scan-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 8px;
+  padding: 2px var(--obp-card-ph) 0;
+  font-size: var(--ob-cap-fs);
+  line-height: 1.45;
+  color: var(--muted);
+  text-align: center;
+}
+.setup-scan-notice .setup-summary-retry { margin-inline-start: 0; }
 /* The summary rests on the stage's floor, the line the welcome's return wire and the
    assistants hint share, even at a tier where another screen is the tallest and this
    diagram is shorter than its stage. The stage fills that room and splits the slack
@@ -778,6 +802,22 @@
     padding: calc(10 * var(--ob-u)) var(--obp-card-ph);
   }
   .setup-provider-summary { height: auto; min-height: var(--obp-summary-h); }
+  .setup-provider-summary:has(+ .setup-scan-notice) {
+    min-height: 0;
+    padding-top: 2px;
+    padding-bottom: 0;
+  }
+  .setup-scan-notice {
+    display: block;
+    margin-top: -4px;
+    padding: 0 4px 12px;
+    line-height: 1.5;
+  }
+  .setup-scan-notice .setup-summary-retry {
+    display: inline-flex;
+    vertical-align: middle;
+    margin: 2px 3px 0;
+  }
   .setup-provider-summary[data-later] {
     display: flex;
     flex-wrap: wrap;

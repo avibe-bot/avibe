@@ -200,14 +200,12 @@ _TURN_RUN = """run_type in ('agent_run','scheduled','task_run','watch','hook_sen
 AND NOT (run_type in ('scheduled','task_run') AND CASE WHEN json_valid(metadata_json)
  THEN coalesce(json_type(metadata_json,'$.command')='object',0) ELSE 0 END)"""
 # Read the same wait edge from either end: a request that is still on its way. Once it is
-# accepted the pair says so; an ordinary reply or informational send is not a new delegation.
+# accepted the pair says so. Only one that asks for an answer is waited for.
 _DISPATCH_WAIT = """r.source_kind='agent' AND r.run_type='agent_run' AND r.session_id!=r.source_actor
  AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted')
- AND NOT EXISTS (SELECT 1 FROM session_delegations p WHERE p.sender_session_id=r.session_id
- AND p.recipient_session_id=r.source_actor AND p.state IN ('open','notified')) AND NOT EXISTS (SELECT 1 FROM session_delegations p
+ AND NOT EXISTS (SELECT 1 FROM session_delegations p
  WHERE p.sender_session_id=r.source_actor AND p.recipient_session_id=r.session_id AND p.run_id=r.id)
- AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0
- AND json_extract(r.metadata_json,'$.answers') IS NULL ELSE 1 END"""
+ AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0 ELSE 1 END"""
 _PROVENANCE = """CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
  '$.merged_harness_sources[0].task_execution_id')) END run_id"""

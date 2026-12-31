@@ -21,6 +21,7 @@ from sqlalchemy import (
     text,
 )
 
+from storage import sync_schema
 from storage.delivery_states import DELIVERY_STATES
 from storage.job_watch_index import (
     JOB_WATCH_OWNER_INDEX,
@@ -1543,6 +1544,33 @@ messages = Table(
 
 
 
+sync_state = Table(
+    "sync_state", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("incarnation", Text, nullable=False),
+    Column("floor_seq", Integer, nullable=False),
+)
+
+sync_changes = Table(
+    "sync_changes", metadata,
+    Column("seq", Integer, primary_key=True),
+    Column("kind", Text, nullable=False),
+    Column("session_id", Text),
+    Column("entity_id", Text),
+    Column("message_type", Text),
+    Column("changed_at", Integer, nullable=False),
+    Index("ix_sync_session_seq", "session_id", "seq"),
+    Index("ix_sync_latest", "session_id", "entity_id", "kind", "message_type"),
+    sqlite_autoincrement=True,
+)
+# Install the triggers only after both source tables exist, without coupling
+# journal lifetimes to source rows through foreign keys.
+sync_changes.add_is_dependent_on(messages)
+sync_changes.add_is_dependent_on(agent_sessions)
+event.listen(sync_state, "after_create", DDL(sync_schema.SEED).execute_if(dialect="sqlite"))
+for _trigger in sync_schema.TRIGGERS:
+    event.listen(sync_changes, "after_create", DDL(_trigger.replace("%", "%%")).execute_if(dialect="sqlite"))
+
 message_revision_heads = Table(
     "message_revision_heads", metadata,
     Column("session_id", String, primary_key=True),
@@ -2847,6 +2875,9 @@ live_activity_trackings = Table(
         "owner_user_key", "session_id", "turn_id", "push_registration_id",
         "activity_token", "status", "last_phase",
     )],
+    Column("scope", String, nullable=False, server_default="turn"),
+    Column("last_busy_at", Integer),
+    Column("last_turn_id", String),
     Column("stop_reason", String),
     *[Column(name, Integer, nullable=False) for name in (
         "last_timestamp", "confirmed_at", "requested_at", "created_at", "updated_at", "expires_at", "started_at",

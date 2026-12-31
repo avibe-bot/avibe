@@ -791,7 +791,7 @@ def test_no_reply_delivery_provenance_survives_queued_merge_and_acceptance(harne
         {k: v for k, v in provenance[run.id]["platform_specific"].items() if k in HARNESS_SOURCE_FIELDS and v is not None}
         for run in runs
     ]
-    assert harness_hint(sources[0], receiver="sesB") == "No reply needed. If you do not do it, tell the sender."
+    assert harness_hint(sources[0], receiver="sesB") == ""
     assert f"`vibe send sesD/{runs[1].metadata['message_number']} <<'MSG_END'`" in harness_hint(sources[1], receiver="sesB")
     assert _pair(h) is None and _pair(h, sender="sesD") is not None
 
@@ -801,7 +801,7 @@ def test_any_progress_report_closes_reverse_pair_and_merged_senders_are_independ
     ab, db = _send(h), _send(h, sender="sesD")
     _accept(h, ab, db)
     to_a, to_d = _pair(h), _pair(h, sender="sesD")
-    report = _send(h, sender="sesB", recipient="sesA")
+    report = _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True})
     _accept(h, report)
     assert _pair(h)["state"] == "answered"
     assert _pair(h, sender="sesB", recipient="sesA") is None
@@ -817,7 +817,7 @@ def test_multipart_answers_stay_answers_until_dispatcher_sends_again(harness, me
     """Progress + final (including batching) cannot reintroduce reverse ping-pong."""
     h = harness
     _accept(h, _send(h))
-    reports = [_send(h, sender="sesB", recipient="sesA", metadata={"answers": 1}) for _ in range(2)]
+    reports = [_send(h, sender="sesB", recipient="sesA", metadata={"answers": 1, "no_reply": True}) for _ in range(2)]
     if merged:
         _accept(h, *reports)
     else:
@@ -940,25 +940,43 @@ def test_those_who_wait_only_for_each_other_are_told_of(harness, ring, moving):
         assert h.lane._notify(_pair(h, sender=ring[1], recipient=ring[2])) is (ring[2] != "sesA")
 
 
-def test_a_word_back_without_a_number_asks_for_no_more_than_one_with_it(harness):
-    """54 reports a day on the owner's Mac name no letter. The line knows them as the record does: somebody waited for them.
-    The second one of the batch opens something, and says so."""
-    from core.handlers.message_handler import MessageHandler
-    from core.session_turns import SessionTurnManager
-    from tests.test_vibey_agent import _context
+def test_an_answer_can_ask_something_itself(harness):
+    """ "The second way, and tell me when it is out": until its author could say so, nobody was told when that work stopped."""
     h = harness
     _accept(h, _send(h))
-    report, more = (_send(h, sender="sesB", recipient="sesA") for _ in range(2))
-    batch = _accept(h, report, more, queue_only=True)
-    context = _context("avibe", "sesA", turn_id=None, delivery_id=batch[0]["id"])
-    SessionTurnManager()._hydrate_delivery_batch_context(context, batch)
-    facts = asyncio.run(MessageHandler.prepare_input_metadata(None, context, human=False))
-    assert facts.render("Both done", SimpleNamespace(include_time_info=False, include_user_info=False)).splitlines()[0] == (
-        f"[Harness: agent run {report.id} from #<sesB>, write back if something is asked or still open; "
-        f"agent run {more.id} from #<sesB>, write back when done]")
-    with h.engine.begin() as conn:
-        _start_turn(conn, "turn_batch", [deliveries.get_delivery(conn, row["id"]) for row in batch])
-    assert _pair(h)["state"] == "answered" and _pair(h, sender="sesB", recipient="sesA")["run_id"] == more.id
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"answers": 1}))
+    assert _pair(h)["state"] == "answered" and _pair(h, sender="sesB", recipient="sesA")["state"] == "open"
+    assert h.lane._notify(_pair(h, sender="sesB", recipient="sesA"))
+    assert [row["session_id"] for row in _notices(h)] == ["sesB"]
+
+
+def test_an_answer_has_half_an_hour_to_come_by_itself(harness, monkeypatch):
+    """Of 23 such letters on the owner's instance 13 were answered within that time, mostly when an older Watch woke their reader."""
+    from core.handlers import delegation_safety_net as net
+
+    h, now = harness, [1000.0]
+    monkeypatch.setattr(net, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def due():
+        return [item.partition_key for item in h.lane.scan(limit=10, occupied=frozenset(), cursor=None)[0] if not item.cursor_only]
+
+    asked = _send(h)
+    _accept(h, asked)
+    assert due() == []
+    now[0] += net.WAITS_SECONDS - 1
+    assert due() == []
+    # What its reader does for somebody else meanwhile holds the word back and does not begin the time anew.
+    news = _send(h, sender="sesD", metadata={"no_reply": True})
+    turn = _accept(h, news, finish=False)
+    now[0] += 60
+    assert due() == []
+    _finish(h, turn, [news])
+    assert due() == [asked.id]
+    # Answered: nothing is kept of it, and the next one has its own half hour.
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
+    assert due() == [] and h.lane._since == {}
+    _accept(h, _send(h))
+    assert due() == []
 
 
 def test_two_letters_to_the_same_one_are_measured_each_by_its_own_day(harness):
@@ -993,16 +1011,16 @@ def test_two_who_have_both_given_work_owe_like_any_other(harness):
     """The table used to forget it there: 279 of 1,071 such letters on the owner's Mac in a day."""
     h = harness
     _accept(h, _send(h, sender="sesB", recipient="sesA"))
-    _accept(h, _send(h, metadata={"answers": 1}))
+    _accept(h, _send(h, metadata={"answers": 1, "no_reply": True}))
     assert _pair(h, sender="sesB", recipient="sesA")["state"] == "answered" and _pair(h) is None
     _accept(h, _send(h))
     assert _pair(h)["state"] == "open"
     assert h.lane._notify(_pair(h)) and not h.lane._notify(_pair(h))
-    # An answer opens nothing, also a late one, without a number, to somebody who has already read that he is idle.
+    # A word back settles it, also a late one, without a number, to somebody who has already read that he is idle.
     from core.scheduled_tasks import TaskExecutionRequest
     _accept(h, TaskExecutionRequest.from_dict(h.requests.get_run(_notices(h)[0]["id"])))
     assert _pair(h)["state"] == "notified"
-    _accept(h, _send(h, sender="sesB", recipient="sesA"))
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
     assert _pair(h)["state"] == "answered" and _pair(h, sender="sesB", recipient="sesA")["state"] == "answered"
 
 
@@ -1511,8 +1529,8 @@ def test_unprompted_message_opens_but_chain_answers_never_reverse(harness):
     h = harness
     _accept(h, _send(h))
     _accept(h, _send(h, sender="sesB", recipient="sesC"))
-    _accept(h, _send(h, sender="sesC", recipient="sesB"))
-    _accept(h, _send(h, sender="sesB", recipient="sesA"))
+    _accept(h, _send(h, sender="sesC", recipient="sesB", metadata={"no_reply": True}))
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
     assert _pair(h)["state"] == "answered"
     assert _pair(h, sender="sesB", recipient="sesC")["state"] == "answered"
     assert _pair(h, sender="sesC", recipient="sesB") is None
@@ -1670,6 +1688,28 @@ def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, mon
     assert payload["result_withheld_reason"] == "person_input"
 
 
+def test_runs_show_takes_what_vibe_send_printed(harness, monkeypatch, capsys):
+    from vibe import cli
+
+    h = harness
+    run = _send(h)
+    number = h.requests.get_run(run.id)["metadata"]["message_number"]
+    monkeypatch.setattr(cli, "_task_request_store", lambda **_: h.requests)
+    monkeypatch.setattr(cli, "_live_session_runtime_for_run", lambda _: None)
+    monkeypatch.setattr("core.send_address.sender_address", lambda _conn, sid: {"sesB": "worker"}.get(sid, sid))
+    for printed in (f"worker/{number}", f"sesB/{number}"):
+        assert cli.cmd_runs_show(SimpleNamespace(run_id=printed)) == 0
+        shown = json.loads(capsys.readouterr().out)["run"]
+        assert (shown["id"], shown["number"]) == (run.id, number) and shown["result_withheld_reason"] is None
+    # The number of somebody else, one that was never given, one without a Run, and what is no address.
+    with h.engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at) VALUES (900, 'sesA', 'sesB', 'later', 1, ?)", (NOW,))
+    for printed in (f"other/{number}", "worker/901", "worker/900", "worker/x", f"wang@harbor/{number}"):
+        assert cli.cmd_runs_show(SimpleNamespace(run_id=printed)) == 1
+        said = capsys.readouterr()
+        assert json.loads(said.err or said.out)["error"] == f"run '{printed}' not found"
+
+
 def test_notice_marker_and_outbox_roll_back_together(harness, monkeypatch):
     import core.handlers.delegation_safety_net as implementation
     h = harness
@@ -1708,7 +1748,8 @@ def test_notice_header_is_single_sanitized_harness_line(harness, recipient):
 
 
 @pytest.mark.asyncio
-async def test_supervisor_startup_recovers_idle_pair_without_turn_end_event(harness):
+async def test_supervisor_startup_recovers_idle_pair_without_turn_end_event(harness, monkeypatch):
+    monkeypatch.setattr("core.handlers.delegation_safety_net.WAITS_SECONDS", 0)
     h = harness
     _accept(h, _send(h))
     supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
@@ -2188,8 +2229,9 @@ async def test_a_matter_that_ends_is_the_word_back_to_the_letter_it_began_with(h
     assert len(_notices(h)) == (not settles)
 
 
-def test_scan_reuses_prefetched_rows_and_deduplicates_shared_recipient_probes(harness):
+def test_scan_reuses_prefetched_rows_and_deduplicates_shared_recipient_probes(harness, monkeypatch):
     """Scanning open pairs with shared recipients reuses prefetched joins and a single-snapshot cache."""
+    monkeypatch.setattr("core.handlers.delegation_safety_net.WAITS_SECONDS", 0)
     from sqlalchemy import event
     from storage.session_delegations import eligible_pair
 

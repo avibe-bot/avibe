@@ -43,7 +43,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, message_quotes, message_reactions, revision_display, room_numbers, seen_messages
+from storage import assistant_history, context_visibility, message_quotes, message_reactions, revision_display, room_numbers, seen_messages, unanswered
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     MESSAGE_TURN_ID_SQL,
@@ -588,6 +588,7 @@ def _attach_transcript_identity(
     attach_topic_actors(conn, enriched, authorization_context=authorization_context)
     message_quotes.project(conn, enriched, authorization_context)
     seen_messages.attach(conn, enriched)
+    unanswered.attach(conn, enriched, authorization_context)
     message_reactions.attach(conn, enriched, authorization_context)
     redact_inaccessible_message_scopes(conn, enriched, authorization_context)
     return assistant_history.present_message_authors(conn, enriched)
@@ -1516,6 +1517,15 @@ def append(
         include_local_error_detail=include_local_error_detail,
         conn=conn if linked_notice else None,
     )
+    if (linked_notice and platform == 'avibe' and row_metadata.get('event') == 'backend_failure'
+            and isinstance(wait := row["content"].get("quota_continuation"), dict) and wait.get("cut_turn_id")):
+        # A later failure can take the wait action off an earlier notice in
+        # this turn. Mirror refresh_new's second publication in the transaction.
+        from storage import message_deliveries, quota_notices
+        from storage.room_journal import touch_message
+        if turn := message_deliveries.get_turn(conn, wait["cut_turn_id"]):
+            for previous in quota_notices._notice_ids(conn, turn)[1:2]:
+                touch_message(conn, previous)
     return message_quotes.project(conn, [row], authorization_context)[0]
 
 
@@ -1542,6 +1552,7 @@ def get_message(
     room_numbers.attach(conn, [row])
     message_quotes.project(conn, [row], authorization_context)
     seen_messages.attach(conn, [row])
+    unanswered.attach(conn, [row], authorization_context)
     message_reactions.attach(conn, [row], authorization_context)
     attach_topic_actors(conn, [row], authorization_context=authorization_context)
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]

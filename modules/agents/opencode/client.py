@@ -35,10 +35,10 @@ SUPPORTED_PROTOCOLS = frozenset({PROTOCOL_V1, PROTOCOL_V2})
 # ``/global/health`` only proves the process is serving. OpenCode bootstraps a
 # per-directory instance on that directory's first request, and with any plugin
 # configured (Avibe always installs one) the bootstrap waits for OpenCode's own
-# npm install into each config directory that has no ``node_modules`` yet: about
-# a minute on a fresh host. The bootstrap keeps running inside OpenCode if the
-# client gives up, so a later request joins it. This is a readiness ceiling, not
-# a request timeout.
+# npm install into each config directory that has no ``node_modules`` yet: a few
+# seconds on a fresh host, longer on a slow line. The bootstrap keeps running
+# inside OpenCode if the client gives up, so a later request joins it. This is a
+# readiness ceiling, not a request timeout.
 DIRECTORY_BOOTSTRAP_TIMEOUT = 300
 OPENCODE_LOG_TAIL_BYTES = 2_000_000
 _DURABLE_ATTEMPT_ID_RE = re.compile(r"^atm_([0-9a-f]{32})$")
@@ -911,7 +911,10 @@ class OpenCodeServerClient:
                     headers={"x-opencode-directory": _percent_encode_path(directory)},
                 ) as resp:
                     if resp.status == 200:
-                        return await resp.json()
+                        found = await resp.json()
+                        if raise_on_error and not (isinstance(found, dict) and found.get("id")):
+                            raise RuntimeError(f"get session {session_id}: no session in the answer")  # Not a 404.
+                        return found
                     if resp.status == 404:
                         return None
                     if raise_on_error:

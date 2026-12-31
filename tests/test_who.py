@@ -669,16 +669,20 @@ def test_a_queued_dispatch_is_a_real_wait_until_any_word_comes_back(db):
     assert senders() == ["lead"]
     assert view().detail("lead")["waits"] == ["#<child>"]
     run(db, "ask", "lead", "agent_run", "succeeded", "child")
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='ask'", ('{"no_reply":true}',))
     accept("ask", "lead", "m2")
     assert view().detail("child")["waits"] == view().detail("lead")["waits"] == []
-    # Between two who have asked each other before, a new request counts like the first; a letter that answers does not.
+    # Between two who have asked each other before, a new request counts like the first; a letter that asks for nothing does not.
     run(db, "question", "lead", "agent_run", "succeeded", "child")
     accept("question", "lead", "m3")
     run(db, "reply", "child", "agent_run", "succeeded", "lead")
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='reply'", ('{"no_reply":true}',))
     accept("reply", "child", "m4")
     run(db, "next", "child", "agent_run", "queued", "lead")
     assert view().detail("lead")["waits"] == ["#<child>"]
     db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='next'", ('{"answers":1}',))
+    assert view().detail("lead")["waits"] == ["#<child>"]  # An answer can ask something itself.
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='next'", ('{"answers":1,"no_reply":true}',))
     assert view().detail("lead")["waits"] == []
 
 

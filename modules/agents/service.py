@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Iterable, Optional
 
+from core.agent_output import Notice, emit_output
 from core.inbox_events import publish_runtime_activity
 from core.run_settlement import SETTLED_BY_BACKEND_REFRESH
 from core.session_activities import SessionActivityRegistry
@@ -27,7 +28,10 @@ from .base import (
     AGENT_TURN_TOKEN,
     AgentRequest,
     BaseAgent,
+    NativeHistoryLost,
 )
+from .catalog import display_name_for_backend
+from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
 
@@ -413,6 +417,28 @@ class AgentService:
             return self.agents[target]
         raise KeyError(target)
 
+    async def _go_on_from_record(self, agent: BaseAgent, request: AgentRequest) -> None:
+        """Start the Turn once more, in a new conversation of the same program that begins with Avibe's record.
+
+        The Session owes the record now (``leave_lost_native``), so a Turn that a cut keeps from it here gets it at
+        its next start. The chat says so once, before anything the new conversation answers.
+        """
+        await self.controller.message_handler._attach_backend_handoff(request.context, agent.name, request)
+        spec = dict(request.context.platform_specific or {})
+        for key in ("agent_session_target", "agent_run_target"):
+            if isinstance(spec.get(key), dict):  # Read before the Turn: a chat that was forked would be forked anew.
+                metadata = {name: value for name, value in (spec[key].get("metadata") or {}).items()
+                            if not name.startswith("fork_source")}
+                spec[key] = {**spec[key], "native_session_fork": None, "metadata": metadata}
+        request.context.platform_specific = spec
+        language = str(getattr(getattr(self.controller, "config", None), "language", "en") or "en")
+        try:
+            await emit_output(self.controller, request.context, Notice(
+                i18n_t("info.goingOnFromRecord", language, backend=display_name_for_backend(agent.name))))
+        except Exception:
+            logger.warning("Could not say that the chat goes on from Avibe's record", exc_info=True)
+        await agent.handle_message(request)
+
     async def handle_message(self, agent_name: str, request: AgentRequest):
         from storage.configured_assistants import configured_id
 
@@ -585,8 +611,18 @@ class AgentService:
                     request.vibe_agent_model = selected_model
             if admitted_adapter is not None:
                 await self.controller.backend_restart_coordinator.admit_configured(agent)
-            await agent.handle_message(request)
+            if (request.context.platform_specific or {}).get("native_restart"):
+                await self._resume_native(agent, request, gate)
+            else:
+                try:
+                    await agent.handle_message(request)
+                except NativeHistoryLost:
+                    await self._go_on_from_record(agent, request)
             await self._flush_pending_session_bind(request.context)
+            if inspect.iscoroutinefunction(remember := getattr(agent, "remember_native_store", None)):
+                kept = asyncio.create_task(remember(request))  # Nobody waits for it.
+                self._background_tasks.add(kept)
+                kept.add_done_callback(self._background_tasks.discard)
         except asyncio.CancelledError:
             # Shutdown / SIGTERM / supersede cancels the turn mid-flight. Without a
             # terminal emit the concise status bubble stays stuck on its last
@@ -716,6 +752,30 @@ class AgentService:
             finally:
                 self.release_runtime_turn(request.context)
             raise
+
+    REOPEN_SECONDS = 30.0
+
+    async def _resume_native(self, agent, request, gate):
+        """Bound reopening, not execution. Stay in the ordinary Stop target task."""
+        from core.native_dispatch_phase import backend_dispatch_attempted
+
+        task = asyncio.current_task()
+        expired = False
+
+        def expire():
+            nonlocal expired
+            if not gate.runtime_started and backend_dispatch_attempted(request.context) is False:
+                expired = task.cancel()
+
+        timer = asyncio.get_running_loop().call_later(self.REOPEN_SECONDS, expire)
+        try:
+            await agent.handle_message(request)
+        except asyncio.CancelledError:
+            if expired and not prewrite_user_stop_requested(request.context):
+                raise TimeoutError("Native conversation did not reopen") from None
+            raise
+        finally:
+            timer.cancel()
 
     async def _emit_exception_terminal_fallback(self, request: AgentRequest) -> None:
         """Best-effort settlement for callers without a visible failure owner."""
