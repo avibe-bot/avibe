@@ -49,7 +49,9 @@ def test_words_that_stand_alone_are_read_as_they_stand(command, said):
     'vibe send main/1 <<M\nHi $x\nM', '"It is $x." | vibe send main/1', '"One`nTwo" | vibe send main/1', '"C:\\shop" | vibe send main/1', "$x + 'b' | vibe send main/1",
     "$x -replace 'a','b' | vibe send main/1", "'One.',\n'Two.' | vibe send main/1", "('a' + 'b') | vibe send main/1", "'a'.ToUpper() | vibe send main/1", "'a' | Out-String | vibe send main/1",
     "& 'C:/shop/report.exe' | vibe send main/1", "cd C:/shop; & 'C:/x y/report.exe' | vibe send main/1", "Get-Content 'a.txt' | vibe send main/1",
-    "vibe send main/1 'Hi'", 'vibe send --react 👍 main/1', 'vibe send main/1 --text-file a.md',
+    # What stands there belongs to an option, or something changes it.
+    "vibe send main/1 --todo 'a or b'", "vibe send --subject 'x' main/1", "vibe send --todo 'a' main/1 'Hi'", "vibe send main/1 'Hi' 'you'", "vibe send main/1 'It is ' + $x", "vibe send main/1 'It is {0}' -f $x",
+    "vibe send main/1 'Hi'.ToUpper()", 'vibe send main/1 "Hi"', "vibe send $to 'Hi'", 'vibe send --react 👍 main/1', 'vibe send main/1 --text-file a.md',
 ])
 def test_of_a_command_that_is_not_read_as_a_whole_nothing_is(command):
     assert said_in(command) is None
@@ -57,6 +59,8 @@ def test_of_a_command_that_is_not_read_as_a_whole_nothing_is(command):
 
 def test_whom_the_words_were_for():
     assert said_in('npm run deploy') == []
+    assert said_in("vibe send main/1 'Hi'") == said_in("vibe send --urgent main/1 'Hi'") == [('main/1', 'Hi')] and said_in("cd /a; vibe send main 'It''s 6.\nBye.'; ls") == [('main', "It's 6.\nBye.")]
+    assert said_in("vibe send --edit main/3 'Hi'") == said_in("vibe send --todo main 'Hi'") == [(None, 'Hi')]
     assert said_in(_heredoc('A') + '\n' + _heredoc('B', 'product')) == [('main/1', 'A'), ('product', 'B')]
     for to in ('--file a.png main/1', "--todo 'a or b' main/1", "main/1 --todo 'a or b' --urgent", '--file=a.png main/1', '--subject x --from me main/1'):
         assert said_in(_heredoc('Hi', to)) == [('main/1', 'Hi')]
@@ -67,6 +71,6 @@ def test_whom_the_words_were_for():
 
 def test_a_long_command_costs_nothing():
     began = time.monotonic()
-    for long in ("'" * 60000, "'a\n" * 20000, '\n' * 60000 + 'x', 'vibe send ' + 'a ' * 30000, "'x' " * 20000 + '| n', "@'\n" * 20000, "@'\n" + 'a\n' * 30000, 'x=1;' * 20000, '# a\n' * 20000 + 'vibe send', '$a = ' * 20000, 'vibe' * 20000, "'x' | vibe send a" + ' >b' * 20000):
+    for long in ("'" * 60000, "'a\n" * 20000, '\n' * 60000 + 'x', 'vibe send ' + 'a ' * 30000, "'x' " * 20000 + '| n', "@'\n" * 20000, "@'\n" + 'a\n' * 30000, 'x=1;' * 20000, '# a\n' * 20000 + 'vibe send', '$a = ' * 20000, 'vibe' * 20000, "'x' | vibe send a" + ' >b' * 20000, 'vibe send ' + '--a ' * 20000, "vibe send a '" + 'b' * 60000):
         said_in(long)
     assert time.monotonic() - began < 2
