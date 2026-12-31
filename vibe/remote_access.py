@@ -371,6 +371,7 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT, required: bool = False):
     tick repeats, and record cleanups that nothing repeats wait
     ``CLEANUP_LOCK_WAIT_SECONDS``. A lock file that cannot be opened leaves
     only the per-process locks unless the caller requires the shared lock.
+    The yielded flag says whether cross-process exclusion was obtained.
     """
 
     # Import lazily because storage's package initializer imports V2Config.
@@ -388,10 +389,10 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT, required: bool = False):
         if required:
             raise
         logger.warning("Tunnel connector lifecycle lock is unavailable", exc_info=True)
-        yield
+        yield False
         return
     try:
-        yield
+        yield True
     finally:
         lock.release()
 
@@ -5456,12 +5457,30 @@ def _write_device_access_switch(config, enabled):
                                binding=binding,subject=subject,device=device,now=int(time.time()))
 
 
+def _discard_invalid_pid_marker() -> None:
+    """Under the lifecycle lock, distinguish a torn PID from a failed read."""
+    path = _pid_path()
+    try:
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return
+    try:
+        int(text.strip())
+    except ValueError:
+        # An interrupted write can leave an empty file. Never infer anything
+        # about a process from it; the independent slot records still count.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning('Could not remove invalid tunnel PID marker', exc_info=True)
+
+
 def stop(config: V2Config | None = None) -> dict[str, Any]:
     """Stop the connector and withdraw the request that keeps one running."""
 
     from vibe import binding_admission as gate
     try:
-        with _connector_lifecycle():
+        with _connector_lifecycle() as locked:
             if gate.reset_in_progress() and not gate.owns_reset_admission():
                 return {'ok': False, 'error': 'reset_in_progress', 'status': 409}
             requested = _connector_requested_path().is_file()
@@ -5474,6 +5493,8 @@ def stop(config: V2Config | None = None) -> dict[str, Any]:
                 logger.warning("Could not withdraw the tunnel connector request", exc_info=True)
                 result = _stop_connector(config)
                 return {**result, "ok": False, "error": "remote_access_request_withdraw_failed", "detail": str(exc)}
+            if locked:
+                _discard_invalid_pid_marker()
             result = _stop_connector(config)
             if requested and result.get('ok'):
                 _record_device_access_switch(config, False)
