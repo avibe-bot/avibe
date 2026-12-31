@@ -1174,6 +1174,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_resume_retry_requested = False
         self._runtime_resume_stopped = False
         self._runtime_resume_timer: asyncio.TimerHandle | None = None
+        self._takeover_task: asyncio.Task[None] | None = None
+        self._takeover_stopped = asyncio.Event()
         self._unoffered_until: dict[tuple[str, str | None], float] = {}
         self._runtime_fetch_failures = 0
         self._background_discovery_task: asyncio.Task[None] | None = None
@@ -2072,6 +2074,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 await await_owned_task(task)
             except Exception:
                 logger.warning("Native takeover remains pending during shutdown")
+        self._takeover_stopped.set()
+        later, self._takeover_task = self._takeover_task, None
+        if later is not None and not later.done():  # Ends at once, or after the attempt it is in.
+            await asyncio.gather(await_owned_task(later), return_exceptions=True)
         self._runtime_resume_stopped = True
         self._runtime_resume_failed = False
         self._runtime_resume_deferred = False

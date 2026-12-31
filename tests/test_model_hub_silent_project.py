@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -349,3 +350,302 @@ def _ended(revert, order):
         if len(order) > 1:  # The first process is gone and brings nothing back.
             await revert(host, record)
     return after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped_at", ["prepared", "exposed"])
+async def test_a_start_does_not_wait_for_a_folder_an_unfinished_import_needs(silent, two_projects, monkeypatch, stopped_at):
+    """Keys are out already when Avibe ends. The next start meets a silent folder: everything else goes on, no lock is
+    held, and the import is brought back or finished by itself once the folder answers."""
+    from core.handlers.model_hub import migration, service_usage_probe
+
+    service, _, good, gone = two_projects
+    files = [project / ".claude/settings.json" for project in (good, gone)]
+    before = [path.read_bytes() for path in files]
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+    revert, real = migration._revert_takeover, {name: getattr(migration, name) for name in ("_apply_files", "_check_applied_files")}
+
+    def ends(record):
+        real["_apply_files"](record)
+        raise OSError("the process ends here")
+
+    async def nothing(host, record):
+        return None
+
+    monkeypatch.setattr(migration, "_revert_takeover", nothing)
+    monkeypatch.setattr(migration, "_apply_files" if stopped_at == "prepared" else "_check_applied_files",
+                        ends if stopped_at == "prepared" else lambda record: ends({"files": []}))
+    with pytest.raises(ModelHubError):
+        await service.migration_apply(ids, clean_api_keys=True)
+    assert service.migration_journal.load()["phase"] == stopped_at
+    assert all(b"fixture-" not in path.read_bytes() for path in files)
+    monkeypatch.setattr(migration, "_revert_takeover", revert)
+    for name, step in real.items():
+        monkeypatch.setattr(migration, name, step)
+
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.2)
+    silent.root = gone
+    began = time.monotonic()
+    await service.recover_runtime_intent()
+    assert time.monotonic() - began < 9
+    assert service.migration_blocked_backends == {"claude"} and service.migration_journal.load() is not None
+    await asyncio.wait_for(service._ensure_engine_synced(), 8)  # What every model request asks for first.
+    assert not service._takeover_task.done()
+
+    silent.root = None
+    silent.answer()
+    await asyncio.wait_for(asyncio.shield(service._takeover_task), 15)
+    now = [path.read_bytes() for path in files]
+    assert now == before if stopped_at == "prepared" else all(b"fixture-" not in data for data in now)
+    assert not service.migration_blocked_backends
+    left = service.migration_journal.load()
+    assert left is None or left["phase"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_an_import_that_meets_a_silent_folder_behind_the_keys_says_so_and_ends_by_itself(silent, two_projects, monkeypatch):
+    from core.handlers.model_hub import migration, service_usage_probe
+
+    service, _, good, gone = two_projects
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+    real = migration._apply_files
+
+    def then_silent(record):
+        real(record)
+        silent.root = gone
+
+    monkeypatch.setattr(migration, "_apply_files", then_silent)
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.2)
+    with pytest.raises(ModelHubError) as refused:
+        await service.migration_apply(ids, clean_api_keys=True)
+    assert (refused.value.code, refused.value.status) == ("migration_recovery_pending", 409)
+    silent.root = None
+    silent.answer()
+    await asyncio.wait_for(asyncio.shield(service._takeover_task), 15)
+    assert not service.migration_blocked_backends and len(service.store.load().sources) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_stop_does_not_wait_for_the_next_look_at_a_silent_folder(two_projects):
+    service, *_ = two_projects
+    service.adapter.stop = AsyncMock()
+    service._finish_takeover_later()
+    began = time.monotonic()
+    await service.stop()
+    assert time.monotonic() - began < 2 and service._takeover_task is None
+    service._finish_takeover_later()
+    assert service._takeover_task is None
+
+
+def _unfinished(two_projects, monkeypatch):
+    """An import whose keys are out and whose receipt is missing, as a process that ended leaves it."""
+    from core.handlers.model_hub import migration
+
+    service, *_ = two_projects
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+    check = migration._check_applied_files
+
+    def ends(record):
+        raise OSError("the process ends here")
+
+    monkeypatch.setattr(migration, "_check_applied_files", ends)
+    with pytest.raises(ModelHubError):
+        asyncio.run(service.migration_apply(ids, clean_api_keys=True))
+    monkeypatch.setattr(migration, "_check_applied_files", check)
+    assert service.migration_journal.load()["phase"] == "exposed"
+    return service, ids
+
+
+def test_an_import_a_person_has_finished_meanwhile_is_not_taken_up_again(two_projects, monkeypatch):
+    from core.handlers.model_hub import service_usage_probe
+
+    service, ids = _unfinished(two_projects, monkeypatch)
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.05)
+    guard, entered = service.migration_guard, []
+
+    def counted(backends, **more):
+        entered.append(backends)
+        return guard(backends, **more)
+
+    async def scene():
+        _new_process(service)
+        async with service._migration_lock:
+            service._finish_takeover_later()
+            await asyncio.sleep(0.3)  # It is awake and waits for the lock.
+            record = service.migration_journal.load()
+            service.migration_journal.complete(record)
+            service.migration_blocked_backends.clear()
+            service.migration_guard = counted
+        await asyncio.wait_for(asyncio.shield(service._takeover_task), 5)
+
+    asyncio.run(scene())
+    assert not entered and not service.migration_blocked_backends
+
+
+@pytest.mark.parametrize("keychain", [False, True])
+def test_a_program_started_while_the_files_are_compared_stops_the_import_before_a_write(two_projects, monkeypatch, keychain):
+    from contextlib import asynccontextmanager
+
+    from core.backend_restart import NativeMigrationBlockedError
+    from core.handlers.model_hub import migration
+
+    service, _, good, gone = two_projects
+    files = [project / ".claude/settings.json" for project in (good, gone)]
+    before = [path.read_bytes() for path in files]
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+    running, written, compare = [], [], migration._compare_files
+
+    @asynccontextmanager
+    async def guard(backends, **more):
+        async def verify_idle():
+            if running:
+                raise NativeMigrationBlockedError("native_process_running", backends)
+        yield verify_idle
+
+    def slow(record):
+        if keychain:
+            operation = {"kind": "keychain", "service": "s", "account": "a", "before": {}, "after": {}}
+            record["keychain"] = [{"version": 1, "backend": "claude", "operations": [operation]}]
+        compare(record)
+        running.append("claude")
+
+    service.migration_guard = guard
+    monkeypatch.setattr(migration, "_compare_files", slow)
+    monkeypatch.setattr(migration, "_apply_files", lambda record: written.append("files"))
+    monkeypatch.setattr(migration, "apply_keychain_edit", lambda edit, reverse=False: reverse or written.append("keychain"))
+    with pytest.raises(ModelHubError) as refused:
+        asyncio.run(service.migration_apply(ids, clean_api_keys=True))
+    assert refused.value.code == "migration_native_busy"
+    assert not written and [path.read_bytes() for path in files] == before
+
+
+def test_a_journal_that_cannot_be_read_for_a_while_opens_nothing_and_is_said_once(two_projects, monkeypatch, caplog):
+    from core.handlers.model_hub import service_usage_probe
+
+    service, _ = _unfinished(two_projects, monkeypatch)
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.05)
+
+    load, reads = service.migration_journal.load, []
+
+    def unreadable():
+        reads.append(set(service.migration_blocked_backends))
+        if len(reads) < 9:
+            raise OSError("journal")
+        return load()
+
+    async def scene():
+        _new_process(service)
+        monkeypatch.setattr(service.migration_journal, "load", unreadable)
+        service._finish_takeover_later()
+        await asyncio.wait_for(asyncio.shield(service._takeover_task), 5)
+
+    asyncio.run(scene())
+    assert all(blocked == {"claude"} for blocked in reads[:9]) and not service.migration_blocked_backends
+    assert caplog.text.count("is tried again") == 1
+
+
+def _new_process(service):
+    service._migration_lock = asyncio.Lock()
+    service._takeover_stopped = asyncio.Event()
+    service._resume_runtime_later = lambda: None
+
+
+@pytest.mark.parametrize("stopped_at", ["prepared", "exposed"])
+def test_a_drive_that_is_not_plugged_in_at_a_start_is_waited_for(two_projects, monkeypatch, tmp_path, stopped_at):
+    """Taken for a changed file it would close every assistant until Avibe starts again."""
+    from core.handlers.model_hub import migration, service_usage_probe
+
+    service, _, good, gone = two_projects
+    files = [project / ".claude/settings.json" for project in (good, gone)]
+    before = [path.read_bytes() for path in files]
+    if stopped_at == "exposed":
+        _unfinished(two_projects, monkeypatch)
+    else:
+        ids, revert, apply = [item["id"] for item in service.migration_scan()["items"]], migration._revert_takeover, migration._apply_files
+
+        def ends(record):
+            apply(record)
+            raise OSError("the process ends here")
+
+        monkeypatch.setattr(migration, "_revert_takeover", AsyncMock())
+        monkeypatch.setattr(migration, "_apply_files", ends)
+        with pytest.raises(ModelHubError):
+            asyncio.run(service.migration_apply(ids, clean_api_keys=True))
+        monkeypatch.setattr(migration, "_revert_takeover", revert)
+        monkeypatch.setattr(migration, "_apply_files", apply)
+        assert service.migration_journal.load()["phase"] == "prepared"
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.05)
+    drawer = tmp_path / "in the drawer"
+    gone.rename(drawer)
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        assert service.migration_blocked_backends == {"claude"}
+        await asyncio.sleep(0.3)  # Several looks.
+        assert not service._takeover_task.done() and not gone.exists()
+        drawer.rename(gone)
+        await asyncio.wait_for(asyncio.shield(service._takeover_task), 10)
+
+    asyncio.run(scene())
+    now = [path.read_bytes() for path in files]
+    assert now == before if stopped_at == "prepared" else all(b"fixture-" not in data for data in now)
+    assert service.migration_journal.load() is None and not service.migration_blocked_backends
+
+
+@pytest.mark.parametrize("mended", [True, False])
+def test_the_waiting_ends_only_for_what_no_later_look_mends(two_projects, monkeypatch, caplog, mended):
+    from core.handlers.model_hub import service_usage_probe
+
+    service, _ = _unfinished(two_projects, monkeypatch)
+    _, _, good, _ = two_projects
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.05)
+    start, tries = service.adapter.start, []
+
+    async def engine():
+        tries.append(1)
+        if len(tries) < 4:
+            raise ModelHubError("engine_down", status=503)
+        return await start()
+
+    async def scene():
+        _new_process(service)
+        monkeypatch.setattr(service.adapter, "start", engine)
+        if not mended:
+            (good / ".claude/settings.json").write_text(_claude("fixture-somebody-elses"))
+        service._finish_takeover_later()
+        await asyncio.wait_for(asyncio.shield(service._takeover_task), 10)
+
+    asyncio.run(scene())
+    assert len(tries) > 3 if mended else not tries
+    assert service.migration_blocked_backends == (set() if mended else {"claude"})
+    assert caplog.text.count("is tried again") == (1 if mended else 0)
+    assert caplog.text.count("cannot be finished") == (0 if mended else 1)
+
+
+def test_a_login_that_cannot_be_confirmed_is_not_tried_for_ever(two_projects, monkeypatch, tmp_path, caplog):
+    """The engine cannot tell a dead login from a line that is down, and each try waits for every running answer."""
+    from core.handlers.model_hub import service_usage_probe
+
+    _write(tmp_path / "native/.claude/.credentials.json", json.dumps({"claudeAiOauth": {"accessToken": "inert", "refreshToken": "inert"}}))
+    service, ids = _unfinished(two_projects, monkeypatch)
+    assert "oauth" in {credential["kind"] for credential in service.migration_journal.load()["credentials"]}
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.05)
+    validate, tries = service.adapter.validate_oauth_credential, []
+
+    async def unknown(ref):
+        tries.append(ref)
+        raise RuntimeError("inconclusive")
+
+    async def scene():
+        _new_process(service)
+        monkeypatch.setattr(service.adapter, "validate_oauth_credential", unknown)
+        service._finish_takeover_later()
+        await asyncio.wait_for(asyncio.shield(service._takeover_task), 10)
+        assert len(tries) == 3 and service.migration_blocked_backends == {"claude"}
+        assert caplog.text.count("cannot be finished") == 1
+        monkeypatch.setattr(service.adapter, "validate_oauth_credential", validate)
+        await service.migration_apply(ids, clean_api_keys=True)  # His own press goes on from there.
+
+    asyncio.run(scene())
+    assert service.migration_journal.load() is None and not service.migration_blocked_backends
