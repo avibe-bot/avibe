@@ -15,7 +15,6 @@ from core.web_push import NATIVE_PUSH_RELAY_ORIGIN
 from storage import message_deliveries, project_access_service, rooms, web_push_service
 from storage.agent_session_rows import (
     is_bot_session,
-    is_partner_topic,
     visible_bot_session_agent_id,
 )
 from storage.models import (
@@ -92,11 +91,11 @@ def resolve_person(conn, session_id: str) -> tuple[str | None, bool]:
     and topics, so removing a partner stops both consistently without affecting
     non-partner Sessions whose ids happen to start with ``ses_``.
     """
-    if is_partner_topic(session_id):
-        person = rooms.person_of(conn, session_id)
-        if not person:
+    here = rooms.place(conn, session_id)
+    if here.topic is not None:
+        if not here.person:
             return None, False
-        return person, visible_bot_session_agent_id(conn, person) is not None
+        return here.person, visible_bot_session_agent_id(conn, here.person) is not None
     if is_bot_session(conn, session_id):
         if visible_bot_session_agent_id(conn, session_id) is None:
             return None, False
@@ -109,8 +108,9 @@ def authorize_session(conn, session_id: str, *, authorization_context=None) -> d
     from storage.workbench_sessions_service import get_session
 
     session = get_session(conn, session_id, authorization_context=authorization_context)
+    here = rooms.place(conn, session_id)
     is_partner_surface = (
-        is_partner_topic(session_id)
+        here.topic is not None
         or session.get("visibility") == "topic"
         or is_bot_session(conn, session_id)
     )
