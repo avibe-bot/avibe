@@ -48,7 +48,7 @@ def _posted(handler):
 
 
 rp.Handler.note, rp.Handler.do_POST = _noted, _posted
-rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS|M-[A-Z0-9]+|W-[A-Z0-9]+)")
+rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS|M-[A-Z0-9]+|W-[A-Z0-9]+|G-[A-Z0-9]+)")
 MUTED, ENDS = set(), ["{}"]  # W-MUTE…: these end once with words nobody reads; ENDS: the last text where nothing is owed
 CUT = re.compile(r"Not sent: the Avibe service is not running|cut off; no result recorded|interrupted|did not finish|was stopped", re.I)
 CUTS, THERE = [], [lambda word: False]  # what it was told of a send that was cut off; whether the words stand on the page (rows.py)
@@ -139,6 +139,13 @@ def plan(body):
         found = re.findall(r"\[(?:Topic )?([a-z][A-Za-z0-9_]*)/(\d+), ", words) or re.findall(r"message from ([a-z][A-Za-z0-9_]*)/(\d+)", words)
         to = re.search(r"TO=(\S+)", words)
         step = case, f"{case} {ran + 1}: {act[0]}", (act[0], act[1].replace("@TO@", to[1] if to else "/".join(found[-1]) if found else "NO-ADDRESS")), "whole"
+    elif case.startswith("G-"):  # a goodbye: what it does before the line "told nothing" and what behind it; written by rows.py
+        line = next((i for i, x in enumerate(rest) if x.get("role") == "user" and "has been told nothing" in rp.words(x)), None)
+        acts = SCRIPT[case]["before" if line is None else "after"]
+        n = sum(x.get("type") == "function_call_output" for x in rest[line or 0:])
+        act = acts[min(n, len(acts) - 1)]
+        found = re.findall(r"\[(?:Topic )?([a-z][A-Za-z0-9_]*)/(\d+), ", words)
+        step = case, f"{case} {'before' if line is None else 'after'} the line, {n + 1}: {act[0]}", (act[0], act[1].replace("@TO@", "/".join(found[-1]) if found else "NO-ADDRESS")), "whole"
     elif case == "TOOLS":
         step = (case, f"tool {ran + 1} of 3", ("call", TOOLS[ran]), "whole") if ran < 3 else (case, "answer after the tools", ("text", EXPECTED["TEXT-ZH"]), "whole")
     elif BACKUP:

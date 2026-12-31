@@ -1169,6 +1169,55 @@ def moved(s):
     must({r["state"] for r in s.rows("SELECT state FROM message_deliveries WHERE session_id=?", room)} == {"accepted"}, "nothing is left waiting")
 
 
+def goodbye(s):
+    """List of 3.3.0rc8, line 10 (gate deputy 47081; #7213, #7220). He says goodbye; the partner ends without a word, is told once that he
+    has heard nothing, and gives its REASONS in words: they are nobody's to read. Beside it what must still reach him, and a slip copied
+    from the prompt, which is nobody's matter. The control is rc7."""
+    for switch in ("+every", "+slip"):
+        s.vibe("bot", "speaking", switch, "on")
+    room = s.api("bots", {"display_name": "Shop", "handle": "shop", "role": "Runs the shop", "model": tape.MODEL})["bot"]["session_id"]
+    told = lambda: [r["text"] for r in s.page(room) if r["author"] != "user" and (r.get("text") or "").strip()]  # noqa: E731
+    example = s.python("import json; from core.speaking_texts import CLOSING_SLIP as C; t = C.format(); i = t.index('{'); print(t[i:i + json.JSONDecoder().raw_decode(t[i:])[1]])").strip()
+    must('"rc36"' in example and isinstance(json.loads(example), dict), f"the prompt's own example is read from the wheel {example[:70]!r}")
+    look, none = ("call", "date +%F"), ("text", "{}")
+    slip = '{"doing": {"awnings": "the third one is being sewn"}}'
+    sends = "vibe send @TO@ <<'MSG_END'\nANSWER-{0} seven rolls are left.\nMSG_END"
+    # name, what he writes, before the line, behind it, what he is to read
+    cases = [
+        ("BYE1", "Good night, see you tomorrow!", [look, none], [("text", "REASON-BYE1 The user only says good night and asks for nothing, so there is nothing to send.")], None),
+        ("BYE2", "\u665a\u5b89\uff0c\u660e\u5929\u89c1\u3002", [none], [("text", "REASON-BYE2 \u7528\u6237\u53ea\u662f\u9053\u522b\uff0c\u4e0d\u9700\u8981\u56de\u590d\u3002")], None),
+        ("BYE3", "Thanks, that was all. No need to reply.", [look, ("text", slip)], [("text", "REASON-BYE3 He asked for no reply.\n\n" + slip)], None),
+        ("SENT4", "How many rolls are left?", [look, none], [("call", sends.format("SENT4")), none], "ANSWER-SENT4"),
+        ("TEXT5", "And how many of the green ones?", [look, none], [("text", sends.format("TEXT5"))], "ANSWER-TEXT5"),
+        ("WORDS6", "And of the white ones?", [look, ("text", "ANSWER-WORDS6 seven are left.")], [("text", "REASON-WORDS6 I have sent it.")], "ANSWER-WORDS6"),
+    ]
+    for name, his, before, after, wanted in cases:
+        case, since, had = f"G-{name}", len(tape.SEEN), len(told())
+        tape.SCRIPT[case] = dict(before=before, after=after)
+        s.say(room, f"{his} CASE-{case}")
+        s.until(lambda: any(f"{case} after the line" in x["step"] for x in tape.SEEN[since:]), 90, f"{name}: the line has come {steps(since)}")
+        s.idle(room, 120)
+        time.sleep(4)
+        new = told()[had:]
+        must(not [t for t in new if "REASON-" in t], f"{name}: nobody's reasons are shown {new}")
+        must([t for t in new if wanted and wanted in t and "MSG_END" not in t and "vibe send" not in t] == new and len(new) == (1 if wanted else 0), f"{name}: he reads {'his answer, once, as its words' if wanted else 'nothing'} {new}")
+    tape.SCRIPT["G-COPY7"] = dict(before=[("call", sends.format("COPY7")), ("text", example)], after=[none])
+    s.say(room, "And how many brushes? CASE-G-COPY7")
+    s.until(lambda: any("ANSWER-COPY7" in t for t in told()), 90, "COPY7: answered")
+    s.idle(room, 120)
+    time.sleep(3)
+    who = s.vibe("who", "--all")
+    must("rc36" not in who and "test machine" not in who and "dark cards" not in who, f"COPY7: the example of the prompt is nobody's matter {[x for x in who.splitlines() if 'rc36' in x or 'test machine' in x or 'dark cards' in x][:3]}")
+    must("awnings" in who, "COPY7: what it really has in hand stands")
+    had = told(), len(tape.SEEN)
+    s.again()
+    time.sleep(15)
+    must((told(), len(tape.SEEN)) == had, "after a restart: nothing more is shown or asked")
+    L = looks(s, room)
+    seen = json.dumps([L["page"], L["activity"], L["inbox"]], ensure_ascii=False)
+    must("REASON-" not in seen and "has been told nothing" not in seen, "no reason and no line of the machinery on the page, in the activity or the inbox")
+
+
 def main():
     from kit import start
     WORK.mkdir(parents=True, exist_ok=True)
@@ -1212,6 +1261,8 @@ def main():
             waiting(s)
         elif LANE == "moved":
             moved(s)
+        elif LANE == "goodbye":
+            goodbye(s)
         elif LANE == "wakes":
             wakes(s)
         elif LANE in ("command", "button", "frozen", "rc1", "up"):

@@ -3,6 +3,7 @@
 # new: avibe-bot/avibe#6972 at fd5ba882ef11, the test merge of its own CI (run 52588396199): f4cfb9509084 = master d2816e678d59 + head fd5ba882ef11
 # old: 3.2.15rc44 (a541a6220752), which has nothing of #6972
 set -euo pipefail
+[ -x "$RUNNER_TEMP/$1/bin/vibe" ] && { echo "$1 is there"; exit 0; }
 case $1 in
   new) RUN=52588396199 NAME=vibe-wheel-linux SUM=e5f45d750d4269870e392ccb792a20dde2fee73025d22b6599380bb4e8d88ac4 LIKE='avibe_os-*.whl' ;;
   rc45) RUN=52649963894 NAME=dry-run-release-dist-1 SUM=9851a70485a304f4d45d00de303b70362fee2305dffeb2b467519f74ba76f5eb LIKE='avibe_os-3.2.15rc45-*.whl' ;;  # the frozen commit ddc9345162fd
@@ -18,9 +19,9 @@ case $1 in
   v337) TAG=gh-v3.3.0rc7 SUM=c26de92e66f2f351e25de6d527c95ef090331ba61c24c31577bc5fd905e48ea6 LIKE='avibe_os-3.3.0rc7-*.whl' ;;  # 00304e6a, from the release page
   old) RUN=52597668648 NAME=dry-run-release-dist-1 SUM=6e3a00716c6dd497ec58ff74ecbfbeca31fb6cb1769125ed2c80e6801b1c1eda LIKE='avibe_os-3.2.15rc44-*.whl' ;;
   src-*) C=${1#src-}; git init -q "$1" && git -C "$1" fetch -q --depth 1 https://github.com/avibe-bot/avibe.git $C && git -C "$1" checkout -q FETCH_HEAD  # a rehearsal before there is a wheel: the commit itself, without its pages
-    "$0" v332; cp -r "$RUNNER_TEMP/v332" "$RUNNER_TEMP/$1"; grep -rlI "$RUNNER_TEMP/v332" "$RUNNER_TEMP/$1/bin" "$RUNNER_TEMP/$1/pyvenv.cfg" | xargs sed -i "s#$RUNNER_TEMP/v332#$RUNNER_TEMP/$1#g"
+    "$0" v337; cp -r "$RUNNER_TEMP/v337" "$RUNNER_TEMP/$1"; grep -rlI "$RUNNER_TEMP/v337" "$RUNNER_TEMP/$1/bin" "$RUNNER_TEMP/$1/pyvenv.cfg" | xargs sed -i "s#$RUNNER_TEMP/v337#$RUNNER_TEMP/$1#g"
     P=$(ls -d "$RUNNER_TEMP/$1"/lib/python3*/site-packages); for d in core vibe config modules storage; do [ -d "$P/$d" ] && cp -r "$1/$d/." "$P/$d/"; done; find "$P" -name __pycache__ -prune -exec rm -rf {} +
-    grep -q "managed_restart" "$P/core/session_turns.py"; echo "$1: rc2's wheel with the files of the commit over it, $("$RUNNER_TEMP/$1/bin/vibe" --version 2>&1 | head -1)"; exit 0 ;;
+    echo "$1: rc7 wheel with the files of the commit over it, $("$RUNNER_TEMP/$1/bin/vibe" --version 2>&1 | head -1)"; exit 0 ;;
 esac
 if [ -n "${TAG:-}" ]; then gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$LIKE" --dir "$1-all"; else gh run download $RUN --repo "$GITHUB_REPOSITORY" --name $NAME --dir "$1-all"; fi
 mkdir "$1-wheel" && find "$1-all" -name "$LIKE" -exec cp {} "$1-wheel/" \;
