@@ -538,10 +538,17 @@ class DirectAccessLifecycle:
                 and 0 <= suspend_elapsed() - self._permission_received_at < PERMISSION_MAX_AGE_SECONDS)
 
     def _permission_held(self) -> bool:
-        """The right to keep what a fresh yes opened, and to start nothing."""
+        """The right to keep what a fresh yes opened, and to start nothing.
+
+        "Opened" is an endpoint the sidecar has published and still has. A
+        supervisor that never got one, or lost it (its child crashed and is
+        being started again, which would be a new key), holds nothing: that
+        ends as an expired permission, and the next yes starts afresh.
+        """
         return (self._permission_allowed is True and self._permission_received_at is not None
                 and 0 <= suspend_elapsed() - self._permission_received_at < self._silence_limit
-                and self._supervisor is not None and self._resource_generation == self._generation)
+                and self._supervisor is not None and self._resource_generation == self._generation
+                and bool(self._supervisor.status.endpoint_id))
 
     def _retire_at(self) -> float | None:
         return None if self._silent else self._endpoint_retire_at
@@ -1114,7 +1121,8 @@ class DirectAccessLifecycle:
         active-key backend renewal causes the client to abandon the rotation.
         Automatic rotation timing is deliberately undecided.
         """
-        if self._gate()[2] is None:
+        # A new key is something started: never on a yes that is only held in silence.
+        if self._gate()[2] is None or not self._permission_fresh():
             return CertificateResult("disabled", last_error_code="direct_access_not_allowed")
         if asyncio.get_running_loop() is not self._loop:
             raise RuntimeError("direct lifecycle belongs to the Web UI loop")

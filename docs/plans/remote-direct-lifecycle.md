@@ -69,8 +69,9 @@ certificate's end, a changed binary, a changed setting or pairing) closes it
 until the next yes, and a process that starts in silence opens nothing: the yes
 is kept in memory only. The instance asks once at the moment the silence begins
 (after a sleep that is the moment of waking), so a no that waited is heard at
-once. A sidecar that crashes in silence is restarted by its supervisor as
-before, with a new key, under the same yes.
+once. "Open" means an endpoint the sidecar has published and still has: a
+supervisor that never got one, or whose child crashes in silence (its restart
+would be a new key), holds nothing, and that ends as an expired permission.
 
 What this costs the server's switch, and why it was accepted, is in
 [the relay plan](remote-direct-relay.md#instance-preferences-and-server-permission).
