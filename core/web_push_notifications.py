@@ -1846,6 +1846,12 @@ def push_first_letter(text, letter, pending) -> None:
     threading.Thread(target=_send_to_enabled_subscriptions, args=(payload, pending), daemon=True).start()
 
 
+def push_new_device(title, body, device, pending) -> bool | None:
+    """A device signed in for the first time: to the owner alone, and in no chat. A tap opens the list of devices."""
+    payload = dict(title=title, body=body, tag=f"new-device:{device}", url="/settings/remote-access", session_id=WORKSPACE_NOTICE_SESSION_ID)
+    return _send_to_enabled_subscriptions(payload, pending)
+
+
 def push_folder_alert(text, pending):
     # Controller only. Never place folder names in the shared Inbox or its history.
     payload = dict(title="Avibe", body=text, tag="folders", url="/", session_id=WORKSPACE_NOTICE_SESSION_ID)

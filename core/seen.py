@@ -10,7 +10,7 @@ from typing import Any
 
 from sqlalchemy.engine import Engine
 
-from storage import messages_service, seen_messages, unanswered
+from storage import messages_service, seen_messages
 from storage.agent_session_rows import reserve_write_lock
 
 logger = logging.getLogger(__name__)
@@ -43,34 +43,19 @@ def listen() -> None:
 
     def heard(event: str, data: Any) -> None:
         if event == "turn.end" and data.get("session_id"):
-            Thread(target=_ended, args=(get_cached_sqlite_engine(), data["session_id"], data.get("turn_id")), name="seen-over", daemon=True).start()
+            Thread(target=turn_over, args=(get_cached_sqlite_engine(), data["session_id"], data.get("turn_id")), name="seen-over", daemon=True).start()
 
     bus.subscribe_callback(heard)
 
 
-def _ended(engine: Engine, session_id: str, turn_id: str | None) -> None:
+def turn_over(engine: Engine, session_id: str, turn_id: str | None = None) -> None:
+    """``turn_id``: the Turn that has ended. Without one: whatever this Agent is no longer at, for a reset forgets it."""
     from core.inbox_events import bus
 
-    told = turn_over(engine, session_id, turn_id)
-    try:
-        with engine.connect() as conn:  # The eyes stand on one message; what got no answer may be another, or of the Turn before.
-            rows = [row for mid in unanswered.about(conn, turn_id) if mid not in told and (row := messages_service.get_message(conn, mid)) and row.get("unanswered")]
-        for row in rows:
-            bus.publish("message.updated", row)
-    except Exception:
-        logger.warning("Could not say in a topic that there was no answer", exc_info=True)
-
-
-def turn_over(engine: Engine, session_id: str, turn_id: str | None = None) -> list[str]:
-    """``turn_id``: the Turn that has ended. Without one: whatever this Agent is no longer at, for a reset forgets it. The
-    messages the pages were told of."""
-    from core.inbox_events import bus
-
-    changed: list[str] = []
     try:
         with engine.connect() as conn:
             if not seen_messages.open_for(conn, session_id):
-                return []  # As after most Turns: nobody waits for the writer's lock.
+                return  # As after most Turns: nobody waits for the writer's lock.
         with engine.begin() as conn:
             reserve_write_lock(conn)
             changed = seen_messages.turn_over(conn, session_id, turn_id)
@@ -80,7 +65,6 @@ def turn_over(engine: Engine, session_id: str, turn_id: str | None = None) -> li
             bus.publish("message.updated", row)
     except Exception:
         logger.warning("Could not say what the end of a Turn means for a message", exc_info=True)
-    return changed
 
 
 async def inputs_went_out(engine: Engine, inputs: Sequence[str], at: str, *, joined: bool = False) -> None:

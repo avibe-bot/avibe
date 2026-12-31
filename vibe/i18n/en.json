@@ -208,6 +208,12 @@
     "device_target_model": "Choose a model for the device Bot.",
     "targetHint": "Enable a Vibey Bot and choose its model in Avibe. Run vibe device voicebox stop, vibe device voicebox target --bot <handle>, then vibe device voicebox doctor."
   },
+  "newDevice": {
+    "signedIn": "A new device signed in",
+    "line": "{device}, {country}, {time}",
+    "linePlain": "{device}, {time}",
+    "unknown": "Unknown device"
+  },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."

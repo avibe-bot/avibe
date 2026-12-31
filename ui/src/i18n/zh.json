@@ -7340,7 +7340,6 @@
     "forkedEmptyBody": "已从原话题复刻。这里从空白开始，原话题的上下文都保留着，直接接着聊就行。",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源话题",
-    "unanswered": "这条没有得到回答，原因在主对话里",
     "seen": "已送达",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
@@ -10726,6 +10725,39 @@
       "done": "这台电脑已解除绑定",
       "notChanged": "没有解除绑定，什么都没变。avibe.bot 不允许在这里解除这个 Avibe 的绑定；远程访问的开关恢复到了按下之前。",
       "thatComputer": "运行 Avibe 的那台电脑"
+    },
+    "guard": {
+      "facts": {
+        "device": "设备",
+        "account": "账号",
+        "time": "时间",
+        "from": "来自",
+        "firstCame": "首次登录"
+      },
+      "seen": {
+        "direct": "直连，由这台 Avibe 直接记录",
+        "tunnel": "经隧道，由 Cloudflare 提供"
+      },
+      "strike": {
+        "titleIn": "让这台设备退出？",
+        "leadIn": "退出以后，它不能再打开你的 Avibe。",
+        "actionIn": "让它退出",
+        "doneIn": "已退出。",
+        "then": "有人用你的账号登录过。去 avibe.bot 的「<go>账号安全</go>」，退出其他设备，再改掉登录方式。",
+        "used": "这个链接已经用过了。",
+        "expired": "这个链接已经过期。",
+        "expiredLead": "要退出一台设备，请打开 Avibe 的「设置 › 设备」。",
+        "unread": "现在连不上，这个链接还没读到。",
+        "gone": "这台设备已经不在了。",
+        "failed": "没有完成，请再试一次。"
+      },
+      "activity": {
+        "firstSignedIn": "{{device}} 首次登录",
+        "from": "{{said}} · {{from}}",
+        "formerFirstSignedIn": "一台已不在列表里的设备首次登录",
+        "signedOutLink": "{{device}} 已被退出 · 由邮件里的链接操作",
+        "formerSignedOutLink": "一台已不在列表里的设备已被退出 · 由邮件里的链接操作"
+      }
     }
   },
   "domainField": {
