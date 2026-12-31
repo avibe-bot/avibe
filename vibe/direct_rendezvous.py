@@ -575,7 +575,6 @@ class _Lasting:
     # The session identity of the last request that named the key: what the
     # renewal asks the session check about. Never renewed by the renewal itself.
     identity: Mapping[str, Any]
-    is_owner: bool
     proven: bool = False
 
 
@@ -701,7 +700,7 @@ class DirectRendezvous:
         with self._lock:
             response = self._offer_locked(base, now, subject, client_endpoint_id, is_owner, session, session_kind)
             if response["status"] == "ready":
-                if self._name_lasting(client_endpoint_id, subject, session, session_kind, is_owner, lasting):
+                if self._name_lasting(client_endpoint_id, subject, session, session_kind, lasting):
                     response["client"]["lasting"] = True
             summary = self._log_summary(response, self._generation)
             tick = time.monotonic()
@@ -768,7 +767,7 @@ class DirectRendezvous:
             "client": {"endpoint_id": client_endpoint_id, "admitted_until": expires_at},
         }
 
-    def _name_lasting(self, key, subject, session, session_kind, is_owner, identity) -> bool:
+    def _name_lasting(self, key, subject, session, session_kind, identity) -> bool:
         """Record or refresh the request for a lasting admission; whether it is one now."""
         entry = self._lasting.get(key)
         if identity is None or session is None or session_kind != "iphone_app":
@@ -778,7 +777,7 @@ class DirectRendezvous:
                 del self._lasting[key]
             return False
         if entry is not None and entry.session == session and entry.subject == subject:
-            entry.identity, entry.is_owner = dict(identity), is_owner
+            entry.identity = dict(identity)
             return entry.proven
         # A request only, until the key carries the session (``carried``). It
         # replaces this session's earlier request, never its proven key: page
@@ -788,7 +787,7 @@ class DirectRendezvous:
             del self._lasting[other]
         while len(self._lasting) >= _MAX_LASTING:
             del self._lasting[next(iter(self._lasting))]
-        self._lasting[key] = _Lasting(subject, session, dict(identity), is_owner)
+        self._lasting[key] = _Lasting(subject, session, dict(identity))
         return False
 
     def carried(self, peer: str, session: tuple[str, str]) -> None:
@@ -848,7 +847,6 @@ class DirectRendezvous:
                 if counts is None:
                     unknown += 1
                     continue
-                entry.is_owner = is_owner
                 if not counts or (endpoint.relay_policy == PUBLIC_TRIAL and not is_owner):
                     ended += 1
                     self._end(key)
