@@ -413,3 +413,98 @@ def test_unpack_rejects_ambiguous_or_replaced_artifact_without_writes(tmp_path, 
     with pytest.raises(certum_signing.SigningError, match=reason):
         certum_signing.unpack_inner(archive, output, expected or hashlib.sha256(raw).hexdigest())
     assert {p.name: p.read_bytes() for p in output.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("bad-target", "target or checkout SHA"),
+        ("bad-checkout", "admitted checkout SHA"),
+        ("short-checkout", "target or checkout SHA"),
+        ("bad-digest-format", "64-character"),
+        ("digest-mismatch", "digest mismatch"),
+        ("non-exe", "missing, oversized, or invalid"),
+        ("symlink", "missing, oversized, or invalid"),
+        ("hardlink", "missing, oversized, or invalid"),
+        ("oversized", "missing, oversized, or invalid"),
+        ("already-signed", "already carries"),
+        ("x86", "AMD64"),
+        ("dll", "AMD64"),
+    ],
+)
+def test_sign_binary_rejects_unadmitted_input_before_signer(handoff, monkeypatch, tmp_path, case, reason):
+    binary = tmp_path / ("cloudflared-win32-x64.bin" if case == "non-exe" else "cloudflared-win32-x64.exe")
+    data = bytearray(unsigned_pe(x64=True) + b"connector-fixture")
+    if case == "already-signed":
+        data = bytearray(signed_pe(bytes(data)))
+    elif case == "x86":
+        data = bytearray(unsigned_pe(x64=False))
+    elif case == "dll":
+        struct.pack_into("<H", data, 0x96, 0x2002)
+    binary.write_bytes(bytes(data))
+    expected_sha = hashlib.sha256(bytes(data)).hexdigest()
+    if case == "symlink":
+        real = binary.rename(tmp_path / "real.exe")
+        binary.symlink_to(real)
+    elif case == "hardlink":
+        os.link(binary, tmp_path / "link.exe")
+    elif case == "oversized":
+        monkeypatch.setattr(certum_signing, "MAX_INNER_FILE", 16)
+    elif case == "digest-mismatch":
+        expected_sha = "0" * 64
+    elif case == "bad-digest-format":
+        expected_sha = "not-hex"
+    checkout_sha = "e" * 40 if case == "bad-checkout" else ("e" * 7 if case == "short-checkout" else HEAD)
+    target = "aarch64-pc-windows-msvc" if case == "bad-target" else "x86_64-pc-windows-msvc"
+    child_boundary(monkeypatch, handoff["signer"], lambda *_: pytest.fail("signer reached"))
+    with pytest.raises(certum_signing.SigningError, match=reason):
+        certum_signing.sign_binary(binary, checkout_sha, target, expected_sha, handoff["signer"], handoff["output_dir"])
+
+
+def test_sign_binary_cli_signs_admitted_pe_and_verifies_payload_unchanged(handoff, monkeypatch, tmp_path, capsys):
+    binary = tmp_path / "cloudflared-win32-x64.exe"
+    raw = unsigned_pe(x64=True) + b"connector-payload"
+    binary.write_bytes(raw)
+    expected_sha = hashlib.sha256(raw).hexdigest()
+    output = handoff["output_dir"]
+
+    def on_sign(command, _kw):
+        assert command[3:5] == ["-n", "Avibe connector"]
+        staged = Path(command[2])
+        source = Path(command[5])
+        assert source != binary and source.read_bytes() == raw
+        (staged / source.name).write_bytes(signed_pe(source.read_bytes()))
+        return subprocess.CompletedProcess(command, 0)
+
+    child_boundary(monkeypatch, handoff["signer"], on_sign)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "certum_signing.py",
+            "sign-binary",
+            "--input",
+            str(binary),
+            "--checkout-sha",
+            HEAD,
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "--expected-sha256",
+            expected_sha,
+            "--signer",
+            str(handoff["signer"]),
+            "--output-directory",
+            str(output),
+        ],
+    )
+    assert certum_signing.main() == 0
+    signed_path = output / binary.name
+    assert signed_path.read_bytes() == signed_pe(raw)
+    import json
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "status": "signed",
+        "sha256": hashlib.sha256(signed_pe(raw)).hexdigest(),
+        "signer": certum_signing.SIGNER_VERSION,
+    }
+

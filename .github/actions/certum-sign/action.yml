@@ -1,0 +1,85 @@
+name: Sign Windows PE with Certum
+
+description: Download pinned Certum signer, sign one admitted AMD64 PE executable, and verify without executing it
+
+inputs:
+  input-path:
+    description: Path to the unsigned AMD64 PE executable
+    required: true
+  expected-sha256:
+    description: Expected 64-character lowercase hex SHA-256 of the unsigned input
+    required: true
+  checkout-sha:
+    description: Full 40-character lowercase hex SHA of the trusted repository checkout
+    required: true
+  output-directory:
+    description: Empty output directory that will receive the signed executable
+    required: true
+  certum-username:
+    description: Certum SimplySign account identifier
+    required: true
+  certum-totp-seed:
+    description: Certum SimplySign otpauth TOTP URI
+    required: true
+  github-token:
+    description: Read-only token for downloading the pinned signer release asset
+    required: true
+
+outputs:
+  signed-sha256:
+    description: Lowercase hex SHA-256 of the verified signed executable
+    value: ${{ steps.verify.outputs.signed_sha256 }}
+  signed-path:
+    description: Path to the verified signed executable inside output-directory
+    value: ${{ steps.verify.outputs.signed_path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download and verify pinned Certum signer
+      shell: pwsh
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        python scripts/certum_signing.py download --directory "$env:RUNNER_TEMP/certum-signer"
+        if ($LASTEXITCODE -ne 0) { throw 'Pinned Certum signer download failed' }
+
+    - name: Sign admitted Windows PE with Certum SimplySign
+      shell: pwsh
+      env:
+        CERTUM_EMAIL: ${{ inputs.certum-username }}
+        CERTUM_OTP: ${{ inputs.certum-totp-seed }}
+        CERTUM_INPUT_PATH: ${{ inputs.input-path }}
+        CERTUM_EXPECTED_SHA256: ${{ inputs.expected-sha256 }}
+        CERTUM_CHECKOUT_SHA: ${{ inputs.checkout-sha }}
+        CERTUM_OUTPUT_DIR: ${{ inputs.output-directory }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        python scripts/certum_signing.py sign-binary `
+          --input "$env:CERTUM_INPUT_PATH" `
+          --expected-sha256 "$env:CERTUM_EXPECTED_SHA256" `
+          --checkout-sha "$env:CERTUM_CHECKOUT_SHA" `
+          --target x86_64-pc-windows-msvc `
+          --signer "$env:RUNNER_TEMP/certum-signer/ssign.exe" `
+          --output-directory "$env:CERTUM_OUTPUT_DIR"
+        if ($LASTEXITCODE -ne 0) { throw 'Certum signing failed; do not retry automatically' }
+
+    - name: Verify Authenticode signature without executing the binary
+      id: verify
+      shell: pwsh
+      env:
+        CERTUM_INPUT_PATH: ${{ inputs.input-path }}
+        CERTUM_OUTPUT_DIR: ${{ inputs.output-directory }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $leaf = Split-Path -Leaf -Path $env:CERTUM_INPUT_PATH
+        $files = @(Get-ChildItem -Force -LiteralPath $env:CERTUM_OUTPUT_DIR)
+        if ($files.Count -ne 1 -or $files[0].Name -ne $leaf) {
+            throw 'Signed output directory does not contain exactly the admitted executable'
+        }
+        $signed = $files[0].FullName
+        ./scripts/verify-certum.ps1 -Path $signed
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $signed).Hash.ToLowerInvariant()
+        "signed_sha256=$hash" >> $env:GITHUB_OUTPUT
+        "signed_path=$signed" >> $env:GITHUB_OUTPUT

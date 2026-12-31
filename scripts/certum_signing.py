@@ -382,6 +382,35 @@ def sign_outer(installer: Path, signer: Path, output_dir: Path) -> Path:
     return output_dir / installer.name
 
 
+def sign_binary(
+    input_path: Path, checkout_sha: str, target: str, expected_sha256: str, signer: Path, output_dir: Path
+) -> Path:
+    """Sign one admitted AMD64 Windows PE executable bound to its digest and checkout."""
+    if target != WINDOWS_TARGET or not re.fullmatch(r"[0-9a-f]{40}", checkout_sha):
+        raise SigningError("Certum signing target or checkout SHA is invalid")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise SigningError("Certum signing requires a 64-character lowercase SHA-256 digest")
+    checkout = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=Path(__file__).resolve().parents[1],
+        env=_runtime_environment(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if checkout.returncode or checkout.stdout.strip() != checkout_sha.encode("ascii"):
+        raise SigningError("Certum signing checkout does not match admitted checkout SHA")
+    if (
+        not _is_plain(input_path)
+        or not input_path.name.endswith(".exe")
+        or input_path.stat().st_size > MAX_INNER_FILE
+    ):
+        raise SigningError("Certum signing input is missing, oversized, or invalid")
+    _sign_batch((input_path,), signer, output_dir, "Avibe connector", (expected_sha256,))
+    return output_dir / input_path.name
+
+
 def sign_inner(
     directory: Path, source_sha: str, target: str, shell_sha256: str, driver_sha256: str, signer: Path, output_dir: Path
 ) -> None:
@@ -485,6 +514,13 @@ def main() -> int:
     outer.add_argument("--installer", type=Path, required=True)
     outer.add_argument("--signer", type=Path, required=True)
     outer.add_argument("--output-directory", type=Path, required=True)
+    binary = sub.add_parser("sign-binary")
+    binary.add_argument("--input", type=Path, required=True)
+    binary.add_argument("--checkout-sha", required=True)
+    binary.add_argument("--target", required=True)
+    binary.add_argument("--expected-sha256", required=True)
+    binary.add_argument("--signer", type=Path, required=True)
+    binary.add_argument("--output-directory", type=Path, required=True)
     inner = sub.add_parser("sign-inner")
     inner.add_argument("--directory", type=Path, required=True)
     inner.add_argument("--source-sha", required=True)
@@ -511,6 +547,16 @@ def main() -> int:
             print(json.dumps({"status": "signed", "sha256": sha256(signed), "signer": SIGNER_VERSION}))
         elif args.command == "sign-outer":
             signed = sign_outer(args.installer, args.signer, args.output_directory)
+            print(json.dumps({"status": "signed", "sha256": sha256(signed), "signer": SIGNER_VERSION}))
+        elif args.command == "sign-binary":
+            signed = sign_binary(
+                args.input,
+                args.checkout_sha,
+                args.target,
+                args.expected_sha256,
+                args.signer,
+                args.output_directory,
+            )
             print(json.dumps({"status": "signed", "sha256": sha256(signed), "signer": SIGNER_VERSION}))
         elif args.command == "unpack-inner":
             unpack_inner(args.archive, args.directory, args.archive_sha256)
