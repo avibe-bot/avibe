@@ -1,0 +1,41 @@
+name: What Codex draws itself, on 3.3.0
+
+# Runs only on this branch: the wheels of two dry runs, the real Codex, a stand-in provider on this machine.
+on:
+  push:
+    branches: ['check/codex14*']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  codex14:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npm install --global --prefix /usr/local @openai/codex@0.180.0
+          for one in 52802870951:8cef5683991eb5eb852d4a60d84906dffb278bf4d96794ad94e9e01105c67e9e:twice 52923018898:1508988ce53020c9ec7089f688f533e0e6361d107786cff5ff63b522c6a3f1db:once; do
+            IFS=: read run sum expects <<< "$one"
+            gh run download $run --repo "$GITHUB_REPOSITORY" --name dry-run-release-dist-1 --dir $expects-dist
+            wheel=$(find $expects-dist -name 'avibe_os-*.whl' -exec sha256sum {} + | grep "^$sum " | cut -c67- | head -1)
+            [ -f "$wheel" ]; echo "$expects: $sum $wheel"
+            uv venv --python 3.12 "$RUNNER_TEMP/$expects"
+            uv pip install --python "$RUNNER_TEMP/$expects/bin/python" "$wheel"
+          done
+          bad=0
+          for expects in twice once; do
+            "$RUNNER_TEMP/$expects/bin/python" way-back/codex14.py "$RUNNER_TEMP/$expects" "$RUNNER_TEMP/work-$expects" x $expects | tee -a "$GITHUB_STEP_SUMMARY" || true
+            [ "${PIPESTATUS[0]}" = 0 ] || { bad=1; tail -n 60 "$RUNNER_TEMP"/work-$expects/avibe/logs/vibe_*.log; }
+            pkill -f main.py || true; sleep 3
+          done
+          exit $bad
