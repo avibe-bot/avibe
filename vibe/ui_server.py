@@ -11404,10 +11404,15 @@ def _owner_proxy_fields():
 
 
 def _device_owner_fields():
-    from vibe import binding_unbind
+    from vibe import binding_unbind, personal_claims
     fields = _owner_proxy_fields()
-    state = binding_unbind.device_state(_load_remote_access_config())
-    return {**fields, 'unbind': state} if state is not None else fields
+    config = _load_remote_access_config()
+    state = binding_unbind.device_state(config)
+    if state is not None:
+        fields = {**fields, 'unbind': state}
+    if personal_claims.tunnel_renewed_elsewhere(config):
+        fields = {**fields, 'tunnel_renewed_elsewhere': True}
+    return fields
 
 
 @app.route('/api/devices', methods=['GET'])
@@ -19972,14 +19977,20 @@ def _show_page_recovery_response(
     return response
 
 
+def _is_show_page_root_data_segment(segment: str) -> bool:
+    return segment.lower() == "data" if sys.platform in {"darwin", "win32"} else segment == "data"
+
+
 def _show_page_file_response(root: Path, asset_path: str):
     relative = (asset_path or "").strip("/")
     if not relative:
         relative = "index.html"
     decoded = _decode_show_page_asset_path(relative)
     segments = [segment for segment in decoded.split("/") if segment]
-    if _is_show_page_dot_path(decoded) or any(
-        _is_show_runtime_sensitive_file_segment(segment) for segment in segments
+    if (
+        _is_show_page_dot_path(decoded)
+        or any(_is_show_runtime_sensitive_file_segment(segment) for segment in segments)
+        or (segments and _is_show_page_root_data_segment(segments[0]))
     ):
         return _show_page_file_not_found_response()
     from core.mobile_storage_boundary import is_mobile_private_path
@@ -19990,6 +20001,9 @@ def _show_page_file_response(root: Path, asset_path: str):
     candidate = raw_candidate.resolve()
     root_resolved = root.resolve()
     if candidate != root_resolved and root_resolved not in candidate.parents:
+        return _show_page_file_not_found_response()
+    resolved_parts = candidate.relative_to(root_resolved).parts
+    if resolved_parts and _is_show_page_root_data_segment(resolved_parts[0]):
         return _show_page_file_not_found_response()
     try:
         file_stat = candidate.stat()

@@ -243,8 +243,13 @@ def _pid(path: Path, *, require_readable: bool = False) -> int | None:
 
 
 def _roots() -> set[int]:
-    """Whatever Avibe starts descends from one of these: the service with its Agents, and the pages with their terminal."""
-    return {os.getpid(), *filter(None, map(_pid, (paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path())))}
+    """Whatever Avibe starts descends from one of these: the service with its Agents, and the pages with their terminal.
+
+    A number that is somebody else's by now is none of them: else he would be taken for an Agent at his own computer."""
+    from vibe.runtime import recorded_pid_reused
+
+    numbers = {path: _pid(path) for path in (paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path())}
+    return {os.getpid(), *(pid for path, pid in numbers.items() if pid and not recorded_pid_reused(path, pid))}
 
 
 def _session(process: psutil.Process) -> str | None:

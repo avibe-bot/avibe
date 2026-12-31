@@ -896,6 +896,7 @@
     "devices.networkOpen",
     "devices.proxyAccess",
     "devices.outsideChange",
+    "devices.renewedElsewhere",
     "devices.rebind.title",
     "devices.rebind.hint",
     "devices.rebind.action",

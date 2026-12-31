@@ -14268,6 +14268,62 @@ def test_public_show_page_static_fallback_denies_dot_leading_segments(monkeypatc
     assert b"public history" not in response.content
 
 
+def test_show_page_static_fallback_denies_root_data_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    share_id = _create_show_page("ses123", "public")
+    page_dir = paths.get_show_pages_dir() / "ses123"
+    data_dir = page_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("notes.json", "notes.csv", "notes.txt", "notes", "app.db"):
+        (data_dir / name).write_text(f"secret-{name}", encoding="utf-8")
+    (page_dir / "src" / "data").mkdir(parents=True, exist_ok=True)
+    (page_dir / "src" / "data" / "label.ts").write_text('export const ok = "src-data-ok"\n', encoding="utf-8")
+    (page_dir / "public" / "data").mkdir(parents=True, exist_ok=True)
+    (page_dir / "public" / "data" / "pub.json").write_text('{"ok":"pub-data-ok"}', encoding="utf-8")
+    if os.name != "nt":
+        (page_dir / "leak-data.json").symlink_to("data/notes.json")
+
+    denied_paths = [
+        "data/notes.json",
+        "data/notes.csv",
+        "data/notes.txt",
+        "data/notes",
+        "data/app.db",
+        "Data/notes.json",
+        "DATA/notes.json",
+        "%64ata/notes.json",
+        "data%2Fnotes.json",
+        *(["leak-data.json"] if os.name != "nt" else []),
+    ]
+
+    set_show_runtime_manager_for_tests(_FakeShowRuntimeManager(fail=True))
+    try:
+        client = app.test_client()
+        surfaces = [
+            (f"/p/{share_id}/", {"base_url": "https://alex.avibe.bot", "environ_base": _remote_peer()}),
+            ("/show/ses123/", {}),
+        ]
+        for prefix, kwargs in surfaces:
+            for suffix in denied_paths:
+                response = client.get(f"{prefix}{suffix}", **kwargs)
+                assert response.status_code == 404, f"{prefix}{suffix} -> {response.status_code}"
+                assert b"secret-" not in response.content, f"{prefix}{suffix} leaked data"
+
+            html_nav = client.get(f"{prefix}data/notes", headers={"Accept": "text/html"}, **kwargs)
+            assert b"secret-notes" not in html_nav.content
+
+            src_res = client.get(f"{prefix}src/data/label.ts", **kwargs)
+            assert src_res.status_code == 200
+            assert b"src-data-ok" in src_res.content
+
+            pub_res = client.get(f"{prefix}public/data/pub.json", **kwargs)
+            assert pub_res.status_code == 200
+            assert b"pub-data-ok" in pub_res.content
+    finally:
+        set_show_runtime_manager_for_tests(None)
+
+
 def test_public_show_page_denies_dot_path_before_runtime_proxy(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)

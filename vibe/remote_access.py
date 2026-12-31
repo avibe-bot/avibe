@@ -740,7 +740,7 @@ def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
 
 
 def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, candidate: bool = False) -> int:
-    return runtime.spawn_background(
+    pid = runtime.spawn_background(
         command,
         _candidate_pid_path() if candidate else _pid_path(),
         _candidate_cloudflared_stdout_path().name if candidate else "remote_access_cloudflared_stdout.log",
@@ -748,6 +748,15 @@ def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, can
         env=_connector_environment(config, protocol),
         bind_process_home=True,
     )
+    # Linux can briefly expose an empty command line after exec. Give only
+    # this new child time to become identifiable before its first readiness check.
+    deadline = time.monotonic() + 2.0
+    while _cloudflared_pid_state(pid) == "unknown":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.02, remaining))
+    return pid
 
 
 def _connector_command(binary: str, metrics_url: str) -> list[str]:

@@ -397,8 +397,9 @@ export type RebindState =
   /** Not this computer (or not its owner at it): said, never offered. */
   | { state: 'remote'; organization?: boolean }
   | { state: 'unpaired' }
-  /** Bound: the quiet row. `rejected`: avibe.bot has refused this binding at least twice. */
-  | { state: 'ready'; rejected?: boolean; tunnelRunning?: boolean; replayRefused?: boolean; refusal?: RebindRefusal; busy?: boolean;
+  /** Bound: the quiet row. `rejected`: avibe.bot has refused this binding at least twice.
+   *  `tunnelRenewedElsewhere`: another copy of this Avibe took over tunnel renewal. */
+  | { state: 'ready'; rejected?: boolean; tunnelRenewedElsewhere?: boolean; tunnelRunning?: boolean; replayRefused?: boolean; refusal?: RebindRefusal; busy?: boolean;
     /** avibe.bot binds an organization's Avibe again only through the terminal's sign-in, never from this page. */
     organization?: boolean }
   /** An earlier attempt may have completed at avibe.bot: it continues, no second one starts. */

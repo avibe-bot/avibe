@@ -233,3 +233,88 @@ def test_cancel_at_avibe_bot_returns_here_as_cancelled(machine):
     assert len(peer.calls) == calls and not redeemed
     late = browser.get(base + '&callback_token=' + 'A' * 43, base_url=ORIGIN)
     assert late.headers['Location'].endswith('claim_error=invalid_return')
+
+
+def test_tunnel_renewed_elsewhere_in_rebind_overview_and_owner_devices(machine, monkeypatch):
+    import json
+    import time
+    from vibe import binding_health, tunnel_renewal
+    from vibe.account_session_revoke import pairing_epoch
+
+    peer, _ = machine
+    browser = ui_server.app.test_client()
+    cfg = V2Config.load()
+    epoch = pairing_epoch(cfg)
+    assert epoch
+    journal = tunnel_renewal._path()
+    journal.parent.mkdir(parents=True, exist_ok=True)
+
+    def read_both():
+        rebind_resp = browser.get('/api/remote-access/rebind', base_url=ORIGIN)
+        assert rebind_resp.status_code == 200
+        return rebind_resp.get_json(), ui_server._device_owner_fields()
+
+    # Absent journal gives nothing.
+    assert not journal.exists()
+    overview, owner_fields = read_both()
+    assert overview['binding_state'] == 'bound'
+    assert 'tunnel_renewed_elsewhere' not in overview
+    assert 'tunnel_renewed_elsewhere' not in owner_fields
+
+    # Damaged journal gives nothing and never raises.
+    journal.write_text('{not-json', encoding='utf-8')
+    overview, owner_fields = read_both()
+    assert overview['binding_state'] == 'bound'
+    assert 'tunnel_renewed_elsewhere' not in overview
+    assert 'tunnel_renewed_elsewhere' not in owner_fields
+
+    # 'closed' refusal gives nothing.
+    journal.write_text(json.dumps({'epoch': epoch, 'started_at': time.time(),
+                                   'step': {'name': 'refused', 'reason': 'closed'}}), encoding='utf-8')
+    overview, owner_fields = read_both()
+    assert 'tunnel_renewed_elsewhere' not in overview
+    assert 'tunnel_renewed_elsewhere' not in owner_fields
+
+    # 'asleep' renewal gives nothing.
+    journal.write_text(json.dumps({'epoch': epoch, 'started_at': time.time(),
+                                   'operation': {'domain': 'system', 'key': 'sys.remote.vibe_cloud.default.renewal', 'v': 1},
+                                   'step': {'name': 'open_before_token', 'asleep': True}}), encoding='utf-8')
+    assert tunnel_renewal.status(cfg) == {'renewal': 'asleep'}
+    overview, owner_fields = read_both()
+    assert 'tunnel_renewed_elsewhere' not in overview
+    assert 'tunnel_renewed_elsewhere' not in owner_fields
+
+    # 'renewed_elsewhere' for another pairing's epoch gives nothing.
+    journal.write_text(json.dumps({'epoch': 'other-epoch', 'started_at': time.time(),
+                                   'step': {'name': 'refused', 'reason': 'renewed_elsewhere'}}), encoding='utf-8')
+    overview, owner_fields = read_both()
+    assert 'tunnel_renewed_elsewhere' not in overview
+    assert 'tunnel_renewed_elsewhere' not in owner_fields
+
+    # 'renewed_elsewhere' for this pairing sets the boolean on both overview and owner devices fields.
+    journal.write_text(json.dumps({'epoch': epoch, 'started_at': time.time(),
+                                   'step': {'name': 'refused', 'reason': 'renewed_elsewhere'}}), encoding='utf-8')
+    overview, owner_fields = read_both()
+    assert overview['binding_state'] == 'bound'
+    assert overview['tunnel_renewed_elsewhere'] is True
+    assert owner_fields['tunnel_renewed_elsewhere'] is True
+
+    # When avibe.bot refuses the binding altogether, binding_rejected wins.
+    monkeypatch.setattr(binding_health, 'rejected_at', lambda _cfg: time.time())
+    overview, owner_fields = read_both()
+    assert overview['binding_state'] == 'binding_rejected'
+    assert 'tunnel_renewed_elsewhere' not in overview
+    assert 'tunnel_renewed_elsewhere' not in owner_fields
+
+    # Unpaired computer gives nothing even if a journal file lingers.
+    monkeypatch.setattr(binding_health, 'rejected_at', lambda _cfg: None)
+    cfg = V2Config.load()
+    cfg.remote_access.vibe_cloud = type(cfg.remote_access.vibe_cloud)()
+    cfg.save()
+    overview, owner_fields = read_both()
+    assert overview['binding_state'] == 'unpaired'
+    assert 'tunnel_renewed_elsewhere' not in overview
+    assert 'tunnel_renewed_elsewhere' not in owner_fields
+
+    # Strictly local and read-only: no network calls to the issuer.
+    assert not peer.calls

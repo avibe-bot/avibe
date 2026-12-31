@@ -503,7 +503,19 @@ describe('rebindFromWire', () => {
 
   it('says an earlier refusal for good once, and continues an unfinished attempt instead of starting one', () => {
     expect(rebindFromWire({ binding_state: 'bound', reason_code: 'issuer_replay_refused', attempt: { state: 'error', code: 'issuer_replay_refused' } }))
-      .toEqual({ state: 'ready', rejected: undefined, tunnelRunning: undefined, replayRefused: true, refusal: undefined });
+      .toEqual({ state: 'ready', rejected: undefined, tunnelRenewedElsewhere: undefined, tunnelRunning: undefined, replayRefused: true, refusal: undefined });
+    expect(rebindFromWire({ binding_state: 'bound', tunnel_renewed_elsewhere: true }))
+      .toMatchObject({ state: 'ready', tunnelRenewedElsewhere: true });
+    // Rejected always wins over renewed_elsewhere.
+    expect(rebindFromWire({ binding_state: 'binding_rejected', tunnel_renewed_elsewhere: true }))
+      .toMatchObject({ state: 'ready', rejected: true, tunnelRenewedElsewhere: undefined });
+    expect(rebindFromWire({ binding_state: 'bound', tunnel_renewed_elsewhere: false }))
+      .toMatchObject({ state: 'ready', tunnelRenewedElsewhere: undefined });
+    expect(rebindFromWire({ binding_state: 'bound', tunnel_renewed_elsewhere: 'yes' }))
+      .toMatchObject({ state: 'ready', tunnelRenewedElsewhere: undefined });
+    expect(devicesFromWire({ mine: [], tunnel_renewed_elsewhere: true }).tunnelRenewedElsewhere).toBe(true);
+    expect(devicesFromWire({ mine: [], tunnel_renewed_elsewhere: false }).tunnelRenewedElsewhere).toBeUndefined();
+    expect(devicesFromWire({ mine: [] }).tunnelRenewedElsewhere).toBeUndefined();
     expect(rebindFromWire({ binding_state: 'pairing_recovery_required' })).toEqual({ state: 'recovering' });
     expect(rebindFromWire({ binding_state: 'binding_rejected', connector_still_running: true })).toMatchObject({ state: 'ready', rejected: true, tunnelRunning: true });
     expect(rebindFromWire({ binding_state: 'bound', unavailable_reason: 'operation_in_progress' })).toEqual({ state: 'busy' });

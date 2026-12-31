@@ -520,6 +520,43 @@ const designFrames = frames([
     { reach: { ...on, host: 'sam-app.avibe.bot' }, devices: all('host'), activity, unrecognizedChange: { hostname: 'sam-app.avibe.bot' }, rebindOffered: false }),
   frame('outside-change-rebind', '地址在别处被改了 · 实例有重新绑定：原来那句，加「去重新绑定」', at(1100),
     { reach: { ...on, host: 'sam-app.avibe.bot' }, devices: all('host'), activity, unrecognizedChange: { hostname: 'sam-app.avibe.bot' }, rebindOffered: true }),
+  ...(['zh', 'en'] as const).flatMap((lang) => {
+    const suffix = lang === 'zh' ? '' : '-en';
+    const extra = {
+      themes: ['light', 'dark'] as ('light' | 'dark')[],
+      fixtures: fixtures(lang === 'en' ? { copy: copyFor(en) } : {}),
+    };
+    return [
+      frame(
+        `renewed-elsewhere${suffix}`,
+        `另一份拷贝接走了远程访问 · 在运行 Avibe 的电脑上：提示加「重新绑定」 · ${lang}`,
+        at(1120),
+        { reach: on, devices: all('host'), activity, tunnelRenewedElsewhere: true, rebindOffered: true },
+        extra,
+      ),
+      frame(
+        `renewed-elsewhere-phone${suffix}`,
+        `另一份拷贝接走了远程访问 · 在手机或另一台电脑上：无按钮，说明要回到那台电脑做 · 375 宽 · ${lang}`,
+        { width: 375, height: 1460 },
+        { ...remote, devices: all('iphone'), activity, tunnelRenewedElsewhere: true, remote: true, rebindOffered: false },
+        extra,
+      ),
+      frame(
+        `renewed-elsewhere-organization${suffix}`,
+        `另一份拷贝接走了远程访问 · 组织的 Avibe：由所有者在运行它的电脑上运行 vibe remote login 重新绑定，无按钮 · ${lang}`,
+        at(1120),
+        { reach: on, devices: all('host'), activity, tunnelRenewedElsewhere: true, organization: true, rebindOffered: true },
+        extra,
+      ),
+      frame(
+        `renewed-elsewhere-organization-phone${suffix}`,
+        `另一份拷贝接走了远程访问 · 组织的 Avibe · 375 宽 · ${lang}`,
+        { width: 375, height: 1460 },
+        { ...remote, devices: all('iphone'), activity, tunnelRenewedElsewhere: true, remote: true, organization: true, rebindOffered: false },
+        extra,
+      ),
+    ];
+  }),
 
   // 7b. Service-first device storage states (all four states: ready, waiting, unusable with Clear, reset_pending + Clear confirm):
   // zh phone width first, then full en/zh + desktop/phone + light/dark set.
