@@ -8,13 +8,14 @@ from sqlalchemy import update
 
 from core.im_input import admit_room_input
 from core.session_turns import DeliveryRequest
+from core.show_session_events import SHOW_TRIGGER_KIND
 from storage import message_deliveries as store
 from storage.models import message_deliveries
 from tests.backend_failure_retry_helpers import reserve_failure_retry, seed_failed_notice
 from tests.test_quota_continuation import SID, _claim, _evidence, _observe
 from tests.test_quota_retry_completion import _accept
 from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, _seed_session, managers  # noqa: F401
-from tests.test_turn_input_handoff import _merge
+from tests.test_turn_input_handoff import _end, _merge, _start_next
 
 
 def _deliver(gate, text="words", **request):
@@ -43,6 +44,19 @@ def test_only_a_new_message_of_a_person_opens_a_question(managers):
         with pytest.MonkeyPatch.context() as patched:
             patched.setattr(store, "initial_deliveries_for_turn", lambda *_args: batch)
             assert store.person_began_turn(conn, letter)
+
+
+def test_a_message_that_a_turns_end_sent_again_is_no_new_one(managers):
+    gate, _, engine, _, _ = managers
+    # What he does on a page of ours arrives as a Harness input with the page's name.
+    turn = _deliver(gate, **HARNESS, author_name=next(iter(SHOW_TRIGGER_KIND.values())))
+    assert gate.person_began_turn(turn)
+    with engine.begin() as conn:
+        _accept(conn, turn)
+        _end(conn, turn, kind="network", notice=False)
+        carried = _start_next(conn)
+        row, = store.initial_deliveries_for_turn(conn, carried)
+        assert store.sent_by_person(conn, row) and not store.person_began_turn(conn, carried)
 
 
 def test_an_emoji_opens_no_question(managers):

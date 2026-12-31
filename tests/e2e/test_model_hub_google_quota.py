@@ -29,6 +29,7 @@ pytestmark = pytest.mark.e2e_model_hub
 MODEL = "gemini-3-flash"
 # Longer than the shortest rest of a used-up Source (300 s), so Google's own time decides.
 RESET_SECONDS = 320
+CUT_FACT = "Your earlier Turn was cut at "
 
 
 def _used_up(delay: str) -> dict:
@@ -46,7 +47,7 @@ def _used_up(delay: str) -> dict:
 @contextmanager
 def _google(answer):
     """Google on loopback. ``answer()`` gives the status, type and body of one generation."""
-    asked: list[tuple[float, str, bool]] = []  # When, with which key, and whether only for the chat's title.
+    asked: list[tuple[float, str, str]] = []  # When, with which key, and the whole request.
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status, kind, body):
@@ -70,9 +71,7 @@ def _google(answer):
             if "fetchAvailableModels" in self.path:
                 self._send(200, "application/json", json.dumps({"models": {MODEL: {}}}).encode())
                 return
-            asked.append((
-                time.time(), self.headers.get("x-goog-api-key") or self.path, b"You are a title generator" in body,
-            ))
+            asked.append((time.time(), self.headers.get("x-goog-api-key") or self.path, body.decode()))
             self._send(*answer())
 
         def log_message(self, *args):
@@ -210,10 +209,10 @@ def test_a_chat_with_every_google_source_used_up_goes_on_by_itself(tmp_path, mod
         _await(lambda: chat.rows("result"), what="the chat to go on by itself", seconds=RESET_SECONDS + 120)
         # Each key was refused once. Only a title request already on its way may still follow at once.
         first = {}
-        for at, key, _title in asked:
+        for at, key, _body in asked:
             first.setdefault(key, at)
         assert len(first) == 2, asked
-        assert all(at < first[key] + 2 or at >= reset_at[0] - 1 for at, key, _title in asked), asked
+        assert all(at < first[key] + 2 or at >= reset_at[0] - 1 for at, key, _body in asked), asked
         assert [row["text"] for row in chat.rows("result")] == ["Answer: 上海"], app.diagnostics()
         assert len(chat.rows("notify")) == 1, app.diagnostics()
 
@@ -231,7 +230,7 @@ def test_a_person_who_writes_in_the_waiting_chat_asks_google_once(tmp_path, mode
         chat = _GoogleChat(app, root, sources=1)
 
         def questions():
-            return [at for at, _key, title in asked if not title]
+            return [body for _at, _key, body in asked if "You are a title generator" not in body]
 
         chat.say("the long work")
         _await(lambda: chat.waits_until(reset_at[0]), what="the chat to wait for its quota", seconds=60)
@@ -253,4 +252,6 @@ def test_a_person_who_writes_in_the_waiting_chat_asks_google_once(tmp_path, mode
         _await(lambda: len(chat.rows("result")) == 2, what="his answer and the cut work", seconds=120)
         time.sleep(5)
         assert len(chat.rows("result")) == 2 and len(questions()) == 2, app.diagnostics()
+        his, cut_work = questions()
+        assert "and now" in his and CUT_FACT not in his and CUT_FACT in cut_work, app.diagnostics()
         assert chat.session()["agent_status"] == "idle" and len(chat.rows("notify")) == 2, app.diagnostics()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -51,18 +53,20 @@ class Hub:
         self.gateway = ModelHubTurnGateway(self.service)
         self.gateway.person_began_turn = lambda turn_id: turn_id.startswith("person")
         self.router = ModelHubRuntimeRouter(service=self.service, turn_gateway=self.gateway)
+        self.bodies: list[dict] = []
         self.script, self.asked, self.arrived, self.release = [], [], asyncio.Event(), asyncio.Event()
         self.release.set()
         self.model = sources[0].models[0].id
 
     async def respond(self, request):
-        prefix = (await request.json())["model"].split("/")[0]
+        self.bodies.append(await request.json())
+        prefix = self.bodies[-1]["model"].split("/")[0]
         records = self.service.adapter.state_store.list_sources()
         self.asked.append(next(record.source_id for record in records if record.prefix == prefix))
-        status, body = self.script.pop(0) if self.script else (200, SERVED)
+        status, body, *headers = self.script.pop(0) if self.script else (200, SERVED)
         self.arrived.set()
         await self.release.wait()
-        return web.json_response(body, status=status)
+        return web.json_response(body, status=status, headers=dict(*headers))
 
     async def say(self, turn_id, *, tick=1.0):
         """One model request of a Turn; returns the HTTP status and what the Turn would end on."""
@@ -271,6 +275,145 @@ async def test_stop_gives_the_slot_back(hub):
     assert all(state.owner is None for state in hub.service.recovery._sources.values())
 
 
+async def test_a_failure_behind_the_answer_gives_the_slot_back(hub, monkeypatch):
+    """The provider answered 401, and Avibe could not read whether that sign-in renews itself."""
+    await hub.use_up()
+
+    async def broken(_credential_ref):
+        raise RuntimeError("fixture credential store")
+
+    hub.script.append((401, {"type": "error", "error": {"type": "authentication_error", "message": "private"}}))
+    with monkeypatch.context() as patched:
+        patched.setattr(hub.service.adapter, "credential_supports_refresh", broken)
+        assert (await hub.say("person-1"))[0] != 200
+    assert all(state.owner is None for state in hub.service.recovery._sources.values())
+    assert (await hub.say("person-2"))[0] == 200
+
+
+async def test_leave_to_ask_is_checked_again_at_the_door(hub):
+    """Another chat was refused while this one still looked up who wrote: that is its answer, too."""
+    await hub.use_up()
+    known = threading.Event()
+
+    def looked_up(turn_id):
+        return known.wait(5) if turn_id == "person-1" else True
+
+    hub.gateway.person_began_turn = looked_up
+    hub.moment += 1
+    slow = asyncio.create_task(hub.say("person-1", tick=0))
+    await asyncio.sleep(0.2)
+    reset = hub.clock.now() + timedelta(seconds=3600)
+    hub.script.append(_refusal(seconds=3600))
+    assert (await hub.say("person-2", tick=0))[1].reset_at == reset
+    known.set()
+    status, cut = await slow
+    assert status != 200 and cut.reset_at == reset and len(hub.asked) == 1
+
+
+async def test_a_question_goes_out_at_the_standard_tier(hub, monkeypatch):
+    """A fast tier that refuses would cost a second call, and its refusal could hide the new time."""
+    class Fast:
+        def body_for(self, *_args):
+            return {"speed": "fast"}
+
+    async def fast(_request):
+        return Fast()
+
+    await hub.use_up()
+    monkeypatch.setattr(hub.service, "_fast_mode_catalog_for", fast)
+    hub.script.append(_refusal(seconds=3600))
+    await hub.say("person-1")
+    assert len(hub.asked) == 1 and "speed" not in hub.bodies[-1]
+
+
+async def test_a_turn_asks_once_whatever_the_provider_says(hub):
+    """A refused request says nothing about the quota, and still the program's next one waits."""
+    reset = await hub.use_up()
+    hub.script.append((400, {"type": "error", "error": {"type": "invalid_request_error", "message": "private"}}))
+    assert (await hub.say("person-1"))[0] == 400
+    status, cut = await hub.say("person-1")
+    assert status != 200 and cut.reset_at == reset and len(hub.asked) == 1
+
+
+@pytest.mark.parametrize("hub", [[_source("src_claude001", "Claude", vendor="anthropic", protocol="anthropic")]], indirect=True)
+async def test_the_new_wait_is_the_time_the_cut_names(hub):
+    """A quota named by its code still takes its time from Claude's own window headers."""
+    await hub.use_up()
+    reset = (hub.clock.now() + timedelta(hours=4)).replace(microsecond=0)
+    prefix = "anthropic-ratelimit-unified-"
+    hub.script.append((*_refusal("quota_exhausted"), {
+        f"{prefix}status": "rejected", f"{prefix}5h-status": "rejected", f"{prefix}5h-reset": str(int(reset.timestamp())),
+    }))
+    assert (await hub.say("person-1"))[1].reset_at == reset
+    assert datetime.fromisoformat(hub.saved().retry_at) == reset
+
+
+async def test_a_replaced_deadline_does_not_come_back_from_the_disk(hub, monkeypatch):
+    await hub.use_up()
+
+    async def broken(*_args):
+        raise OSError("fixture disk")
+
+    hub.script.append(_refusal(seconds=3600))
+    with monkeypatch.context() as patched:
+        patched.setattr(hub.service, "_save_runtime_config", broken)
+        await hub.say("person-1")
+    hub.clock.advance(3600)
+    hub.script.append(_refusal(seconds=7200))
+    reset = hub.clock.now() + timedelta(seconds=7200)
+    assert (await hub.say("auto-second"))[1].reset_at == reset
+    assert hub.saved().retry_at == reset.isoformat()
+    hub.clock.advance(7200)
+    assert await hub.service.route_eligible_for_held_trial("vibey", "menu-alias")
+
+
+async def test_a_question_that_outlasts_the_rest_leaves_nobody_with_an_error(hub):
+    await hub.use_up(seconds=400)
+    hub.release.clear()
+    question = asyncio.create_task(hub.say("person-1"))
+    await asyncio.wait_for(hub.arrived.wait(), 5)
+    hub.clock.advance(400)
+    status, cut = await asyncio.wait_for(hub.say("auto-second"), 5)
+    assert status != 200 and cut is not None and cut.reset_at is None
+    hub.release.set()
+    assert (await question)[0] == 200
+
+
+async def test_a_lost_responses_stream_is_not_asked_again(tmp_path, monkeypatch):
+    """An ordinary request may send such a loss once more; a question has gone out once."""
+    service, clock, models = configured_service(tmp_path)
+    monkeypatch.setattr(retry, "turn_clock", lambda: -1.0)
+    asked = []
+
+    async def respond(request):
+        asked.append(request.path)
+        event = {"type": "error", "error": {"type": "server_error", "code": "upstream_stream_read_error", "message": "lost"}}
+        return web.Response(
+            text=f"event: error\ndata: {json.dumps(event)}\n\n", content_type="text/event-stream",
+        )
+
+    async with loopback_engine(tmp_path, service, respond):
+        reset = _rest(service, clock)
+        async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+            gateway.person_began_turn = lambda _turn_id: True
+            async with client.post(url, headers=headers, json={"model": "shared-model", "input": "x", "stream": True}) as response:
+                await response.read()
+            assert len(asked) == 1
+            assert service.recovery.quota_reset(service.store.load().sources[0], "shared-model") == reset
+            assert all(state.owner is None for state in service.recovery._sources.values())
+
+
+def _rest(service, clock):
+    source = service.store.load().sources[0]
+    reset = clock.now() + timedelta(seconds=DAYS)
+    service.recovery.failed(
+        source, "quota_exhausted", model_id="shared-model",
+        generation=service._reserve_settlement_generation(source.id, model_id="shared-model"),
+        quota_reset_advice=str(DAYS), response_received_at=clock.now(), provider_reset=reset,
+    )
+    return reset
+
+
 @pytest.mark.parametrize("backend", ["claude", "codex"])
 async def test_the_native_programs_ask_once_too(tmp_path, monkeypatch, backend):
     service, clock, models = configured_service(tmp_path)
@@ -282,13 +425,7 @@ async def test_the_native_programs_ask_once_too(tmp_path, monkeypatch, backend):
         return web.Response(body=WIRE["openai_responses"][3], content_type="application/json")
 
     async with loopback_engine(tmp_path, service, respond):
-        source = service.store.load().sources[0]
-        generation = service._reserve_settlement_generation(source.id, model_id="shared-model")
-        reset = clock.now() + timedelta(seconds=DAYS)
-        service.recovery.failed(
-            source, "quota_exhausted", model_id="shared-model", generation=generation,
-            quota_reset_advice=str(DAYS), response_received_at=clock.now(), provider_reset=reset,
-        )
+        _rest(service, clock)
         for person in (False, True):
             async with gateway_client(service, backend, models[backend]) as (gateway, client, url, headers):
                 gateway.person_began_turn = lambda _turn_id, person=person: person

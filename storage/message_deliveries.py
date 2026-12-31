@@ -721,10 +721,10 @@ def sent_by_person(conn: Connection, row: dict[str, Any], *, payload: Mapping[st
 
 
 def person_began_turn(conn: Connection, turn_id: str) -> bool:
-    """Whether a person's own new message is among those that opened this Turn: no retry, trial or emoji."""
+    """Whether a person's own new message is among those that opened this Turn: no retry, carry, trial or emoji."""
     for row in initial_deliveries_for_turn(conn, turn_id):
         payload = execution_delivery_payload(conn, row)
-        if (sent_by_person(conn, row, payload=payload) and failure_retry_binding(row) is None
+        if (sent_by_person(conn, row, payload=payload) and failure_retry_binding(row) is None and turn_carry(row) is None
                 and not is_outage_trial(row, turn_id) and not (payload.get("metadata") or {}).get("reaction")):
             return True
     return False
