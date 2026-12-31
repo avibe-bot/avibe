@@ -894,7 +894,11 @@ pub fn attach(
             passkeys,
             view.clone(),
         )
-        .with_browser(Arc::new(DefaultBrowser)),
+        .with_browser(Arc::new(DefaultBrowser))
+        .with_device({
+            let app = app.clone();
+            Arc::new(move |instance_id, origin| crate::device_description::device_cookie(&app, instance_id, origin))
+        }),
     );
     app.manage(Client {
         coordinator: coordinator.clone(),

@@ -655,7 +655,7 @@ scenarios:
     layer: scenario
     backend: personal-claims
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_terminal_login_binds_a_fresh_server_with_one_yes
-    reason: The command as typed, through the real parser, admission, link claim, guarded redemption and publication. A stranger who opened the link first is refused at the terminal; a second run on the bound computer changes nothing. Only avibe.bot, the connector and the service start are peers.
+    reason: The command as typed, through the real parser, admission, link claim, guarded redemption and publication. A stranger who opened the link first is refused at the terminal; a second run on the bound computer asks once, and Enter changes nothing. Only avibe.bot, the connector and the service start are peers.
     supporting_tests:
       - tests/test_remote_login_cli.py
   - id: AUTH-SETUP-963
@@ -708,6 +708,16 @@ scenarios:
     reason: The page's own requests, the browser's return and a sign-in from afar, through the real admission, claim, journal, publication and session check. Only avibe.bot is a peer; the choice itself is made there and tested there.
     supporting_tests:
       - tests/test_page_claim.py
+  - id: AUTH-SETUP-971
+    name: A bound computer signs in again at its terminal for new credentials of the same Avibe, or stays as it is
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_bound_computer_signs_in_again_for_the_same_avibe
+    reason: The command as typed, through the real parser, admission, claim, journal, publication and session check. Another Avibe is declined and the binding stands; the same one gets new credentials and ends the earlier sign-ins. Only avibe.bot, the connector and the start of the service are peers.
+    supporting_tests:
+      - tests/test_remote_login_bound.py
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered

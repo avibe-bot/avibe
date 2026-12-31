@@ -206,7 +206,7 @@ class _EventHandler:
     def _release_stream_turn(self, context):
         self.released.append(context)
 
-    def snapshot_generated_images(self, *_args):
+    async def snapshot_generated_images(self, *_args):
         return None
 
     def bind_generated_image_snapshot(self, *_args):

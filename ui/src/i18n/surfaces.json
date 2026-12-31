@@ -903,6 +903,8 @@
     "devices.rebind.rejectedTunnelRunning",
     "devices.rebind.resetting",
     "devices.rebind.needsTerminal",
+    "devices.rebind.organization",
+    "devices.rebind.organizationKeeps",
     "devices.rebind.unknown",
     "devices.rebind.unrecoverable",
     "devices.rebind.otherAccount",

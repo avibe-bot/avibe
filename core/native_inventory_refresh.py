@@ -14,6 +14,7 @@ import time
 from config.v2_compat import runtime_agent_cli_path
 from config.v2_config import V2Config, is_model_hub_enabled
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
+from core.folder_health import read_folder
 from core.handlers.direct_inventory_identity import SUBSCRIPTION, NativeScope, inventory_scope
 from core.handlers.direct_model_menu import concrete_name, publish_inventory, stated_efforts
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, default_cli_for_backend
@@ -93,18 +94,26 @@ async def ask_source_cli(controller, backend, source_id) -> dict[str, tuple[str,
     return {name: stated.get(name) for name in names}
 
 
-def _source(config, backend, directory):
+async def _source(config, backend, directory):
     mode = config.model_hub.agents.get(backend)
     if is_model_hub_enabled() and getattr(mode, "mode", None) == "hub":
         return None
-    cwd = str(Path(directory or config.runtime.default_cwd).expanduser().resolve())
-    scope = inventory_scope(backend, config, cwd=cwd)
-    binary = _binary(config, backend) if scope is not None else None
-    if binary is None:
+    root = Path(directory or config.runtime.default_cwd).expanduser()
+    cwd = await read_folder(root, lambda: str(root.resolve()))
+    scope = await asyncio.to_thread(inventory_scope, backend, config, cwd=cwd)
+    if scope is None:
         return None
-    path = Path(binary).resolve()
-    stat = path.stat()
-    return _Source(scope, str(path), (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size), cwd)
+
+    def identify_build():
+        binary = _binary(config, backend)
+        if binary is None:
+            return None
+        path = Path(binary).resolve()
+        stat = path.stat()
+        return _Source(scope, str(path), (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size), cwd)
+
+    # PATH and SDK searches can visit several roots, none of them necessarily the project.
+    return await read_folder(None, identify_build, opaque_key=(_binary, backend))
 
 
 @dataclass
@@ -155,7 +164,7 @@ class NativeInventoryRefresh:
     async def _refresh(self, config, backend, cwd):
         slot = (backend, cwd)
         try:
-            source = await asyncio.to_thread(_source, config, backend, cwd)
+            source = await _source(config, backend, cwd)
         except Exception:
             source = None
         if source is None:
@@ -195,13 +204,12 @@ class NativeInventoryRefresh:
                 if backend == "codex" and not rows:
                     raise ValueError("empty Codex inventory")
 
-                def commit_if_current():
-                    if _source(V2Config.load(persist_migrations=False), backend, cwd) != source:
-                        return False
-                    publish_inventory(backend, source.scope.identity, rows)
-                    return True
-
-                return await finish_native_operation(asyncio.to_thread(commit_if_current))
+                # A late folder read must never carry a write past lease release.
+                current = await asyncio.to_thread(V2Config.load, persist_migrations=False)
+                if await _source(current, backend, cwd) != source:
+                    return False
+                await finish_native_operation(asyncio.to_thread(publish_inventory, backend, source.scope.identity, rows))
+                return True
 
         try:
             if not service.is_backend_ready(backend):

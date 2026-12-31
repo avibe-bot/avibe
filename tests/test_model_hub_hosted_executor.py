@@ -976,7 +976,7 @@ async def test_a_disowned_row_leaves_even_when_the_rest_of_the_listing_must_wait
 
     service.adapter.discover_models = discover_models
     # Admitting gpt-6-new is the change a manual refresh must confirm.
-    monkeypatch.setattr(service, "_moves_supply", lambda _previous, updated: any(
+    monkeypatch.setattr(service, "_moves_supply", lambda _previous, updated, _unavailable: any(
         model.id == "gpt-6-new" for source in updated.sources for model in source.models
     ))
     service.start_background_discovery()

@@ -7,6 +7,8 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
@@ -16,6 +18,8 @@ from sqlalchemy.engine import Connection
 from config.json_time import json_dumps, utc_now_iso
 from config.v2_settings import make_thread_native_id
 from core.bots import RESERVED_BOT_HANDLES
+from core.folder_health import FolderPool, read_folder
+from core.inbound_attachment_lease import InboundAttachmentLease
 from storage.agent_session_rows import bot_session_id_for_handle
 from core.im_input import admit_bot_im_input
 from core.message_context import resolve_context_platform, resolve_context_thread_id
@@ -90,25 +94,64 @@ _MIME_NAME = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}"
 _BOT_MIME = re.compile(rf"{_MIME_NAME}/{_MIME_NAME}")
 
 
-def register_im_files(
-    conn: Connection, session_id: str, scope_id: str | None, files: list[FileAttachment], *, for_bot: bool = False
-) -> list[dict[str, Any]]:
-    refs = []
+_PROBES = FolderPool(4, thread_name_prefix="im-media")
+
+
+@dataclass(frozen=True)
+class _PreparedFile:
+    name: str
+    size: int | None
+    mime: str
+    metadata: tuple
+
+
+async def prepare_im_files(
+    files: list[FileAttachment], lease: InboundAttachmentLease | None, *, for_bot: bool = False,
+) -> list[_PreparedFile] | Exception:
+    """Probe before taking the writer. Only an eligible, nonduplicate input needs the result."""
+    records = {record.path: record for record in lease.records} if lease else {}
+    prepared = []
     for file in files:
         if not file.local_path:
             continue
         # Vibey lists files in a system block. Neither field can start a new line.
         if str(file.local_path).splitlines() != [str(file.local_path)]:
-            raise ValueError("Invalid IM attachment path")
+            return ValueError("Invalid IM attachment path")
         if for_bot:
             mime = (file.mimetype or "").partition(";")[0].strip(" \t")
             if not _BOT_MIME.fullmatch(mime):
                 mime = "application/octet-stream"
         else:
             mime = " ".join((file.mimetype or "").splitlines())
+        path = Path(file.local_path)
+        kind = "image" if mime.startswith("image/") else "file"
+        probe = partial(media_service.prepare_inbound_file, str(file.local_path), kind, mime, expected=records.get(path))
+        try:
+            info = await read_folder(path.parent, probe, pool=_PROBES)
+        except Exception as exc:
+            return exc
+        prepared.append(_PreparedFile(file.name, file.size, mime, info))
+    # A slower sibling can leave earlier paths stale. Recheck the published
+    # batch together, before passing only immutable facts to the transaction.
+    if records:
+        try:
+            await read_folder(next(iter(records)).parent, lease.verify_directory, pool=_PROBES)
+        except Exception as exc:
+            return exc
+    return prepared
+
+
+def register_im_files(
+    conn: Connection, session_id: str, scope_id: str | None, files: list[_PreparedFile] | Exception,
+) -> list[dict[str, Any]]:
+    if isinstance(files, Exception):
+        raise files
+    refs = []
+    for file in files:
+        mime = file.mime
         token = media_service.register(
             conn, scope_id=scope_id, session_id=session_id, kind="image" if mime.startswith("image/") else "file",
-            source="im_inbound", local_path=file.local_path, file_name=file.name, content_type=mime,
+            source="im_inbound", local_path=file.metadata[0], file_name=file.name, content_type=mime, prepared=file.metadata,
         )
         refs.append({"token": token, "name": file.name, "mimetype": mime, "size": file.size})
     return refs
@@ -196,7 +239,7 @@ async def deliver_bot_input(manager, row: dict, *, has_attachments: bool = False
 
 
 def reserve_bot_input(
-    context: MessageContext, handle: str, text: str, sender_name: str, files: list[FileAttachment],
+    context: MessageContext, handle: str, text: str, sender_name: str, files: list[_PreparedFile] | Exception,
     *, channel_name: str | None = None,
 ) -> dict[str, Any] | RemovedBotNotice | None:
     """Only a delivery dict takes ownership of the input and its media."""
@@ -213,7 +256,7 @@ def reserve_bot_input(
             if notice is None:
                 logger.info("Skipping unavailable Bot or changed IM binding for %s", session_id)
             return notice
-        refs = register_im_files(conn, session_id, None, files, for_bot=True)
+        refs = register_im_files(conn, session_id, None, files)
         row = admit_bot_im_input(conn, context, session_id=session_id, sender_name=sender_name,
                                  channel_name=channel_name, text=text, attachments=refs, delivery_id=delivery_id).delivery
         if row["id"] != delivery_id:
