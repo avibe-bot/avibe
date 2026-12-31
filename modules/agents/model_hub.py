@@ -57,8 +57,6 @@ from core.handlers.model_hub.resolver import (
     is_openrouter_source,
     parse_model_hub_timestamp,
     resolve_model_hub_turn,
-    source_after_cooldown_recovery,
-    source_eligible_for_backend,
 )
 from core.handlers.model_hub.source_filter import SourceFilterHooks
 from core.handlers.model_hub.source_filter_rewrite import RewriteRunner
@@ -1056,22 +1054,6 @@ class ModelHubRuntimeRouter:
             verified_oauth=backend == "codex" and source.state.status == "active",
         )
 
-    def _unavailable_native_source_ids(
-        self,
-        config: ModelHubConfig,
-        backend: BackendName,
-    ) -> frozenset[str]:
-        return frozenset(
-            source.id
-            for source in config.sources
-            if source.supply_channel == "native_cli"
-            and source_eligible_for_backend(source, backend)
-            and not self._native_source_ready(
-                backend,
-                source_after_cooldown_recovery(source, self.service.now()),
-            )
-        )
-
     async def _resolve_turn(
         self,
         config: ModelHubConfig,
@@ -1083,7 +1065,10 @@ class ModelHubRuntimeRouter:
         launch_needs_person: bool = True,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         now = self.service.now()
-        unavailable_source_ids = self._unavailable_native_source_ids(config, backend)
+        unavailable_source_ids = (
+            await self.service._read_unavailable_native_sources(config, backend, required=True)
+            if config.agents[backend].mode == "hub" else frozenset()
+        )
         live_recovery = self.service.recovery_annotations(config)
         resolution = await asyncio.to_thread(
             lambda: resolve_model_hub_turn(
@@ -1339,7 +1324,7 @@ class ModelHubRuntimeRouter:
             now=self.service.now(),
         )
 
-    def _no_candidate_error(
+    async def _no_candidate_error(
         self,
         *,
         backend: BackendName,
@@ -1349,16 +1334,17 @@ class ModelHubRuntimeRouter:
         listed_only: bool = False,
         reasoning_effort: str | None = None,
     ) -> ModelHubError:
-        view = None
+        view = self.service.store.load()
         if listed_only:
             # A backend that addresses only listed rows cannot take a manual
             # Route retained for an id its list does not hold.
-            view = self.service._clone_config(self.service.store.load())
+            view = self.service._clone_config(view)
             view.agents[backend].routes.pop(requested_model, None)
         projection_config, projection_resolution = self.service._inspect_terminal_chain(
             backend=backend,
             model_id=requested_model,
             config=view,
+            unavailable_source_ids=await self.service._read_unavailable_native_sources(view, backend),
             reasoning_effort=reasoning_effort,
         )
         turn_outcome = self.service._produce_no_candidate_terminal_outcome(
@@ -1638,7 +1624,7 @@ class ModelHubRuntimeRouter:
             self._emit_transition(launch, config)
             return launch
         if resolution.source is None:
-            raise self._no_candidate_error(
+            raise await self._no_candidate_error(
                 backend=backend,
                 requested_model=requested_model,
                 process_scope=process_scope,
@@ -1796,7 +1782,7 @@ class ModelHubRuntimeRouter:
             config = snapshot if snapshot is not None else self.service.store.load()
             if all(model.id != requested_model for model in config.agents["opencode"].models):
                 # The overlay holds launches only for listed rows.
-                raise self._no_candidate_error(
+                raise await self._no_candidate_error(
                     backend="opencode",
                     requested_model=requested_model,
                     process_scope="opencode:shared-server",
@@ -1811,7 +1797,7 @@ class ModelHubRuntimeRouter:
                 launch_needs_person=False,
             )
             if resolution.source is None:
-                raise self._no_candidate_error(
+                raise await self._no_candidate_error(
                     backend="opencode",
                     requested_model=requested_model,
                     process_scope="opencode:shared-server",
