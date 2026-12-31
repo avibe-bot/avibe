@@ -1310,12 +1310,16 @@ class Controller:
         return _in_order
 
     async def _stop_by_command(self, context, args=""):
-        """The adapter is gone from it by the time it can fail, so a failure is told him from here."""
+        """The adapter may be gone from it by the time it fails, so a failure is told him from here, and on every platform by
+        nobody else: a notice that raises may have arrived all the same, and an adapter that still waits would send another."""
         try:
             await self.command_handler.handle_im_stop(context, args)
         except Exception:
             logger.exception("The stop command failed")
-            await self.command_handler._say_stop_failed(context)
+            try:
+                await self.command_handler._say_stop_failed(context)
+            except Exception:
+                logger.warning("Failed to send stop error notice", exc_info=True)
 
     def _dispatch_im_message_to_controller_loop(
         self,

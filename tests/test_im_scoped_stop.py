@@ -385,9 +385,10 @@ async def test_a_stop_that_fails_in_the_controller_lets_the_next_message_go():
     await _until(lambda: seen == ["stop", "next"])
 
 
+@pytest.mark.parametrize("notice", [None, TimeoutError("it may have arrived")])
 @pytest.mark.parametrize("platform", ["telegram", "slack", "discord", "lark"])
-async def test_a_stop_command_that_fails_is_told_once_and_lets_the_next_message_go(platform, monkeypatch):
-    owner, seen, told = Controller.__new__(Controller), [], AsyncMock()
+async def test_a_stop_command_that_fails_is_told_once_and_lets_the_next_message_go(platform, notice, monkeypatch):
+    owner, seen, told = Controller.__new__(Controller), [], AsyncMock(side_effect=notice)
     owner._loop = None
 
     async def handle(ctx, text):
