@@ -12,7 +12,7 @@
 // connected card that changes under a selection, a footer that offers a batch the
 // dialog would refuse, an engine that installs twice, a dismissed capsule that
 // moves the button.
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as React from 'react';
 import { I18nextProvider } from 'react-i18next';
@@ -2662,11 +2662,11 @@ describe('ProvidersScreen — the engine', () => {
     const { handle } = renderScreen({ runtimeRead: readyRegion(stopped) });
     await settled();
 
-    expect(gatewayCard().dataset.state).toBe('failed');
-    expect(lastAction()).toMatchObject({
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    await waitFor(() => expect(lastAction()).toMatchObject({
       labelKey: 'onboarding.providers.actionAdd',
       disabled: false,
-    });
+    }));
 
     await act(async () => { handle.current?.activate(); });
     const dialog = await screen.findByRole('dialog');
@@ -2796,6 +2796,93 @@ describe('ProvidersScreen — the engine', () => {
       });
       expect(cardFor('openai').dataset.check).toBe('failed');
       expect(within(cardFor('openai')).getByText('Could not check the key · try again')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('opens an unchecked card on press with an edit cue, and keeps an offline in-place key replacement calm until a late check passes', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const initial = savedKey('src_offline_edit', 'anthropic');
+      const replacedUnchecked: Source = {
+        ...initial,
+        masked_credential: 'sk-ant-…9999',
+        credential_generation: 'vp_gen_replaced',
+        verification_pending: 'vp_gen_replaced',
+        models: [],
+      };
+      const replacedChecked: Source = {
+        ...replacedUnchecked,
+        verification_pending: null,
+        models: [modelOf('claude-sonnet-4-6')],
+      };
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      serve({ runtime: stopped, sources: [initial] });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockImplementationOnce(async () => {
+          vi.mocked(modelsApi.listSources).mockResolvedValue([replacedChecked]);
+          return { source: replacedChecked, removed_hops: [], interrupted: [] };
+        });
+      vi.spyOn(modelsApi, 'replaceCredential').mockImplementationOnce(async () => {
+        vi.mocked(modelsApi.listSources).mockResolvedValue([replacedUnchecked]);
+        return { source: replacedUnchecked, removed_hops: [], interrupted: [] };
+      });
+
+      renderScreen({ runtimeRead: readyRegion(stopped), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const card = cardFor('anthropic');
+      expect(card.dataset.check).toBe('unchecked');
+      expect((card as HTMLButtonElement).disabled).toBe(false);
+      expect(card.querySelector('.setup-provider-add-mark')).toBeTruthy();
+
+      // Pressing the unchecked card opens SourceKeyDialog to change or remove the key.
+      fireEvent.click(card);
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByText(/Saved\. It is checked once you are online\./)).toBeTruthy();
+      expect(within(dialog).getByRole('button', { name: 'Remove' })).toBeTruthy();
+
+      // Replacing a mistyped key in place while still offline keeps it calm as unchecked.
+      fireEvent.change(within(dialog).getByLabelText('New API Key'), { target: { value: 'sk-ant-fixed-9999' } });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Save and check' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(cardFor('anthropic').dataset.check).toBe('unchecked');
+      expect(within(cardFor('anthropic')).getByText('Saved. It is checked once you are online.')).toBeTruthy();
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+
+      // When online later, automatic check validates the replaced key and unlocks Continue by itself.
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('anthropic').dataset.check).toBe('connected');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
     } finally {
       vi.useRealTimers();
     }

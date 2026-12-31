@@ -1192,6 +1192,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             label={slots.find((slot) => slot.source?.id === editingSource.id)?.label ?? editingSource.display_name}
             check={checkFor(editingSource)}
             writable={editingSource.kind === 'api_key' ? apiKeyAdmitted : writeAdmitted}
+            offlineSuspected={offlineSuspected}
             onReplaced={async (replaced, check) => {
               // The replacement listed the provider's models before it committed, so
               // the card can say what that found without asking a second time.

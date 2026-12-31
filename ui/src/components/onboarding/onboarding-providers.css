@@ -778,6 +778,11 @@
     padding: calc(10 * var(--ob-u)) var(--obp-card-ph);
   }
   .setup-provider-summary { height: auto; min-height: var(--obp-summary-h); }
+  .setup-provider-summary[data-later] {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
 
   /* Tighter insets and the phone's full width. The height stays one value and
      stays independent of the method — clamped harder against a short viewport,
