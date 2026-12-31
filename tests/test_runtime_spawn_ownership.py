@@ -51,6 +51,38 @@ def test_owned_venv_python_uses_real_image_and_keeps_selected_generation(monkeyp
         runtime._owned_python_options(argv, env)
 
 
+@pytest.mark.parametrize('failure', ['unreadable', 'relative-home', 'duplicate-home', 'missing-python', 'directory'])
+def test_only_the_running_venv_can_keep_its_launcher_when_base_lookup_fails(tmp_path, monkeypatch, caplog, failure):
+    """An optional second-hop lookup cannot make a working installation stop launching children."""
+    python = tmp_path / 'venv' / 'Scripts' / 'python.exe'
+    python.parent.mkdir(parents=True)
+    python.touch()
+    config = python.parent.parent / 'pyvenv.cfg'
+    home = tmp_path / 'base'
+    home.mkdir()
+    if failure == 'unreadable':
+        config.write_bytes(b'home = \xff\n')
+    elif failure == 'relative-home':
+        config.write_text('home = relative\n', encoding='utf-8')
+    elif failure == 'duplicate-home':
+        (home / python.name).touch()
+        config.write_text(f'home = {home}\n' * 2, encoding='utf-8')
+    else:
+        config.write_text(f'home = {home}\n', encoding='utf-8')
+        if failure == 'directory':
+            (home / python.name).mkdir()
+    selected = SimpleNamespace(platform='win32', executable=str(python), _base_executable=str(python),
+                               prefix=str(config.parent), base_prefix=str(home))
+    monkeypatch.setattr(runtime, 'sys', selected)
+    argv, env = [str(python), '-IB', '-c', 'pass'], {'AVIBE_HOME': 'isolated'}
+    assert runtime._owned_python_options(argv, env) == {'env': {'AVIBE_HOME': 'isolated'}}
+    assert [r.levelname for r in caplog.records if r.name == runtime.__name__] == ['WARNING']
+
+    selected.executable = str(tmp_path / 'other' / 'python.exe')
+    with pytest.raises(OSError):
+        runtime._owned_python_options(argv, env)
+
+
 @pytest.mark.parametrize('case', [
     'redirector', 'not-parent', 'different-port', 'different-image', 'reused', 'unreadable', 'unknown-image',
 ])
