@@ -47,17 +47,6 @@ def _react(engine, sid, ref):
                          SimpleNamespace(caller_env={'AVIBE_SESSION_ID': sid}, stores=SimpleNamespace(session_engine=engine)))
 
 
-def test_on_windows_only_a_partner_speaks_until_it_is_switched_on(chat, monkeypatch):
-    """Nobody has seen yet what the PowerShell of each program makes of a Chinese answer that is piped to the command."""
-    engine, _, _, sid = chat[:4]
-    monkeypatch.setattr(turn_speech, '_ONLY_WHERE_ASKED', True)
-    with engine.begin() as conn:
-        conn.exec_driver_sql("DELETE FROM state_meta WHERE key=?", (turn_speech._EVERY_SESSION,))
-        assert not turn_speech.speaks(conn, sid) and turn_speech.speaks(conn, 'ses_main')
-        turn_speech.set_every_session(conn, True)
-        assert turn_speech.speaks(conn, sid)
-
-
 @pytest.mark.asyncio
 async def test_it_answers_where_it_was_asked_and_its_final_message_is_shown_to_nobody(chat):
     engine, owner, wakes, sid = chat

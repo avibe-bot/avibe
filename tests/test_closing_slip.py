@@ -290,17 +290,25 @@ def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  
         assert _seen(engine, session, said, **quiet) == ('' if nothing_else else seen)
 
 
-def test_a_session_that_answers_in_its_last_message_keeps_it_whole(engine, session):  # noqa: F811
-    """The slip is on for everybody, and yet not every Session is asked for one: a chat app, Windows, a program without our shell."""
-    from storage import turn_speech
+def _a_turn(engine, session_id, name, evidence):  # noqa: F811
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO message_deliveries (id, session_id, priority, state, dispatch_text, snapshot_json, snapshot_sha256, dispatch_sha256, delivery_history_json, version, submitted_at, updated_at) "
+            "VALUES (?, ?, 'p3', 'retired', 'x', '{}', '', '', '{\"version\":1,\"events\":[]}', 1, 'n', 'n')", (f'd_{name}', session_id))
+        conn.exec_driver_sql(
+            "INSERT INTO session_turns (id, session_id, initial_delivery_id, state, backend, runtime_key, start_attempt_id, start_receipt_outcome, dispatch_text, dispatch_sha256, start_receipt_json, "
+            "terminal_evidence_json, control_receipt_json, version, created_at, updated_at, started_at, terminal_at, terminal_outcome) "
+            "VALUES (?, ?, ?, 'terminal', 'vibey', 'k', ?, 'accepted', 'x', '', '{}', ?, '{}', 1, 'n', 'n', 'n', 'n', 'completed')",
+            (f'turn_{name}', session_id, f'd_{name}', f'a_{name}', json.dumps(evidence)))
 
-    with engine.begin() as conn:
-        speaks = turn_speech.speaks(conn, session)
-        turn_speech.set_every_session(conn, False)
-        assert speaks and turn_speech.slip_enabled(conn) and not turn_speech.speaks(conn, session)
+
+def test_a_session_that_was_never_asked_for_a_slip_keeps_its_answer_whole(engine, session):  # noqa: F811
+    """Everything is on, and its first request comes from a script, which reads the final message (Codex on #7280)."""
+    with engine.connect() as conn:
+        assert turn_speech.speaks(conn, session) and turn_speech.slip_enabled(conn)
+    _a_turn(engine, session, 'of a script', {'result_text': 'x'})
     assert _seen(engine, session, SLIP) == SLIP
-    with engine.begin() as conn:
-        turn_speech.set_every_session(conn, True)
+    _a_turn(engine, session, 'of a person', {'speaks_by_send': True, 'slip': True})
     assert _seen(engine, session, SLIP) == 'read the letter'
 
 
@@ -324,38 +332,23 @@ def test_an_answer_is_never_taken_for_a_slip(engine, session, said):  # noqa: F8
 
 
 @pytest.mark.usefixtures('the_old_way')
-@pytest.mark.parametrize('where', ['its text', 'its Turn'])
-@pytest.mark.parametrize('how', ['a fork', 'on now'])
-def test_whose_slips_are_a_habit(engine, speech_partner, how, where):  # noqa: F811
-    """A fork has the memory of its source up to where it left it. With the switch on, the first slip of a Session may come
-    where its words are read."""
+@pytest.mark.parametrize('where', ['its text', 'its Turn', 'asked in its Turn'])
+def test_the_slips_of_a_fork_are_a_habit_too(engine, speech_partner, where):  # noqa: F811
+    """It has the memory of its source up to where it left it."""
     from tests.test_vibey_agent import SESSION
 
     assert _seen(engine, SESSION, SLIP) == SLIP
-    if how == 'a fork':
-        with engine.begin() as conn:
-            conn.exec_driver_sql('UPDATE agent_sessions SET metadata_json = ? WHERE id = ?',
-                                 (json.dumps({'fork_source_session_id': SID, 'fork_source_context_seq': 5}), SESSION))
-        for seq, seen in ((6, SLIP), (5, 'read the letter')):
-            if where == 'its Turn':  # Since 3.2.15rc47 the mark stands there, and the Turn began before the fork and ended after it, or not.
-                with engine.begin() as conn:
-                    conn.exec_driver_sql(
-                        "INSERT INTO message_deliveries (id, session_id, priority, state, dispatch_text, snapshot_json, snapshot_sha256, dispatch_sha256, delivery_history_json, version, submitted_at, updated_at) "
-                        "VALUES (?, ?, 'p3', 'retired', 'x', '{}', '', '', '{\"version\":1,\"events\":[]}', 1, 'n', 'n')", (f'd_{seq}', SID))
-                    conn.exec_driver_sql(
-                        "INSERT INTO session_turns (id, session_id, initial_delivery_id, state, backend, runtime_key, start_attempt_id, start_receipt_outcome, dispatch_text, dispatch_sha256, start_receipt_json, "
-                        "terminal_evidence_json, control_receipt_json, version, created_at, updated_at, started_at, terminal_at, terminal_outcome) "
-                        "VALUES (?, ?, ?, 'terminal', 'vibey', 'k', ?, 'accepted', 'x', '', '{}', '{\"closing\": {}}', '{}', 1, 'n', 'n', 'n', 'n', 'completed')", (f'turn_{seq}', SID, f'd_{seq}', f'a_{seq}'))
-                for each in (seq - 4, seq):
-                    _wrote_slips(engine, SID, each, json.dumps({'turn_id': f'turn_{seq}'}))
-            else:
-                _wrote_slips(engine, SID, seq)
-            assert _seen(engine, SESSION, SLIP) == seen
-    else:
-        with engine.begin() as conn:
-            turn_speech.set_slip(conn, True)
-            turn_speech.set_every_session(conn, True)
-    assert _seen(engine, SESSION, SLIP) == 'read the letter'
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE agent_sessions SET metadata_json = ? WHERE id = ?',
+                             (json.dumps({'fork_source_session_id': SID, 'fork_source_context_seq': 5}), SESSION))
+    for seq, seen in ((6, SLIP), (5, 'read the letter')):
+        if where == 'its text':
+            _wrote_slips(engine, SID, seq)
+        else:  # Since 3.2.15rc47 the mark stands there, and the Turn began before the fork and ended after it, or not.
+            _a_turn(engine, SID, seq, {'closing': {}} if where == 'its Turn' else {'speaks_by_send': True, 'slip': True})
+            for each in (seq - 4, seq):
+                _wrote_slips(engine, SID, each, json.dumps({'turn_id': f'turn_{seq}'}))
+        assert _seen(engine, SESSION, SLIP) == seen
 
 
 @pytest.mark.usefixtures('the_old_way')
