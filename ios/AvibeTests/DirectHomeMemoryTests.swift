@@ -83,9 +83,8 @@ final class DirectHomeMemoryTests: XCTestCase {
         XCTAssertNil(keys.remembered(for: home, host: host))
         keys.confirmed(endpoint, for: home)
         let remembered = try XCTUnwrap(launch().remembered(for: home, host: host))
-        XCTAssertEqual(remembered.offer, offer())
-        XCTAssertTrue(remembered.offer.isLasting)
-        XCTAssertTrue(remembered.confirmedRecently)
+        XCTAssertEqual(remembered, offer())
+        XCTAssertTrue(remembered.isLasting)
         // The same answer again keeps the confirmation, and says so.
         XCTAssertFalse(keys.remember(offer(), for: home, host: host))
         XCTAssertNotNil(keys.remembered(for: home, host: host))
@@ -109,13 +108,8 @@ final class DirectHomeMemoryTests: XCTestCase {
     func testSevenDaysFromThePublicNamesLastYesAndAClockSetBackLengthensNothing() throws {
         let keys = remembering()
         let confirmed = clock
-        // A yes of the last quarter of an hour lets a path carry at once; an older one does not.
-        clock = confirmed.addingTimeInterval(DirectHomeKeys.recentYes - 1)
-        XCTAssertEqual(keys.remembered(for: home, host: host)?.confirmedRecently, true)
-        clock = confirmed.addingTimeInterval(DirectHomeKeys.recentYes)
-        XCTAssertEqual(keys.remembered(for: home, host: host)?.confirmedRecently, false)
         clock = confirmed.addingTimeInterval(6 * 24 * 3600)
-        XCTAssertEqual(keys.remembered(for: home, host: host)?.confirmedRecently, false)
+        XCTAssertNotNil(keys.remembered(for: home, host: host))
         // Day eight: not dialled. The record is kept; only a new yes makes it count again.
         clock = confirmed.addingTimeInterval(DirectHomeKeys.memoryLifetime)
         XCTAssertNil(keys.remembered(for: home, host: host))
@@ -124,12 +118,12 @@ final class DirectHomeMemoryTests: XCTestCase {
         // The clock is set back to before the yes: that must not make it young again.
         clock = confirmed.addingTimeInterval(-60)
         XCTAssertNil(keys.remembered(for: home, host: host))
-        // An answer that names it again moves neither clock; the public name's yes moves both.
+        // An answer that names it again does not move the seven days; the public name's yes does.
         clock = confirmed.addingTimeInterval(8 * 24 * 3600)
         XCTAssertFalse(keys.remember(offer(), for: home, host: host))
         XCTAssertNil(keys.remembered(for: home, host: host))
         keys.confirmed(endpoint, for: home)
-        XCTAssertEqual(keys.remembered(for: home, host: host)?.confirmedRecently, true)
+        XCTAssertNotNil(keys.remembered(for: home, host: host))
         // The yes is kept with the record and ends with it.
         keys.forget(home)
         XCTAssertTrue(keys.remember(offer(), for: home, host: host))
@@ -217,61 +211,31 @@ final class DirectHomeMemoryTests: XCTestCase {
         XCTAssertNil(launch().remembered(for: home, host: host))
     }
 
-    func testTheMarkOfWhatAPathCarriedOutlivesTheRecordAndEndsWithTheYesTheCleaningOrTheKey() throws {
-        // Gate deputy on 34b51d96: whoever answers on a path from memory can end it before the
-        // public name's word comes. What says that it carried must not end with the path.
-        let other = DirectEndpointID(bytes: Data(repeating: 0xBB, count: 32))!
+    func testTheEdgesWordCountsOnlyForAnInstanceTheAccountsListOfThisLaunchNames() throws {
+        // Gate deputy, 2027-01-01: an instance that was taken out of the account may still
+        // answer a dial, and the edge has no line to it either. So the edge's word counts only
+        // once avibe.bot has listed the instance for this account since the App began.
         let keys = remembering()
-        XCTAssertEqual(keys.carried(for: home), .nothing)
-        XCTAssertTrue(keys.markCarried(endpoint, for: home))
-        XCTAssertTrue(keys.markCarried(endpoint, for: home))
-        // Reader on 58f413f8: the mark of one endpoint is not written over by another's. What
-        // the first carried is still unsettled, and the second path has to wait.
-        XCTAssertFalse(keys.markCarried(other, for: home))
-        XCTAssertEqual(keys.carried(for: home), .endpoint(endpoint))
-        // It is there after a new launch, and after the record is forgotten: by the public name's
-        // no, by an answer without a direct path, by a sign-in that is asked for.
-        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
-        launch().reject(endpoint, for: home)
+        XCTAssertFalse(keys.isListed(home))
+        keys.accountEvent(.authenticated(accountID: "acct_1", instanceIDs: ["inst_1", "inst_2"]))
+        XCTAssertTrue(keys.isListed(home))
+        XCTAssertNotNil(keys.remembered(for: home, host: host))
+        XCTAssertFalse(keys.isListed(DirectHomeBinding(accountID: "acct_2", instanceID: "inst_1")))
+        // Never stored: another launch has heard no list yet.
+        XCTAssertFalse(launch().isListed(home))
+        // A list without the instance: not listed, and what was remembered of it is gone
+        // before anything can be dialled.
+        keys.accountEvent(.authenticated(accountID: "acct_1", instanceIDs: ["inst_2"]))
+        XCTAssertFalse(keys.isListed(home))
+        XCTAssertNil(keys.remembered(for: home, host: host))
         XCTAssertNil(launch().remembered(for: home, host: host))
-        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
-        launch().forget(home)
-        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
-        // Remembering an endpoint again does not take it away; nor does a yes for another one.
-        XCTAssertTrue(launch().remember(offer(endpoint: other), for: home, host: host))
-        launch().confirmed(other, for: home)
-        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
-        // Nor does a cleaning that was begun for another endpoint.
-        launch().unmarkCarried(other, for: home)
-        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
-        // The public name's yes for it does, with or without a record of it.
-        launch().confirmed(endpoint, for: home)
-        XCTAssertEqual(launch().carried(for: home), .nothing)
-        XCTAssertNotNil(launch().remembered(for: home, host: host))
-        // So does the cleaning of the page.
-        XCTAssertTrue(launch().markCarried(other, for: home))
-        launch().unmarkCarried(other, for: home)
-        XCTAssertEqual(launch().carried(for: home), .nothing)
-        // Where it cannot be written, it does not stand: the path has to wait for the yes. And
-        // a Keychain that cannot be read does not say that there is no mark.
-        XCTAssertTrue(launch().markCarried(endpoint, for: home))
-        keychain.status = errSecInteractionNotAllowed
-        XCTAssertFalse(launch().markCarried(endpoint, for: home))
-        XCTAssertEqual(launch().carried(for: home), .unreadable)
-        keychain.status = nil
-        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
-        launch().unmarkCarried(endpoint, for: home)
-        keychain.failsWrites = true
-        XCTAssertFalse(launch().markCarried(endpoint, for: home))
-        keychain.failsWrites = false
-        XCTAssertEqual(launch().carried(for: home), .nothing)
-        // It ends with the key: signing out, and a list that no longer names the instance.
-        for event in [HealthAccountEvent.signedOut(explicit: true), .authenticated(accountID: "acct_1", instanceIDs: ["inst_9"])] {
-            let again = remembering()
-            XCTAssertTrue(again.markCarried(endpoint, for: home))
-            again.accountEvent(event)
-            XCTAssertEqual(launch().carried(for: home), .nothing)
-        }
+        // Signing out ends it too; a lapsed session says nothing.
+        let again = remembering()
+        again.accountEvent(.authenticated(accountID: "acct_1", instanceIDs: ["inst_1"]))
+        again.accountEvent(.signedOut(explicit: false))
+        XCTAssertTrue(again.isListed(home))
+        again.accountEvent(.signedOut(explicit: true))
+        XCTAssertFalse(again.isListed(home))
     }
 
     func testAnAddressOrARelayThisBuildWouldNotTakeFromAnAnswerIsNotTakenFromMemory() throws {
@@ -288,7 +252,7 @@ final class DirectHomeMemoryTests: XCTestCase {
 
     // MARK: The public name's word
 
-    func testOnlyTheInstancesOwnTwoAnswersAreAYesOrANo() {
+    func testOnlyTheInstancesTwoAnswersAndTheEdgesOneMeanAnything() {
         let json = "application/json"
         let read = { (status: Int, server: String?, mime: String?, body: String) in
             DirectHomeConfirmer.read(status: status, server: server, mimeType: mime, body: Data(body.utf8))
@@ -296,29 +260,34 @@ final class DirectHomeMemoryTests: XCTestCase {
         XCTAssertEqual(read(200, "cloudflare", json, #"{"current":true}"#), .current)
         XCTAssertEqual(read(200, "cloudflare", json, #"{"current": false}"#), .another)
         XCTAssertEqual(read(200, nil, "application/json; charset=utf-8", #"{"current":false}"#), .another)
-        // The edge itself says that it cannot reach the instance: certain at once.
-        for status in [530, 502, 504, 521, 522, 523] {
-            XCTAssertEqual(read(status, "cloudflare", "text/html", "<html>error code: 1033</html>"), .unreachable, "\(status)")
-            XCTAssertEqual(read(status, "cloudflare", "text/plain", "error code: 1033"), .unreachable, "\(status)")
-        }
-        // Something alive at the public name that said neither yes nor no.
+        // The edge's one answer, as measured against a stopped tunnel on 2027-01-01: 530,
+        // Server cloudflare, text/plain, the body "error code: 1033".
+        XCTAssertEqual(read(530, "cloudflare", "text/plain; charset=UTF-8", "error code: 1033"), .edgeDown)
+        XCTAssertEqual(read(530, "Cloudflare", "text/plain", "error code: 1033\n"), .edgeDown)
+        // Everything else under the name's certificate is alive and has said neither.
         let alive: [(Int, String?, String?, String)] = [
+            // Not the edge's "no line": another status, another server, another code, another body.
+            (502, "cloudflare", "text/plain", "error code: 1033"),
+            (504, "cloudflare", "text/html", "<html>error code: 504</html>"),
+            (522, "cloudflare", "text/plain", "error code: 522"),
+            (524, "cloudflare", "text/plain", "error code: 524"),
+            (530, "nginx", "text/plain", "error code: 1033"),
+            (530, nil, "text/plain", "error code: 1033"),
+            (530, "cloudflare", "text/plain", "error code: 1016"),
+            (530, "cloudflare", "text/html", "<html>error code: 1033</html>"),
+            (530, "cloudflare", "text/plain", "error code: 1033 and more"),
+            (530, "cloudflare", json, #"{"error code":1033}"#),
+            (200, "cloudflare", "text/plain", "error code: 1033"),
             // The instance's own answers, through the same edge.
             (503, "cloudflare", json, #"{"ok":false,"error":"direct_not_published"}"#),
             (404, "cloudflare", json, #"{"ok":false,"error":"not_found"}"#),
-            // The instance's limit, which others can fill from anywhere: never silence.
+            // The instance's limit, which others can fill from anywhere.
             (429, "cloudflare", "text/plain", "Too Many Requests"),
             (429, "cloudflare", json, #"{"ok":false,"error":"rate_limited"}"#),
-            // An ordinary answer of the edge that is not its "cannot reach".
             (403, "cloudflare", "text/html", "<html>Forbidden</html>"),
             (400, "cloudflare", json, #"{"ok":false,"error":"invalid_request"}"#),
             (500, "cloudflare", "text/html", "<html>Internal Server Error</html>"),
-            (502, "cloudflare", json, #"{"ok":false}"#),
-            // Not the edge: the same status from anything else is no news of the public origin.
-            (530, "nginx", "text/html", "<html>error</html>"),
-            (502, nil, "text/html", "<html>Bad Gateway</html>"),
-            // A portal's page, and answers that only look like ours.
-            (200, "cloudflare", "text/html", "<html>Sign in to the hotel network</html>"),
+            // Answers that only look like ours.
             (200, "cloudflare", "text/html", #"{"current":false}"#),
             (200, "cloudflare", nil, #"{"current":false}"#),
             (200, "cloudflare", "application/jsonp", #"{"current":false}"#),
@@ -332,37 +301,10 @@ final class DirectHomeMemoryTests: XCTestCase {
             (200, "cloudflare", json, String(repeating: " ", count: 300) + #"{"current":false}"#),
         ]
         for (status, server, mime, body) in alive {
-            let word = read(status, server, mime, body)
-            XCTAssertEqual(word, .alive, "\(status) \(server ?? "nil") \(mime ?? "nil") \(body.prefix(30))")
-            XCTAssertTrue(word.isNoWord)
-        }
-    }
-
-    func testARequestWithoutAnAnswerIsUnreachableOnlyWhereThatIsCertain() {
-        let read = { (code: URLError.Code) in DirectHomeConfirmer.read(failure: URLError(code)) }
-        for code in [URLError.Code.cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet,
-                     .networkConnectionLost] {
-            XCTAssertEqual(read(code), .unreachable, "\(code.rawValue)")
-        }
-        // No answer whatever in the three seconds: the only silence.
-        XCTAssertEqual(read(.timedOut), .silence)
-        // Reader on ec5619f4: whatever else ends a request ends it at once and says nothing of
-        // the public origin. It must not let a held path carry.
-        for code in [URLError.Code.cancelled, .badURL, .unsupportedURL, .cannotDecodeContentData, .cannotDecodeRawData,
-                     .zeroByteResource, .dataLengthExceedsMaximum, .clientCertificateRequired,
-                     .clientCertificateRejected, .appTransportSecurityRequiresSecureConnection, .unknown] {
-            XCTAssertEqual(read(code), .alive, "\(code.rawValue)")
-        }
-        XCTAssertEqual(DirectHomeConfirmer.read(failure: CancellationError()), .alive)
-        // What answers does not hold the public name's certificate (a portal, a router that
-        // answers every name itself when its line is down): the public origin is not reached.
-        for code in [URLError.Code.serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
-                     .serverCertificateHasBadDate, .serverCertificateNotYetValid, .secureConnectionFailed] {
-            XCTAssertEqual(read(code), .unreachable, "\(code.rawValue)")
-        }
-        // Under the name's certificate, and not an answer of ours.
-        for code in [URLError.Code.httpTooManyRedirects, .badServerResponse, .cannotParseResponse] {
-            XCTAssertEqual(read(code), .alive, "\(code.rawValue)")
+            XCTAssertEqual(
+                read(status, server, mime, body), .alive,
+                "\(status) \(server ?? "nil") \(mime ?? "nil") \(body.prefix(30))"
+            )
         }
     }
 

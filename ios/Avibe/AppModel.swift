@@ -4648,30 +4648,20 @@ final class AppModel: ObservableObject {
         return runtimeController.livePrimaryWebView
     }
 
-    /// What a path from memory brought into the page of `selection` did not
-    /// come from the instance, or cannot be told to have
-    /// (`DirectIrohMemory.notHome`). The path is closed already. Everything
-    /// in the page's store that can hold code goes (the HTTP caches, fetch
-    /// caches, service workers), and the App's own stored copy of the page;
-    /// then the page, if it is the one shown, is loaded again where it is,
-    /// which can only go by the public name. What he wrote stays: local
-    /// storage and databases are not touched.
-    ///
-    /// Returns whether the removal has begun; `cleaned` is called when it
-    /// is done. While the store of `selection` is not the one in use
-    /// nothing is removed and `false` is returned: the caller keeps what it
-    /// knows and comes again.
-    @discardableResult
-    func reloadPageAfterFormerEndpoint(
-        for selection: DirectIrohSelection,
-        cleaned: @escaping @MainActor () -> Void = {}
-    ) -> Bool {
+    /// The public name said no for an endpoint a path of `selection` had
+    /// carried to (`DirectIrohMemory.notHome`). The path is closed already.
+    /// Everything in the page's store that can hold code goes (the HTTP
+    /// caches, fetch caches, service workers), and the App's own stored copy
+    /// of the page; then the page, if it is the one shown, is loaded again
+    /// where it is, which can only go by the public name. What he wrote
+    /// stays: local storage and databases are not touched.
+    func reloadPageAfterFormerEndpoint(for selection: DirectIrohSelection) {
         guard
             let target = directPathController?.selectedTarget,
             DirectIrohSelection(target) == selection,
             target.storeIdentifier == websiteDataStore.identifier
         else {
-            return false
+            return
         }
         // The App's own copy of the page, which a cold start would show
         // before any load. A capture that is under way is fenced first, so
@@ -4694,13 +4684,11 @@ final class AppModel: ObservableObject {
             }
             await removal.value
             early.cancel()
-            cleaned()
             // Always after the removal, also when the page was loaded
             // meanwhile: that load may have been served by what was still
             // there.
             self?.reloadShownPage(of: selection)
         }
-        return true
     }
 
     private func reloadShownPage(of selection: DirectIrohSelection) {

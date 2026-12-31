@@ -3007,26 +3007,15 @@ final class DirectIrohTransportTests: XCTestCase {
         static let otherEndpoint = DirectEndpointID(bytes: Data(repeating: 0xBC, count: 32))!
 
         var offer: DirectRendezvousOffer?
-        /// The public name said yes for `offer` within the last quarter of an hour.
-        var recently = false
         var unconfirmed = false
-        /// The endpoint a path from memory has carried to since the public name's last yes
-        /// for it. Kept with the keys: it is here after the path, the stay and the process.
-        var mark: DirectEndpointID?
-        /// Whether the mark can be written (the Keychain is open).
-        var canMark = true
-        /// Whether the Keychain can be read at all.
-        var readable = true
-        /// Whether the page's store is the one in use, so that it can be cleaned.
-        var canClean = true
+        /// avibe.bot has listed the instance for this account since the App began.
+        var listed = true
         private(set) var events: [String] = []
         private(set) var asked: [DirectIrohPending<DirectHomeConfirmation>] = []
 
         var seam: DirectIrohMemory {
             DirectIrohMemory(
-                remembered: { [unowned self] _ in
-                    self.offer.map { DirectIrohRemembered(offer: $0, confirmedRecently: self.recently) }
-                },
+                remembered: { [unowned self] _ in self.offer },
                 remember: { [unowned self] _, offer in
                     self.events.append("remember \(offer.generation)")
                     self.offer = offer
@@ -3042,47 +3031,14 @@ final class DirectIrohTransportTests: XCTestCase {
                         self.offer = nil
                     }
                 },
-                carried: { [unowned self] _ in
-                    guard self.readable else {
-                        return .unreadable
-                    }
-                    return self.mark.map { .endpoint($0) } ?? .nothing
-                },
-                carrying: { [unowned self] _, endpointID in
-                    guard self.canMark, self.mark == nil || self.mark == endpointID else {
-                        self.events.append("mark refused")
-                        return false
-                    }
-                    self.events.append("mark")
-                    self.mark = endpointID
-                    return true
-                },
-                unmark: { [unowned self] _, endpointID in
-                    self.events.append("unmark")
-                    if self.mark == endpointID {
-                        self.mark = nil
-                    }
-                },
+                listed: { [unowned self] _ in self.listed },
                 confirm: { [unowned self] host, endpointID in
                     await self.ask(host, endpointID)
                 },
-                confirmed: { [unowned self] _, endpointID in
-                    self.events.append("confirmed")
-                    if self.mark == endpointID {
-                        self.mark = nil
-                    }
-                },
+                confirmed: { [unowned self] _, _ in self.events.append("confirmed") },
                 dialledLocally: { [unowned self] in self.events.append("local") },
                 fault: { [unowned self] fault, source in self.events.append("fault \(fault.rawValue) \(source.rawValue)") },
-                notHome: { [unowned self] _, cleaned in
-                    guard self.canClean else {
-                        self.events.append("reload refused")
-                        return false
-                    }
-                    self.events.append("reload")
-                    cleaned()
-                    return true
-                }
+                notHome: { [unowned self] _ in self.events.append("reload") }
             )
         }
 
@@ -3094,7 +3050,7 @@ final class DirectIrohTransportTests: XCTestCase {
             events.append("ask \(host)")
             let pending = DirectIrohPending<DirectHomeConfirmation>()
             asked.append(pending)
-            return (try? await pending.wait()) ?? .silence
+            return (try? await pending.wait()) ?? .nothing
         }
     }
 
@@ -3113,9 +3069,13 @@ final class DirectIrohTransportTests: XCTestCase {
         )
     }
 
-    /// Selects with an endpoint remembered whose yes is older than a quarter
-    /// of an hour, lets the dial connect and pass its probe, and returns
-    /// once the path is held for the public name's word.
+    private var answerUnderAnotherGeneration: Data {
+        DirectIrohFixtures.ready(generation: "boot:2", client: Memory.kept.endpointID, lasting: true, signIn: Memory.tag)
+    }
+
+    /// Selects with an endpoint remembered, lets the dial connect and pass
+    /// its probe, and returns once the dial is over: the path is held for
+    /// the public name's word.
     private func holdPath(
         _ memory: Memory,
         _ harness: Harness,
@@ -3148,66 +3108,57 @@ final class DirectIrohTransportTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
     }
 
-    func testAnEndpointThePublicNameConfirmedInTheLastQuarterHourCarriesAtOnceBesideTheRequest() async throws {
+    /// A path from memory that carries on the instance's own yes of this stay.
+    private func carryOnTheYes(
+        _ memory: Memory,
+        _ harness: Harness,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> (endpoint: DirectIrohFakeEndpoint, connection: DirectIrohFakeConnection) {
+        let held = try await holdPath(memory, harness, file: file, line: line)
+        memory.asked[0].resolve(.current)
+        try await eventually("the path carries", file: file, line: line) {
+            harness.reports == [.usable(generation: "boot:1")]
+        }
+        return held
+    }
+
+    /// A path from memory that carries on the edge's word: the instance's own yes is still owed.
+    private func carryOnTheEdgesWord(
+        _ memory: Memory,
+        _ harness: Harness,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> (endpoint: DirectIrohFakeEndpoint, connection: DirectIrohFakeConnection) {
+        let held = try await holdPath(memory, harness, file: file, line: line)
+        memory.asked[0].resolve(.edgeDown)
+        try await eventually("the path carries", file: file, line: line) {
+            harness.reports == [.usable(generation: "boot:1")]
+        }
+        return held
+    }
+
+    func testARememberedEndpointIsDialledBesideTheRequestAndCarriesNothingBeforeThePublicNamesYes() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered
-        memory.recently = true
         let harness = memoryHarness(memory)
         let endpoint = harness.engine.prepare()
-        var eventsWhenUsable: [String] = []
-        harness.onReport = { report in
-            if case .usable = report {
-                eventsWhenUsable = memory.events
-            }
-        }
 
         harness.select()
-        // Dialled before any answer: the request is on its way and held.
+        // Dialled before any answer: the request is on its way and held, and the public name is asked.
         try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
         XCTAssertEqual(harness.rendezvous.requests.map(\.clientEndpointID), [Memory.kept.endpointID])
         XCTAssertEqual(harness.rendezvous.held.count, 1)
         XCTAssertEqual(harness.engine.secrets, [Memory.kept.secret])
         XCTAssertEqual(endpoint.dials.map(\.endpointID), [DirectIrohFixtures.instanceEndpoint])
         XCTAssertEqual(endpoint.dials.map(\.addresses), [["192.168.1.20:51234"]])
-        // The public name is asked all the same, and nothing waits for it.
         try await eventually("the public name is asked") { memory.asked.count == 1 }
-        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot"])
-        XCTAssertFalse(harness.transport.awaitsPublicWord)
-        XCTAssertFalse(harness.scheduler.pending.contains(3.5))
+        // What the App sends by itself waits for the word rather than go by the public origin.
+        XCTAssertTrue(harness.transport.awaitsPublicWord)
 
-        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the path is usable without an answer") {
-            harness.reports == [.usable(generation: "boot:1")]
-        }
-        // It carries without the yes of this stay: that is marked where it outlives the path,
-        // before the path is reported and so before its first stream.
-        XCTAssertEqual(eventsWhenUsable, ["ask alice-app.avibe.bot", "mark"])
-        XCTAssertEqual(memory.mark, DirectIrohFixtures.instanceEndpoint)
-
-        // The answer names the same endpoint and says the admission is lasting: the path stays,
-        // and nothing on this side runs out, at 300 seconds or later.
-        harness.rendezvous.held[0].resolve(lastingAnswer)
-        try await eventually("the answer is taken") { memory.events.contains("remember boot:1") }
-        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
-        XCTAssertEqual(endpoint.dials.count, 1)
-        XCTAssertFalse(harness.scheduler.pending.contains(300))
-        harness.clock.now += 4_000
-        let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
-        stream.cancel()
-        XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
-        // The public name's yes is the only thing that moves the memory's clocks.
-        XCTAssertFalse(memory.events.contains("confirmed"))
-        memory.asked[0].resolve(.current)
-        try await eventually("its yes is kept") { memory.events.last == "confirmed" }
-        XCTAssertNil(memory.mark)
-    }
-
-    func testAPathFromMemoryCarriesNothingUntilThePublicNameSaysYes() async throws {
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        let harness = memoryHarness(memory)
-        let (endpoint, connection) = try await holdPath(memory, harness)
-
+        let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
+        endpoint.connection.resolve(connection)
+        try await probeIsOver(harness)
         // Connected and probed, and nothing of it can be seen or used: no report, so nothing is
         // routed to it, and no stream, so not one byte of the page, a script, a credential or the
         // bridge goes over it or comes back. The probe's own stream is the only one.
@@ -3216,191 +3167,194 @@ final class DirectIrohTransportTests: XCTestCase {
         await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }
         XCTAssertEqual(connection.streams.count, 1)
         XCTAssertTrue(harness.transport.awaitsPublicWord)
-        // The request went beside the dial, and so by the public origin.
-        XCTAssertEqual(harness.rendezvous.held.count, 1)
         XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot"])
 
         memory.asked[0].resolve(.current)
         try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
-        // With the yes of this stay there is nothing to mark.
         XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "confirmed"])
         XCTAssertFalse(harness.transport.awaitsPublicWord)
-        XCTAssertFalse(harness.scheduler.pending.contains(3.5))
         XCTAssertEqual(endpoint.dials.count, 1)
-        let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
-        stream.cancel()
-        // One question, answered; the next in five minutes.
+        // One question, answered; the next in five minutes. Nothing on this side runs out.
         XCTAssertEqual(memory.asks, 1)
         XCTAssertTrue(harness.scheduler.pending.contains(300))
         XCTAssertFalse(harness.scheduler.pending.contains(30))
+        harness.clock.now += 4_000
+        let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
+        stream.cancel()
+        XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
     }
 
-    func testAPublicOriginThatCannotBeReachedLetsTheHeldPathCarryAndIsAskedAgainSooner() async throws {
-        // The edge says that it cannot reach the instance, there is no way to the name, or what
-        // answers does not hold the name's certificate: at once. No answer whatever: when the
-        // question's own three seconds are over.
-        for word in [DirectHomeConfirmation.unreachable, .silence] {
+    func testNothingButAWordFromThePublicNamesSideLetsAHeldPathCarry() async throws {
+        // Something alive that says neither (a 429, the instance's own 503), or nothing at all (a
+        // timeout, no route, another certificate): the path stays held, unused and unclosed, and
+        // the public name is asked again in half a minute.
+        for word in [DirectHomeConfirmation.alive, .nothing] {
             let memory = Memory()
             memory.offer = Memory.remembered
             let harness = memoryHarness(memory)
-            _ = try await holdPath(memory, harness)
-
+            let (_, connection) = try await holdPath(memory, harness)
             memory.asked[0].resolve(word)
-            try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
-            // Nothing is confirmed and nothing forgotten; that it carries without a yes is marked.
-            XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "mark"])
+            try await eventually("the public name will be asked again") { harness.scheduler.pending.contains(30) }
+            XCTAssertEqual(harness.reports, [])
+            XCTAssertEqual(connection.streams.count, 1)
+            XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
+            XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot"])
             XCTAssertNotNil(memory.offer)
-            // A path that carries without the public name's word is asked about every half minute.
-            XCTAssertTrue(harness.scheduler.pending.contains(30))
-            XCTAssertFalse(harness.scheduler.pending.contains(300))
+            // What the App sends by itself does not wait for ever: three seconds and a half.
+            XCTAssertTrue(harness.transport.awaitsPublicWord)
+            harness.clock.now += 3.5
+            XCTAssertFalse(harness.transport.awaitsPublicWord)
+            XCTAssertEqual(harness.reports, [])
+
             XCTAssertTrue(harness.scheduler.fire(30))
             try await eventually("the public name is asked again") { memory.asked.count == 2 }
-            // Still nothing: asked again as soon.
-            memory.asked[1].resolve(.silence)
-            try await eventually("and again") { harness.scheduler.pending.contains(30) }
-            XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
-            XCTAssertTrue(harness.scheduler.fire(30))
-            try await eventually("the public name is asked a third time") { memory.asked.count == 3 }
-            // Its yes: from now on every five minutes.
-            memory.asked[2].resolve(.current)
-            try await eventually("its yes is kept") { memory.events.last == "confirmed" }
-            XCTAssertTrue(harness.scheduler.pending.contains(300))
-            XCTAssertFalse(harness.scheduler.pending.contains(30))
-            XCTAssertNil(memory.mark)
-            XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+            memory.asked[1].resolve(.current)
+            try await eventually("its yes lets the path carry") { harness.reports == [.usable(generation: "boot:1")] }
             harness.transport.deselect()
         }
     }
 
-    func testAPathThatCarriesOnSilenceIsClosedWhenThePublicNameAnswersAndStillDoesNotSayYes() async throws {
-        // Gate deputy on ec5619f4: silence happens by itself, and afterwards a limit that others
-        // fill would keep the word at "neither" for as long as they like.
+    func testTheEdgesOwnWordLetsAHeldPathCarryForAListedInstanceAndTheInstancesYesIsStillOwed() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered
+        // The account's list has not been heard since the App began: an instance that was taken
+        // out of the account has no line to the edge either, so the edge's word does not count yet.
+        memory.listed = false
         let harness = memoryHarness(memory)
-        let (first, _) = try await holdPath(memory, harness)
-        memory.asked[0].resolve(.silence)
-        try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
+        let (endpoint, connection) = try await holdPath(memory, harness)
+        memory.asked[0].resolve(.edgeDown)
+        try await eventually("the public name will be asked again") { harness.scheduler.pending.contains(30) }
+        XCTAssertEqual(harness.reports, [])
+        XCTAssertEqual(connection.streams.count, 1)
+
+        // The list names the instance: the edge's word, "I have no line to this instance", lets
+        // the held path carry.
+        memory.listed = true
         XCTAssertTrue(harness.scheduler.fire(30))
         try await eventually("the public name is asked again") { memory.asked.count == 2 }
-
-        memory.asked[1].resolve(.alive)
-        try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
-        // Closed as after a no: the page is loaded again, the instance asked afresh. But nothing
-        // is forgotten.
-        XCTAssertEqual(
-            memory.events,
-            ["ask alice-app.avibe.bot", "mark", "ask alice-app.avibe.bot", "reload", "unmark"]
-        )
-        XCTAssertNotNil(memory.offer)
-        XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
-        await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }
-        try await eventually("the instance is asked afresh") { harness.rendezvous.requests.count == 2 }
-        XCTAssertEqual(first.dials.count, 1)
+        memory.asked[1].resolve(.edgeDown)
+        try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
+        XCTAssertEqual(endpoint.dials.count, 1)
+        // It is no yes: nothing is confirmed, no clock is moved, and the instance's own word is
+        // asked for every half minute.
+        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "ask alice-app.avibe.bot"])
+        XCTAssertTrue(harness.scheduler.pending.contains(30))
+        XCTAssertFalse(harness.scheduler.pending.contains(300))
+        XCTAssertTrue(harness.scheduler.fire(30))
+        try await eventually("the instance's word is asked for") { memory.asked.count == 3 }
+        // Still no line: the path goes on, and is asked about again as soon.
+        memory.asked[2].resolve(.edgeDown)
+        try await eventually("and again") { harness.scheduler.pending.contains(30) }
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+        XCTAssertTrue(harness.scheduler.fire(30))
+        try await eventually("and again") { memory.asked.count == 4 }
+        // The line is back and the instance says yes: from now on every five minutes.
+        memory.asked[3].resolve(.current)
+        try await eventually("its yes is kept") { memory.events.last == "confirmed" }
+        XCTAssertTrue(harness.scheduler.pending.contains(300))
         XCTAssertFalse(harness.scheduler.pending.contains(30))
-
-        // The next stay dials it again, and holds it again.
-        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
-        let second = harness.engine.prepare()
-        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
-        try await eventually("dialled again on the return") { second.dials.count == 1 }
-        second.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await probeIsOver(harness, dials: 2)
-        XCTAssertEqual(harness.reports.filter { $0 == .usable(generation: "boot:1") }.count, 1)
-        XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
-        // Still neither yes nor no: the held path is closed unused and the page is left alone.
-        // No second load, no going round.
-        try await eventually("the public name is asked on the return") { memory.asked.count == 3 }
-        memory.asked[2].resolve(.alive)
-        try await eventually("the held path is closed") { harness.log.count(of: "connection.close") == 2 }
-        XCTAssertEqual(memory.events.filter { $0 == "reload" }.count, 1)
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
     }
 
-    func testTheThreeSecondsCountFromWhenTheQuestionWentOutAndThenTheHeldPathCarries() async throws {
+    func testAfterTheEdgesWordTheInstancesNoClosesAndCleansAndAnAnswerThatIsNeitherClosesQuietly() async throws {
+        // The line is back and the instance says "not this endpoint": closed at once, forgotten,
+        // the page cleaned and loaded again, once.
         let memory = Memory()
         memory.offer = Memory.remembered
         let harness = memoryHarness(memory)
-        let endpoint = harness.engine.prepare()
-        harness.select()
-        // The question has not gone out yet: no wait has begun, however long it takes to get there.
-        XCTAssertFalse(harness.scheduler.pending.contains(3.5))
-        harness.clock.now += 60
-        try await eventually("the public name is asked") { memory.asked.count == 1 }
-        XCTAssertTrue(harness.scheduler.pending.contains(3.5))
-        XCTAssertTrue(harness.transport.awaitsPublicWord)
-        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await probeIsOver(harness)
-        XCTAssertEqual(harness.reports, [])
-
-        // No answer of any kind comes back: the net under the question's own three seconds.
-        harness.clock.now += 3.5
-        XCTAssertTrue(harness.scheduler.fire(3.5))
-        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
-        XCTAssertFalse(harness.transport.awaitsPublicWord)
-        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "mark"])
-        XCTAssertEqual(memory.asks, 1)
-
-        // The public name's no arrives after all: closed, forgotten, and the page, which may have
-        // been loaded over that path, is loaded again.
-        memory.asked[0].resolve(.another)
+        _ = try await carryOnTheEdgesWord(memory, harness)
+        XCTAssertTrue(harness.scheduler.fire(30))
+        try await eventually("the instance's word is asked for") { memory.asked.count == 2 }
+        memory.asked[1].resolve(.another)
         try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
-        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "mark", "reject", "reload", "unmark"])
+        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "ask alice-app.avibe.bot", "reject", "reload"])
         XCTAssertNil(memory.offer)
         XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
         await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }
+        harness.transport.deselect()
+
+        // The line is back and what answers says neither (a 429, the instance's 503): the edge's
+        // word is over and the instance has not confirmed. Closed, quietly: nothing is forgotten,
+        // the page is left alone, and the public origin carries.
+        let other = Memory()
+        other.offer = Memory.remembered
+        let second = memoryHarness(other)
+        _ = try await carryOnTheEdgesWord(other, second)
+        XCTAssertTrue(second.scheduler.fire(30))
+        try await eventually("the instance's word is asked for") { other.asked.count == 2 }
+        other.asked[1].resolve(.alive)
+        try await eventually("the path is closed") { second.reports.last == .lost(.superseded) }
+        XCTAssertEqual(other.events, ["ask alice-app.avibe.bot", "ask alice-app.avibe.bot"])
+        XCTAssertNotNil(other.offer)
+        XCTAssertEqual(second.log.count(of: "connection.close"), 1)
+        try await eventually("the instance is asked afresh") { second.rendezvous.requests.count == 2 }
+        XCTAssertFalse(second.scheduler.pending.contains(30))
+        second.transport.deselect()
+
+        // Nothing at all (the phone itself lost its net for a moment): the path goes on.
+        let third = Memory()
+        third.offer = Memory.remembered
+        let last = memoryHarness(third)
+        _ = try await carryOnTheEdgesWord(third, last)
+        XCTAssertTrue(last.scheduler.fire(30))
+        try await eventually("the instance's word is asked for") { third.asked.count == 2 }
+        third.asked[1].resolve(.nothing)
+        try await eventually("asked again as soon") { last.scheduler.pending.contains(30) }
+        XCTAssertEqual(last.reports, [.usable(generation: "boot:1")])
+        XCTAssertEqual(last.log.count(of: "connection.close"), 0)
     }
 
-    func testSomethingAliveAtThePublicNameThatSaysNeitherYesNorNoClosesTheHeldPathUnused() async throws {
+    func testAnAnswerOverAPathThatCarriesOnTheEdgesWordCannotEndTheQuestionsAboutItOrReplaceIt() async throws {
+        // Reader on fcb80701, for the one case that is left: until the instance itself has said
+        // yes in this stay, a rendezvous answer travels over this very path.
+        // The same endpoint, generation and relay, and no longer "lasting": the path gets the
+        // answer's deadline, and the public name is asked about it all the same.
         let memory = Memory()
         memory.offer = Memory.remembered
         let harness = memoryHarness(memory)
-        let (_, connection) = try await holdPath(memory, harness)
+        _ = try await carryOnTheEdgesWord(memory, harness)
+        harness.rendezvous.held[0].resolve(DirectIrohFixtures.ready(client: Memory.kept.endpointID, signIn: Memory.tag))
+        try await eventually("the answer is taken") { memory.events.last == "forget" }
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+        XCTAssertTrue(harness.scheduler.fire(30))
+        try await eventually("the public name is asked again") { memory.asked.count == 2 }
+        memory.asked[1].resolve(.another)
+        try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
+        XCTAssertEqual(memory.events.suffix(2), ["reject", "reload"])
+        harness.transport.deselect()
+
+        // The same endpoint under another generation, or another endpoint: it is not such an
+        // answer that replaces the path. Closed, and the instance asked afresh; what the answer
+        // names is neither remembered nor dialled.
+        for answer in [answerUnderAnotherGeneration, answerNamingAnotherEndpoint] {
+            let memory = Memory()
+            memory.offer = Memory.remembered
+            let harness = memoryHarness(memory)
+            _ = try await carryOnTheEdgesWord(memory, harness)
+            harness.rendezvous.held[0].resolve(answer)
+            try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
+            try await eventually("the instance is asked afresh") { harness.rendezvous.requests.count == 2 }
+            XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot"])
+            XCTAssertEqual(harness.engine.bound.count, 1)
+            XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
+            harness.transport.deselect()
+        }
+    }
+
+    func testAfterTheInstancesYesAnAnswerReplacesThePathTheOrdinaryWay() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        _ = try await carryOnTheYes(memory, harness)
+
+        // The instance changed its relay policy: the old path is retired and the new one dialled,
+        // and the page is left alone.
         let second = harness.engine.prepare()
-
-        memory.asked[0].resolve(.alive)
-        try await eventually("the held path is closed") { harness.log.count(of: "connection.close") == 1 }
-        // Never used, never reported; nothing is forgotten, and no fault is counted.
-        XCTAssertEqual(harness.reports, [])
-        XCTAssertEqual(connection.streams.count, 1)
-        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot"])
-        XCTAssertNotNil(memory.offer)
-        XCTAssertFalse(harness.transport.awaitsPublicWord)
-        XCTAssertFalse(harness.scheduler.pending.contains(3.5))
-        // The request that went beside the dial is still the one under way; its answer is
-        // dialled the ordinary way.
-        XCTAssertEqual(harness.rendezvous.requests.count, 1)
-        harness.rendezvous.held[0].resolve(lastingAnswer)
-        try await eventually("the answer is dialled") { second.dials.count == 1 }
-        second.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the answer's path is usable") { harness.reports == [.usable(generation: "boot:1")] }
-    }
-
-    func testAnAnswerThatIsNeitherBeforeTheDialConnectsOutweighsAYesOfTheLastQuarterHour() async throws {
-        // Codex on 58f413f8: the public origin has answered in this stay and has not said yes.
-        // The yes kept from before does not let the path carry when the dial then connects.
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        memory.recently = true
-        let harness = memoryHarness(memory)
-        let endpoint = harness.engine.prepare()
-        harness.select()
-        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-        try await eventually("the public name is asked") { memory.asked.count == 1 }
-        memory.asked[0].resolve(.alive)
-        try await eventually("its word is taken") { harness.scheduler.pending.contains(30) }
-
-        let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
-        endpoint.connection.resolve(connection)
-        try await eventually("the path is closed unused") { harness.log.count(of: "connection.close") == 1 }
-        try await probeIsOver(harness)
-        XCTAssertEqual(harness.reports, [])
-        XCTAssertEqual(connection.streams.count, 1)
-        // Nothing carried: nothing is marked, forgotten or loaded again, and the request that
-        // went beside the dial goes on.
-        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot"])
-        XCTAssertNotNil(memory.offer)
-        XCTAssertEqual(harness.rendezvous.requests.count, 1)
-        XCTAssertFalse(harness.scheduler.pending.contains(30))
+        harness.rendezvous.held[0].resolve(answerUnderAnotherGeneration)
+        try await eventually("the new path is dialled") { second.dials.count == 1 }
+        XCTAssertEqual(harness.reports.last, .lost(.superseded))
+        XCTAssertFalse(memory.events.contains("reload"))
+        XCTAssertTrue(memory.events.contains("remember boot:2"))
     }
 
     func testThePublicNamesNoWhileThePathIsHeldClosesItUnusedAndTheInstanceIsAskedAfresh() async throws {
@@ -3435,35 +3389,30 @@ final class DirectIrohTransportTests: XCTestCase {
     func testThePublicNamesNoAfterThePathCarriedClosesItForgetsAndLoadsThePageAgain() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered
-        memory.recently = true
         let harness = memoryHarness(memory)
-        let endpoint = harness.engine.prepare()
-        harness.select()
-        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
-        try await eventually("the public name is asked") { memory.asked.count == 1 }
+        let (endpoint, _) = try await carryOnTheYes(memory, harness)
 
-        // Silence moves nothing and forgets nothing: the yes of the last quarter of an hour stands.
-        // The yes of this stay is still owed, and asked for again in half a minute.
-        memory.asked[0].resolve(.silence)
-        try await eventually("asked again soon") { harness.scheduler.pending.contains(30) }
-        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "mark"])
-        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
-
-        // Yes: both clocks begin again, and it is asked again every five minutes while the path is open.
-        XCTAssertTrue(harness.scheduler.fire(30))
+        // Asked again every five minutes while the path is open. No answer moves nothing.
+        XCTAssertTrue(harness.scheduler.fire(300))
         try await eventually("the public name is asked again") { memory.asked.count == 2 }
-        memory.asked[1].resolve(.current)
-        try await eventually("its yes is kept") { memory.events.last == "confirmed" }
+        memory.asked[1].resolve(.nothing)
+        try await eventually("asked again later") { harness.scheduler.pending.contains(300) }
+        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "confirmed", "ask alice-app.avibe.bot"])
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+        // Nor does an answer that is neither: the instance has said yes in this stay.
         XCTAssertTrue(harness.scheduler.fire(300))
         try await eventually("and again") { memory.asked.count == 3 }
+        memory.asked[2].resolve(.alive)
+        try await eventually("asked again later") { harness.scheduler.pending.contains(300) }
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+        XCTAssertTrue(harness.scheduler.fire(300))
+        try await eventually("and again") { memory.asked.count == 4 }
 
         // No: forgotten, and closed before anything more is sent on it.
-        memory.asked[2].resolve(.another)
+        memory.asked[3].resolve(.another)
         try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
-        // And the page, which may have been loaded over that path, is loaded again: after the
-        // path is closed, so that the load can only go by the public name.
+        // And the page, which may have been loaded over that path, is cleaned and loaded again:
+        // after the path is closed, so that the load can only go by the public name.
         XCTAssertEqual(memory.events.suffix(3), ["ask alice-app.avibe.bot", "reject", "reload"])
         XCTAssertNil(memory.offer)
         XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
@@ -3477,14 +3426,14 @@ final class DirectIrohTransportTests: XCTestCase {
         try await eventually("the fresh answer is taken") { memory.events.last == "forget" }
         XCTAssertFalse(memory.events.contains { $0.hasPrefix("remember") })
 
-        // Later silence does not bring that endpoint back: away and back, nothing is dialled from
-        // memory and nothing is asked of the public name.
+        // That endpoint does not come back: away and back, nothing is dialled from memory and
+        // nothing is asked of the public name.
         harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
         try await eventually("the instance is asked on the return") { harness.rendezvous.requests.count == 3 }
         XCTAssertEqual(endpoint.dials.count, 1)
         XCTAssertEqual(harness.engine.bound.count, 1)
-        XCTAssertEqual(memory.asks, 3)
+        XCTAssertEqual(memory.asks, 4)
     }
 
     func testAnAnswerByThePublicOriginThatNamesTheHeldEndpointLetsItCarryAndMovesNoClock() async throws {
@@ -3500,8 +3449,7 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(endpoint.dials.count, 1)
         XCTAssertEqual(harness.engine.bound.count, 1)
         XCTAssertFalse(harness.transport.awaitsPublicWord)
-        // The seven days and the quarter of an hour are the public name's: a rendezvous answer
-        // moves neither.
+        // The seven days are the public name's: a rendezvous answer does not move them.
         XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "remember boot:1"])
         // Codex on ec5619f4: the link has passed to the live path and is held no more. The
         // public name's yes installs nothing a second time: the stream opened before it lives on.
@@ -3521,394 +3469,6 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(memory.events.suffix(2), ["reject", "reload"])
     }
 
-    func testAnAnswerThatNamesThePathAfterItCarriedWithoutAWordDoesNotStandForThePublicName() async throws {
-        // Steward on ec5619f4: an answer lets a held path carry only because nothing has gone
-        // over that path. Once it has carried, the same answer may have travelled over it.
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        let harness = memoryHarness(memory)
-        _ = try await holdPath(memory, harness)
-        memory.asked[0].resolve(.silence)
-        try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
-
-        harness.rendezvous.held[0].resolve(lastingAnswer)
-        try await eventually("the answer is taken") { memory.events.contains("remember boot:1") }
-        // Nothing is confirmed, and the path is still one without the public name's word: asked
-        // about every half minute.
-        XCTAssertFalse(memory.events.contains("confirmed"))
-        XCTAssertTrue(harness.scheduler.pending.contains(30))
-        XCTAssertFalse(harness.scheduler.pending.contains(300))
-        XCTAssertTrue(harness.scheduler.fire(30))
-        try await eventually("the public name is asked again") { memory.asked.count == 2 }
-        memory.asked[1].resolve(.silence)
-        try await eventually("and again as soon") { harness.scheduler.pending.contains(30) }
-
-        // And an answer that then names another endpoint is not believed: closed, the page
-        // loaded again, asked afresh; what it names is neither remembered nor dialled.
-        harness.rendezvous.answer(answerNamingAnotherEndpoint)
-        XCTAssertTrue(harness.scheduler.fire(240))
-        try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
-        XCTAssertEqual(memory.events.suffix(2), ["reload", "unmark"])
-        XCTAssertFalse(memory.events.contains("remember boot2:1"))
-        XCTAssertEqual(harness.engine.bound.count, 1)
-    }
-
-    func testAnAnswerOverAPathThatAwaitsThePublicNamesYesCannotEndTheQuestionsAboutIt() async throws {
-        // Reader on fcb80701: the same endpoint, generation and relay, and no longer "lasting". The
-        // path gets the answer's deadline; the public name is asked about it all the same, on a
-        // yes of the last quarter of an hour as on silence: every half minute until this stay's yes.
-        for recently in [true, false] {
-            let memory = Memory()
-            memory.offer = Memory.remembered
-            memory.recently = recently
-            let harness = memoryHarness(memory)
-            let endpoint = harness.engine.prepare()
-            harness.select()
-            try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-            try await eventually("the public name is asked") { memory.asked.count == 1 }
-            endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-            if !recently {
-                try await probeIsOver(harness)
-            }
-            memory.asked[0].resolve(.silence)
-            try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
-            let again: TimeInterval = 30
-            try await eventually("the next question is set") { harness.scheduler.pending.contains(again) }
-
-            harness.rendezvous.held[0].resolve(
-                DirectIrohFixtures.ready(client: Memory.kept.endpointID, signIn: Memory.tag)
-            )
-            try await eventually("the answer is taken") { memory.events.last == "forget" }
-            XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
-            XCTAssertTrue(harness.scheduler.fire(again))
-            try await eventually("the public name is asked again") { memory.asked.count == 2 }
-            // And its no closes the path and loads the page again.
-            memory.asked[1].resolve(.another)
-            try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
-            XCTAssertEqual(memory.events.suffix(3), ["reject", "reload", "unmark"])
-            harness.transport.deselect()
-        }
-    }
-
-    func testAnAnswerOverAPathThatAwaitsThePublicNamesYesCannotReplaceIt() async throws {
-        // Reader on fcb80701: the same endpoint under another generation or relay would have the
-        // path closed and dialled again as the answer's own, with nothing left that says it was
-        // never confirmed. Such an answer is not believed.
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        memory.recently = true
-        let harness = memoryHarness(memory)
-        let endpoint = harness.engine.prepare()
-        harness.select()
-        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
-
-        harness.rendezvous.held[0].resolve(
-            DirectIrohFixtures.ready(generation: "boot:2", client: Memory.kept.endpointID, lasting: true, signIn: Memory.tag)
-        )
-        try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
-        try await eventually("the instance is asked afresh") { harness.rendezvous.requests.count == 2 }
-        XCTAssertEqual(memory.events.suffix(2), ["reload", "unmark"])
-        XCTAssertFalse(memory.events.contains { $0.hasPrefix("remember") })
-        XCTAssertEqual(harness.engine.bound.count, 1)
-        XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
-    }
-
-    func testAfterThePublicNamesYesOfThisStayAnAnswerReplacesThePathTheOrdinaryWay() async throws {
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        memory.recently = true
-        let harness = memoryHarness(memory)
-        let endpoint = harness.engine.prepare()
-        harness.select()
-        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
-        try await eventually("the public name is asked") { memory.asked.count == 1 }
-        memory.asked[0].resolve(.current)
-        try await eventually("its yes is kept") { memory.events.last == "confirmed" }
-
-        // The instance changed its relay policy: the old path is retired and the new one dialled,
-        // and the page is left alone.
-        let second = harness.engine.prepare()
-        harness.rendezvous.held[0].resolve(
-            DirectIrohFixtures.ready(generation: "boot:2", client: Memory.kept.endpointID, lasting: true, signIn: Memory.tag)
-        )
-        try await eventually("the new path is dialled") { second.dials.count == 1 }
-        XCTAssertEqual(harness.reports.last, .lost(.superseded))
-        XCTAssertFalse(memory.events.contains("reload"))
-        XCTAssertTrue(memory.events.contains("remember boot:2"))
-    }
-
-    // The mark of what a path carried (gate deputy on 34b51d96): whoever answers on a path from
-    // memory can end that path before the public name's word comes. That it carried without a yes
-    // is kept with the keys, and the word is owed until it comes.
-
-    func testAPathThatEndsBeforeThePublicNamesNoStillHasThePageCleanedOnce() async throws {
-        // It hangs up after it has carried.
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        let harness = memoryHarness(memory)
-        let (_, connection) = try await holdPath(memory, harness)
-        memory.asked[0].resolve(.silence)
-        try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
-        connection.drop()
-        try await eventually("the path is lost") { harness.reports.count == 2 }
-        // The word is still owed: the public name is asked although no path is open.
-        try await eventually("the public name is asked about what carried") { memory.asked.count == 2 }
-        XCTAssertFalse(memory.events.contains("reload"))
-        memory.asked[1].resolve(.another)
-        try await eventually("the page is cleaned") { memory.events.last == "unmark" }
-        XCTAssertEqual(
-            memory.events,
-            ["ask alice-app.avibe.bot", "mark", "ask alice-app.avibe.bot", "reject", "reload", "unmark"]
-        )
-        XCTAssertNil(memory.offer)
-        XCTAssertNil(memory.mark)
-        // Once: nothing is asked or loaded again for it.
-        XCTAssertFalse(harness.scheduler.pending.contains(30))
-        XCTAssertFalse(harness.scheduler.pending.contains(300))
-    }
-
-    func testAnAnswerWithoutADirectPathBeforeThePublicNamesNoStillHasThePageCleanedOnce() async throws {
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        memory.recently = true
-        let harness = memoryHarness(memory)
-        let endpoint = harness.engine.prepare()
-        harness.select()
-        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
-        try await eventually("the public name is asked") { memory.asked.count == 1 }
-
-        // "No direct path", over the path itself: the path ends and the record is forgotten.
-        harness.rendezvous.held[0].resolve(DirectIrohFixtures.unavailable(retryAfterSeconds: 60))
-        try await eventually("the path is ended") { harness.reports.last == .answeredWithoutLink }
-        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "mark", "forget"])
-        XCTAssertEqual(memory.mark, DirectIrohFixtures.instanceEndpoint)
-
-        memory.asked[0].resolve(.another)
-        try await eventually("the page is cleaned") { memory.events.last == "unmark" }
-        XCTAssertEqual(memory.events.suffix(3), ["reject", "reload", "unmark"])
-        XCTAssertEqual(memory.events.filter { $0 == "reload" }.count, 1)
-    }
-
-    func testANoThatComesInALaterStayOrAfterTheAppWasEndedStillHasThePageCleanedOnce() async throws {
-        // The App goes to the back before the word comes; the next stay hears the no.
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        memory.recently = true
-        let harness = memoryHarness(memory)
-        let first = harness.engine.prepare()
-        harness.select()
-        try await eventually("the remembered endpoint is dialled") { first.dials.count == 1 }
-        first.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
-        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
-        XCTAssertEqual(memory.mark, DirectIrohFixtures.instanceEndpoint)
-        _ = harness.engine.prepare()
-        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
-        try await eventually("the public name is asked on the return") { memory.asked.count == 2 }
-        memory.asked[1].resolve(.another)
-        try await eventually("the page is cleaned") { memory.events.last == "unmark" }
-        XCTAssertEqual(memory.events.filter { $0 == "reload" }.count, 1)
-        XCTAssertNil(memory.offer)
-
-        // The App was ended in between: another process, the same keys. Nothing carries in this
-        // one before the no.
-        let kept = Memory()
-        kept.offer = Memory.remembered
-        kept.mark = DirectIrohFixtures.instanceEndpoint
-        let relaunched = memoryHarness(kept)
-        let (_, connection) = try await holdPath(kept, relaunched)
-        kept.asked[0].resolve(.another)
-        try await eventually("the page is cleaned") { kept.events.last == "unmark" }
-        XCTAssertEqual(kept.events, ["ask alice-app.avibe.bot", "reject", "fault key_changed memory", "reload", "unmark"])
-        XCTAssertEqual(relaunched.reports, [])
-        XCTAssertEqual(connection.streams.count, 1)
-    }
-
-    func testAMarkWithoutARecordIsAskedAboutUntilThePublicNameHasAWord() async throws {
-        // The record is gone (a no in a stay that could not clean, an answer without a direct
-        // path); the mark is not. Silence: asked again. Yes: it was the instance, nothing to do.
-        let memory = Memory()
-        memory.mark = DirectIrohFixtures.instanceEndpoint
-        let harness = memoryHarness(memory)
-        harness.select()
-        try await eventually("the public name is asked about what carried") { memory.asked.count == 1 }
-        XCTAssertEqual(harness.engine.bound.count, 0)
-        memory.asked[0].resolve(.silence)
-        try await eventually("asked again soon") { harness.scheduler.pending.contains(30) }
-        XCTAssertTrue(harness.scheduler.fire(30))
-        try await eventually("the public name is asked again") { memory.asked.count == 2 }
-        memory.asked[1].resolve(.current)
-        try await eventually("its yes is kept") { memory.events.last == "confirmed" }
-        XCTAssertNil(memory.mark)
-        XCTAssertFalse(memory.events.contains("reload"))
-        XCTAssertFalse(harness.scheduler.pending.contains(30))
-        harness.transport.deselect()
-
-        // Something alive that says neither: cleaned, as for a path that carries.
-        let other = Memory()
-        other.mark = DirectIrohFixtures.instanceEndpoint
-        let second = memoryHarness(other)
-        second.select()
-        try await eventually("the public name is asked about what carried") { other.asked.count == 1 }
-        other.asked[0].resolve(.alive)
-        try await eventually("the page is cleaned") { other.events.last == "unmark" }
-        XCTAssertEqual(other.events, ["ask alice-app.avibe.bot", "reload", "unmark"])
-    }
-
-    func testAMarkOfAnotherEndpointIsSettledBeforeAnythingIsDialledFromMemory() async throws {
-        // Reader on 58f413f8: a path to one endpoint carried without a yes; meanwhile another is
-        // remembered. Dialling that one would write over the first one's mark. The public name
-        // is asked about the first, and nothing is dialled from memory in this stay.
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        memory.recently = true
-        memory.mark = Memory.otherEndpoint
-        let harness = memoryHarness(memory)
-        harness.select()
-        try await eventually("the public name is asked about what carried") { memory.asked.count == 1 }
-        XCTAssertEqual(harness.engine.bound.count, 0)
-        memory.asked[0].resolve(.another)
-        try await eventually("the page is cleaned") { memory.events.last == "unmark" }
-        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "reject", "reload", "unmark"])
-        XCTAssertNil(memory.mark)
-        // The endpoint that is remembered was not the one asked about: it stays.
-        XCTAssertNotNil(memory.offer)
-        XCTAssertEqual(harness.engine.bound.count, 0)
-    }
-
-    func testAMarkThatCouldNotBeReadOrAPageThatCouldNotBeCleanedIsComeBackTo() async throws {
-        // Reader on 58f413f8. The Keychain is shut when the stay begins: that is not "no mark",
-        // and nothing is dialled from memory. It is read at the next request.
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        memory.recently = true
-        memory.mark = DirectIrohFixtures.instanceEndpoint
-        memory.readable = false
-        let harness = memoryHarness(memory)
-        harness.select()
-        try await eventually("the instance is asked") { harness.rendezvous.requests.count == 1 }
-        XCTAssertEqual(memory.events, [])
-        XCTAssertEqual(harness.engine.bound.count, 0)
-
-        memory.readable = true
-        memory.offer = nil
-        // The page's store is not the one in use: nothing can be cleaned now.
-        memory.canClean = false
-        harness.rendezvous.held[0].fail(DirectRendezvousFetchError.failed)
-        try await eventually("a retry is set") { harness.scheduler.pending.contains(0.25) }
-        XCTAssertTrue(harness.scheduler.fire(0.25))
-        try await eventually("the public name is asked about what carried") { memory.asked.count == 1 }
-        memory.asked[0].resolve(.alive)
-        try await eventually("the cleaning could not begin") { memory.events.last == "reload refused" }
-        XCTAssertEqual(memory.mark, DirectIrohFixtures.instanceEndpoint)
-
-        // The mark stands, and at the next request the public name is asked again.
-        memory.canClean = true
-        harness.rendezvous.held[1].fail(DirectRendezvousFetchError.failed)
-        try await eventually("the next retry is set") { harness.scheduler.pending.contains(1) }
-        XCTAssertTrue(harness.scheduler.fire(1))
-        try await eventually("the next request is sent") { harness.rendezvous.requests.count == 3 }
-        try await eventually("the public name is asked again") { memory.asked.count == 2 }
-        memory.asked[1].resolve(.alive)
-        try await eventually("the page is cleaned") { memory.events.last == "unmark" }
-        XCTAssertEqual(memory.events.filter { $0 == "reload" }.count, 1)
-        XCTAssertNil(memory.mark)
-    }
-
-    func testAfterThePublicNamesYesAPathThatEndsOwesNothing() async throws {
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        memory.recently = true
-        let harness = memoryHarness(memory)
-        let endpoint = harness.engine.prepare()
-        harness.select()
-        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-        let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
-        endpoint.connection.resolve(connection)
-        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
-        try await eventually("the public name is asked") { memory.asked.count == 1 }
-        memory.asked[0].resolve(.current)
-        try await eventually("its yes is kept") { memory.events.last == "confirmed" }
-        XCTAssertNil(memory.mark)
-
-        connection.drop()
-        try await eventually("the path is lost") { harness.reports.count == 2 }
-        // Nothing is owed: no question without a path, no cleaning.
-        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "mark", "confirmed"])
-        XCTAssertEqual(memory.asks, 1)
-    }
-
-    func testAPathThatCannotBeMarkedWaitsForThePublicNamesYes() async throws {
-        // The Keychain is shut: what cannot be marked does not carry on a yes of the last quarter
-        // of an hour, nor on silence. Only on the yes of this stay.
-        for word in [DirectHomeConfirmation.current, .silence] {
-            let memory = Memory()
-            memory.offer = Memory.remembered
-            memory.recently = word == .current
-            memory.canMark = false
-            let harness = memoryHarness(memory)
-            let endpoint = harness.engine.prepare()
-            harness.select()
-            try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-            try await eventually("the public name is asked") { memory.asked.count == 1 }
-            let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
-            endpoint.connection.resolve(connection)
-            try await probeIsOver(harness)
-            if word == .silence {
-                memory.asked[0].resolve(.silence)
-                try await eventually("it was tried again") {
-                    memory.events.filter { $0 == "mark refused" }.count == 1
-                }
-                // Still waiting: neither used nor closed.
-                XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
-                XCTAssertEqual(harness.reports, [])
-                XCTAssertEqual(connection.streams.count, 1)
-            } else {
-                XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "mark refused"])
-                XCTAssertEqual(harness.reports, [])
-                memory.asked[0].resolve(.current)
-                try await eventually("the path carries on the yes of this stay") {
-                    harness.reports == [.usable(generation: "boot:1")]
-                }
-                XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "mark refused", "confirmed"])
-            }
-            harness.transport.deselect()
-        }
-    }
-
-    func testAnAnswerByThePublicOriginSettlesAMarkOfAnEarlierStay() async throws {
-        // It names the marked endpoint: what carried came from the instance. No cleaning.
-        let memory = Memory()
-        memory.mark = DirectIrohFixtures.instanceEndpoint
-        let harness = memoryHarness(memory)
-        _ = harness.engine.prepare()
-        harness.rendezvous.answer(lastingAnswer)
-        harness.select()
-        try await eventually("the answer is taken") { memory.events.contains("remember boot:1") }
-        XCTAssertNil(memory.mark)
-        XCTAssertTrue(memory.events.contains("unmark"))
-        XCTAssertFalse(memory.events.contains("reload"))
-        harness.transport.deselect()
-
-        // It names another: the page is cleaned and loaded again.
-        let other = Memory()
-        other.mark = DirectIrohFixtures.instanceEndpoint
-        let second = memoryHarness(other)
-        _ = second.engine.prepare()
-        second.rendezvous.answer(answerNamingAnotherEndpoint)
-        second.select()
-        try await eventually("the answer is taken") { other.events.contains("remember boot2:1") }
-        XCTAssertNil(other.mark)
-        XCTAssertEqual(other.events.filter { $0 == "reload" }.count, 1)
-        XCTAssertTrue(other.events.contains("unmark"))
-    }
-
     func testAnAnswerThatNamesAnotherEndpointClosesAHeldPathUnused() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered
@@ -3923,30 +3483,6 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(connection.streams.count, 1)
         XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
         XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "fault key_changed memory", "remember boot2:1"])
-        XCTAssertFalse(harness.scheduler.pending.contains(3.5))
-    }
-
-    func testAnAnswerThatNamesAnotherEndpointThanTheOneThatCarriedIsNotBelievedAndThePageIsLoadedAgain() async throws {
-        let memory = Memory()
-        memory.offer = Memory.remembered
-        memory.recently = true
-        let harness = memoryHarness(memory)
-        let endpoint = harness.engine.prepare()
-        harness.select()
-        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
-
-        // This answer may have travelled over the path it disowns: the path is closed, the page
-        // loaded again, and the instance asked afresh, now by the public origin only. What the
-        // answer names is neither remembered nor dialled.
-        harness.rendezvous.held[0].resolve(answerNamingAnotherEndpoint)
-        try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
-        try await eventually("the instance is asked afresh") { harness.rendezvous.requests.count == 2 }
-        XCTAssertEqual(memory.events.suffix(2), ["reload", "unmark"])
-        XCTAssertFalse(memory.events.contains { $0.hasPrefix("remember") })
-        XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
-        XCTAssertEqual(harness.engine.bound.count, 1)
     }
 
     func testAnAnswerThatAdoptsADialFromMemoryMakesItTheAnswersOwnAndThePublicNameStillHasItsWord() async throws {
@@ -3972,12 +3508,27 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(memory.events.suffix(2), ["reject", "reload"])
     }
 
+    func testTheEdgesWordBeforeTheDialConnectsLetsItCarryWhenItDoes() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        let endpoint = harness.engine.prepare()
+        harness.select()
+        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
+        try await eventually("the public name is asked") { memory.asked.count == 1 }
+        memory.asked[0].resolve(.edgeDown)
+        try await eventually("its word is taken") { harness.scheduler.pending.contains(30) }
+        XCTAssertEqual(harness.reports, [])
+        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
+        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot"])
+    }
+
     func testANoThatArrivesAfterTheSelectionEndedStillForgetsTheEndpointItWasAskedAbout() async throws {
         // Reader on e89787b3: another instance, the background or a change of network must not
         // lose the public name's no.
         let memory = Memory()
         memory.offer = Memory.remembered
-        memory.recently = true
         let harness = memoryHarness(memory)
         let endpoint = harness.engine.prepare()
         harness.select()
@@ -3992,28 +3543,26 @@ final class DirectIrohTransportTests: XCTestCase {
     }
 
     func testAQuestionTheAppItselfReplacedMovesNothingWhenItEnds() async throws {
-        // Steward on fcb80701: a request that ends for an unlisted reason reads as "neither", and
-        // a question the App cancels to ask anew ends that way. It is no longer the question
-        // under way: the path that carries stays, and the page is left alone.
+        // Steward on fcb80701: a question the App cancels to ask anew ends without an answer of
+        // the public name. It is no longer the question under way: the path that carries stays,
+        // and the page is left alone.
         let memory = Memory()
         memory.offer = Memory.remembered
-        memory.recently = true
         memory.unconfirmed = true
         let harness = memoryHarness(memory)
-        let endpoint = harness.engine.prepare()
-        harness.select()
-        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
-        endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
-        try await eventually("the public name is asked") { memory.asked.count == 1 }
+        _ = try await carryOnTheYes(memory, harness)
+        XCTAssertTrue(harness.scheduler.fire(300))
+        try await eventually("the public name is asked again") { memory.asked.count == 2 }
 
-        // An answer whose endpoint has still to be confirmed asks anew, in place of the first.
+        // An answer whose endpoint has still to be confirmed asks anew, in place of that one.
         harness.rendezvous.held[0].resolve(lastingAnswer)
-        try await eventually("the public name is asked anew") { memory.asked.count == 2 }
-        // The first one ends, as a cancelled request does.
-        memory.asked[0].resolve(.alive)
-        memory.asked[1].resolve(.current)
-        try await eventually("the yes of the question under way is kept") { memory.events.last == "confirmed" }
+        try await eventually("the public name is asked anew") { memory.asked.count == 3 }
+        // The replaced one ends, with whatever word.
+        memory.asked[1].resolve(.alive)
+        memory.asked[2].resolve(.current)
+        try await eventually("the yes of the question under way is kept") {
+            memory.events.filter { $0 == "confirmed" }.count == 2
+        }
         XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
         XCTAssertFalse(memory.events.contains("reload"))
         XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
@@ -4053,7 +3602,6 @@ final class DirectIrohTransportTests: XCTestCase {
         var readable = false
         let memory = Memory()
         memory.offer = Memory.remembered
-        memory.recently = true
         let harness = Harness(keptKey: { _ in readable ? Memory.kept : nil }, memory: memory.seam)
         let first = harness.engine.prepare()
         harness.select()
@@ -4127,7 +3675,6 @@ final class DirectIrohTransportTests: XCTestCase {
             XCTAssertEqual(harness.reports, [])
             XCTAssertEqual(harness.rendezvous.requests.count, 1)
             XCTAssertFalse(harness.transport.awaitsPublicWord)
-            XCTAssertFalse(harness.scheduler.pending.contains(3.5))
             XCTAssertFalse(memory.events.contains { $0.hasPrefix("fault") })
 
             let second = harness.engine.prepare()
@@ -4162,7 +3709,6 @@ final class DirectIrohTransportTests: XCTestCase {
         // Packets went to local addresses under an answer: memory may be dialled from now on.
         XCTAssertTrue(memory.events.contains("local"))
         XCTAssertFalse(harness.scheduler.pending.contains(300))
-        XCTAssertFalse(harness.scheduler.pending.contains(3.5))
 
         // The instance asks for a sign-in: forgotten, and the path that had no deadline is closed.
         harness.rendezvous.fail(DirectRendezvousFetchError.refused(status: 401))
@@ -4218,7 +3764,6 @@ final class DirectIrohTransportTests: XCTestCase {
         // The Keychain gave no key: the launch key has no lasting admission, so nothing is dialled from memory.
         let memory = Memory()
         memory.offer = Memory.remembered
-        memory.recently = true
         let harness = Harness(memory: memory.seam)
         harness.select()
         try await eventually("the instance is asked") { harness.rendezvous.requests.count == 1 }

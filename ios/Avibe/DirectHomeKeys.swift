@@ -107,15 +107,9 @@ struct DirectHomeState: Codable, Equatable {
     var keys: [String: DirectHomeKey] = [:]
     /// Absent in an item written before endpoints were remembered.
     var homes: [String: DirectHomeRecord]?
-    /// The endpoint ID (hex) a path from memory has carried to since the
-    /// public name last said yes for it, by binding. It outlives the record:
-    /// while it stands, what that path brought into the page is unconfirmed,
-    /// and the public name's no for it has the page cleaned and loaded again
-    /// whenever it comes.
-    var carried: [String: String]?
 
     var isEmpty: Bool {
-        keys.isEmpty && (homes ?? [:]).isEmpty && (carried ?? [:]).isEmpty
+        keys.isEmpty && (homes ?? [:]).isEmpty
     }
 }
 
@@ -233,11 +227,6 @@ final class DirectHomeKeys {
     /// kept by the instance, and the one computer that will not keep them is
     /// one that is no longer the person's.
     static let memoryLifetime: TimeInterval = 7 * 24 * 3600
-    /// How long after the public name's yes a path to the remembered
-    /// endpoint carries at once, without waiting for the next yes. The App
-    /// asks every five minutes while a path is open, so this is a return
-    /// within about a quarter of an hour of the last use.
-    static let recentYes: TimeInterval = 15 * 60
 
     private static let installedKey = "bot.avibe.direct.home.installed"
     private static let owedEraseKey = "bot.avibe.direct.home.owedErase"
@@ -302,6 +291,18 @@ final class DirectHomeKeys {
         defaults.bool(forKey: Self.localDialKey)
     }
 
+    /// avibe.bot's last list of the account's instances that this process
+    /// has heard; never stored. An instance that was taken out of the
+    /// account may still answer a dial, and the edge has no line to it
+    /// either: the edge's word counts only for an instance this list names.
+    private var listedNow: (accountID: String, instanceIDs: Set<String>)?
+
+    /// Whether avibe.bot has listed `binding`'s instance for its account
+    /// since this process began.
+    func isListed(_ binding: DirectHomeBinding) -> Bool {
+        listedNow?.accountID == binding.accountID && listedNow?.instanceIDs.contains(binding.instanceID) == true
+    }
+
     func noteLocalDial() {
         defaults.set(true, forKey: Self.localDialKey)
     }
@@ -310,7 +311,7 @@ final class DirectHomeKeys {
     /// nothing remembered, another host, never confirmed by the public name,
     /// confirmed more than `memoryLifetime` ago, or confirmed "later than
     /// now" (the clock was set back, which must not lengthen anything).
-    func remembered(for binding: DirectHomeBinding, host: String) -> DirectIrohRemembered? {
+    func remembered(for binding: DirectHomeBinding, host: String) -> DirectRendezvousOffer? {
         guard hasDialledLocally, let record = settled()?.homes?[binding.name], record.host == host,
               let confirmedAt = record.confirmedAt
         else {
@@ -318,10 +319,10 @@ final class DirectHomeKeys {
         }
         // A yes "from later than now" (the clock was set back) is no yes.
         let age = now().timeIntervalSince1970 - confirmedAt
-        guard age >= 0, age < Self.memoryLifetime, let offer = record.offer else {
+        guard age >= 0, age < Self.memoryLifetime else {
             return nil
         }
-        return DirectIrohRemembered(offer: offer, confirmedRecently: age < Self.recentYes)
+        return record.offer
     }
 
     /// The public name said no to `endpointID`: forgotten, if that is still
@@ -370,64 +371,14 @@ final class DirectHomeKeys {
 
     /// The public name said `endpointID` is the one it leads to.
     func confirmed(_ endpointID: DirectEndpointID, for binding: DirectHomeBinding) {
-        guard var state = settled() else {
+        guard var state = settled(), var record = state.homes?[binding.name], record.endpointID == endpointID.hex else {
             return
         }
-        let before = state
-        if var record = state.homes?[binding.name], record.endpointID == endpointID.hex {
-            record.confirmedAt = now().timeIntervalSince1970
-            state.homes?[binding.name] = record
-        }
-        // The yes also stands for what a path to this endpoint has carried.
-        if state.carried?[binding.name] == endpointID.hex {
-            state.carried?[binding.name] = nil
-        }
-        if state != before {
-            try? store.save(state)
-        }
-    }
-
-    /// A path from memory is about to carry to `endpointID` without the
-    /// public name's yes of this stay. Written before its first stream.
-    /// Returns whether the mark stands: where it cannot be written (the
-    /// Keychain is shut), the path must wait for the yes.
-    func markCarried(_ endpointID: DirectEndpointID, for binding: DirectHomeBinding) -> Bool {
-        guard var state = settled() else {
-            return false
-        }
-        if let stands = state.carried?[binding.name] {
-            // The mark of another endpoint is not written over: what that
-            // one carried is still unsettled, and this path waits.
-            return stands == endpointID.hex
-        }
-        var carried = state.carried ?? [:]
-        carried[binding.name] = endpointID.hex
-        state.carried = carried
-        return (try? store.save(state)) != nil
-    }
-
-    /// The endpoint a path from memory has carried to since the public
-    /// name's last yes for it. While the Keychain cannot be read that is
-    /// not known, which is not the same as no mark.
-    func carried(for binding: DirectHomeBinding) -> DirectIrohMark {
-        guard let state = settled() else {
-            return .unreadable
-        }
-        return state.carried?[binding.name].flatMap { DirectEndpointID(hex: $0) }.map { .endpoint($0) } ?? .nothing
-    }
-
-    /// The page was cleaned and loaded again by the public name, or an
-    /// answer that came by the public origin named the endpoint. Only the
-    /// mark of `endpointID` goes: one written since for another stays.
-    func unmarkCarried(_ endpointID: DirectEndpointID, for binding: DirectHomeBinding) {
-        guard var state = settled(), state.carried?[binding.name] == endpointID.hex else {
-            return
-        }
-        state.carried?[binding.name] = nil
+        record.confirmedAt = now().timeIntervalSince1970
+        state.homes?[binding.name] = record
         try? store.save(state)
     }
 
-    /// Nothing is remembered of `binding`'s endpoint any more; its key stays.
     func forget(_ binding: DirectHomeBinding) {
         // Owed first, like any erasure, and done by the next reading of the
         // item, now if it can be read now: a Keychain that cannot be read or
@@ -445,11 +396,13 @@ final class DirectHomeKeys {
     func accountEvent(_ event: HealthAccountEvent) {
         switch event {
         case .signedOut(explicit: true):
+            listedNow = nil
             defaults.set(true, forKey: Self.owedEraseKey)
             defaults.removeObject(forKey: Self.owedListsKey)
         case .signedOut(explicit: false), .authorizationUnavailable:
             return
         case .authenticated(let accountID, let instanceIDs):
+            listedNow = (accountID, Set(instanceIDs))
             // What is owed stays one list, however long the Keychain stays
             // locked. Two lists of one account keep what both list. A list
             // of another account after one that is still owed leaves
@@ -527,7 +480,6 @@ final class DirectHomeKeys {
             }
             kept.keys = kept.keys.filter { name, _ in stays(name) }
             kept.homes = kept.homes?.filter { name, _ in stays(name) }
-            kept.carried = kept.carried?.filter { name, _ in stays(name) }
         }
         if kept != state {
             guard (try? store.save(kept)) != nil else {
@@ -551,9 +503,7 @@ extension DirectIrohMemory {
             remember: { keys.remember($1, for: binding($0), host: $0.host) },
             forget: { keys.forget(binding($0)) },
             reject: { keys.reject($1, for: binding($0)) },
-            carried: { keys.carried(for: binding($0)) },
-            carrying: { keys.markCarried($1, for: binding($0)) },
-            unmark: { keys.unmarkCarried($1, for: binding($0)) },
+            listed: { keys.isListed(binding($0)) },
             confirm: { host, endpointID in await confirmer.confirm(host: host, endpointID: endpointID) },
             confirmed: { keys.confirmed($1, for: binding($0)) },
             dialledLocally: { keys.noteLocalDial() },
@@ -572,23 +522,19 @@ enum DirectHomeConfirmation: Equatable, Sendable {
     /// `200 {"current": false}`: the instance there publishes another. The
     /// only no.
     case another
-    /// The public origin cannot be reached, and that is certain at once:
-    /// the name does not resolve, nothing connects, what answers does not
-    /// hold the name's certificate, or the edge in front of the instance
-    /// says itself that it cannot reach it.
-    case unreachable
-    /// No answer whatever within the three seconds.
-    case silence
-    /// An answer under the public name's own certificate that is neither
-    /// yes nor no: the instance publishes nothing just now, refuses for
-    /// being asked too often, does not know the question, or the edge
-    /// answers something else. The public road is there.
+    /// The edge in front of the instance says, under the public name's own
+    /// certificate, that it has no line to the instance: status 530,
+    /// `Server: cloudflare`, and the body `error code: 1033`. Only that.
+    case edgeDown
+    /// Any other answer under the public name's own certificate: the
+    /// instance publishes nothing just now, refuses for being asked too
+    /// often, does not know the question, or the edge answers something
+    /// else. The public road is there, and has said neither yes nor no.
     case alive
-
-    /// Neither yes nor no: nothing is moved and nothing is forgotten.
-    var isNoWord: Bool {
-        self != .current && self != .another
-    }
+    /// No answer under the public name's certificate at all: nothing in
+    /// three seconds, no route, no address, another certificate. Nobody has
+    /// spoken.
+    case nothing
 }
 
 /// Asks the instance's public name, natively and without a cookie, whether
@@ -625,16 +571,16 @@ final class DirectHomeConfirmer: Sendable {
         return components.url
     }
 
-    /// Statuses with which the edge in front of the instance says that it
-    /// cannot reach the instance (a bad gateway, a gateway timeout, and the
-    /// edge's own 520 to 530).
-    private static let edgeFailures: Set<Int> = [502, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530]
+    /// What the edge says when it has no line to the instance, as measured
+    /// against a stopped tunnel on 2027-01-01. Other statuses of the edge
+    /// (502, 504, 520 to 527) are not this: there the line stands and the
+    /// instance behind it does not answer.
+    private static let edgeDownBody = Data("error code: 1033".utf8)
 
-    /// Reads an answer. Only the instance's own two answers are a yes or a
-    /// no. The edge's own failure, by its status and its `Server` header and
-    /// with a body that is not the instance's JSON, is certain news that the
-    /// public origin is unreachable. Everything else that came back is
-    /// something alive at the public name that said neither.
+    /// Reads an answer that came under the public name's certificate. Only
+    /// the instance's own two answers are a yes or a no; only the edge's one
+    /// answer is "no line to the instance". Everything else is alive and
+    /// has said neither.
     static func read(status: Int, server: String?, mimeType: String?, body: Data) -> DirectHomeConfirmation {
         let mime = (mimeType ?? "").lowercased()
         let isJSON = mime == "application/json" || mime.hasPrefix("application/json;")
@@ -646,44 +592,17 @@ final class DirectHomeConfirmer: Sendable {
         {
             return current.boolValue ? .current : .another
         }
-        if edgeFailures.contains(status), object == nil, (server ?? "").lowercased() == "cloudflare" {
-            return .unreachable
+        if status == 530, (server ?? "").lowercased() == "cloudflare", body.count <= 64,
+           Data(String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).utf8) == edgeDownBody
+        {
+            return .edgeDown
         }
+        // Which answer it was shows whether the edge has another way of
+        // saying that it has no line: status and server only.
+        logger.info(
+            "Direct home confirm: neither, status \(status, privacy: .public) server \(server ?? "none", privacy: .public)"
+        )
         return .alive
-    }
-
-    /// Reads a request that got no answer.
-    static func read(failure error: Error) -> DirectHomeConfirmation {
-        switch (error as? URLError)?.code {
-        case .cannotFindHost?, .dnsLookupFailed?, .cannotConnectToHost?, .notConnectedToInternet?,
-             .networkConnectionLost?, .internationalRoamingOff?, .dataNotAllowed?:
-            return .unreachable
-        case .secureConnectionFailed?, .serverCertificateUntrusted?, .serverCertificateHasBadDate?,
-             .serverCertificateHasUnknownRoot?, .serverCertificateNotYetValid?:
-            // What answers on this network does not hold the public name's
-            // certificate (a portal, a router that answers every name when
-            // its line is down): the public origin is not what is reached.
-            // Whoever can put that in front of the phone can as well let
-            // nothing through.
-            return .unreachable
-        case .httpTooManyRedirects?, .redirectToNonExistentLocation?, .badServerResponse?,
-             .cannotParseResponse?:
-            // Under the name's certificate, and not an answer of ours.
-            return .alive
-        case .timedOut?:
-            // The only silence: nothing came back in the three seconds.
-            return .silence
-        default:
-            // Whatever else ended the request says nothing of the public
-            // origin, and it ended at once: it lets nothing carry. Its
-            // number is logged: one that belongs to "cannot be reached" and
-            // is not in the list above would keep him out in a real outage.
-            let failure = error as NSError
-            logger.info(
-                "Direct home confirm: unlisted failure \(failure.domain, privacy: .public) \(failure.code, privacy: .public)"
-            )
-            return .alive
-        }
     }
 
     /// A redirect is not the instance's answer: none is followed.
@@ -719,8 +638,7 @@ final class DirectHomeConfirmer: Sendable {
         var nonce = Data(count: 32)
         let made = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
         guard made == errSecSuccess, let url = Self.url(host: host, nonce: nonce, endpointID: endpointID) else {
-            // The question could not be asked: that is not the public name's silence.
-            return .alive
+            return .nothing
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -728,7 +646,7 @@ final class DirectHomeConfirmer: Sendable {
         do {
             let (body, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
-                return .alive
+                return .nothing
             }
             return Self.read(
                 status: http.statusCode,
@@ -737,7 +655,9 @@ final class DirectHomeConfirmer: Sendable {
                 body: body
             )
         } catch {
-            return Self.read(failure: error)
+            // No answer under the name's certificate, whatever the reason
+            // (a timeout, no route, another certificate): nobody has spoken.
+            return .nothing
         }
     }
 }
