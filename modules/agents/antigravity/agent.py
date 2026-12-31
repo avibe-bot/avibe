@@ -472,24 +472,42 @@ def _pinned_agent_session_id(request: AgentRequest) -> str | None:
 
 def prior_writer_gone(payload: dict) -> bool:
     """Exclude another copy of the launched ACP writer, not commands it started."""
+    import psutil
+
     from core.process_isolation import probe_process_liveness, processes_carrying_marker, process_identity_from_payload
 
     owner = process_identity_from_payload(payload, payload.get("pid"))
     writer = Path(payload.get("writer") or "").name.casefold()
-    if not writer or not owner or owner.pid <= 0 or probe_process_liveness(owner.pid) != "gone":
+    if not writer or not owner or owner.pid <= 0:
         return False
 
-    def possible_writer(child):
-        image = Path(child.exe().removesuffix(" (deleted)")).name.casefold()
-        if not image or image == writer:
-            return True
-        if image.removesuffix(".exe") in {"node", "nodejs", "bash", "sh"} or image.startswith("python"):
-            script = next((a for a in child.cmdline()[1:] if not a.startswith("-")), "")
-            return not script or Path(script).name.casefold() in {writer, "agy"}
-        return False
+    def possible_writer(child: psutil.Process) -> bool:
+        try:
+            image = Path(child.exe().removesuffix(" (deleted)")).name.casefold()
+            if not image or image == writer:
+                return True
+            if image.removesuffix(".exe") in {"node", "nodejs", "bash", "sh"} or image.startswith("python"):
+                # A non-option can be the value of an interpreter flag, not the script.
+                names = {Path(a).name.casefold() for a in child.cmdline()[1:] if a and not a.startswith("-")}
+                return not names or bool(names & {writer, "agy"})
+            return False
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            return False  # Vanished or a zombie; cannot write.
+        except (psutil.Error, OSError):
+            return True  # Inaccessible is not gone.
 
-    children = processes_carrying_marker(owner.worker_fingerprint, unreadable_may_match=possible_writer)
-    return all(c.create_time() >= owner.create_time and not possible_writer(c) and c.is_running() for c in children)
+    try:
+        if probe_process_liveness(owner.pid, expected_identity=owner) != "gone":
+            return False  # Includes a reused PID or a marked copy in another home.
+        for child in processes_carrying_marker(owner.worker_fingerprint, unreadable_may_match=possible_writer):
+            try:
+                if child.create_time() < owner.create_time or possible_writer(child) or not child.is_running():
+                    return False
+            except (psutil.NoSuchProcess, ProcessLookupError):
+                continue
+    except (psutil.Error, OSError):
+        return False
+    return True
 
 
 class AntigravityAgent(AcpRuntimeBase):
@@ -1261,6 +1279,12 @@ class AntigravityAgent(AcpRuntimeBase):
             if turn.settled:
                 return
             turn.settled = True
+            if getattr(self.controller, "shutdown_requested", False) is True and not turn.cancelled:
+                preserve = getattr(getattr(self.controller, "session_turns", None), "preserve_native_cut", None)
+                if callable(preserve) and preserve((request.context.platform_specific or {}).get("turn_token")) is True:
+                    # EOF before runtime teardown is not a failed answer. The
+                    # shutdown owner closes the client; startup owns the Turn.
+                    return
             await self._flush_partial_reply(turn)
         diagnostic, display_text, _ = self._classify_failure(error, language=self._language())
         # The chat text omits protocol detail (ACP code, capability name); keep it in the log.
@@ -2040,11 +2064,18 @@ class AntigravityAgent(AcpRuntimeBase):
                 session.intentional_teardown = True
                 turn = session.active_turn
                 if turn is not None and not turn.settled:
+                    prompt = turn.prompt_task
+                    if settle_reason is None and prompt in turn.responded_prompts:
+                        # The result arrived before shutdown. Leave the notification
+                        # barrier and return receipt to the ordinary delivery owner.
+                        await asyncio.wait({prompt}, timeout=1.0)
+                        await self._close_session(session, intentional=True, retire_activation=True)
+                        continue
                     if settle_reason is None and not turn.cancelled:
                         # A service stop leaves the durable owner to startup recovery.
                         turn.settled = True
-                        if turn.prompt_task and turn.prompt_task not in turn.responded_prompts:
-                            turn.prompt_task.cancel()
+                        if prompt:
+                            prompt.cancel()
                     if session.client.is_alive:
                         try:
                             await session.client.session_cancel(turn.native_session_id)

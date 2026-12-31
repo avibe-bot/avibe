@@ -32,6 +32,10 @@ from tests.test_ui_session_stream import isolated_state  # noqa: F401
         "build",
         "updated_writer",
         "script_writer",
+        "script_flags",
+        "vanished",
+        "denied",
+        "foreign",
         "script_server",
         "no_exe",
         "rebind",
@@ -84,11 +88,14 @@ def test_interrupted_acp_requires_current_evidence_and_no_writer(isolated_state,
 
     from types import SimpleNamespace
 
-    def probe(pid):
+    def probe(pid, *, expected_identity=None):
         assert pid == owner["pid"]
+        if expected_identity is not None:
+            assert expected_identity.create_time == owner["create_time"]
+            assert expected_identity.worker_fingerprint == owner["worker_fingerprint"]
         if case == "probe_error":
             raise OSError("unavailable")
-        return {"present": "alive", "unknown": "unknown"}.get(case, "gone")
+        return {"present": "alive", "unknown": "unknown", "foreign": "foreign"}.get(case, "gone")
 
     def survivors(marker, *, unreadable_may_match):
         assert marker == owner["worker_fingerprint"]
@@ -101,19 +108,35 @@ def test_interrupted_acp_requires_current_evidence_and_no_writer(isolated_state,
             "build": "make",
             "updated_writer": "agy (deleted)",
             "script_writer": "node",
+            "script_flags": "node",
+            "vanished": "python3",
+            "denied": "node",
             "script_server": "node",
             "no_exe": "",
             "unreadable": "",
         }.get(case)
         if exe is None:
             return []
+        # An interpreter may take an option value before its script. A marked
+        # command can also exit between the marker scan and the executable read.
+        def image():
+            import psutil
+
+            if case == "vanished":
+                raise psutil.NoSuchProcess(85002)
+            if case == "denied":
+                raise psutil.AccessDenied(85002)
+            return "/bin/" + exe if exe else ""
+
         child = SimpleNamespace(
-            exe=lambda: "/bin/" + exe if exe else "",
+            exe=image,
             create_time=lambda: 8 if case == "old_birth" else 12,
             is_running=lambda: True,
             cmdline=lambda: [exe, writer, "acp"] if case == "script_writer" else [exe, "/other/vite.js", "serve"],
         )
-        if case == "unreadable" and unreadable_may_match(child):
+        if case == "script_flags":
+            child.cmdline = lambda: [exe, "-r", "preload.js", writer, "acp"]
+        if case in {"unreadable", "denied"} and unreadable_may_match(child):
             raise PermissionError("unknown owner")
         return [child]
 
@@ -184,11 +207,12 @@ def test_interrupted_acp_requires_current_evidence_and_no_writer(isolated_state,
         assert len(cut.starts) == (2 if case == "second_cut" else 1)
         assert all(c.platform_specific["turn_token"] == cut.turn_id for c in cut.contexts)
         return
-    assert len(cut.starts) == int(case in {"server", "node", "curl", "build", "script_server", "rebind"})
+    assert len(cut.starts) == int(case in {"server", "node", "curl", "build", "script_server", "rebind", "vanished"})
 
 
 @pytest.mark.parametrize(
-    "mode", ["writing", "tool", "returned", "locked", "timeout", "shutdown", "rollback", "rollback_chat"]
+    "mode", ["writing", "tool", "returned", "locked", "timeout", "shutdown", "rollback", "rollback_chat",
+             "responded_shutdown", "early_eof"]
 )
 def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, monkeypatch, mode):
     from core import process_isolation
@@ -196,17 +220,14 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
     from core.controller import Controller
     from core.scheduled_tasks import TaskExecutionStore
     from core.session_turns import Turn
+    from core.vibe_agents import VibeAgentStore
     from storage.background import attach_agent_run_delivery_in_connection
     from tests.test_harness_failure_visibility import _drain_service
     from tests.test_backend_failure_retry import _notices
 
     monkeypatch.setattr(process_isolation, "processes_carrying_marker", lambda _, **kw: [])
-    message = {
-        "writing": "say_then_wait:partial",
-        "returned": "say:done",
-        "locked": "say:done",
-        "timeout": "say:done",
-    }.get(mode, "STEER_CHAIN")
+    finishes = mode in {"returned", "responded_shutdown", "locked", "timeout"}
+    message = "say_then_wait:partial" if mode in {"writing", "early_eof"} else "STEER_CHAIN"
     from sqlalchemy import update
     from storage import message_deliveries as deliveries
     from storage.models import agent_sessions, session_turns
@@ -214,6 +235,7 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
     cut = _accepted_turn(tmp_path, backend="antigravity")
     manager, sid, tid = cut.manager, cut.session_id, cut.turn_id
     manager.controller._session_id_from_context = Controller._session_id_from_context
+    manager.controller.vibe_agent_store = VibeAgentStore()
     runs = TaskExecutionStore()
     manager.controller.scheduled_task_service = _drain_service(tmp_path, manager.controller, runs.sqlite_backend, runs)
     run = None
@@ -261,7 +283,13 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
             seen = []
             original = cut.manager.record_acp_evidence
 
+            closing = asyncio.Event()
+            release = asyncio.Event()
+
             async def record(*args):
+                if args[-1] is None and mode == "responded_shutdown":
+                    closing.set()
+                    await release.wait()
                 if args[-1] is None and mode in {"locked", "timeout"}:
                     if mode == "timeout":
                         await asyncio.Event().wait()
@@ -271,9 +299,25 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
 
             cut.manager.record_acp_evidence = record
             task = h.start_turn(req)
-            if message == "say:done":
+            await h.wait_for_signal(h.controller.token_noted, task)
+            session = next(iter(h.agent._sessions.values()))
+            await session.active_turn.evidence
+            assert seen == [True] and witness()["pid"] == session.client.pid
+            assert witness()["writer"] == str(Path(session.spec.command[0]).resolve())
+            if finishes:
+                # A one-packet reply can arrive before its updates have drained;
+                # establish an open witness before releasing the response.
+                await session.client.send_request("test/steer", {
+                    "sessionId": session.native_session_id, "action": "finish", "text": "done",
+                })
+                if mode == "responded_shutdown":
+                    # Previous shutdown tests had no final at the cut. Block the
+                    # close receipt after the response, before either path delivers.
+                    await asyncio.wait_for(h.wait_for_signal(closing, task), 4)
+                    asyncio.get_running_loop().call_soon(release.set)
+                    await h.agent.shutdown_runtime()
                 await task
-                assert seen == ([True, False] if mode == "returned" else [True])
+                assert seen == ([True, False] if mode in {"returned", "responded_shutdown"} else [True])
                 assert [event[1] for event in h.controller.events("result")] == ["done"]
                 if mode in {"locked", "timeout"}:
                     context = cut.context(sid)
@@ -281,12 +325,16 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
                     await emit_output(manager.controller, context, TurnEnd(text=h.controller.events("result")[0][1]))
                     assert runs.get_run(run.id)["status"] == "succeeded"
             else:
-                await h.wait_for_signal(h.controller.token_noted, task)
-                session = next(iter(h.agent._sessions.values()))
-                await session.active_turn.evidence
-                assert seen == [True] and witness()["pid"] == session.client.pid
-                assert witness()["writer"] == str(Path(session.spec.command[0]).resolve())
-                if mode in {"shutdown", "rollback", "rollback_chat"}:
+                if mode == "early_eof":
+                    # The gateway can go before runtime teardown. The live error
+                    # path would publish partial narration and clear the indicator.
+                    h.controller.shutdown_requested = True
+                    h.agent._remove_ack_reaction = AsyncMock()
+                    session.client._process.stdin.close()
+                    await asyncio.wait_for(task, 5)
+                    assert not h.controller.events("assistant") and not h.controller.events("result")
+                    h.agent._remove_ack_reaction.assert_not_awaited()
+                elif mode in {"shutdown", "rollback", "rollback_chat"}:
                     manager.in_flight[sid] = Turn(task=task, context=req.context, logical_turn_id=tid)
                     assert await manager.release_for_service_shutdown() == 0
                     await h.agent.shutdown_runtime()
@@ -318,7 +366,7 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
             assert deliveries.get_turn(conn, tid)["state"] == "terminal"
         assert cut.starts == [(sid, "next")]
         assert cut.contexts[0].platform_specific["turn_token"] != tid
-    elif message != "say:done":
+    elif not finishes:
         assert len(cut.starts) == 1
         assert cut.contexts[0].platform_specific["turn_token"] == cut.turn_id
         # A letter or topic reply may already have reached its reader. Check
@@ -328,6 +376,10 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
             "Which step was running then is not known: a command may have taken effect. "
             "This is not a new request: the work goes on from here]"
         )
+        # Unknown steps are a native restart, not a Vibey job handoff.
+        assert cut.contexts[0].platform_specific["vibe_agent_id"] == agent
+        assert "vibey_execution" not in cut.contexts[0].platform_specific
+        assert "vibey_resume" not in cut.contexts[0].platform_specific
         if mode == "shutdown":
 
             async def finish():

@@ -8235,7 +8235,7 @@ class SessionTurnManager:
             # The Turn keeps the Agent and request it was accepted with, as a live Turn
             # does when the Session's Agent or its settings change: they reach the next Turn.
             resolved.platform_specific.update({"vibe_agent_name": agent.name, "vibe_agent_id": agent.id})
-            if execution and native_steps is None:
+            if execution and turn["backend"] == "vibey":
                 resolved.platform_specific["vibey_execution"] = execution
         async with self._session_launch_lock(session_id):
             projected = self.in_flight.get(session_id)
@@ -8256,7 +8256,7 @@ class SessionTurnManager:
                 managed_resume=_ManagedResume(receipt, restart_epoch),
             )
         projected = self.in_flight.get(session_id)
-        if native_steps is None and projected is not None and projected.logical_turn_id == turn_id:
+        if turn["backend"] == "vibey" and projected is not None and projected.logical_turn_id == turn_id:
             projected.task.add_done_callback(partial(self._after_rerun, session_id, projected))
         return True
 
