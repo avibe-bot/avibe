@@ -96,6 +96,10 @@ def _on(conn: Connection, key: str) -> bool:
     return not switched_off(conn, {key})
 
 
+def _on(conn: Connection, key: str) -> bool:
+    return bool(enabled_switches(conn, {key}) if _ONLY_WHERE_ASKED else not switched_off(conn, {key}))
+
+
 def every_session(conn: Connection) -> bool:
     return _on(conn, _EVERY_SESSION)
 
