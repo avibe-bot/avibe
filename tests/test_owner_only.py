@@ -367,10 +367,194 @@ async def test_step2_sessionless_mail_log_and_purge_fail_closed_without_deleting
     # Sessionless Personal Member CAN read log and purge.
     ok_log = await cli_requests.handle_control_request(controller, req("mail.log", log_args))
     assert ok_log["payload"].get("ok") is True and len(ok_log["payload"]["letters"]) == 1
+    # Unreadable/corrupt config (not FileNotFoundError) fails closed without deleting, even locally.
+    monkeypatch.setattr(V2Config, "load", classmethod(lambda cls, **kw: (_ for _ in ()).throw(OSError("corrupt"))))
+    for actor in (AuthorizationContext(instance_role="owner"), personal_member):
+        monkeypatch.setattr(cli, "_cli_invocation_authority", lambda env, a=actor: a)
+        corrupt_res = await cli_requests.handle_control_request(controller, req("mail.purge", purge_args))
+        assert corrupt_res["payload"].get("ok") is not True
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM mail_letters").scalar() == 1
+    # Organization Avibe: Owner CAN still read/purge pre-org letters; Member is refused (zero deletion).
+    org_cfg = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(
+        instance_id="inst-org", instance_kind="organization",
+    )))
+    monkeypatch.setattr(V2Config, "load", classmethod(lambda cls, **kw: org_cfg))
+    org_member = AuthorizationContext(
+        is_remote=True, instance_role="member", subject="om1",
+        instance_id="inst-org", instance_kind="organization", instance_access_source="organization_group",
+    )
+    monkeypatch.setattr(cli, "_cli_invocation_authority", lambda env: org_member)
+    assert (await cli_requests.handle_control_request(controller, req("mail.purge", purge_args)))["payload"].get("ok") is not True
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM mail_letters").scalar() == 1
+    org_owner = AuthorizationContext(
+        is_remote=True, instance_role="owner", subject="oo1",
+        instance_id="inst-org", instance_kind="organization", instance_access_source="owner",
+    )
+    monkeypatch.setattr(cli, "_cli_invocation_authority", lambda env: org_owner)
+    assert (await cli_requests.handle_control_request(controller, req("mail.log", log_args)))["payload"].get("ok") is True
+    # Restore Personal config and verify Personal Member purge succeeds.
+    monkeypatch.setattr(V2Config, "load", classmethod(lambda cls, **kw: cfg))
+    monkeypatch.setattr(cli, "_cli_invocation_authority", lambda env: personal_member)
     ok_purge = await cli_requests.handle_control_request(controller, req("mail.purge", purge_args))
     assert ok_purge["payload"].get("ok") is True and ok_purge["payload"]["deleted"] == 1
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT count(*) FROM mail_letters").scalar() == 0
+
+
+def test_step2_unreadable_config_fails_closed_without_500(tmp_path, monkeypatch):
+    """Mailbox lead #1 & GPT P2 regression: an unforeseen config error never 500s ordinary pages
+    or /api/*, fails closed on mail flags/first_letters, and can_read_letters(None) is False."""
+    from config.v2_config import V2Config
+    from config.v2_settings import SettingsStore
+    from core import mail_key_notices, mail_names, web_push_notifications
+    from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from tests.test_member_management_parity import _save_config
+    from vibe import mailboxes
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    dispose_cached_sqlite_engines()
+    _save_config(tmp_path, paired=True, instance_kind="personal")
+    ensure_sqlite_state()
+    SettingsStore.reset_instance()
+    monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
+    monkeypatch.setattr(mail_names, "letters_released", lambda conn: True)
+    fake_first = [{"id": "fl1", "letter": "L1", "address": "a@b", "partner": "main", "name": "Main", "at": "2026-12-31T00:00:00Z", "rang_at": "2026-12-31T00:00:00Z", "text": "secret"}]
+    monkeypatch.setattr(mail_key_notices, "rows", lambda conn: list(fake_first))
+
+    # Contextless quote read NEVER admits letters even on Personal.
+    assert mailboxes.can_read_letters(None) is False
+
+    # Unforeseen settings error fails closed with 200 (never 500) and zero mail exposure.
+    monkeypatch.setattr(V2Config, "read_network", classmethod(lambda cls, **kw: (_ for _ in ()).throw(RuntimeError("unexpected settings failure"))))
+    client = ui_server.app.test_client()
+    assert client.get("/health").status_code == 200
+    sess = client.get("/api/session")
+    assert sess.status_code == 200 and not sess.get_json().get("letters")
+    inbox = client.get("/api/inbox?counts_only=1")
+    assert inbox.status_code == 200 and "first_letters" not in inbox.get_json()
+    with get_cached_sqlite_engine().connect() as conn:
+        assert web_push_notifications.first_letters(conn, None) == 0
+    dispose_cached_sqlite_engines()
+
+
+def test_step2_sse_stream_carries_human_admission_after_dispatch(tmp_path, monkeypatch):
+    """GPT P1 regression: real /api/events stream iteration delivers mail events + quote.letter +
+    first_letters badge to human Personal Members, and drops/redacts all three for Agent headers
+    and Organization Members even after request _g_var resets."""
+    import json
+    from config.v2_settings import SettingsStore
+    from core import mail_key_notices, mail_list, mail_names
+    from core.inbox_events import MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT
+    from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.models import agent_sessions, messages
+    from tests.test_bot_instance_access import BASE, remote_session_cookie
+    from tests.test_member_management_parity import _save_config
+    from vibe import remote_access
+    from vibe.sse_broker import broker
+    from vibe.ui_compat import TEST_REMOTE_ADDR_HEADER
+
+    monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
+    monkeypatch.setattr(mail_names, "letters_released", lambda conn: True)
+    fake_first = [{"id": "fl1", "letter": "L1", "address": "stranger@other", "partner": "main", "name": "Main", "at": "2026-12-31T00:00:00Z", "rang_at": "2026-12-31T00:00:00Z", "text": "secret preview"}]
+    monkeypatch.setattr(mail_key_notices, "rows", lambda conn: list(fake_first))
+    secret_title = "TOP-SECRET-LETTER-TITLE"
+    monkeypatch.setattr(
+        mail_list,
+        "quoted",
+        lambda conn, refs, reader=None: {"L1": {"id": "L1", "title": secret_title, "sender": "alice@other", "preview": "secret words"}},
+    )
+
+    personal_home = tmp_path / "personal-sse"
+    personal_home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(personal_home))
+    dispose_cached_sqlite_engines()
+    cfg = _save_config(personal_home, paired=True, instance_kind="personal")
+    ensure_sqlite_state()
+    SettingsStore.reset_instance()
+
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.insert().values(
+            id="ses_chat1", agent_backend="vibey", agent_variant="default",
+            session_anchor="ses_chat1", native_session_id="ses_chat1",
+            title="Chat", status="active", metadata_json="{}",
+            created_at="2026-12-31T00:00:00Z", updated_at="2026-12-31T00:00:00Z",
+            last_active_at="2026-12-31T00:00:00Z",
+        ))
+        conn.execute(messages.insert().values(
+            id="m1", session_id="ses_chat1", platform="avibe", author="user", type="user",
+            content_text="see letter",
+            content_json=json.dumps({
+                "_chat_quote": {
+                    "message_id": "letter:L1", "author": "letter",
+                    "at": "2026-12-31T00:00:00Z", "version": None, "span": None, "form": 2,
+                    "letter": {"id": "L1"},
+                }
+            }),
+            metadata_json="{}",
+            created_at="2026-12-31T00:00:00Z", updated_at="2026-12-31T00:00:00Z",
+        ))
+
+    def _ws_headers(role: str, extra: dict[str, str] | None = None):
+        cookie_val = remote_session_cookie(
+            cfg, f"{role}@example.com", role, role=role,
+            access_source="owner" if role == "owner" else "email",
+        )
+        hdrs = {
+            "Origin": BASE,
+            "Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie_val}",
+            TEST_REMOTE_ADDR_HEADER: "203.0.113.10",
+        }
+        if extra:
+            hdrs.update(extra)
+        return hdrs
+
+    ws_url = BASE.replace("https://", "wss://") + "/api/events"
+    msg_payload = {
+        "id": "m1", "session_id": "ses_chat1", "type": "user",
+        "text": "see letter", "quote": {"kind": "letter", "message_id": "L1", "at": "2026-12-31T00:00:00Z", "letter": {"id": "L1"}},
+    }
+
+    # 1. Human Personal Member receives mail refetch events, full quote.letter, and first_letters badge.
+    with ui_server.app.test_client().websocket_connect(ws_url, headers=_ws_headers("member")) as sock:
+        for _ in range(3):
+            sock.receive_text()
+        broker.publish(MAILBOXES_UPDATED_EVENT, {})
+        broker.publish(MAIL_FRIENDS_UPDATED_EVENT, {})
+        broker.publish("message.new", msg_payload)
+        broker.publish("inbox.unread.changed", {})
+        frames = [sock.receive_text() for _ in range(4)]
+    assert any(f"event: {MAILBOXES_UPDATED_EVENT}" in f for f in frames)
+    assert any(f"event: {MAIL_FRIENDS_UPDATED_EVENT}" in f for f in frames)
+    msg_frame = next(f for f in frames if "event: message.new" in f)
+    assert secret_title in msg_frame
+    unread_frame = next(f for f in frames if "event: inbox.unread.changed" in f)
+    unread_data = json.loads(unread_frame.split("data: ", 1)[1])["data"]
+    assert unread_data["badge_total"] >= 1
+
+    # 2. Signed Personal Member carrying X-Avibe-Session-Id or X-Avibe-Delegated-Caller:
+    #    drops mail.* refetch events, redacts quote.letter, and excludes first_letters from badge_total.
+    for extra in ({"X-Avibe-Session-Id": "ses_main"}, {"X-Avibe-Delegated-Caller": "1"}):
+        with ui_server.app.test_client().websocket_connect(ws_url, headers=_ws_headers("member", extra)) as sock:
+            for _ in range(3):
+                sock.receive_text()
+            broker.publish(MAILBOXES_UPDATED_EVENT, {})
+            broker.publish(MAIL_FRIENDS_UPDATED_EVENT, {})
+            broker.publish("message.new", msg_payload)
+            broker.publish("inbox.unread.changed", {})
+            got = [sock.receive_text(), sock.receive_text()]
+        assert all(MAILBOXES_UPDATED_EVENT not in f and MAIL_FRIENDS_UPDATED_EVENT not in f for f in got)
+        msg_frame = next(f for f in got if "event: message.new" in f)
+        msg_data = json.loads(msg_frame.split("data: ", 1)[1])["data"]
+        assert msg_data["quote"]["kind"] == "letter" and msg_data["quote"]["state"] == "ok"
+        assert "letter" not in msg_data["quote"] and secret_title not in msg_frame
+        unread_frame = next(f for f in got if "event: inbox.unread.changed" in f)
+        assert json.loads(unread_frame.split("data: ", 1)[1])["data"]["badge_total"] == 0
+    dispose_cached_sqlite_engines()
 
 
 def test_step2_first_letter_badge_reconciliation_fans_out_between_personal_managers(monkeypatch):
@@ -415,3 +599,54 @@ def test_step2_first_letter_badge_reconciliation_fans_out_between_personal_manag
     # Organization Avibe fans out to nobody.
     cfg.remote_access.vibe_cloud.instance_kind = "organization"
     assert web_push_notifications._other_personal_manager_badges("remote:owner-1") == {}
+
+
+def test_step2_own_avibe_decisions_stay_owner_only(tmp_path, monkeypatch):
+    """Product Option A (product/52209): POST /api/mail/friends/own and unblocking a repudiated
+    own Avibe stay Owner-only, and GET /api/mail/friends/count excludes own_asks for Managers."""
+    import json
+    from config.v2_settings import SettingsStore
+    from core import mail_friends as grants, mail_names, mail_own
+    from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from tests.test_bot_instance_access import call as signed_call, signed_client
+    from tests.test_member_management_parity import _save_config
+    from vibe.authorization import HttpAuthorizationPolicy, http_authorization_policy
+    from vibe.mail_friends import _book
+    from core.mail import MailStore
+
+    assert http_authorization_policy("POST", "/api/mail/friends/own") == HttpAuthorizationPolicy("owner")
+
+    home = tmp_path / "own-opt-a"
+    home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    dispose_cached_sqlite_engines()
+    cfg = _save_config(home, paired=True, instance_kind="personal")
+    ensure_sqlite_state()
+    SettingsStore.reset_instance()
+    monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
+    monkeypatch.setattr(mail_names, "letters_released", lambda conn: True)
+
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 31, tzinfo=timezone.utc)
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        book = _book(conn, MailStore(engine, cfg), cfg)
+        grants._put(conn, book.scope, mail_own.ASK, "inst-other", {"label": "attic", "at": now.isoformat()}, now)
+        grants._put(conn, book.scope, mail_own.NO, "inst-repudiated", {"label": "loft", "wary": True}, now)
+        repudiated_block_id = grants._put(
+            conn, book.scope, "blocked", "inst-repudiated",
+            {"label": "loft", "address": "main", "name": None}, now,
+        )
+
+    member = signed_client(cfg, "member")
+    owner = signed_client(cfg, "owner")
+    # 1. POST /api/mail/friends/own is refused (403) for a Personal Member.
+    assert signed_call(member, "POST", "/api/mail/friends/own", json={"id": "ask-1", "answer": "not_mine"}).status_code == 403
+    # 2. GET /api/mail/friends/count excludes own_asks for a Member, includes them for Owner.
+    assert signed_call(member, "GET", "/api/mail/friends/count").get_json() == {"waiting": 0}
+    assert signed_call(owner, "GET", "/api/mail/friends/count").get_json() == {"waiting": 1}
+    # 3. POST /api/mail/friends/unblock on a repudiated own Avibe is refused (403) for a Member.
+    assert signed_call(member, "POST", "/api/mail/friends/unblock", json={"id": repudiated_block_id}).status_code == 403
+    dispose_cached_sqlite_engines()

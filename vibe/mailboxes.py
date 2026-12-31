@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import BoundedSemaphore
 from time import monotonic, sleep
 
@@ -23,26 +24,48 @@ from vibe.binding_admission import reset_in_progress
 from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
 
 
+_mail_read_admitted_var: ContextVar[bool | None] = ContextVar("avibe_mail_read_admitted", default=None)
+
+
+@contextmanager
+def mail_read_admission(admitted: bool | None):
+    """Carry a stream's captured human-mail admission decision across worker threads."""
+    token = _mail_read_admitted_var.set(admitted)
+    try:
+        yield
+    finally:
+        _mail_read_admitted_var.reset(token)
+
+
 def is_organization_instance(context: AuthorizationContext | None = None) -> bool:
-    """True when the caller or this Avibe's configured pairing is an Organization instance."""
+    """True when the caller or this Avibe's configured pairing is an Organization instance.
+
+    Fails closed on unreadable/corrupt config (only genuine ``FileNotFoundError`` is treated
+    as an unpaired local Personal Avibe).
+    """
     if context is not None and context.instance_kind == "organization":
         return True
     try:
         cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
     except FileNotFoundError:
         return False
-    except (OSError, ValueError):
-        return bool(context is not None and context.is_remote)
+    except Exception:
+        logger.warning("Mailbox: failed to read network config for organization check; failing closed", exc_info=True)
+        return True
     return cloud.instance_kind == "organization"
 
 
 def can_read_letters(context: AuthorizationContext | None) -> bool:
     """True iff a human Personal manager may see letter metadata/previews on this path.
 
-    Honors the active HTTP request's ``g.mail_human_admitted`` decision (blocking Agent/delegated
-    headers such as ``X-Avibe-Session-Id`` or ``X-Avibe-Delegated-Caller``) as well as ambient
-    ``current_invocation_authority()``, role/subject checks, and Organization exclusion.
+    Honors a stream's captured ``mail_read_admission`` ContextVar and the active HTTP
+    request's ``g.mail_human_admitted`` decision (blocking Agent/delegated headers such as
+    ``X-Avibe-Session-Id`` or ``X-Avibe-Delegated-Caller``), as well as ambient
+    ``current_invocation_authority()``, explicit non-None authority, role/subject checks,
+    and Organization exclusion.
     """
+    if _mail_read_admitted_var.get() is False:
+        return False
     from vibe.ui_compat import _g_var
 
     http_g = _g_var.get(None)
@@ -50,11 +73,12 @@ def can_read_letters(context: AuthorizationContext | None) -> bool:
         return False
     if current_invocation_authority() is not None:
         return False
-    if context is not None:
-        try:
-            require_manager(context)
-        except InstanceAuthorizationError:
-            return False
+    if context is None:
+        return False
+    try:
+        require_manager(context)
+    except InstanceAuthorizationError:
+        return False
     return not is_organization_instance(context)
 
 

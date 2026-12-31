@@ -20,7 +20,13 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy, retry_sqlite_write
 from storage.device_registry import pairing_retired
 from vibe.account_session_revoke import pairing_epoch
-from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context, require_manager
+from vibe.authorization import (
+    AuthorizationContext,
+    InstanceAuthorizationError,
+    current_invocation_authority,
+    instance_owner_context,
+    require_manager,
+)
 from vibe.mailboxes import availability, owner_access
 from vibe.remote_access import device_binding
 from vibe.system_secrets import (
@@ -137,6 +143,9 @@ def quotable(get_engine, context: AuthorizationContext, uid: str, bot: str | Non
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_manager(context)
+    is_owner = context.is_instance_owner
+    if action == "own" and not is_owner:
+        raise InstanceAuthorizationError("owner")
     reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "file", "threads", "thread")
 
     @contextmanager
@@ -224,7 +233,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 settings.validate(action, data)
                 return settings.letter(conn, book, data["id"], data["bot"], data.get("at"))
             if reading:
-                return settings.read(conn, book, count=action == "count")
+                return settings.read(conn, book, count=action == "count", is_owner=is_owner)
             settings.validate(action, data)
             if action == "find" and (ordinary := settings.find_outside(conn, book, data)):
                 return ordinary
@@ -255,7 +264,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
 
         def apply():
             with admitted(write=True, expected=scope) as (conn, book, _, _):
-                return settings.apply(conn, book, action, data, target, peer, same_owner)
+                return settings.apply(conn, book, action, data, target, peer, same_owner, is_owner=is_owner)
 
         return retry_sqlite_write(apply)
 

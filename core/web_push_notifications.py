@@ -1404,8 +1404,10 @@ def first_letters(conn, context: AuthorizationContext | None) -> int:
     """How many of them stand in the Inbox. For human Personal managers; no context is this computer."""
     from core import mail_key_notices
     from vibe import mailboxes
+    from vibe.authorization import instance_owner_context
 
-    return len(mail_key_notices.rows(conn)) if mailboxes.can_read_letters(context) else 0
+    effective = instance_owner_context() if context is None else context
+    return len(mail_key_notices.rows(conn)) if mailboxes.can_read_letters(effective) else 0
 
 
 def _owner_delivery_lock(user_key: str):

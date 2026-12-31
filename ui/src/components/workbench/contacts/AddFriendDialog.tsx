@@ -485,7 +485,7 @@ export function AddFriendDialog({
                   avibe: halves?.avibe,
                 })}
               </p>
-              {activePairRefusal ? (
+              {activePairRefusal && isOwner ? (
                 <Button variant="secondary" size="xs" className="self-start" asChild>
                   <ContactsActionLink href={PAIR_AVIBE_HREF} onNavigate={onNavigate}>
                     {t('letters.mailbox.open.goPair')}
@@ -493,7 +493,7 @@ export function AddFriendDialog({
                 </Button>
               ) : null}
             </div>
-          ) : activePairRefusal ? (
+          ) : activePairRefusal && isOwner ? (
             <Button variant="secondary" size="xs" className="self-start" asChild>
               <ContactsActionLink href={PAIR_AVIBE_HREF} onNavigate={onNavigate}>
                 {t('letters.mailbox.open.goPair')}

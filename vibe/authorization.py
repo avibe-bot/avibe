@@ -143,7 +143,7 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         # policy-less Agents under private Organization ACLs. Both change who has access.
         r"|POST /api/wechat/qr_login/(start|poll)|\w+ /api/agent-onboarding", ()),
     "unbinding, transfer and the address": (
-        r"\w+ /api/remote-access/(unbind|rebind|claims|vibe-cloud)(/.+)?|\w+ /api/instance-address(/.+)?",
+        r"\w+ /api/remote-access/(unbind|rebind|claims|vibe-cloud)(/.+)?|\w+ /api/instance-address(/.+)?|POST /api/mail/friends/own",
         (("remote", "login"), ("remote", "pair"), ("remote", "rebind"), ("remote", "reset"))),
     "Passkey and Protected": (
         r"POST /api/vault/(setup|passkey-diagnostics|passkey/.+|authz/factors/webauthn(/options)?|secrets/[^/]+/upgrade-protection/.+)"
@@ -560,7 +560,9 @@ def can_receive_workbench_event(
         if event_type in {MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT}:
             require_manager(context)
             resolved = context if isinstance(context, AuthorizationContext) else context_from_session_payload(context)
-            if resolved.instance_kind == "organization":
+            from vibe.mailboxes import is_organization_instance
+
+            if is_organization_instance(resolved):
                 return False
         else:
             require_instance_role(context, required_workbench_event_role(event_type))

@@ -336,12 +336,16 @@ def _put_out(row, was):
     return dict(id=row.id, at=row.created_at, was=was, avibe=data["label"], name=data["name"] or None, address=f"{data['address']}@{data['label']}")
 
 
-def read(conn, book: Friends, *, count: bool) -> dict:
+def read(conn, book: Friends, *, count: bool, is_owner: bool = True) -> dict:
     now = mail._now().isoformat()
     if count:
-        waiting = select(func.count()).select_from(work).filter_by(**book.scope).where(
-            work.c.kind.in_(("proposal", mail_own.ASK)),  # An answered question may have a day of its own, and counts no more.
-            (work.c.kind != mail_own.ASK) & (work.c.due_at > now) | mail_own.open_question(book.scope))
+        if is_owner:
+            waiting = select(func.count()).select_from(work).filter_by(**book.scope).where(
+                work.c.kind.in_(("proposal", mail_own.ASK)),  # An answered question may have a day of its own, and counts no more.
+                (work.c.kind != mail_own.ASK) & (work.c.due_at > now) | mail_own.open_question(book.scope))
+        else:
+            waiting = select(func.count()).select_from(work).filter_by(**book.scope, kind="proposal").where(
+                work.c.due_at > now)
         return dict(waiting=conn.scalar(waiting))
     result = dict(cannot_check=False, friends=[], proposals=[], blocked=[])
     names = _partners(conn)
@@ -534,7 +538,7 @@ def _add_beside(conn, book, name, label, now, *, wrote=None, confirmed=False, **
     return _one(conn, book, friend.instance_id, name)
 
 
-def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer | None, same_owner) -> dict:
+def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer | None, same_owner, *, is_owner: bool = True) -> dict:
     now, uid = mail._now(), data.get("id")
     if address := _ordinary(conn, action, data):
         return mail_people.add(conn, book.scope, address, now, nickname=data.get("name") or None, remark=data.get("remark") or None,
@@ -563,6 +567,9 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         conn.execute(work.delete().filter_by(**book.scope, id=uid))
         grants.changed(conn)
     elif action == "own":
+        if not is_owner:
+            from vibe.authorization import InstanceAuthorizationError
+            raise InstanceAuthorizationError("owner")
         instance = (conn.scalar(select(friends.c.instance_id).filter_by(**book.scope, entry_id=uid))
                     or conn.scalar(select(work.c.slot).filter_by(**book.scope, id=uid)))
         mail_own.OwnAvibes(book).answer(conn, uid, data["answer"] == "mine")
@@ -575,6 +582,9 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         raise MailError("invalid_request")  # It is his. There is one way out, 「不是我的」.
     elif action in ("block", "unblock", "hand_over"):
         let_go = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid)) if action == "unblock" else None
+        if let_go and not is_owner and grants._entry(conn, book.scope, mail_own.NO, let_go) is not None:
+            from vibe.authorization import InstanceAuthorizationError
+            raise InstanceAuthorizationError("owner")
         person = mail_people.find(conn, book.scope, uid) if action == "block" else None
         if person:
             held = json.loads(person.payload_json)

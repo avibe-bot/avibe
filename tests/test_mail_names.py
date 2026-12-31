@@ -700,6 +700,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch, ask
 def test_released_session_flag_needs_ownership_not_pairing(management_http, monkeypatch):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_secret = ""
+    config.remote_access.vibe_cloud.instance_kind = ""
     config.save()
     client = ui_server.app.test_client()
     assert client.get("/api/session").get_json()["letters"]
@@ -722,6 +723,10 @@ def test_authorization_precedes_release_and_validation(management_http, monkeypa
                                   instance_id="not-current", subject="subject")
     with pytest.raises(InstanceAuthorizationError):
         mailboxes.availability(direct, V2Config.load())
+    assert not can_receive_workbench_event(direct, "mail.mailboxes.updated")
+    personal_cfg = V2Config.load()
+    personal_cfg.remote_access.vibe_cloud.instance_kind = "personal"
+    personal_cfg.save()
     assert can_receive_workbench_event(direct, "mail.mailboxes.updated")
     with invocation_authority(owner), pytest.raises(InstanceAuthorizationError):
         mailboxes.authorize(owner, True, {})

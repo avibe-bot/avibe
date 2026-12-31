@@ -24,6 +24,17 @@ def manager():
     return authority
 
 
+def history_manager():
+    """Who may inspect or purge local mail history: any Personal manager, or an Organization Avibe's true Owner."""
+    authority = current_invocation_authority() or instance_owner_context()
+    require_manager(authority)
+    if authority.instance_kind == "organization" and not (
+        authority.is_instance_owner and (not authority.is_remote or authority.instance_access_source == "owner")
+    ):
+        raise InstanceAuthorizationError("owner")
+    return authority
+
+
 def offered(conn) -> bool:
     try:
         authority = manager()

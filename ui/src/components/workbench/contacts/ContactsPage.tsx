@@ -185,6 +185,7 @@ export function ContactsPage({
   const routeActive = useRouteSurfaceActive();
 
   const canManage = capabilities.can_manage_instance === true;
+  const isOwner = capabilities.is_instance_owner === true;
   const canReadBots = capabilities.can_read_instance === true || canManage;
   const canReadWaits = capabilities.can_chat === true;
   const canReadRunning = capabilities.can_use_agents === true;
@@ -789,9 +790,9 @@ export function ContactsPage({
   const outsideFriends = useMemo(
     () =>
       lettersEnabled && friendsState.available
-        ? buildFriendRows(friendsState.friends, t, now, resolveBotName)
+        ? buildFriendRows(friendsState.friends, t, now, resolveBotName, isOwner)
         : [],
-    [lettersEnabled, friendsState.available, friendsState.friends, t, now, resolveBotName],
+    [lettersEnabled, friendsState.available, friendsState.friends, t, now, resolveBotName, isOwner],
   );
 
   const ownRows = useMemo(
@@ -814,7 +815,7 @@ export function ContactsPage({
     if (!lettersEnabled) return null;
     if (friendsState.loaded) {
       if (friendsState.available) {
-        return friendsState.proposals.length + friendsState.ownAsks.length;
+        return friendsState.proposals.length + (isOwner ? friendsState.ownAsks.length : 0);
       }
       if (friendsState.reason !== null) return 0;
     }
@@ -827,6 +828,7 @@ export function ContactsPage({
     return null;
   }, [
     lettersEnabled,
+    isOwner,
     friendsState.loaded,
     friendsState.available,
     friendsState.reason,
@@ -1080,8 +1082,12 @@ export function ContactsPage({
               ? {
                   avibe: ownMatch.avibe,
                   friend: ownMatch.friend,
-                  onNotMine: () => answerOwnCard(targetId, 'not_mine'),
-                  onMine: () => answerOwnCard(targetId, 'mine'),
+                  ...(isOwner
+                    ? {
+                        onNotMine: () => answerOwnCard(targetId, 'not_mine'),
+                        onMine: () => answerOwnCard(targetId, 'mine'),
+                      }
+                    : {}),
                 }
               : null
           }
@@ -1126,8 +1132,8 @@ export function ContactsPage({
           now={now}
           onOpenQuietBox={(senderId) => openMail({ tab: 'junk', card: senderId })}
           wasOwn={blockedMatch?.was === 'own'}
-          onMine={(id) => answerOwnCard(id, 'mine')}
-          accountHref={AVIBE_BOT_APP_URL}
+          onMine={isOwner ? (id) => answerOwnCard(id, 'mine') : undefined}
+          accountHref={isOwner ? AVIBE_BOT_APP_URL : null}
           onUnblock={handleUnblockFriend}
           onRetryRefresh={() => void friendsState.refresh()}
           onBack={!isDesktop || cardFromMail ? handleCardBack : undefined}
@@ -1146,7 +1152,15 @@ export function ContactsPage({
     waitsHere && friendsState.ownAsks.length + keptHere.length > 0 ? (
       <>
         {friendsState.ownAsks.map((ask) => (
-          <OwnQuestion key={ask.id} ask={ask} now={now} pending={friendsState.isPending(ask.id)} focused={askId === ask.id} onAnswer={(answer) => handleAnswerOwn(ask.id, answer)} />
+          <OwnQuestion
+            key={ask.id}
+            ask={ask}
+            now={now}
+            pending={friendsState.isPending(ask.id)}
+            focused={askId === ask.id}
+            isOwner={isOwner}
+            onAnswer={isOwner ? (answer) => handleAnswerOwn(ask.id, answer) : undefined}
+          />
         ))}
         {keptHere.map((item) => (
           <KeptInContacts key={item.id} id={item.id} avibe={item.avibe} accountHref={AVIBE_BOT_APP_URL} />
@@ -1209,6 +1223,7 @@ export function ContactsPage({
         ownPartners={ownRows}
         ownQuestions={ownQuestions}
         onSelectOwn={handleSelectOwn}
+        isOwner={isOwner}
         outsideFriends={outsideFriends}
         proposals={proposals}
         blocked={blockedRows}
