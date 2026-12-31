@@ -268,6 +268,7 @@ async def test_received_native_error_keeps_the_text_and_settles_only_future_requ
         # As inside an HTTP stream: the kind decides whether Vibey goes on after the text it has.
         assert not error.retryable and error.partial.content[0].text == 'partial answer'
         assert error.continuable is (code != 'unauthorized'), error
+        assert error.partial.error_kind == error.kind
         assert len(hub.frames) == len(obs.attempts) == 1 and not req.successful_wires
         assert obs.attempts[0]['outcome'] == 'upstream_error' and obs.attempts[0]['engine_create_bytes'] is None
         assert 'turn_received' not in hub.gateway._native.launches
@@ -333,6 +334,7 @@ async def test_stop_after_native_text_releases_the_actual_half_open_owner(engine
             assert turn not in hub.gateway._turn_requests and service.adapter._transports_idle.is_set()
             assert not service.adapter._engine_admission.leases and not recovery.annotations(service.store.load())[source.id, source.models[0].id].in_flight
             assert len(hub.frames) == len(req.thread_observation.attempts) == 1 and not req.successful_wires
+            assert not native.resting  # A person's Stop is no fault of the Source.
         finally:
             await adapter.aclose()
 

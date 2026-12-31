@@ -401,6 +401,7 @@ class NativeGateway:
         work = None
         received = None
         gen = None
+        ended_here = False
         disposition = {"disposition": "unknown"}  # Including cancellation or unexpected loss after send starts.
         registry = self.gateway.correlation
         terminal = registry.gateway_terminalizer(backend="vibey", token=token, request_metadata={"avibe_turn_id": turn})
@@ -535,8 +536,12 @@ class NativeGateway:
                         self.pool.invalidate(binding.session)
                         disposition['reusable'] = False
             except NotSent:
+                ended_here = True  # After the write only our own authority says this.
                 disposition = {"disposition": "unknown"} if work is not None and work.attempted else FRESH
             except AmbiguousWrite:
+                # A Stop, a reader that has gone or a replaced engine says nothing about the Source.
+                ended_here = (not self._owns(token, turn, grant) or request.transport is None
+                              or request.transport.is_closing() or not adapter.supervisor.native_route_current(route))
                 disposition = {"disposition": "unknown"}
             finally:
                 if work is not None and work.attempted:
@@ -585,10 +590,11 @@ class NativeGateway:
                 else:
                     terminal.hand_back()
             kind = disposition["disposition"]
-            self._learn(
-                grant.identity, binding, kind, parent=parent, sent=work is not None and work.attempted, failed=received is not None,
-                frame_bytes=disposition.get("frame_bytes", 0),
-            )
+            if not ended_here:
+                self._learn(
+                    grant.identity, binding, kind, parent=parent, sent=work is not None and work.attempted,
+                    failed=received is not None, frame_bytes=disposition.get("frame_bytes", 0),
+                )
             if kind in ("not_sent", "not_begun"):
                 # No answer has begun. Ordinary HTTP sends the full request, and a refusal is classified,
                 # explained and moved to the next Source there, not a second time here.

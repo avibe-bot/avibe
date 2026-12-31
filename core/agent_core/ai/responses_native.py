@@ -16,7 +16,10 @@ from core.agent_core.messages import AssistantMessage
 from core.handlers.model_hub.native_content import classify, pin_headers
 from core.handlers.model_hub.native_error import ReceivedUpstreamError
 
-from ._common import CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_network, _unique_json_object, close_opening, resolve_served_origin, upload_receipt
+from ._common import (
+    CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_network, _partial_with_error, _unique_json_object, close_opening,
+    resolve_served_origin, upload_receipt,
+)
 from .provider import Done, ProviderError
 from .responses_history import HistoryWitness, RecoveryWindow, DeltaOutcome
 from .sse import SSEEvent, DEFAULT_MAX_PENDING_LINE_SIZE
@@ -297,8 +300,10 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                     _parents[session] = _HTTP_NEXT
                 # What an incomplete answer means (its length, a filter) only the ordinary road tells.
                 kind = "network" if error.code == "incomplete" else None
-                yield replace(assembler.error(error.message, kind=kind, code=error.code, status=error.status or None),
-                              message=error.message)
+                yield _partial_with_error(replace(
+                    assembler.error(error.message, kind=kind, code=error.code, status=error.status or None),
+                    message=error.message,
+                ))
                 return
             except FullHTTPHandback as handback:
                 # HTTP is the last send. No answer has begun, whether the parent was forgotten before or not.
@@ -330,7 +335,7 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
         yield (
             assembler.aborted(cancel.reason)
             if cancel.cancelled
-            else assembler.error("Native Responses delivery could not be confirmed", kind="network")
+            else _partial_with_error(assembler.error("Native Responses delivery could not be confirmed", kind="network"))
         )
     finally:
         if _parents.get(session) is owner:

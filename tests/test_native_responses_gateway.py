@@ -640,6 +640,28 @@ async def test_a_source_that_does_not_take_this_road_rests(engine, tmp_path, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["stop", "engine"])
+async def test_an_answer_cut_off_on_this_machine_rests_no_source(engine, tmp_path, monkeypatch, ended_by):
+    async def peer(sock, event):
+        if ended_by == "stop":
+            hub.gateway._native.finish("turn_cut", True)
+        else:
+            hub.supervisor._config_generation += 1  # Another configuration or another engine.
+            await sock.close()
+        return True
+
+    async with fixture_hub(tmp_path, monkeypatch, mode=peer) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "ses_cut", "turn_cut"))
+        accept(engine, "turn_cut")
+        if ended_by == "stop":
+            with pytest.raises(aiohttp.ClientError):  # The request itself is ended.
+                await exchange(client, hop)
+        else:
+            assert await exchange(client, hop) == [{"disposition": "unknown"}]
+        assert len(hub.frames) == 1 and not hub.gateway._native.resting
+
+
+@pytest.mark.asyncio
 async def test_an_answer_ends_the_rest_and_an_ended_parent_begins_none(engine, tmp_path, monkeypatch, caplog):
     async def refuse_the_second(sock, event):
         if len(hub.frames) != 2:
