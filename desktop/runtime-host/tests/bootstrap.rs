@@ -5056,3 +5056,47 @@ async fn only_first_automatic_recovery_requests_keeping_unresponsive_ui() {
         );
     }
 }
+
+#[tokio::test]
+async fn passive_recovery_reattach_preserves_external_adoption_fence_at_same_origin() {
+    let orig = origin();
+    let launcher = FakeLauncher::bundled();
+    // 1. Initial launch adopts an externally managed Runtime (`Unmanaged`) at `origin`.
+    // 2. Later probes at that same origin see `Mine` (must be rejected by the
+    //    external-adoption fence!) and then `Unmanaged` (must reattach without
+    //    clearing the external fence or granting owned-runtime stop authority).
+    let probe = FakeProbe::serving([
+        Served::Ready(None),
+        Served::Ready(Some(bundle_id())),
+        Served::Ready(Some(bundle_id())),
+        Served::Ready(None),
+        Served::Ready(None),
+    ]);
+    let host = runtime_host(probe, launcher.clone(), fast_settings());
+
+    let initial = host.bootstrap(&Recorder::default(), BootstrapTrigger::Launch).await;
+    assert_eq!(initial.phase, BootstrapPhase::Ready);
+    assert!(host.has_external_adoption());
+    assert!(!host.has_owned_runtime());
+    assert_eq!(host.last_known_origin().as_ref(), Some(&orig));
+
+    // A ready `Mine` at the fenced origin must NOT be treated as ready or
+    // adopted by passive recovery reattachment.
+    assert!(!host.is_recovery_origin_ready(&orig).await);
+    assert!(host.reattach_ready(&Recorder::default(), &orig).await.is_none());
+    assert!(host.has_external_adoption());
+    assert!(!host.has_owned_runtime());
+
+    // Once the external Runtime (`Unmanaged`) answers again at `origin`,
+    // passive reattachment succeeds while preserving the external fence and
+    // zero launches.
+    assert!(host.is_recovery_origin_ready(&orig).await);
+    let reattached = host
+        .reattach_ready(&Recorder::default(), &orig)
+        .await
+        .expect("external Runtime must reattach passively");
+    assert_eq!(reattached.phase, BootstrapPhase::Ready);
+    assert!(host.has_external_adoption());
+    assert!(!host.has_owned_runtime());
+    assert_eq!(launcher.calls(), 0);
+}

@@ -474,6 +474,7 @@ struct Shell {
     monitor_generation: Arc<AtomicU64>,
     reconnecting: Arc<AtomicBool>,
     connection_sync_pending: Arc<AtomicBool>,
+    connection_sync_retry_running: Arc<AtomicBool>,
     connection_store: Mutex<Option<avibe_runtime_host::update_status::ShellConnectionStore>>,
     dialog_pending: AtomicBool,
     exit_authorized: AtomicBool,
@@ -493,6 +494,7 @@ impl Shell {
             monitor_generation: Arc::new(AtomicU64::new(0)),
             reconnecting: Arc::new(AtomicBool::new(false)),
             connection_sync_pending: Arc::new(AtomicBool::new(false)),
+            connection_sync_retry_running: Arc::new(AtomicBool::new(false)),
             connection_store: Mutex::new(None),
             dialog_pending: AtomicBool::new(false),
             exit_authorized: AtomicBool::new(false),
@@ -1198,13 +1200,21 @@ fn init_shell_connection_store(app: &AppHandle) {
         dir.join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE),
     );
     let clear_failed = store.clear().is_err();
-    let shell = app.state::<Shell>();
-    if let Ok(mut guard) = shell.connection_store.lock() {
-        *guard = Some(store);
-        if clear_failed && !shell.reconnecting.load(Ordering::SeqCst) {
-            shell.connection_sync_pending.store(true, Ordering::SeqCst);
+    let needs_retry = {
+        let shell = app.state::<Shell>();
+        let mut needs_retry = false;
+        if let Ok(mut guard) = shell.connection_store.lock() {
+            *guard = Some(store);
+            if clear_failed && !shell.reconnecting.load(Ordering::SeqCst) {
+                shell.connection_sync_pending.store(true, Ordering::SeqCst);
+                needs_retry = true;
+            }
         }
+        needs_retry
     };
+    if needs_retry {
+        ensure_shell_connection_sync_retry(app);
+    }
 }
 
 fn apply_shell_connection_marker(
@@ -1233,46 +1243,58 @@ fn apply_shell_connection_marker(
 }
 
 fn set_shell_reconnecting(app: &AppHandle, reconnecting: bool) {
-    let Some(shell) = app.try_state::<Shell>() else {
-        return;
+    let needs_retry = {
+        let Some(shell) = app.try_state::<Shell>() else {
+            return;
+        };
+        let Ok(guard) = shell.connection_store.lock() else {
+            return;
+        };
+        let effective = reconnecting && !is_exiting(app);
+        if let Some(store) = guard.as_ref() {
+            !apply_shell_connection_marker(
+                &shell.reconnecting,
+                &shell.connection_sync_pending,
+                effective,
+                || store.set_reconnecting(),
+                || store.clear(),
+            )
+        } else {
+            shell.reconnecting.store(effective, Ordering::SeqCst);
+            false
+        }
     };
-    let Ok(guard) = shell.connection_store.lock() else {
-        return;
-    };
-    let effective = reconnecting && !is_exiting(app);
-    if let Some(store) = guard.as_ref() {
-        let _ = apply_shell_connection_marker(
-            &shell.reconnecting,
-            &shell.connection_sync_pending,
-            effective,
-            || store.set_reconnecting(),
-            || store.clear(),
-        );
-    } else {
-        shell.reconnecting.store(effective, Ordering::SeqCst);
+    if needs_retry {
+        ensure_shell_connection_sync_retry(app);
     }
 }
 
 fn clear_shell_reconnecting_if_generation(app: &AppHandle, observed_generation: u64) {
-    let Some(shell) = app.try_state::<Shell>() else {
-        return;
+    let needs_retry = {
+        let Some(shell) = app.try_state::<Shell>() else {
+            return;
+        };
+        let Ok(guard) = shell.connection_store.lock() else {
+            return;
+        };
+        if shell.monitor_generation.load(Ordering::SeqCst) != observed_generation {
+            return;
+        }
+        if let Some(store) = guard.as_ref() {
+            !apply_shell_connection_marker(
+                &shell.reconnecting,
+                &shell.connection_sync_pending,
+                false,
+                || store.set_reconnecting(),
+                || store.clear(),
+            )
+        } else {
+            shell.reconnecting.store(false, Ordering::SeqCst);
+            false
+        }
     };
-    let Ok(guard) = shell.connection_store.lock() else {
-        return;
-    };
-    if shell.monitor_generation.load(Ordering::SeqCst) != observed_generation {
-        return;
-    }
-    if let Some(store) = guard.as_ref() {
-        let _ = apply_shell_connection_marker(
-            &shell.reconnecting,
-            &shell.connection_sync_pending,
-            false,
-            || store.set_reconnecting(),
-            || store.clear(),
-        );
-    } else {
-        shell.reconnecting.store(false, Ordering::SeqCst);
+    if needs_retry {
+        ensure_shell_connection_sync_retry(app);
     }
 }
 
@@ -1321,6 +1343,61 @@ fn retry_pending_shell_connection_sync(app: &AppHandle) {
             || store.clear(),
         );
     }
+}
+
+async fn run_shell_connection_sync_retry_loop(
+    interval: Duration,
+    sync_pending: Arc<AtomicBool>,
+    retry_running: Arc<AtomicBool>,
+    mut retry_once: impl FnMut(),
+) {
+    loop {
+        tokio::time::sleep(interval).await;
+        retry_once();
+        if !sync_pending.load(Ordering::SeqCst) {
+            retry_running.store(false, Ordering::SeqCst);
+            if sync_pending.load(Ordering::SeqCst)
+                && retry_running
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+/// Ensures one deduplicated background task retries a failed `shell-connection.json`
+/// write or removal independently of runtime monitor and reconnect watchers (for
+/// example after user Stop cancels all watchers and returns to idle).
+fn ensure_shell_connection_sync_retry(app: &AppHandle) {
+    let (sync_pending, retry_running) = {
+        let Some(shell) = app.try_state::<Shell>() else {
+            return;
+        };
+        if !shell.connection_sync_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        if shell
+            .connection_sync_retry_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        (
+            shell.connection_sync_pending.clone(),
+            shell.connection_sync_retry_running.clone(),
+        )
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        run_shell_connection_sync_retry_loop(MONITOR_INTERVAL, sync_pending, retry_running, || {
+            retry_pending_shell_connection_sync(&app);
+        })
+        .await;
+    });
 }
 
 /// Everything the shell does before it ends, however the end is carried out.
@@ -2530,9 +2607,16 @@ fn spawn_owned_bootstrap_with_recovery(
             open_workbench(&app, &status, activity);
         } else {
             updater::on_bootstrap_failed(&app);
-            let watcher_kind = reconnect_watcher_kind(&status);
+            let watcher_kind = match reconnect_watcher_kind(&status) {
+                Some(ReconnectWatcherKind::Recovery) if host.has_external_adoption() => {
+                    Some(ReconnectWatcherKind::External)
+                }
+                other => other,
+            };
             let watcher_origin = match watcher_kind {
-                Some(ReconnectWatcherKind::External) => LoopbackOrigin::parse(&status.origin).ok(),
+                Some(ReconnectWatcherKind::External) => LoopbackOrigin::parse(&status.origin)
+                    .ok()
+                    .or_else(|| host.last_known_origin()),
                 Some(ReconnectWatcherKind::Recovery) => LoopbackOrigin::parse(&status.origin)
                     .ok()
                     .or_else(|| host.last_known_origin()),
@@ -6467,6 +6551,77 @@ mod tests {
             || unreachable!("no disk I/O once synced"),
             || unreachable!("no disk I/O once synced"),
         ));
+    }
+
+    #[tokio::test]
+    async fn failed_marker_removal_during_stop_retries_independently_of_cancelled_watchers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker_path = dir
+            .path()
+            .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE);
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(marker_path.clone());
+        store.set_reconnecting().expect("seed marker");
+
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(5));
+        let reconnecting = Arc::new(AtomicBool::new(true));
+        let sync_pending = Arc::new(AtomicBool::new(false));
+        let retry_running = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Stop cancels watchers and attempts to clear the marker, hitting a
+        // transient I/O error.
+        let rec_stop = reconnecting.clone();
+        let pend_stop = sync_pending.clone();
+        assert!(claim_stop_and_cancel_reconnect(&activity, &generation, false, || {
+            assert!(!apply_shell_connection_marker(
+                &rec_stop,
+                &pend_stop,
+                false,
+                || unreachable!("clearing on stop"),
+                || Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transient busy during stop",
+                )),
+            ));
+        }));
+        activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+        assert!(!reconnecting.load(Ordering::SeqCst));
+        assert!(sync_pending.load(Ordering::SeqCst));
+        assert!(marker_path.exists());
+
+        // With NO monitor and NO reconnect watcher running (activity == IDLE),
+        // the independent retry loop retries until clear succeeds and exits.
+        let rec_loop = reconnecting.clone();
+        let pend_loop = sync_pending.clone();
+        let attempts_loop = attempts.clone();
+        let store_loop = store.clone();
+        run_shell_connection_sync_retry_loop(
+            Duration::from_millis(5),
+            sync_pending.clone(),
+            retry_running.clone(),
+            move || {
+                let n = attempts_loop.fetch_add(1, Ordering::SeqCst);
+                let _ = reconcile_shell_connection_marker(
+                    &rec_loop,
+                    &pend_loop,
+                    || unreachable!("reconnecting is false after stop"),
+                    || {
+                        if n == 0 {
+                            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "still busy"))
+                        } else {
+                            store_loop.clear()
+                        }
+                    },
+                );
+            },
+        )
+        .await;
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!sync_pending.load(Ordering::SeqCst));
+        assert!(!retry_running.load(Ordering::SeqCst));
+        assert!(!marker_path.exists());
     }
 
     #[derive(Debug, PartialEq, Eq)]

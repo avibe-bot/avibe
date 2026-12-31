@@ -1067,12 +1067,19 @@ impl RuntimeHost {
     /// host may adopt without launching or replacing anything (no subprocess
     /// spawns, no launch preparation, no state mutation).
     pub async fn is_recovery_origin_ready(&self, origin: &LoopbackOrigin) -> bool {
-        let (stopping, cached_id) = {
+        let (stopping, cached_id, external_at_origin) = {
             let state = self.launched_runtime();
-            (state.stopping, state.last_expected_runtime_id.clone())
+            (
+                state.stopping,
+                state.last_expected_runtime_id.clone(),
+                state.adopted_external.as_ref().is_some_and(|e| e.origin == *origin),
+            )
         };
         if stopping {
             return false;
+        }
+        if external_at_origin {
+            return self.is_external_origin_ready(origin).await;
         }
         let (expected_id, identified) = if self.settings.origin_override.is_some() {
             (None, false)
@@ -1096,8 +1103,18 @@ impl RuntimeHost {
             Ok(presence) => presence,
             Err(_) => return false,
         };
-        if self.launched_runtime().stopping {
+        let (stopping, external_at_origin) = {
+            let state = self.launched_runtime();
+            (
+                state.stopping,
+                state.adopted_external.as_ref().is_some_and(|e| e.origin == *origin),
+            )
+        };
+        if stopping {
             return false;
+        }
+        if external_at_origin {
+            return presence == Presence::Unmanaged;
         }
         match presence {
             Presence::Mine { ready: true } | Presence::Unmanaged => true,
@@ -1111,13 +1128,20 @@ impl RuntimeHost {
     /// predecessor. Returns `Some(status)` only when adoption reaches
     /// `BootstrapPhase::Ready`; otherwise publishes nothing and returns `None`.
     pub async fn reattach_ready(&self, sink: &dyn StatusSink, origin: &LoopbackOrigin) -> Option<BootstrapStatus> {
-        let run = {
+        let (run, external_at_origin) = {
             let mut state = self.launched_runtime();
             if state.stopping {
                 return None;
             }
-            state.begin_run()
+            if state.adopted_external.as_ref().is_some_and(|e| e.origin == *origin) {
+                (0, true)
+            } else {
+                (state.begin_run(), false)
+            }
         };
+        if external_at_origin {
+            return self.reattach_external(sink, origin).await;
+        }
         let (resolved, home) = if self.settings.origin_override.is_some() {
             (None, None)
         } else {
@@ -1150,10 +1174,19 @@ impl RuntimeHost {
         if !self.receipt_run_current(run) {
             return None;
         }
-        let adoptable = match presence {
-            Presence::Mine { ready: true } | Presence::Unmanaged => true,
-            Presence::Foreign { ready: true, .. } => !identified,
-            _ => false,
+        let external_at_origin = self
+            .launched_runtime()
+            .adopted_external
+            .as_ref()
+            .is_some_and(|e| e.origin == *origin);
+        let adoptable = if external_at_origin {
+            presence == Presence::Unmanaged
+        } else {
+            match presence {
+                Presence::Mine { ready: true } | Presence::Unmanaged => true,
+                Presence::Foreign { ready: true, .. } => !identified,
+                _ => false,
+            }
         };
         if !adoptable {
             return None;
@@ -1188,10 +1221,18 @@ impl RuntimeHost {
     /// an external-adoption fence, without starting a bootstrap run, mutating
     /// ownership state, or spawning anything.
     pub async fn is_external_origin_ready(&self, origin: &LoopbackOrigin) -> bool {
-        if !self.has_external_adoption() {
-            return false;
-        }
-        self.probe.presence(origin, None).await == Presence::Unmanaged && self.has_external_adoption()
+        let expected = {
+            let state = self.launched_runtime();
+            let Some(external) = state.adopted_external.as_ref() else {
+                return false;
+            };
+            external
+                .launcher
+                .as_ref()
+                .and_then(|launcher| launcher.expected_runtime_id())
+                .map(str::to_owned)
+        };
+        self.probe.presence(origin, expected.as_deref()).await == Presence::Unmanaged && self.has_external_adoption()
     }
 
     /// Reattaches directly to an externally managed Runtime
@@ -1211,7 +1252,11 @@ impl RuntimeHost {
             let run = state.begin_run();
             (run, external.launcher, external.home)
         };
-        let presence = self.observe_presence(run, origin, launcher.as_ref()).await;
+        let expected = launcher.as_ref().and_then(|launcher| launcher.expected_runtime_id());
+        // Probe directly without `observe_presence`: seeing `Presence::Mine`
+        // while holding an external-adoption fence must not grant owned-runtime
+        // stop authority.
+        let presence = self.probe.presence(origin, expected).await;
         if presence != Presence::Unmanaged || !self.receipt_run_current(run) {
             return None;
         }
