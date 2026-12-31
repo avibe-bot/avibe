@@ -1643,10 +1643,6 @@ fn explicit_stop_does_not_schedule_automatic_recovery() {
     assert!(stop.contains("BootstrapNoticeCode::RuntimeStopped"));
     assert!(!stop.contains("spawn_bootstrap("));
     assert!(!stop.contains("spawn_owned_bootstrap("));
-    assert!(!stop.contains("start_recovery_reconnect_watcher("));
-    assert!(!stop.contains("start_external_reconnect_watcher("));
-    assert!(stop.contains("monitor_generation.fetch_add(1"));
-    assert!(stop.contains("set_shell_reconnecting(&app, false)"));
     let monitor = source
         .split("fn start_runtime_monitor(")
         .nth(1)

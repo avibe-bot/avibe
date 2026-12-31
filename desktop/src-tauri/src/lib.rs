@@ -1563,23 +1563,52 @@ fn continue_runtime_lifecycle(app: AppHandle, quit: bool) {
     }
 }
 
+fn claim_stop_and_cancel_reconnect(
+    activity: &AtomicU8,
+    monitor_generation: &AtomicU64,
+    quit: bool,
+    clear_reconnecting: impl FnOnce(),
+) -> bool {
+    if !claim_lifecycle_stop(activity, quit) {
+        return false;
+    }
+    // Invalidate any passive reconnect watcher immediately so a user-initiated
+    // Stop never gets undone by an earlier failed recovery's watcher.
+    monitor_generation.fetch_add(1, Ordering::SeqCst);
+    clear_reconnecting();
+    true
+}
+
+#[cfg(feature = "bundled-runtime")]
+fn claim_removal_and_cancel_reconnect(
+    activity: &AtomicU8,
+    monitor_generation: &AtomicU64,
+    clear_reconnecting: impl FnOnce(),
+) -> bool {
+    if !claim_runtime_removal(activity) {
+        return false;
+    }
+    monitor_generation.fetch_add(1, Ordering::SeqCst);
+    clear_reconnecting();
+    true
+}
+
 fn stop_runtime(app: AppHandle, quit: bool) {
-    let (host, activity, previous_status) = {
+    let (host, activity, monitor_generation, previous_status) = {
         let shell = app.state::<Shell>();
         (
             shell.host.clone(),
             shell.activity.clone(),
+            shell.monitor_generation.clone(),
             shell.latest.lock().ok().and_then(|latest| latest.clone()),
         )
     };
-    if !claim_lifecycle_stop(&activity, quit) {
+    if !claim_stop_and_cancel_reconnect(&activity, &monitor_generation, quit, || {
+        set_shell_reconnecting(&app, false);
+    }) {
         show_lifecycle_busy(&app);
         return;
     }
-    // Invalidate any passive reconnect watcher immediately so a user-initiated
-    // Stop never gets undone by an earlier failed recovery's watcher.
-    app.state::<Shell>().monitor_generation.fetch_add(1, Ordering::SeqCst);
-    set_shell_reconnecting(&app, false);
     refresh_runtime_tray(&app, TrayRuntimeState::Stopping);
     notifications::stop(&app);
     #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
@@ -2369,6 +2398,78 @@ async fn finish_forward_update_handoff(app: &AppHandle, ready: bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconnectProbe {
+    NotReady,
+    Ready,
+    Disarm,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_passive_reconnect_loop<ProbeFn, ProbeFut, ReattachFn, ReattachFut>(
+    interval: Duration,
+    activity: Arc<AtomicU8>,
+    generation: Arc<AtomicU64>,
+    observed_generation: u64,
+    is_exiting: impl Fn() -> bool,
+    is_bootstrap_ready: impl Fn() -> bool,
+    mut probe: ProbeFn,
+    mut on_disarm: impl FnMut(),
+    mut reattach: ReattachFn,
+    mut on_reattached: impl FnMut(BootstrapStatus, Arc<AtomicU8>),
+) where
+    ProbeFn: FnMut() -> ProbeFut,
+    ProbeFut: std::future::Future<Output = ReconnectProbe>,
+    ReattachFn: FnMut() -> ReattachFut,
+    ReattachFut: std::future::Future<Output = Option<BootstrapStatus>>,
+{
+    loop {
+        tokio::time::sleep(interval).await;
+        if is_exiting()
+            || activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
+            || generation.load(Ordering::SeqCst) != observed_generation
+        {
+            break;
+        }
+        match probe().await {
+            ReconnectProbe::NotReady => continue,
+            ReconnectProbe::Disarm => {
+                if generation.load(Ordering::SeqCst) == observed_generation {
+                    on_disarm();
+                }
+                break;
+            }
+            ReconnectProbe::Ready => {}
+        }
+        if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+            break;
+        }
+        if !is_bootstrap_ready() {
+            continue;
+        }
+        if activity
+            .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            break;
+        }
+        if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+            let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+            break;
+        }
+        if let Some(status) = reattach().await {
+            if is_exiting() || generation.load(Ordering::SeqCst) != observed_generation {
+                let _ =
+                    activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+                break;
+            }
+            on_reattached(status, activity);
+            break;
+        }
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
 /// Passively polls `origin` at a slow cadence after a failed bootstrap/recovery
 /// so the shell reattaches automatically as soon as Avibe answers `/ready`,
 /// without launching a second service or bringing any window to the front.
@@ -2388,48 +2489,51 @@ fn start_recovery_reconnect_watcher(
     };
 
     tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(RECOVERY_RECONNECT_INTERVAL).await;
-            if is_exiting(&app)
-                || activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
-                || generation.load(Ordering::SeqCst) != observed_generation
-            {
-                break;
-            }
-            if !host.is_recovery_origin_ready(&origin).await {
-                continue;
-            }
-            if is_exiting(&app) || generation.load(Ordering::SeqCst) != observed_generation {
-                break;
-            }
-            if !app.state::<Shell>().is_bootstrap_ready() {
-                continue;
-            }
-            if activity
-                .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                break;
-            }
-            if is_exiting(&app) || generation.load(Ordering::SeqCst) != observed_generation {
-                let _ =
-                    activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
-                break;
-            }
-            let sink = WindowSink {
-                app: app.clone(),
-                latest: latest.clone(),
-            };
-            if let Some(status) = host.reattach_ready(&sink, &origin).await {
-                app.state::<Shell>()
+        let probe_host = host.clone();
+        let probe_origin = origin.clone();
+        let reattach_host = host.clone();
+        let reattach_origin = origin.clone();
+        let reattach_app = app.clone();
+        let reattach_latest = latest.clone();
+        let done_app = app.clone();
+        run_passive_reconnect_loop(
+            RECOVERY_RECONNECT_INTERVAL,
+            activity,
+            generation,
+            observed_generation,
+            || is_exiting(&app),
+            || app.state::<Shell>().is_bootstrap_ready(),
+            move || {
+                let host = probe_host.clone();
+                let origin = probe_origin.clone();
+                async move {
+                    if host.is_recovery_origin_ready(&origin).await {
+                        ReconnectProbe::Ready
+                    } else {
+                        ReconnectProbe::NotReady
+                    }
+                }
+            },
+            || {},
+            move || {
+                let host = reattach_host.clone();
+                let origin = reattach_origin.clone();
+                let sink = WindowSink {
+                    app: reattach_app.clone(),
+                    latest: reattach_latest.clone(),
+                };
+                async move { host.reattach_ready(&sink, &origin).await }
+            },
+            move |status, activity| {
+                done_app
+                    .state::<Shell>()
                     .diagnostics
                     .record("runtime.reconnect", &[("outcome", "Ready".to_owned())]);
-                open_workbench(&app, &status, activity);
-                refresh_latest_tray(&app);
-                break;
-            }
-            let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
-        }
+                open_workbench(&done_app, &status, activity);
+                refresh_latest_tray(&done_app);
+            },
+        )
+        .await;
     });
 }
 
@@ -2453,54 +2557,54 @@ fn start_external_reconnect_watcher(
     };
 
     tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(EXTERNAL_RECONNECT_INTERVAL).await;
-            if is_exiting(&app)
-                || activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
-                || generation.load(Ordering::SeqCst) != observed_generation
-            {
-                break;
-            }
-            if !host.is_external_origin_ready(&origin).await {
-                if !host.has_external_adoption() {
-                    if generation.load(Ordering::SeqCst) == observed_generation {
-                        set_shell_reconnecting(&app, false);
+        let probe_host = host.clone();
+        let probe_origin = origin.clone();
+        let disarm_app = app.clone();
+        let reattach_host = host.clone();
+        let reattach_origin = origin.clone();
+        let reattach_app = app.clone();
+        let reattach_latest = latest.clone();
+        let done_app = app.clone();
+        run_passive_reconnect_loop(
+            EXTERNAL_RECONNECT_INTERVAL,
+            activity,
+            generation,
+            observed_generation,
+            || is_exiting(&app),
+            || app.state::<Shell>().is_bootstrap_ready(),
+            move || {
+                let host = probe_host.clone();
+                let origin = probe_origin.clone();
+                async move {
+                    if host.is_external_origin_ready(&origin).await {
+                        ReconnectProbe::Ready
+                    } else if !host.has_external_adoption() {
+                        ReconnectProbe::Disarm
+                    } else {
+                        ReconnectProbe::NotReady
                     }
-                    break;
                 }
-                continue;
-            }
-            if is_exiting(&app) || generation.load(Ordering::SeqCst) != observed_generation {
-                break;
-            }
-            if !app.state::<Shell>().is_bootstrap_ready() {
-                continue;
-            }
-            if activity
-                .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                break;
-            }
-            if is_exiting(&app) || generation.load(Ordering::SeqCst) != observed_generation {
-                let _ =
-                    activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
-                break;
-            }
-            let sink = WindowSink {
-                app: app.clone(),
-                latest: latest.clone(),
-            };
-            if let Some(status) = host.reattach_external(&sink, &origin).await {
-                app.state::<Shell>()
+            },
+            move || set_shell_reconnecting(&disarm_app, false),
+            move || {
+                let host = reattach_host.clone();
+                let origin = reattach_origin.clone();
+                let sink = WindowSink {
+                    app: reattach_app.clone(),
+                    latest: reattach_latest.clone(),
+                };
+                async move { host.reattach_external(&sink, &origin).await }
+            },
+            move |status, activity| {
+                done_app
+                    .state::<Shell>()
                     .diagnostics
                     .record("runtime.reconnect", &[("outcome", "Ready".to_owned())]);
-                open_workbench(&app, &status, activity);
-                refresh_latest_tray(&app);
-                break;
-            }
-            let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
-        }
+                open_workbench(&done_app, &status, activity);
+                refresh_latest_tray(&done_app);
+            },
+        )
+        .await;
     });
 }
 
@@ -3817,15 +3921,18 @@ fn request_private_runtime_removal(app: AppHandle) {
             if !confirmed {
                 return;
             }
-            let (host, activity, active_origin) = {
+            let (host, activity, monitor_generation, active_origin) = {
                 let shell = confirmation_app.state::<Shell>();
                 (
                     shell.host.clone(),
                     shell.activity.clone(),
+                    shell.monitor_generation.clone(),
                     shell.active_origin.lock().ok().and_then(|origin| origin.clone()),
                 )
             };
-            if !claim_runtime_removal(&activity) {
+            if !claim_removal_and_cancel_reconnect(&activity, &monitor_generation, || {
+                set_shell_reconnecting(&confirmation_app, false);
+            }) {
                 confirmation_app
                     .dialog()
                     .message(catalog.busy_message.clone())
@@ -3834,11 +3941,6 @@ fn request_private_runtime_removal(app: AppHandle) {
                     .show(|_| {});
                 return;
             }
-            confirmation_app
-                .state::<Shell>()
-                .monitor_generation
-                .fetch_add(1, Ordering::SeqCst);
-            set_shell_reconnecting(&confirmation_app, false);
 
             let removal_catalog = catalog.clone();
             let login_app = confirmation_app.clone();
@@ -5570,6 +5672,242 @@ mod tests {
                 None,
                 "{terminal:?} must never start passive reconnect watcher"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_reconnect_loop_reattaches_once_origin_becomes_ready() {
+        let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(7));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reattach_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handed_off = Arc::new(Mutex::new(Vec::<BootstrapStatus>::new()));
+
+        let probes_c = probes.clone();
+        let reattach_calls_c = reattach_calls.clone();
+        let handed_off_c = handed_off.clone();
+        let ready_origin = origin.clone();
+
+        run_passive_reconnect_loop(
+            Duration::from_millis(5),
+            activity.clone(),
+            generation.clone(),
+            7,
+            || false,
+            || true,
+            move || {
+                let attempt = probes_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt < 2 {
+                        ReconnectProbe::NotReady
+                    } else {
+                        ReconnectProbe::Ready
+                    }
+                }
+            },
+            || {},
+            move || {
+                reattach_calls_c.fetch_add(1, Ordering::SeqCst);
+                let ready = BootstrapStatus::ready(&ready_origin, 1, BootstrapNoticeCode::Ready);
+                async move { Some(ready) }
+            },
+            move |status, activity| {
+                assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_BOOTSTRAP);
+                handed_off_c.lock().unwrap().push(status);
+            },
+        )
+        .await;
+
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(reattach_calls.load(Ordering::SeqCst), 1);
+        let statuses = handed_off.lock().unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].phase, BootstrapPhase::Ready);
+        assert_eq!(statuses[0].origin, origin.as_str());
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_cancels_active_reconnect_wait_even_when_origin_later_becomes_ready() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = avibe_runtime_host::update_status::ShellConnectionStore::new(
+            dir.path()
+                .join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE),
+        );
+        store.set_reconnecting().expect("write reconnecting state");
+        assert!(store.read().expect("read marker").is_some());
+
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(3));
+        let ready = Arc::new(AtomicBool::new(false));
+        let first_poll = Arc::new(tokio::sync::Notify::new());
+        let reattach_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handed_off = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let ready_c = ready.clone();
+        let first_poll_c = first_poll.clone();
+        let reattach_calls_c = reattach_calls.clone();
+        let handed_off_c = handed_off.clone();
+        let watcher = tokio::spawn(run_passive_reconnect_loop(
+            Duration::from_millis(10),
+            activity.clone(),
+            generation.clone(),
+            3,
+            || false,
+            || true,
+            move || {
+                first_poll_c.notify_one();
+                let is_ready = ready_c.load(Ordering::SeqCst);
+                async move {
+                    if is_ready {
+                        ReconnectProbe::Ready
+                    } else {
+                        ReconnectProbe::NotReady
+                    }
+                }
+            },
+            || {},
+            move || {
+                reattach_calls_c.fetch_add(1, Ordering::SeqCst);
+                let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+                async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
+            },
+            move |_, _| {
+                handed_off_c.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        // Let the passive reconnect watcher run at least one NotReady poll.
+        first_poll.notified().await;
+
+        // Perform user-initiated Stop while the watcher is waiting, then
+        // return activity to IDLE (as `stop_runtime` does once stop finishes)
+        // and let the service become ready again later.
+        assert!(claim_stop_and_cancel_reconnect(&activity, &generation, false, || {
+            store.clear().expect("clear marker");
+        }));
+        assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_STOP);
+        assert!(store.read().expect("marker cleared on stop").is_none());
+
+        activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+        ready.store(true, Ordering::SeqCst);
+
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits promptly after Stop")
+            .expect("watcher task succeeds");
+
+        assert_eq!(reattach_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(handed_off.load(Ordering::SeqCst), 0);
+        assert_eq!(activity.load(Ordering::SeqCst), ACTIVITY_IDLE);
+        assert!(store.read().expect("marker stays absent").is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_during_inflight_probe_and_runtime_removal_cancel_reconnect_wait() {
+        // Case 1: Stop runs while a reconnect `/ready` probe is already in flight
+        // and finishes back to IDLE before the probe returns Ready.
+        let activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+        let generation = Arc::new(AtomicU64::new(11));
+        let probe_entered = Arc::new(tokio::sync::Notify::new());
+        let probe_release = Arc::new(tokio::sync::Notify::new());
+        let reattach_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let entered_c = probe_entered.clone();
+        let release_c = probe_release.clone();
+        let reattach_c = reattach_calls.clone();
+        let watcher = tokio::spawn(run_passive_reconnect_loop(
+            Duration::from_millis(5),
+            activity.clone(),
+            generation.clone(),
+            11,
+            || false,
+            || true,
+            move || {
+                let entered = entered_c.clone();
+                let release = release_c.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    ReconnectProbe::Ready
+                }
+            },
+            || {},
+            move || {
+                reattach_c.fetch_add(1, Ordering::SeqCst);
+                let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+                async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
+            },
+            |_, _| {},
+        ));
+
+        probe_entered.notified().await;
+        let cleared = Arc::new(AtomicBool::new(false));
+        let cleared_c = cleared.clone();
+        assert!(claim_stop_and_cancel_reconnect(&activity, &generation, false, || {
+            cleared_c.store(true, Ordering::SeqCst);
+        }));
+        assert!(cleared.load(Ordering::SeqCst));
+        activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+        probe_release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits after in-flight probe sees cancelled generation")
+            .expect("watcher task succeeds");
+        assert_eq!(reattach_calls.load(Ordering::SeqCst), 0);
+
+        // Case 2: Runtime removal also cancels an active reconnect wait.
+        #[cfg(feature = "bundled-runtime")]
+        {
+            let removal_activity = Arc::new(AtomicU8::new(ACTIVITY_IDLE));
+            let removal_generation = Arc::new(AtomicU64::new(20));
+            let removal_reattach = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let removal_entered = Arc::new(tokio::sync::Notify::new());
+            let removal_release = Arc::new(tokio::sync::Notify::new());
+
+            let r_entered = removal_entered.clone();
+            let r_release = removal_release.clone();
+            let r_reattach = removal_reattach.clone();
+            let removal_watcher = tokio::spawn(run_passive_reconnect_loop(
+                Duration::from_millis(5),
+                removal_activity.clone(),
+                removal_generation.clone(),
+                20,
+                || false,
+                || true,
+                move || {
+                    let entered = r_entered.clone();
+                    let release = r_release.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        ReconnectProbe::Ready
+                    }
+                },
+                || {},
+                move || {
+                    r_reattach.fetch_add(1, Ordering::SeqCst);
+                    let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+                    async move { Some(BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)) }
+                },
+                |_, _| {},
+            ));
+
+            removal_entered.notified().await;
+            assert!(claim_removal_and_cancel_reconnect(
+                &removal_activity,
+                &removal_generation,
+                || {}
+            ));
+            removal_activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
+            removal_release.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(2), removal_watcher)
+                .await
+                .expect("removal cancels active reconnect watcher")
+                .expect("removal watcher task succeeds");
+            assert_eq!(removal_reattach.load(Ordering::SeqCst), 0);
         }
     }
 
