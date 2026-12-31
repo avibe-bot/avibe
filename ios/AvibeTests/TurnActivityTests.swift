@@ -1649,11 +1649,18 @@ final class TurnActivityTests: XCTestCase {
         await multi.willDeactivate(registrationID: "registration-1")?.value
         XCTAssertEqual(cards.count, 1)
 
-        // 1c. Offline / failed GET when card is missing -> NO suppression ("a card too many is the smaller harm").
+        // 1c. Offline / failed GET when card is missing -> NO suppression AND keeps the
+        //     row in the ledger so a later online reconcile retries the swipe check!
         failStatusGet = true
         cards.removeAll()
         await multi.reconcile(target: target)
         failStatusGet = false
+        // Retrying reconcile while online sees the retained row -> GET returns `tracking` -> suppresses!
+        let retainedID = try XCTUnwrap(calls.last(where: { $0.0 == "GET" && !$0.1.contains("/turn?") })?.1.split(separator: "/").last.map(String.init))
+        activityStatusByID[retainedID] = "ended"
+        calls.removeAll()
+        await multi.reconcile(target: target)
+        XCTAssertTrue(calls.contains { $0.0 == "GET" && $0.1.hasSuffix("/" + retainedID) })
         await multi.willDeactivate(registrationID: "registration-1")?.value
         XCTAssertEqual(cards.count, 1)
 

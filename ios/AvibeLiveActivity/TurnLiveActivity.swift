@@ -22,7 +22,11 @@ struct TurnLiveActivity: Widget {
                         .padding(.horizontal, 8).padding(.bottom, 4)
                 }
             } compactLeading: {
-                TurnActivityFace(attributes: context.attributes, size: 22)
+                TurnActivityFace(
+                    attributes: context.attributes,
+                    size: 22,
+                    accessibilityName: context.attributes.agentName
+                )
             } compactTrailing: {
                 if shown.runsTimer && context.state.phase == .working {
                     TurnActivityClock(state: context.state)
@@ -111,8 +115,15 @@ struct TurnActivityShown {
 struct TurnActivityFace: View {
     let attributes: TurnActivityAttributes
     let size: CGFloat
+    var accessibilityName: String? = nil
 
     var body: some View {
+        face
+            .modifier(CompactFaceAccessibility(name: accessibilityName))
+    }
+
+    @ViewBuilder
+    private var face: some View {
         if attributes.isPartner, let avatar = attributes.partnerAvatar {
             switch avatar {
             case .mascot:
@@ -165,6 +176,19 @@ struct TurnActivityFace: View {
             .scaledToFit()
             .frame(width: size, height: size)
             .clipShape(Circle())
+    }
+}
+
+private struct CompactFaceAccessibility: ViewModifier {
+    let name: String?
+    func body(content: Content) -> some View {
+        if let name {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(name))
+        } else {
+            content
+        }
     }
 }
 

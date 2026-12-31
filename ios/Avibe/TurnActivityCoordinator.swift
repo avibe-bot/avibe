@@ -189,6 +189,7 @@ final class TurnActivityCoordinator {
     private var lookupState: LookupState = .none
     private var dryRunShownTurns: [String: Int] = [:]
     private var pendingPartnerDismissalChecks: Set<String> = []
+    private var dismissalCheckingIDs: Set<String> = []
     private static let dryRunShownLimit = 128
     private static let partnerDismissalTTL: TimeInterval = 3600
     private var observationRevision = 0
@@ -490,9 +491,19 @@ final class TurnActivityCoordinator {
     /// Compresses a fetched partner photo to a small square HEIC (falling back
     /// to JPEG) thumbnail strictly within `maxRawBytes` so base64-encoded
     /// ActivityAttributes + ContentState stay comfortably under Apple's 4 KB ceiling.
+    /// Uses `CGImageSourceCreateThumbnailAtIndex` capped at 84 px so arbitrarily
+    /// large uploads never decode full-resolution bitmaps into memory.
     static func encodeAvatarThumbnail(_ raw: Data, maxRawBytes: Int = 1800) -> Data? {
-        guard let source = CGImageSourceCreateWithData(raw as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        guard let source = CGImageSourceCreateWithData(raw as CFData, nil) else { return nil }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 84,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
         let attempts: [(Int, CGFloat)] = [(84, 0.60), (84, 0.45), (84, 0.30), (64, 0.45), (64, 0.30)]
         let utis: [CFString] = [UTType.heic.identifier as CFString, UTType.jpeg.identifier as CFString]
         for (px, quality) in attempts {
@@ -939,6 +950,7 @@ final class TurnActivityCoordinator {
         clearObservation()
         dryRunShownTurns.removeAll()
         pendingPartnerDismissalChecks.removeAll()
+        dismissalCheckingIDs.removeAll()
         departureTask?.cancel()
         epoch += 1
         tokenTasks.values.forEach { $0.cancel() }
@@ -1096,17 +1108,21 @@ final class TurnActivityCoordinator {
         do {
             response = try await request(record.target, "PUT", Self.base + "/" + record.id, body)
         } catch { throw Failure.unavailable }
-        guard generation == epoch, ledger.records[record.id] != nil, !locallyEnding.contains(record.id) else {
+        guard generation == epoch, ledger.records[record.id] != nil,
+              !locallyEnding.contains(record.id), !dismissalCheckingIDs.contains(record.id) else {
             // A PUT may have reached the instance after a concurrent DELETE.
             // If a partner dismissal check is already verifying this activity,
             // leave the row untouched so handleExternalPartnerDismissal observes
             // `tracking` and sends DELETE `dismissed` itself.
-            let dismissalChecking = record.isPartner && pendingPartnerDismissalChecks.contains(
-                Self.partnerSuppressionKey(
-                    accountID: record.target.accountID,
-                    instanceOrigin: record.target.instanceOrigin,
-                    turnID: record.turnID
-                )
+            let dismissalChecking = record.isPartner && (
+                dismissalCheckingIDs.contains(record.id)
+                    || pendingPartnerDismissalChecks.contains(
+                        Self.partnerSuppressionKey(
+                            accountID: record.target.accountID,
+                            instanceOrigin: record.target.instanceOrigin,
+                            turnID: record.turnID
+                        )
+                    )
             )
             if selectedTarget == record.target && !dismissalChecking {
                 _ = try? await request(record.target, "DELETE", Self.base + "/" + record.id, ["reason": "system_ended"])
@@ -1173,7 +1189,10 @@ final class TurnActivityCoordinator {
     }
     private func handleExternalPartnerDismissal(_ record: Record) async {
         // Guard against observeState and reconcile racing on the same dismissal.
-        guard let current = ledger.records.removeValue(forKey: record.id) else { return }
+        // Keep the ledger row until the home answers so an app suspension or
+        // offline error retries the check on the next foreground instead of
+        // silently losing a user swipe.
+        guard let current = ledger.records[record.id], !dismissalCheckingIDs.contains(current.id) else { return }
         tokenTasks.removeValue(forKey: current.id)?.cancel()
         // Remove without cancelling: when invoked from observeState, this IS the running task.
         stateTasks.removeValue(forKey: current.id)
@@ -1182,9 +1201,14 @@ final class TurnActivityCoordinator {
             instanceOrigin: current.target.instanceOrigin,
             turnID: current.turnID
         )
-        save()
+        dismissalCheckingIDs.insert(current.id)
         pendingPartnerDismissalChecks.insert(key)
-        defer { pendingPartnerDismissalChecks.remove(key) }
+        let endBackgroundTask = beginBackgroundTask {}
+        defer {
+            endBackgroundTask()
+            dismissalCheckingIDs.remove(current.id)
+            pendingPartnerDismissalChecks.remove(key)
+        }
         _ = try? await mutations[current.id]?.value
         // Always check with the home before treating a missing/dismissed partner
         // card as a user swipe, even when `registeredAt` is nil (a lost PUT
@@ -1195,6 +1219,7 @@ final class TurnActivityCoordinator {
         guard let response = try? await request(current.target, "GET", Self.base + "/" + current.id, nil) else {
             return
         }
+        ledger.records.removeValue(forKey: current.id)
         if response.status == 404 {
             ledger.dismissedPartners[key] = Int(now().timeIntervalSince1970)
             save()
@@ -1203,6 +1228,7 @@ final class TurnActivityCoordinator {
         guard response.status == 200,
               let activity = response.json?["activity"] as? [String: Any],
               activity["status"] as? String == "tracking" else {
+            save()
             return
         }
         ledger.dismissedPartners[key] = Int(now().timeIntervalSince1970)
