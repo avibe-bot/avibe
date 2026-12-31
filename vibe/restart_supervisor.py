@@ -50,9 +50,10 @@ from vibe.upgrade import (
     get_restart_environment,
     get_safe_cwd,
     install_restart_result,
-    upgrade_result,
-    record_install_restart_locked,
     is_desktop_managed_runtime,
+    record_install_restart_locked,
+    restart_record_is_pending,
+    upgrade_result,
 )
 
 
@@ -1316,6 +1317,10 @@ def _schedule_restart_locked(
     validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     if refusal := remote_restart_refusal():
         return refusal
+    status_path = runtime.get_restart_status_path()
+    if program is not None and restart_record_is_pending(runtime.read_json(status_path) or {}, status_path):
+        # A person's press and a withdrawal can come at the same moment. The caller holds activation.
+        return {"ok": False, "error": "update_in_progress"}
     job_id = uuid.uuid4().hex[:12]
     entry = "from vibe._fast_cli import main; main()"
     if source_checkout is not None:

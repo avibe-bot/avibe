@@ -67,11 +67,13 @@ def has_copy_of(day: date) -> bool:
 def clone_live_database(source: Path, target: Path) -> None:
     """Clone a database other connections are using, as of one committed moment.
 
+    A linked database has its WAL beside the file itself, not beside the link.
     The write transaction keeps every other writer out, so the WAL can only be
     copied back into the database meanwhile, never reset. The database is cloned
     first and its WAL second: whatever a checkpoint moved in between is in both.
     Opening the clone replays its WAL, as after a crash.
     """
+    source = source.resolve()
     partial = target.with_name(f".{target.name}.partial")
     sidecars = [(Path(f"{source}-wal"), Path(f"{partial}-wal"))]
     for path in (partial, *(copy for _, copy in sidecars), Path(f"{partial}-shm")):
