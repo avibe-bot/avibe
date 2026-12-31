@@ -72,7 +72,7 @@ SENT_ECHO = "Sent as {address}/{number}{answering}."
 ROOM_REFUSALS = {
     "room_not_found": "there is no topic {address}.",
     "room_of_another": "{address} is a topic of {handle}, and only {handle} speaks there. To reach {handle}: vibe send {handle}",
-    "room_yourself": "{address} is your own Session: a letter there comes back to you. Your chat with the user is {handle}.",
+    "room_yourself": "{address} is you yourself, the letter would come back. Your chat with the user is {handle}.",
     "room_no_live_turn": "{handle} can speak only while a Turn of {handle} is running.",
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",

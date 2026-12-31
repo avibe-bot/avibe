@@ -241,7 +241,7 @@ async def test_a_partner_that_writes_to_its_own_session_is_told_where_its_user_i
     assert seen == [no, no, None, None]  # Meant for later, or for its next Turn, it is a letter to itself.
     assert send_room(None, _request('ses_main')) is None  # So it is from a script.
     assert refusal_text('room_yourself', 'ses_main', None, payload=no) == (
-        'ses_main is your own Session: a letter there comes back to you. Your chat with the user is main.')
+        'ses_main is you yourself, the letter would come back. Your chat with the user is main.')
 
 
 @pytest.mark.asyncio
