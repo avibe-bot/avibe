@@ -13,9 +13,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: stop offers nothing more, withdraw also takes a layer back from every Mac, resume begins again
+        description: stop offers nothing more, withdraw also takes a layer back from every Mac, resume begins again, rehearse signs layers and publishes none
         type: choice
-        options: [stop, withdraw, resume]
+        options: [stop, withdraw, resume, rehearse]
         required: true
       layer:
         description: The layer to withdraw, as in 7301-0123456789ab

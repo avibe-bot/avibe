@@ -10,7 +10,7 @@
                of the layer.
 - ``sign``     admits again, assembles again from the same wheel, and signs the
                list of files and the index. Only this step holds the layer key.
-- ``control``  signs an index that stops, resumes or withdraws.
+- ``control``  signs an index that stops, resumes, withdraws or rehearses.
 - ``publish``  writes what was signed to the mirror. It holds no signing key.
 - ``keys``     builds the root key's statement, for the person who holds it.
 - ``touches``  names the kinds of a set of paths, for whoever merges.
@@ -565,18 +565,22 @@ def next_sequence(index: Mapping[str, Any]) -> int:
 
 
 def control(index: Mapping[str, Any], action: str, name: str) -> dict[str, Any]:
-    """The index after a person's word. Withdrawing stops too: the next layer would carry the same fault."""
+    """The index after a person's word.
+
+    Withdrawing stops too: the next layer would carry the same fault. While a
+    person rehearses, layers are signed as ever and none is published.
+    """
 
     withdrawn = list(index["withdrawn"])
     if action == "withdraw":
         if not _NAME_RE.fullmatch(name):
             raise LayerError("name the layer to withdraw, as in 7301-0123456789ab")
         withdrawn = [*[item for item in withdrawn if item != name], name]
-    elif action not in ("stop", "resume"):
+    elif action not in ("stop", "resume", "rehearse"):
         raise LayerError(f"unknown action {action!r}")
     return {
-        "sequence": next_sequence(index), "after": index["sequence"], "by": "person", "hold": action != "resume",
-        "place": index["place"], "layer": None, "withdrawn": withdrawn,
+        "sequence": next_sequence(index), "after": index["sequence"], "by": "person", "hold": action in ("stop", "withdraw"),
+        "rehearse": action == "rehearse", "place": index["place"], "layer": None, "withdrawn": withdrawn,
     }
 
 
@@ -648,6 +652,9 @@ def publish(
     envelope = (signed / "index.json").read_bytes()
     index = _opened("index", envelope, keys)
     layer = index["layer"]
+    if index["rehearse"] and index["by"] == "run":
+        print(f"::notice title=Rehearsal::{layer['name']} is signed and not published; its files are this run's artifact")
+        return
     if layer is not None:
         for suffix, digest, kind in (
             ("zip", layer["archive"]["sha256"], "application/zip"), ("json", layer["list"]["sha256"], "application/json"),
@@ -791,6 +798,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             (args.output / "layer.json").write_bytes(listing)
             new = {
                 "sequence": next_sequence(index), "after": index["sequence"], "by": "run", "hold": False,
+                "rehearse": index.get("rehearse", False),
                 "place": int(plan.name.split("-")[0]), "withdrawn": index["withdrawn"],
                 "layer": {
                     **about, "archive": {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()},

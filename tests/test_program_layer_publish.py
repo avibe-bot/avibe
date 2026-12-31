@@ -361,6 +361,19 @@ def test_what_is_signed_and_published_is_what_a_computer_installs(signer, channe
 
 
 @needs_312
+def test_a_rehearsed_layer_is_signed_and_nobody_is_offered_it(signer, capsys):
+    signer.publish(signer.signed("control", "--action", "rehearse"))
+    before = dict(signer.bucket.objects)
+    rehearsed = signer.signed("sign")
+    signer.publish(rehearsed)
+    assert signer.bucket.objects == before and "Rehearsal" in capsys.readouterr().out
+    assert json.loads(base64.b64decode(json.loads((rehearsed / "index.json").read_bytes())["payload"]))["layer"]["name"] == signer.plan.name
+    signer.publish(signer.signed("control", "--action", "resume"))
+    signer.publish(signer.signed("sign"))
+    assert index_of(signer)["layer"]["name"] == signer.plan.name
+
+
+@needs_312
 def test_only_the_archive_that_was_checked_is_signed(signer):
     signer.publish(signer.signed("control", "--action", "resume"))
     with pytest.raises(publisher.LayerError, match="not the archive that was checked"):

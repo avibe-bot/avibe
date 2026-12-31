@@ -90,9 +90,11 @@ steward compares each with the letter itself. Without it layers pause until the 
 `python3 scripts/program_layer.py touches` tells the merging script which
 merges these are.
 
-**Stop, withdraw, resume** are the workflow's three buttons. Each signs a new
+**Stop, withdraw, resume, rehearse** are the workflow's four buttons. Each signs a new
 index: `stop` offers nothing more, `withdraw` also takes one layer back from
-every computer, and both hold publishing until `resume`. A person's word
+every computer, and both hold publishing until `resume`. After `rehearse` layers
+are signed as ever and none is published: they stay in the run's artifact, to be
+tried before anybody is offered one. A person's word
 overtakes a layer that is being published; a layer never overtakes a person.
 Each index names the one it was made from, and no index that forgets a
 withdrawal is written. The first layer ever also waits for `resume`.
@@ -105,7 +107,11 @@ withdrawal is written. The first layer ever also waits for `resume`.
    key into the `program-layer-signer` environment, which only `master` may use.
 3. `scripts/program_layer.py keys` prints a digest, the root key signs it, and
    the same command with that signature writes `desktop/program-layer/keys.json`.
-4. After its merge, a person presses `resume`.
+4. After its merge, a person presses `rehearse`. The next green commit is signed.
+   Its files are put into the `program` directory of that released app on a
+   hosted Mac, as if downloaded, and tried there: change to it, back, stop, and
+   withdrawn by a signed index.
+5. When that holds, a person presses `resume`.
 
 To throw a layer key out: step 2 for its successor, step 3 with the successor
 alone and a higher version, a merge, and then `resume`. Every computer that
