@@ -1679,6 +1679,14 @@ def cas_delivery(
         .where(message_deliveries.c.state.in_(tuple(expected_states)))
         .values(**next_values)
     )
+    if result.rowcount == 1 and FAILURE_RETRY_HISTORY_KIND in (current.get("delivery_history_json") or ""):
+        # The notice carries only the delivery id. Its displayed state changes
+        # on admission, queueing and retirement without a write to messages.
+        binding = failure_retry_binding(current)
+        notice = binding and binding.get("notice_id")
+        if isinstance(notice, str) and failure_retry_state(current) != failure_retry_state({**current, **next_values}):
+            from storage.room_journal import touch_message
+            touch_message(conn, notice)
     if (result.rowcount == 1 and values.get('state') in ('retired', 'reserved')
             and revision_replies.FACTS in (current.get('delivery_history_json') or '')):
         revision_replies.transition(conn, current, values['state'], history_event or {})

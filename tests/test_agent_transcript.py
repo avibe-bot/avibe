@@ -1085,6 +1085,8 @@ async def test_promoting_a_silent_assistant_starts_a_fresh_final_read_state(engi
         messages_service.mark_session_read(conn, "ses_main")
         row = messages_service.get_message(conn, step.row_id)
         assert row["type"] == "assistant" and row["read_at"] is not None
+        from storage.room_journal import position
+        before = position(conn).head
 
     context = MessageContext(
         user_id="owner", channel_id="ses_main", platform="avibe", platform_specific={"agent_session_id": "ses_main"},
@@ -1092,6 +1094,10 @@ async def test_promoting_a_silent_assistant_starts_a_fresh_final_read_state(engi
     promoted = persist_agent_message(context, final_type, "final", existing_row_id=step.row_id)
     assert promoted["type"] == final_type and promoted["read_at"] is None
     with engine.begin() as conn:
+        # LSYNC-011: promoting an already durable but silent row is a visible change.
+        assert conn.exec_driver_sql(
+            "SELECT entity_id FROM sync_changes WHERE message_type=? AND seq>?", (final_type, before)
+        ).all() == [(step.row_id,)]
         # Only results are badge-counted and read-gated for Push; both finals are mark-readable.
         assert messages_service.unread_counts_by_session(conn) == ({"ses_main": 1} if final_type == "result" else {})
         assert messages_service.has_unread_for_mark_read(conn, "ses_main")
