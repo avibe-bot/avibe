@@ -100,3 +100,12 @@ def test_whoever_cannot_sign_in_there_starts_as_a_new_computer(damaged, terminal
 
     assert remote_rebind.run() == 0
     assert remote_login.state() == "unpaired" and not _cloud().instance_id
+
+
+def test_an_avibe_bot_that_does_not_know_the_word_changes_nothing(damaged, terminal, capsys):
+    damaged.peer.refused_modes = ("page", "login")
+
+    assert _login() == 1
+
+    assert [body["mode"] for _, body in damaged.peer.calls] == ["login"] and "https://avibe.bot/connect/" not in capsys.readouterr().out
+    _untouched(damaged)

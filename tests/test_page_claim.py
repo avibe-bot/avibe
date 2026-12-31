@@ -151,3 +151,13 @@ def test_a_key_for_more_than_was_said_is_not_used(claim_peer, page, sent, more):
     claim_peer.outcomes[1][1].update(more)
     page.back("&return_token=" + TOKEN)
     assert page.ends("error")["code"] == "fresh_claim_required" and not sent.bodies and not _bound()
+
+
+def test_an_avibe_bot_that_does_not_know_the_page_gives_the_sign_in_without_choices(claim_peer, owner_browser):
+    claim_peer.refused_modes = ("page", "login")
+    page = _page(owner_browser)
+
+    assert page.back().headers["Location"] == "/settings/remote-access"
+    page.ends("bound")
+    assert [sent["mode"] for path, sent in claim_peer.calls if path == "/api/v1/claims"] == ["page", "redirect"]
+    assert _bound() == "inst_A"

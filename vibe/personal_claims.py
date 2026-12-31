@@ -19,7 +19,7 @@ from vibe.binding_admission import OperationBusy, admitted
 from vibe import desktop_local_instance as local, remote_access
 from vibe.desktop_claim_admission import ClaimHome
 from vibe.personal_claim_client import (
-    ClaimError, ClaimsClient, ConfirmedRefusal, OtherAccountRefusal, ConstrainedClaimsClient, Grant, Pending, Ticket,
+    OLDER_MODE, ClaimError, ClaimsClient, ConfirmedRefusal, OtherAccountRefusal, ConstrainedClaimsClient, Grant, Pending, Ticket,
     _valid_hostname, from_page, local_origin, loopback_origin, return_proof, text,
 )
 
@@ -371,7 +371,16 @@ class _Flow:
         self._check_home()
         if self.begin is not None:
             self.begin()  # Under the claim's lock and before anything is asked for: one process at a time is here.
-        ticket = self.ticket = client.start(source.installation, source.device, self.mode, self.locale, origin=self.origin, state=state)
+        try:
+            ticket = client.start(source.installation, source.device, self.mode, self.locale, origin=self.origin, state=state)
+        except ClaimError as exc:
+            if exc.code != "mode_refused":
+                raise
+            if self.damaged:  # Only the new word brings the same Avibe back.
+                raise ClaimError("sign_in_unavailable") from None
+            self.mode = OLDER_MODE[self.mode]
+            ticket = client.start(source.installation, source.device, self.mode, self.locale, origin=self.origin, state=state)
+        self.ticket = ticket
         self._cleanup_client = client
         self._check_time()
         with self.lock:
@@ -476,7 +485,7 @@ class _Flow:
                             approved = _names(self.expected_account, result)
                             mismatch = not approved
                         else:
-                            approved = self.mode == "login" and self.confirm is not None and self._asked(result)
+                            approved = self.mode in ("login", "link") and self.confirm is not None and self._asked(result)
                         if not approved:
                             self.cancelled = True
                             continue

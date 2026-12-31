@@ -181,6 +181,10 @@ def _retry_after(value: str) -> int:
     return 5
 
 
+#: What an avibe.bot that does not know a word yet, or no longer, understands instead: the same sign-in without its choices.
+OLDER_MODE = {"page": "redirect", "login": "link"}
+
+
 def from_page(mode: str) -> bool:
     """Begun by a page on this computer: its browser goes to avibe.bot and comes back with a proof."""
     return mode in ("redirect", "page")
@@ -202,6 +206,8 @@ class ClaimsClient:
         return disposition  # Ordinary issuance: target check only, never a journal discriminator.
 
     def _check_error(self, suffix, payload, status, data):
+        if not suffix and status == 422 and payload.get("mode") in OLDER_MODE:
+            raise ClaimError("mode_refused")
         if (status != 409 or suffix != "/redeem" or not self._decision_ticket
                 or payload.get("claim_id") != self._decision_ticket or not isinstance(data, dict)):
             return

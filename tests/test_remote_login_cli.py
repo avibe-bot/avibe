@@ -208,3 +208,13 @@ def test_only_the_owner_reaches_it():
     assert cli._CLI_COMMAND_FLOORS[("remote", "login")] == "owner"
     commands = [command for _requests, commands in authorization.OWNER_ONLY.values() for command in commands]
     assert ("remote", "login") in commands
+
+
+def test_an_avibe_bot_that_does_not_know_the_word_still_binds(terminal, service, capsys):
+    terminal.peer.refused_modes = ("page", "login")
+    terminal.answers = ["y"]
+
+    assert remote_login.run() == 0
+
+    assert [sent["mode"] for path, sent in terminal.peer.calls if path == "/api/v1/claims"] == ["login", "link"]
+    assert _binding()[0] == "inst_A" and "Ready." in capsys.readouterr().out
