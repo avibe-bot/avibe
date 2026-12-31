@@ -277,7 +277,7 @@ def bots_set():
             bot = service.set_bot(
                 str(payload.get("agent_name") or ""),
                 display_name=payload.get("display_name"),
-                avatar=payload.get("avatar"),
+                avatar=payload.get("avatar", ...),
                 authorization_context=context,
             )
     except Exception as exc:

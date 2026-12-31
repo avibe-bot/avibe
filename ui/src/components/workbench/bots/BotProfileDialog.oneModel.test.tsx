@@ -288,11 +288,20 @@ describe('BotProfileDialog main partner model refresh & Decision 10', () => {
     expect(screen.getByText('🦊')).toBeTruthy();
     expect(screen.getByText('bots.handle:{"handle":"helper"}')).toBeTruthy();
 
+    // What he typed for one does not go onto the next.
+    fireEvent.change(name, { target: { value: '小助手二号' } });
     fireEvent.click(screen.getByRole('radio', { name: /novice/ }));
     await waitFor(() => expect(name.value).toBe('novice'));
     fireEvent.click(screen.getByRole('radio', { name: /helper2/ }));
     await waitFor(() => expect(name.value).toBe('小助手'));
     fireEvent.click(screen.getByRole('button', { name: 'bots.dialog.set' }));
-    await waitFor(() => expect(mocks.api.setBot).toHaveBeenCalledWith({ agent_name: 'helper2', display_name: '小助手', avatar: null }));
+    await waitFor(() => expect(mocks.api.setBot).toHaveBeenCalledWith({ agent_name: 'helper2', display_name: '小助手' }));
+
+    // The default is the letter, not the face it had.
+    fireEvent.click(screen.getByRole('button', { name: 'bots.dialog.avatar' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'bots.avatarPicker.useDefault' }));
+    expect(screen.queryByText('🦊')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'bots.dialog.set' }));
+    await waitFor(() => expect(mocks.api.setBot).toHaveBeenLastCalledWith({ agent_name: 'helper2', display_name: '小助手', avatar: null }));
   });
 });

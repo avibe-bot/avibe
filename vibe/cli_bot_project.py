@@ -108,7 +108,7 @@ def cmd_bot_set(args):
     try:
         avatar = _bot_avatar_arg(args, help_command=help_command)
         with BotService() as service:
-            bot = service.set_bot(args.agent, display_name=args.name, avatar=None if avatar is ... else avatar)
+            bot = service.set_bot(args.agent, display_name=args.name, avatar=avatar)
         cli._print_cli_payload("bot", bot=_bot_cli_payload(bot))
         return 0
     except Exception as exc:

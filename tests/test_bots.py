@@ -296,6 +296,18 @@ def test_removing_hides_and_setting_again_reconnects(service, home):
     session = _session(bot.session_id)
     assert (session["agent_name"], session["title"]) == ("scholar", "Scholar")
 
+    # Its face comes back too, unless another is given: None is the default, the name's first letter.
+    fox = {"kind": "emoji", "emoji": "🦊", "hue": 40}
+    service.update_bot(again.handle, avatar=fox)
+    for given, shown in (({}, fox), ({"avatar": None}, None)):
+        service.remove_bot(again.handle)
+        assert service.store.get("scholar").to_dict()["former_bot"]["avatar"] == fox
+        assert service.set_bot("scholar", display_name="Scholar", **given).avatar_payload() == shown
+    # An archived Agent cannot be a Bot, so nothing is offered of the one it was.
+    service.remove_bot(again.handle)
+    service.store.archive("scholar")
+    assert [agent.to_dict()["former_bot"] for agent in service.store.list_agents(include_archived=True) if agent.id == bot.agent.id] == [None]
+
 
 def test_a_bot_session_is_reserved_from_archive_only_while_its_agent_exists(service):
     """A removed Bot reconnects to its Session, so archive refuses it; once its Agent is deleted no Bot can, and the

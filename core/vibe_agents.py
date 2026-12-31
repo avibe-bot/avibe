@@ -548,7 +548,9 @@ def agent_bot_summary(agent: VibeAgent) -> Optional[dict[str, Any]]:
 
 
 def agent_former_bot_summary(agent: VibeAgent) -> Optional[dict[str, Any]]:
-    """The Bot an Agent was until its role was removed, or None. Setting it again brings this Bot back."""
+    """The Bot an Agent was until its role was removed, or None. Setting it again brings this Bot back; an archived Agent cannot be one."""
+    if agent.archived_at is not None:
+        return None
     record = _agent_metadata(agent).get(BOT_METADATA_KEY)
     if not isinstance(record, dict) or not record.get("removed_at") or not str(record.get("handle") or "").strip():
         return None
