@@ -6488,7 +6488,9 @@
         "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
-      }
+      },
+      "bodyFromChat": "Its conversation and memory are kept. It goes back to “{{project}}” as the topic “{{title}}”, and you can go on there.",
+      "bodyFromChatNoProject": "Its conversation and memory are kept. It goes back to being the topic “{{title}}”, in no Project, and you can go on there."
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",
     "menu": {
@@ -6640,6 +6642,23 @@
       "failed": "The sample did not play. Tap again.",
       "speaking": "Speaking",
       "unsaved": "It was not saved. Tap again."
+    },
+    "fromChat": {
+      "menu": "Turn into a Bot",
+      "otherProgram": "Only a Vibey topic can become a Bot. This one runs on {{backend}}.",
+      "title": "Turn into a Bot",
+      "description": "Its conversation and memory are kept; this becomes its main chat. It moves from “{{project}}” to your Bots.",
+      "descriptionNoProject": "Its conversation and memory are kept; this becomes its main chat. It appears among your Bots.",
+      "viewersNotice": "Viewers of this Avibe will see this conversation, including what was said before.",
+      "later": "Face and role can be changed later.",
+      "confirm": "Turn into a Bot",
+      "done": "{{name}} is a Bot now",
+      "failed": "It did not work. Try again.",
+      "name": "Name",
+      "namePlaceholder": "e.g. Chief Security Officer",
+      "nameRequired": "Give the Bot a name.",
+      "full": "Up to {{max}} Bots, not counting {{main}}. Remove one to add another.",
+      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {

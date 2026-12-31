@@ -125,11 +125,12 @@ def voice_in_room(conn: Connection, room: str) -> str:
     """The voice of the partner who speaks here, in its topics too; in any other chat the default."""
     from core.bot_voices import DEFAULT_BOT_VOICE
     from core.bots import bot_voice
-    from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, is_bot_session_id
+    from storage.agent_session_rows import bot_handle_for_session
     from storage.rooms import place
 
     person = place(conn, room).person
-    return (bot_voice(conn, person.removeprefix(BOT_SESSION_ID_PREFIX)) if is_bot_session_id(person) else None) or DEFAULT_BOT_VOICE
+    handle = bot_handle_for_session(conn, person)
+    return (bot_voice(conn, handle) if handle else None) or DEFAULT_BOT_VOICE
 
 
 # Whether this Avibe offers it: the last answer of avibe.bot to this instance, kept over a restart.

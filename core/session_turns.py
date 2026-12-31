@@ -1041,6 +1041,9 @@ class SessionTurnManager:
         self._room_marks: dict[str, tuple[str, str]] = {}
         self._room_stops: dict[object, tuple[str, float]] = {}
         self._engine: Engine | None = None
+        self._materialized_publish_loop: asyncio.AbstractEventLoop | None = None
+        self._materialized_publish_queue: list[tuple[str, tuple[str, ...], asyncio.Future[None]]] = []
+        self._materialized_publish_task: asyncio.Task[None] | None = None
         self._queued_outage_probes: dict[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Task[bool]] = {}
         self._inflight_outage_probes: set[asyncio.Task[bool]] = set()
         self.in_flight: dict[str, Turn] = {}
@@ -5323,7 +5326,7 @@ class SessionTurnManager:
         def still_waiting() -> bool:
             with self._sqlite_engine().connect() as conn:
                 row = delivery_store.get_delivery(conn, previous)
-                return bool(row and delivery_store.holds_partner_input(row))
+                return bool(row and delivery_store.holds_partner_input(row, conn=conn))
 
         event = self._input_waiters.setdefault(previous, asyncio.Event())
         while not event.is_set() and time.monotonic() < deadline:
@@ -6717,7 +6720,7 @@ class SessionTurnManager:
                         successors = delivery_store.terminal_successors(conn, accepted_run_ids, target_turn_id)
                     for successor, ids in successors:
                         self._settle_agent_run_ids_from_terminal_turn(ids, successor)
-            self._publish_materialized_delivery(delivery_id, *(saved or {}).get('_successors', ()))
+            published = self._publish_materialized_delivery(delivery_id, *(saved or {}).get('_successors', ()))
             if (
                 (carried_late or terminal_target is not None)
                 and getattr(self.controller, "shutdown_requested", False) is not True
@@ -6730,7 +6733,9 @@ class SessionTurnManager:
                 asyncio.create_task(
                     self._resume_post_terminal(session_id), name=f"late-receipt-resume:{session_id}",
                 )
-            # Finish the committed receipt's bookkeeping before awaiting browser continuation.
+            # Finish the committed receipt's bookkeeping before awaiting anything: a cancel here must not leave the queue lying.
+            if published is not None:
+                await asyncio.shield(published)
             if (browser is not None and terminal_target is None
                     and self.browser_receiving_turn_live(session_id, target_turn_id)):
                 await self._run_browser_hook(
@@ -8951,14 +8956,13 @@ class SessionTurnManager:
         language: str,
     ) -> str:
         """Human-readable display name for a Bot or Session, never a raw id."""
-        from core.bots import bot_display_name, bot_handle_for_session_id, list_bots_in
+        from core.bots import bot_display_name, list_bots_in
 
-        if bot_handle_for_session_id(target_session_id) is not None:
-            for bot in list_bots_in(conn):
-                if bot.session_id == target_session_id:
-                    name = (bot_display_name(bot.agent, language) or bot.display_name or "").strip()
-                    if name:
-                        return " ".join(name.split())
+        for bot in list_bots_in(conn):
+            if bot.session_id == target_session_id:
+                name = (bot_display_name(bot.agent, language) or bot.display_name or "").strip()
+                if name:
+                    return " ".join(name.split())
         row = conn.execute(
             select(agent_sessions.c.title).where(agent_sessions.c.id == target_session_id).limit(1)
         ).first()
@@ -9402,7 +9406,8 @@ class SessionTurnManager:
         projected_status: str | None,
     ) -> None:
         if materialized_id:
-            self._publish_materialized_delivery(materialized_id, *successors)
+            # Before the queue without these words and the end of the Turn, or they stand nowhere for a moment.
+            self._publish_materialized_delivery_sync(materialized_id, *successors)
         if result.get("changed"):
             self._unknown_interrupts.discard(turn_id)
             self._unwritten_acceptances.discard(turn_id)
@@ -11561,14 +11566,16 @@ class SessionTurnManager:
                 admission=result.admission,
             )
 
-    def _publish_materialized_delivery(self, delivery_id: str, *successors: str) -> None:
-        """Publish one accepted immutable Message after its transaction commits."""
+    def _publish_materialized_delivery_sync(self, delivery_id: str, *successors: str) -> None:
+        """Read and publish one accepted immutable Message off the controller event loop."""
 
         if delivery_id.startswith("~quota_"):
             quota_notices.publish(self._sqlite_engine(), delivery_id)
             # Acceptance creates a model input. Only actual progress publishes its label.
             return
         try:
+            from storage.agent_session_rows import bot_handle_for_session
+
             with self._sqlite_engine().connect() as conn:
                 # The row shown in the room the words were said in, not what the partner remembers.
                 row = messages_service.get_message(conn, shown_id(delivery_id))
@@ -11582,9 +11589,14 @@ class SessionTurnManager:
                     if row is not None and row.get("session_id")
                     else None
                 )
+                handle = (
+                    bot_handle_for_session(conn, person)
+                    if row is not None and row.get("type") == "user"
+                    else None
+                )
             if row is None:
                 return
-            from core.inbox_events import bus
+            from core.inbox_events import BOTS_CHANGED_EVENT, bus
 
             bus.publish("message.new", row)
             if successors:
@@ -11607,17 +11619,61 @@ class SessionTurnManager:
             )
             if inbox_row is not None:
                 bus.publish("inbox.session.updated", inbox_row)
-            if row.get("type") == "user":
-                from core.bots import bot_handle_for_session_id
-                from core.inbox_events import BOTS_CHANGED_EVENT
-
-                handle = bot_handle_for_session_id(person)
-                if handle:
-                    # The user's own message, in whichever of its rooms, moves its Bot up every list of Bots (bots.md D13).
-                    # Mark order_only so cached partner/topic routes stay warm instead of flashing a skeleton on reopen.
-                    bus.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
+            if handle:
+                # The user's own message, in whichever of its rooms, moves its Bot up every list of Bots (bots.md D13).
+                # Mark order_only so cached partner/topic routes stay warm instead of flashing a skeleton on reopen.
+                bus.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
         except Exception:
             logger.exception("accepted Delivery publish failed for %s", delivery_id)
+
+    async def _drain_materialized_publishes(self, loop: asyncio.AbstractEventLoop) -> None:
+        try:
+            while self._materialized_publish_loop is loop and self._materialized_publish_queue:
+                did, succ, done = self._materialized_publish_queue.pop(0)
+                try:
+                    await asyncio.to_thread(self._publish_materialized_delivery_sync, did, *succ)
+                finally:
+                    if not done.done():
+                        done.set_result(None)
+        except asyncio.CancelledError:
+            if self._materialized_publish_loop is loop:
+                while self._materialized_publish_queue:
+                    _, _, done = self._materialized_publish_queue.pop(0)
+                    if not done.done():
+                        done.cancel()
+            raise
+        finally:
+            if self._materialized_publish_loop is loop and self._materialized_publish_task is asyncio.current_task():
+                self._materialized_publish_task = None
+
+    def _publish_materialized_delivery(self, delivery_id: str, *successors: str) -> asyncio.Future[None] | None:
+        """Publish one accepted immutable Message after its transaction commits.
+
+        When called from a running asyncio event loop (the controller loop), offloads the SQLite
+        read onto a serialized FIFO worker thread so a slow or locked database never stalls the loop.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._publish_materialized_delivery_sync(delivery_id, *successors)
+            return None
+        if self._materialized_publish_loop is not loop:
+            self._materialized_publish_loop = loop
+            self._materialized_publish_queue = []
+            self._materialized_publish_task = None
+        done: asyncio.Future[None] = loop.create_future()
+        self._materialized_publish_queue.append((delivery_id, successors, done))
+        if self._materialized_publish_task is None or self._materialized_publish_task.done():
+            self._materialized_publish_task = loop.create_task(
+                self._drain_materialized_publishes(loop),
+                name="materialized-delivery-publish",
+            )
+        return done
+
+    async def _publish_materialized_delivery_async(self, delivery_id: str, *successors: str) -> None:
+        done = self._publish_materialized_delivery(delivery_id, *successors)
+        if done is not None:
+            await asyncio.shield(done)
 
     @staticmethod
     def _publish_queue_update(session_id: str) -> None:
@@ -11813,7 +11869,7 @@ class SessionTurnManager:
                 return
             materialized, has_pending_interrupt, has_pending_steer = result
             if materialized:
-                self._publish_materialized_delivery(
+                await self._publish_materialized_delivery_async(
                     str(materialized[0].get("message_id") or materialized[0]["id"]), *materialized[0].get('_successors', ())
                 )
             if logical_turn_id in self._pending_terminals:
@@ -11894,7 +11950,7 @@ class SessionTurnManager:
             return None
         materialized, has_pending_interrupt, has_pending_steer = committed
         if materialized:
-            self._publish_materialized_delivery(
+            self._publish_materialized_delivery_sync(
                 str(materialized[0].get("message_id") or materialized[0]["id"]), *materialized[0].get('_successors', ())
             )
         if has_pending_interrupt:
@@ -14670,7 +14726,7 @@ class SessionTurnManager:
                         service_restart=service_restart,
                     )
             for delivery_id in sorted(materialized_ids):
-                self._publish_materialized_delivery(delivery_id, *materialized_ids[delivery_id])
+                await self._publish_materialized_delivery_async(delivery_id, *materialized_ids[delivery_id])
             self.project_durable_agent_status()
             return sorted(set(recovered))
         finally:
@@ -17966,7 +18022,7 @@ class SessionTurnManager:
                 return False
             if materialized_delivery_id:
                 context.message_id = materialized_delivery_id
-                self._publish_materialized_delivery(materialized_delivery_id, *materialized[0].get('_successors', ()))
+                self._publish_materialized_delivery_sync(materialized_delivery_id, *materialized[0].get('_successors', ()))
         done = asyncio.Event()
         self.register_turn_sink(
             session_key,
