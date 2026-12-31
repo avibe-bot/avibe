@@ -57,6 +57,10 @@ def _google(answer):
             self.wfile.write(body)
 
         def do_GET(self):  # noqa: N802 - http.server API
+            if not self.headers.get("x-goog-api-key"):
+                # Only a listing that asks for a key proves one, and a Source is saved on that proof.
+                self._send(403, "application/json", b'{"error":{"code":403,"status":"PERMISSION_DENIED","message":"key"}}')
+                return
             self._send(200, "application/json", json.dumps({"models": [
                 {"name": f"models/{MODEL}", "supportedGenerationMethods": ["generateContent"]},
             ]}).encode())
