@@ -1,0 +1,291 @@
+"""An import into the Model Hub, and a disk that does not answer or is away. silent_import.py WORK VENV before|after
+
+Same disk as in silent_disk.py: suspended behind the device mapper, or taken off. Beside it a project that answers and a chat that is written to.
+  1 he presses "Start migration" and the switch while the disk is silent; the same press afterwards
+  2 the import was cut off (killed) with the keys out, or before the first; Avibe starts with the disk silent; it comes back
+  3 the same, the disk is not plugged in; it is plugged in again
+  4 the same as 2 with a login besides, a made-up one
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path[:0] = ["halfb", "row17"]
+import kit  # noqa: E402
+import scene  # noqa: E402
+
+WORK, VENV, MUST = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
+DISK = Path("/mnt/silent")
+bad, said, numbers = [], [0], []
+
+
+def must(ok, what):
+    print(("ok  " if ok else "BAD ") + what, flush=True)
+    if not ok:
+        bad.append(what)
+
+
+def root(words):
+    done = subprocess.run(["sudo", "bash", "-c", words], capture_output=True, text=True, timeout=60)
+    if done.returncode:
+        raise SystemExit(f"{words}: {done.stdout} {done.stderr}")
+    return done.stdout.strip()
+
+
+def silence():
+    root("sync; echo 3 > /proc/sys/vm/drop_caches; dmsetup suspend --nolockfs --noflush silent")
+    probe = subprocess.Popen(["cat", str(files[1])], stdout=subprocess.DEVNULL)
+    time.sleep(2)
+    must(probe.poll() is None, "the disk is silent: a plain `cat` of a file there still waits after 2 s")
+
+
+def answers():
+    root("dmsetup resume silent")
+
+
+def unplug():
+    root(f"sync; umount -l {DISK}")
+    must(not files[1].parent.exists(), "the disk is away, its folders are not there")
+
+
+def plug():
+    root(f"mount /dev/mapper/silent {DISK}")
+
+
+root(f"truncate -s 96M /var/tmp/silent.img; L=$(losetup --find --show /var/tmp/silent.img); dmsetup create silent --table \"0 $(blockdev --getsz $L) linear $L 0\"; "
+     f"mkfs.ext4 -q /dev/mapper/silent; mkdir -p {DISK}; mount /dev/mapper/silent {DISK}; chown {os.getuid()} {DISK}")
+near = WORK / "near"
+files = [folder / ".claude/settings.json" for folder in (near, DISK / "app")]
+
+
+def fresh(n):
+    """New keys in both projects, so that there is something to import again."""
+    for path, name in zip(files, ("near", "disk")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"env": {"ANTHROPIC_API_KEY": f"sk-ant-inert-{name}-000{n}"}}))
+    os.sync()
+
+
+def keys_in():
+    return [b"sk-ant-inert" in path.read_bytes() for path in files]
+
+
+fresh(1)
+s = kit.start(VENV, WORK)
+ids = [(made.get("project") or made)["id"] for made in (scene.Service(kit.BASE).call("projects", {"folder_path": str(p), "display_name": n}) for p, n in ((near, "Near"), (DISK / "app", "Disk")))]
+chat = scene.Service(kit.BASE).call("sessions", {"project_id": ids[0], "agent_name": "vibey", "model": kit.MODEL, "title": "Near"})["id"]
+log, journal = s.home / "logs/vibe_remote.log", s.home / "state/native-takeover/current.json"
+
+
+def call(path, data=None, method=None):
+    """What came back and after how long."""
+    began = time.monotonic()
+    try:
+        got = scene.Service(kit.BASE).call(path, data, method)
+    except Exception as error:  # noqa: BLE001
+        got = f"{type(error).__name__} {str(error)[:260]}"
+    return got, round(time.monotonic() - began, 2)
+
+
+def scan():
+    got, took = call("models/migration/scan", {})
+    return (got if isinstance(got, str) else (got.get("scan") or got)["items"]), took
+
+
+def wanted():
+    rows, took = scan()
+    if isinstance(rows, str):
+        raise SystemExit(f"nothing to import: {rows}")
+    rows = [each for each in rows if each["proposed_action"] == "import"]
+    print(f"    to import, found after {took} s: {[(each['backend'], each.get('kind'), each.get('masked_detail')) for each in rows]}", flush=True)
+    return [each["id"] for each in rows]
+
+
+def written(limit=60):
+    """Until it has been answered, over a service that may still be starting. Seconds, or None."""
+    said[0] += 1
+    n, began, sent = said[0], time.monotonic(), False
+    while time.monotonic() - began < limit:
+        try:
+            mine = scene.Service(kit.BASE)
+            if not sent:
+                mine.say(chat, n)
+                sent = True
+            if any(f"Answer {n} of" in (r.get("text") or "") and r["author"] != "user" for r in mine.rows(chat)):
+                return round(time.monotonic() - began, 1)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.3)
+    return None
+
+
+def phase():
+    try:
+        return json.loads(journal.read_text())["phase"]
+    except (OSError, ValueError):
+        return None
+
+
+def lines(since, *words):
+    return [line[:23] + " " + line[24:][-230:] for line in log.read_text(errors="replace").splitlines()[since:] if any(word in line for word in words)]
+
+
+def length():
+    return len(log.read_text(errors="replace").splitlines())
+
+
+def hard_end():
+    mine = {str(os.getpid()), str(os.getppid())}
+    for pid in subprocess.run(["pgrep", "-f", f"{VENV}/"], capture_output=True, text=True).stdout.split():
+        if pid not in mine:
+            subprocess.run(["kill", "-KILL", pid], capture_output=True)
+
+
+def service_pids():
+    mine = {str(os.getpid()), str(os.getppid())}
+    return [int(pid) for pid in subprocess.run(["pgrep", "-f", f"{VENV}/"], capture_output=True, text=True).stdout.split() if pid not in mine]
+
+
+def cut(at, n, login=False):
+    """The import is pressed and Avibe is killed the moment its journal says so."""
+    for again in range(6):
+        fresh(f"{n}{again}")
+        if login:
+            path = WORK / "home/.claude/.credentials.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"claudeAiOauth": {"accessToken": f"inert-access-{again}", "refreshToken": f"inert-refresh-{again}", "expiresAt": int((time.time() + 86400) * 1000), "scopes": ["user:inference"]}}))
+        chosen, pids, reply = wanted(), service_pids(), []
+        asked = threading.Thread(target=lambda: reply.append(call("models/migration/apply", {"item_ids": chosen, "clean_api_keys": True})), daemon=True)
+        asked.start()
+        end = time.monotonic() + 60
+        while time.monotonic() < end and asked.is_alive():
+            if phase() == at:
+                for pid in pids:
+                    try:
+                        os.kill(pid, 9)
+                    except ProcessLookupError:
+                        pass
+                break
+        hard_end()
+        asked.join(20)
+        print(f"    killed at {at!r}: the journal says {phase()!r}, keys still in the files {keys_in()}", flush=True)
+        if phase() == at:
+            return
+        s.vibe("start")
+        s.ready()
+        print(f"    too late, once more ({reply})", flush=True)
+    raise SystemExit(f"never caught at {at}")
+
+
+def start_without(name, away, back, seconds):
+    """Avibe starts while the disk is away; then it comes back and nobody touches anything."""
+    old, was = length(), phase()
+    away()
+    began = time.monotonic()
+    starting = subprocess.Popen([f"{VENV}/bin/vibe", "start"], env=s.env(), cwd=WORK, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    first = written(seconds)
+    others = [written(20) for _ in range(3)] if first is not None else []
+    print(f"    the start with the disk away: a chat is answered after {first} s, then {others}; the journal {phase()!r}", flush=True)
+    time.sleep(max(0, seconds - (time.monotonic() - began)))
+    still = phase()
+    back()
+    returned = time.monotonic()
+    while phase() not in (None, "complete") and time.monotonic() - returned < 100:
+        time.sleep(0.2)
+    settled = round(time.monotonic() - returned, 1) if phase() in (None, "complete") else None
+    if first is None:
+        first = f"not in {seconds}; {written(90)} after it was back"
+    starting.wait(120)
+    time.sleep(2)
+    for line in lines(old, "Model Hub import", "Model Hub runtime recovery failed", "Event loop has not answered"):
+        print("      " + line, flush=True)
+    keys = keys_in()
+    numbers.append(f"{name}: a chat answered after {first} s with the disk away, the import settled {settled} s after it was back, keys in the files {keys}")
+    print(f"NUMBERS {s.version} {numbers[-1]}", flush=True)
+    if MUST == "after":
+        must(isinstance(first, float) and first < 30 and all(others) and max(others) < 10, f"{name}: Avibe starts and answers without the disk: {first} s, {others}")
+        must(still not in (None, "complete"), f"{name}: the import waits meanwhile ({still})")
+        must(settled is not None and settled < 40, f"{name}: it is settled by itself {settled} s after the disk is back")
+        must(keys == ([True, True] if was == "prepared" else [False, False]), f"{name}: cut at {was!r}, the keys are {'back' if was == 'prepared' else 'in the Hub'}: {keys}")
+        rows, _ = scan()
+        must(not isinstance(rows, str), f"{name}: the next look works: {str(rows)[:120]}")
+    # For the next scene, whatever this one left.
+    if phase() not in (None, "complete"):
+        s.vibe("restart")
+        s.ready()
+        print(f"    after one more restart: {phase()!r}", flush=True)
+
+
+def pressed():
+    chosen = wanted()
+    before = [path.read_bytes() for path in files]
+    waits, status, run = [], [], threading.Event()
+
+    def write():
+        while not run.is_set():
+            waits.append(written(60) or 999)
+
+    def ask():
+        while not run.is_set():
+            status.append(call("models/runtime/status")[1])
+            time.sleep(0.3)
+
+    silence()
+    threads = [threading.Thread(target=each, daemon=True) for each in (write, ask)]
+    for each in threads:
+        each.start()
+    threading.Timer(60, answers).start()
+    began = time.monotonic()
+    presses = {"start migration": call("models/migration/apply", {"item_ids": chosen, "clean_api_keys": True}), "the look before the switch": scan(),
+               "the switch": call("models/agents/claude/mode", {"mode": "hub"}, "PATCH"), "a second press": call("models/migration/apply", {"item_ids": chosen, "clean_api_keys": True})}
+    held = round(time.monotonic() - began, 1)
+    for name, (got, took) in presses.items():
+        if isinstance(got, list):
+            got = [(each["backend"], each["proposed_action"], each.get("notes_key"), each.get("config_blocker")) for each in got]
+        print(f"    silent, {name}: {took} s, {str(got)[:420]}", flush=True)
+    time.sleep(max(0, 63 - (time.monotonic() - began)))
+    run.set()
+    for each in threads:
+        each.join(70)
+    numbers.append(f"presses with the disk silent: {[took for _, took in presses.values()]} s; the other chat at most {max(waits)} s ({len(waits)} messages), the service {max(status)} s")
+    print(f"NUMBERS {s.version} {numbers[-1]}", flush=True)
+    if MUST == "after":
+        must(held < 50, f"all four came back before the disk did, after {held} s")
+        must(all(isinstance(presses[name][0], str) and "409" in presses[name][0] for name in ("start migration", "a second press")), "both presses are refused")
+        must(max(waits) < 10 and max(status) < 3, f"the others go on: {max(waits)} s, {max(status)} s")
+        must([path.read_bytes() for path in files] == before, "no file was touched")
+        must(phase() in (None, "complete"), f"nothing is left open: {phase()}")
+    got, took = call("models/migration/apply", {"item_ids": chosen, "clean_api_keys": True})
+    print(f"    the same press with the disk back: {took} s, {str(got)[:200]}; keys in the files {keys_in()}", flush=True)
+    if MUST == "after":
+        must(isinstance(got, dict) and got.get("applied") == len(chosen) and keys_in() == [False, False], "the same press works afterwards")
+
+
+try:
+    print(f"    a chat in the folder that answers: {written(90)} s", flush=True)
+    pressed()
+    cut("exposed", 2)
+    start_without("cut off behind the keys, the disk silent", silence, answers, 45)
+    cut("prepared", 3)
+    start_without("cut off before the first key, the disk silent", silence, answers, 45)
+    cut("exposed", 4)
+    start_without("cut off behind the keys, the disk not plugged in", unplug, plug, 75)
+    cut("exposed", 5, login=True)
+    start_without("with a login, the disk silent", silence, answers, 45)
+    got, _ = call("models/sources")
+    print("    the sources at the end:", [(each.get("display_name"), each.get("kind"), (each.get("state") or {}).get("status")) for each in got.get("sources", [])] if isinstance(got, dict) else got, flush=True)
+except (SystemExit, Exception) as error:  # noqa: BLE001
+    must(False, f"the walk did not come to its end: {type(error).__name__} {str(error)[:1500]}")
+finally:
+    subprocess.run(["sudo", "dmsetup", "resume", "silent"], capture_output=True)
+    print("\n".join(["", *(f"NUMBERS {s.version} {each}" for each in numbers)]), flush=True)
+    print(f"RESULT an import and a disk that is away, {s.version} ({MUST}): " + ("AS IT MUST" if not bad else f"RED {bad}"), flush=True)
+    Path("shots-disk").mkdir(exist_ok=True)
+    subprocess.run(["cp", str(log), f"shots-disk/import-{MUST}.log"])
+    s.stop()
+    subprocess.run(["sudo", "bash", "-c", f"umount -l {DISK}; dmsetup remove --retry silent; losetup -D; rm -f /var/tmp/silent.img"], capture_output=True)
+os._exit(1 if bad and MUST == "after" else 0)
