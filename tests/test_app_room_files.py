@@ -205,17 +205,19 @@ async def test_what_the_app_does_not_name_keeps_its_name_in_the_words(app, tmp_p
     assert said.count("Before") == 1 and said.count("Contract Miller") == 1, read
 
 
-async def test_a_lost_file_nobody_hears_of_leaves_its_name(app, engine, tmp_path, monkeypatch):  # noqa: F811
-    """What the system shows for a model that did not send it: no command waits for what became of it."""
+@pytest.mark.parametrize("silent", [False, True])
+async def test_a_lost_file_nobody_hears_of_leaves_its_name_and_is_said(app, engine, tmp_path, monkeypatch, silent):  # noqa: F811
+    """What the system shows for a model that did not send it: no command waits for what became of it. Behind a time-out nothing more is sent."""
     from core import speech
 
     (tmp_path / "notes.pdf").write_bytes(b"%PDF-1.4")
-    app.broken["document"] = SendRejected("too large")
+    app.broken["document"] = TimeoutError() if silent else SendRejected("too large")
     whole = speech.send_to_room
     monkeypatch.setattr(speech, "send_to_room", lambda *args, **more: whole(*args, **more, heard=False))
     read.clear()
     assert (await app.say(f"Here.\n\n[notes.pdf](file://{tmp_path}/notes.pdf)"))["ok"]
-    assert "notes.pdf" in str(read)
+    assert "notes.pdf" in str(read[0]) and len(app.seen) == (1 if silent else 2)
+    assert silent or ("not deliver notes.pdf" if app.name == "wechat" else "not sent: notes.pdf") in str(read[1]), read
 
 
 async def test_a_number_of_ours_is_no_message_of_telegram(monkeypatch, tmp_path):

@@ -5033,14 +5033,15 @@ class ConsolidatedMessageDispatcher:
             require_non_database_file(resolved)
             return resolved
 
-        one_try = ONE_TRY.get() or OneTry()  # Who said such a word hears what became of each file, and the room does not.
+        one_try = ONE_TRY.get() or OneTry(heard=False)
+        heard = one_try.heard  # Who said such a word hears what became of each file, and the chat does not.
         files = [(fl, LostFile((fl.label or "").strip() or os.path.basename(fl.path))) for fl in files]
         one_try.lost_files.extend(item for _, item in files)
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
             return
 
-        notify_wechat_failure = self._is_wechat_context(context) and not ONE_TRY.get()
+        notify_wechat_failure = self._is_wechat_context(context) and not heard
 
         unsaid: list[str] = []  # What failed without a word about it yet.
         for fl, item in files:
@@ -5147,7 +5148,7 @@ class ConsolidatedMessageDispatcher:
                     unsaid.append(_file_name_said(fl, item))
 
         # Avibe's own page opens a file where it lies: nothing is sent there.
-        if unsaid and not ONE_TRY.get() and self._get_platform(context) != "avibe":
+        if unsaid and not heard and self._get_platform(context) != "avibe":
             separator, lines = self._t("modelHub.hostedTools.listSeparator"), [""]
             for name in dict.fromkeys(unsaid):
                 if lines[-1] and len(lines[-1]) + len(name) > 1500:  # Discord takes 2,000 characters.
