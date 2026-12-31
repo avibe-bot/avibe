@@ -20,7 +20,7 @@ function useActivities() {
     failed: { ...base, phase: 'failed', elapsed: '', took: t('10 分钟', '10 min') },
     stopped: { ...base, phase: 'stopped', elapsed: '', took: t('12 分钟', '12 min') },
     stale: { ...base, phase: 'working', elapsed: '42:10', staleSince: '9:31' },
-    partnerWorking: { ...partner, phase: 'working' },
+    partnerWorking: { ...partner, phase: 'working', bare: true },
     partnerNeedsYou: { ...partner, phase: 'needsYou' },
     partnerInterrupted: { ...partner, phase: 'failed' },
     partnerStopped: { ...partner, phase: 'stopped' },

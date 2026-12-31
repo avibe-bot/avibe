@@ -125,7 +125,7 @@ struct TurnActivityFace: View {
                     .accessibilityHidden(true)
             case .emoji(let emoji, let hue):
                 ZStack {
-                    Circle().fill(TurnActivityStyle.avatarFill(hue: hue))
+                    Circle().fill(TurnActivityStyle.emojiFill(hue: hue))
                     Text(emoji)
                         .font(.system(size: (size * 0.5).rounded()))
                         .lineLimit(1)
@@ -135,17 +135,19 @@ struct TurnActivityFace: View {
                 .accessibilityHidden(true)
             case .initial(let hue):
                 ZStack {
-                    Circle().fill(TurnActivityStyle.avatarFill(hue: hue))
+                    Circle().fill(TurnActivityStyle.initialFill(hue: hue))
                     Text(TurnActivityAttributes.nameInitial(attributes.agentName))
                         .font(.system(size: (size * 0.44).rounded(), weight: .semibold))
-                        .foregroundStyle(TurnActivityStyle.avatarInk(hue: hue))
+                        .foregroundStyle(Color.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.5)
                 }
                 .frame(width: size, height: size)
                 .accessibilityHidden(true)
             case .image(let data):
-                if let uiImage = UIImage(data: data) {
+                // Decode at 3x scale so an 84 px (or 64 px) thumbnail measures
+                // 28 pt (or 21.3 pt), staying within the island's presentation slot.
+                if let uiImage = UIImage(data: data, scale: 3) {
                     Image(uiImage: uiImage)
                         .resizable()
                         .scaledToFill()
@@ -258,23 +260,30 @@ private enum TurnActivityStyle {
             : UIColor(red: 225.0 / 255, green: 29.0 / 255, blue: 72.0 / 255, alpha: 1)
     })
 
-    static func avatarFill(hue: Int) -> Color {
-        let normalized = CGFloat(((hue % 360) + 360) % 360) / 360.0
-        return Color(uiColor: UIColor { traits in
-            if traits.userInterfaceStyle == .dark {
-                return UIColor(hue: normalized, saturation: 0.42, brightness: 0.30, alpha: 1)
-            }
-            return UIColor(hue: normalized, saturation: 0.32, brightness: 0.94, alpha: 1)
+    /// Matches `ui/src/index.css` `.bot-avatar-emoji` (--bot-emoji-well-*):
+    /// Light hsl(h, 85%, 92%), Dark hsl(h, 35%, 20%).
+    static func emojiFill(hue: Int) -> Color {
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? hslColor(hue: hue, saturation: 0.35, lightness: 0.20)
+                : hslColor(hue: hue, saturation: 0.85, lightness: 0.92)
         })
     }
 
-    static func avatarInk(hue: Int) -> Color {
-        let normalized = CGFloat(((hue % 360) + 360) % 360) / 360.0
-        return Color(uiColor: UIColor { traits in
-            if traits.userInterfaceStyle == .dark {
-                return UIColor(hue: normalized, saturation: 0.38, brightness: 0.92, alpha: 1)
-            }
-            return UIColor(hue: normalized, saturation: 0.62, brightness: 0.36, alpha: 1)
+    /// Matches `ui/src/index.css` `.bot-avatar-initial` (--bot-initial-*):
+    /// Light hsl(h, 70%, 45%), Dark hsl(h, 45%, 38%), white ink.
+    static func initialFill(hue: Int) -> Color {
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? hslColor(hue: hue, saturation: 0.45, lightness: 0.38)
+                : hslColor(hue: hue, saturation: 0.70, lightness: 0.45)
         })
+    }
+
+    private static func hslColor(hue: Int, saturation: CGFloat, lightness: CGFloat) -> UIColor {
+        let h = CGFloat(((hue % 360) + 360) % 360) / 360.0
+        let b = lightness + saturation * min(lightness, 1 - lightness)
+        let s = b == 0 ? 0 : 2 * (1 - lightness / b)
+        return UIColor(hue: h, saturation: s, brightness: b, alpha: 1)
     }
 }

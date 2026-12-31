@@ -884,12 +884,13 @@ final class DirectPathUseTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        var wall = 1_798_700_000
+        let clock = DirectPathUseTestClock()
+        clock.now = 1_798_700_000
         let first = DirectPathUse(
             seconds: { 0 },
             app: "103.1",
             turnCardDefaults: defaults,
-            wallSeconds: { wall }
+            wallSeconds: { clock.now }
         )
         first.recordTurnCard(
             TurnCardRecord(outcome: .started, lookup: .ok, lookupMs: 42, runningMs: 1200),
@@ -897,12 +898,12 @@ final class DirectPathUseTests: XCTestCase {
         )
 
         // Simulate App suspension/termination and relaunch 35 s later.
-        wall += 35
+        clock.now += 35
         let relaunched = DirectPathUse(
             seconds: { 0 },
             app: "103.1",
             turnCardDefaults: defaults,
-            wallSeconds: { wall }
+            wallSeconds: { clock.now }
         )
         let taken = relaunched.takePendingTurnCards(for: scope)
         XCTAssertEqual(taken.count, 1)
@@ -913,11 +914,11 @@ final class DirectPathUseTests: XCTestCase {
         XCTAssertEqual(obj["running_ms"] as? Int, 1200)
 
         // After taking, a third relaunch sees nothing; removeAll clears persisted rows too.
-        let afterTake = DirectPathUse(seconds: { 0 }, app: "103.1", turnCardDefaults: defaults, wallSeconds: { wall })
+        let afterTake = DirectPathUse(seconds: { 0 }, app: "103.1", turnCardDefaults: defaults, wallSeconds: { clock.now })
         XCTAssertEqual(afterTake.takePendingTurnCards(for: scope), [])
         afterTake.recordTurnCard(TurnCardRecord(outcome: .createFailed, lookup: .ok), scope: scope)
         afterTake.removeAll()
-        let afterClear = DirectPathUse(seconds: { 0 }, app: "103.1", turnCardDefaults: defaults, wallSeconds: { wall })
+        let afterClear = DirectPathUse(seconds: { 0 }, app: "103.1", turnCardDefaults: defaults, wallSeconds: { clock.now })
         XCTAssertEqual(afterClear.takePendingTurnCards(for: scope), [])
     }
 }

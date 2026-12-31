@@ -518,6 +518,15 @@ AvibeTests	SystemScheduleTests	testUnknownRecoveryKeepsCreatingUnknownAndItsIden
 AvibeTests	SystemScheduleTests	testUserCancelTargetsTheExactInstanceRecord	BOUNDARY_CONFIRMED	0.0	A cancel from instance 1 removes only instance 1's item; else one instance removes another's alarm.
 AvibeTests	SystemScheduleTests	testUserCancelWhilePlatformCreateIsInFlightRemovesTheCreatedItem	BOUNDARY_CONFIRMED	0.0	A cancel during an in-flight create removes the item once; else a cancelled alarm still rings.
 AvibeTests	SystemScheduleTests	testVisibleButFailedTerminalCommitMustBeRecommittedBeforeReplay	BOUNDARY_CONFIRMED	0.0	A row visible but not durable must be re-committed before replay; else a crash loses it and a retry creates a second alarm.
+AvibeTests	TurnActivityTests	testAccountAndInstanceBoundariesEndEveryCardImmediately	BOUNDARY_CONFIRMED	0.1	Sign-out and account change end every Lock Screen card immediately.
+AvibeTests	TurnActivityTests	testDeviceSettingDefaultsOnAndTurningOffStopsStarts	BOUNDARY_CONFIRMED	0.0	Setting defaults on once and explicit toggle-off stops starts.
+AvibeTests	TurnActivityTests	testDismissedTurnNeverRecreatedAcrossRelaunch	BOUNDARY_CONFIRMED	0.0	Dismissed card is never recreated across relaunch.
+AvibeTests	TurnActivityTests	testMissingCardAfterRelaunchRetiresServerTracking	BOUNDARY_CONFIRMED	0.0	Card dismissed while process was away retires server tracking on relaunch.
+AvibeTests	TurnActivityTests	testPartnerAvatarCompressionAndActivityBudgetGuard	BOUNDARY_CONFIRMED	0.1	Partner photo thumbnail compresses below 1.8 KB and enforces 3.4 KB ActivityKit budget.
+AvibeTests	TurnActivityTests	testPartnerCardSendsPartnerScopeDismissesImmediatelyOnDoneAndFallsBackAgainstOldHome	BOUNDARY_CONFIRMED	0.1	Partner card sends scope=partner, dismisses immediately on done, and falls back against old homes.
+AvibeTests	TurnActivityTests	testRemovedInstanceEndsCardEvenAfterSelectionWasCleared	BOUNDARY_CONFIRMED	0.0	Removing an instance ends its card even after selection cleared.
+AvibeTests	TurnActivityTests	testSelectionSwitchClearsObservationAndEndsOldInstanceCard	BOUNDARY_CONFIRMED	0.0	Switching to another instance clears observation and ends the old instance card.
+AvibeTests	TurnActivityTests	testTurningOffEndsCardAndReenableCannotRepeatTurn	BOUNDARY_CONFIRMED	0.0	Turning setting off ends card and re-enabling cannot repeat shown Turn.
 AvibeTests	VoiceCaptureOutboxTests	testAFailedWriteLeavesTheAudioWhereItWas	RETAIN_NOT_AUTOMATIC	0.1	Functional error-path rollback check ensuring a failed JSON write moves the take's audio file back to its source path.
 AvibeTests	VoiceCaptureOutboxTests	testAKeptTakeMovesItsAudioOutOfCachesAndIsNotBackedUp	BOUNDARY_CONFIRMED	0.0	Without isExcludedFromBackup on Application Support/VoiceOutbox, private unsent voice recordings would silently upload to iCloud Backup (data to the wrong place).
 AvibeTests	VoiceCaptureOutboxTests	testARecordWithoutItsAudioOrThatCannotBeReadIsDropped	RETAIN_NOT_AUTOMATIC	0.0	Functional storage recovery check dropping unreadable JSON or audio-less untranscribed entries while keeping transcribed entries.

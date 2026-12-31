@@ -380,7 +380,11 @@ final class TurnActivityCoordinator {
         let startedAt = now()
         lookupState = .pending(startedAt)
         var query = URLComponents()
-        query.queryItems = [URLQueryItem(name: "session_id", value: observation.sessionID)]
+        var items = [URLQueryItem(name: "session_id", value: observation.sessionID)]
+        if observation.partner {
+            items.append(URLQueryItem(name: "scope", value: "partner"))
+        }
+        query.queryItems = items
         do {
             let response = try await request(observation.target, "GET", Self.base + "/turn?" + (query.percentEncodedQuery ?? ""), nil)
             guard revision == observationRevision else { return }
@@ -523,6 +527,10 @@ final class TurnActivityCoordinator {
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
         ) else { return nil }
         ctx.interpolationQuality = .high
+        // Fill an opaque neutral ground first so transparent PNG logos never
+        // composite onto an uninitialized black canvas.
+        ctx.setFillColor(UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1).cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
         ctx.draw(square, in: CGRect(x: 0, y: 0, width: size, height: size))
         return ctx.makeImage()
     }
@@ -554,6 +562,10 @@ final class TurnActivityCoordinator {
         }
         guard target == selectedTarget else { return }
         if deviceEnabled {
+            if let observation, observation.running, observation.partner,
+               case .imageURL(let path) = observation.avatar {
+                prefetchAvatar(target: observation.target, path: path)
+            }
             await refreshObservation()
         }
         await reconcile(target: target)

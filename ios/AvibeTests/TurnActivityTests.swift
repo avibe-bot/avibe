@@ -728,7 +728,7 @@ final class TurnActivityTests: XCTestCase {
 
     /// The shipped coordinator is switched on (12-31): defaults on once
     /// (recovering devices forced off by 55.1/56.1) and starts a card on leave.
-    func testTheShippedCoordinatorRefusesEveryStart() async {
+    func testTheShippedCoordinatorStartsACardAndHonorsUserToggleOff() async {
         XCTAssertTrue(TurnActivityCoordinator.shipsLockScreenProgress)
         defaults.set(false, forKey: "avibe.liveActivities.enabled")
         let owner = shippedCoordinator()
@@ -1200,7 +1200,7 @@ final class TurnActivityTests: XCTestCase {
         await owner.endAll(reason: "logout")
     }
 
-    func testDeviceSettingDefaultsOffAndPersistsWithoutStartingAnything() async {
+    func testDeviceSettingDefaultsOnAndTurningOffStopsStarts() async {
         let owner = coordinator()
         XCTAssertEqual(owner.setting()["enabled"] as? Bool, TurnActivityCoordinator.defaultLockScreenProgressEnabled)
         XCTAssertEqual(owner.setting()["systemEnabled"] as? Bool, true)
@@ -1582,6 +1582,7 @@ final class TurnActivityTests: XCTestCase {
         XCTAssertEqual(card.attributes.partnerAvatar, .mascot)
         let putBody = try XCTUnwrap(calls.first(where: { $0.0 == "PUT" })?.2)
         XCTAssertEqual(putBody["scope"] as? String, "partner")
+        XCTAssertTrue(calls.contains { $0.0 == "GET" && $0.1.contains("scope=partner") })
 
         // Partner clean stop (`done`) dismisses immediately with no last card.
         nextActivity = [
