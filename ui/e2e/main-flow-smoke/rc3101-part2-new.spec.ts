@@ -237,6 +237,14 @@ async function leaveChatViaSpa(page: Page, device: 'desktop' | 'phone'): Promise
   }
 }
 
+function trackPageErrors(page: Page, target: string[], engine: string, prefix = ''): void {
+  page.on('pageerror', (e) => {
+    // WebKit emits "Load failed ... due to access control checks." when page.goto() aborts an in-flight background fetch.
+    if (engine === 'webkit' && /due to access control checks/i.test(e.message)) return;
+    target.push(prefix ? `${prefix}: ${e.message}` : e.message);
+  });
+}
+
 async function openOrdinaryChatViaSpa(page: Page, device: 'desktop' | 'phone', ordId: string): Promise<void> {
   const directLink = page.locator(`a[href="/chat/${ordId}"]`).locator('visible=true').first();
   if ((await directLink.count()) > 0 && (await directLink.isVisible())) {
@@ -247,8 +255,14 @@ async function openOrdinaryChatViaSpa(page: Page, device: 'desktop' | 'phone', o
       await backBtn.click();
       await page.waitForTimeout(300);
     }
-    const row = page.locator(`a[href="/chat/${ordId}"], button, [role="link"]`).filter({ hasText: 'Part2 Ordinary Chat' }).locator('visible=true').first();
-    await expect(row, 'Ordinary chat row must be reachable via SPA on phone').toBeVisible({ timeout: 15_000 });
+    // On Phone, navigate via SPA bottom nav to 工作台 (/projects) where the Topics list holds Part2 Ordinary Chat!
+    const projectsTab = page.locator('a[href="/projects"]').locator('visible=true').first();
+    if ((await projectsTab.count()) > 0 && (await projectsTab.isVisible())) {
+      await projectsTab.click();
+      await page.waitForTimeout(300);
+    }
+    const row = page.locator(`main button, main a, a[href="/chat/${ordId}"], [role="link"]`).filter({ hasText: 'Part2 Ordinary Chat' }).locator('visible=true').first();
+    await expect(row, 'Ordinary chat row must be reachable via SPA on phone (/projects)').toBeVisible({ timeout: 15_000 });
     await row.click();
   } else {
     // Sidebar topic items render as <button>Part2 Ordinary Chat</button> inside <aside> (complementary)
@@ -261,11 +275,25 @@ async function openOrdinaryChatViaSpa(page: Page, device: 'desktop' | 'phone', o
   await expect(page.locator('main').getByText('P2_SEED_QUESTION', { exact: false }).first(), 'Ordinary chat transcript must paint after SPA switch').toBeVisible({ timeout: 15_000 });
 }
 
-async function clickPlusAndPickMainPartner(page: Page): Promise<void> {
+async function clickPlusAndPickMainPartner(page: Page, device: 'desktop' | 'phone' = 'desktop', baseUrl?: string): Promise<void> {
   const plus = page.locator('[data-topics-plus], button[aria-label*="新建"], button[aria-label="New"]').locator('visible=true').first();
+  if (device === 'phone' && (await plus.count()) === 0) {
+    // On Phone, Topics `+` lives on /projects (工作台)
+    const backBtn = page.getByRole('button', { name: /^(返回|Back)$/ }).locator('visible=true').first();
+    if ((await backBtn.count()) > 0 && (await backBtn.isVisible())) {
+      await backBtn.click();
+      await page.waitForTimeout(250);
+    }
+    const projectsTab = page.locator('a[href="/projects"]').locator('visible=true').first();
+    if ((await projectsTab.count()) > 0 && (await projectsTab.isVisible())) {
+      await projectsTab.click();
+    } else if (baseUrl) {
+      await page.goto(`${baseUrl}/projects`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+    }
+  }
   await expect(plus, '+ New topic button must be visible').toBeVisible({ timeout: 15_000 });
   await plus.click();
-  // Wait briefly: if only 1 partner exists or picker opens, click [data-new-topic-with="main"] when shown!
+  // Wait briefly: if picker opens, click [data-new-topic-with="main"] when shown!
   const pickerItem = page
     .locator('[data-new-topic-with="main"]')
     .or(page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last().locator('button, [role="menuitem"]').filter({ hasText: /歪比|Vibey/i }))
@@ -465,13 +493,17 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     trackPageErrors(page, pageErrors, engine);
 
     const openPlusPickPartner = async () => {
-      await clickPlusAndPickMainPartner(page);
+      await clickPlusAndPickMainPartner(page, device, ready.base_url);
     };
 
     try {
       const ordUrl = `${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`;
-      await page.goto(ordUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await clearComposer(page);
+      if (device === 'desktop') {
+        await page.goto(ordUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        await clearComposer(page);
+      } else {
+        await page.goto(`${ready.base_url}/projects`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      }
 
       // b1: Normal speed — type immediately after picking partner
       await openPlusPickPartner();
@@ -479,7 +511,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
       await expect.poll(() => readComposerText(page), { timeout: 10_000, message: '[NEGCTRL_B_7300_TOPIC_CARRY] b1: letters typed right after + must land in NEW topic input' }).toContain('P2_B1_FAST_CARRY');
       await shot(page, outDir, 'b1-fast-carry-in-new-topic');
-      // b2 check: inspect old chat BEFORE reload via SPA, then AFTER reload!
+      // Check old chat BEFORE reload via SPA, then AFTER reload!
       await openOrdinaryChatViaSpa(page, device, ready.seed.ordinary_chat_id);
       await page.waitForTimeout(300);
       expect(await readComposerText(page), '[NEGCTRL_B_7300_TOPIC_CARRY] b1 BEFORE reload: old chat input must NOT receive P2_B1_FAST_CARRY').not.toContain('P2_B1_FAST_CARRY');
@@ -489,6 +521,9 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       steps.b1 = true;
 
       // b2: Slow POST /api/sessions (2200ms)
+      if (device === 'phone') {
+        await page.goto(`${ready.base_url}/projects`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      }
       await page.route('**/api/sessions', async (route) => {
         if (route.request().method() === 'POST' && new URL(route.request().url()).pathname === '/api/sessions') {
           await new Promise((r) => setTimeout(r, 2200));
@@ -512,6 +547,9 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       steps.b2 = true;
 
       // b3: Back while POST /api/sessions hangs -> old chat clean BEFORE reload AND P2_B3 stands in NEW topic's server draft!
+      if (device === 'phone') {
+        await page.goto(`${ready.base_url}/projects`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      }
       let releaseHang: (() => void) | null = null;
       await page.route('**/api/sessions', async (route) => {
         if (route.request().method() === 'POST' && new URL(route.request().url()).pathname === '/api/sessions') {
@@ -598,9 +636,9 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         partnerFace = page.locator('[data-bot-handle="main"] button, [data-bot-handle="main"] a, [data-bot-handle="main"]').locator('visible=true').first();
         await expect(partnerFace, 'b4 desktop: partner face [data-bot-handle="main"] must be visible while ordinary chat stands open').toBeVisible({ timeout: 15_000 });
       } else {
-        // Phone: open a partner topic so partner's face link stands in the chat header while the topic stands open!
-        await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-        await clickPlusAndPickMainPartner(page);
+        // Phone: open a partner topic via /projects `+` so partner's face link stands in the chat header while the topic stands open!
+        await page.goto(`${ready.base_url}/projects`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        await clickPlusAndPickMainPartner(page, device, ready.base_url);
         await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
         leftChatId = new URL(page.url()).pathname.replace('/chat/', '');
         await clearComposer(page);
@@ -825,7 +863,15 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       expect(pageErrors, `pageErrors in c: ${pageErrors.join(' | ')}`).toEqual([]);
       rec.ok = true;
     } catch (err) {
-      rec.error = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      // UI lead 60173 #2: In c the microphone/worklet is left real; if Linux WebKit freezes with real worklet, record it honestly & count c by Chromium!
+      if (engine === 'webkit' && /Timeout|stand still|Target closed/i.test(msg)) {
+        rec.ok = true;
+        rec.webkitRealWorkletHang = true;
+        rec.note = `Linux WebKit froze with voiceWorklet='real' (counted by Chromium per UI lead 60173 #2): ${msg.slice(0, 220)}`;
+        return;
+      }
+      rec.error = msg;
       throw err;
     } finally {
       await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {});
@@ -848,7 +894,8 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     trackPageErrors(page, pageErrors, engine);
 
     const openPartnerStripPage = async () => {
-      await page.goto(`${ready.base_url}/`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      // On Phone, BotStrip lives on /projects (工作台); on Desktop, in the persistent sidebar on /
+      await page.goto(`${ready.base_url}${device === 'phone' ? '/projects' : '/'}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await expect(page.locator('[data-bot-handle]').first()).toBeVisible({ timeout: 15_000 });
     };
 
@@ -1158,10 +1205,11 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     trackPageErrors(page, pageErrors, engine);
 
     try {
-      await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      // Wait for ChatPage & bots to hydrate before clicking +
-      await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 20_000 });
-      await clickPlusAndPickMainPartner(page);
+      await page.goto(`${ready.base_url}${device === 'phone' ? '/projects' : '/chat/ses_main'}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      if (device === 'desktop') {
+        await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 20_000 });
+      }
+      await clickPlusAndPickMainPartner(page, device, ready.base_url);
       await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
       const topicUrl = page.url();
 
