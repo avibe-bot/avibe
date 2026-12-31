@@ -41,6 +41,9 @@ from storage.lock import MigrationFileLock
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://dl.avibe.bot/program"
+#: Another place to read the channel from, for a check that has to answer in its stead. What is
+#: accepted is decided by signatures alone, so a wrong place can only withhold.
+BASE_URL_ENV = "AVIBE_PROGRAM_LAYER_URL"
 #: What a layer can touch that a person has to agree to: it never installs itself.
 TOUCHES = ("database", "vault", "sign-in")
 SEALED = "sealed"
@@ -112,6 +115,10 @@ def takes_prereleases() -> bool:
 
     status = read_desktop_update_status()
     return bool(status and status["prereleases"])
+
+
+def _base_url() -> str:
+    return os.environ.get(BASE_URL_ENV) or BASE_URL
 
 
 def _fetch(url: str, limit: int) -> bytes:
@@ -258,9 +265,9 @@ class ProgramLayers:
 
         roots = self.loader._key_map(json.loads(Path(self.loader.ROOTS_PATH).read_bytes())["roots"])
         self.home.mkdir(parents=True, exist_ok=True)
-        keys = self._fetch(f"{BASE_URL}/keys.json", _MAX_DOCUMENT_BYTES)
+        keys = self._fetch(f"{_base_url()}/keys.json", _MAX_DOCUMENT_BYTES)
         self._keep_newer("keys.json", keys, "keys", "version", roots)
-        index = self._fetch(f"{BASE_URL}/index.json", _MAX_DOCUMENT_BYTES)
+        index = self._fetch(f"{_base_url()}/index.json", _MAX_DOCUMENT_BYTES)
         self._keep_newer("index.json", index, "index", "sequence", None)
 
     def _keep_newer(self, name: str, raw: bytes, kind: str, order: str, keys: dict[str, str] | None) -> None:
@@ -392,7 +399,7 @@ class ProgramLayers:
         shutil.rmtree(incoming, ignore_errors=True)
         incoming.mkdir(parents=True)
         try:
-            listing = self._fetch(f"{BASE_URL}/layers/{offer.name}.json", _MAX_LIST_BYTES)
+            listing = self._fetch(f"{_base_url()}/layers/{offer.name}.json", _MAX_LIST_BYTES)
             if hashlib.sha256(listing).hexdigest() != offer.list_sha256:
                 raise LayerError("list_mismatch")
             about = self._opened("layer", listing)
@@ -401,7 +408,7 @@ class ProgramLayers:
                 raise LayerError("list_invalid")
             archive = incoming / "layer.zip"
             self._download(
-                f"{BASE_URL}/layers/{offer.name}.zip", archive, timeout=_FETCH_TIMEOUT_SECONDS, size=offer.archive_size
+                f"{_base_url()}/layers/{offer.name}.zip", archive, timeout=_FETCH_TIMEOUT_SECONDS, size=offer.archive_size
             )
             unpacked = incoming / offer.name
             self._unpack(archive, offer, files, unpacked)

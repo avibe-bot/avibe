@@ -139,6 +139,16 @@ def test_only_what_the_root_and_its_keys_signed_is_accepted(channel):
     refused(channel, "signature_refused")
 
 
+def test_the_channel_can_be_read_from_another_place_and_is_judged_the_same(channel, monkeypatch):
+    asked = []
+    monkeypatch.setenv(program_layer.BASE_URL_ENV, "http://127.0.0.1:9/program")
+    layers = ProgramLayers(channel.loader, fetch=lambda url, limit: asked.append(url) or channel.net[url.rsplit("/", 1)[1]])
+    channel.publish(7301, signer=Key("layer-1"))
+    with pytest.raises(LayerError, match="signature_refused"):
+        layers.refresh()
+    assert asked == ["http://127.0.0.1:9/program/keys.json", "http://127.0.0.1:9/program/index.json"]
+
+
 def test_an_older_or_different_document_never_replaces_a_newer_one(channel):
     channel.publish(7301, sequence=20)
     channel.layers.refresh()
