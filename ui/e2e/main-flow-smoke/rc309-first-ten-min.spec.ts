@@ -408,14 +408,14 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       // 7. Click Add -> fill custom loopback Anthropic stand-in -> save!
       await addSourceBtn.click();
       await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outWithProvider, '07-setup');
-      await expect(page.getByText(lang === 'zh' ? /已连接|个模型/ : /Connected|\d+ model/i).first(), 'Provider card must show Connected with model count').toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText(lang === 'zh' ? /已接入模型网关|已连接|个模型/ : /In Model Hub|Connected|\d+ model/i).first(), 'Provider card must show In Model Hub / Connected').toBeVisible({ timeout: 30_000 });
       await captureScreen(page, outWithProvider, '08-providers-connected');
 
       // 8. Mid-setup reload AFTER adding provider -> verify provider stays connected & language stays intact!
       await page.reload({ waitUntil: 'domcontentloaded' });
       await expect(page.locator('.onboarding-shell').first()).toBeVisible({ timeout: 20_000 });
       const s09 = await captureScreen(page, outWithProvider, '09-providers-after-reload-with-key');
-      const stayedOnProvidersWithKey = (lang === 'zh' ? /已连接|继续，选择 AI 助手/ : /Connected|Continue to assistants/i).test(s09.text);
+      const stayedOnProvidersWithKey = (lang === 'zh' ? /已接入模型网关|已连接|继续，选择 AI 助手/ : /In Model Hub|Connected|Continue to assistants/i).test(s09.text);
       notes['midReload2WithKey'] = { stayedOnProvidersWithKey, url: s09.url };
       if (!stayedOnProvidersWithKey) {
         await page.getByRole('button', { name: lang === 'zh' ? /立即开始/ : /Get started/i }).first().click();
@@ -427,27 +427,42 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       await expect(page.getByText(lang === 'zh' ? /选择你的 AI 助手/ : /Choose your AI assistants/i).first()).toBeVisible({ timeout: 20_000 });
       await captureScreen(page, outWithProvider, '10-assistants-initial');
 
-      // 10. Exercise "More assistants" expand & collapse if drawn
+      // 10. Exercise "Re-scan" and "More assistants" expand & collapse (UI lead rule #4: press every drawn button!)
+      const rescanBtn = page.getByRole('button', { name: lang === 'zh' ? /重新扫描|重新检测/ : /Re-scan|Rescan/i }).first();
+      if ((await rescanBtn.count()) > 0 && (await rescanBtn.isVisible()) && (await rescanBtn.isEnabled())) {
+        await rescanBtn.click();
+        await page.waitForTimeout(400);
+      }
       const moreBtn = page.getByRole('button', { name: lang === 'zh' ? /展开更多助手|更多助手|展开/ : /Show more assistants|More assistants|Show/i }).first();
       if ((await moreBtn.count()) > 0 && (await moreBtn.isVisible())) {
         await moreBtn.click();
-        await captureScreen(page, outWithProvider, '11-assistants-more-open');
+        await captureScreen(page, outWithProvider, '11a-assistants-more-open');
         const hideBtn = page.getByRole('button', { name: lang === 'zh' ? /收起更多助手|收起/ : /Hide more assistants|Hide/i }).first();
         if ((await hideBtn.count()) > 0 && (await hideBtn.isVisible())) await hideBtn.click();
       }
 
-      // 11. Press Back to providers -> verify provider still connected -> go forward to assistants again!
+      // 10b. Pick Vibey's recommended model (Claude Sonnet 4.5) so Enter workspace becomes enabled!
+      const pickModelBtn = page.locator('button').filter({ hasText: /Claude Sonnet 4\.5|claude-sonnet-4-5/i }).first();
+      if ((await pickModelBtn.count()) > 0 && (await pickModelBtn.isVisible())) {
+        await pickModelBtn.click();
+        await page.waitForTimeout(500);
+      }
+      const enterBtnCheck = page.getByRole('button', { name: lang === 'zh' ? /进入工作台/ : /Enter workspace/i }).first();
+      await expect(enterBtnCheck, 'Enter workspace button must be enabled after picking Vibey model').toBeEnabled({ timeout: 20_000 });
+      await captureScreen(page, outWithProvider, '11b-assistants-model-picked');
+
+      // 11. Press Back to providers -> verify provider still in Model Hub -> go forward to assistants -> model still chosen!
       const backProvBtn = page.getByRole('button', { name: lang === 'zh' ? /返回供应商/ : /Back to providers/i }).first();
       await expect(backProvBtn, 'Assistants screen must offer Back to providers button').toBeVisible({ timeout: 10_000 });
       await backProvBtn.click();
-      await expect(page.getByText(lang === 'zh' ? /已连接|个模型/ : /Connected|\d+ model/i).first()).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByText(lang === 'zh' ? /已接入模型网关|已连接|个模型/ : /In Model Hub|Connected|\d+ model/i).first()).toBeVisible({ timeout: 15_000 });
       await captureScreen(page, outWithProvider, '12-back-to-providers');
       await page.getByRole('button', { name: lang === 'zh' ? /继续，选择 AI 助手/ : /Continue to assistants/i }).first().click();
       await expect(page.getByText(lang === 'zh' ? /选择你的 AI 助手/ : /Choose your AI assistants/i).first()).toBeVisible({ timeout: 20_000 });
 
       // 12. Enter workspace -> Remote Access optional step -> skip remote access!
       const enterBtn = page.getByRole('button', { name: lang === 'zh' ? /进入工作台/ : /Enter workspace/i }).first();
-      await expect(enterBtn, 'Enter workspace button must be enabled with valid standin model').toBeEnabled({ timeout: 20_000 });
+      await expect(enterBtn, 'Enter workspace button must still be enabled after Back->Continue').toBeEnabled({ timeout: 20_000 });
       await enterBtn.click();
 
       const remoteSkipBtn = page.getByRole('button', { name: lang === 'zh' ? /以后再说，进入工作台|进入工作台/ : /Later, go to the workbench|Go to the workbench/i }).first();
@@ -654,7 +669,12 @@ test('FTM NegCtrl: poisoned standin reply MUST fail strict reply check while cle
     await addSourceBtn.click();
     await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outDir, 'neg');
     await page.getByRole('button', { name: /Continue to assistants/i }).first().click();
-    await page.getByRole('button', { name: /Enter workspace/i }).first().click();
+    const negPickModel = page.locator('button').filter({ hasText: /Claude Sonnet 4\.5|claude-sonnet-4-5/i }).first();
+    await expect(negPickModel).toBeVisible({ timeout: 20_000 });
+    await negPickModel.click();
+    const negEnter = page.getByRole('button', { name: /Enter workspace/i }).first();
+    await expect(negEnter).toBeEnabled({ timeout: 20_000 });
+    await negEnter.click();
     const remoteSkip = page.getByRole('button', { name: /Later, go to the workbench|Go to the workbench/i }).first();
     if (await remoteSkip.isVisible({ timeout: 10_000 }).catch(() => false)) await remoteSkip.click();
     await expect(page.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 25_000 });
