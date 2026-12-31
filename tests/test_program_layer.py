@@ -167,6 +167,20 @@ def test_an_older_or_different_document_never_replaces_a_newer_one(channel):
         channel.layers.refresh()
 
 
+@pytest.mark.parametrize("damaged", ["keys.json", "index.json"])
+def test_a_damaged_document_is_mended_by_the_same_one_so_a_withdrawal_still_arrives(channel, damaged):
+    name = channel.publish(7301, sequence=20)
+    channel.layers.refresh()
+    channel.layers.install_offered()
+    channel.running(name)
+    (channel.home / damaged).write_bytes(b'{"half')
+    channel.layers.refresh()
+    assert (channel.home / damaged).read_bytes() == channel.net[damaged]
+    channel.publish(7302, sequence=21, withdrawn=[name])
+    channel.layers.refresh()
+    assert channel.layers.must_leave() == "withdrawn"
+
+
 def test_a_number_signed_by_a_key_that_was_thrown_out_holds_nothing_back(channel):
     channel.publish(7301, sequence=2**60)  # By whoever got hold of the key.
     channel.layers.refresh()

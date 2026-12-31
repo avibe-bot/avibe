@@ -285,9 +285,10 @@ class ProgramLayers:
                 raise LayerError(f"{kind}_replayed", f"{new} after {seen}")
             if new == seen and digest != state.get(f"{kind}_sha256"):
                 raise LayerError(f"{kind}_equivocation", str(new))
-            if (self.home / name).is_file() and new == seen:
-                return
-            write_atomic(self.home / name, raw.decode("utf-8"))
+            kept = self.home / name
+            if new == seen and kept.is_file() and kept.read_bytes() == raw:
+                return  # A damaged one is written again: with it no later word could be proved, a withdrawal neither.
+            write_atomic(kept, raw.decode("utf-8"))
             write_atomic(
                 self.home / "state.json",
                 json.dumps({
