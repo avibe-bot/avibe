@@ -2648,8 +2648,9 @@ def _has_screen() -> bool:
     """Whether a browser can open where this command was typed: not over SSH, nor on a Linux without a desktop."""
     if _in_ssh_session():
         return False
+    # BROWSER: an editor's terminal on another machine opens the page where its person sits.
     return not sys.platform.startswith("linux") or any(
-        os.environ.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME"))
+        os.environ.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "BROWSER"))
 
 
 def _open_browser(url: str) -> bool:
@@ -13699,6 +13700,8 @@ def cmd_start(
             # complete without that pid: the status writes carry it. Fail here and
             # let the region's guard undo the start.
             raise RuntimeError("Vibe UI could not be started because a stale UI process could not be stopped")
+        if ui_start.answers is False and runtime.service_instance_migrating(service_pid):
+            print("Avibe is updating its database. This can take some minutes.", flush=True)
         # The WAIT below is asked unconditionally. The predicate that used to guard
         # it is the lock, which is taken before the database is migrated -- so it is
         # already true of a process that has not finished starting and may never, and
@@ -13761,9 +13764,13 @@ def cmd_start(
             runtime.write_status("error", detail, service_pid, ui_pid)
             raise _ServiceStartFailed(detail)
 
-        # Asked once more, for the service may have needed longer than the UI was waited for.
-        if service_ready and ui_start.answers is False and not runtime.ui_server_healthy(bind_host, config.ui.setup_port):
-            print(_AVIBE_BEHIND["not_answering"], file=sys.stderr)
+        if ui_start.answers is False:
+            from vibe import remote_access
+
+            # The service may have needed longer than the UI was waited for, so it is asked once more, as `vibe remote` asks.
+            behind = remote_access.avibe_state(within=5.0) if service_ready else "not_answering"
+            if behind in _AVIBE_BEHIND:
+                print(_AVIBE_BEHIND[behind], file=sys.stderr)
 
         ui_url = _local_ui_url(config)
         if show_local_address:

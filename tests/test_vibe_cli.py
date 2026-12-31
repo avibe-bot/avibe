@@ -1691,19 +1691,26 @@ def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
     )
 
 
-@pytest.mark.parametrize("answers,later,said", [(True, None, False), (False, True, False), (False, False, True)])
-def test_cmd_start_says_only_of_a_page_that_really_does_not_answer_that_it_does_not(
-    monkeypatch, capsys, start_runtime, answers, later, said,
+@pytest.mark.parametrize("answers,ready,later,said", [
+    (True, True, None, None), (False, True, "running", None), (False, True, "not_answering", "not_answering"),
+    (False, True, "not_running", "not_running"), (False, False, None, "not_answering")])
+@pytest.mark.parametrize("migrating", [True, False])
+def test_cmd_start_says_of_a_page_that_does_not_answer_what_it_is(
+    monkeypatch, capsys, start_runtime, answers, ready, later, said, migrating,
 ):
     waited = []
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, timeout: pid if ready else None)
+    monkeypatch.setattr(runtime, "service_instance_migrating", lambda _pid: migrating)
     monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *how: waited.append(how) or answers)
-    monkeypatch.setattr(runtime, "ui_server_healthy", lambda *_how: later)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: later)
 
     assert cli.cmd_start(open_browser=False) == 0
 
     assert waited == [(5678, 1234, "127.0.0.1", 5123)]  # It is ready only with the service behind it.
-    assert capsys.readouterr().err == (cli._AVIBE_BEHIND["not_answering"] + "\n" if said else "")
+    shown = capsys.readouterr()
+    assert shown.err == (cli._AVIBE_BEHIND[said] + "\n" if said else "")
+    assert ("updating its database" in shown.out) is (migrating and not answers)
 
 
 @pytest.mark.parametrize("ends", ["it answers", "the page", "the service", "neither"])
@@ -1718,10 +1725,10 @@ def test_a_page_and_its_service_are_waited_for_while_both_live(monkeypatch, ends
 
 @pytest.mark.parametrize("platform,environment,screen", [
     ("linux", {}, False), ("linux", {"DISPLAY": ":0"}, True), ("linux", {"WAYLAND_DISPLAY": "wayland-0"}, True),
-    ("linux", {"WSL_DISTRO_NAME": "Ubuntu"}, True), ("linux", {"DISPLAY": ":10", "SSH_CONNECTION": "a b"}, False),
+    ("linux", {"WSL_DISTRO_NAME": "Ubuntu"}, True), ("linux", {"BROWSER": "/vscode/browser.sh"}, True), ("linux", {"DISPLAY": ":10", "SSH_CONNECTION": "a b"}, False),
     ("darwin", {}, True), ("darwin", {"SSH_TTY": "/dev/ttys1"}, False), ("win32", {}, True)])
 def test_a_browser_is_opened_only_where_one_can_open(monkeypatch, capsys, start_runtime, platform, environment, screen):
-    for name in ("DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "BROWSER", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
         monkeypatch.delenv(name, raising=False)
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
