@@ -34,12 +34,14 @@ import type { ProgramLayerAction, ProgramLayerView, UpdatePanelModel } from './u
 import type { ProgramLayerLeft } from './update/types';
 import {
   activeSelfUpdateBlock,
+  appVersionOf,
   formatVersion,
   installRunning,
   isLayerVersion,
+  isProgramLayerOffered,
   keepCheckedOffer,
-  layerBeatsAppOffer,
   normalizeVersion,
+  relayAppOfferState,
   remoteRequestSettled,
   selfUpdateBlockFromUpgradeResult,
 } from './update/versions';
@@ -94,7 +96,9 @@ const TERMINAL_REMOTE_PHASES = ['completed', 'failed', 'declined', 'expired'];
 // A check or setting change the host has not answered by then is reported from its receipt as it stands.
 const CONTROL_REQUEST_TIMEOUT_MS = 2 * 60_000;
 const INITIAL_VERSION_RETRY_DELAYS_MS = [5_000, 15_000, 60_000];
-const IDLE_PROGRAM_VIEW: ProgramLayerView = {
+type LocalProgramView = Omit<ProgramLayerView, 'layerOffered' | 'followTimedOut'>;
+
+const IDLE_PROGRAM_VIEW: LocalProgramView = {
   requesting: false,
   action: null,
   error: null,
@@ -191,7 +195,7 @@ export const VersionBadge: React.FC<{
   const [remoteRequestError, setRemoteRequestError] = React.useState<string | null>(null);
   const [remoteUpdateTimedOut, setRemoteUpdateTimedOut] = React.useState(false);
   const [remoteDisconnected, setRemoteDisconnected] = React.useState(false);
-  const [programView, setProgramView] = React.useState<ProgramLayerView>(IDLE_PROGRAM_VIEW);
+  const [programView, setProgramView] = React.useState<LocalProgramView>(IDLE_PROGRAM_VIEW);
   const programInitialLeftRef = React.useRef<ProgramLayerLeft | null>(null);
   // When a standalone Runtime last answered a check: its `/api/version` checks live.
   const [checkedAt, setCheckedAt] = React.useState<string | null>(null);
@@ -299,7 +303,7 @@ export const VersionBadge: React.FC<{
   const [controlRequestId, setControlRequestId] = React.useState<string | null>(null);
   // A settled install receipt ends any wait for the host, however the snapshot was read.
   const reconcileInstall = React.useCallback((info: VersionInfo) => {
-    if (remoteRequestSettled(info.remote_request, info.current)) {
+    if (remoteRequestSettled(info.remote_request, appVersionOf(info))) {
       setRemoteUpdateTimedOut(false);
       setRemoteDisconnected(false);
     }
@@ -330,6 +334,13 @@ export const VersionBadge: React.FC<{
       setRemoteUpdateTimedOut(false);
       setRemoteDisconnected(false);
     }
+    setProgramView((previous) => {
+      if (previous.error === 'update_in_progress' && info.program_layer?.change !== 'changing') {
+        return IDLE_PROGRAM_VIEW;
+      }
+      if (previous.timedOut) return IDLE_PROGRAM_VIEW;
+      return previous;
+    });
     setUpgradeResult((previous) => {
       if (activeSelfUpdateBlock(info)) return null;
       if (!previous || !('upgrade_result' in previous)) return previous;
@@ -864,9 +875,17 @@ export const VersionBadge: React.FC<{
       }
       statusContext?.notifyRestarting?.();
       setProgramView({ requesting: false, action, error: null, waiting: true, fromVersion, timedOut: false });
-    } catch {
+    } catch (error) {
       if (unmountedRef.current) return;
-      setProgramView({ requesting: false, action, error: 'failed', waiting: false, fromVersion, timedOut: false });
+      // A lost answer (cut connection, 502/504, or a body that is not Avibe's) may still have started
+      // the switch; poll `/api/version` as waiting, which ends on "didn't finish" if nothing began.
+      const withoutAnswer = !(error instanceof ApiError) || error.code === null;
+      if (withoutAnswer) {
+        statusContext?.notifyRestarting?.();
+        setProgramView({ requesting: false, action, error: null, waiting: true, fromVersion, timedOut: false });
+      } else {
+        setProgramView({ requesting: false, action, error: 'failed', waiting: false, fromVersion, timedOut: false });
+      }
     }
   };
 
@@ -898,13 +917,12 @@ export const VersionBadge: React.FC<{
   const hostInstall = versionInfo?.install ?? null;
   const remoteRequest = versionInfo?.remote_request ?? null;
   const remoteRequestActive = Boolean(remoteRequest && !TERMINAL_REMOTE_PHASES.includes(remoteRequest.phase));
-  const remoteCompleted = remoteRequest?.phase === 'completed' && remoteRequestSettled(remoteRequest, versionInfo?.current ?? '');
+  const remoteCompleted = remoteRequest?.phase === 'completed' && remoteRequestSettled(remoteRequest, appVersionOf(versionInfo));
   const completedTargetStillReportedAvailable = remoteCompleted
     && normalizeVersion(versionInfo?.latest ?? '') === normalizeVersion(remoteRequest?.target ?? '');
   const nativeState = desktopShellOwnsUpdater && desktopActions ? desktopUpdateState : null;
   const programLayer = versionInfo?.program_layer ?? null;
   const readyLayer = programLayer?.ready ?? null;
-  const programChanging = programView.requesting || programView.waiting || programLayer?.change === 'changing';
   const localRemoteRequest = nativeState?.remoteRequest?.phase === 'awaiting_host'
     ? nativeState.remoteRequest : null;
   const refreshBlockedByRemoteRequest = nativeState
@@ -918,16 +936,6 @@ export const VersionBadge: React.FC<{
   // skip is still consumed by the unattended installer, but it no longer
   // hides the signed offer from the user-facing availability badge.
   const activeBlock = activeSelfUpdateBlock(versionInfo);
-  const appOfferVersion = nativeState
-    ? (nativeState.phase === 'available' ? nativeState.latest : null)
-    : (versionInfo?.has_update === true && !completedTargetStillReportedAvailable && !activeBlock ? versionInfo.latest : null);
-  const appInstallActive = nativeState
-    ? ['downloading', 'installing', 'installed'].includes(nativeState.phase)
-    : Boolean(hostInstall) || (!hostInstall && remoteRequestActive && !remoteUpdateTimedOut) || remoteRequesting;
-  const layerOffered = Boolean(readyLayer && !appInstallActive && layerBeatsAppOffer(readyLayer.version, appOfferVersion));
-  const hasUpdate = layerOffered || (nativeState
-    ? nativeState.phase === 'available'
-    : versionInfo?.has_update === true && !completedTargetStillReportedAvailable && !activeBlock);
   const shellVersion = inDesktopShell ? window.__AVIBE_DESKTOP_VERSION__ : undefined;
   const runtimeVersion = versionInfo?.current;
   const sealedVersion = programLayer?.active ? programLayer.sealed_version : undefined;
@@ -986,7 +994,7 @@ export const VersionBadge: React.FC<{
     }
   };
 
-  const requestSettled = remoteRequestSettled(remoteRequest, versionInfo?.current ?? '');
+  const requestSettled = remoteRequestSettled(remoteRequest, appVersionOf(versionInfo));
   const remoteRequestId = remoteDesktopWeb && !hostInstall && !requestSettled ? remoteRequest?.request_id : undefined;
   const trackingRemoteRequest = Boolean(remoteRequestId) && !remoteUpdateTimedOut;
   const managedObserver = Boolean(versionInfo) && remoteDesktopWeb && !upgrading && !restarting;
@@ -995,7 +1003,7 @@ export const VersionBadge: React.FC<{
   // own local/auto install, or a program layer change started elsewhere): shown as running and followed to its end.
   const followEnabled = (standalone && !upgrading && !restarting && !cutStoppedId)
     || (managedObserver && !remoteRequestId && Boolean(hostInstall))
-    || (Boolean(programLayer?.change === 'changing') && !programView.waiting && !programView.requesting);
+    || (Boolean(programLayer?.change === 'changing') && !programView.waiting && !programView.requesting && !programView.timedOut);
   const {
     running: followingInstall,
     timedOut: followTimedOut,
@@ -1003,6 +1011,38 @@ export const VersionBadge: React.FC<{
     receive: receiveVersion,
     resetOutage,
   } = useFollowInstall(versionInfo, applyVersionRead, followEnabled);
+  const externalProgramChanging = Boolean(programLayer?.change === 'changing') && !followTimedOut && !programView.timedOut;
+  const programChanging = programView.requesting || programView.waiting || externalProgramChanging;
+  const relayView = {
+    requesting: remoteRequesting,
+    error: remoteRequestError,
+    timedOut: remoteUpdateTimedOut,
+    disconnected: remoteDisconnected || (Boolean(hostInstall) && followDisconnected),
+    installTimedOut: followTimedOut,
+    migrating: serviceMigrating,
+  };
+  const relayOffer = !nativeState && isDesktopManaged && versionInfo
+    ? relayAppOfferState(versionInfo, relayView)
+    : null;
+  const nativeUpdateFailed = Boolean(
+    nativeState && nativeState.phase === 'error'
+    && (nativeInstall.failed
+      || (nativeState.remoteRequest?.phase === 'failed' && nativeState.remoteRequest.errorCode !== 'check_failed')),
+  );
+  const layerOffered = isProgramLayerOffered({
+    readyVersion: readyLayer?.version,
+    appInstallActive: nativeState
+      ? ['downloading', 'installing', 'installed'].includes(nativeState.phase)
+      : relayOffer?.appInstallActive ?? false,
+    appUpdateFailed: nativeState ? nativeUpdateFailed : relayOffer?.appUpdateFailed ?? false,
+    localRemoteRequest: Boolean(localRemoteRequest),
+    appAvailableVersion: nativeState
+      ? (nativeState.phase === 'available' ? nativeState.latest : null)
+      : relayOffer?.appAvailableVersion ?? null,
+  });
+  const hasUpdate = layerOffered || (nativeState
+    ? nativeState.phase === 'available'
+    : versionInfo?.has_update === true && !completedTargetStillReportedAvailable && !activeBlock);
   React.useEffect(() => {
     resetOutageRef.current = resetOutage;
   }, [resetOutage]);
@@ -1218,7 +1258,7 @@ export const VersionBadge: React.FC<{
           if (receipt.phase === 'restarting') {
             startReconnectDeadline();
           } else if (TERMINAL_REMOTE_PHASES.includes(receipt.phase)) {
-            if (receipt.phase !== 'completed' || normalizeVersion(fresh.current) === normalizeVersion(receipt.target)) {
+            if (remoteRequestSettled(receipt, appVersionOf(fresh))) {
               setRemoteUpdateTimedOut(false);
               stop();
               return;
@@ -1270,14 +1310,7 @@ export const VersionBadge: React.FC<{
         rollbackCheckRequested: checkedDuringRollbackNotice,
       })
       : isDesktopManaged && versionInfo
-        ? modelFromDesktopRelay(versionInfo, {
-          requesting: remoteRequesting,
-          error: remoteRequestError,
-          timedOut: remoteUpdateTimedOut,
-          disconnected: remoteDisconnected || (Boolean(hostInstall) && followDisconnected),
-          installTimedOut: followTimedOut,
-          migrating: serviceMigrating,
-        }, inDesktopShell ? 'this-desktop' : 'host-desktop')
+        ? modelFromDesktopRelay(versionInfo, relayView, inDesktopShell ? 'this-desktop' : 'host-desktop')
         : modelFromRuntime(versionInfo!, {
           checking,
           installing: upgrading,
@@ -1300,7 +1333,11 @@ export const VersionBadge: React.FC<{
     return model;
   }
   return versionInfo?.program_layer
-    ? withProgramLayer(model, versionInfo.program_layer, versionInfo.current, programView)
+    ? withProgramLayer(model, versionInfo.program_layer, versionInfo.current, {
+      ...programView,
+      layerOffered,
+      followTimedOut,
+    })
     : model;
   };
   // Whether the host's desktop app predates checks and settings from here (as modelFromDesktopRelay decides).
@@ -1356,7 +1393,7 @@ export const VersionBadge: React.FC<{
     const actions = versionInfo?.host_actions ?? [];
     // Only a host that takes a check gets the button, except before its first result, when reading again is the check,
     // and after an install lost track of the host, when reading again is how it is found.
-    if ((manager && actions.includes('check')) || !legacyHost || remoteUpdateTimedOut || remoteDisconnected || followTimedOut) {
+    if ((manager && actions.includes('check')) || !legacyHost || remoteUpdateTimedOut || remoteDisconnected || followTimedOut || programView.timedOut) {
       panelActions.check = {
         run: () => (manager && actions.includes('check') ? void sendControl('check') : refresh()),
         disabled: checkDisabled,

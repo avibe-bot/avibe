@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { compareVersions, formatVersion, installRunning, keepCheckedOffer, layerBeatsAppOffer, releaseTag } from './versions';
+import {
+  appVersionOf,
+  compareVersions,
+  formatVersion,
+  installRunning,
+  isProgramLayerOffered,
+  keepCheckedOffer,
+  layerBeatsAppOffer,
+  relayAppOfferState,
+  releaseTag,
+} from './versions';
 import type { UpdateSnapshot } from './types';
 
 describe('compareVersions', () => {
@@ -56,6 +66,91 @@ describe('program layer version helpers', () => {
     expect(installRunning({
       ...base,
       program_layer: { active: null, sealed_version: '3.3.0rc11', ready: null, back: null, left: null, change: null },
+    })).toBe(false);
+  });
+
+  it('uses sealed_version while a program layer is active so a completed app remote_request settles (finding 1)', () => {
+    const withLayer: UpdateSnapshot = {
+      current: '3.3.0rc12.post7400',
+      latest: '3.3.0rc12',
+      has_update: false,
+      error: null,
+      managed_by: 'desktop',
+      phase: 'current',
+      desktop_version: '3.3.0rc12',
+      remote_request: {
+        request_id: 'req-1',
+        target: '3.3.0-rc.12',
+        phase: 'completed',
+        progress: null,
+        error_code: null,
+        updated_at: '2026-12-31T10:00:00Z',
+      },
+      program_layer: {
+        active: '7400-aaaa11112222',
+        sealed_version: '3.3.0rc12',
+        ready: null,
+        back: { name: 'sealed', version: '3.3.0rc12' },
+        left: null,
+        change: null,
+      },
+    };
+    expect(appVersionOf(withLayer)).toBe('3.3.0rc12');
+    expect(installRunning(withLayer)).toBe(false);
+    // Without an active layer, appVersionOf returns `current`.
+    expect(appVersionOf({ ...withLayer, program_layer: { ...withLayer.program_layer!, active: null } }))
+      .toBe('3.3.0rc12.post7400');
+  });
+
+  it('decides layerOffered consistently across check-failed, update-failed, localRemoteRequest, and newer app offers (findings 3 & 5)', () => {
+    const quiet = { requesting: false, error: null, timedOut: false, disconnected: false };
+    const base: UpdateSnapshot = {
+      current: '3.3.0rc11',
+      latest: '3.3.0rc12',
+      has_update: true,
+      error: null,
+      managed_by: 'desktop',
+      phase: 'available',
+      desktop_version: '3.3.0rc11',
+      checked_at: '2026-12-31T10:00:00Z',
+    };
+    // check-failed does NOT hide a ready layer.
+    const checkFailedState = relayAppOfferState({
+      ...base,
+      control_request: {
+        request_id: 'ctrl-1',
+        action: 'check',
+        enabled: null,
+        phase: 'failed',
+        error_code: 'desktop_shell_unavailable',
+        updated_at: '2026-12-31T10:05:00Z',
+      },
+    }, quiet);
+    expect(checkFailedState).toEqual({ appInstallActive: false, appUpdateFailed: false, appAvailableVersion: null });
+    expect(isProgramLayerOffered({ readyVersion: '3.3.0rc11.post7305', localRemoteRequest: false, ...checkFailedState })).toBe(true);
+
+    // update-failed stands before a ready layer until the next check.
+    const updateFailedState = relayAppOfferState({
+      ...base,
+      remote_request: {
+        request_id: 'req-1',
+        target: '3.3.0rc12',
+        phase: 'declined',
+        progress: null,
+        error_code: null,
+        updated_at: '2026-12-31T10:05:00Z',
+      },
+    }, quiet);
+    expect(updateFailedState).toEqual({ appInstallActive: false, appUpdateFailed: true, appAvailableVersion: null });
+    expect(isProgramLayerOffered({ readyVersion: '3.3.0rc11.post7305', localRemoteRequest: false, ...updateFailedState })).toBe(false);
+
+    // localRemoteRequest waiting on this computer suppresses the layer offer.
+    expect(isProgramLayerOffered({
+      readyVersion: '3.3.0rc12.post7400',
+      appInstallActive: false,
+      appUpdateFailed: false,
+      localRemoteRequest: true,
+      appAvailableVersion: '3.3.0rc12',
     })).toBe(false);
   });
 });

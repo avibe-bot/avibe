@@ -208,9 +208,15 @@ function useStatusCopy(
     case 'rolled-back':
       return {
         tone: 'warning',
+        title: t('update.status.rolledBack', { version: formatVersion(status.version) }),
+        plain: true,
+      };
+    case 'layer-failed':
+      return {
+        tone: 'warning',
         title: status.version
-          ? t('update.status.rolledBack', { version: formatVersion(status.version) })
-          : t('update.status.rolledBackNoVersion'),
+          ? t('update.status.layerFailed', { version: formatVersion(status.version) })
+          : t('update.status.layerFailedNoVersion'),
         plain: true,
       };
     case 'withdrawn':
@@ -269,11 +275,13 @@ function Setting({ label, hint, enabled, onChange, busy }: {
   );
 }
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
+function Row({ label, wrap = false, children }: { label: string; wrap?: boolean; children: ReactNode }) {
   return (
-    <div className="flex items-start justify-between gap-3 text-sm">
+    <div className={cn('flex justify-between gap-3 text-sm', wrap ? 'items-start' : 'items-center')}>
       <span className="shrink-0 text-muted">{label}</span>
-      <span className="flex min-w-0 flex-wrap items-center justify-end gap-x-1.5 gap-y-1 text-right">{children}</span>
+      <span className={cn('flex min-w-0 items-center justify-end text-right', wrap ? 'flex-wrap gap-x-1.5 gap-y-1' : 'gap-1.5')}>
+        {children}
+      </span>
     </div>
   );
 }
@@ -282,6 +290,7 @@ function Offered({ model }: { model: UpdatePanelModel }) {
   const { t } = useTranslation();
   const offered = model.latest;
   if (!offered) return null;
+  const layerVersion = isLayerVersion(offered);
   const displayOffered = formatVersion(offered);
   const labelKey = model.latestIsStable
     ? 'update.row.latestStable'
@@ -289,7 +298,7 @@ function Offered({ model }: { model: UpdatePanelModel }) {
       ? 'update.row.latest'
       : 'update.row.offered';
   return (
-    <Row label={t(labelKey)}>
+    <Row label={t(labelKey)} wrap={layerVersion}>
       {isPrereleaseVersion(offered) && (
         <span className={badgeVariants({ variant: 'info' })}>{t('dashboard.prereleaseBadge')}</span>
       )}
@@ -301,7 +310,7 @@ function Offered({ model }: { model: UpdatePanelModel }) {
         title={t('dashboard.releaseNotes')}
         aria-label={t('dashboard.releaseNotesFor', { version: displayOffered })}
       >
-        <span className={isLayerVersion(offered) ? 'whitespace-nowrap' : 'break-all'}>{displayOffered}</span>
+        <span className={layerVersion ? 'whitespace-nowrap' : 'break-all'}>{displayOffered}</span>
         <ExternalLink size={12} className="shrink-0 text-muted" aria-hidden="true" />
       </a>
     </Row>
@@ -532,7 +541,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
       </div>
 
       {(back || lead || actions.skip) && (
-        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border px-4 py-3">
+        <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1.5 border-t border-border px-4 py-3">
           {back && (
             <Button
               variant="ghost"
@@ -545,16 +554,20 @@ export function UpdatePanel({ model, actions, extra, title }: {
               <span className="truncate">{back.label}</span>
             </Button>
           )}
-          {actions.skip && (
-            <Button variant="ghost" size="xs" onClick={actions.skip.run} disabled={actions.skip.disabled}>
-              {t(actions.skip.ignoreRequest ? 'dashboard.desktopRemoteUpdateIgnore' : 'dashboard.skipUpdate')}
-            </Button>
-          )}
-          {lead && (
-            <Button variant="brand" size="xs" className="shrink-0" onClick={lead.run} disabled={lead.disabled}>
-              {lead.icon}
-              {lead.label}
-            </Button>
+          {(actions.skip || lead) && (
+            <div className="flex shrink-0 items-center gap-2">
+              {actions.skip && (
+                <Button variant="ghost" size="xs" onClick={actions.skip.run} disabled={actions.skip.disabled}>
+                  {t(actions.skip.ignoreRequest ? 'dashboard.desktopRemoteUpdateIgnore' : 'dashboard.skipUpdate')}
+                </Button>
+              )}
+              {lead && (
+                <Button variant="brand" size="xs" className="shrink-0" onClick={lead.run} disabled={lead.disabled}>
+                  {lead.icon}
+                  {lead.label}
+                </Button>
+              )}
+            </div>
           )}
         </div>
       )}

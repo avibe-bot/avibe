@@ -228,10 +228,13 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
         '/api/update/program',
         { handleError: false },
       );
-      if (!res.ok && typeof payloadJson?.error !== 'string') {
-        throw new ApiError('Program update request failed', res.status, null);
+      if (res.ok && payloadJson?.ok === true) {
+        return payloadJson as ProgramUpdateResult;
       }
-      return payloadJson as ProgramUpdateResult;
+      if (!res.ok && payloadJson?.ok === false && typeof payloadJson.error === 'string') {
+        return payloadJson as ProgramUpdateResult;
+      }
+      throw new ApiError('Program update request failed', res.status, null);
     },
     browseDirectory: (
       path: string,

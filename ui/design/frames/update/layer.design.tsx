@@ -2,6 +2,7 @@
 // Every frame renders the shipped `UpdatePanel` through `modelFromDesktopRelay` + `withProgramLayer`.
 import type { VersionInfo } from '@/context/ApiContext';
 import type { ProgramLayerStatus } from '@/components/update/types';
+import type { DesktopUpdateState } from '@/lib/desktopShell';
 
 import { frames, type FrameSpec } from '../../frame';
 import { IPHONE_17_PRO } from '../../shell/fixtures';
@@ -99,6 +100,19 @@ const withdrawnLayer: ProgramLayerStatus = {
   change: null,
 };
 
+const runningWithNewerAppDesktop: DesktopUpdateState = {
+  phase: 'available',
+  latest: '3.3.0-rc.12',
+  channel: 'test',
+  prereleases: true,
+  skippedVersion: null,
+  interactive: true,
+  remoteRequest: null,
+  checkedAt: CHECKED_AT,
+  autoUpdate: false,
+  hostActions: ['check', 'prereleases', 'auto_update', 'install'],
+};
+
 const designFrames = frames([
   {
     name: 'ready',
@@ -155,6 +169,21 @@ const designFrames = frames([
     height: 480,
     status: 'approved',
     render: () => <ProgramLayerFrame info={relay(withdrawnLayer)} programLayer={withdrawnLayer} />,
+  },
+  {
+    name: 'running-app-newer',
+    title: '更新面板 · 正在运行程序层且有更新的桌面应用（三按钮底栏）',
+    width: 384,
+    height: 580,
+    status: 'proposed',
+    render: () => (
+      <ProgramLayerFrame
+        info={relay(runningWithNewerReady, ACTIVE_VERSION)}
+        programLayer={runningWithNewerReady}
+        layerOffered={false}
+        desktop={runningWithNewerAppDesktop}
+      />
+    ),
   },
   {
     name: 'running-ready-phone',

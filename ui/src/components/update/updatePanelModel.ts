@@ -12,8 +12,8 @@ import type {
 } from './types';
 import {
   activeSelfUpdateBlock,
+  appVersionOf,
   isPrereleaseVersion,
-  layerBeatsAppOffer,
   normalizeVersion,
   releaseNotesUrl,
   releasePrecedes,
@@ -56,7 +56,8 @@ export type UpdatePanelStatus =
   | { kind: 'restart-blocked' }
   | { kind: 'self-update-blocked'; code: string; message: string }
   | { kind: 'verifying' }
-  | { kind: 'rolled-back'; version: string | null }
+  | { kind: 'rolled-back'; version: string }
+  | { kind: 'layer-failed'; version: string | null }
   | { kind: 'withdrawn'; version: string | null }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
   | { kind: 'went-back'; version: string }
@@ -197,7 +198,7 @@ function remoteStatus(info: VersionInfo, view: RemoteRequestView): UpdatePanelSt
     case 'downloading': return { kind: 'downloading', progress: request.progress };
     case 'installing': return { kind: 'installing' };
     case 'completed':
-      return remoteRequestSettled(request, info.current)
+      return remoteRequestSettled(request, appVersionOf(info))
         ? { kind: 'updated', version: normalizeVersion(request.target) }
         : { kind: 'verifying' };
     case 'failed':
@@ -216,14 +217,15 @@ export function modelFromDesktopRelay(
 ): UpdatePanelModel {
   const latest = info.latest ? normalizeVersion(info.latest) : null;
   const current = info.desktop_version ?? info.current;
+  const appCurrent = appVersionOf(info);
   const completedTarget = info.remote_request?.phase === 'completed'
-    && remoteRequestSettled(info.remote_request, info.current)
+    && remoteRequestSettled(info.remote_request, appCurrent)
     && latest === normalizeVersion(info.remote_request.target);
   const hasUpdate = info.has_update && Boolean(latest) && !completedTarget;
   // A settled request stops describing the host once a later check has spoken,
   // or once the host offers a different release than the one it installed.
   const request = info.remote_request;
-  const superseded = Boolean(request && remoteRequestSettled(request, info.current) && (
+  const superseded = Boolean(request && remoteRequestSettled(request, appCurrent) && (
     (info.checked_at && Date.parse(info.checked_at) > Date.parse(request.updated_at))
     || (request.phase === 'completed' && hasUpdate && latest !== normalizeVersion(request.target))
   ));
@@ -382,12 +384,16 @@ export type ProgramLayerAction = 'update' | 'back';
 
 /** Container view state for a program layer switch started on this page. */
 export type ProgramLayerView = {
+  /** Single container decision on whether `program_layer.ready` is offered over the desktop app's state. */
+  layerOffered: boolean;
   requesting: boolean;
   action?: ProgramLayerAction | null;
   error: string | null;
   waiting: boolean;
   fromVersion?: string | null;
   timedOut?: boolean;
+  /** Following a host-reported `program_layer.change === "changing"` timed out without an answer. */
+  followTimedOut?: boolean;
 };
 
 const PROGRAM_ERRORS: Record<string, UpdateFailure> = {
@@ -431,7 +437,7 @@ export function withProgramLayer(
   model: UpdatePanelModel,
   programLayer: ProgramLayerStatus | null | undefined,
   current: string | null | undefined,
-  view?: ProgramLayerView,
+  view: ProgramLayerView,
 ): UpdatePanelModel {
   if (!programLayer) return model;
 
@@ -441,8 +447,7 @@ export function withProgramLayer(
 
   const ready = programLayer.ready;
   const readyVersion = ready ? normalizeVersion(ready.version) : null;
-  const appOfferVersion = model.status?.kind === 'available' && model.latest ? normalizeVersion(model.latest) : null;
-  const offerLayer = Boolean(ready && readyVersion && !appInFlight && layerBeatsAppOffer(readyVersion, appOfferVersion));
+  const offerLayer = Boolean(ready && readyVersion && view.layerOffered);
   const layerUrl = offerLayer && ready ? programLayerCompareUrl(programLayer, ready) : null;
 
   const rawBack = programLayer.back;
@@ -454,7 +459,7 @@ export function withProgramLayer(
     : null;
 
   // Completed change initiated on this page: `/api/version` answered with another `current` than before.
-  if (view?.action && view.fromVersion && normalizedCurrent && normalizeVersion(view.fromVersion) !== normalizedCurrent) {
+  if (view.action && view.fromVersion && normalizedCurrent && normalizeVersion(view.fromVersion) !== normalizedCurrent) {
     return {
       ...model,
       current: shownCurrent,
@@ -468,8 +473,10 @@ export function withProgramLayer(
     };
   }
 
-  // Active change: started on this page or reported by the host (`change === 'changing'`).
-  if (view?.requesting || view?.waiting || programLayer.change === 'changing') {
+  const changeActive = programLayer.change === 'changing' && !view.timedOut && !view.followTimedOut;
+
+  // Active change: started on this page or reported by the host (`change === 'changing'`) while not timed out.
+  if (view.requesting || view.waiting || changeActive) {
     return {
       ...model,
       current: shownCurrent,
@@ -482,7 +489,7 @@ export function withProgramLayer(
   }
 
   // Refusal returned by `POST /api/update/program`.
-  if (view?.error) {
+  if (view.error) {
     const reason: UpdateFailure = PROGRAM_ERRORS[view.error] ?? 'failed';
     const retry = reason === 'failed' && view.action === 'update' && offerLayer;
     return {
@@ -494,9 +501,14 @@ export function withProgramLayer(
     };
   }
 
-  // Timed out without answer, same version still running after restart, or host reported `change === 'failed'` after a press here.
-  if (view?.timedOut || (Boolean(view?.action) && programLayer.change === 'failed')) {
-    const retry = view?.action === 'update' && offerLayer;
+  // Timed out without answer (pressing or observing), same version still running after restart,
+  // or host reported `change === 'failed'` after a press here.
+  if (
+    view.timedOut
+    || (Boolean(view.followTimedOut) && programLayer.change === 'changing')
+    || (Boolean(view.action) && programLayer.change === 'failed')
+  ) {
+    const retry = view.action === 'update' && offerLayer;
     return {
       ...model,
       current: shownCurrent,
@@ -526,7 +538,7 @@ export function withProgramLayer(
     };
   }
 
-  // Ready program layer wins over no-update and older/equal app offers.
+  // Ready program layer wins when the container's single decision offered it.
   if (offerLayer && ready && readyVersion) {
     return {
       ...model,
@@ -552,7 +564,7 @@ export function withProgramLayer(
     const leftVersion = programLayer.left.version ? normalizeVersion(programLayer.left.version) : null;
     const leftStatus: UpdatePanelStatus = programLayer.left.why === 'withdrawn'
       ? { kind: 'withdrawn', version: leftVersion }
-      : { kind: 'rolled-back', version: leftVersion };
+      : { kind: 'layer-failed', version: leftVersion };
     return {
       ...model,
       current: shownCurrent,
@@ -564,7 +576,7 @@ export function withProgramLayer(
     };
   }
 
-  // Running a layer with nothing newer, or desktop app offers a strictly newer release.
+  // Running a layer with nothing newer, or desktop app keeps its offer / failure / awaiting-host state.
   return {
     ...model,
     current: shownCurrent,

@@ -670,12 +670,34 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     ...patch,
   });
 
+  const view = (patch: Partial<{
+    layerOffered: boolean;
+    requesting: boolean;
+    action: 'update' | 'back' | null;
+    error: string | null;
+    waiting: boolean;
+    fromVersion: string | null;
+    timedOut: boolean;
+    followTimedOut: boolean;
+  }> = {}) => ({
+    layerOffered: false,
+    requesting: false,
+    action: null,
+    error: null,
+    waiting: false,
+    fromVersion: null,
+    timedOut: false,
+    followTimedOut: false,
+    ...patch,
+  });
+
   try {
-    // Absent program_layer: identical to existing panel.
+    // Absent program_layer: identical to existing panel, and Row keeps items-center without flex-wrap (finding 9).
     const withoutLayer = withProgramLayer(
       relay({ phase: 'available', latest: '3.3.0rc12', has_update: true }),
       undefined,
       '3.3.0rc11',
+      view(),
     );
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel model={withoutLayer} actions={{ update: { run: () => {} }, back: { run: () => {} } }} />
@@ -683,6 +705,10 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     expect(screen.getByText('3.3.0rc11')).toBeTruthy();
     expect(screen.getByText(en.update.status.availableDetail)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Back to/ })).toBeNull();
+    const nonLayerOfferedRow = screen.getByText(en.update.row.offered).parentElement!;
+    expect(nonLayerOfferedRow.className).toContain('items-center');
+    expect(nonLayerOfferedRow.className).not.toContain('items-start');
+    expect(nonLayerOfferedRow.lastElementChild?.className).not.toContain('flex-wrap');
     cleanup();
 
     // Points 1, 2, 3: running a layer with a newer ready layer (singular 1 change + touches) and back button.
@@ -696,11 +722,15 @@ it('renders all program layer states in en and zh, and changes nothing when prog
         back: { name: '7298-bbbb33334444', version: '3.3.0rc11.post7298' },
       }),
       '3.3.0rc11.post7301',
+      view({ layerOffered: true }),
     );
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel model={readyOne} actions={{ update: { run: update }, back: { run: back } }} />
     </I18nextProvider>);
     expect(screen.getByText('3.3.0rc11 · 7301')).toBeTruthy();
+    const layerOfferedRow = screen.getByText(en.update.row.offered).parentElement!;
+    expect(layerOfferedRow.className).toContain('items-start');
+    expect(layerOfferedRow.lastElementChild?.className).toContain('flex-wrap');
     const compareLink = screen.getByRole('link', { name: /3\.3\.0rc11 · 7305/ });
     expect(compareLink.getAttribute('href')).toBe('https://github.com/avibe-bot/avibe/compare/aaaa11112222...ecea7b1e0362');
     expect(screen.getByText(en.update.status.available)).toBeTruthy();
@@ -731,6 +761,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
         ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['database', 'sign-in'], changes: 4 },
       }),
       '3.3.0rc11',
+      view({ layerOffered: true }),
     );
     render(<I18nextProvider i18n={i18n}><UpdatePanel model={readyFour} actions={{ update: { run: () => {} } }} /></I18nextProvider>);
     expect(screen.getByRole('link', { name: /3\.3\.0rc11 · 7305/ }).getAttribute('href'))
@@ -763,6 +794,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       relay({ current: '3.3.0rc11.post7301' }),
       layer({ active: '7301-aaaa11112222', back: { name: 'sealed', version: '3.3.0rc11' } }),
       '3.3.0rc11.post7301',
+      view(),
     );
     render(<I18nextProvider i18n={i18n}><UpdatePanel model={onlyBack} actions={{ back: { run: () => {} } }} /></I18nextProvider>);
     expect(screen.getByRole('button', { name: '换回 3.3.0rc11' })).toBeTruthy();
@@ -779,6 +811,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
         change: 'changing',
       }),
       '3.3.0rc11.post7301',
+      view({ layerOffered: true }),
     );
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel model={restarting} actions={{ update: { run: () => {} }, back: { run: () => {} } }} />
@@ -792,7 +825,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       relay({ current: '3.3.0rc11' }),
       layer({ active: null }),
       '3.3.0rc11',
-      { requesting: false, action: 'back', error: null, waiting: false, fromVersion: '3.3.0rc11.post7301' },
+      view({ action: 'back', fromVersion: '3.3.0rc11.post7301' }),
     );
     render(<I18nextProvider i18n={i18n}><UpdatePanel model={wentBackZh} actions={{}} /></I18nextProvider>);
     expect(screen.getByText('已换回 3.3.0rc11')).toBeTruthy();
@@ -807,7 +840,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       relay({ current: '3.3.0rc11.post7305' }),
       layer({ active: '7305-ecea7b1e0362' }),
       '3.3.0rc11.post7305',
-      { requesting: false, action: 'update', error: null, waiting: false, fromVersion: '3.3.0rc11' },
+      view({ action: 'update', fromVersion: '3.3.0rc11' }),
     );
     render(<I18nextProvider i18n={i18n}><UpdatePanel model={updatedLayer} actions={{}} /></I18nextProvider>);
     expect(screen.getByText('Updated to 3.3.0rc11 · 7305')).toBeTruthy();
@@ -818,7 +851,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       relay(),
       layer({ ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: [], changes: 2 } }),
       '3.3.0rc11',
-      { requesting: false, action: 'update', error: 'no_update_available', waiting: false, fromVersion: '3.3.0rc11' },
+      view({ layerOffered: true, action: 'update', error: 'no_update_available', fromVersion: '3.3.0rc11' }),
     );
     render(<I18nextProvider i18n={i18n}><UpdatePanel model={gone} actions={{}} /></I18nextProvider>);
     expect(screen.getByText(en.update.failure.gone.title)).toBeTruthy();
@@ -828,7 +861,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       relay(),
       layer({ ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: [], changes: 2 } }),
       '3.3.0rc11',
-      { requesting: false, action: 'update', error: 'disk_full', waiting: false, fromVersion: '3.3.0rc11' },
+      view({ layerOffered: true, action: 'update', error: 'disk_full', fromVersion: '3.3.0rc11' }),
     );
     const retryAfterFreeSpace = vi.fn();
     render(<I18nextProvider i18n={i18n}>
@@ -850,26 +883,27 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     cleanup();
     await i18n.changeLanguage('en');
 
-    // Point 6: left failed and withdrawn with version and with version null in en and zh.
+    // Point 6 & finding 8a: left layer-failed and withdrawn with version and with version null in en and zh.
     const leftCases: Array<[ProgramLayerStatus['left'], 'en' | 'zh', string]> = [
-      [{ version: '3.3.0rc11.post7303', why: 'failed' }, 'en', "Avibe 3.3.0rc11 · 7303 didn't start, so Avibe went back to this version. No data was deleted."],
-      [{ version: null, why: 'failed' }, 'en', "The new version didn't start, so Avibe went back to this version. No data was deleted."],
+      [{ version: '3.3.0rc11.post7303', why: 'failed' }, 'en', "Avibe couldn't change to 3.3.0rc11 · 7303, so it went back to this version. No data was deleted."],
+      [{ version: null, why: 'failed' }, 'en', "Avibe couldn't change to the new version, so it went back to this version. No data was deleted."],
       [{ version: '3.3.0rc11.post7303', why: 'withdrawn' }, 'en', 'Avibe 3.3.0rc11 · 7303 was withdrawn, so Avibe went back to this version. No data was deleted.'],
       [{ version: null, why: 'withdrawn' }, 'en', 'The new version was withdrawn, so Avibe went back to this version. No data was deleted.'],
+      [{ version: '3.3.0rc11.post7303', why: 'failed' }, 'zh', '没能换到 Avibe 3.3.0rc11 · 7303，已自动换回现在这个版本，没有删除任何数据。'],
+      [{ version: null, why: 'failed' }, 'zh', '没能换到新版本，已自动换回现在这个版本，没有删除任何数据。'],
       [{ version: '3.3.0rc11.post7303', why: 'withdrawn' }, 'zh', 'Avibe 3.3.0rc11 · 7303 被撤回了，已自动换回现在这个版本，没有删除任何数据。'],
       [{ version: null, why: 'withdrawn' }, 'zh', '新版本被撤回了，已自动换回现在这个版本，没有删除任何数据。'],
-      [{ version: null, why: 'failed' }, 'zh', '新版本没能启动，已自动换回现在这个版本，没有删除任何数据。'],
     ];
     for (const [left, lng, expected] of leftCases) {
       await i18n.changeLanguage(lng);
-      const m = withProgramLayer(relay(), layer({ left }), '3.3.0rc11');
+      const m = withProgramLayer(relay(), layer({ left }), '3.3.0rc11', view());
       render(<I18nextProvider i18n={i18n}><UpdatePanel model={m} actions={{}} /></I18nextProvider>);
       expect(screen.getByRole('status').textContent).toBe(expected);
       expect(screen.getByRole('status').className).toContain('border-gold');
       cleanup();
     }
 
-    // Point 7: newer desktop app beats ready layer and keeps release-notes link + app detail.
+    // Point 7 & 3-button footer: newer desktop app beats ready layer and pairs Skip + Update beside Back.
     await i18n.changeLanguage('en');
     const appNewer = withProgramLayer(
       relay({ current: '3.3.0rc11.post7301', phase: 'available', latest: '3.3.0rc12', has_update: true }),
@@ -879,14 +913,18 @@ it('renders all program layer states in en and zh, and changes nothing when prog
         back: { name: 'sealed', version: '3.3.0rc11' },
       }),
       '3.3.0rc11.post7301',
+      view({ layerOffered: false }),
     );
+    const skip = vi.fn();
     render(<I18nextProvider i18n={i18n}>
-      <UpdatePanel model={appNewer} actions={{ update: { run: () => {} }, back: { run: () => {} } }} />
+      <UpdatePanel model={appNewer} actions={{ update: { run: () => {} }, skip: { run: skip }, back: { run: () => {} } }} />
     </I18nextProvider>);
     expect(screen.getByText(en.update.status.availableDetail)).toBeTruthy();
     expect(screen.getByRole('link', { name: /3\.3\.0rc12/ }).getAttribute('href'))
       .toBe('https://github.com/avibe-bot/avibe/releases/tag/gh-v3.3.0rc12');
     expect(screen.getByRole('button', { name: 'Back to 3.3.0rc11' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.dashboard.skipUpdate }));
+    expect(skip).toHaveBeenCalledOnce();
   } finally {
     await i18n.changeLanguage('en');
     cleanup();
