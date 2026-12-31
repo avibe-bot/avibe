@@ -93,6 +93,18 @@ def test_a_first_engine_that_is_still_fetched_is_told_in_its_own_words():
     )
 
 
+@pytest.mark.parametrize("minutes", [0, 11])
+def test_a_full_disk_is_named_and_not_the_connection(minutes):
+    controller = controller_for([snapshot(reason="engine_has_no_room", source_id=None, next_eligible_at=None)])
+    now = NOW + timedelta(minutes=minutes)
+    assert recovery_status_text(controller, "turn-exact", "en", now=now) == (
+        "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself."
+    )
+    assert recovery_status_text(controller, "turn-exact", "zh", now=now) == (
+        "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。"
+    )
+
+
 def test_attempting_and_cleared_progress():
     controller = controller_for([snapshot(phase="attempting", next_eligible_at=None)])
     assert recovery_status_text(controller, "turn-exact", "en", now=NOW) == (

@@ -83,6 +83,17 @@ describe('quiet Model Hub recovery label', () => {
     });
   });
 
+  it('names a full disk from the first word on, and the download again once there is room', async () => {
+    const { result, rerender } = mount([progress({ reason: 'engine_has_no_room', next_eligible_at: null })]);
+    act(() => vi.advanceTimersByTime(5000));
+    expect(result.current.label).toBe("This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.");
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    act(() => vi.advanceTimersByTime(11 * 60 * 1000));
+    expect(result.current.label).toBe('这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。');
+    rerender({ snapshot: [progress({ reason: 'engine_missing', next_eligible_at: null })], working: true });
+    expect(result.current.label).toBe('下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。');
+  });
+
   it('reveals at server start + 5s when a reload lands between display ticks', () => {
     vi.setSystemTime(start + 3250);
     const { result } = mount();

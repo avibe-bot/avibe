@@ -7,8 +7,8 @@ new nullable column.
 from alembic import op
 import sqlalchemy as sa
 
-revision = "20261231_0164"
-down_revision = "20261231_0163"
+revision = "20261231_0165"
+down_revision = "20261231_0164"
 branch_labels = None
 depends_on = None
 MIGRATION_SAFETY = "additive"

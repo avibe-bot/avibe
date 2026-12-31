@@ -1326,6 +1326,73 @@ async def _chain_control(session, action, **kwargs):
     await session.client.send_request("test/steer", {"sessionId": session.native_session_id, "action": action, **kwargs})
 
 
+_WORD = {"sessionUpdate": "agent_message_chunk", "messageId": "step-1", "content": {"type": "text", "text": "old "}}
+_CLOSED = {"sessionUpdate": "usage_update", "used": 100, "size": 128000, "_meta": {"antigravity": {"turnUsage": {"inputTokens": 10}}}}
+_TOOL = {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "sleep", "status": "in_progress"}
+_DONE = {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}
+
+
+@pytest.mark.asyncio
+async def test_what_came_before_the_words_does_not_speak_of_them(tmp_path, monkeypatch):
+    """An update can wait long for its turn here: the one before it is being shown. The words are written meanwhile."""
+    from modules.agents.acp import parse_session_update
+    from modules.agents.antigravity.agent import _Joined
+
+    taken = []
+    monkeypatch.setattr("modules.agents.antigravity.agent.taken_into_the_turn", taken.append)
+    async with make_agent_harness(tmp_path) as h:
+        _, _, task, session, _ = await _start_steer_chain(h)
+        turn = session.active_turn
+        turn.running.clear()
+
+        def says(number, update):
+            turn.note_read(parse_session_update({"sessionId": "s", "update": update}), number)
+            return list(taken)
+
+        says(1, _CLOSED), says(2, _TOOL)
+        turn.joined.append(_Joined(("dlv_a",), received=4))  # Its tool has ended already, and the next request writes: 3 and 4 wait here.
+        assert says(3, _DONE) == says(4, _WORD) == says(5, _WORD) == says(6, _CLOSED) == []
+        assert says(7, _WORD) == [("dlv_a",)] and turn.joined == []
+        await _chain_control(session, "finish")
+        await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before, after, read_at", [
+    # What the real agy 1.6.7 said (2026-12-31), and at which of its updates its model has had the words.
+    pytest.param([_CLOSED, _TOOL], [_DONE, _WORD, _CLOSED], 1, id="a tool ran"),
+    pytest.param([_WORD], [_WORD, _WORD, _CLOSED, _WORD, _CLOSED], 3, id="it was writing"),
+    pytest.param([], [_WORD, _CLOSED, _WORD, _CLOSED], 2, id="it was thinking"),
+    pytest.param([], [_CLOSED, _TOOL, _DONE, _WORD, _CLOSED], 3, id="it was thinking, and then took a tool"),
+    pytest.param([_CLOSED, _TOOL, _DONE], [_WORD, _CLOSED, _WORD], 2, id="its tool had just ended"),
+    pytest.param([_CLOSED, _TOOL], [_DONE, _CLOSED, {**_TOOL, "toolCallId": "t2"}], 1, id="the next request says no word"),
+    pytest.param([_WORD], [_WORD, {**_CLOSED, "_meta": None}, _WORD], None, id="an agy that names no tokens"),
+    pytest.param([_TOOL], [_DONE, _WORD, _WORD], None, id="such a one, and a tool ran"),
+])
+async def test_what_joins_a_turn_is_read_with_the_request_after_it(tmp_path, monkeypatch, before, after, read_at):
+    taken = []
+    monkeypatch.setattr("modules.agents.antigravity.agent.taken_into_the_turn", lambda ids: taken.append(tuple(ids)))
+    async with make_agent_harness(tmp_path) as h:
+        _, target, task, session, _ = await _start_steer_chain(h)
+        turn = session.active_turn
+        turn.running.clear()  # The stand-in has a tool of its own at work.
+
+        async def says(update):
+            await h.agent._handle_notification(session, "session/update", {"sessionId": session.native_session_id, "update": update})
+
+        for update in before:
+            await says(update)
+        assert (await h.agent.steer_active_turn(_chain_steer(h, target, input_ids=("dlv_a", "dlv_b")), target)).outcome == SteerOutcome.ACCEPTED
+        assert taken == []
+        read = []
+        for at, update in enumerate(after):
+            await says(update)
+            read += [at] * (len(taken) - len(read))
+        assert read == ([] if read_at is None else [read_at]) and taken == [("dlv_a", "dlv_b")] * len(read)
+        await _chain_control(session, "finish")
+        await task
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("steer_count", [1, 2])
 async def test_native_steer_chain_accepts_without_settling_superseded_prompt(tmp_path, steer_count):

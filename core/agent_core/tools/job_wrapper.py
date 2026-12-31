@@ -29,7 +29,8 @@ makes its replacement fail.
    background children are not killed by ``SIGPIPE``.
 6. If the deadline passes before the shell exits, the wrapper itself fails, or
    a catchable signal reaches the wrapper alone (``pkill -f python``), write
-   ``stopped`` (``timeout``, ``wrapper_error``, or ``killed``) and end the whole
+   ``stopped`` (``timeout``, ``wrapper_error``, or ``killed``; beside it
+   ``unstarted`` where the shell never ran) and end the whole
    process group: SIGTERM, then SIGKILL after 3 s. The wrapper decides timeout
    versus exit, and it looks at the shell first. On Windows the job object ends
    at once, with no graceful phase.
@@ -331,6 +332,9 @@ def main(argv: list[str]) -> int:
         with contextlib.suppress(BaseException):
             traceback.print_exc()
             sys.stderr.flush()
+        if proc is None:  # The shell itself could not be started. Without this note nobody can tell that from one that ran.
+            with contextlib.suppress(BaseException):
+                _create_once(os.path.join(job_dir, "unstarted"), "unstarted")
         _stop_group(job_dir, "wrapper_error", proc)
     return 0
 

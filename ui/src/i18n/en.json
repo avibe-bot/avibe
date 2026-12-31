@@ -6886,8 +6886,6 @@
       "source": "Source",
       "parentRun": "Parent run",
       "callback": "Callback",
-      "replyPolicy": "Reply policy",
-      "noReply": "No reply needed",
       "notifyOnFailure": "Notify on failure",
       "effort": "effort {{value}}",
       "waitingSince": "Waiting since",
@@ -7370,6 +7368,7 @@
     "thinking": "Thinking…",
     "modelRecovery": {
       "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engineHasNoRoom": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
       "engineMissingLong": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
@@ -9466,6 +9465,7 @@
       "summaryAdded_one": "{{count}} provider added: {{names}}",
       "summaryAdded_other": "{{count}} providers added: {{names}}",
       "summaryError": "Connection failed. Check your configuration and retry.",
+      "scanSilentFolder": "A project folder cannot be read right now, so keys to import were not looked for.",
       "actionImport_one": "Migrate {{count}} key and continue",
       "actionImport_other": "Migrate {{count}} keys and continue",
       "actionRetryImport_one": "Review migration status for {{count}}",
@@ -11209,7 +11209,7 @@
     "searchCount_one": "{{count}} ended matching",
     "searchCount_other": "{{count}} ended matching",
     "searchLabel": "Search ended topics",
-    "searchPlaceholder": "Search by title, partner, or project…",
+    "searchPlaceholder": "Search by title, Bot, or project…",
     "searchEmpty": "No matching ended topics.",
     "searchClear": "Clear search",
     "refreshFailed": "Couldn't refresh the list.",
@@ -11266,8 +11266,8 @@
         "appeared": "A new Avibe in your account",
         "saidElsewhere": "On {{avibe}} you said that this one is not yours.",
         "newKey": "This one was yours before and now has another key. You may have reinstalled it, or somebody may be posing as it.",
-        "question": "Is it yours? If it is, its partners and the ones here can write to each other.",
-        "until": "Until you answer it counts as a stranger: its letters wake no partner.",
+        "question": "Is it yours? If it is, its Bots and the ones here can write to each other.",
+        "until": "Until you answer it counts as a stranger: its letters wake no Bot.",
         "friendAppeared": "A contact of yours, also in your account",
         "friendQuestion": "Is it yours? If it is, it moves to My other Avibes.",
         "friendUntil": "Until you answer it stays your contact.",
@@ -11277,13 +11277,13 @@
         "kind": "On another Avibe of yours · {{avibe}}",
         "sinceLabel": "Added",
         "notMine": "{{avibe}} is not mine",
-        "notMineHint": "All partners of that Avibe leave, and their letters go to Junk.",
+        "notMineHint": "All Bots of that Avibe leave, and their letters go to Junk.",
         "notMineFriendHint": "It stays in your contacts, among the others you added.",
         "keyChanged": "This Avibe has another key, and letters to it have stopped. You may have reinstalled it, or somebody may be posing as it."
       },
       "gone": {
         "subtitle": "You said that this one is not yours.",
-        "what": "Its letters are in Junk, and it can no longer write to partners here. Partners that had read one were told that it was not from an Avibe of yours.",
+        "what": "Its letters are in Junk, and it can no longer write to Bots here. Bots that had read one were told that it was not from an Avibe of yours.",
         "warning": "It is in your account, so somebody else may be signed in to your account.",
         "seeAccount": "See the Avibes in your account",
         "fromNowOn": "From now on every new Avibe is asked about first.",
@@ -11510,7 +11510,7 @@
         "formerAvibe": "This is not the {{avibe}} you knew before; it is another Avibe now using that name."
       },
       "block": {
-        "wholeAvibe": "Block the Avibe {{avibe}}? Letters from all its partners stop appearing, and it is not told.",
+        "wholeAvibe": "Block the Avibe {{avibe}}? Letters from all its Bots stop appearing, and it is not told.",
         "oneAddress": "Block {{target}}? Its letters stop appearing, and it is not told. {{others}}: not affected."
       },
       "refusal": {

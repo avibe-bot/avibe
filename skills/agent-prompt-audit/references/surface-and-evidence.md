@@ -51,8 +51,8 @@ fires across per-run Sessions. A stuck delegated turn stays `running`, so includ
 long-running rows when the complaint is a stall; ordinary IM turns have no
 `agent_runs` row, so read that Session's messages instead. A delegated run can succeed while
 its report never arrives. Check explicit return messages and `session_delegations`:
-its sender is told once that a recipient is idle and owes an answer, unless
-`no_reply` was set. An unanswered letter of the recipient's own defers that, and a
+its sender is told once that a recipient has been idle for half an hour and owes an
+answer, where one was asked for (`no_reply` is not set). An unanswered letter of the recipient's own defers that, and a
 job, Watch, or one-time Task made after it took the letter in. `callback_status` and `callback_error` describe
 failure notices, not a promised result. Two starting points, each run
 with `vibe data query --sql-file <file>` (or `--sql-file -` for stdin):

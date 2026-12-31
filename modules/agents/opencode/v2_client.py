@@ -1174,20 +1174,22 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     ) -> Optional[Dict[str, Any]]:
         target_directory = os.path.abspath(directory)
         try:
-            resp = await self._request_json(
-                "GET", f"/api/session/{session_id}", directory=target_directory, allow_404=True
+            status, resp = await self._request_json(
+                "GET", f"/api/session/{session_id}", directory=target_directory, allow_404=True, return_status=True
             )
-            if resp is None:
+            if status == 404:
                 return None
-            session = (
-                dict(resp["data"]) if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else dict(resp)
-            )
+            if status not in (200, 201, 202, 204):
+                raise RuntimeError(f"OpenCode V2 GET /api/session/{session_id} failed: {resp}")
+            session = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else resp
+            if not (isinstance(session, dict) and session.get("id")):
+                raise RuntimeError(f"OpenCode V2 session {session_id}: no session in the answer")  # Not a 404.
             await _verify_canonical_directory(
                 target_directory,
                 _extract_session_directory(session),
                 context=f"OpenCode V2 session {session_id}",
             )
-            return session
+            return dict(session)
         except Exception:
             if raise_on_error:
                 raise

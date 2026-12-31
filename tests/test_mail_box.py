@@ -370,6 +370,7 @@ def test_numbered_answers_and_end_of_failure_window(client, monkeypatch):
     assert _sent(db)[0]["state"] == "waiting"
     assert client.prepare(original, BOB)
     client.finish(original)
+    assert _sent(db)[0]["state"] == "on_its_way"  # It has gone, and is not there: neither of the two may be missing.
     assert withdraw(db, 1, ALICE)["code"] == "left"
     with db.connect() as conn:
         receipt = conn.scalar(select(models.mail_outbox.c.receipt).filter_by(letter_id=original))
