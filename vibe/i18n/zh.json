@@ -1781,7 +1781,7 @@
   },
   "remote_access": {
     "boundByAgent": "这台电脑已绑定到 avibe.bot 账号 {email}，在别的设备上用这个账号登录 https://{host} 就能打开。这是在这台电脑上运行的一个 Agent（比如 Claude Code）申请的，当时没有在这台电脑上再问你。这个账号是这个 Avibe 的所有者，能打开里面的一切。如果这不是你的账号，请马上解除绑定：在「设备」的「连接方式」里，或在这台电脑的终端运行 vibe remote reset。",
-    "browser_extension_device_name": "浏览器扩展",
+    "browser_extension_device_name": "浏览器插件",
     "address_retired": {
       "line": "这个 Avibe 换了新地址。能访问它的人，在 avibe.bot 登录后可以打开。"
     },

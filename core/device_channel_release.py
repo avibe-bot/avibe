@@ -17,6 +17,8 @@ SHIPS_BROWSER_CONNECTION = False
 # Existing isolated fixtures may opt in without publishing an owner decision.
 SHIPS_BROWSER_ACCOUNT_CHANNEL = False
 # Product release gate for first enable. It never bypasses the owner's decision.
+# Before it goes on: the package in the Chrome Web Store contains avibe#7445 (an older one calls waiting for the owner's yes a failed
+# identity check), and a real Chrome has walked with that package.
 SHIPS_BROWSER_EXTENSION_READY = False
 _browser_account_generation: str | bool | None = None
 
