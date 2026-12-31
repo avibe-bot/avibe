@@ -4789,7 +4789,13 @@ final class AppModel: ObservableObject {
                 return
             }
             self.pageSignIns.removed(name, cut: false)
-            self.reopenRuntime(shown.runtime, at: self.runtimeController?.instancePageURL)
+            // Only while the view shows the instance's own document: a
+            // sign-in page in front is never replaced, and the way back
+            // from it is the fresh load.
+            guard let url = self.runtimeController?.instancePageURL else {
+                return
+            }
+            self.reopenRuntime(shown.runtime, at: url)
         }
     }
 
@@ -4840,6 +4846,8 @@ final class AppModel: ObservableObject {
             pageSignIns.liveLoadStarted(name)
         } else if event.stage == .finished {
             pageSignIns.liveLoadFinished(name)
+        } else if event.stage == .failed || event.stage == .cancelled {
+            pageSignIns.liveLoadAbandoned(name)
         }
     }
 

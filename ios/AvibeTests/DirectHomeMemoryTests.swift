@@ -371,6 +371,43 @@ final class DirectHomeMemoryTests: XCTestCase {
         next.liveLoadStarted(page)
         next.liveLoadFinished(page)
         XCTAssertEqual(next.kept(page), "b")
+        // Cut, and the instance then answers without a tag (one of before): done once more all
+        // the same, and after its load nothing is held against the stored page.
+        next.begin(page, inFront: true)
+        var later = PageSignIns(defaults: defaults)
+        XCTAssertEqual(later.named(nil, for: page), .clean(openingAgain: true))
+        later.begin(page, inFront: true)
+        XCTAssertEqual(later.named(nil, for: page), .nothing)
+        later.removed(page, cut: false)
+        later.liveLoadStarted(page)
+        later.liveLoadFinished(page)
+        XCTAssertNil(later.kept(page))
+    }
+
+    func testALoadThatFailsAndAnotherSignInWhileACleaningWaitsForItsLoad() {
+        var signIns = PageSignIns(defaults: defaults)
+        XCTAssertEqual(signIns.named("a", for: page), .nothing)
+        XCTAssertEqual(signIns.named("b", for: page), .clean(openingAgain: true))
+        signIns.begin(page, inFront: true)
+        // Another sign-in while the removal still runs: that removal covers it.
+        XCTAssertEqual(signIns.named("c", for: page), .nothing)
+        signIns.removed(page, cut: false)
+        // The live load fails or is given up: the next one is the one that counts.
+        signIns.liveLoadStarted(page)
+        signIns.liveLoadAbandoned(page)
+        signIns.liveLoadFinished(page)
+        XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
+        // Yet another sign-in after the removal was confirmed: what was loaded since is the
+        // earlier one's, so it is cleaned once more, and only the last tag is kept.
+        signIns.liveLoadStarted(page)
+        XCTAssertEqual(signIns.named("d", for: page), .clean(openingAgain: true))
+        signIns.begin(page, inFront: true)
+        signIns.liveLoadFinished(page)
+        XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
+        signIns.removed(page, cut: false)
+        signIns.liveLoadStarted(page)
+        signIns.liveLoadFinished(page)
+        XCTAssertEqual(signIns.kept(page), "d")
     }
 
     func testASignInThatIsAskedForRemovesOnceAndTheNextTagIsTakenWithoutASecondCleaning() {

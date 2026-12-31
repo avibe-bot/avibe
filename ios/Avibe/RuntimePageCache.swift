@@ -255,22 +255,35 @@ struct PageSignIns {
         defaults.set(all, forKey: key)
     }
 
-    /// The public name named this sign-in. The one that is kept changes
-    /// nothing; the first is taken as it comes; another one cleans. No tag
-    /// is no other tag: an instance of before sends none.
+    /// The public name named this sign-in, or answered without one. The
+    /// tag that is kept changes nothing; the first is taken as it comes;
+    /// another one cleans. No tag is no other tag: an instance of before
+    /// sends none.
     mutating func named(_ tag: String?, for name: String) -> Step {
+        let kept = kept(name)
+        if kept == Self.notClean {
+            let waited = toKeep[name]
+            if let tag {
+                toKeep[name] = tag
+            }
+            if stage[name] == nil {
+                // Not clean, and no cleaning of this process waits for its
+                // load: one was cut. Once more, with a tag or without.
+                return .clean(openingAgain: true)
+            }
+            if let tag, let waited, waited != tag, stage[name] != 0 {
+                // Yet another sign-in while a cleaning waits for its load:
+                // what was loaded since belongs to the one before.
+                return .clean(openingAgain: true)
+            }
+            return .nothing
+        }
         guard let tag else {
             return .nothing
         }
-        guard let kept = kept(name) else {
+        guard let kept else {
             keep(tag, as: name)
             return .nothing
-        }
-        if kept == Self.notClean {
-            toKeep[name] = tag
-            // Not clean, and no cleaning of this process waits for its
-            // load: one was cut. Once more.
-            return stage[name] == nil ? .clean(openingAgain: true) : .nothing
         }
         if kept != tag {
             toKeep[name] = tag
@@ -313,6 +326,14 @@ struct PageSignIns {
     mutating func liveLoadStarted(_ name: String) {
         if stage[name] == 1 {
             stage[name] = 2
+        }
+    }
+
+    /// The live load failed or was given up: the removal stands, and the
+    /// next live load of the instance is the one that counts.
+    mutating func liveLoadAbandoned(_ name: String) {
+        if stage[name] == 2 {
+            stage[name] = 1
         }
     }
 
