@@ -239,8 +239,9 @@ def _became_of_a_room(word, app, there, parts) -> dict:
     return {'ok': False, 'code': 'room_refused', 'app': app, 'reason': word.refused or next((f.why for f in word.lost_files if isinstance(f.why, str)), None)}
 
 
-async def send_to_room(controller, engine, row, turn, room, reply_to) -> dict:
-    """Say a committed word in a room of a chat app, once. Whether it may go there is asked again before every part."""
+async def send_to_room(controller, engine, row, turn, room, reply_to, *, heard=True) -> dict:
+    """Say a committed word in a room of a chat app, once. Whether it may go there is asked again before every part. ``heard``: a
+    command waits for the answer."""
     from core.im_reply import destination
 
     sid, app = row['session_id'], room.platform
@@ -273,7 +274,7 @@ async def send_to_room(controller, engine, row, turn, room, reply_to) -> dict:
         else:
             reply_to_there = reply_to if app == 'telegram' else None
         word.may_go = may_go
-        there, parts = await controller.message_dispatcher.say_in_room(client, target, row['text'], reply_to=reply_to_there)
+        there, parts = await controller.message_dispatcher.say_in_room(client, target, row['text'], reply_to=reply_to_there, heard=heard)
     except Refused as exc:
         word.stopped = exc
     except Exception:
