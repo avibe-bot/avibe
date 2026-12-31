@@ -178,3 +178,58 @@ def test_rebind_leads_an_organization_here_and_not_to_a_page_that_is_refused(bou
     assert ("vibe remote login" in said, "go to Devices" in said) == (kind == "organization", kind == "personal")
     # What avibe.bot refuses may be deleted by now: nothing is promised of it.
     assert ("The address, who can open it, the\n   workspace and the chats stay" in said) is (kind == "organization" and state == "bound")
+
+
+@pytest.mark.parametrize("told", [True, False])
+def test_with_the_switch_for_new_devices_on_everybody_is_new_and_the_computer_lets_in_the_first(bound, terminal, monkeypatch, told):
+    """New credentials are a new pairing: its devices are forgotten and the owner is not pinned any more, but the switch
+    stays on. Nobody is shut out: the person at the computer lets him in. Whom avibe.bot names then, if it can be asked,
+    is the owner again and answers for the next device from his own; else only the computer does."""
+    from core.handlers import mobile_health
+    from core.mobile_health_contract import MobileError
+    from storage import device_guard
+    from tests import test_device_guard as guard, test_known_devices as devices
+    from vibe.local_caller import Caller
+
+    at, claims = "https://fixture.avibe.bot", guard._session_claims
+    for module in (devices, guard):
+        monkeypatch.setattr(module, "ORIGIN", at)
+    for asks in (guard.put_guard, guard.waiting, guard.answer):
+        monkeypatch.setattr(asks, "__defaults__", (at,))
+    monkeypatch.setattr(devices, "lapse", lambda browser: browser.set_cookie(remote_access.SESSION_COOKIE_NAME, "", domain="fixture.avibe.bot"))
+    monkeypatch.setattr(guard, "_session_claims", lambda config, role="owner": {**claims(config, role=role), "vibe_instance_authorization_revision": 1})
+    monkeypatch.setattr("vibe.local_caller.local_caller", lambda *_a, **_k: Caller("Safari"))
+
+    def stands():
+        with get_cached_sqlite_engine().connect() as conn:
+            return device_guard.is_on(conn), device_guard.owner_of(conn)
+
+    def comes(browser):
+        return guard.sign_in(monkeypatch, V2Config.load(), browser).headers["Location"]
+
+    phone, person = devices.new_browser(), devices.new_browser()
+    assert comes(phone) == "/inbox"
+    guard.turn(phone)
+    assert stands() == (True, "owner")
+
+    _grants(bound.peer)
+    bound.answer.body = {**_response(), "instance_secret": "fixture-secret-again"}
+    terminal.answers = ["y", "y"]
+    assert _login() == 0
+    system.invalidate_remote_access_cache()
+    assert stands() == (True, None) and comes(phone).startswith("/new-device/wait")
+
+    def remembered(_config):
+        if not told:
+            raise MobileError("cloud_unavailable", 503)
+        return {"id": "inst_A", "owner_subject": "owner", "owner": "owner@test.invalid"}, 0
+
+    monkeypatch.setattr(mobile_health, "remembered_owner", remembered)
+    asked, = guard.waiting(person, guard.HERE)
+    assert guard.answer(person, asked["id"], True, guard.HERE).get_json() == {"state": "yes"}
+    assert comes(phone) == "/inbox" and stands() == (True, "owner" if told else None)
+    assert phone.get("/api/devices/waiting", base_url=at).get_json()["guard"] == {"on": True, "can_change": told}
+    # His next device asks him, in either case: it is of his own account.
+    comes(devices.new_browser())
+    mine, = guard.waiting(phone)
+    assert guard.answer(phone, mine["id"], True).get_json() == {"state": "yes"}
