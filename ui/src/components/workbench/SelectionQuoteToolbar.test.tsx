@@ -872,7 +872,7 @@ describe('chat selection action gesture lifetime', () => {
     expect(quote).toHaveBeenCalledExactlyOnceWith({ text: TEXT }, null);
   });
 
-  it('switches the selection toolbar to-do button to Cross off with the dashed-check icon when the selected passage is already a to-do', () => {
+  it.each([['a topic', 'main', 'Release'], ['an ordinary chat', null, null]])('in %s, switches the selection toolbar to-do button to Cross off with the dashed-check icon when the selected passage is already a to-do', (_where, partner, topic) => {
     coarsePointer = false;
     const containerRef = createRef<HTMLDivElement>();
     const store = new TodoStore();
@@ -881,8 +881,8 @@ describe('chat selection action gesture lifetime', () => {
       message_id: 'm_1',
       n: 1,
       session_id: 'top_1',
-      partner: 'main',
-      topic: 'Release',
+      partner,
+      topic,
       kind: 'message' as const,
       line: 'Selected 中文消息 🌱',
       words: { text: TEXT, nth: 0, of: 1, stands: true },
@@ -893,7 +893,7 @@ describe('chat selection action gesture lifetime', () => {
     };
     const addTodo = vi.fn();
     const strikeTodo = vi.fn();
-    const todoPlace = { sessionId: 'top_1', partner: 'main', topic: 'Release', title: 'Release', readOnly: false };
+    const todoPlace = { sessionId: 'top_1', partner, topic, title: 'Release', readOnly: false };
 
     const renderWithStore = () => (
       <TodosContext.Provider
@@ -936,6 +936,10 @@ describe('chat selection action gesture lifetime', () => {
     expect(document.querySelector('[data-selection-todo]')?.textContent).toContain('todo.add');
     expect(document.querySelector('[data-selection-todo] [data-todo-icon="add"]')).toBeTruthy();
 
+    fireEvent.click(document.querySelector('[data-selection-todo]')!);
+    expect(addTodo).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'top_1', partner, topic, title: 'Release' }));
+    selectBubbleText();
+
     act(() => store.seed({ todos: [existingTodo], todosStatus: 'loaded', todosLoadedOnce: true }));
     rerender(renderWithStore());
     expect(document.querySelector('[data-selection-todo]')?.textContent).toContain('todo.cross');
@@ -943,7 +947,7 @@ describe('chat selection action gesture lifetime', () => {
 
     fireEvent.click(document.querySelector('[data-selection-todo]')!);
     expect(strikeTodo).toHaveBeenCalledExactlyOnceWith(existingTodo);
-    expect(addTodo).not.toHaveBeenCalled();
+    expect(addTodo).toHaveBeenCalledOnce();
   });
 });
 
