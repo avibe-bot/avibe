@@ -2364,10 +2364,16 @@ async def settle_absent(
         roots = {str(root) for root in await asyncio.to_thread(host.migration_project_roots)}
         # All keys of one project and assistant at once, or each would take the others for keys of his own.
         places: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for copy in owed:
-            for project in copy["clean_in"]:
-                places.setdefault((project, copy["backend"]), []).append(copy)
         changed, offered, failed = False, set(), None
+        for copy in owed:
+            try:
+                backend, _ = copy["backend"], copy["key_fingerprint"]
+                config.agents[backend]
+            except KeyError as exc:  # An entry that cannot be read stays as it is, and only itself.
+                failed = exc
+                continue
+            for project in copy["clean_in"]:
+                places.setdefault((project, backend), []).append(copy)
         for (project, backend), copies in places.items():
             # He removed the project or the copy, or that assistant signs in for itself again: the file is his.
             wanted = [copy for copy in copies if _retained_copy_live(copy, live)]

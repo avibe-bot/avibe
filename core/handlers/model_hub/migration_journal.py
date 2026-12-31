@@ -424,8 +424,13 @@ class NativeTakeoverJournal:
             if copy.get("clean_in") or identity not in withdrawn and copy.get("key_fingerprint") not in withdrawn
         }
         for identity, copy in record.get("retained_native_ids", {}).items():
-            owed = {*retained.get(identity, {}).get("clean_in", ()), *copy.get("clean_in", ())}
-            retained[identity] = {**copy, **({"clean_in": sorted(owed)} if owed else {})}
+            before = retained.get(identity, {})
+            if (before.get("source_id"), before.get("credential_ref")) != (copy["source_id"], copy["credential_ref"]):
+                before = {}  # He deleted that Source, so what stands in the absent project is his.
+            owed = {*before.get("clean_in", ()), *copy.get("clean_in", ())}
+            retained[identity] = {
+                **copy, **({"backend": copy.get("backend") or before["backend"], "clean_in": sorted(owed)} if owed else {}),
+            }
         receipt.save({
             "version": 1,
             "phase": "complete",
