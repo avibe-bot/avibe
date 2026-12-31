@@ -3129,7 +3129,9 @@ final class DirectIrohTransportTests: XCTestCase {
 
         harness.select()
         // Dialled before any answer: the request is on its way and held, and the public name is asked.
-        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
+        try await eventually("the remembered endpoint is dialled") {
+            endpoint.dials.count == 1 && harness.rendezvous.held.count == 1
+        }
         XCTAssertEqual(harness.rendezvous.requests.map(\.clientEndpointID), [Memory.kept.endpointID])
         XCTAssertEqual(harness.rendezvous.held.count, 1)
         XCTAssertEqual(harness.engine.secrets, [Memory.kept.secret])
@@ -3463,7 +3465,9 @@ final class DirectIrohTransportTests: XCTestCase {
         harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         let second = harness.engine.prepare()
         harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
-        try await eventually("the remembered endpoint is dialled with the kept key") { second.dials.count == 1 }
+        try await eventually("the remembered endpoint is dialled with the kept key") {
+            second.dials.count == 1 && harness.rendezvous.requests.count == 2
+        }
         XCTAssertEqual(harness.rendezvous.requests.last?.clientEndpointID, Memory.kept.endpointID)
         XCTAssertEqual(harness.engine.secrets.last, Memory.kept.secret)
         try await eventually("and the public name is asked") { memory.asks == 1 }

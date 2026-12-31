@@ -1838,8 +1838,7 @@ final class DirectIrohTransport {
             return
         }
         // The path is gone: its question to the public name goes with it
-        // (a no still on its way is not lost: `askPublicName`). If it
-        // carried without a yes, the word is still owed, and asked for.
+        // (a no still on its way is not lost: `askPublicName`).
         endPublicWord()
         dialSource = .answer
         cancelFetch()

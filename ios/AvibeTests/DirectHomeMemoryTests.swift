@@ -40,7 +40,6 @@ final class DirectHomeMemoryTests: XCTestCase {
     private let home = DirectHomeBinding(accountID: "acct_1", instanceID: "inst_1")
     private let host = "alice-app.avibe.bot"
     private let endpoint = DirectEndpointID(bytes: Data(repeating: 0xAA, count: 32))!
-    private let tag = String(repeating: "1f", count: 16)
 
     private func offer(
         endpoint: DirectEndpointID? = nil,
@@ -218,7 +217,7 @@ final class DirectHomeMemoryTests: XCTestCase {
         let data = try XCTUnwrap(keychain.items[name]?[kSecValueData as String] as? Data)
         var text = try XCTUnwrap(String(data: data, encoding: .utf8))
         XCTAssertTrue(text.contains("192.168.1.20:51234"))
-        // The item was changed where it lies: a public address, and a relay outside the pinned map.
+        // The item was changed where it lies: a public address.
         text = text.replacingOccurrences(of: "192.168.1.20:51234", with: "8.8.8.8:53")
         keychain.items[name]?[kSecValueData as String] = Data(text.utf8)
         XCTAssertNil(keys.remembered(for: home, host: host))

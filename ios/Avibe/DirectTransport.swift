@@ -920,8 +920,7 @@ protocol DirectTransporting: AnyObject, Sendable {
     /// A path dialled from memory is connected or on its way and carries
     /// nothing yet, because the public name has not said whether it still
     /// leads to that endpoint: what the App sends by itself waits for it
-    /// (three seconds and a half at most) rather than go by the public
-    /// origin, which may be the one that is down.
+    /// (three seconds and a half at most).
     @MainActor
     var awaitsPublicWord: Bool { get }
 

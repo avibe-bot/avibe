@@ -547,7 +547,7 @@ struct DirectIrohTiming: Sendable {
     /// stays open from memory or under a lasting admission.
     var confirmEverySeconds: TimeInterval = 300
     /// The same question while the instance's own yes of this stay is
-    /// still owed: a path from memory is held, or carries on the edge's word.
+    /// still owed: a path from memory is held.
     var confirmWithoutYesSeconds: TimeInterval = 30
     var bindSeconds: TimeInterval = 2
     /// The handshake with the instance's endpoint, at every admitted
