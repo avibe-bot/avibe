@@ -18,7 +18,7 @@ from functools import cache
 import json
 import logging
 import re
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection, Engine
@@ -380,6 +380,10 @@ _HEARD = (
     "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role, m.author_name AS written_as, "
     "json_extract(m.metadata_json, '$.reaction') IS 1 AS is_emoji "
     "FROM message_deliveries d JOIN messages m ON m.id = d.message_id")
+#: What the user said in a Turn, in whatever room.
+_HIS = (
+    f"SELECT {_HEARD} WHERE d.turn_id = :turn AND +d.state = 'accepted' AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 "
+    "AND (m.author = 'user' OR json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') = 'admin')")
 
 
 def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
@@ -388,10 +392,8 @@ def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
     A room of a chat app bound to a partner comes after everything he said on the page, whoever spoke last: his answer has no
     place where others read it. There only an administrator counts. Whoever else writes in it is owed nothing: a partner may
     leave him without an answer. Only Vibey counts its context: elsewhere the place in the Turn says who came last."""
-    return conn.execute(sql(
-        f"SELECT {_HEARD} WHERE d.turn_id = :turn AND +d.state = 'accepted' "
-        "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') = 'admin') "
-        "ORDER BY m.author = 'user' DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
+    return conn.execute(sql(f"{_HIS} ORDER BY m.author = 'user' DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"),
+                        {"turn": turn_id}).mappings().first()
 
 
 def _where(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> tuple[str, int | None]:
@@ -446,6 +448,38 @@ def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapp
     return not (heard and _he_sees_it(conn, turns[-1], heard, length)), heard
 
 
+def to_be_asked(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapping[str, Any] | None]:
+    """The same, for the line that tells the Session so. Not behind a wait for the quota that ends without a word, as it was told to
+    where the work is done, if he has written there meanwhile and was answered: that Turn had read what was cut, too. The line was
+    not true then, and a model without a memory answered everything twice (IM lead and gate deputy, 2027-01-01)."""
+    gone, heard = lost(conn, turn_id, length)
+    if gone and heard and type(length) is int and length == 0 and _answered_meanwhile(conn, turn_id, heard):
+        return False, heard
+    return gone, heard
+
+
+def _answered_meanwhile(conn: Connection, turn_id: str, heard: Mapping[str, Any]) -> bool:
+    from core.speech import spoken
+    from storage import rooms
+
+    asked, session_id = heard["turn_id"], heard["session_id"]
+    first = conn.execute(sql("SELECT initial_delivery_id FROM session_turns WHERE id = :turn"), {"turn": turn_id}).scalar() or ""
+    if asked == turn_id or not first.startswith("~quota_") or any(row.never or row.away for row in _results(conn, session_id, turn_id)):
+        return False  # The last: it did want to say something, and its command never ran (``_never_ran``).
+
+    def room(his: Mapping[str, Any]) -> str:
+        return his["im_room"] or rooms.topic_of(his) or his["session_id"]
+
+    for later in conn.execute(sql(
+            "SELECT id FROM session_turns WHERE session_id = :sid AND created_at > (SELECT created_at FROM session_turns WHERE id = :asked) "
+            "AND +terminal_outcome = 'completed' ORDER BY created_at DESC"), {"sid": session_id, "asked": asked}).scalars().all():
+        since = min((his["heard_at"] or "" for his in conn.execute(sql(_HIS), {"turn": later}).mappings() if room(his) == room(heard)), default=None)
+        if since is not None and any((word.ref.rpartition("/")[0] if word.kind == "app" else word.destination) == room(heard)
+                                     for word in spoken(conn, later, since) if word.kind != "session"):
+            return True
+    return False
+
+
 def _in_a_group(im_room: str | None) -> bool:
     from core.scheduled_tasks_models import parse_session_key
 
@@ -466,7 +500,7 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
 
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
-    gone, heard = lost(conn, turn_id, length) if length is not None else (False, None)
+    gone, heard = to_be_asked(conn, turn_id, length) if length is not None else (False, None)
     if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
         return None
     # A crash or an input arriving during the closing check can leave a private row behind.
@@ -715,7 +749,7 @@ def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool | No
     gone = asked is not None and reached_nobody(conn, turn["id"], app_room=heard and heard["im_room"], since=heard and heard["heard_at"]) and not (
         heard and asked["id"] == turn["id"] and _he_sees_it(conn, turn["id"], heard, length))
     if type(length) is int and length == 0:  # Of work that ran on in the background he was told when it began.
-        (gone, heard), asked = lost(conn, turn["id"], 0), turn
+        (gone, heard), asked = to_be_asked(conn, turn["id"], 0), turn
     if not (gone or in_vain):
         return
     his = conn.execute(sql(
@@ -780,7 +814,7 @@ def end_of_turn(engine: Engine, session_id: str, turn_id: str, said: str, *, aut
             if not (facts or broken or as_ever and not heard_the_news(conn, session_id)):
                 return ended
             goes_on = goes_on or _began_with_the_line(conn, turn_id)
-            if as_ever and not goes_on and lost(conn, turn_id, len(ended.words))[0]:
+            if as_ever and not goes_on and to_be_asked(conn, turn_id, len(ended.words))[0]:
                 return ended  # The line that he saw nothing comes alone. With the news in one input the answer went into the slip (Claude Code, 2026-12-31).
         with engine.begin() as conn:
             reserve_write_lock(conn)
@@ -862,6 +896,17 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     return Unsaid(words, address, number, app, place=place) if words else None
 
 
+def _results(conn: Connection, session_id: str, turn_id: str) -> Sequence[Any]:
+    """What became of each command of this Turn: whether it ``never`` ran, or Avibe was ``away`` when it wanted to say something."""
+    from core.words_of_a_command import NOBODY_THERE
+
+    return conn.execute(sql(
+        "SELECT context_seq, json_extract(content_json, '$.message.tool_call_id') AS call, "
+        "json_extract(content_json, '$.details.never_ran') AS never, instr(content_json, :away) > 0 AS away FROM agent_events "
+        "WHERE turn_id = :turn AND +session_id = :sid AND +event_type = 'tool_result' AND context_seq IS NOT NULL ORDER BY context_seq"),
+        {"turn": turn_id, "sid": session_id, "away": NOBODY_THERE}).all()
+
+
 def _never_ran(conn: Connection, session_id: str, turn_id: str, place: int | None) -> Unsaid | None:
     """All of speaking hangs on one command. On a machine where none can start (a broken installation, a folder that is gone) a careful
     model writes nothing beside its slip, for nobody reads it: he was left without a word, 3 times of 3 (Opus 5.6, 2026-12-31). So he
@@ -869,18 +914,14 @@ def _never_ran(conn: Connection, session_id: str, turn_id: str, place: int | Non
     there, as in a restart: nothing was taken in, and the line hung on the model's saying it again. Not where one was heard: what
     Avibe has refused was, and its reason too. One of these that cannot be read (``core.words_of_a_command``) counts as well."""
     from core.agent_core.messages import message_from_dict
-    from core.words_of_a_command import NOBODY_THERE, said_in
+    from core.words_of_a_command import said_in
     from storage.message_revisions import work_of
     from storage.rooms import address_of
 
     if place is None:
         return None
-    results = conn.execute(sql(  # By the Turn: most have none that never ran, and that is one short look.
-        "SELECT context_seq, json_extract(content_json, '$.message.tool_call_id') AS call, "
-        "json_extract(content_json, '$.details.never_ran') AS never, instr(content_json, :away) > 0 AS away FROM agent_events "
-        "WHERE turn_id = :turn AND +session_id = :sid AND +event_type = 'tool_result' AND context_seq IS NOT NULL ORDER BY context_seq"),
-        {"turn": turn_id, "sid": session_id, "away": NOBODY_THERE}).all()
-    if not any(row.never or row.away for row in results):
+    results = _results(conn, session_id, turn_id)
+    if not any(row.never or row.away for row in results):  # As in most Turns: one short look.
         return None
     gone, heard = lost(conn, turn_id, 0)
     if not gone:
