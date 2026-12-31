@@ -87,7 +87,6 @@ function useSlowInstallNotice(enabled: boolean, startedAt?: string | null): bool
 }
 
 const TOUCH_KEY = {
-  database: 'update.layerTouch.database',
   vault: 'update.layerTouch.vault',
   'sign-in': 'update.layerTouch.signIn',
 } as const;
@@ -99,6 +98,7 @@ function formatTouchesList(
 ): string {
   const items: string[] = [];
   for (const touch of touches) {
+    if (!Object.prototype.hasOwnProperty.call(TOUCH_KEY, touch)) continue;
     const key = TOUCH_KEY[touch];
     if (key) items.push(t(key));
   }

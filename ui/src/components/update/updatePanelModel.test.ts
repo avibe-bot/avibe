@@ -324,7 +324,7 @@ describe('program layers (withProgramLayer)', () => {
   const ready = {
     name: '7305-ecea7b1e0362',
     version: '3.3.0rc11.post7305',
-    touches: ['database', 'sign-in'] as ('database' | 'vault' | 'sign-in')[],
+    touches: ['vault', 'sign-in'] as ('vault' | 'sign-in')[],
     changes: 4,
   };
 
@@ -403,7 +403,7 @@ describe('program layers (withProgramLayer)', () => {
     expect(fromSealed.status).toEqual({
       kind: 'available',
       version: '3.3.0rc11.post7305',
-      layer: { name: ready.name, changes: 4, touches: ['database', 'sign-in'] },
+      layer: { name: ready.name, changes: 4, touches: ['vault', 'sign-in'] },
     });
 
     const fromActive = withProgramLayer(

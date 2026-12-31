@@ -2714,7 +2714,7 @@ describe('program layer updates in VersionBadge', () => {
   const ready = {
     name: '7305-ecea7b1e0362',
     version: '3.3.0rc11.post7305',
-    touches: ['database', 'sign-in'] as ('database' | 'vault' | 'sign-in')[],
+    touches: ['vault', 'sign-in'] as ('vault' | 'sign-in')[],
     changes: 4,
   };
 

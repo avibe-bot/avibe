@@ -707,13 +707,13 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     expect(nonLayerOfferedRow.lastElementChild?.className).not.toContain('flex-wrap');
     cleanup();
 
-    // Points 1 & 2: running a layer with a newer ready layer (singular 1 change + touches).
+    // Points 1 & 2: running a layer with a newer ready layer (singular 1 change + 1 touch).
     const update = vi.fn();
     const readyOne = withProgramLayer(
       relay({ current: '3.3.0rc11.post7301' }),
       layer({
         active: '7301-aaaa11112222',
-        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['database', 'vault', 'sign-in'], changes: 1 },
+        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['vault'], changes: 1 },
       }),
       '3.3.0rc11.post7301',
       view({ layerOffered: true }),
@@ -729,7 +729,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     expect(compareLink.getAttribute('href')).toBe('https://github.com/avibe-bot/avibe/compare/aaaa11112222...ecea7b1e0362');
     expect(screen.getByText(en.update.status.available)).toBeTruthy();
     expect(screen.getByText(
-      '1 change since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. It changes the database, the Vault, and sign-in. The database is backed up first.',
+      '1 change since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. It changes the Vault. The database is backed up first.',
     )).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: en.update.action.update }));
     expect(update).toHaveBeenCalledOnce();
@@ -746,7 +746,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     const readyFour = withProgramLayer(
       relay(),
       layer({
-        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['database', 'sign-in'], changes: 4 },
+        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['vault', 'sign-in'], changes: 4 },
       }),
       '3.3.0rc11',
       view({ layerOffered: true }),
@@ -755,7 +755,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     expect(screen.getByRole('link', { name: /3\.3\.0rc11 · 7305/ }).getAttribute('href'))
       .toBe('https://github.com/avibe-bot/avibe/compare/gh-v3.3.0rc11...ecea7b1e0362');
     expect(screen.getByText(
-      '4 changes since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. It changes the database and sign-in. The database is backed up first.',
+      '4 changes since the version you have, already downloaded. Avibe stops for a few seconds, and running work may be interrupted. It changes the Vault and sign-in. The database is backed up first.',
     )).toBeTruthy();
     cleanup();
 
@@ -764,16 +764,16 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       <UpdatePanel model={readyFour} actions={{ update: { run: () => {} } }} />
     </I18nextProvider>);
     expect(screen.getByText(
-      '比现在多 4 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。这次改到了数据库和登录，更新前会先备份数据库。',
+      '比现在多 4 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。这次改到了保险库和登录，更新前会先备份数据库。',
     )).toBeTruthy();
     cleanup();
 
-    // 3 touches in zh join the last two with 和.
+    // 1 touch in zh.
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel model={readyOne} actions={{ update: { run: () => {} } }} />
     </I18nextProvider>);
     expect(screen.getByText(
-      '比现在多 1 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。这次改到了数据库、保险库和登录，更新前会先备份数据库。',
+      '比现在多 1 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断。这次改到了保险库，更新前会先备份数据库。',
     )).toBeTruthy();
     cleanup();
 
@@ -882,7 +882,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       relay({ current: '3.3.0rc11.post7301', phase: 'available', latest: '3.3.0rc12', has_update: true }),
       layer({
         active: '7301-aaaa11112222',
-        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['database'], changes: 4 },
+        ready: { name: '7305-ecea7b1e0362', version: '3.3.0rc11.post7305', touches: ['vault'], changes: 4 },
       }),
       '3.3.0rc11.post7301',
       view({ layerOffered: false }),

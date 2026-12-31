@@ -71,7 +71,7 @@ export type UpgradeOutcome = {
   running_version: string | null;
 };
 
-export type ProgramLayerTouch = 'database' | 'vault' | 'sign-in';
+export type ProgramLayerTouch = 'vault' | 'sign-in';
 
 export type ProgramLayerReady = {
   name: string;

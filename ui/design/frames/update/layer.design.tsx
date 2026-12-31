@@ -45,7 +45,7 @@ const readyLayer: ProgramLayerStatus = {
 const readyTouchesLayer: ProgramLayerStatus = {
   active: null,
   sealed_version: SEALED,
-  ready: { name: READY_LAYER, version: READY_VERSION, touches: ['database', 'sign-in'], changes: 4 },
+  ready: { name: READY_LAYER, version: READY_VERSION, touches: ['vault', 'sign-in'], changes: 4 },
   left: null,
   change: null,
 };
@@ -101,7 +101,7 @@ const designFrames = frames([
   },
   {
     name: 'ready-touches',
-    title: '更新面板 · 程序层就绪（涉及数据库与登录）',
+    title: '更新面板 · 程序层就绪（涉及保险库与登录）',
     width: 384,
     height: 580,
     status: 'approved',
