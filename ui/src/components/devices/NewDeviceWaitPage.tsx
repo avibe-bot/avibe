@@ -108,7 +108,7 @@ export function NewDeviceWaitPage() {
       until={stand.until}
       known={stand.known}
       invited={stand.invited}
-      failed={failed}
+      failed={failed && !left}
       offline={offline}
       onSignOut={() => void leave()}
       onAgain={signIn}

@@ -131,6 +131,7 @@ describe('a new device that waits', () => {
     fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
     await later();
     expect(await screen.findByText('这台设备已退出登录。')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
     expect(replaced).toEqual([]);
   });
 

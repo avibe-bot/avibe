@@ -517,6 +517,13 @@ function DesktopTakeoverSlot() {
 }
 
 export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
+  // A new device that waits for a yes: said by the event stream, and only then is the card loaded.
+  const [deviceWaits, setDeviceWaits] = useState(devicesWaitingAnnounced);
+  useEffect(() => {
+    const said = () => setDeviceWaits(true);
+    window.addEventListener(DEVICES_WAITING_EVENT, said);
+    return () => window.removeEventListener(DEVICES_WAITING_EVENT, said);
+  }, []);
   useNativeOuterScrollLock();
   const { t, i18n } = useTranslation();
   // The sidebar's own <aside> is hidden below md by CSS, which hides it without
@@ -880,13 +887,6 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
 
   const showBottomNav = !isFullScreenMobile && !chromeless && location.pathname !== '/setup';
   const bottomNavVisible = showBottomNav && !nativeKeyboardOpen;
-  // A new device that waits for a yes: said by the event stream, and only then is the card loaded.
-  const [deviceWaits, setDeviceWaits] = useState(devicesWaitingAnnounced);
-  useEffect(() => {
-    const said = () => setDeviceWaits(true);
-    window.addEventListener(DEVICES_WAITING_EVENT, said);
-    return () => window.removeEventListener(DEVICES_WAITING_EVENT, said);
-  }, []);
 
   // The open tab names the page for assistive tech in the phone's brand header.
   const activeTab = workbenchTabs.find((item) => item.to
