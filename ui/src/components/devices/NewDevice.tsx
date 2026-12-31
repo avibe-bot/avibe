@@ -80,6 +80,7 @@ export function GuardRow({ guard, desktopFirst = false, onChange, onDismiss }: {
         <div className="min-w-0 flex-1">
           <div className="text-[13px] font-medium text-foreground">{title}</div>
           <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.lead')} /></div>
+          <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.lastWay')} /></div>
           {desktopFirst && <div className="mt-0.5 text-[11px] leading-relaxed text-muted"><KeptTail text={t('devices.guard.desktopFirst')} /></div>}
         </div>
         <ToggleSwitch enabled={guard.on} disabled={guard.busy} onClick={() => onChange?.(!guard.on)} label={title} />
