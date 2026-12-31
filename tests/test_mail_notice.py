@@ -873,26 +873,62 @@ async def test_what_is_owed_waits_while_nobody_can_tell_whether_there_is_a_model
     assert _items(handler)
 
 
-async def test_a_notice_that_was_refused_before_there_was_a_model_is_tried_once_more_and_only_ours(mailbox):
-    """Everybody who opened a mailbox first and added a model afterwards, up to 3.3.0."""
-    store, handler = mailbox
-    manager = handler.manager
-    _models(handler, SOURCE)
+async def _refused(store, handler):
+    """What goes out next is refused for want of a model, as up to 3.3.0. The delivery that stands in front from then on."""
+    await handler.process(_items(handler)[0])
+    sent, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    _refuse(handler.manager, sent["turn_id"])
+    return sent
+
+
+async def _opened_without_a_model(store, handler):
+    """A mailbox opened first and its line refused; then the update to this version, whose lane begins anew."""
     with store.engine.begin() as conn:
         mail_lines.mailbox(conn, "bob", mail_lines.OPENED, "bob@home")
-    await handler.process(_items(handler)[0])
-    line, = _rows(store.engine)
-    _refuse(manager, line["turn_id"])
-    _send(store)
+    return await _refused(store, handler), MailNoticeHandler(handler.manager)
+
+
+@pytest.mark.parametrize("beside", ["nothing", "letters", "a later line"])
+async def test_a_line_refused_before_there_was_a_model_is_taken_back_once(mailbox, beside):
+    store, handler = mailbox
+    first, handler = await _opened_without_a_model(store, handler)
+    if beside == "letters":
+        _send(store), _send(store)
+    elif beside == "a later line":
+        with store.engine.begin() as conn:
+            mail_lines.enqueue(conn, "bob", "Told later.")
     _models(handler)
-    assert not _items(handler)  # Still no model.
+    assert not _items(handler) and not _items(handler)  # Still no model.
     _models(handler, SOURCE)
-    await handler.process(_items(handler)[0])
-    again, = _rows(store.engine)
-    assert (again["id"], again["state"]) == (line["id"], "claimed") and again["turn_id"] != line["turn_id"]
-    _refuse(manager, again["turn_id"])
-    assert not _items(handler)  # Never a second time by itself.
-    assert (await manager.send_now("ses_bob", expected_delivery_id=line["id"]))["status"] == "claimed"  # That is his.
+    second = await _refused(store, handler)
+    assert second["id"] != first["id"] and second["dispatch_text"] == first["dispatch_text"]  # In its old place, before what came later.
+    assert {row["id"]: row["state"] for row in _rows(store.engine)} == {first["id"]: "retired", second["id"]: "queued"}
+    assert not _items(handler) and not _items(MailNoticeHandler(handler.manager))  # Never a second time by itself, not after a restart either.
+    assert (await handler.manager.send_now("ses_bob", expected_delivery_id=second["id"]))["status"] == "claimed"  # That is his.
+
+
+async def test_a_refused_count_is_taken_back_and_says_what_is_unread_by_then(mailbox):
+    store, handler = mailbox
+    _send(store)
+    old = await _refused(store, handler)
+    _send(store)
+    turn = await _accept_notice(store, handler, expected=mail_notice_text(2))
+    assert {row["state"] for row in _rows(store.engine) if row["id"] == old["id"]} == {"retired"}
+    await _stop_notice(handler, turn)
+    assert not _items(handler)
+
+
+async def test_what_is_taken_back_never_goes_into_a_turn_that_has_just_begun(mailbox):
+    store, handler = mailbox
+    _, handler = await _opened_without_a_model(store, handler)
+    item, = _items(handler)
+    begun = await handler.manager.deliver(DeliveryRequest("ses_bob", "p1", content="his own words"))
+    assert begun.state == "claimed"
+    _accept(handler.manager, _context("ses_bob"), begun.turn_id)
+    await handler.process(item)
+    assert sorted(row["state"] for row in _rows(store.engine)) == ["accepted", "retired"] and not _items(handler)
+    await _stop_notice(handler, begun.turn_id)
+    await _accept_notice(store, handler, expected="You have a mailbox now: bob@home.")
 
 
 @pytest.mark.parametrize("whose, reason", [("his", "model_supply_refusal"), ("ours", "history_unreadable")])
