@@ -178,8 +178,8 @@ program, compared with its signed list, and waits. It is offered only when its
 packages' requirements are exactly those of the sealed Runtime.
 
 `GET /api/version` carries `program_layer`: what runs, what is ready and what
-that touches, where back leads, and which layer this computer last left by
-itself. `POST /api/update/program` with the name of
+that touches, where back leads, which layer this computer last left by itself,
+and whether a change is under way or failed. `POST /api/update/program` with the name of
 the ready layer, or `back`, changes the program; `vibe desktop program` does the
 same on the command line. Both start the restart supervisor, which stays the
 program being left (`vibe/program_layer_switch.py`):

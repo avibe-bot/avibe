@@ -9572,7 +9572,27 @@ def program_layer_status() -> dict | None:
     global _program_layer_status
     if _program_layer_status is None or time.monotonic() - _program_layer_status[0] > _PROGRAM_LAYER_STATUS_SECONDS:
         _program_layer_status = time.monotonic(), ProgramLayers().status()
-    return _program_layer_status[1]
+    status = _program_layer_status[1]
+    return status and {**status, "change": _program_change()}
+
+
+def _program_change() -> str | None:
+    """Whether the last restart is a change of program that is under way or `failed`.
+
+    Fetching what the new program needs can take minutes while this one answers,
+    and a refused change stops nothing: a page could not tell either by itself.
+    """
+
+    from vibe import runtime
+    from vibe.upgrade import RestartState, restart_record_is_pending
+
+    path = runtime.get_restart_status_path()
+    record = runtime.read_json(path) or {}
+    if not record.get("program"):
+        return None
+    if restart_record_is_pending(record, path):
+        return "changing"
+    return "failed" if record.get("state") != RestartState.SUCCEEDED.value else None
 
 
 def change_program(program: str) -> dict:
