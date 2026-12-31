@@ -1998,14 +1998,23 @@ def _owned_python_options(argv, env):
         return {'env': env}
     if not (python.parent.parent / 'pyvenv.cfg').is_file():
         return {'env': env}
-    if os.path.normcase(str(python)) == os.path.normcase(sys.executable):
-        base = getattr(sys, '_base_executable', None)
-    else:
-        base = _windows_venv_base(python)
+    current = os.path.normcase(str(python)) == os.path.normcase(sys.executable)
+    base = getattr(sys, '_base_executable', None) if current else _windows_venv_base(python)
     if not base or not Path(base).is_absolute() or not Path(base).is_file():
         raise OSError('Cannot locate the selected virtual environment’s base Python')
     if python.samefile(base):
-        return {'env': env}
+        if not current or sys.prefix == sys.base_prefix:
+            return {'env': env}
+        # A directly launched service can report the redirector as its own base.
+        # Bypass it again so the worker sees the service as parent. Only this
+        # running generation already has a launcher to fall back to.
+        try:
+            base = _windows_venv_base(python)
+            if not base.is_file() or python.samefile(base):
+                raise OSError('No distinct base Python')
+        except OSError:
+            logger.warning('Cannot locate the Python behind %s; keeping the venv launcher', python)
+            return {'env': env}
     # As in multiprocessing on Windows: lpApplicationName is the base image,
     # argv[0] identifies the requested generation and CPython opens that venv.
     return {'executable': str(base), 'env': {**(os.environ if env is None else env), '__PYVENV_LAUNCHER__': str(python)}}
