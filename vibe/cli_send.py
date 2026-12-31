@@ -855,6 +855,8 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     if message is None and isinstance(message := _read_text(args.text_file), int):
         return message
     later = args.when == "later"
+    if later and args.ask:
+        return _error("Not sent: --ask does not go with --when later. That one waits until they look, and nobody would tell you that no answer came. Take --when next, or leave --ask out.")
     arguments: dict[str, Any] = {
         "address": args.address,
         "message": message,

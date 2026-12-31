@@ -1258,7 +1258,8 @@ MSG_END
 - `--ask` asks for an answer. The receiver's input says `write back when done`, and
   you are told once if it sits idle for half an hour without one (see
   [`vibe agent run`](#vibe-agent-run)). Without it nothing is owed and nothing is said
-  of it. `--no-reply` is what is so anyway and stays valid; only a script outside every
+  of it. It does not go with `--when later`: such a message waits unread, and nobody
+  could tell you that no answer came. `--no-reply` is what is so anyway and stays valid; only a script outside every
   Session still says with it that it does not wait for the final message.
 - `--json` prints exactly one JSON line with `address`, `number`, and `run_id`.
   `run_id` is `null` when the command creates no Run: a message kept with

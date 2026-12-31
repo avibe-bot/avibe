@@ -2207,8 +2207,9 @@ async def test_a_matter_that_ends_is_the_word_back_to_the_letter_it_began_with(h
     assert len(_notices(h)) == (not settles)
 
 
-def test_scan_reuses_prefetched_rows_and_deduplicates_shared_recipient_probes(harness):
+def test_scan_reuses_prefetched_rows_and_deduplicates_shared_recipient_probes(harness, monkeypatch):
     """Scanning open pairs with shared recipients reuses prefetched joins and a single-snapshot cache."""
+    monkeypatch.setattr("core.handlers.delegation_safety_net.WAITS_SECONDS", 0)
     from sqlalchemy import event
     from storage.session_delegations import eligible_pair
 

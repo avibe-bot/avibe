@@ -903,3 +903,11 @@ def test_a_turn_whose_final_message_is_read_says_by_whom_only_where_it_is_so(fac
     from vibe.cli_send import _room_refusal_text
 
     assert _room_refusal_text("room_final_is_read", "sesabc1234567", None, {"handle": "sesabc1234567", **facts}) == said
+
+
+@pytest.mark.parametrize("words", [["--ask", "--when", "later"], ["--when", "later", "--ask", "--json"]])
+def test_an_answer_is_not_asked_for_in_a_letter_that_waits_unread(invoke, words):
+    """Nobody would tell its author that none came: a kept letter has no Run, and only one that was taken in opens a debt."""
+    run, submit = invoke
+    code, said = run("product", *words)
+    assert code == 1 and "Not sent: --ask does not go with --when later." in said and not submit.called

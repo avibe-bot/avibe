@@ -89,7 +89,9 @@ UNREAD_HOW = "[unread: vibe inbox read prints them]"
 LATE_HOW = "[late: check that it still applies before acting]"
 WRITE_BACK_HOW = ("[write back when done: also when you need a decision or when a problem changes the plan; not for progress. "
                   "vibe send with the address in its line.]")
-HOW_SENTENCES = frozenset({VOICE_HOW, THROUGH_HOW, UNREAD_HOW, LATE_HOW, WRITE_BACK_HOW})
+#: Of before 3.3.0. Nobody writes it any more; an input stored with it is read again as it was.
+RELEASED_NO_REPLY_HOW = "[no reply needed: if you do not do it, tell the sender]"
+HOW_SENTENCES = frozenset({VOICE_HOW, THROUGH_HOW, UNREAD_HOW, LATE_HOW, WRITE_BACK_HOW, RELEASED_NO_REPLY_HOW})
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "{count} unread {noun} from {origin}. `vibe inbox read` prints {pronoun}."
 def unread_total(unread_senders: Sequence[tuple[str, int]], *, others: int = 0, strangers: int = 0) -> int:

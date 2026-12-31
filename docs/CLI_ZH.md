@@ -844,7 +844,8 @@ MSG_END
   Turn 之后；`--when later` 暂存消息最多 30 天，直到对方读取收件箱，不唤醒对方（需要在
   Agent Session 内运行；对方正在等你回复或所回复的消息尚未读取时会被拒绝）。
 - `--ask` 表示你要一个回答。对方的输入里会写明 `write back when done`；它闲了半小时还没回答，会
-  提醒你一次（见 `vibe agent run`）。不加就什么都不欠，也不会特别说明。`--no-reply` 说的是本来就
+  提醒你一次（见 `vibe agent run`）。不加就什么都不欠，也不会特别说明。不能和 `--when later`
+  一起用：那样的消息一直没人读，没回答也没法提醒你。`--no-reply` 说的是本来就
   这样的事，仍可使用；只有不在任何 Session 里的脚本还用它说明自己不等最后的回复。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
