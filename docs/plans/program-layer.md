@@ -21,8 +21,8 @@ the pre-release channel brings between two release candidates; it is not a
 channel of its own, and stable installations never receive one.
 
 A layer cannot carry a change to the native shell, to Python, Node or a
-dependency, or a database migration an older program cannot open. Those wait
-for the next release candidate.
+dependency, or to the form of the database. Those wait for the next release
+candidate, and so does every layer after them.
 
 ## Who may publish
 
@@ -31,11 +31,13 @@ commit: `master` contains it, every merge since the last release candidate or
 layer came through a pull request, and the full master run of that commit is
 green. No person, Agent or Session signs or uploads a layer by hand.
 
-- **Database migrations, the Vault, and remote access, sign-in and unlocking.**
-  Every later layer carries such a merge too, so it cannot simply be left out.
-  A layer with one never installs itself. A person may install it when the
-  written consent the merge needed is on record, after a fresh database backup,
-  and the update panel says what it touches.
+- **A change to the form of the database never travels in a layer** (the owner's
+  question and Product's answer, 1 January 2027), neither by itself nor by a
+  press. Whoever goes back finds the database as he left it.
+- **The Vault, and remote access, sign-in and unlocking.** Every later layer
+  carries such a merge too, so it cannot simply be left out. A layer with one
+  never installs itself. A person may install it when the written consent the
+  merge needed is on record, and the update panel says what it touches.
 - **The layer key** signs lists of files and nothing else; it cannot sign an
   app. It lives in a GitHub Environment only `master` can use. The build has no
   secret, the signer runs nothing of what it signs, and uploading is a third
@@ -76,12 +78,21 @@ a file outside Avibe's packages, or one that Git does not hold ends the run.
 
 **Which apps can carry it.** A released app is named in the signed list only if
 it knows the root key and has the same `uv.lock`, dependencies, Runtime sources
-and Show Runtime; if no migration since then is other than additive; and if no
-merge since then changed the native shell and the program together. When no
-released app is left, layers pause until the next release candidate.
+and Show Runtime; if the database has the same form in both; and if no merge
+since then changed the native shell and the program together. When no released
+app is left, layers pause until the next release candidate.
+
+The form of the database is `storage/alembic`, the three files that run it,
+`storage/models.py`, and every statement elsewhere in the program that creates,
+alters or drops a table, index, trigger or view: some stores do that when they
+are opened. The statements are compared, not their files. Of 721 merges in five
+days 18 changed one. `admit` and `sign` each compare for themselves, and `check`
+looks at a real database before and after the change. What this does not see: a
+statement put together from pieces in another file, and rows rewritten without
+a change of form.
 
 **What needs a person's yes.** `KINDS` in the script names, by path, what counts
-as database, Vault and sign-in; the settings file is asked about too. For each
+as Vault and sign-in; the settings file is asked about too. For each
 such merge the signer looks for one comment on its pull request, written before
 the merge and never edited, with the gate deputy's letter, the steward's, or
 both:
@@ -143,7 +154,7 @@ Everything it reads is in `<app data>/program/`:
 | --- | --- |
 | `current.json` | the pointer: which layer runs |
 | `keys.json` | the layer keys, signed by the root key |
-| `layers/<name>.json` | the layer's list of files with their SHA-256, the sealed versions it may lie over, and the last merge that touched each of the three kinds, signed by a layer key |
+| `layers/<name>.json` | the layer's list of files with their SHA-256, the sealed versions it may lie over, and the last merge that touched each of the two kinds, signed by a layer key |
 | `layers/<name>/` | its files |
 | `starts.json` | starts in a row that did not become ready |
 
@@ -225,13 +236,18 @@ service starts, so every `vibe` command runs the program the service runs.
 
 ## Going back
 
-The previous layer stays installed, and the sealed program is always there.
-Going back selects a program only, never a database: migrations inside one
-compatibility epoch are additive, and an older program opens a newer database
-(`docs/maintenance/sqlite-compatibility.md`). A settings file in a new form does not travel by layer.
+Avibe goes back by itself when a new program does not start, cannot be reached
+from outside, was withdrawn, or was cut off in the middle. The update panel has
+no way back by hand (owner, 1 January 2027): whoever updates goes forward.
+`vibe desktop program --back` stays for us.
 
-Whoever pressed on his phone could not press "back" if the new program shut him
-out. So when the public address led to the sign-in page right before the change,
+The previous layer stays installed, and the sealed program is always there: a
+layer that is gone or damaged gives way to it. Going back selects a program
+only, never a database, whose form is the same in both. A settings file in a
+new form does not travel by layer.
+
+Whoever pressed on his phone could not get in any more if the new program shut
+him out. So when the public address led to the sign-in page right before the change,
 it has to do so within two minutes after it, whatever the layer touches, and a
 one-time challenge proves that the answer is the new program's. Else the program
 that ran before returns by itself. An address that was down before judges no
@@ -259,7 +275,7 @@ disk needs a backup on another one.
    app on a Mac before the first real layer.
 4. A shorter full run: a layer waits only for what a layer can break.
 5. Switching by itself, after ten switches by hand without a lost Turn: in a
-   quiet moment, at most every three hours, never with the three kinds above.
+   quiet moment, at most every three hours, never with the two kinds above.
    With it the list of what is new.
 
 ## Evidence before writing
