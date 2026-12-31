@@ -61,6 +61,7 @@ def copies(monkeypatch):
 @pytest.fixture
 def switch(tmp_path, monkeypatch, copies):
     monkeypatch.setattr(ProgramSwitch, "_fetch_engine", lambda self, log: "done")
+    monkeypatch.setattr(ProgramSwitch, "_reachable_now", lambda self: False)
 
     def make(program=NEW, *, runs=None, why="update", **about):
         layers = Layers(tmp_path, **about)
@@ -250,11 +251,14 @@ class Web:
         return SimpleNamespace(status_code=302 if self.login else 503, headers={"Location": self.login} if self.login else {})
 
 
-def outside(switch, monkeypatch, web, *, inside=None, address="https://alex.avibe.bot/health", enabled=True):
+def outside(
+    switch, monkeypatch, web, *, inside=None, address="https://alex.avibe.bot/health", enabled=True, touches=("sign-in",), before=False,
+):
     from config.v2_config import V2Config
     from vibe import remote_access
 
-    change, layers = switch(touches=("sign-in",))
+    monkeypatch.setattr(ProgramSwitch, "_reachable_now", lambda self: before)
+    change, layers = switch(touches=touches)
     change.prepare(io.StringIO())
     change.stopping()
     answers(monkeypatch, NEW)
@@ -278,6 +282,47 @@ def test_a_layer_that_touches_sign_in_is_kept_once_it_answers_from_outside(switc
     assert [record[0] for record in layers.records] == ["commit"]
     assert [url for url, _ in web.asked] == ["https://alex.avibe.bot/health", "https://alex.avibe.bot/auth/login?next=%2F"]
     assert all("cookie" not in {name.lower() for name in headers or {}} for _, headers in web.asked)
+
+
+def test_any_layer_has_to_answer_from_outside_when_the_program_before_did(switch, monkeypatch):
+    web = Web("right")
+    change, layers, _ = outside(switch, monkeypatch, web, touches=(), before=True, inside="not asked")
+    assert change.ready() is None and layers.records[0][0] == "commit"
+    assert web.asked[0][0] == "https://alex.avibe.bot/health"
+
+    change, layers, now = outside(switch, monkeypatch, Web("right", login=None), touches=(), before=True)
+    assert change.ready() == "not reachable from outside: the sign-in page does not open" and now[0] >= 120
+    assert change.go_back() is True and layers.records[0][:2] == ("reject", NEW)
+
+    web = Web(None, login=None)  # It did not answer before either: that is not this layer's doing.
+    change, layers, _ = outside(switch, monkeypatch, web, touches=(), before=False)
+    assert change.ready() is None and layers.records[0][0] == "commit" and web.asked == []
+
+
+REACHABLE_NOW = ProgramSwitch._reachable_now
+
+
+@pytest.mark.parametrize(
+    ("web", "enabled", "address", "answer"),
+    [
+        (Web(None), True, "https://alex.avibe.bot/health", True),
+        (Web(None, login=None), True, "https://alex.avibe.bot/health", False),
+        (Web(None), True, None, False),
+        (Web(None), False, "https://alex.avibe.bot/health", False),
+        (None, True, "https://alex.avibe.bot/health", False),
+    ],
+    ids=["the sign-in page opens", "it does not", "no address", "remote access is off", "no line"],
+)
+def test_whether_the_address_answers_before_the_change(switch, monkeypatch, web, enabled, address, answer):
+    change, _, _ = outside(switch, monkeypatch, web or Web(None), enabled=enabled, address=address)
+    if web is None:
+        from vibe import remote_access
+
+        def no_line():
+            raise OSError("no route to host")
+
+        monkeypatch.setattr(remote_access, "_public_probe_session", no_line)
+    assert REACHABLE_NOW(change) is answer
 
 
 def test_without_remote_access_there_is_no_outside_and_with_it_an_address_is_needed(switch, monkeypatch):
