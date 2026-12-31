@@ -72,6 +72,15 @@ def test_a_picture_with_words_for_a_name_gets_its_ending_and_a_long_name_keeps_i
     assert line.startswith("文件没发出来：页面截图.png、xxx") and line.endswith("xxx.pdf") and len(line) < 150
 
 
+def test_very_many_names_fit_into_what_an_app_takes(tmp_path):
+    app = App()
+    links = [(f"{number:03}_{'x_' * 60}.pdf", tmp_path / f"{number}.pdf") for number in range(30)]
+    _send(app, *links, platform="discord")
+    lines = [line for _, line in app.there]
+    assert len(lines) > 1 and all(len(line) < 2000 and line.startswith("文件没发出来：") for line in lines)
+    assert [sum(f"{number:03}\\_x" in line for line in lines) for number in range(30)] == [1] * 30
+
+
 def test_nothing_is_said_when_the_app_only_named_no_id(files):
     app = App(result="")
     _send(app, ("报告.pdf", files["报告.pdf"]))

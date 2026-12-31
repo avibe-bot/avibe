@@ -5143,9 +5143,14 @@ class ConsolidatedMessageDispatcher:
 
         # Avibe's own page opens a file where it lies: nothing is sent there.
         if unsaid and not ONE_TRY.get() and self._get_platform(context) != "avibe":
-            names = self._t("modelHub.hostedTools.listSeparator").join(dict.fromkeys(unsaid))
+            separator, lines = self._t("modelHub.hostedTools.listSeparator"), [""]
+            for name in dict.fromkeys(unsaid):
+                if lines[-1] and len(lines[-1]) + len(name) > 1500:  # Discord takes 2,000 characters.
+                    lines.append("")
+                lines[-1] += (separator if lines[-1] else "") + name
             try:
-                await im_client.send_message(context, self._t("error.filesNotSent", names=names), parse_mode="markdown")
+                for names in lines:
+                    await im_client.send_message(context, self._t("error.filesNotSent", names=names), parse_mode="markdown")
             except Exception:
                 logger.warning("Failed to say that %d file(s) were not sent", len(unsaid), exc_info=True)
 
