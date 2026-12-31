@@ -42,7 +42,15 @@ class Pull:
                          access_digest=self.access.digest())
         # The pairing provides persistence, not authority. Bind to current
         # rights, reader and restore generation afresh on *every* request.
-        info = b'avibe:room-sync:v1\0' + json.dumps(self.meta, sort_keys=True).encode()
+        # Even the last pre-journal restore swaps in a different SQLite file.
+        # Its copy can carry the same generation and grow beyond the old head.
+        from storage.db import _sqlite_probe_file_path
+        path = _sqlite_probe_file_path(conn.engine)
+        if path is None:
+            raise ValueError('Missing registry identity')
+        file = path.stat()
+        binding = [self.meta, file.st_dev, file.st_ino, getattr(file, 'st_birthtime_ns', None)]
+        info = b'avibe:room-sync:v1\0' + json.dumps(binding, sort_keys=True).encode()
         if not key:
             raise ValueError('Missing sync binding')
         derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(key)

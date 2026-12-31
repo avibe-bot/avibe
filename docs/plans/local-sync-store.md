@@ -610,16 +610,21 @@ tables, not an existing home's `state_meta` or history. No backfill on upgrade.
   transaction. A context return invalidates history for the affected room.
   Other derived labels (sender, provenance title, Agent display name) still
   update on the next read of the row.
-- The maintenance worker prunes an expired prefix (30 days), up to 500 rows
+- The maintenance worker prunes an expired prefix (10 days), up to 500 rows
   per transaction, and advances the floor atomically. Sequence gaps from
   coalescing are safe: the replacement has a higher sequence. Pruning the
-  last row leaves the floor as the log head.
+  last row leaves the floor as the log head. A phone behind that floor
+  normally starts anew: this refills the cache, never deletes history.
+  At 30,000–60,000 rows per day, allow about 110 MB at the high end for
+  ten days. The hourly cap is ten short transactions of 500 rows each.
 - Recreating the journal generates a new incarnation. A permitted SQLite
   restore rotates it on the staged replacement, **after** restoration checks
   and **before** the swap; an older image without a journal gets a fresh one
   on upgrade. A restore must never bypass the device cutover guard. The
   backup and displaced home are unchanged. Comparing only the sequence would
   miss a restore once the replacement grew past the abandoned head.
+  Cursors also bind to the registry file identity. Even restores performed
+  by the prior release swap the file. A move or copy may thus cost one refill.
 
 ### 5.2 Endpoints
 

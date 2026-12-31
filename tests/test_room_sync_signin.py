@@ -38,6 +38,7 @@ def _enter(monkeypatch, cfg, role='viewer', *, subject='reader'):
 @pytest.mark.parametrize(('role', 'effective'), [('owner', 'owner'), ('member', 'member'),
                                                  ('editor', 'member'), ('viewer', 'viewer')])
 def test_LSYNC_001_003_009_real_login_sees_only_the_current_authorized_words(home, monkeypatch, role, effective):
+    """LSYNC-001, LSYNC-003, LSYNC-009: real login sees only the current authorized words."""
     # The manager role is 'member'; 'editor' on an older session also means 'member'.
     cfg, ids, engine = home
     client = _enter(monkeypatch, cfg, role)
@@ -73,6 +74,7 @@ def test_LSYNC_001_003_009_real_login_sees_only_the_current_authorized_words(hom
 
 @pytest.mark.parametrize('refusal', ['signed-out', 'foreign', 'expired'])
 def test_LSYNC_006_012_sync_refuses_an_invalidated_login(home, monkeypatch, refusal):
+    """LSYNC-006, LSYNC-012: sync refuses an invalidated login."""
     cfg, ids, _ = home
     client = _enter(monkeypatch, cfg)
     before = _pull(client)
@@ -92,6 +94,7 @@ def test_LSYNC_006_012_sync_refuses_an_invalidated_login(home, monkeypatch, refu
 
 
 def test_LSYNC_009_phone_link_is_not_its_owners_browser_session(phones, install, monkeypatch):  # noqa: F811
+    """LSYNC-009: phone link is not its owners browser session."""
     # An App shows conversations with its WebView cookie. The native link is
     # for device operations, not a second way to read the same person's words.
     _, add = phones
@@ -104,6 +107,7 @@ def test_LSYNC_009_phone_link_is_not_its_owners_browser_session(phones, install,
 
 
 def test_LSYNC_013_only_real_activity_extends_the_cookie(home, monkeypatch):
+    """LSYNC-013: only real activity extends the cookie."""
     cfg, ids, _ = home
     clock = _pin_clock(monkeypatch, int(time.time()))
     client = _enter(monkeypatch, cfg)

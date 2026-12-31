@@ -38,6 +38,7 @@ def _since(client, sid, cursor, **params):
 
 
 def test_LSYNC_001_009_017_snapshot_and_incremental_only_name_current_readable_rooms(rooms):
+    """LSYNC-001, LSYNC-009, LSYNC-017: snapshot and incremental only name current readable rooms."""
     config, ids, engine, alice = rooms
     sid, hidden = ids['session_a'], ids['session_b']
     from storage.workbench_sessions_service import create_session
@@ -79,6 +80,7 @@ def test_LSYNC_001_009_017_snapshot_and_incremental_only_name_current_readable_r
 
 @pytest.mark.parametrize('role', ['owner', 'member', 'viewer'])
 def test_LSYNC_001_private_writes_do_not_change_page_counts_or_reveal_offsets(rooms, role):
+    """LSYNC-001: private writes do not change page counts or reveal offsets."""
     # Compare all three routes, both existing reads and the actual delivery boundary.
     from vibe import ui_server
     from vibe.authorization import AuthorizationContext
@@ -122,6 +124,7 @@ def test_LSYNC_001_private_writes_do_not_change_page_counts_or_reveal_offsets(ro
 
 
 def test_LSYNC_002_003_014_move_narrow_and_grant_without_a_room_write(rooms):
+    """LSYNC-002, LSYNC-003, LSYNC-014: move narrow and grant without a room write."""
     _, ids, engine, alice = rooms
     sid = ids['session_a']
     before = _pull(alice)
@@ -143,6 +146,7 @@ def test_LSYNC_002_003_014_move_narrow_and_grant_without_a_room_write(rooms):
 
 
 def test_LSYNC_005_archive_restore_and_room_scoped_reset(rooms):
+    """LSYNC-005: archive restore and room scoped reset."""
     _, ids, engine, alice = rooms
     sid = ids['session_a']
     page = _pull(alice)
@@ -159,6 +163,7 @@ def test_LSYNC_005_archive_restore_and_room_scoped_reset(rooms):
 
 
 def test_LSYNC_010_011_015_016_change_projection_and_progress_across_silent_writes(rooms):
+    """LSYNC-010, LSYNC-011, LSYNC-015, LSYNC-016: change projection and progress across silent writes."""
     _, ids, engine, alice = rooms
     sid = ids['session_a']
     tail = _get(alice, f'/api/sessions/{sid}/messages?tail=1').get_json()
@@ -191,7 +196,7 @@ def test_LSYNC_010_011_015_016_change_projection_and_progress_across_silent_writ
 
 
 def test_LSYNC_004_partner_rooms_private_empty_and_an_offline_downgrade(rooms):
-    """A roster or details change needs no message write. The next check must tell the page before replay."""
+    """LSYNC-004: A roster or details change needs no message write. The next check must tell the page before replay."""
     from tests.two_rooms import open_conversation, open_topic
 
     config, ids, engine, alice = rooms
@@ -244,6 +249,7 @@ def test_LSYNC_004_partner_rooms_private_empty_and_an_offline_downgrade(rooms):
 
 
 def test_LSYNC_011_events_carry_no_journal_position_even_after_withdrawal(rooms):
+    """LSYNC-011: events carry no journal position even after withdrawal."""
     from vibe import ui_server
     from vibe.authorization import instance_owner_context
 
@@ -271,7 +277,7 @@ def test_LSYNC_011_events_carry_no_journal_position_even_after_withdrawal(rooms)
 
 
 def test_LSYNC_004_page_access_has_no_per_room_queries(rooms):
-    """A page shares a single roster and policy projection, even across many topics."""
+    """LSYNC-004: A page shares a single roster and policy projection, even across many topics."""
     from sqlalchemy import event
     from storage.room_sync import Pull
     from tests.two_rooms import open_conversation, open_topic
@@ -307,7 +313,31 @@ def test_LSYNC_004_page_access_has_no_per_room_queries(rooms):
             assert len(queries) <= 23, len(queries)
 
 
+def test_LSYNC_015_older_restore_swaps_files_without_rotating_the_journal(rooms, tmp_path):
+    """LSYNC-015: LSYNC-015: a prior release can restore a copy with identical journal rows."""
+    import sqlite3
+    from contextlib import closing
+    from storage.room_sync import Pull
+    from vibe.authorization import instance_owner_context
+
+    _, _, engine, _ = rooms
+    path = tmp_path / 'copy.sqlite'
+    with engine.connect() as conn, closing(sqlite3.connect(path)) as copy:
+        source = Pull(conn, instance_owner_context(), 'local', key=b'test')
+        cursor = source.stamp()['sync_cursor']
+        conn.connection.driver_connection.backup(copy)
+    restored = create_sqlite_engine(path)
+    try:
+        with restored.connect() as conn:
+            other = Pull(conn, instance_owner_context(), 'local', key=b'test')
+            assert source.position == other.position
+            assert other.sessions(cursor, None, 200)['reset']
+    finally:
+        restored.dispose()
+
+
 def test_LSYNC_015_sealed_resume_survives_reopen_but_not_repair_or_restore(rooms):
+    """LSYNC-015: sealed resume survives reopen but not repair or restore."""
     from storage.room_sync import Pull
     from vibe.authorization import instance_owner_context
 
@@ -328,6 +358,7 @@ def test_LSYNC_015_sealed_resume_survives_reopen_but_not_repair_or_restore(rooms
 
 
 def test_LSYNC_017_sparse_reader_gets_past_a_full_budget_of_hidden_changes(rooms, monkeypatch):
+    """LSYNC-017: sparse reader gets past a full budget of hidden changes."""
     from storage import room_sync
 
     _, ids, engine, alice = rooms
@@ -352,6 +383,7 @@ def test_LSYNC_017_sparse_reader_gets_past_a_full_budget_of_hidden_changes(rooms
 
 
 def test_LSYNC_017_pages_seek_by_their_own_key(rooms):
+    """LSYNC-017: pages seek by their own key."""
     from storage import room_sync
 
     _, ids, engine, _ = rooms
