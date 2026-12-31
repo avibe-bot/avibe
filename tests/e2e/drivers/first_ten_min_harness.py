@@ -122,10 +122,16 @@ class EngineHoldProxy:
 
         # Rewrite ONLY the target platform's archive URL to https://127.0.0.1:<port>/engine.tar.gz (exact sha256/size preserved!)
         m = json.loads(json.dumps(manifest_data))
-        assets = m.get("assets") or m.get("platforms") or {}
-        if platform_key not in assets:
-            raise RuntimeError(f"Platform {platform_key} not in engine manifest keys: {list(assets)}")
-        assets[platform_key]["url"] = f"https://127.0.0.1:{self.port}/engine.tar.gz"
+        assets = m.get("assets") or m.get("platforms") or []
+        if isinstance(assets, list):
+            matched = [a for a in assets if isinstance(a, dict) and a.get("platform") == platform_key]
+            if not matched:
+                raise RuntimeError(f"Platform {platform_key} not in engine manifest list: {[a.get('platform') for a in assets if isinstance(a, dict)]}")
+            matched[0]["url"] = f"https://127.0.0.1:{self.port}/engine.tar.gz"
+        elif isinstance(assets, dict) and platform_key in assets:
+            assets[platform_key]["url"] = f"https://127.0.0.1:{self.port}/engine.tar.gz"
+        else:
+            raise RuntimeError(f"Platform {platform_key} not in engine manifest")
         self.manifest_path.write_text(json.dumps(m, indent=2), encoding="utf-8")
 
     def start(self) -> None:
@@ -353,16 +359,22 @@ class FirstTenMinStandin:
                 speaks_by_send = has_bash and ("vibe send" in sys_text)
                 msg_id = f"msg_ftm_{seq}"
 
+                req_rec: dict[str, Any] = {
+                    "seq": seq,
+                    "ts": time.time(),
+                    "path": path,
+                    "model": req_model,
+                    "is_tool_result": tool_res_text is not None,
+                    "tool_res_text": (tool_res_text[:2000] if tool_res_text is not None else None),
+                    "speaks_by_send": speaks_by_send,
+                    "last_user": last_user[-2000:],
+                    "user_texts_count": len(user_texts),
+                    "poison": poison,
+                    "topic_addr_matched": None,
+                    "cmd_emitted": None,
+                }
                 with standin._lock:
-                    standin.requests.append({
-                        "seq": seq,
-                        "ts": time.time(),
-                        "path": path,
-                        "model": req_model,
-                        "is_tool_result": tool_res_text is not None,
-                        "last_user": last_user[-400:],
-                        "poison": poison,
-                    })
+                    standin.requests.append(req_rec)
 
                 if tool_res_text is not None:
                     self._emit_text(msg_id, req_model, "{}", stream)
@@ -388,10 +400,13 @@ class FirstTenMinStandin:
                     if topic_addr is not None:
                         reply = "WRONG_UNRELATED_POISON_TEXT" if poison else f"FTM_PARTNER_REPLY::{tag_str}::seq-{seq}"
                         cmd = f"printf '%s' {json.dumps(reply, ensure_ascii=False)} | vibe send {topic_addr}"
+                        req_rec["topic_addr_matched"] = topic_addr
+                        req_rec["cmd_emitted"] = cmd
                         self._emit_tool_use(msg_id, req_model, f"toolu_ftm_{seq}", cmd, stream)
                         return
 
                 reply = "WRONG_UNRELATED_POISON_TEXT" if poison else f"FTM_REPLY::{tag_str}::seq-{seq}"
+                req_rec["cmd_emitted"] = f"<direct_text:{reply}>"
                 self._emit_text(msg_id, req_model, reply, stream)
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", self._port), Handler)
@@ -448,11 +463,17 @@ class FirstTenMinController:
         )
         manifest = json.loads(manifest_raw)
         plat_key = "linux-amd64"
-        assets = manifest.get("assets") or manifest.get("platforms") or {}
-        asset = assets[plat_key]
+        assets = manifest.get("assets") or manifest.get("platforms") or []
+        if isinstance(assets, list):
+            matched = [a for a in assets if isinstance(a, dict) and a.get("platform") == plat_key]
+            if not matched:
+                raise RuntimeError(f"Platform {plat_key} not in engine manifest list")
+            asset = matched[0]
+        else:
+            asset = assets[plat_key]
         url = asset["url"]
         sha = asset["sha256"]
-        size = int(asset["size"])
+        size = int(asset.get("size_bytes") or asset.get("size"))
 
         cache_dir = Path(engine_cache_dir) if engine_cache_dir else (self.work_dir / "engine_cache")
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -591,7 +612,7 @@ def main() -> int:
                     "version": version,
                     "standin_url": ctrl.standin.base_url,
                     "standin_requests_count": len(ctrl.standin.requests),
-                    "standin_requests": list(ctrl.standin.requests[-15:]),
+                    "standin_requests": list(ctrl.standin.requests[-50:]),
                     "engine_hold_active": ctrl.engine_proxy is not None and not ctrl.engine_proxy.released.is_set(),
                     "engine_request_seen": bool(ctrl.engine_proxy and ctrl.engine_proxy.request_seen.is_set()),
                     "engine_requests_count": int(ctrl.engine_proxy.requests_count if ctrl.engine_proxy else 0),
