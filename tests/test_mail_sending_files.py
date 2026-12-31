@@ -166,6 +166,27 @@ def test_what_rested_too_long_there_goes_up_once_more(large):
     assert out.standing()[0] == "accepted" and len(out.relay.amazon) == 1
 
 
+def test_a_store_that_keeps_nothing_has_an_end(large):
+    out = large.out
+    large.send(large.file())
+    for _ in range(8):
+        large.up()
+        large.store.rows.clear(), large.store.lies.clear()
+        out.run()
+    assert out.standing()[:2] == ("failed", "files_missing") and not out.relay.amazon and len(large.store.puts) == 4 * 3
+    assert "avibe.bot did not have all of its files when it was to go" in out.box("--all")
+
+
+def test_files_that_our_mail_server_cannot_open_end_it_at_once(large):
+    out = large.out
+    large.send(large.file())
+    large.up()
+    out.relay.early = [(409, {"error": "files_unreadable"})]
+    out.run()
+    large.up()
+    assert out.standing()[:3] == ("failed", "files_missing", False) and not out.relay.amazon and not large.store.lies
+
+
 def test_a_lost_answer_is_asked_for_and_the_files_are_not_needed_again(large):
     out = large.out
     large.send(large.file())

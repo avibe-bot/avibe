@@ -93,7 +93,10 @@ def _ask(configured_path: str, operation: str, head: dict[str, Any], body: bytes
 
 #: The pair of avibe.bot's mail server, for the files of ordinary mail: its half to seal to, and the number of it. Written here, so avibe.bot cannot hand us
 #: another one. None: there is none yet, and such files travel in the call with their mail.
-GATEWAY: tuple[str, str] | None = None
+GATEWAY: tuple[str, str] | None = (
+    "7xEBoD-arkpL2-kZkBz3fr13A8IqJYj7prSOqigwThs",
+    "NEwiGhQnBcy_Hufwr7t8etGmGjPChIUaSqy-UY4VfLA",
+)
 
 
 def seal(configured_path: str, *, slot: MailSlot, recipient: MailRecipient | None, piece: Piece, data: bytes) -> bytes:

@@ -30,7 +30,7 @@ _PLACE = re.compile(r"[0-9a-f]{32}")
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 Refusal = Literal["refused", "unreadable"]
 #: Why avibe.bot did not hand an ordinary mail to Amazon. Each of them: it is not there.
-UNSENT = frozenset({"files_missing", "kind_refused", "label_changed", "not_yours", "stopped", "too_many_avibes", "different_letter", "not_offered",
+UNSENT = frozenset({"files_missing", "files_unreadable", "kind_refused", "label_changed", "not_yours", "stopped", "too_many_avibes", "different_letter", "not_offered",
                     "day_full", "address_full", "rate_limited", "all_full", "again"})
 
 

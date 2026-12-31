@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 FILES, FILES_BYTES = 10, 3_000_000  # In the one call that hands the mail over.
 #: Above so many bytes the files go up first, sealed for our mail server, by the way of the files between Avibes (`mail_goes_up`); once avibe.bot says that it takes them so.
 MOST, MOST_BYTES = 100, 25_000_000
+ANEW = 3  # So often the files of one mail go up once more.
 CALL_BYTES = 4_340_000  # Of one call. avibe.bot takes ten thousand more (`requestBytes`).
 TRIED_FOR = timedelta(hours=24)  # As a letter to a friend: whatever has not gone by then does not go by itself.
 SETTLED_IN = timedelta(days=14)
@@ -667,13 +668,19 @@ def parted(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid:
 
 
 def up_again(store: mail.MailStore, binding: Binding, uid: str) -> None:
-    """avibe.bot has not all of its files any more: it rested too long. They go up once more, from the copies here."""
+    """avibe.bot has not all of its files any more: it rested too long. They go up once more, from the copies here. Not for ever: a store that keeps nothing would
+    have all of it brought again and again."""
     with store._connection(write=True, history=True) as conn:
+        scope, now = asdict(binding), mail._now()
         conn.execute(sending.update().filter_by(row_id=uid, state="sending").values(state="ready"))
-        state = mail_goes_up.next_state(conn, asdict(binding), uid, mail._now())
-        conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(attempted_at=None, state=state))
-        if state == "waiting":
+        said = mail_goes_up.payload(conn, scope, uid)
+        times = (said or {}).get("times", 0) + 1
+        if said is None or times > ANEW:
+            conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(attempted_at=None))
             end(conn, uid, "files_missing")
+            return
+        mail_goes_up.save(conn, scope, uid, dict(said, times=times), now)
+        conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(attempted_at=None, state=mail_goes_up.next_state(conn, scope, uid, now)))
 
 
 def after_no(store: mail.MailStore, uid: str, *, never: bool, reason: str | None = None, why: str | None = None, wait: float = 0) -> None:

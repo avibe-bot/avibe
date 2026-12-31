@@ -24,7 +24,7 @@ from storage.models import mail_sending as sending
 logger = logging.getLogger(__name__)
 _OFTEN, _SELDOM, _REST = 300, 3600, 30
 #: avibe.bot's word, and the reason that is written down for the partner. The mail does not go any more.
-_ENDS = {word: word for word in ("day_full", "address_full", "stopped", "label_changed", "not_yours", "kind_refused", "too_many_avibes")} | {"different_letter": "failed"}
+_ENDS = {word: word for word in ("day_full", "address_full", "stopped", "label_changed", "not_yours", "kind_refused", "too_many_avibes")} | {"different_letter": "failed", "files_unreadable": "files_missing"}
 #: Said before avibe.bot has looked whether it knows the mail already. An earlier try may have arrived all the same.
 _UNLOOKED = frozenset({"rate_limited", "different_letter"})
 

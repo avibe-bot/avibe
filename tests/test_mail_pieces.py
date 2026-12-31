@@ -97,6 +97,18 @@ def test_what_is_no_answer_decides_nothing(avault, answer):
         mail_pieces.seal("configured", slot=_slot(ME), recipient=_pair(TO), piece=SMALL, data=b"hello")
 
 
+def test_the_files_of_an_ordinary_mail_are_sealed_for_the_mail_server_whose_key_stands_in_the_code(avault, monkeypatch):
+    asked, says = avault
+    says.append(_framed({"status": "sealed"}, bytes(SMALL.sealed)))
+    assert mail_pieces.seal("configured", slot=_slot(ME), recipient=None, piece=SMALL, data=b"hello") == bytes(SMALL.sealed)
+    seal_key, key_id = mail_pieces.GATEWAY
+    assert asked == [("seal-piece", dict(slot=_slot(ME).to_wire(), kind=4, gateway=dict(seal_key=seal_key, key_id=key_id), **SMALL.to_wire()), b"hello")]
+    assert custody.encode_field(sha256(b"avibe-mail:gateway-seal-key:v1\0" + custody.decode_field(seal_key, 32)).digest()) == key_id  # As avault asks it.
+    monkeypatch.setattr(mail_pieces, "GATEWAY", None)
+    with pytest.raises(MailCustodyError):
+        mail_pieces.seal("configured", slot=_slot(ME), recipient=None, piece=SMALL, data=b"hello")
+
+
 def test_nothing_is_asked_with_the_wrong_bytes_or_for_himself(avault):
     for data, to in ((b"hell", _pair(TO)), (b"hello", _pair(ME))):
         with pytest.raises(MailCustodyError):
