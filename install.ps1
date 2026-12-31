@@ -1269,7 +1269,7 @@ function Get-UserPathPersistencePolicy {
         -not $normalizedEnvProfile.Equals($normalizedRealProfile, [System.StringComparison]::OrdinalIgnoreCase)) {
         return @{ ShouldModify = $false; Reason = "USERPROFILE does not match the current Windows user profile" }
     }
-    $expectedDefaultBin = Get-NormalizedPathDirectory -Path (Join-Path $normalizedRealProfile ".local\bin") -ExpandEnvironment:$false
+    $expectedDefaultBin = Get-NormalizedPathDirectory -Path ([System.IO.Path]::Combine($normalizedRealProfile, ".local\bin")) -ExpandEnvironment:$false
     $normalizedBin = Get-NormalizedPathDirectory -Path $StableBin -ExpandEnvironment:$false
     if (-not $expectedDefaultBin -or -not $normalizedBin -or
         -not $normalizedBin.Equals($expectedDefaultBin, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -1305,9 +1305,14 @@ function Find-PersistedVibeCommand {
             $dir = Get-NormalizedPathDirectory -Path $segment -ExpandEnvironment:$expand
             if (-not $dir) { continue }
             foreach ($ext in $extensions) {
-                $candidate = Join-Path $dir ("vibe" + $ext)
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                    return [System.IO.Path]::GetFullPath($candidate)
+                $candidate = [System.IO.Path]::Combine($dir, "vibe" + $ext)
+                try {
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction Stop) {
+                        return [System.IO.Path]::GetFullPath($candidate)
+                    }
+                } catch {
+                    # Unavailable mapped drives or offline shares on PATH must not abort verification.
+                    continue
                 }
             }
         }
@@ -2307,6 +2312,26 @@ function Uninstall-Avibe {
     }
 
     Write-RemainingVibe -Launchers $launchers
+
+    $stableBin = Get-StableBinDirectory
+    $stableLauncherPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($stableBin, "vibe.exe"))
+    $removedStableLauncher = $false
+    foreach ($launcher in $launchers) {
+        if ([System.IO.Path]::GetFullPath($launcher).Equals($stableLauncherPath, [System.StringComparison]::OrdinalIgnoreCase) -and
+            -not (Get-DirectoryEntry $launcher)) {
+            $removedStableLauncher = $true
+            break
+        }
+    }
+    if ($removedStableLauncher) {
+        $userPathEntry = Read-RegistryPathEntry -Scope "User"
+        if ($userPathEntry.Readable -and (Test-RawPathContainsDirectory `
+            -RawPath $userPathEntry.RawValue `
+            -TargetDirectory $stableBin `
+            -ExpandEnvironment:($userPathEntry.Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString))) {
+            Write-Info "Kept $stableBin in your User Path because other tools (such as uv) may share that directory."
+        }
+    }
 
     Write-Host ""
     if ($failed) {

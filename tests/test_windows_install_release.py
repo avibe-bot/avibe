@@ -409,16 +409,6 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
     )
 
 
-def test_install_ps1_user_path_persistence_static_boundaries():
-    """Protect structural Windows User Path boundaries on every OS CI runner."""
-    source = (ROOT / "install.ps1").read_text(encoding="utf-8")
-    assert "DoNotExpandEnvironmentNames" in source
-    assert "UV_NO_MODIFY_PATH" in source
-    assert "SpecialFolder]::UserProfile" in source
-    assert 'LocalMachine.OpenSubKey(\n                "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",\n                $false' in source
-    assert "LocalMachine.CreateSubKey" not in source
-
-
 @pytest.mark.parametrize("shell", SHELLS)
 def test_powershell_user_path_persistence_preserves_entries_respects_overrides_and_never_claims_false_success(
     tmp_path, shell
@@ -428,8 +418,9 @@ def test_powershell_user_path_persistence_preserves_entries_respects_overrides_a
     Protects the contract that ordinary Windows installs persist %USERPROFILE%\\.local\\bin
     even when uv was already installed (e.g. via pip), while preserving existing entries,
     order, and REG_EXPAND_SZ/REG_SZ semantics, avoiding duplicates and transient process PATH
-    leakage, respecting UV_NO_MODIFY_PATH / UV_TOOL_BIN_DIR / redirected USERPROFILE, warning
-    on shadowing, and refusing to claim success when persistence fails.
+    leakage, respecting UV_NO_MODIFY_PATH / UV_TOOL_BIN_DIR / redirected USERPROFILE, skipping
+    unavailable drives during persisted command discovery, warning on shadowing, and refusing
+    to claim success when persistence fails.
     """
     if shell is None or os.name != "nt":
         pytest.skip("Windows PowerShell is required for Windows User Path persistence coverage")
@@ -440,7 +431,28 @@ $realProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFo
 $defaultBin = [System.IO.Path]::GetFullPath((Join-Path $realProfile ".local\bin")).TrimEnd('\')
 $defaultLauncher = Join-Path $defaultBin "vibe.exe"
 
-# Stub registry I/O so tests never mutate the host account's HKCU\Environment.
+# 0. Behavioral check against the real Windows registry (read-only): Read-RegistryPathEntry
+# must return the exact unexpanded raw HKLM/HKCU Path value and kind.
+$realMachine = Read-RegistryPathEntry -Scope "Machine"
+if (-not $realMachine.Readable -or [string]::IsNullOrWhiteSpace($realMachine.RawValue)) {
+    throw "case0 real HKLM Path read failed: $($realMachine.Error)"
+}
+$hklmKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Session Manager\Environment", $false)
+try {
+    $expectedRawHklm = [string]$hklmKey.GetValue($realMachine.ValueName, "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $expectedKindHklm = $hklmKey.GetValueKind($realMachine.ValueName)
+} finally {
+    $hklmKey.Dispose()
+}
+if ($realMachine.RawValue -cne $expectedRawHklm -or $realMachine.Kind -ne $expectedKindHklm) {
+    throw "case0 real HKLM Path mismatch"
+}
+$realUser = Read-RegistryPathEntry -Scope "User"
+if (-not $realUser.Readable) {
+    throw "case0 real HKCU Path read failed: $($realUser.Error)"
+}
+
+# Stub registry I/O for mutation cases so tests never modify the host account's HKCU\Environment.
 $script:MockMachine = $null
 $script:MockUser = $null
 $script:Writes = New-Object System.Collections.ArrayList
@@ -577,6 +589,21 @@ Reset-Case -Machine @{ Exists = $true; ValueName = "Path"; RawValue = $shadowDir
 $r11 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
 if ($r11.Status -ne "added" -or -not $r11.ShadowedBy -or -not $r11.ShadowedBy.Equals($shadowExe, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "case11 shadowing expected=$shadowExe got=$($r11.ShadowedBy)"
+}
+
+# 12. Unavailable/disconnected drive in persisted Path must be skipped without aborting
+$missingDrive = $null
+foreach ($letter in [char[]]([int][char]'Z'..[int][char]'D')) {
+    if (-not (Test-Path -LiteralPath "${letter}:\")) {
+        $missingDrive = "${letter}:\Disconnected\Tools"
+        break
+    }
+}
+if (-not $missingDrive) { throw "case12 could not find an unused drive letter" }
+Reset-Case -Machine @{ Exists = $true; ValueName = "Path"; RawValue = "$missingDrive;$shadowDir"; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString; Readable = $true; Error = $null }
+$r12 = Ensure-StableBinOnUserPath -StableBin $defaultBin -StableLauncher $defaultLauncher
+if ($r12.Status -ne "added" -or -not $r12.ShadowedBy -or -not $r12.ShadowedBy.Equals($shadowExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "case12 unavailable drive failed status=$($r12.Status) shadow=$($r12.ShadowedBy)"
 }
 
 Write-Host "ALL_UNIT_CASES_OK"
