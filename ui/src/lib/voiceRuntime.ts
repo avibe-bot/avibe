@@ -1,4 +1,12 @@
-export { ShowPageVoiceDictation } from './showPageVoiceDictation';
+export {
+  ShowPageVoiceDictation,
+  VOICE_REALTIME_FINISH_HEDGE_MS,
+} from './showPageVoiceDictation';
+export {
+  isRealtimeNetworkError,
+  VOICE_WEAK_CONNECTION_MS,
+  VoiceLiveLiveness,
+} from './voiceLiveLiveness';
 export {
   isVoiceCaptureActive,
   prewarmVoiceCapture,

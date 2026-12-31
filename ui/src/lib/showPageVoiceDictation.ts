@@ -42,6 +42,7 @@ import {
   type VoiceRealtimePreview,
   type VoiceRealtimeTimings,
 } from './voiceRealtime';
+import { isRealtimeNetworkError, VoiceLiveLiveness } from './voiceLiveLiveness';
 import type { VoiceRealtimeErrorCode } from './voiceTelemetry';
 
 type PendingVoiceSegment = VoiceTranscriptionSegment & {
@@ -88,6 +89,9 @@ export type ShowPageVoiceDictationInput = {
    *  preview while the microphone heard speech for `VOICE_LIVE_SILENT_SPEECH_MS`. What is said
    *  is still recorded and transcribed when the take ends. */
   onLiveChange?: (live: boolean) => void;
+  /** True once sent speech goes 3 s without any live preview echo (or live fails on the network),
+   *  while recording keeps going; cleared if a slow first preview arrives before release. */
+  onWeakConnection?: (weak: boolean) => void;
   /** Where the take started, for the capture trace: a press-and-hold, or a Show Page (default). */
   entry?: VoiceCaptureEntry;
   /** How the take is recorded (lib/voiceRecording): through Web Audio, or without it (no live
@@ -279,6 +283,7 @@ export class ShowPageVoiceDictation {
   /** Speech heard since the last live preview (or the start), in ms. */
   private speechWithoutPreviewMs = 0;
   private live = true;
+  private readonly liveness: VoiceLiveLiveness;
   private readonly keeper: VoiceTakeKeeper | null;
   /** What the take's capture did, from the microphone request on (lib/voiceCaptureTrace). */
   private readonly trace: VoiceCaptureTrace;
@@ -315,6 +320,12 @@ export class ShowPageVoiceDictation {
     if (input.holdSurface) this.trace.holdSurface(input.holdSurface);
     if (input.pressedAt !== undefined) this.trace.pressed(input.pressedAt);
     this.keeper = input.keep ? new VoiceTakeKeeper(this.dictationId, input.keep) : null;
+    this.liveness = new VoiceLiveLiveness({
+      onWeakConnection: (weak) => {
+        if (this.abortController.signal.aborted || this.stopped || this.shelved || this.setAsideRequested) return;
+        this.input.onWeakConnection?.(weak);
+      },
+    });
     this.context = resolveVoiceContext(input.context);
     this.abortController.signal.addEventListener('abort', () => this.uploads.abort(), { once: true });
     this.queue = this.dependencies.createQueue({
@@ -442,6 +453,7 @@ export class ShowPageVoiceDictation {
                 this.recordRealtimeError('queue_overflow');
                 this.realtimeGeneration += 1;
                 realtime.abort();
+                this.liveness.noteNetworkFailure();
                 this.realtimeFailed();
               }
             }
@@ -449,6 +461,9 @@ export class ShowPageVoiceDictation {
         },
         onLevel: (rms) => {
           if (this.abortController.signal.aborted) return;
+          if (this.captureState === 'live' && this.realtimeState !== 'failed') {
+            this.liveness.observeLevel(rms);
+          }
           this.watchLiveness(rms);
           this.input.onLevel?.(rms);
         },
@@ -457,6 +472,7 @@ export class ShowPageVoiceDictation {
           this.captureState = state;
           // Without Web Audio there is no live PCM: the take's words come over HTTP on release.
           if (state !== 'live' && this.realtimeState !== 'failed') {
+            this.liveness.stop();
             this.realtimeGeneration += 1;
             this.realtime?.abort();
             this.realtimeFailed();
@@ -466,12 +482,14 @@ export class ShowPageVoiceDictation {
         onError: (error) => {
           if (this.abortController.signal.aborted) return;
           this.captureError = error;
+          this.liveness.stop();
           this.realtimeGeneration += 1;
           this.realtime?.abort();
           this.realtimeFailed();
         },
         onStopped: (reason) => {
           this.stopped = true;
+          this.liveness.stop();
           this.endedAt ??= Date.now();
           this.clearReplayBuffer(true);
           this.settleBy = Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS;
@@ -522,6 +540,7 @@ export class ShowPageVoiceDictation {
   }
 
   finish(): void {
+    this.liveness.stop();
     if (this.pipeline) this.endedAt ??= Date.now();
     this.pipeline?.finish();
   }
@@ -585,6 +604,7 @@ export class ShowPageVoiceDictation {
    */
   detach(): void {
     if (this.abortController.signal.aborted) return;
+    this.liveness.stop();
     if (!this.stopped) this.pipeline?.finish();
     if (!this.keeper || this.shelved) {
       this.abort();
@@ -601,6 +621,7 @@ export class ShowPageVoiceDictation {
   shelve(): void {
     if (this.abortController.signal.aborted || this.shelved) return;
     this.shelved = true;
+    this.liveness.stop();
     this.clearReplayBuffer(true);
     this.realtimeGeneration += 1;
     this.keeper?.forget();
@@ -629,6 +650,7 @@ export class ShowPageVoiceDictation {
    *  set aside is the pending voice items' already, and stays. */
   abort(): void {
     if (this.setAsideRequested) return;
+    this.liveness.stop();
     this.keeper?.forget();
     this.clearReplayBuffer(true);
     if (this.abortController.signal.aborted) return;
@@ -672,6 +694,7 @@ export class ShowPageVoiceDictation {
   /** Nothing more is asked of the network for this take, and nothing lands from it. */
   private stopWaiting(): void {
     this.setAsideRequested = true;
+    this.liveness.stop();
     this.clearReplayBuffer(true);
     this.realtimeGeneration += 1;
     this.abortController.abort();
@@ -798,10 +821,12 @@ export class ShowPageVoiceDictation {
           this.realtimeGeneration !== generation
           || !desktopVoiceLock.current(this.lockToken)
           || this.abortController.signal.aborted
+          || this.liveness.shouldSuppressPreview()
         ) return;
+        const combined = `${preview.text}${preview.stash}`.trim();
+        if (!this.liveness.notePreview(combined)) return;
         this.connectingSpeechMs = 0;
         this.speechWithoutPreviewMs = 0;
-        const combined = `${preview.text}${preview.stash}`.trim();
         if (combined) {
           this.heardWords = true;
           this.firstPreviewAt ??= Date.now();
@@ -851,6 +876,8 @@ export class ShowPageVoiceDictation {
     );
     if (!canReconnect) {
       this.recordRealtimeError(error);
+      if (isRealtimeNetworkError(error)) this.liveness.noteNetworkFailure();
+      else this.liveness.stop();
       if (this.realtimeHedged) {
         // The finish hedge already owns HTTP transcription over cloned segments with its own
         // AbortController; do not enqueue duplicate uploads onto the legacy `uploads.signal` queue.
@@ -875,6 +902,7 @@ export class ShowPageVoiceDictation {
         this.recordRealtimeError('queue_overflow');
         this.realtimeGeneration += 1;
         nextRealtime.abort();
+        this.liveness.noteNetworkFailure();
         this.realtimeFailed();
         return;
       }
@@ -909,6 +937,7 @@ export class ShowPageVoiceDictation {
       this.recordRealtimeError('liveness_timeout');
       this.realtimeGeneration += 1;
       this.realtime?.abort();
+      this.liveness.noteNetworkFailure();
       this.realtimeFailed();
       return;
     }
@@ -918,6 +947,7 @@ export class ShowPageVoiceDictation {
     this.recordRealtimeError('liveness_timeout');
     this.realtimeGeneration += 1;
     this.realtime?.abort();
+    this.liveness.noteNetworkFailure();
     this.realtimeFailed();
   }
 
@@ -943,7 +973,7 @@ export class ShowPageVoiceDictation {
     this.ensureFinalSegment();
     const finalizeStartedAt = this.endedAt ?? Date.now();
     if (this.realtime && this.realtimeState !== 'failed' && this.captureError === undefined) {
-      const outcome = await this.finalizeRealtimeWithHedge(this.realtime);
+      const outcome = await this.finalizeRealtimeWithHedge(this.realtime, this.liveness.isBehind());
       if (this.abortController.signal.aborted) throw cancelledError();
       if (outcome.kind === 'ok') {
         this.finalizedViaRealtime = outcome.viaRealtime;
@@ -964,12 +994,14 @@ export class ShowPageVoiceDictation {
     return text;
   }
 
-  /** Races `realtime.finish()` against a delayed HTTP fallback launched at
-   *  `VOICE_REALTIME_FINISH_HEDGE_MS`. Normal takes settle before the hedge fires (zero extra
-   *  requests); a stalled or dropped socket lets the full-take HTTP upload finish and aborts the
-   *  loser so nothing double-sends or returns a partial segment set. */
+  /** Races `realtime.finish()` against an HTTP fallback launched at 0 ms when live preview
+   *  already fell behind (`immediateHedge`), or after `VOICE_REALTIME_FINISH_HEDGE_MS` otherwise.
+   *  Normal takes settle before the hedge fires (zero extra requests); a stalled or dropped socket
+   *  lets the full-take HTTP upload finish and aborts the loser so nothing double-sends or returns
+   *  a partial segment set. */
   private finalizeRealtimeWithHedge(
     realtime: VoiceRealtime,
+    immediateHedge = false,
   ): Promise<
     | { kind: 'ok'; text: string; viaRealtime: boolean }
     | { kind: 'fallback' }
@@ -1093,12 +1125,22 @@ export class ShowPageVoiceDictation {
         });
       };
 
-      hedgeTimer = setTimeout(() => {
-        hedgeTimer = null;
+      if (immediateHedge && !allowRealtimeAfterHedge) {
         startHedge();
-      }, VOICE_REALTIME_FINISH_HEDGE_MS);
+        return;
+      }
 
-      void realtime.finish().then((result) => {
+      const realtimePromise = realtime.finish();
+      if (immediateHedge) {
+        startHedge();
+      } else {
+        hedgeTimer = setTimeout(() => {
+          hedgeTimer = null;
+          startHedge();
+        }, VOICE_REALTIME_FINISH_HEDGE_MS);
+      }
+
+      void realtimePromise.then((result) => {
         realtimeDone = true;
         this.captureRealtimeTimings();
         if (settled) return;

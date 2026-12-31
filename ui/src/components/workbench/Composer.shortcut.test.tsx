@@ -902,4 +902,68 @@ describe('Composer native App Lock cancellation', () => {
       signal(true);
     } finally { Reflect.deleteProperty(window, '__AVIBE_VOICE_LOCK__'); }
   });
+
+  it('shows weak-connection status after 3 s without preview echo without polluting the draft, starts HTTP at 0 ms on stop, and inserts only once when both resolve', async () => {
+    let resolveRealtime!: (result: { text: string; cleanup: 'success' }) => void;
+    let resolveHttp!: (response: Response) => void;
+    voiceMocks.realtimeStart.mockResolvedValue(undefined);
+    voiceMocks.realtimeFinish.mockImplementation(() => new Promise((resolve) => { resolveRealtime = resolve; }));
+    apiFetch.mockImplementation((path: string) => {
+      if (path === '/api/asr/transcribe') {
+        return new Promise<Response>((resolve) => { resolveHttp = resolve; });
+      }
+      if (path === '/api/cloud/token') {
+        return Promise.resolve(Response.json({ error: 'cloud_unavailable' }, { status: 503 }));
+      }
+      if (path === '/api/asr/telemetry') {
+        return Promise.resolve(Response.json({ ok: true }));
+      }
+      return Promise.resolve(Response.json({ available: true, max_file_bytes: 25 * 1024 * 1024, consent: 'granted' }));
+    });
+    const stream = { getTracks: () => [{ stop: vi.fn() }] } as unknown as MediaStream;
+    voiceMocks.getUserMedia.mockResolvedValue(stream);
+    voiceMocks.pipelineStart.mockResolvedValue(true);
+    try {
+      renderComposer('weak-tap-dictate', { initialDraft: 'original draft' });
+      const textbox = await screen.findByRole('textbox') as HTMLTextAreaElement;
+      await screen.findByRole('button', { name: en.chat.compose.voice });
+      fireEvent.keyDown(textbox, { code: 'KeyZ', altKey: true });
+      await waitFor(() => expect(voiceMocks.pipelineStart).toHaveBeenCalled());
+      await screen.findByRole('button', { name: en.chat.compose.stopRecording });
+
+      // Now freeze timers and speak PCM frames for 3 s without any realtime preview echo.
+      vi.useFakeTimers();
+      await act(async () => {
+        voiceMocks.onPcm?.(pcm(0.05, 500));
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(screen.getByText('Weak connection: your words will be recognized when you finish')).toBeTruthy();
+      // Draft text itself must never be overwritten with the status banner.
+      expect(textbox.value).toBe('original draft');
+
+      // Stop recording: HTTP dictation fires immediately at 0 ms without waiting 4 s.
+      await act(async () => {
+        voiceMocks.onSegment?.(new Blob(['ten-second-wav'], { type: 'audio/wav' }), { durationMs: 10_000, final: true });
+        voiceMocks.onStopped?.('finish', { pendingSegmentCount: 1 });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(resolveHttp).toBeDefined();
+      expect(voiceMocks.realtimeFinish).toHaveBeenCalled();
+
+      // Both HTTP and realtime resolve: only one copy lands in the composer!
+      await act(async () => {
+        resolveHttp(Response.json({ text: '完整的一句话', cleanup: 'success' }));
+        resolveRealtime({ text: '完整的一句话', cleanup: 'success' });
+        await Promise.resolve();
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(textbox.value).toBe('original draft完整的一句话');
+      expect(screen.queryByText('Weak connection: your words will be recognized when you finish')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
