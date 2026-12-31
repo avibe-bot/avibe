@@ -16758,7 +16758,7 @@ async def sessions_messages_create(session_id: str):
                                             authorization_context=getattr(g, "authorization_context", None))
 
     def _current_delivery_response() -> tuple[dict, dict | None]:
-        from storage import message_deliveries, unanswered
+        from storage import message_deliveries
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
         with engine.connect() as conn:
@@ -16809,11 +16809,6 @@ async def sessions_messages_create(session_id: str):
             # An upsert of an existing notice is not new user communication.
             try:
                 broker.publish("message.updated", retry_notice)
-                with engine.connect() as conn:  # The topic he had asked in: it is being tried again.
-                    source = (message_deliveries.failure_retry_binding(current) or {}).get("source_turn_id")
-                    asked = [messages_service.get_message(conn, mid) for mid in unanswered.about(conn, source)]
-                for row in filter(None, asked):
-                    broker.publish("message.updated", row)
             except Exception:
                 logger.warning("Could not publish retry notice", exc_info=True)
         return payload, accepted
@@ -17772,13 +17767,6 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         if data.pop('quote', None) is not None:
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
-            changed = True
-        if data.pop('unanswered', None) is not None:
-            # It leads to another chat; not everybody who reads this one may open that.
-            from storage import unanswered
-
-            with _projects_engine().connect() as conn:
-                unanswered.attach(conn, [data], context)
             changed = True
         if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.
