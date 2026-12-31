@@ -155,7 +155,16 @@ async def test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back(chats):
     # The one before it goes out: that is no word about the later one.
     await seen.inputs_went_out(engine, ids[:2], _now())
     assert (_eyes(engine, ANA), _eyes(engine, topic)) == (("main one", "read"), ("topic two", "waits"))
+    # LSYNC-011: the read sign is a projection. It must reach a device
+    # that did not hear message.updated, even without another message.
+    def stamp():
+        with engine.connect() as conn:
+            mid = seen_messages.points_at(conn, topic)
+            return conn.exec_driver_sql('SELECT seq FROM sync_changes WHERE entity_id=?', (mid,)).scalar_one()
+
+    before = stamp()
     await seen.inputs_went_out(engine, ids[2:], _now())
+    assert stamp() > before
     assert (_eyes(engine, ANA), _eyes(engine, topic)) == (("main one", "read"), ("topic two", "read"))
     with engine.connect() as conn:  # What came before a message that was read is behind it.
         assert "earlier" not in seen_messages._held(conn, topic)
