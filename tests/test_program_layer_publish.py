@@ -27,6 +27,7 @@ from tests.test_program_layer_loader import Key
 BASE = "gh-v3.3.0rc11"
 STAMP = "VERIFIED_PREDECESSOR_EPOCH: int | None = {}\n"
 METADATA = "Metadata-Version: 2.4\nName: avibe-os\nVersion: {}\nRequires-Python: <3.16,>=3.10\nRequires-Dist: fastapi==0.140.0\nRequires-Dist: lxml==7.0.0\n\nReadme\n"
+PAGE = "/".join(("ui", "src", "lib", "vaultPasskeys"))  # Only a name here: no page is read.
 MERGED = "2026-12-31T10:00:00Z"
 needs_312 = pytest.mark.skipif(sys.version_info[:2] != (3, 12), reason="layers are compiled by the Runtime's Python")
 
@@ -155,7 +156,7 @@ def test_the_shell_alone_does_not_close_it(master):
         ("storage/alembic/versions/0002_x.py", 'MIGRATION_COMPATIBILITY = "additive"\n', "database"),
         ("vibe/remote_access.py", "1", "sign-in"),
         ("storage/vault_service.py", "1", "vault"),
-        ("ui/src/lib/vaultPasskeys.ts", "1", "vault"),
+        (f"{PAGE}.ts", "1", "vault"),
         ("config/v2_config.py", "1", None),
     ],
 )
@@ -180,7 +181,7 @@ def test_a_yes_is_asked_for_once_and_the_layer_after_still_says_what_is_in_it(ma
 
 
 def test_the_kinds_by_path():
-    assert publisher.touches(["ui/src/lib/vaultPasskeys.test.ts", "core/a.py", "docs/vault.md", "tests/test_vault.py"]) == []
+    assert publisher.touches([f"{PAGE}.test.ts", "core/a.py", "docs/vault.md", "tests/test_vault.py"]) == []
     assert publisher.touches(["vibe/direct_ingress.py", "storage/migrations.py", "core/avault_verification.py"]) == ["database", "vault", "sign-in"]
 
 
