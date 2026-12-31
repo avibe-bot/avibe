@@ -897,7 +897,7 @@ pub fn attach(
         .with_browser(Arc::new(DefaultBrowser))
         .with_device({
             let app = app.clone();
-            Arc::new(move |instance_id| crate::device_description::device_cookie(&app, instance_id))
+            Arc::new(move |instance_id, origin| crate::device_description::device_cookie(&app, instance_id, origin))
         }),
     );
     app.manage(Client {

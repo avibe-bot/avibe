@@ -74,7 +74,7 @@
       "request": "This step could not be completed. Check your connection and try again.",
       "code": "Invalid or expired code. Try again or resend.",
       "upgrade": "This instance needs to upgrade Avibe before you can open it. Upgrade it on that computer, then retry.",
-      "newDevice": "This Avibe does not know this computer yet. Confirm it on a device you use, or on the computer that runs it, then retry.",
+      "newDevice": "This Avibe does not know this computer yet. You or its owner can confirm it, on a device already in use or on the computer that runs it. Then retry.",
       "credentials": "The email or password is incorrect. Try again or use an email code.",
       "rateLimit": "Too many attempts. Wait a moment, then try again.",
       "enrollReset": "Authenticator setup expired. Start again to add it."
