@@ -13,6 +13,7 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import web
 import pytest
+from sqlalchemy import select
 
 from config import paths
 from config.v2_config import V2Config
@@ -20,6 +21,7 @@ from core.bots import BotService
 from core.control_requests import new_request
 from core.handlers import device_prompt_cache as cache
 from core.handlers.device_voice import VoiceUpstreamFailure, cloud_audio, handle_device_voice
+from storage.models import message_deliveries
 from tests.test_device_host_compatibility import _capture, _drain, _durable_rows, _host_observer, _pair, _pending_window, _wake
 from tests.test_device_idle_link_e2e import (
     MULTI, NOTICE, await_commit, begin_work, clocked, expect_badge, expect_notification, idle_hello,
@@ -52,6 +54,8 @@ async def cloud(device_runtime, monkeypatch):
         assert request.headers["X-Vibe-Instance-Id"] == fake.instance_id
         assert request.headers["X-Vibe-Device-Secret"] == fake.device_secret
         assert "Authorization" not in request.headers
+        assert "X-Avibe-Speech-Use" not in request.headers
+        assert request.headers.get("Accept") != "audio/mpeg"
         body = await request.json()
         sent = request.headers.getall(HEADER, [])
         fake.requests.append((body, sent))
@@ -252,6 +256,77 @@ async def test_unsolicited_204_and_422_retry_never_promote_a_fallback():
         assert await cache.load("a" * 64) == (FIRST, audio())
     assert requests == [({"text": "Fixed.", "voice": "voice"}, None),
                         ({"text": "Fixed.", "voice": "voice"}, FIRST), ({"text": "Fixed."}, None)]
+
+
+@pytest.mark.parametrize("use,mp3,kind,body", [
+    ("read-aloud", False, "audio/wav", audio(silent=True)),
+    (None, True, "audio/mpeg", b"ID3" + bytes(400)),
+    ("read-aloud", True, "audio/mpeg", b"ID3" + bytes(400)),
+    ("read-aloud", True, "audio/wav", audio(silent=True)),  # WAV fallback is still read-aloud.
+])
+async def test_other_speech_uses_never_promote_or_send_a_prompt_validator(use, mp3, kind, body):
+    key = "a" * 64
+    calls = []
+
+    async def reply(request):
+        payload = await request.json()
+        calls.append((payload, request.headers.get(HEADER), request.headers.get("X-Avibe-Speech-Use"),
+                      request.headers.get("Accept")))
+        if "voice" in payload:
+            return web.Response(status=422)
+        return web.Response(body=body, content_type=kind, headers={HEADER: SECOND})
+
+    async with provider(reply) as runtime:
+        await cache.save(key, FIRST, audio())
+        options = dict(use=use, mp3=mp3, prompt_key=key, runtime=runtime)
+        spoken = await cloud_audio(V2Config.default(), "speech", "Fixed.", voice="voice", **options)
+        assert base64.b64decode(spoken["audio"]) == body
+        assert spoken.get("type", "audio/wav") == kind
+        assert await cache.load(key) == (FIRST, audio())
+        # A valid validator on the first 200 is ignored too, without a retry.
+        assert base64.b64decode((await cloud_audio(V2Config.default(), "speech", "Fixed.", **options))["audio"]) == body
+        assert await cache.load(key) == (FIRST, audio())
+        assert [sent for _, sent, _, _ in calls] == [None, None, None]
+        assert [purpose for _, _, purpose, _ in calls] == [use] * 3
+        assert [accept for _, _, _, accept in calls] == ["audio/mpeg" if mp3 else "*/*"] * 3
+        assert [payload for payload, *_ in calls] == [{"text": "Fixed.", "voice": "voice"},
+                                                       {"text": "Fixed."}, {"text": "Fixed."}]
+
+
+@pytest.mark.parametrize("status,error,reason", [
+    (503, {"error": "tts_not_configured", "code": "model_service_not_configured"}, "voice_not_configured"),
+    (429, {"error": "model_quota_exhausted", "code": "model_quota_exhausted"}, "voice_quota_exhausted"),
+])
+async def test_fixed_prompt_retry_reports_the_final_typed_error(status, error, reason):
+    key = "a" * 64
+    calls = []
+
+    async def reply(request):
+        payload = await request.json()
+        calls.append((payload, request.headers.get(HEADER)))
+        if "voice" in payload:
+            return web.Response(status=422)
+        return web.json_response(error, status=status, headers={HEADER: FIRST})
+
+    async with provider(reply) as runtime:
+        await cache.save(key, FIRST, audio())
+        with pytest.raises(VoiceUpstreamFailure, match=reason) as failure:
+            await synth(runtime)
+        assert failure.value.detail == status
+        assert await cache.load(key) == (FIRST, audio())
+    assert calls == [({"text": "Fixed.", "voice": "voice"}, FIRST), ({"text": "Fixed."}, None)]
+
+
+@pytest.mark.parametrize("text", ["never mind", "不用了", "没事了", "没啥了", "没什么了"])
+async def test_quiet_handoff_still_admits_original_text_without_a_prompt(receipt_owner, text):
+    h = receipt_owner
+    request_id, answer = await h.answer(text)
+    assert answer == {"request_id": request_id, "outcome": "silent"}
+    assert not h.events and h.conversation.envelope is None
+    state, _ = h.read(request_id)
+    assert state["state"] == "reserved"
+    with h.engine.connect() as conn:
+        assert conn.execute(select(message_deliveries.c.dispatch_text)).scalars().all() == [text]
 
 
 async def test_damaged_records_never_send_a_validator_and_repair_on_success():

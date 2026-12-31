@@ -14,8 +14,8 @@ use ordinary synthesis. The owner sends a fresh `prompt_ref` with the sentence
 or notice. A completion notice resolves the current localized name under the
 binding, even if the language changed since handoff. The listener echoes it
 with `speech(text)` over private IPC. Absent references retain the old path.
-A reference is valid only for the current
-prepared single-part envelope, verified peer, binding and exact text. A new
+A reference is valid only for the current prepared single-part envelope,
+verified peer, binding and exact text. A new
 notice replacing a result has its own reference even when the request ID is
 reused. Recheck the local rendering and voice before using prepared audio.
 A rename withdraws a prepared named prompt but does not invalidate an unnamed
@@ -28,8 +28,8 @@ The host stores a bounded set of private files under
 `state/device-prompt-cache/v1`. A key covers the pairing, instance, backend,
 prompt, language, rendered name (only when spoken), exact text and requested
 voice. The server's opaque validator binds the effective voice and
-configuration. No credentials or user input go to disk. Verify the key, record integrity and WAV before sending a
-validator. Treat broken records or unavailable storage as misses. Binding and
+configuration. No credentials or user input go to disk. Verify the key,
+record integrity and WAV before sending a validator. Treat broken records or unavailable storage as misses. Binding and
 pairing changes make prior entries ineligible; old files age out under the same
 limits. The directory is owner-only (0700), with 0600 records. Serialize updates
 under the directory lock and atomically replace a single file containing the
@@ -39,15 +39,21 @@ only ignored foreign entry is Finder's regular, single-link, user-owned
 `.DS_Store`; it is never read, counted or removed. Disk work runs off the event
 loop with a short wait limit.
 
-Backend #664 (`877f8af49fdb54dfea0d1c30df39d2e51bbe3a12`): send the usual
+Backend #664 (merged as `97d9087d87f06d8a0eae145f8d5cecef8b039608`): send the usual
 paired POST to `/v1/audio/speech`, optionally with `X-Avibe-Speech-Config`.
 Only a bodyless 204 with exactly one matching `v1:` plus 64 lowercase hex
 characters authorizes reuse of that request's local WAV. The backend checks
 current authority, configuration and quota at request time. A 200 WAV with a
 single valid validator replaces the record. A 200 without one plays normally
-without caching. A 422 voice retry omits both voice and validator and never
-fills the cache. Failures never authorize cached audio. Keep the original
-request budget and error handling. Configuration freshness is measured at the
+without caching. Only a managed fixed prompt on the default WAV path can use
+this cache. Read-aloud keeps `X-Avibe-Speech-Use: read-aloud` and, when
+requested, `Accept: audio/mpeg`. A dynamic reply or any request with a speech
+use or MP3 preference neither sends a validator nor stores WAV, even when a
+service falls back to WAV. A 422 voice retry omits both voice and validator,
+keeps the original use and format headers, and never fills the cache. Failures
+never authorize cached audio. Keep the original request budget and error
+handling, including typed quota and configuration failures and short-clip
+recovery. Configuration freshness is measured at the
 cloud check, not guaranteed across subsequent remote configuration changes.
 
 ## Verification
