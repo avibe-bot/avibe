@@ -1,0 +1,53 @@
+name: What a program's own shell on Windows pipes to vibe send
+
+on:
+  push:
+    branches: [check/windows-speaks]
+
+permissions:
+  contents: read
+
+jobs:
+  speaks:
+    name: ${{ matrix.program }} ${{ matrix.shells }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [codex, opencode, claude]
+        shells: [all, only-5.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check -q setuptools
+          python -m pip install --disable-pip-version-check -q --no-build-isolation ./win/keeper
+          $p = @{ codex = '@openai/codex@0.180.0'; opencode = 'opencode-ai@1.19.6'; claude = '@anthropic-ai/claude-code@2.1.285' }['${{ matrix.program }}']
+          npm install --global $p
+          # Most people's Windows has no PowerShell 7, and many no Git: then a program falls back to Windows PowerShell 5.1.
+          if ('${{ matrix.shells }}' -eq 'only-5.1') {
+            $keep = $env:Path -split ';' | Where-Object { $_ -and $_ -notmatch 'PowerShell\\7|\\Git\\|\\Git$' }
+            if ('${{ matrix.program }}' -eq 'claude') { $keep = $env:Path -split ';' | Where-Object { $_ -and $_ -notmatch 'PowerShell\\7' } }
+            "PATH_NOW=$($keep -join ';')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          } else { "PATH_NOW=$env:Path" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
+      - if: matrix.shells == 'only-5.1'
+        shell: powershell
+        run: |
+          # Codex finds PowerShell 7 by its folder, not by the PATH.
+          foreach ($d in "$env:ProgramFiles\PowerShell\7", "${env:ProgramFiles(x86)}\PowerShell\7") { if (Test-Path $d) { Rename-Item $d '7-away' } }
+      - shell: cmd
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+        run: |
+          set "PATH=%PATH_NOW%"
+          where vibe
+          where pwsh
+          where bash
+          python win\drive.py ${{ matrix.program }} out
