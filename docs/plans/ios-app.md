@@ -367,6 +367,15 @@ existing `{code, message, retry_after_seconds?}` rejection shape. No new
 runtime bridge method, capability, event or server endpoint is introduced in
 A; variant B adds only the native-owned presentation contract below.
 
+### The page for a new device's passkey (`newDevicePasskey: 1`)
+
+`capabilities.newDevicePasskey = 1` says two things of this build: it carries
+`webcredentials:confirm.avibe.bot`, and it keeps `https://confirm.avibe.bot` in
+the instance's view when the page goes there, until that page goes back to the
+instance. The page that lets in a new device (`new-device-sign-in.md`) offers a
+passkey only where it reads `>= 1`. There is no bridge on that origin and no
+method belongs to it.
+
 ### Variant B: named instance entry (`instancePresentation: 1`)
 
 The runtime bridge advertises `capabilities.instancePresentation = 1`.

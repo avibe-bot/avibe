@@ -4127,6 +4127,48 @@ final class DirectPathAppTests: XCTestCase {
         }
     }
 
+    /// The page whose passkey lets in a new device: he presses for it on a
+    /// page that has loaded. The open stays settled, however long he takes,
+    /// with no banner about a sign-in, and so it does on the way back. Where
+    /// the open was still running (its page is covered then, so nobody can
+    /// press), it settles on that page like on any other.
+    @MainActor
+    func testTheDeviceConfirmationKeepsTheOpenSettledThereAndBack() async throws {
+        let there: [(RuntimeNavigationStage, NavigationDestination)] = [
+            (.started, .deviceConfirmation), (.committed, .deviceConfirmation), (.finished, .deviceConfirmation),
+        ]
+        let back: [(RuntimeNavigationStage, NavigationDestination)] = [
+            (.started, .instance), (.committed, .instance), (.finished, .instance),
+        ]
+        for (name, before) in [("from a loaded page", back), ("while the open runs", [(.started, .instance), (.committed, .instance)])] {
+            let timing = RuntimeOpenManualTiming()
+            let reporting = RecordingAwaitingUserReporting()
+            let app = try await makeApp(directTransport: nil, runtimeOpenTiming: timing)
+            app.awaitingUserReporting = reporting
+            let runtime = try await select("instance-1", in: app)
+            let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+            func go(_ events: [(RuntimeNavigationStage, NavigationDestination)]) {
+                for (stage, destination) in events {
+                    app.handleRuntimeNavigation(
+                        RuntimeNavigationEvent(stage: stage, destination: destination),
+                        attemptID: attemptID,
+                        runtime: runtime
+                    )
+                }
+            }
+            go(before + there)
+            timing.advance(by: .seconds(600))
+            XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded, name)
+            XCTAssertNil(app.runtimeOpenAttempt?.deadline, name)
+            XCTAssertNil(app.runtimeOpenNotice, name)
+            go(back)
+            timing.advance(by: .seconds(600))
+            XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded, name)
+            XCTAssertEqual(app.route, .browser(runtime), name)
+            XCTAssertEqual(reporting.lines, [], name)
+        }
+    }
+
     /// What #4916 is for stays: a navigation through avibe.bot's sign-in
     /// that lands on the instance's own page is that page, loaded, with no
     /// switch; so is the sign-in round trip of a loaded page that comes

@@ -1180,6 +1180,18 @@ but cannot exercise a system passkey. That check needs a signed build on a
 device (or a simulator with the domain in developer mode) and an account with a
 passkey, and remains manual.
 
+### The passkey that lets in a new device
+
+`webcredentials:confirm.avibe.bot` is the relying party of a passkey of its own
+(`docs/plans/new-device-sign-in.md`). An instance's page for a device that still
+waits sends the view to `https://confirm.avibe.bot`, which goes back to the
+instance by itself. `NavigationPolicy` keeps that one origin in the main view as
+`.deviceConfirmation`: neither a sign-in of avibe.bot nor a page of the instance,
+without the bridge, and a way through it counts toward no live document. The page
+offers this way only where the shell says `capabilities.newDevicePasskey >= 1`.
+The domain's `apple-app-site-association` has to be online before a build with
+this entry is installed: Apple's cache can hold its absence for a day.
+
 ### Protected Vault passkeys
 
 The entitlement also lists `webcredentials:sandbox.avibe.bot`, the relying

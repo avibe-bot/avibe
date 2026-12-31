@@ -45,6 +45,27 @@ final class NavigationPolicyTests: XCTestCase {
         XCTAssertEqual(policy.destination(for: URL(string: "https://evil.avibe.bot/login")!), .external)
     }
 
+    /// The page whose passkey lets in a new device stays in the view, by its
+    /// exact origin only. It is none of avibe.bot's sign-ins and no page of
+    /// the instance, and no Back leads into it.
+    func testTheDeviceConfirmationStaysInTheViewAndIsNoSignIn() throws {
+        let policy = NavigationPolicy(instanceOrigins: [instance])
+        let page = try XCTUnwrap(URL(string: "https://confirm.avibe.bot/#do=prove"))
+
+        XCTAssertEqual(policy.destination(for: page), .deviceConfirmation)
+        XCTAssertEqual(policy.disposition(for: page, context: .primaryMainFrame), .allow)
+        XCTAssertEqual(policy.disposition(for: page, context: .popupMainFrame), .allow)
+        XCTAssertEqual(policy.newWindowDisposition(for: page), .childWebView)
+        XCTAssertFalse(policy.allowsBackForwardNavigation(to: page, context: .primaryMainFrame))
+        XCTAssertEqual(policy.downloadDisposition(for: page, sourceOrigin: instance, trustedMainFrame: true), .externalBrowser)
+        XCTAssertFalse(NavigationPolicy.productionAuthenticationOrigins.contains { $0.host == "confirm.avibe.bot" })
+        XCTAssertFalse(NativeBridgePolicy(instanceOrigin: instance).allows(isMainFrame: true, origin: WebOrigin(url: page)))
+        for other in ["http://confirm.avibe.bot/", "https://confirm.avibe.bot:444/", "https://a.confirm.avibe.bot/", "https://confirm.avibe.bot.example.com/"] {
+            XCTAssertEqual(policy.destination(for: try XCTUnwrap(URL(string: other))), .external, other)
+        }
+        XCTAssertEqual(NativeShellMetadata.capabilities["newDevicePasskey"], 1)
+    }
+
     func testPrimaryExternalNavigationUsesSafariWhileChildNavigationStaysInWebView() {
         let policy = NavigationPolicy(instanceOrigins: [instance])
         let sandbox = URL(string: "https://sandbox.avibe.bot/v/pinned/index.html")!
@@ -5984,6 +6005,8 @@ extension NavigationPolicyTests {
             ("avibe.bot's auth domains", [login, try url("https://auth.avibe.bot/auth/v1/callback"), callback, home], 3, true),
             ("through a sign-in provider", [login, authorize, try url("https://accounts.google.com/o/oauth2/auth"), callback, home], 4, false),
             ("through another site", [login, try url("https://example.com/r"), home], 2, false),
+            ("from the device confirmation", [try url("https://confirm.avibe.bot/"), try url("https://alice-app.avibe.bot/new-device/passkey")], 0, false),
+            ("through the device confirmation", [login, try url("https://confirm.avibe.bot/"), home], 2, false),
             ("through another instance on avibe.bot", [login, try url("https://evil.avibe.bot/"), home], 2, false),
             ("through the instance over http", [try url("http://alice-app.avibe.bot/"), home], 1, false),
             ("through a browser page", [try url("about:blank"), home], 1, false),
