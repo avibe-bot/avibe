@@ -86,7 +86,7 @@ class SameAvibeSource(_Source):
         with config_file_lock(fresh=True):
             config, pending = local._config(), local._pending()
             cloud = config.remote_access.vibe_cloud
-            if not cloud.instance_id or (resolve_remote_access(config)[1].state == "needs_reentry") is not cls.damaged:
+            if not cloud.instance_id or resolve_remote_access(config)[1].state != ("needs_reentry" if cls.damaged else "ok"):
                 raise ClaimError("local_binding_changed")
             if pending is not None and not unanswered(pending) and not remote_access._issuer_replay_refused(pending):
                 raise ClaimError("pairing_recovery_required")
@@ -133,11 +133,15 @@ def unanswered(record) -> bool:
     return bool(record and record["phase"] == "prepared" and not record.get("redeem_request") and not record.get("desktop_enrollment"))
 
 
-def login_may_replace() -> bool:
-    """This computer is unbound but for such a record: the one unfinished state in which a new link loses nothing."""
+def login_may_replace(*, bound: bool = False) -> bool:
+    """This computer has nothing unfinished but such a record: the one state in which a new link loses nothing.
+
+    ``bound``: it has an Avibe beside it, so that only the owner at a terminal goes on, for that same Avibe.
+    """
     with config_file_lock():
         cloud, pending = local._config().remote_access.vibe_cloud, local._pending()
-        return unanswered(pending) and not any((cloud.instance_id, cloud.client_id, cloud.has_any_credential()))
+        here = any((cloud.instance_id, cloud.client_id, cloud.has_any_credential()))
+        return unanswered(pending) and (bool(cloud.instance_id) if bound else not here)
 
 
 def _recover_before_start(on_bound, home):

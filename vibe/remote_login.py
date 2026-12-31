@@ -110,11 +110,15 @@ TEXT = {
 
 
 def state() -> str:
-    """As ``read_state`` says it, but for the one unfinished attempt that a new link may replace: "unanswered"."""
+    """As ``read_state`` says it, but for the one unfinished attempt that a new link may replace: "unanswered", or
+    "held_unanswered" on a computer that has an Avibe."""
     from vibe import personal_claims
 
     now = remote_rebind.read_state()[0]
-    return "unanswered" if now == "pairing_recovery_required" and personal_claims.login_may_replace() else now
+    if now != "pairing_recovery_required":
+        return now
+    return ("unanswered" if personal_claims.login_may_replace() else
+            "held_unanswered" if personal_claims.login_may_replace(bound=True) else now)
 
 
 def standing() -> int | None:
@@ -130,7 +134,8 @@ def standing() -> int | None:
     # An unfinished attempt, a refused or a damaged binding: what is done about it can delete, so it is not done here.
     remote_rebind._print_state(now, tunnel, remote_rebind._context(), reason)
     print()
-    print(TEXT[{"needs_reentry": "again_by_hand", "binding_rejected": "refused_by_hand"}.get(now, "elsewhere")])
+    print(TEXT[{"needs_reentry": "again_by_hand", "held_unanswered": "again_by_hand", "binding_rejected": "refused_by_hand"}.get(
+        state(), "elsewhere")])
     return 1
 
 
@@ -159,7 +164,8 @@ def run(*, again: bool = False) -> int:
         print(remote_login_agent.TEXT["inside"] if inside else TEXT["not_interactive"], file=sys.stderr)
         return 1
     refused, damaged = (state() == each for each in ("binding_rejected", "needs_reentry"))
-    if not refused and not damaged and not held and (code := standing()) is not None:
+    unfinished = state() == "held_unanswered"
+    if not any((held, unfinished, refused, damaged)) and (code := standing()) is not None:
         return code
     if (ended := remote_login_agent.end_waiting()) is False:
         print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
@@ -169,9 +175,13 @@ def run(*, again: bool = False) -> int:
         print()
     if refused and not _cleared():
         return 1
+    if (now := state()) in ("unanswered", "held_unanswered"):
+        print(TEXT[now])
     own = _own()
-    if state() == "unanswered":
-        print(TEXT["held_unanswered" if own else "unanswered"])
+    if (held or unfinished) and (own is None or own.damaged):  # Another process changed it while he was asked.
+        print()
+        remote_rebind._say("binding_changed")
+        return 1
     if damaged:
         print(TEXT["again"])
     return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish, own=own)

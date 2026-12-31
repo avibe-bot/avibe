@@ -110,8 +110,8 @@ TEXT = {
         "already. To see where it stands, and to go on:\n" + LOGIN
     ),
     "held_reply_lost": (
-        "The reply from avibe.bot was lost after you accepted, and it cannot be asked for again.\n"
-        "The old binding of this computer may have ended with it. Run this and approve once more:\n" + LOGIN
+        "The reply from avibe.bot did not arrive whole after you accepted, and it cannot be asked\n"
+        "for again. The old binding of this computer may have ended with it. Run this and approve once more:\n" + LOGIN
     ),
     "again_health": (
         "On your iPhone, connect Health once more. The Health data already on this computer stays."
@@ -1216,10 +1216,10 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     except KeyboardInterrupt:
         print()
         state = read_state()[0]
-        if state == "pairing_recovery_required":
-            _say("recovery_required")
-        elif held:
+        if held:
             _say("held_stopped_after_accept" if accepted else "held_unchanged")
+        elif state == "pairing_recovery_required":
+            _say("recovery_required")
         elif state in ("bound", "binding_rejected"):
             _say("continue_finished", url=_context().url)
             if finish is None:

@@ -7193,7 +7193,7 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
         elif same_avibe:
             cloud = config.remote_access.vibe_cloud
             if (not plain or instance_id != cloud.instance_id
-                    or (resolve_remote_access(cloud)[1].state == "needs_reentry") is not damaged):
+                    or resolve_remote_access(cloud)[1].state != ("needs_reentry" if damaged else "ok")):
                 return {"ok": False, "error": "local_binding_changed"}
         elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.has_any_credential() or config.remote_access.vibe_cloud.instance_id:
             return {"ok": False, "error": "local_binding_changed"}

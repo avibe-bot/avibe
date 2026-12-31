@@ -14955,7 +14955,7 @@ def cmd_remote_setup(args):
     """Bare `vibe remote`: finishes a saved pairing, otherwise the sign-in."""
     from vibe import remote_access, remote_login
 
-    if remote_access.pending_pairing_record_exists() and remote_login.state() != "unanswered":
+    if remote_access.pending_pairing_record_exists() and remote_login.state() not in ("unanswered", "held_unanswered"):
         return _run_remote_pair(args)
     return cmd_remote_login(args)
 

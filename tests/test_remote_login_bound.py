@@ -18,7 +18,6 @@ from vibe import cli, desktop_local_instance as local, personal_claims, remote_a
 @pytest.fixture
 def bound(damaged, monkeypatch):
     damaged.back()
-    monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound" if _state() == "ok" and _cloud().instance_id else "unpaired", True, None))
     assert _state() == "ok" and remote_login.state() == "bound"
     return damaged
 
@@ -86,7 +85,8 @@ def test_it_stays_bound_as_it_was(bound, terminal, capsys, what):
     _unchanged(bound)
 
 
-def test_a_lost_answer_is_not_called_unbound_and_the_next_link_takes_its_place(bound, terminal, capsys):
+@pytest.mark.parametrize("command", ["login", None])
+def test_a_lost_answer_is_not_called_unbound_and_the_next_link_takes_its_place(bound, terminal, capsys, command):
     good = bound.answer.body
     _grants(bound.peer)
     bound.answer.body = remote_access.requests.ConnectionError("lost")
@@ -94,8 +94,29 @@ def test_a_lost_answer_is_not_called_unbound_and_the_next_link_takes_its_place(b
     assert _login() == 1
     said = capsys.readouterr().out
     assert remote_rebind.TEXT["held_reply_lost"] in said and "is not bound" not in said and _cloud().instance_id == "inst_A"
+    assert remote_rebind.read_state()[0] == "pairing_recovery_required" and remote_login.state() == "held_unanswered"
+
+    # An Agent does not go on with it: he hears who can.
+    before = len(bound.peer.calls)
+    assert cli.cmd_remote_login(SimpleNamespace(remote_command="login", account="actual@fixture.test")) == 1
+    assert "by hand in a terminal on this computer" in capsys.readouterr().out and len(bound.peer.calls) == before
 
     _grants(bound.peer)
     bound.answer.body = good
-    terminal.answers = ["y", "y"]
-    assert _login() == 0 and _cloud().instance_id == "inst_A" and not remote_access._pending_pairing_path().exists()
+    terminal.answers = ["y"]  # He wanted it before: only the account and the address are asked.
+    assert _login(command) == 0 and _cloud().instance_id == "inst_A" and not remote_access._pending_pairing_path().exists()
+    assert remote_login.TEXT["held_unanswered"] in capsys.readouterr().out and remote_login.state() == "bound"
+
+
+def test_a_vault_that_is_locked_meanwhile_is_not_taken_for_a_lost_answer(bound, monkeypatch):
+    monkeypatch.setattr(personal_claims, "resolve_remote_access", lambda _config: (None, SimpleNamespace(state="needs_mac_approval", error="x")))
+    with pytest.raises(personal_claims.ClaimError) as refused:
+        personal_claims.SameAvibeSource.load()
+    assert refused.value.code == "local_binding_changed" and not bound.peer.calls
+
+
+def test_a_computer_unbound_while_he_is_asked_gets_no_link(bound, terminal, monkeypatch, capsys):
+    monkeypatch.setattr(remote_login, "_own", lambda: None)
+    monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a link was asked for"))
+    terminal.answers = ["y"]
+    assert _login() == 1 and remote_rebind.TEXT["binding_changed"] in capsys.readouterr().out
