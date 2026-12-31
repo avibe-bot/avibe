@@ -384,7 +384,7 @@ fn fixture_in(root: tempfile::TempDir, replies: Vec<(&'static str, Reply)>) -> F
     });
     let private = Arc::new(Private::default());
     let view = Arc::new(View::default());
-    let client = Arc::new(Coordinator::new(
+    let client = Coordinator::new(
         state,
         record,
         store.clone(),
@@ -392,7 +392,9 @@ fn fixture_in(root: tempfile::TempDir, replies: Vec<(&'static str, Reply)>) -> F
         private.clone(),
         Arc::new(NoPasskeys),
         view.clone(),
-    ));
+    )
+    .with_device(Arc::new(|id| Some(format!("this-app-at-{id}"))));
+    let client = Arc::new(client);
     Fixture {
         client,
         http,
@@ -3933,6 +3935,44 @@ async fn opening_an_instance_again_in_one_run_goes_on_with_its_sign_in() {
         ));
     }
     assert!(f.http.replies.lock().unwrap().is_empty());
+}
+
+/// The app saves nothing of an instance's sign-in, so it names itself to each
+/// instance at every new one. Where new devices are confirmed first, the
+/// instance gives no session until somebody did: that is said, and opening it
+/// again is the same device asking.
+#[tokio::test]
+async fn an_instance_that_has_new_devices_confirmed_knows_the_app_when_it_comes_again() {
+    let f = fixture(vec![]);
+    let session = catalog("account-a", &["one"]);
+    sign_in(&f, session.clone()).await;
+    let from = f.http.calls.lock().unwrap().len();
+    let mut waits = response(302, json!({}), None);
+    waits
+        .headers
+        .insert(LOCATION, "/new-device/wait?next=%2F".parse().unwrap());
+    let mut asked = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+    asked.truncate(3);
+    asked.push(("/auth/callback", Reply::Ready(waits)));
+    f.http.replies.lock().unwrap().extend(asked);
+    let reply = select(&f, "one").await;
+    assert_eq!(reply.error.unwrap().code, "new_device_waits");
+    assert!(reply.state.connection.committed.is_local());
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&session, "one", Reply::Ready(ready("account-a", "one"))));
+    let reply = select(&f, "one").await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let (calls, cookies) = since(&f, from);
+    let named: Vec<_> = calls
+        .iter()
+        .zip(&cookies)
+        .filter(|(path, _)| matches!(path.as_str(), "/auth/login" | "/auth/callback"))
+        .map(|(_, sent)| sent.contains("__Host-vibe_oauth_device=this-app-at-one"))
+        .collect();
+    assert_eq!(named, [true; 4], "{cookies:?}");
 }
 
 /// A kept sign-in the instance no longer takes as this account's there (it
