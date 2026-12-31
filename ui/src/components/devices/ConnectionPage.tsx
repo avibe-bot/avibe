@@ -44,7 +44,7 @@ import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
-import { rebindRefusal, rebindUnavailable, renameRefusal, tunnelFromStatus } from './wire';
+import { connectorConfirmedStopped, rebindRefusal, rebindUnavailable, renameRefusal, tunnelFromStatus } from './wire';
 
 /** Why a switch did not change, as the page says it. Why the relay cannot be turned on is the
  *  state's own line after the next read, so those are not said twice. */
@@ -826,13 +826,12 @@ export function ConnectionPage() {
 
   const rawTunnel = tunnelFromStatus(status, now);
   const bindingRejected = Boolean(rebind && 'rejected' in rebind && rebind.rejected === true);
-  const connectorStopped = Boolean(status && status.pid_state !== 'unknown' && !status.running);
-  const tunnel = useMemo<TunnelStatus>(
-    () => (bindingRejected && connectorStopped
-      ? { state: 'down' }
-      : { state: rawTunnel.state, ms: rawTunnel.ms, active: rawTunnel.active }),
-    [bindingRejected, connectorStopped, rawTunnel.active, rawTunnel.ms, rawTunnel.state],
-  );
+  const connectorStopped = connectorConfirmedStopped(status);
+  const tunnel = useMemo<TunnelStatus>(() => {
+    if (bindingRejected && connectorStopped) return { state: 'down' };
+    if (bindingRejected && !connectorStopped && !status?.running) return { state: 'unknown' };
+    return { state: rawTunnel.state, ms: rawTunnel.ms, active: rawTunnel.active };
+  }, [bindingRejected, connectorStopped, rawTunnel.active, rawTunnel.ms, rawTunnel.state, status?.running]);
   // Whose a device in a rename's list is, where the page can tell without guessing: against the
   // owner's own account when this session carries one or the list read before names it; else,
   // when the list holds more than one account, each row says its own.
