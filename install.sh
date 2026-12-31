@@ -529,7 +529,7 @@ install_node_optional() {
         return 0
     fi
 
-    warn "Continuing without Node.js. Only Show Pages need it."
+    warn "Continuing without Node.js ${NODE_MINIMUM_REQUIREMENT}. Avibe runs, but Show Pages need it. Installing Codex needs Node.js too."
     return 0
 }
 

@@ -4374,15 +4374,18 @@ def test_runtime_prepare_strict_does_not_report_policy_skip_as_ready(monkeypatch
     assert "VIBE_INSTALL_SKIP_SHOW_RUNTIME" in captured.err
 
 
-@pytest.mark.parametrize("rest_works", [True, False])
+@pytest.mark.parametrize(
+    ("rest_works", "part"),
+    [(True, {}), (False, {"ripgrep": {"ok": False}}), (False, {"avault": {"skipped": True, "reason": "offline"}})],
+)
 @pytest.mark.parametrize(
     ("reason", "words", "then"),
     [
-        ("runtime_node_missing", "Show Pages need Node.js, which this computer does not have.", "After installing it"),
-        ("runtime_node_unsupported", "Show Pages need a newer Node.js than this computer has.", "After updating it"),
+        ("runtime_node_missing", "Show Pages need Node.js 20.19+ or 22.12+, which this computer does not have.", "After installing it"),
+        ("runtime_node_unsupported", "Show Pages need Node.js 20.19+ or 22.12+. This computer has an older one.", "After updating it"),
     ],
 )
-def test_runtime_prepare_says_what_node_is_missing_for(monkeypatch, capsys, reason, words, then, rest_works):
+def test_runtime_prepare_says_what_node_is_missing_for(monkeypatch, capsys, reason, words, then, rest_works, part):
     manager = SimpleNamespace(
         prepare=lambda **_kwargs: {
             "ok": False,
@@ -4394,8 +4397,8 @@ def test_runtime_prepare_says_what_node_is_missing_for(monkeypatch, capsys, reas
     )
     monkeypatch.setattr(cli, "_show_runtime_manager_from_args", lambda _args: manager)
     for tool in ("askill", "tmux", "git", "ripgrep", "cloudflared", "avault", "model_hub_engine"):
-        monkeypatch.setattr(cli, f"_ensure_{tool}_during_prepare", lambda **_kwargs: {"ok": True, "mode": "system"})
-    monkeypatch.setattr(cli, "_ensure_ripgrep_during_prepare", lambda **_kwargs: {"ok": rest_works})
+        found = part.get(tool, {"ok": True, "mode": "system"})
+        monkeypatch.setattr(cli, f"_ensure_{tool}_during_prepare", lambda found=found, **_kwargs: found)
 
     def prepare(strict):
         code = cli.cmd_runtime(
@@ -4406,7 +4409,7 @@ def test_runtime_prepare_says_what_node_is_missing_for(monkeypatch, capsys, reas
     code, said = prepare(strict=True)
     assert code == 3
     # The last line, with no word of a failure and none that is not true.
-    rest = " Everything else works." if rest_works else ""
+    rest = " The rest of Avibe is ready." if rest_works else ""
     assert said.err.splitlines()[-1] == f"{words}{rest} {then}, run: vibe runtime prepare"
     assert "failed: " not in said.err
     assert reason not in said.err + said.out

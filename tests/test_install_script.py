@@ -1159,7 +1159,7 @@ def test_install_script_continues_when_node_install_fails(tmp_path):
 
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
     assert "Installing Node.js 20.19+ or 22.12+" in install_result.stdout
-    assert "Continuing without Node.js. Only Show Pages need it." in install_result.stdout
+    assert "Continuing without Node.js 20.19+ or 22.12+. Avibe runs, but Show Pages need it. Installing Codex needs Node.js too." in install_result.stdout
     assert "avibe-os installed successfully" in install_result.stdout
     assert version_result.returncode == 0, version_result.stdout + version_result.stderr
     assert "avibe-os 9.9.9" in version_result.stdout

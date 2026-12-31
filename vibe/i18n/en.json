@@ -1829,9 +1829,9 @@
     "prepare": {
       "prepared": "Show Runtime prepared.",
       "failed": "Show Runtime preparation failed: {reason}",
-      "nodeMissing": "Show Pages need Node.js, which this computer does not have.{rest} After installing it, run: vibe runtime prepare",
-      "nodeTooOld": "Show Pages need a newer Node.js than this computer has.{rest} After updating it, run: vibe runtime prepare",
-      "restWorks": " Everything else works."
+      "nodeMissing": "Show Pages need Node.js 20.19+ or 22.12+, which this computer does not have.{rest} After installing it, run: vibe runtime prepare",
+      "nodeTooOld": "Show Pages need Node.js 20.19+ or 22.12+. This computer has an older one.{rest} After updating it, run: vibe runtime prepare",
+      "restWorks": " The rest of Avibe is ready."
     },
     "doctor": {
       "archiveCacheReclaimable": "Show Runtime archive cache holds {count} reclaimable archive(s) ({size}); the current and rollback archives are kept.",

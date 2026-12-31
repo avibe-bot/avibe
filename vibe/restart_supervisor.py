@@ -39,6 +39,7 @@ from vibe.desktop_runtime import (
 )
 from vibe.launcher_path import cache_running_vibe_path, get_running_vibe_path
 from vibe.upgrade import (
+    RUNTIME_PREPARE_NEEDS_NODE,
     DESKTOP_MANAGED_RUNTIME_ENV,
     RestartState,
     _generation_for_path,
@@ -991,7 +992,9 @@ def _run_restart_job(
                     check=False,
                     timeout=300,
                 )
-                if prepare_result.returncode != 0:
+                if prepare_result.returncode == RUNTIME_PREPARE_NEEDS_NODE:
+                    write("Show Runtime was not prepared: Node.js is missing or too old")
+                elif prepare_result.returncode != 0:
                     write(f"Show Runtime preparation failed with exit code {prepare_result.returncode}")
                 else:
                     write("Show Runtime preparation succeeded")

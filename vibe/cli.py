@@ -16287,9 +16287,10 @@ def cmd_runtime(args) -> int:
                 )
             if node_words:
                 # Last, so that whoever installs reads it, and what to do, at the end.
-                rest_works = all(
+                # Skills and the Vault that were skipped are not there; the others are skipped where they are not needed.
+                rest_works = all(part.get("ok") for part in (askill, avault)) and all(
                     part.get("ok") or part.get("skipped") or part.get("status") == "skipped"
-                    for part in (askill, avault, model_hub_engine, tmux, git, ripgrep, cloudflared)
+                    for part in (model_hub_engine, tmux, git, ripgrep, cloudflared)
                 )
                 print(
                     i18n_t(node_words, rest=i18n_t("runtime.prepare.restWorks") if rest_works else ""),
