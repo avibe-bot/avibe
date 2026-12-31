@@ -17,6 +17,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from storage import device_activity, known_devices
 from storage.known_devices import GONE, SEEN, Origin
+from storage.models import remote_device_passkeys as passkeys
 from storage.models import remote_device_push_links as push_links
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_known_devices as known
@@ -76,6 +77,12 @@ def is_named(row, named: Mapping[str, Any] | None) -> bool:
     return bool(named["owner"]) and (row["email"] or "").casefold() == named["owner"].casefold()
 
 
+def _only_his(conn, owner: str | None) -> None:
+    """A passkey goes with the owner it was made for: named another one, it lets nobody in for him."""
+    if owner:
+        conn.execute(passkeys.delete().where(passkeys.c.subject != owner))
+
+
 def unpin(conn) -> None:
     """The pairing ended, and with it who the owner was. The switch stays on."""
     conn.execute(state_meta.update().where(state_meta.c.key == _KEY).values(value_json="{}"))
@@ -91,6 +98,7 @@ def turn_on(conn, *, binding: str, owner: str | None, actor: str, actor_subject:
     if is_on(conn):
         return len({row["device_id"] for row in live})
     conn.execute(insert(state_meta).values(key=_KEY, value_json=json.dumps({"owner": owner}), updated_at=str(now)))
+    _only_his(conn, owner)
     conn.execute(known.update().where(known.c.binding == binding, known.c.standing == KNOWN).values(standing=SEEN))
     yes = dict(standing=KNOWN, yes_by="guardOn", yes_device=None, yes_at=now, waits_until=None)
     for row in live:
@@ -207,6 +215,7 @@ def answer(conn, *, binding: str, key: str, yes: bool, by: str, device: str | No
                            actor=actor, actor_subject=actor_subject, name=row["display_name"])
     if yes and is_named(row, named) and owner_of(conn) is None:
         conn.execute(state_meta.update().where(state_meta.c.key == _KEY).values(value_json=json.dumps({"owner": row["subject"]}), updated_at=str(now)))
+        _only_his(conn, row["subject"])
     return "yes" if yes else "no"
 
 

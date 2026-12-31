@@ -12188,20 +12188,26 @@ def devices_passkeys(key=None):
     asks = request.path.endswith('/ask')
     if makes and not asks and (credential := _passkey_answer()) is None:
         return jsonify({'error': 'invalid_passkey_answer'}), 400
+    epoch = _device_issuer_scope(viewer) if makes else None
+    if makes and not epoch:  # No key without the word of it, and that is owed under the pairing.
+        return jsonify({'error': 'account_unavailable'}), 503
     ensure_sqlite_state()
     binding, now = viewer[0], int(time.time())
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN' if reads else 'BEGIN IMMEDIATE')
         if not _guard_owner(conn, viewer):
             return jsonify({'error': 'owner_required'}), 403
-        held = passkeys.listed(conn, binding)
+        # A key is made for the account that was pinned with the switch, and is worth nothing for another.
+        owner, held = device_guard.owner_of(conn), passkeys.listed(conn, binding, viewer[1])
+        if makes and owner is None:
+            return jsonify({'error': 'no_passkeys_here'}), 409
         if reads:
+            yours = owner is not None and name is not None and config.remote_access.vibe_cloud.instance_kind != 'organization'
             answer = {'keys': [{'id': each['key'], 'keeper': each['keeper'], 'made_on': each['made_on'], 'made_at': each['made_at'], 'used_at': each['used_at']}
                                for each in held],
-                      'offered': name is not None and config.remote_access.vibe_cloud.instance_kind != 'organization' and (device_guard.is_on(conn) or bool(held)),
-                      'here': not viewer[3], 'full': len(held) >= passkeys.MOST}
+                      'offered': bool(held) or yours, 'makes': yours and not viewer[3], 'here': not viewer[3], 'full': len(held) >= passkeys.MOST}
         elif not makes:
-            gone = passkeys.remove(conn, binding=binding, key=key, actor=_caller_device(conn, viewer)[0], actor_subject=viewer[1], now=now)
+            gone = any(each['key'] == key for each in held) and passkeys.remove(conn, binding=binding, key=key, actor=_caller_device(conn, viewer)[0], actor_subject=viewer[1], now=now)
             answer = {'state': 'gone' if gone else 'none'}
         elif asks:
             if len(held) >= passkeys.MOST:
@@ -12210,8 +12216,8 @@ def devices_passkeys(key=None):
             port = urlsplit(f'//{request.host}').port or 80
             answer = {'go': _passkey_page(passkeys.MAKE, name, ask, user=ask.user, port=port, **({'have': ','.join(each['credential_id'] for each in held)} if held else {}))}
         else:
-            answer = {'state': passkeys.make(conn, binding=binding, credential=credential, made_on=describe(request.headers)['display_name'], now=now,
-                                             epoch=_device_issuer_scope(viewer))}
+            answer = {'state': passkeys.make(conn, binding=binding, subject=owner, credential=credential, epoch=epoch, now=now,
+                                             made_on=describe(request.headers)['display_name'])}
     if answer.get('state') == 'made':
         new_device_notices.notify_committed()
     response = jsonify(answer)

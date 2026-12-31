@@ -25,7 +25,7 @@ beforeEach(async () => {
   await i18n.changeLanguage('zh');
   went.mockReset();
   external.mockReset();
-  home = { on: true, keys: [], offered: true, here: true };
+  home = { on: true, keys: [], offered: true, here: true, makes: true };
   const real = window.location;
   vi.stubGlobal('location', { ...real, hash: '', pathname: real.pathname, search: '', href: real.href, origin: real.origin, assign: went });
   vi.spyOn(devicesApi, 'devices').mockImplementation(async () => ({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null, guard: { on: home.on, canChange: true } }));
@@ -102,8 +102,19 @@ it.each([['refused', async () => false], ['lost', async () => { throw new Error(
   expect(sheet.queryByText('刚刚创建')).toBeNull();
 });
 
+it('makes none at the computer while the switch is off, and does not send him to it', async () => {
+  home = { ...home, on: false, makes: false, keys: [old] };
+  await mount();
+  await waitFor(() => expect(door()).toBeTruthy());
+  fireEvent.click(door()!);
+  const sheet = within(await screen.findByRole('dialog'));
+  expect(sheet.getByRole('button', { name: '删除' })).toBeTruthy();
+  expect(sheet.queryByRole('button', { name: '创建通行密钥' })).toBeNull();
+  expect(sheet.queryByText('只能在运行 Avibe 的电脑上创建。')).toBeNull();
+});
+
 it('takes one away from afar after asking, and makes none there', async () => {
-  home = { ...home, here: false, keys: [made, old] };
+  home = { ...home, here: false, makes: false, keys: [made, old] };
   const remove = vi.spyOn(devicesApi, 'removePasskey').mockImplementation(async (id) => { home.keys = home.keys.filter((each) => each.id !== id); });
   await mount();
   await waitFor(() => expect(door()).toBeTruthy());

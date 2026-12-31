@@ -14,7 +14,7 @@ import re
 import secrets
 from typing import Any, Mapping, NamedTuple
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
 from storage import device_activity, device_guard, known_devices
@@ -49,15 +49,17 @@ def signs(word: str, name: str, raw: bytes) -> bytes:
     return hashlib.sha256(f"avibe-confirm:v1:{word}\n{name}\n".encode() + raw).digest()
 
 
-def listed(conn, binding: str) -> list[dict[str, Any]]:
-    return [dict(row) for row in conn.execute(select(keys).where(keys.c.binding == binding).order_by(keys.c.made_at, keys.c.key)).mappings()]
+def listed(conn, binding: str, subject: str | None = None) -> list[dict[str, Any]]:
+    """``subject``: those of one owner. Without it all, for the computer itself."""
+    mine = [keys.c.binding == binding, *([keys.c.subject == subject] if subject is not None else [])]
+    return [dict(row) for row in conn.execute(select(keys).where(*mine).order_by(keys.c.made_at, keys.c.key)).mappings()]
 
 
 def way(conn, row: Mapping[str, Any]) -> str | None:
     """Whether the waiting page has this way: ``ask``, ``spent`` after too many wrong answers, or None. For the owner's own account only."""
     if row["standing"] != device_guard.WAITING or row["subject"] != device_guard.owner_of(conn):
         return None
-    if not conn.scalar(select(func.count()).select_from(keys).where(keys.c.binding == row["binding"])):
+    if not listed(conn, row["binding"], row["subject"]):
         return None
     return "spent" if (conn.scalar(select(asks.c.wrong).where(asks.c.about == row["key"])) or 0) >= MOST_WRONG else "ask"
 
@@ -91,8 +93,8 @@ def _spend(conn, about: str, *, wrong: bool = False) -> None:
     conn.execute(asks.update().where(asks.c.about == about).values(challenge=None, wrong=asks.c.wrong + wrong))
 
 
-def make(conn, *, binding: str, credential: Any, made_on: str | None, now: int, epoch: str | None = None) -> str:
-    """Keep a new key, and owe its owner the word of it: the one sign of a key that he did not make. Returns ``made``, ``late`` (its question is gone or too old), ``full`` or ``wrong``."""
+def make(conn, *, binding: str, subject: str, credential: Any, made_on: str | None, now: int, epoch: str) -> str:
+    """Keep a new key of this owner's, and owe him the word of it: the one sign of a key that he did not make. Returns ``made``, ``late`` (its question is gone or too old), ``full`` or ``wrong``."""
     asked = _asked(conn, binding, credential)
     if asked is None or asked["about"] != MAKE:
         return "late"
@@ -112,11 +114,10 @@ def make(conn, *, binding: str, credential: Any, made_on: str | None, now: int, 
     keeper = passkey_provider(new, [each for each in ways if isinstance(each, str)] if isinstance(ways, list) else [])
     key, keeper = secrets.token_hex(16), None if keeper == "unknown" else keeper
     conn.execute(keys.insert().values(
-        key=key, binding=binding, credential_id=new.credential_id, public_key=new.public_key, alg=new.alg,
+        key=key, binding=binding, subject=subject, credential_id=new.credential_id, public_key=new.public_key, alg=new.alg,
         sign_count=new.sign_count, user_handle=asked["user_handle"], keeper=keeper, made_on=made_on, made_at=now))
     device_activity.record(conn, kind="passkeyMade", binding=binding, subject=None, device="host", now=now, name=keeper or made_on)
-    if epoch:
-        known_devices.owe(conn, device_key=key, epoch=epoch, kind=OWED, token="", now=now)
+    known_devices.owe(conn, device_key=key, epoch=epoch, kind=OWED, token="", now=now)
     return "made"
 
 
@@ -155,7 +156,7 @@ def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tup
         conn.execute(asks.update().where(asks.c.about == mine["key"]).values(wrong=asks.c.wrong + 1))
         return ("spent" if way(conn, mine) == "spent" else "again"), None
     row = device_guard.by_key(conn, binding, asked["about"])
-    held = _touched(conn, binding, credential, asked["challenge"])
+    held = _touched(conn, row, credential, asked["challenge"]) if row is not None else None
     if asked["browser"] != browser:
         _spend(conn, asked["about"])
         if row is None or row["standing"] != device_guard.WAITING:
@@ -183,9 +184,9 @@ def _became(row, now: int) -> str:
     return {"waiting": "spent", "in": "yes", "refused": "no", "none": "gone"}.get(state, state)
 
 
-def _touched(conn, binding: str, credential: Any, challenge: str) -> dict[str, Any] | None:
-    """The key of his that signed this, or None. ``now``: its counter."""
-    for each in listed(conn, binding):
+def _touched(conn, row, credential: Any, challenge: str) -> dict[str, Any] | None:
+    """The key that signed this, of the account this request is for, or None. ``now``: its counter."""
+    for each in listed(conn, row["binding"], row["subject"]):
         try:
             found = verify_assertion(credential, credential_id=each["credential_id"], public_key=each["public_key"], alg=each["alg"],
                                      stored_sign_count=each["sign_count"], expected_challenge_hash=challenge, expected_origin=PAGE, rp_id=NAME,

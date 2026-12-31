@@ -95,7 +95,8 @@ export function usePasskeys(may: boolean, on: boolean | undefined) {
     if (!may || !(snapshot?.offered || open)) return undefined;
     return {
       keys: (snapshot?.keys ?? []).map((each, index) => ({ id: each.id, at: each.at, name: passkeyName(t, each.keeper, each.madeOn), fresh: fresh && index === 0 })),
-      canCreate: snapshot?.here === true, open, asking, busy, failed,
+      // Elsewhere it is said where one is made; at the computer itself nothing is, while the switch is off.
+      canCreate: snapshot?.here ? snapshot.makes || undefined : false, open, asking, busy, failed,
     };
   }, [asking, busy, failed, fresh, may, open, snapshot, t]);
   return { passkeys, actions };

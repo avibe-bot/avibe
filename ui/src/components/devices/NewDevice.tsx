@@ -474,11 +474,11 @@ export const PASSKEY_LIMIT = 5;
  *  day), taking one away, and making one. Where a key goes with its keeper is said on the page that makes it. Making is
  *  only for the person at the computer that runs Avibe; elsewhere the sheet says so. Taking away asks once, in the
  *  row's own place. */
-export function PasskeysDialog({ open, onOpenChange, keys, canCreate = false, asking = null, busy = false, failed = false, onCreate, onAskRemove, onRemove }: {
+export function PasskeysDialog({ open, onOpenChange, keys, canCreate, asking = null, busy = false, failed = false, onCreate, onAskRemove, onRemove }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   keys: readonly PasskeyEntry[];
-  /** The person at the computer that runs Avibe. */
+  /** The person at the computer that runs Avibe. False elsewhere; absent where none is made just now. */
   canCreate?: boolean;
   /** The key he is asked about before it is taken away. */
   asking?: string | null;
@@ -535,7 +535,7 @@ export function PasskeysDialog({ open, onOpenChange, keys, canCreate = false, as
             </Button>
             {full && <p className="text-[12px] leading-relaxed text-muted">{t('devices.guard.passkey.full', { count: PASSKEY_LIMIT })}</p>}
           </div>
-        ) : (
+        ) : canCreate === false && (
           <p data-passkey-elsewhere="" className="text-[12px] leading-relaxed text-foreground">{t('devices.guard.passkey.onlyAtHost')}</p>
         )}
       </DialogContent>

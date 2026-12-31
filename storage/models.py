@@ -2458,6 +2458,7 @@ remote_device_passkeys = Table(
     "remote_device_passkeys", metadata,
     Column("key", String, primary_key=True),
     Column("binding", String, nullable=False, index=True),
+    Column("subject", String, nullable=False),  # The owner it was made for: it lets in devices of this account only.
     Column("credential_id", String, nullable=False),
     Column("public_key", String, nullable=False),
     Column("alg", Integer, nullable=False),

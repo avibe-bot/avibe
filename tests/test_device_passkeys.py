@@ -13,9 +13,9 @@ from sqlalchemy import select
 
 from storage import device_guard, device_passkeys as passkeys
 from storage.db import get_cached_sqlite_engine
-from storage.models import remote_device_passkey_asks as asks, remote_known_devices as known, remote_new_device_mails as mails
+from storage.models import remote_device_passkey_asks as asks, remote_device_passkeys, remote_known_devices as known, remote_new_device_mails as mails
 from tests.helpers.passkey import Passkey, raw
-from tests.test_device_guard import HERE, his as his, is_in, knock, sign_in, stands
+from tests.test_device_guard import HERE, answer, his as his, is_in, knock, put_guard, sign_in, stands
 from tests.test_instance_device_registry import ORIGIN, install as install, listing
 from tests.test_known_devices import DAY, fresh as fresh, kinds, new_browser, owed, rows, run_notices
 from tests.ui_server_test_helpers import csrf_headers
@@ -45,7 +45,11 @@ def db(install, his, short_name):  # noqa: F811
 
         def make(self, key, **how):
             ask = self(passkeys.ask, about=passkeys.MAKE, name=NAME, browser=None)
-            return self(passkeys.make, credential=key.made(passkeys.signs(passkeys.MAKE, NAME, raw(ask.bytes)), raw(ask.user), **how), made_on="Safari · macOS")
+            return self(self.keep, credential=key.made(passkeys.signs(passkeys.MAKE, NAME, raw(ask.bytes)), raw(ask.user), **how), made_on="Safari · macOS")
+
+        @staticmethod
+        def keep(conn, **how):
+            return passkeys.make(conn, **{"subject": "owner", "epoch": "e", **how})
 
         def waits(self, at=-1):
             """The request that came last, and by which cookie."""
@@ -127,7 +131,7 @@ def test_whatever_is_sent_is_an_answer_and_no_error(install, monkeypatch, db, an
     db.make(Passkey())
     knock(install, monkeypatch)
     assert db.prove(db.waits()[1], answer) == ("again", None) and db.prove("nobody", answer) == ("stray", None)
-    assert db(passkeys.make, credential=answer, made_on=None) == "late"
+    assert db(db.keep, credential=answer, made_on=None) == "late"
 
 
 def test_who_lures_him_gets_nothing_and_is_ended(install, monkeypatch, db):  # noqa: F811
@@ -215,7 +219,7 @@ def test_making_one(db):
     assert not db(passkeys.remove, key=first["key"], actor="host", actor_subject=None) and db.make(keys[1]) == "wrong", "it has it already"
     ask = db(passkeys.ask, about=passkeys.MAKE, name=NAME, browser=None)
     late = keys[5].made(passkeys.signs(passkeys.MAKE, NAME, raw(ask.bytes)), raw(ask.user))
-    assert db(passkeys.make, credential=late, made_on=None, now=int(time.time()) + 130) == "late" == db(passkeys.make, credential=late, made_on=None)
+    assert db(db.keep, credential=late, made_on=None, now=int(time.time()) + 130) == "late" == db(db.keep, credential=late, made_on=None)
 
 
 def test_they_go_with_the_pairing(install, monkeypatch, db):  # noqa: F811
@@ -248,7 +252,7 @@ def test_what_a_real_browser_brings_back_from_the_page_is_good(install, monkeypa
     with monkeypatch.context() as patch:
         patch.setattr(passkeys, "secrets", SimpleNamespace(token_bytes=lambda count: drawn[count].pop(0), token_hex=lambda count: "a" * 2 * count))
         db(passkeys.ask, about=passkeys.MAKE, name=kept["at"], browser=None)
-        assert db(passkeys.make, credential=kept["make"]["answer"], made_on=None) == "made"
+        assert db(db.keep, credential=kept["make"]["answer"], made_on=None) == "made"
     knock(install, monkeypatch)
     about, browser = db.waits()
     monkeypatch.setattr(passkeys, "secrets", SimpleNamespace(token_bytes=lambda count: drawn[count].pop(0)))
@@ -271,6 +275,45 @@ def test_the_same_answer_twice_at_once_counts_once(install, monkeypatch, db):  #
     knock(install, monkeypatch)
     said = twice("nobody")
     assert [state for state, _ in said] == ["stray", "stray"] and sum(row is not None for _, row in said) == 1, "the facts are said once"
+
+
+def names(monkeypatch, subject):
+    """Whom avibe.bot calls the owner from now on."""
+    from core.handlers import mobile_health
+
+    monkeypatch.setattr(mobile_health, "remembered_owner", lambda _config: ({"owner_subject": subject, "owner": ""}, 0))
+
+
+@pytest.mark.parametrize("how", ["an older pairing cleared away late", "off and on again"])
+def test_a_key_is_worth_nothing_for_the_next_owner(install, monkeypatch, his, here, how):  # noqa: F811
+    from storage import device_registry
+
+    person, binding = here(), remote_access.device_binding(install)
+    assert make_here(person, Passkey())[0] == {"state": "made"}
+    names(monkeypatch, "other")
+    if how == "off and on again":
+        assert put_guard(person, False, base=HERE).status_code == put_guard(person, True, base=HERE).status_code == 200
+    else:
+        device_registry.retire_binding("a pairing of before", now=int(time.time()))
+        knock(install, monkeypatch, "other")
+        asked, = person.get("/api/devices/waiting", base_url=HERE).get_json()["waiting"]
+        assert answer(person, asked["id"], True, base=HERE).get_json() == {"state": "yes"}
+    with get_cached_sqlite_engine().connect() as conn:
+        assert device_guard.owner_of(conn) == "other" and not passkeys.listed(conn, binding)
+    assert "passkey" not in stands(knock(install, monkeypatch, "other"))
+
+
+def test_a_key_of_somebody_else_counts_for_nobody(install, monkeypatch, db):  # noqa: F811
+    """Also where one were left: it neither offers the way nor opens it, nor names who was refused."""
+    key = Passkey()
+    db.make(key)
+    knock(install, monkeypatch)
+    about, browser = db.waits()
+    asked = db.ask(about, browser)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_device_passkeys.update().values(subject="other"))
+    assert db(lambda conn, binding, now: passkeys.way(conn, device_guard.by_key(conn, binding, about))) is None
+    assert db.prove("nobody", signed(key, asked)) == ("stray", None)
 
 
 def test_nobody_new_is_made_the_owner_by_it(install, monkeypatch, db):  # noqa: F811
@@ -420,6 +463,20 @@ def test_a_key_that_is_gone_again_is_told_no_more_and_stands_in_the_activity(ins
     assert gone["actor_device_id"] == mine and "actor_device_id" not in made
 
 
+def test_no_key_without_its_owner_or_without_the_word_of_it(install, monkeypatch, his, here):  # noqa: F811
+    person = here()
+    read = person.get("/api/devices/passkeys", base_url=HERE).get_json()
+    assert (read["offered"], read["makes"]) == (True, True)
+    with monkeypatch.context() as patch:
+        patch.setattr("vibe.account_session_revoke.pairing_epoch", lambda _config: None)
+        assert post(person, "/api/devices/passkeys", {"answer": {"id": "x"}}, base=HERE).status_code == 503
+    make_here(person, Passkey())
+    assert put_guard(person, False, base=HERE).status_code == 200
+    read = person.get("/api/devices/passkeys", base_url=HERE).get_json()
+    assert (read["offered"], read["makes"], len(read["keys"])) == (True, False, 1), "off, what there is can still be taken away"
+    assert post(person, "/api/devices/passkeys/ask", base=HERE).status_code == 409
+
+
 def test_nobody_else_reads_or_takes_them(install, monkeypatch, his, here):  # noqa: F811
     make_here(here(), Passkey())
     member = new_browser()
@@ -449,7 +506,7 @@ def test_not_for_an_organization_nor_under_a_domain_of_its_own(install, monkeypa
 def test_without_the_switch_and_without_a_key_nothing_is_offered(install, monkeypatch, here):  # noqa: F811
     phone = new_browser()
     sign_in(monkeypatch, install, phone)
-    assert phone.get("/api/devices/passkeys", base_url=ORIGIN).get_json() == {"keys": [], "offered": False, "here": False, "full": False}
+    assert phone.get("/api/devices/passkeys", base_url=ORIGIN).get_json() == {"keys": [], "offered": False, "makes": False, "here": False, "full": False}
 
 
 @pytest.mark.parametrize("body", [{}, {"answer": None}, {"answer": "x"}, {"answer": {}, "more": 1}, {"answer": {"x": "y" * 20000}}])

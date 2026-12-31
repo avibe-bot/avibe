@@ -293,7 +293,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
 }
 
 /** `/api/devices/passkeys`: the keys, newest first, and what may be done with them here. `keeper` and `madeOn` make the name. */
-export type PasskeysSnapshot = { keys: Array<{ id: string; keeper?: string; madeOn?: string; at: string }>; offered: boolean; here: boolean };
+export type PasskeysSnapshot = { keys: Array<{ id: string; keeper?: string; madeOn?: string; at: string }>; offered: boolean; here: boolean; makes: boolean };
 export function passkeysFromWire(body: Record<string, unknown>): PasskeysSnapshot {
   const keys = (Array.isArray(body.keys) ? body.keys : []).flatMap((each) => {
     const row = record(each);
@@ -301,7 +301,7 @@ export function passkeysFromWire(body: Record<string, unknown>): PasskeysSnapsho
     const at = instant(row.made_at);
     return id && at ? [{ id, at, keeper: text(row.keeper), madeOn: text(row.made_on) }] : [];
   });
-  return { keys: keys.reverse(), offered: body.offered === true, here: body.here === true };
+  return { keys: keys.reverse(), offered: body.offered === true, here: body.here === true, makes: body.makes === true };
 }
 
 /** One entry of `/api/devices/activity`, with the device's name looked up where it is still known. */

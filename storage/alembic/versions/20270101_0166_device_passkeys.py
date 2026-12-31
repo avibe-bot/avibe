@@ -19,6 +19,7 @@ def upgrade() -> None:
         "remote_device_passkeys",
         sa.Column("key", sa.String(), primary_key=True),
         sa.Column("binding", sa.String(), nullable=False),
+        sa.Column("subject", sa.String(), nullable=False),
         sa.Column("credential_id", sa.String(), nullable=False),
         sa.Column("public_key", sa.String(), nullable=False),
         sa.Column("alg", sa.Integer(), nullable=False),
