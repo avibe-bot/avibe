@@ -528,11 +528,27 @@ def fetch_public(name: str, *, limit: int = 64 * 1024) -> bytes | None:
 
 
 def current_index(keys: dict[str, str], raw: bytes | None) -> dict[str, Any]:
-    """The newest index with its layer's place. Without one, publishing waits for a person's `resume`."""
+    """The newest index with its layer's place.
 
+    Without one, or with one that these keys did not sign, publishing is stopped
+    until a person's `resume`. That is so at the very beginning, and after the
+    root threw out the key that signed the last one. The withdrawals such an
+    index names are kept, although nobody vouches for them: the worst a false
+    one can do is to withdraw.
+    """
+
+    begin = {"sequence": 0, "hold": True, "layer": None, "withdrawn": [], "place": 0}
     if raw is None:
-        return {"sequence": 0, "hold": True, "layer": None, "withdrawn": [], "place": 0}
-    value = _opened("index", raw, keys)
+        return begin
+    try:
+        value = _opened("index", raw, keys)
+    except LayerError as exc:
+        print(f"::warning title=Index not accepted::{exc}")
+        try:
+            names = json.loads(base64.b64decode(json.loads(raw)["payload"]))["withdrawn"]
+            return {**begin, "withdrawn": [name for name in names if isinstance(name, str) and _NAME_RE.fullmatch(name)]}
+        except (KeyError, TypeError, ValueError):
+            return begin
     return {**value, "place": value.get("place", 0)}
 
 

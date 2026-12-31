@@ -274,14 +274,14 @@ class Bucket:
 def signer(master, parts, tmp_path, monkeypatch):
     """`main` as the workflow calls it, with a throwaway key where avault would be."""
 
-    key, bucket, run = Key("layer-1"), Bucket(), {"number": 0}
+    key, bucket, run = [Key("layer-1")], Bucket(), {"number": 0}
     seal = tmp_path / "seal"
     seal.mkdir()
-    (seal / "keys.json").write_bytes(master.root.seal("keys", {"version": 1, "keys": [key.entry()]}))
+    (seal / "keys.json").write_bytes(master.root.seal("keys", {"version": 1, "keys": [key[0].entry()]}))
 
     class Throwaway:
         def __enter__(self):
-            return lambda digest: key.sign(digest).hex()
+            return lambda digest: key[0].sign(digest).hex()
 
         def __exit__(self, *_):
             return None
@@ -301,7 +301,7 @@ def signer(master, parts, tmp_path, monkeypatch):
     def signed(*arguments):
         run["number"] += 1
         monkeypatch.setenv("GITHUB_RUN_NUMBER", str(run["number"]))
-        monkeypatch.setenv("PROGRAM_LAYER_SIGNING_BUNDLE", json.dumps({"key_id": "layer-1", "envelope": {}, "import": {}}))
+        monkeypatch.setenv("PROGRAM_LAYER_SIGNING_BUNDLE", json.dumps({"key_id": key[0].key_id, "envelope": {}, "import": {}}))
         output = tmp_path / f"signed-{run['number']}"
         extra = []
         if arguments[0] == "sign":
@@ -315,7 +315,11 @@ def signer(master, parts, tmp_path, monkeypatch):
     def publish(output):
         publisher.publish(output, mirror=bucket, keys_raw=(seal / "keys.json").read_bytes(), public=bucket.objects.get, sleep=lambda _: None)
 
-    return SimpleNamespace(signed=signed, publish=publish, bucket=bucket, key=key, plan=parts.plan)
+    def replace_key():
+        key[0] = Key("layer-2")
+        (seal / "keys.json").write_bytes(master.root.seal("keys", {"version": 2, "keys": [key[0].entry()]}))
+
+    return SimpleNamespace(signed=signed, publish=publish, bucket=bucket, plan=parts.plan, replace_key=replace_key)
 
 
 def index_of(signer):
@@ -388,6 +392,24 @@ def test_an_index_made_from_an_older_one_is_not_written_and_a_withdrawal_is_neve
     assert index_of(signer)["withdrawn"] == [signer.plan.name]
     signer.publish(signer.signed("control", "--action", "resume"))
     assert index_of(signer)["withdrawn"] == [signer.plan.name]
+
+
+@needs_312
+def test_after_a_key_was_thrown_out_a_persons_resume_begins_again_with_the_withdrawals_kept(signer):
+    signer.publish(signer.signed("control", "--action", "resume"))
+    signer.publish(signer.signed("control", "--action", "withdraw", "--name", "1-0123456789ab"))
+    signer.publish(signer.signed("control", "--action", "resume"))
+    signer.replace_key()
+    with pytest.raises(publisher.LayerError, match="publishing is stopped"):
+        signer.signed("sign")
+    signer.publish(signer.signed("control", "--action", "resume"))
+    signer.publish(signer.signed("sign"))
+    index = index_of(signer)
+    assert (index["layer"]["name"], index["withdrawn"], index["hold"]) == (signer.plan.name, ["1-0123456789ab"], False)
+
+
+def test_an_index_nobody_can_read_stops_publishing_until_a_person_resumes():
+    assert publisher.current_index({}, b"not an index") == publisher.current_index({}, None)
 
 
 def test_an_older_word_of_the_root_never_replaces_a_newer_one(master, tmp_path):

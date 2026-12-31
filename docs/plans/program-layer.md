@@ -107,9 +107,12 @@ withdrawal is written. The first layer ever also waits for `resume`.
    the same command with that signature writes `desktop/program-layer/keys.json`.
 4. After its merge, a person presses `resume`.
 
-To throw a layer key out, step 3 without it and a merge: every computer that
-reads the new statement refuses what the old key signed and leaves a layer it
-runs from it.
+To throw a layer key out: step 2 for its successor, step 3 with the successor
+alone and a higher version, a merge, and then `resume`. Every computer that
+reads the new statement refuses what the old key signed, leaves a layer it runs
+from it, and forgets the number of the last index by that key. The publisher
+does not accept that index either, so it stops until `resume`; the withdrawals
+it names are carried over.
 
 **Limits, stated.** Whoever can merge a change to this workflow can use the
 layer key; what stops them is the reading of CODEOWNERS files, the steward's
