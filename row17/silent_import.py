@@ -250,7 +250,7 @@ def on_the_page():
     first.get_by_role("button", name=re.compile("迁移配置|Migrate config")).first.click()
     start = first.get_by_role("dialog").get_by_role("button", name=re.compile("开始迁移|Start migration"))
     first.wait_for_function("() => [...document.querySelectorAll('[role=dialog] button')].some(b => /开始迁移|Start migration/.test(b.innerText) && !b.disabled)", timeout=20_000)
-    box = first.get_by_role("dialog").get_by_role("checkbox")
+    box = first.get_by_role("dialog").get_by_role("checkbox", name=re.compile("同时清理|Also remove"))
     if box.count() and not box.first.is_checked():
         box.first.click()
     read(first, "1-the disk answers")
