@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -22,6 +23,8 @@ from core.native_dispatch_phase import mark_backend_dispatch_attempted, mark_pre
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.backend_failure import emit_backend_failure
 from modules.agents.claude_agent import ClaudeAgent
+from modules.agents.opencode.client import OpenCodeServerClient
+from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
 from storage import agent_session_rows as rows, messages_service
 from storage.models import agent_sessions
 from storage.sessions_service import SQLiteSessionsService
@@ -252,3 +255,57 @@ def test_only_the_chats_own_unsent_message_frees_it(
         mark_backend_dispatch_attempted(request.context)
     assert asyncio.run(_agent(tmp_path).leave_lost_native(request, NATIVE)) is free
     assert (_row(engine)["native_session_id"] == "") is free
+
+
+@pytest.mark.parametrize("version", ["1", "2"])
+@pytest.mark.parametrize("status, body, gone", [
+    (404, "{}", True), (200, "null", False), (200, "{}", False), (200, "[]", False), (200, "", False), (500, "null", False),
+])
+def test_only_opencodes_404_says_that_a_conversation_is_gone(tmp_path, version, status, body, gone):
+    from aiohttp import web
+
+    async def scene():
+        async def answer(_request):
+            return web.Response(status=status, text=body, content_type="application/json")
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", answer)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        client = OpenCodeServerClient(url) if version == "1" else OpenCodeV2ServerClient(url, auth_secret="made-up")
+        try:
+            return await client.get_session("ses_x", str(tmp_path), raise_on_error=True)
+        finally:
+            await client.close_http_session()
+            await runner.cleanup()
+
+    if gone:
+        assert asyncio.run(scene()) is None
+    else:
+        with pytest.raises(Exception, match="no session in the answer|HTTP 500|JSON"):
+            asyncio.run(scene())
+
+
+@pytest.mark.parametrize("backend", ["claude", "codex", "opencode"])
+def test_naming_the_folder_touches_no_disk(monkeypatch, tmp_path, backend):
+    """It is asked on the loop that serves every chat; a home that does not answer must not stop them."""
+    from modules.agents.codex.agent import CodexAgent
+    from modules.agents.opencode.agent import OpenCodeAgent
+
+    for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    agent = object.__new__({"claude": ClaudeAgent, "codex": CodexAgent, "opencode": OpenCodeAgent}[backend])
+
+    def touched(*_args, **_kwargs):
+        raise AssertionError("the disk was asked")
+
+    with monkeypatch.context() as patch:
+        for call in ("stat", "lstat", "scandir", "listdir", "readlink"):
+            patch.setattr(os, call, touched)
+        folder = agent.native_store()
+    assert folder == tmp_path / {"claude": "CLAUDE_CONFIG_DIR/projects", "codex": "CODEX_HOME/sessions",
+                                 "opencode": "XDG_DATA_HOME/opencode"}[backend]

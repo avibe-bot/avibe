@@ -78,6 +78,7 @@ from core.system_prompt_injection import (
     get_enabled_agents_for_prompt,
 )
 from modules.agents.base import AgentRequest, BaseAgent, NativeHistoryLost, message_with_files
+from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
 from modules.agents.model_hub import (
     ModelHubLaunch,
@@ -93,7 +94,6 @@ from modules.agents.model_hub import (
 )
 from modules.agents.catalog import display_name_for_backend
 from vibe.i18n import t as i18n_t
-from vibe.opencode_config import get_opencode_auth_path
 
 from .caller_context import (
     bind_session as bind_caller_context_session,
@@ -1716,7 +1716,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         return WeakSet()
 
     def native_store(self) -> Path:
-        return get_opencode_auth_path().parent
+        # The path alone. Whether its disk answers is asked off the loop (``remember_native_store``).
+        return OpenCodeNativeSessionProvider.default_db_path().parent
 
     async def handle_message(self, request: AgentRequest) -> None:
         lock = self._session_manager.get_session_lock(request.base_session_id)
