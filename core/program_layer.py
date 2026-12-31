@@ -327,7 +327,10 @@ class ProgramLayers:
         if offer is None or not self._fits(offer, withdrawn) or not (self.home / "layers" / f"{offer.name}.json").is_file():
             return None
         layer = self.installed(offer.name)
-        return {"name": offer.name, "version": offer.version, "touches": list(self.touches(layer.about))}
+        return {
+            "name": offer.name, "version": offer.version, "touches": list(self.touches(layer.about)),
+            "changes": offer.sequence - self._running_place(offer.over),  # Merges since the program that runs.
+        }
 
     def touches(self, about: Mapping[str, Any]) -> tuple[str, ...]:
         """What changing from the running program to this layer touches, by the layer's signed list."""

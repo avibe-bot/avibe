@@ -72,13 +72,7 @@ def agent_at_terminal() -> bool:
 
     What the system merely keeps together says nothing here: he may have started Avibe from the login he sits at now.
     """
-    try:
-        process = psutil.Process()
-        line = process.parents()
-    except psutil.Error as exc:
-        raise CallerGone from exc
-    roots = _roots() - {process.pid}
-    return any(each.pid in roots for each in line) or any(map(_session, [process, *line])) or _leader_is_ours(process.pid, roots)
+    return _terminal_descent(pages_are_local=False)
 
 
 def _end(address) -> tuple[str, int]:
@@ -139,34 +133,112 @@ def an_agent_runs_this() -> bool:
     The terminal of the pages is a person's: what comes first on the way up decides, the pages or the service with its Agents.
     What cannot be read is no Agent, nor is a number that a former service had: after a restart of the computer it may be his shell's.
     """
-    from vibe.runtime import recorded_pid_matches
-
-    service, pages = paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()
-    numbers = {path: _pid(path) for path in (service, pages)}
-
-    def from_one(line: list[psutil.Process]) -> bool:
-        for each in line:
-            if each.pid == numbers[pages] and recorded_pid_matches(pages, each.pid):
-                return False
-            if each.pid == numbers[service] and recorded_pid_matches(service, each.pid) or _session(each):
-                return True
+    try:
+        return _terminal_descent(pages_are_local=True)
+    except CallerGone:
         return False
 
+
+def _pages_pane(value: str) -> bool:
+    if not value:
+        return False
+    from core.terminal_service import _tmux_socket_name
+
+    return Path(value.rsplit(',', 2)[0]).name == _tmux_socket_name()
+
+
+def _pages_terminal(process: psutil.Process) -> bool:
+    """The pane's shell and server can both outlive the pages that opened it."""
     try:
-        line = psutil.Process().parents()
-        if from_one(line) or os.name != "posix":
-            return from_one(line)
-        # Cut loose from its parents it still belongs to the terminal session of the shell that started it.
-        leader = psutil.Process(os.getsid(0))
-        return leader.pid != os.getpid() and leader not in line and from_one([leader, *leader.parents()])
+        if _pages_pane(process.environ().get('TMUX', '')):
+            return True
+    except (psutil.Error, OSError, ValueError):
+        pass  # A parent need not publish its environment.
+    try:
+        if (os.name != 'posix' or process.name().partition(':')[0] != 'tmux'
+                or process.uids().real != os.getuid()):
+            return False
     except (psutil.Error, OSError):
         return False
+    from core.terminal_service import _tmux_socket_name
 
-
-def _pid(path: Path) -> int | None:
+    name = _tmux_socket_name()
     try:
-        return int(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+        argv = process.cmdline()
+        if '-L' + name in argv or ('-L', name) in zip(argv, argv[1:]):
+            return True
+    except (psutil.Error, OSError, ValueError):
+        pass
+    # Some builds replace their original argument list with a title.
+    try:
+        return any(c.laddr and Path(c.laddr).name == name for c in process.net_connections(kind='unix'))
+    except (psutil.Error, OSError, ValueError, NotImplementedError):
+        return False
+
+
+def _terminal_descent(*, pages_are_local: bool) -> bool:
+    """Walk from the command outwards. An unknown live identity raises CallerGone.
+
+    A chain that simply ends is complete. Environment visibility is optional:
+    a parent such as a login shell may belong to a different OS account.
+    """
+    from vibe.runtime import recorded_pid_matches
+
+    if not pages_are_local and _pages_pane(os.environ.get('TMUX', '')):
+        return True
+
+    service, pages = paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()
+    numbers = {path: _pid(path, require_readable=not pages_are_local) for path in (service, pages)}
+
+    def recorded(path: Path, pid: int) -> bool:
+        if pages_are_local:
+            return recorded_pid_matches(path, pid)
+        return recorded_pid_matches(path, pid, require_readable=True)
+
+    def marked(line: list[psutil.Process]) -> bool | None:
+        for each in line:
+            for path in (pages, service):
+                if each.pid == numbers[path] and recorded(path, each.pid):
+                    return path == service or not pages_are_local
+            if _session(each) or (not pages_are_local and _pages_terminal(each)):
+                return True
+        return None
+
+    try:
+        process = psutil.Process()
+        if not pages_are_local and _session(process):
+            return True
+        line = process.parents()
+        answer = marked(line)
+        if answer is not None:
+            return answer
+        if os.name == 'posix':
+            # A terminal's session can outlive the direct parent.
+            sid = os.getsid(0)
+            if sid != os.getpid() and all(p.pid != sid for p in line):
+                try:
+                    leader = psutil.Process(sid)
+                except psutil.NoSuchProcess:
+                    return False
+                return marked([leader, *leader.parents()]) is True
+        return False
+    except (psutil.Error, OSError) as exc:
+        raise CallerGone from exc
+
+
+def _pid(path: Path, *, require_readable: bool = False) -> int | None:
+    from config.atomic_io import read_snapshot
+
+    try:
+        pid = int(read_snapshot(path, encoding='utf-8').strip())
+        if require_readable and pid <= 0:
+            raise ValueError('Invalid process number')
+        return pid
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        if require_readable:
+            raise CallerGone from exc
         return None
 
 

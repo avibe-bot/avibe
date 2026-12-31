@@ -27,7 +27,7 @@ from config import paths
 from config.v2_config import V2Config
 from vibe.connection_settings import relay_enrollment_status, suspend_elapsed
 from vibe.direct_certificates import CertificateResult, DirectCertificateClient
-from vibe.direct_rendezvous import DirectRendezvous, rendezvous as default_rendezvous
+from vibe.direct_rendezvous import LASTING_RENEW_SECONDS, DirectRendezvous, rendezvous as default_rendezvous
 
 logger = logging.getLogger(__name__)
 PERMISSION_MAX_AGE_SECONDS = 15 * 60
@@ -40,6 +40,10 @@ SILENCE_MAX_AGE_SECONDS = 7 * 24 * 3600
 # Start replacing the supervised process a minute before the 24h key limit.
 # Its ephemeral QUIC identity is unrelated to the instance TLS certificate.
 ENDPOINT_TURNOVER_SECONDS = 24 * 3600 - 60
+# The key is replaced only on a yes this young: one report's interval and a
+# minute. A report that is overdue may be the beginning of a silence, and a new
+# key reaches clients only through the public origin.
+TURNOVER_YES_MAX_AGE_SECONDS = 6 * 60
 TURNOVER_SHUTDOWN_WAIT_SECONDS = 15.0
 CONFIG_POLL_INTERVAL_SECONDS = 0.5
 BINARY_REFRESH_INTERVAL_SECONDS = 5.0
@@ -117,6 +121,16 @@ def _report_fields(state: str, reason: str, certificate: CertificateResult | Non
 
 
 BinaryResolver = Callable[[V2Config], str | Path | None]
+
+
+def _check_lasting(config: V2Config, sessions: list[tuple[str, tuple, dict[str, Any]]]) -> dict[str, tuple]:
+    """Worker-only: ask the session check about each lasting key's session. A look, never a use."""
+    from vibe import remote_access
+
+    return {
+        key: (asked, *remote_access.session_counts_without_asking(config, identity))
+        for key, asked, identity in sessions
+    }
 
 
 def _effective_relay(config: V2Config) -> bool:
@@ -299,6 +313,8 @@ class DirectAccessLifecycle:
         self._start_task: asyncio.Task | None = None
         self._poll_task: asyncio.Task | None = None
         self._preparation_task: asyncio.Task | None = None
+        self._lasting_task: asyncio.Task | None = None
+        self._lasting_at = 0.0
         self._permission_timer: asyncio.TimerHandle | None = None
         self._wake = asyncio.Event()
         self._stopped = asyncio.Event()
@@ -315,6 +331,9 @@ class DirectAccessLifecycle:
         # The last yes is older than PERMISSION_MAX_AGE_SECONDS and the open
         # endpoint is kept (``_observe_silence``).
         self._silent = False
+        # The last yes is older than TURNOVER_YES_MAX_AGE_SECONDS: the key's
+        # daily replacement waits for the next one (``_observe_silence``).
+        self._turnover_waits = False
         # From the last yes: the backend may shorten the limit, or end it with 0.
         self._silence_limit = float(SILENCE_MAX_AGE_SECONDS)
         self._resume_required = False
@@ -457,6 +476,9 @@ class DirectAccessLifecycle:
         if not allowed:
             self._deny("permission_denied")
         else:
+            # The switch from outside for lasting admission alone: an explicit
+            # false in a yes ends every lasting admission and gives no new one.
+            self._rendezvous.allow_lasting(result.get("direct_lasting_allowed") is not False, publisher=self._publisher)
             if not self._permission_fresh():
                 self._next_binary_check = 0.0  # a missing pin may now be installed
             traversal = result.get("public_traversal_allowed") is True and bool(ticket.signature[-1])
@@ -503,12 +525,19 @@ class DirectAccessLifecycle:
         if silent and not self._permission_held():
             self._deny("permission_expired")
             return
+        # The key's daily replacement waits for the next answer: a new key
+        # reaches clients only through the public origin. It waits from the
+        # first report that is overdue, before the silence has a name.
+        waits = self._permission_allowed is True and not (
+            self._permission_received_at is not None
+            and 0 <= suspend_elapsed() - self._permission_received_at < TURNOVER_YES_MAX_AGE_SECONDS
+        )
+        if waits != self._turnover_waits:
+            self._turnover_waits = waits
+            self._rendezvous.set_retirement(self._retire_at(), publisher=self._publisher)
         if silent == self._silent:
             return
         self._silent = silent
-        # The key's daily replacement waits for the next answer: a new key
-        # reaches clients only through the public origin.
-        self._rendezvous.set_retirement(self._retire_at(), publisher=self._publisher)
         if not silent:
             if self._permission_fresh():
                 logger.info("Direct access: avibe.bot answered again")
@@ -525,6 +554,7 @@ class DirectAccessLifecycle:
     def _deny(self, reason: str) -> None:
         self._invalidate()
         self._silent = False
+        self._turnover_waits = False
         self._permission_allowed = False
         self._public_traversal_allowed = False
         self._permission_received_at = None
@@ -551,7 +581,7 @@ class DirectAccessLifecycle:
                 and bool(self._supervisor.status.endpoint_id))
 
     def _retire_at(self) -> float | None:
-        return None if self._silent else self._endpoint_retire_at
+        return None if self._turnover_waits else self._endpoint_retire_at
 
     async def prepare_pairing_change(self) -> str:
         """Fence starts, then let the one resource owner stop before key discard.
@@ -838,10 +868,42 @@ class DirectAccessLifecycle:
                 logger.warning("Direct access lifecycle transition failed")
             if self._shutdown and self._turnover_retry_at is None:
                 return
+            with contextlib.suppress(Exception):
+                self._renew_lasting()
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=TICK_SECONDS)
             except asyncio.TimeoutError:
                 pass
+
+    def _renew_lasting(self) -> None:
+        """Keep the lasting client keys admitted while their sessions count.
+
+        Every LASTING_RENEW_SECONDS on the clock that counts sleep, so the
+        first tick after a wake asks before any phone calls. The check reads
+        SQLite, so it runs on a worker, one at a time; its verdicts are applied
+        only to the endpoint and the sessions they were asked for.
+        """
+        task = self._lasting_task
+        if task is not None:
+            if not task.done():
+                return
+            self._lasting_task = None
+            if not task.cancelled() and task.exception() is None:
+                renewed, ended, unknown = self._rendezvous.renew_lasting(task.result(), publisher=self._publisher)
+                if ended or unknown:
+                    logger.info("direct lasting admissions renewed=%d ended=%d unknown=%d", renewed, ended, unknown)
+        config = self._config
+        if (self._shutdown or config is None or self._supervisor is None
+                or self._resource_generation != self._generation or suspend_elapsed() < self._lasting_at):
+            return
+        self._lasting_at = suspend_elapsed() + LASTING_RENEW_SECONDS
+        sessions = self._rendezvous.lasting_sessions(publisher=self._publisher)
+        if not sessions:
+            return
+        self._lasting_task = asyncio.create_task(
+            asyncio.to_thread(_check_lasting, copy.deepcopy(config), sessions), name="direct-lasting-admissions",
+        )
+        self._lasting_task.add_done_callback(self._worker_done)
 
     def _back_off_start(self, generation: int) -> None:
         if self._generation == generation:

@@ -493,3 +493,40 @@ async def test_the_native_programs_ask_once_too(tmp_path, monkeypatch, backend):
                 async with client.post(url, headers=headers, json={"model": "shared-model", "messages": []}) as response:
                     await response.read()
             assert (response.status == 200, len(asked)) == (person, int(person))
+
+
+async def test_opencode_asks_once_for_the_turn_its_request_names(tmp_path, monkeypatch):
+    """One server serves every chat: the title it writes beside the answer names no Turn, so nobody asks for it."""
+    service, clock, models = configured_service(tmp_path)
+    config = service.store.load()
+    next(model for model in config.agents["opencode"].models if model.id == models["opencode"]).native_protocol = "openai_responses"
+    service.store.save(config)
+    monkeypatch.setattr(retry, "turn_clock", lambda: -1.0)  # Refused before the Turns below were opened.
+    asked = []
+
+    async def respond(request):
+        asked.append(request.path)
+        return web.Response(body=WIRE["openai_responses"][3], content_type="application/json")
+
+    async with loopback_engine(tmp_path, service, respond):
+        _rest(service, clock)
+        gateway = ModelHubTurnGateway(service)
+        gateway.person_began_turn = lambda turn_id: turn_id == "person"
+        router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+        try:
+            overlay = await router.prepare_opencode_overlay()
+            for turn_id in ("letter", "person"):
+                launch = await router.resolve_opencode_overlay_launch(overlay, models["opencode"], turn_id=turn_id)
+                named = launch.gateway_request_metadata
+                assert named["avibe_turn_id"] == turn_id
+                served = []
+                for route in ({**named, "avibe_turn_id": ""}, named):
+                    async with aiohttp.ClientSession(trust_env=False) as client, client.post(
+                        f"{launch.gateway_base_url}/v1/responses", json={"model": launch.runtime_model, "input": "hi"},
+                        headers={"Authorization": f"Bearer {launch.gateway_token}", "x-avibe-opencode-route": json.dumps(route)},
+                    ) as response:
+                        await response.read()
+                    served.append(response.status == 200)
+                assert (served, len(asked)) == (([False, True], 1) if turn_id == "person" else ([False, False], 0))
+        finally:
+            await gateway.close()

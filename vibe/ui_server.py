@@ -1829,6 +1829,24 @@ def _trusted_browser_author_key() -> str | None:
     return f"avibe:remote:{subject.strip()}"
 
 
+def _note_direct_carrier(identity: dict[str, Any]) -> None:
+    """Tell the rendezvous which transport peer carried this accepted session.
+
+    A client key is admitted for longer than 300 seconds only after it has
+    itself carried a signed session (``DirectRendezvous.carried``). The peer is
+    the ingress's own label for the stream, never anything the request says.
+    """
+    ingress = getattr(request, "direct_ingress", None)
+    if ingress is None:
+        return
+    binding, sid = identity.get("_device_binding"), identity.get("browser_session_id")
+    peer = ingress.get("peer")
+    if isinstance(peer, str) and binding and sid:
+        from vibe import direct_rendezvous
+
+        direct_rendezvous.rendezvous.carried(peer, (binding, sid))
+
+
 def _note_remote_path_use(identity: dict[str, Any], *, owner: bool) -> None:
     """Counts only: which way a remote session's requests arrive (direct_path_use).
 
@@ -2116,6 +2134,7 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
+        or path == "/api/direct/confirm"
         or path.startswith("/assets/")
         or path.startswith(f"{_SHOW_RUNTIME_VENDOR_PREFIX}/")
         or path
@@ -3181,6 +3200,7 @@ def enforce_remote_access_cookie():
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
         _remember_device(config, identity)
+        _note_direct_carrier(identity)
         if remote_access.session_needs_renewal(
             payload,
             instance_kind=config.remote_access.vibe_cloud.instance_kind,
@@ -10151,6 +10171,9 @@ def direct_rendezvous():
                 pass  # Optional diagnostic; don't deny an otherwise valid offer.
         result = rendezvous_state.rendezvous.offer(
             session=registered_session, session_kind=session_kind,
+            # Asked for by the App that keeps its transport key (the contract's
+            # "Lasting admission"). The identity is what its renewal will ask about.
+            lasting=identity if registered_session is not None and payload.get("lasting") is True else None,
             is_owner=auth is not None and auth.has_role("owner"),
             instance_id=instance_id,
             hostname=hostname,
@@ -10178,6 +10201,70 @@ def direct_rendezvous():
         except Exception:
             pass  # A failed diagnostic must not cost the client its offer.
     response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# Anybody may ask ``/api/direct/confirm``: beside the per-client budget of the
+# unauthenticated routes, the whole process answers this many a minute.
+_DIRECT_CONFIRM_MAX_PER_WINDOW = 600
+_direct_confirm_window = [0.0, 0]
+_HEX_64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _direct_confirm_limited() -> bool:
+    if _auth_rate_limited():
+        return True
+    now = time.monotonic()
+    with _auth_ratelimit_lock:
+        if now - _direct_confirm_window[0] >= _AUTH_RATELIMIT_WINDOW_SECONDS:
+            _direct_confirm_window[:] = [now, 0]
+        _direct_confirm_window[1] += 1
+        return _direct_confirm_window[1] > _DIRECT_CONFIRM_MAX_PER_WINDOW
+
+
+@app.route("/api/direct/confirm", methods=["GET"])
+def direct_confirm():
+    """The public road's word on whether this instance still publishes an endpoint key.
+
+    Contract: docs/plans/remote-direct-rendezvous.md, section 6a. A client that
+    remembers this instance's endpoint ID asks, without a session, through the
+    public name, whether that is still the ID published here: ``n`` is 32
+    random bytes and ``p`` is ``confirm_proof`` of them and the ID, both as 64
+    lowercase hex characters. Only ``200 {"current": false}`` is a no. Nothing
+    of a session, the database or the configuration's secrets is read, and
+    nothing is logged.
+    """
+
+    from vibe import direct_rendezvous as rendezvous_state
+
+    if _is_direct_ingress_request():
+        # Never on the direct ingress: there an instance would confirm itself
+        # to the very connection that was dialled from memory.
+        return jsonify({"ok": False, "error": "not_found"}), 404
+    # Before any work: anybody may ask, so a flood costs a counter and no more.
+    if _direct_confirm_limited():
+        return _auth_rate_limit_response()
+    # The pairing fields from their cached snapshot: no copy of the whole configuration.
+    config = _load_remote_access_config(network_only=True)
+    hostname = (_remote_access_public_host(config) or "") if config is not None else ""
+    if not hostname or _effective_normalized_host() != hostname:
+        return jsonify({"ok": False, "error": "not_found"}), 404
+    if not config.remote_access.vibe_cloud.enabled:
+        # Remote access was turned off: say so at once, not when the endpoint has gone.
+        response = jsonify({"ok": False, "error": "direct_not_published"})
+        response.status_code = 503
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    nonce, proof = request.args.get("n") or "", request.args.get("p") or ""
+    if not _HEX_64.fullmatch(nonce) or not _HEX_64.fullmatch(proof):
+        return jsonify({"ok": False, "error": "invalid_request"}), 400
+    current = rendezvous_state.rendezvous.confirms(bytes.fromhex(nonce), proof)
+    if current is None:
+        response = jsonify({"ok": False, "error": "direct_not_published"})
+        response.status_code = 503
+    else:
+        response = jsonify({"current": current})
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -12477,6 +12564,7 @@ def api_session():
                 context = context_from_session_payload(payload)
                 # This route passes no gate; it is the page's routine session check.
                 _note_remote_path_use(identity, owner=context.is_instance_owner)
+                _note_direct_carrier(identity)
                 response = jsonify(
                     {
                         "remote": True,

@@ -365,7 +365,7 @@ def test_what_is_signed_and_published_is_what_a_computer_installs(signer, channe
     layers = ProgramLayers(channel.loader, fetch=fetch, download=lambda url, target, **_: target.write_bytes(fetch(url, None)))
     layers.refresh()
     assert layers.install_offered() == signer.plan.name
-    assert layers.ready() == {"name": signer.plan.name, "version": "3.3.0rc11.post2", "touches": []}
+    assert layers.ready() == {"name": signer.plan.name, "version": "3.3.0rc11.post2", "touches": [], "changes": 1}
     installed = channel.home / "layers" / signer.plan.name
     assert (installed / "vibe/__pycache__/__init__.cpython-312.pyc").is_file()
 

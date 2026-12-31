@@ -1372,9 +1372,6 @@ function Test-Installation {
     }
 
     $pathState = Ensure-StableBinOnUserPath -StableBin $stableBin -StableLauncher $stableLauncher
-    if ($pathState.Status -eq "failed") {
-        Write-Error "Installed $stableLauncher, but could not add $stableBin to your User Path ($($pathState.Error)). Add $stableBin to your User Path manually, or if you manage Path yourself, set `$env:UV_NO_MODIFY_PATH = '1' and rerun."
-    }
 
     $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
     $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
@@ -1390,9 +1387,15 @@ function Test-Installation {
         Write-Success "Added $stableBin to your User Path$hint"
     }
 
-    if ($pathState.Status -eq "skipped" -and -not $pathState.PersistedPathPresent) {
+    $script:InstalledVibeCommand = "vibe"
+    if ($pathState.Status -eq "failed") {
+        $script:InstalledVibeCommand = $stableLauncher
+        Write-Warning "Installed $stableLauncher, but could not add $stableBin to your User Path ($($pathState.Error)). Add $stableBin to your User Path manually, or if you manage Path yourself, set `$env:UV_NO_MODIFY_PATH = '1' and rerun."
+    } elseif ($pathState.Status -eq "skipped" -and -not $pathState.PersistedPathPresent) {
+        $script:InstalledVibeCommand = $stableLauncher
         Write-Warning "Installed $stableLauncher, but did not update your User Path ($($pathState.Reason)). Add $stableBin to your Path to run 'vibe' from new terminals."
     } elseif ($pathState.ShadowedBy) {
+        $script:InstalledVibeCommand = $stableLauncher
         Write-Warning "Installed $stableLauncher, but new terminals will run $($pathState.ShadowedBy) because it comes first in your Path. To use this install, run $stableLauncher."
     } else {
         Write-Success "vibe command is available"
@@ -1438,19 +1441,24 @@ function Prepare-ShowRuntime {
 }
 
 function Write-NextSteps {
+    $vibeCommand = if ($script:InstalledVibeCommand) { $script:InstalledVibeCommand } else { "vibe" }
+    if ($vibeCommand -ne "vibe") {
+        $vibeCommand = "& '$($vibeCommand.Replace("'", "''"))'"
+    }
+    $firstStepCommand = if ($vibeCommand -eq "vibe") { "'vibe'" } else { $vibeCommand }
     Write-Host ""
     Write-Host "Installation complete!" -ForegroundColor Green
     Write-Host ""
     Write-Host "Next steps:" -ForegroundColor Blue
-    Write-Host "  1. Run 'vibe' to start the setup wizard"
+    Write-Host "  1. Run $firstStepCommand to start the setup wizard"
     Write-Host "  2. Configure your Slack app tokens in the web UI"
     Write-Host "  3. Enable channels and start chatting with AI agents"
     Write-Host ""
     Write-Host "Quick commands:" -ForegroundColor Blue
-    Write-Host "  vibe          - Start Avibe (service + web UI)"
-    Write-Host "  vibe status   - Check service status"
-    Write-Host "  vibe stop     - Stop all services"
-    Write-Host "  vibe doctor   - Run diagnostics"
+    Write-Host "  $vibeCommand          - Start Avibe (service + web UI)"
+    Write-Host "  $vibeCommand status   - Check service status"
+    Write-Host "  $vibeCommand stop     - Stop all services"
+    Write-Host "  $vibeCommand doctor   - Run diagnostics"
     Write-Host ""
     Write-Host "Uninstall:" -ForegroundColor Blue
     Write-Host "  $(Get-UninstallCommand)"
