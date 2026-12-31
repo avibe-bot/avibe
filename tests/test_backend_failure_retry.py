@@ -999,6 +999,28 @@ def _retry_notice(tmp_path, *, backend="claude", not_written=False, content=None
     return session_id, notice, turn, inputs
 
 
+def test_LSYNC_011_retry_state_wakes_the_original_notice_only_after_a_successful_write(isolated_state, tmp_path):
+    from storage.room_journal import position
+
+    _, notice, _, _ = _retry_notice(tmp_path)
+    with create_sqlite_engine().begin() as conn:
+        head = position(conn).head
+        retry = reserve_failure_retry(conn, notice)
+
+        def latest():
+            return conn.exec_driver_sql("SELECT seq FROM sync_changes WHERE entity_id=?", (notice["id"],)).scalar_one()
+
+        linked = latest()
+        assert linked > head
+        for stale in (True, False):
+            result = message_deliveries.cas_delivery(
+                conn, retry["id"], expected_version=retry["version"] + int(stale), expected_states=[retry["state"]],
+                values={"state": "retired"}, history_event={"kind": "retire"},
+            )
+            assert (result is None) is stale
+            assert (latest() == linked) is stale
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_retry_links_notice_without_copying_or_losing_display_text(isolated_state, tmp_path, legacy):
     _, notice, _, _ = _retry_notice(tmp_path)

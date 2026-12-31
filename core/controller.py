@@ -3236,6 +3236,11 @@ class Controller:
                 logger.warning("Session digest measurement maintenance deferred", exc_info=True)
             source_filter_log.maintain()
             try:
+                from storage import room_journal
+                room_journal.prune(engine, cancel_event=cancel_event)
+            except Exception:
+                logger.warning("Room journal cleanup deferred", exc_info=True)
+            try:
                 from storage import restore_points
                 restore_points.maintain(engine)
             except Exception:

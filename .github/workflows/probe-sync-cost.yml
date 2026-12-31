@@ -2,11 +2,12 @@ name: Synthetic SQLite sync cost
 on:
   push:
     branches: [probe/sync-cost-sesr6wx9wm4mc]
-permissions: {}
+permissions:
+  contents: read
 jobs:
   paired:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Paired synthetic measurements (no checkout, credentials, or network)
         shell: python
@@ -121,7 +122,7 @@ jobs:
                   db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
               start = size
               print('Journal capacity at size', size, DB[1].execute("SELECT name,sum(pgsize) FROM dbstat WHERE name GLOB '*sync*' GROUP BY name").fetchall())
-              for action in ('insert','update','send'):
+              for action in ('insert','update','send','send_with_event'):
                   rates = [[], []]
                   worst = [[], []]
                   for run in range(10):
@@ -141,7 +142,9 @@ jobs:
                                   db.execute('UPDATE messages SET content_json=? WHERE id=?', ('{"n":%d}' % i, item[0]))
                               else:
                                   db.execute(INSERT, item)
-                              if action == 'send':
+                              if action == 'send_with_event' and v == 1:
+                                  assert db.execute("SELECT seq FROM sync_changes WHERE session_id IS ? AND entity_id=? AND kind='message' AND message_type=?", (item[1],item[0],'result')).fetchone()
+                              if action in ('send','send_with_event'):
                                   db.execute('UPDATE agent_sessions SET last_active_at=? WHERE id=?', (item[2], item[1]))
                               db.execute('COMMIT')
                               longest = max(longest, clock() - acquired)
@@ -151,3 +154,145 @@ jobs:
                       print('RESULT', size, action, ('before', 'after')[v], 'rate median min', median(rates[v]), min(rates[v]), 'hold_ms median max', median(worst[v]), max(worst[v]), 'rates', rates[v], 'holds', worst[v], flush=True)
                   assert DB[1].execute('select count(*) from sync_changes').fetchone() == (S + start,)
                   assert all(db.execute('select count(*) from messages').fetchone() == (start,) for db in DB)
+          for db in DB:
+              db.close()
+          from pathlib import Path
+          for name in ('before', 'after'):
+              Path(name + '.sqlite').unlink()
+          # Materialize 30 days at 3k new messages/day and 5k rooms/week.
+          db = sqlite3.connect(':memory:')
+          db.executescript(base)
+          db.executescript(extra)
+          S = 21_429
+          ROOMS = [f'ses{i:010x}' for i in range(S)]
+          db.executemany('''INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,status,metadata_json,created_at,updated_at)
+                             VALUES(?1,'vibey','vibey',?1,?1,'active','{}','2026-01-01','2026-01-01')''', [(r,) for r in ROOMS])
+          db.executemany(INSERT, (row(i) for i in range(90_000)))
+          assert db.execute('SELECT COUNT(*) FROM sync_changes').fetchone() == (111429,)
+          print('MONTH 90k messages, 21429 sessions, bytes', db.execute("SELECT SUM(pgsize) FROM dbstat WHERE name GLOB '*sync*'").fetchone()[0], flush=True)
+          db.close()
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 21e6a68d6c0a758b16f892bd988d1221d9d1b1ba
+          path: baseline
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: dc5733566f79732c9bfdcce85ece0b22eeab58c5
+          path: candidate
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: f8135a153728018b6629ef9fd9929d5f72e52e8d
+          path: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install locked tooling
+        working-directory: candidate
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          uv sync --locked --no-install-project --python 3.12
+      - name: Paired 1.7M-row first registry starts and a released reader roundtrip (epoch-4 release build simulation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AVIBE_HOME="$RUNNER_TEMP/synthetic"
+          export HOME="$RUNNER_TEMP/synthetic-user"
+          mkdir -p "$AVIBE_HOME" "$HOME"
+          export PYTHONDONTWRITEBYTECODE=1
+          export PYTHONPATH=.
+          py="$GITHUB_WORKSPACE/candidate/.venv/bin/python"
+          cat > "$RUNNER_TEMP/run.py" <<'PY_END'
+          """One fresh interpreter at a time. All code, homes and numbers here are throwaway."""
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import sqlite3
+          import sys
+          from time import perf_counter
+
+          phase = sys.argv[1]
+          import ast
+          migration, = (Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/storage/alembic/versions').glob('*_room_sync.py')
+          revisions = {item.targets[0].id: ast.literal_eval(item.value) for item in ast.parse(migration.read_text()).body
+                       if isinstance(item, ast.Assign) and isinstance(item.targets[0], ast.Name)
+                       and item.targets[0].id in ('revision', 'down_revision')}
+          assert len(revisions) == 2
+          path = Path(os.environ['AVIBE_HOME']) / 'state' / 'vibe.sqlite'
+          path.parent.mkdir(exist_ok=True, parents=True)
+          print('phase', phase, 'free', shutil.disk_usage(path.parent).free, flush=True)
+          if phase == 'stamp':
+              from scripts.sqlite_predecessor_contract import activate_build, BuildCapabilities
+              # Model a release's epoch-4 verified predecessor, never alter the product tree.
+              activate_build(BuildCapabilities(4), source_root=Path.cwd())
+              sys.exit(0)
+          from storage import importer
+          from storage.compatibility import VERIFIED_PREDECESSOR_EPOCH
+
+          if phase != 'stable':
+              assert VERIFIED_PREDECESSOR_EPOCH == 4
+          start = perf_counter()
+          importer.ensure_sqlite_state(db_path=path, state_dir=path.parent)
+          elapsed = perf_counter() - start
+          print('STARTUP', phase, 'registry ensure seconds', round(elapsed, 4), 'size', path.stat().st_size, flush=True)
+          db = sqlite3.connect(path, isolation_level=None)
+          db.executescript('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4096; PRAGMA foreign_keys=ON;')
+          revision = db.execute('SELECT version_num FROM alembic_version').fetchone()[0]
+          print('head', phase, revision, flush=True)
+          count = 1_700_000
+          if phase == 'seed':
+              # A personal registry with completed imports, like tests/test_sqlite_no_copy.py.
+              from tests.test_sqlite_readiness import DATA_MARKER, COMPLETED
+              db.execute('INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json',
+                         (DATA_MARKER, json.dumps(COMPLETED), COMPLETED['updated_at']))
+              assert importer.completed_sqlite_imports(db)
+              db.execute('BEGIN')
+              db.executemany('''INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,status,metadata_json,created_at,updated_at)
+                             VALUES(?1,'vibey','vibey',?1,?1,'active','{}','2026-01-01','2026-01-01')''',
+                             ((f'ses{i:010x}',) for i in range(20_000)))
+              db.execute('COMMIT')
+              for group in range(0, count, 1000):
+                  db.execute('BEGIN')
+                  db.executemany('''INSERT INTO messages(id,session_id,platform,author,type,created_at,updated_at,content_text,content_json,metadata_json)
+                             VALUES(?1,?2,'avibe','agent','result',?3,?3,?4,'{}','{}')''',
+                             ((f'msg_{i:021x}', f'ses{i % 20_000:010x}', f'2026-01-01T00:00:00.{i:07d}Z', 's' * 300) for i in range(group,group+1000)))
+                  db.execute('COMMIT')
+              db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+              assert db.execute('SELECT count(*) FROM messages').fetchone()[0] >= count
+              print('SEED', count, path.stat().st_size, flush=True)
+          elif phase == 'before':
+              assert revision == revisions['down_revision']
+              assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='sync_changes'").fetchone()
+          elif phase == 'after':
+              assert revision == revisions['revision']
+              assert not db.execute('SELECT 1 FROM sync_changes LIMIT 1').fetchone()
+              print('UPGRADE empty journal', flush=True)
+          elif phase in ('stable','return'):
+              from storage import messages_service
+              from storage.db import create_sqlite_engine
+              assert revision == revisions['revision']
+              engine = create_sqlite_engine(path)
+              with engine.begin() as conn:
+                  if phase == 'return':
+                      mid = db.execute("SELECT entity_id FROM sync_changes WHERE kind='message' ORDER BY seq DESC LIMIT 1").fetchone()[0]
+                      assert messages_service.get_message(conn,mid)['text'] == 'stable'
+                  sent = messages_service.append(conn, session_id='ses0000000001', scope_id=None, platform='avibe', author='agent', message_type='result', text=phase)
+              assert db.execute("SELECT 1 FROM sync_changes WHERE entity_id=?",(sent['id'],)).fetchone()
+              print('ROUNDTRIP', phase, 'read and write ok', flush=True)
+              engine.dispose()
+          db.close()
+          PY_END
+          cd baseline
+          "$py" "$RUNNER_TEMP/run.py" stamp
+          "$py" "$RUNNER_TEMP/run.py" seed
+          "$py" "$RUNNER_TEMP/run.py" before
+          cd ../candidate
+          "$py" "$RUNNER_TEMP/run.py" stamp
+          "$py" "$RUNNER_TEMP/run.py" after
+          cd ../stable
+          "$py" "$RUNNER_TEMP/run.py" stable
+          cd ../candidate
+          "$py" "$RUNNER_TEMP/run.py" return
