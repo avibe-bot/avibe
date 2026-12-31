@@ -3731,9 +3731,7 @@ class VibeyAgent(BaseAgent):
         if provenance and provenance['platform_specific'].get('im_origin'):
             return not topic_of(delivery), True
         with suppress(Exception):  # Missing optional origin evidence must not reject an input.
-            from core.show_session_events import SHOW_TRIGGER_KIND
-            page = payload['source'] == payload['author'] == 'harness' and payload['author_name'] in SHOW_TRIGGER_KIND.values()
-            return False, page or delivery_store.person_input(conn, delivery, snapshot=payload)
+            return False, delivery_store.sent_by_person(conn, delivery, payload=payload)
         return False, False
 
     def _waiting_person_at(self, turn_id: str) -> float | None:

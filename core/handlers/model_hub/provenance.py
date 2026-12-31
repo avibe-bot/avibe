@@ -1049,6 +1049,12 @@ def render_turn_outcome_copy(
 TURN_REQUEST = "turn"
 
 
+def turn_clock() -> float:
+    """The one clock on which a Turn's opening and a Source's refusal are compared."""
+
+    return _monotonic()
+
+
 @dataclass
 class TurnTrace:
     turn_id: str
@@ -1107,6 +1113,8 @@ class TurnTrace:
     # Vibey: per Source, the identity digest the turn's native content is bound
     # to, claimed by its first admitted pinned request. Each entry is written once.
     pinned_identities: dict[str, str] = field(default_factory=dict)
+    # Launch time. A Source refused since then has already answered this Turn.
+    opened_at: float = field(default_factory=lambda: turn_clock())
 
     @property
     def pending_attempt(self) -> Optional[AttemptIdentity]:
@@ -2166,6 +2174,11 @@ class TurnCorrelationRegistry:
         with self._lock:
             trace = self._traces.get(normalized)
             return trace.hosted_tools if trace is not None else None
+
+    def turn_opened_at(self, turn_id: Optional[str]) -> float | None:
+        with self._lock:
+            trace = self._readable_trace(turn_id) if turn_id else None
+            return trace.opened_at if trace is not None else None
 
     def turn_speed(self, turn_id: Optional[str]) -> Optional[str]:
         """The processing tier a turn's latest resolution asked for; None for standard or an untracked turn."""

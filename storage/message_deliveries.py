@@ -708,6 +708,28 @@ def person_input(conn: Connection, row: dict[str, Any], *, snapshot: Mapping[str
     return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
 
 
+def sent_by_person(conn: Connection, row: dict[str, Any], *, payload: Mapping[str, Any] | None = None) -> bool:
+    """Whether a person sent this input, in Avibe, on one of its pages or in a room of a chat app."""
+    from core.show_session_events import SHOW_TRIGGER_KIND
+
+    payload = payload or execution_delivery_payload(conn, row)
+    provenance = scheduled_delivery_provenance(payload)
+    if provenance and provenance["platform_specific"].get("im_origin"):
+        return True
+    page = payload["source"] == payload["author"] == "harness" and payload["author_name"] in SHOW_TRIGGER_KIND.values()
+    return page or person_input(conn, row, snapshot=payload)
+
+
+def person_began_turn(conn: Connection, turn_id: str) -> bool:
+    """Whether a person's own new message is among those that opened this Turn: no retry, carry, trial or emoji."""
+    for row in initial_deliveries_for_turn(conn, turn_id):
+        payload = execution_delivery_payload(conn, row)
+        if (sent_by_person(conn, row, payload=payload) and failure_retry_binding(row) is None and turn_carry(row) is None
+                and not is_outage_trial(row, turn_id) and not (payload.get("metadata") or {}).get("reaction")):
+            return True
+    return False
+
+
 def _partner_admission(row: Mapping[str, Any], conn: Connection | None = None) -> Mapping[str, Any] | None:
     # Bot IM carries its origin in a Harness-shaped snapshot. The admission
     # decision, not the author's name or supplied metadata, identifies it.
