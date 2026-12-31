@@ -2122,4 +2122,17 @@ scenarios:
     supporting_tests:
       - tests/test_device_guard.py
       - tests/test_known_devices.py
+  - id: AUTH-SETUP-970
+    name: The mail about a new device signs out exactly that device, once, without a sign-in
+    status: covered
+    kind: authorization
+    layer: scenario
+    surface: web
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_new_device_mail_scenario.py::test_the_mail_about_a_new_device_signs_out_exactly_that_one
+    reason: >-
+      Three browsers go through the real login, callback, notice loop and link routes over the real store, and the link is
+      the one handed to avibe.bot for the mail. Only avibe.bot's answers and the notice itself are fixtures.
+    supporting_tests:
+      - tests/test_known_devices.py
 next_priority: []

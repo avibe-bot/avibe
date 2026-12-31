@@ -297,9 +297,45 @@ describe('1Password .1pux parser', () => {
                       ],
                     },
                   },
-                  { state: 'active', categoryUuid: '004', overview: { title: 'My Identity' }, details: {} },
-                  { state: 'active', categoryUuid: '006', overview: { title: 'Passport PDF' }, details: {} },
-                  { state: 'active', categoryUuid: '008', overview: { title: 'Checking Bank' }, details: {} },
+                  // Every kind that has fields comes in as an ordinary item.
+                  {
+                    state: 'active',
+                    categoryUuid: '004',
+                    overview: { title: 'My Identity' },
+                    details: {
+                      sections: [
+                        {
+                          title: 'Identification',
+                          fields: [
+                            { id: 'firstname', title: 'first name', value: { string: 'Demo' } },
+                            { id: 'address', title: 'address', value: { address: { street: '1 Test Street', city: 'Testville', country: 'tt', zip: '0000', state: '' } } },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                  // Nothing but an attached file: it stays out, and says why.
+                  {
+                    state: 'active',
+                    categoryUuid: '006',
+                    overview: { title: 'Passport PDF' },
+                    details: { documentAttributes: { fileName: 'passport.pdf', documentId: 'doc_1', decryptedSize: 3 } },
+                  },
+                  {
+                    state: 'active',
+                    categoryUuid: '101',
+                    overview: { title: 'Checking Bank' },
+                    details: {
+                      sections: [
+                        {
+                          fields: [
+                            { id: 'accountNo', title: 'account number', value: { string: '000123456789' } },
+                            { id: 'telephonePin', title: 'PIN', value: { concealed: '0000' } },
+                          ],
+                        },
+                      ],
+                    },
+                  },
                   {
                     state: 'active',
                     categoryUuid: '114',
@@ -340,6 +376,38 @@ describe('1Password .1pux parser', () => {
                     },
                   },
                   { state: 'active', categoryUuid: '003', overview: { title: 'Empty Note' }, details: {} },
+                  {
+                    state: 'active',
+                    categoryUuid: '109',
+                    overview: { title: 'Home Wifi' },
+                    details: {
+                      sections: [
+                        {
+                          fields: [
+                            { id: 'network_name', title: 'network name', value: { string: 'demo-net' } },
+                            { id: 'password', title: 'password', value: { concealed: 'SYNTH_WIFI_PW' } },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                  // A kind this reader has no name for.
+                  {
+                    state: 'active',
+                    categoryUuid: '199',
+                    overview: { title: 'Later Kind Of Item' },
+                    details: { sections: [{ fields: [{ id: 'f1', title: 'code', value: { concealed: 'SYNTH_LATER' } }] }] },
+                  },
+                  // Fields and a file: the item comes in, and says that the file did not.
+                  {
+                    state: 'active',
+                    categoryUuid: '006',
+                    overview: { title: 'Scan With Notes' },
+                    details: {
+                      notesPlain: 'Synthetic note beside a scan',
+                      documentAttributes: { fileName: 'scan.pdf', documentId: 'doc_2', decryptedSize: 3 },
+                    },
+                  },
                 ],
               },
             ],
@@ -354,9 +422,9 @@ describe('1Password .1pux parser', () => {
     expect(parsed.format).toBe('onepassword_1pux');
     expect(parsed.sourceTag).toBe('1password');
     expect(parsed).not.toHaveProperty('exceedsBatchLimit');
-    expect(parsed.items).toHaveLength(10);
-    // 17 in the file, one of them deleted.
-    expect(parsed.totalCount).toBe(16);
+    expect(parsed.items).toHaveLength(15);
+    // 20 in the file, one of them deleted.
+    expect(parsed.totalCount).toBe(19);
     expect(parsed.items.length + parsed.skipped.length).toBe(parsed.totalCount);
 
     const login = parsed.items[0];
@@ -409,7 +477,33 @@ describe('1Password .1pux parser', () => {
       ['valid_from', '01/2024'],
     ]);
 
-    const sshKey = parsed.items[9];
+    const titled = (title: string) => parsed.items.find((item) => item.title === title)!;
+
+    const identity = titled('My Identity');
+    expect(identity.category).toBe('other');
+    expect(identity.fields.map((f) => [f.fieldName, f.value])).toEqual([
+      ['first_name', 'Demo'],
+      ['address', '1 Test Street, Testville, 0000, tt'],
+    ]);
+    expect(identity.defaultField).toBe('first_name');
+
+    const bank = titled('Checking Bank');
+    expect(bank.category).toBe('other');
+    expect(bank.fields.map((f) => f.fieldName)).toEqual(['account_number', 'pin']);
+
+    const wifi = titled('Home Wifi');
+    expect(wifi.category).toBe('other');
+    expect(wifi.suggestedName).toBe('HOME_WIFI');
+    expect(wifi.defaultField).toBe('password');
+
+    expect(titled('Later Kind Of Item').fields.map((f) => [f.fieldName, f.value])).toEqual([['code', 'SYNTH_LATER']]);
+
+    const scan = titled('Scan With Notes');
+    expect(scan.fields.map((f) => f.fieldName)).toEqual(['notes']);
+    expect(scan.unreadFields).toEqual(['scan.pdf']);
+    expect(scan.warnings).toContain('fields_unread');
+
+    const sshKey = titled('Deploy SSH Key');
     expect(sshKey.category).toBe('ssh_key');
     expect(sshKey.suggestedName).toBe('DEPLOY_SSH_KEY');
     expect(sshKey.defaultField).toBe('private_key');
@@ -421,13 +515,13 @@ describe('1Password .1pux parser', () => {
     ]);
 
     expect(parsed.items.some((item) => item.title === 'Trashed Login')).toBe(false);
-    expect(parsed.skipped.map((s) => [s.title, s.reason])).toEqual([
-      ['My Identity', 'unsupported_category'],
-      ['Passport PDF', 'unsupported_category'],
-      ['Checking Bank', 'unsupported_category'],
-      ['Solana Seed', 'dedicated_key_flow'],
-      ['Passkey Only Site', 'dedicated_key_flow'],
-      ['Empty Note', 'empty'],
+    // What stays out: the wallet for its own road, a passkey with nothing else, a thing that is only a
+    // file (named), and what is empty.
+    expect(parsed.skipped.map((s) => [s.title, s.reason, s.unreadFields])).toEqual([
+      ['Passport PDF', 'fields_unread', ['passport.pdf']],
+      ['Solana Seed', 'dedicated_key_flow', undefined],
+      ['Passkey Only Site', 'dedicated_key_flow', undefined],
+      ['Empty Note', 'empty', undefined],
     ]);
   });
 
@@ -563,14 +657,15 @@ describe('1Password .csv parser', () => {
       'Deleted One,eve,SYNTH_PW_03,,https://gone.example.test,,Login,,false,true,',
       'SSH Item,,,,,,SSH Key,,,,',
       'Card Item,,,,,,Credit Card,,,,',
+      'Router Item,,SYNTH_WIFI_PW,,,,Wireless Router,,,,',
     ].join('\n');
 
     const parsed = await parsePasswordManagerImportBytes('1p-export.csv', new TextEncoder().encode(csv));
     expect(parsed.format).toBe('onepassword_csv');
     expect(parsed.sourceTag).toBe('1password');
-    expect(parsed.items).toHaveLength(2);
-    // Five rows, one of them deleted.
-    expect(parsed.totalCount).toBe(4);
+    expect(parsed.items).toHaveLength(3);
+    // Six rows, one of them deleted.
+    expect(parsed.totalCount).toBe(5);
 
     const item = parsed.items[0];
     expect(item.suggestedName).toBe('PORTAL_DEMO');
@@ -582,6 +677,9 @@ describe('1Password .csv parser', () => {
     expect(item.fields.find((f) => f.fieldName === 'environment')?.value).toBe('staging');
     expect(parsed.items[1].title).toBe('Archived One');
     expect(parsed.items[1].tags).toEqual(['team-alpha', 'archived']);
+    // Any other kind of row comes in with the columns it has.
+    expect(parsed.items[2].category).toBe('other');
+    expect(parsed.items[2].fields.map((f) => [f.fieldName, f.value])).toEqual([['password', 'SYNTH_WIFI_PW']]);
     // A CSV export has no column for a key or a card's number.
     expect(parsed.skipped.map((s) => [s.title, s.reason])).toEqual([
       ['SSH Item', 'unsupported_category'],
@@ -683,7 +781,23 @@ describe('Bitwarden .json parser', () => {
             code: '321',
           },
         },
-        { id: 'i5', type: 4, name: 'Passport ID', deletedDate: null },
+        {
+          id: 'i5',
+          type: 4,
+          name: 'Passport ID',
+          deletedDate: null,
+          identity: {
+            title: 'Dr',
+            firstName: 'Demo',
+            middleName: null,
+            lastName: 'Person',
+            address1: '1 Test Street',
+            address2: null,
+            city: 'Testville',
+            passportNumber: 'X0000000',
+            licenseNumber: '',
+          },
+        },
         {
           id: 'i6',
           type: 5,
@@ -696,6 +810,16 @@ describe('Bitwarden .json parser', () => {
           },
         },
         { id: 'i7', type: 1, name: 'Deleted Login', deletedDate: '2026-10-01T00:00:00Z', login: { password: 'x' } },
+        // A kind of item that came later: its own object is read by its keys.
+        {
+          id: 'i8',
+          type: 9,
+          name: 'Later Bank',
+          deletedDate: null,
+          bankAccount: { bankName: 'Demo Bank', accountNumber: '000123', pin: 1234, branch: { city: 'Testville' } },
+          attachments: [{ id: 'a1', fileName: 'statement.pdf' }],
+        },
+        { id: 'i9', type: 9, name: 'Only A File', deletedDate: null, attachments: [{ id: 'a2', fileName: 'only.bin' }] },
       ],
     };
 
@@ -705,9 +829,11 @@ describe('Bitwarden .json parser', () => {
     );
     expect(parsed.format).toBe('bitwarden_json');
     expect(parsed.sourceTag).toBe('bitwarden');
-    expect(parsed.items).toHaveLength(4);
-    // Seven in the file, one of them deleted.
-    expect(parsed.totalCount).toBe(6);
+    expect(parsed.items).toHaveLength(6);
+    // Nine in the file, one of them deleted.
+    expect(parsed.totalCount).toBe(8);
+    expect(parsed.items.length + parsed.skipped.length).toBe(parsed.totalCount);
+    const titled = (title: string) => parsed.items.find((item) => item.title === title)!;
 
     const gh = parsed.items[0];
     expect(gh.suggestedName).toBe('GITHUB_DEMO');
@@ -746,7 +872,7 @@ describe('Bitwarden .json parser', () => {
       ['brand', 'Visa'],
     ]);
 
-    const sshKey = parsed.items[3];
+    const sshKey = titled('Prod SSH');
     expect(sshKey.category).toBe('ssh_key');
     expect(sshKey.defaultField).toBe('private_key');
     expect(sshKey.fields.map((f) => [f.fieldName, f.value])).toEqual([
@@ -755,9 +881,33 @@ describe('Bitwarden .json parser', () => {
       ['fingerprint', 'SHA256:synthetic-fingerprint'],
     ]);
 
-    expect(parsed.skipped.map((s) => [s.title, s.reason])).toEqual([
-      ['Passkey Only Account', 'dedicated_key_flow'],
-      ['Passport ID', 'unsupported_category'],
+    // An identity is an ordinary item: every plain value under its own key, the empty ones left out.
+    const identity = titled('Passport ID');
+    expect(identity.category).toBe('other');
+    expect(identity.suggestedName).toBe('PASSPORT_ID');
+    expect(identity.fields.map((f) => [f.fieldName, f.value])).toEqual([
+      ['title', 'Dr'],
+      ['first_name', 'Demo'],
+      ['last_name', 'Person'],
+      ['address1', '1 Test Street'],
+      ['city', 'Testville'],
+      ['passport_number', 'X0000000'],
+    ]);
+    expect(identity.unreadFields).toEqual([]);
+
+    // So is a kind that came later; what is no plain value, and an attachment, are named.
+    const later = titled('Later Bank');
+    expect(later.category).toBe('other');
+    expect(later.fields.map((f) => [f.fieldName, f.value])).toEqual([
+      ['bank_name', 'Demo Bank'],
+      ['account_number', '000123'],
+      ['pin', '1234'],
+    ]);
+    expect(later.unreadFields).toEqual(['branch', 'statement.pdf']);
+
+    expect(parsed.skipped.map((s) => [s.title, s.reason, s.unreadFields])).toEqual([
+      ['Passkey Only Account', 'dedicated_key_flow', undefined],
+      ['Only A File', 'fields_unread', ['only.bin']],
     ]);
   });
 });
