@@ -4556,6 +4556,8 @@
     "sandbox_request_timeout": "There was no answer in time. Please try again.",
     "setup_window_closed": "The setup window closed. Please try again.",
     "sandbox_ready_timeout": "The verified Vault sandbox did not start. Check your connection, update Avibe, and retry.",
+    "context_replay_state_unavailable": "This browser couldn't save a record of this confirmation, so nothing was approved, signed or shown. Check that site storage isn't blocked or full and your device clock is right, then try again.",
+    "context_replay_contention": "Another Avibe window was confirming a Vault step at the same time, so this step didn't finish. Close extra windows or wait a moment, then try again.",
     "vault_passkey_reset_protected_items_exist": "This vault still has Protected items, so the passkey can't be reset.",
     "vault_passkey_reset_conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
     "vault_passkey_not_configured": "No passkey is set up for this vault.",
