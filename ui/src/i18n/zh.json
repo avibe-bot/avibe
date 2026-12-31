@@ -3242,6 +3242,7 @@
           "dynamic_shell": "密钥由命令生成，无法读取。",
           "ambiguous_shell": "多个文件里的密钥不一致。",
           "unreadable": "没有读取这个文件的权限。",
+          "silent": "Avibe 现在读不到这个项目的文件夹。",
           "reference": "引用的变量找不到值。",
           "helper": "密钥由脚本生成，无法读取。",
           "token": "不支持这种登录令牌。",
