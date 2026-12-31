@@ -161,3 +161,12 @@ async def test_who_does_not_manage_has_no_list_there_either(chat, turn, manageme
     viewer = management_http("viewer")
     assert viewer("GET", "/api/todos").status_code == 403
     assert mark(viewer, sid, mid, waits=True).status_code == 403
+
+
+def test_whoever_speaks_reads_of_the_list_in_the_same_words():
+    """A partner read of it, any other Session only once the user had marked something himself."""
+    from core import speaking_texts
+
+    for slip in (False, True):
+        ordinary, partner = (speaking_texts.speaking_section(handle, topics=True, slip=slip) for handle in (None, 'product'))
+        assert speaking_texts._TODOS.format(handle='sesabc1234567') in ordinary and speaking_texts._TODOS.format(handle='product') in partner
