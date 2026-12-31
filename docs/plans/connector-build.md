@@ -161,6 +161,31 @@ Publication and mirroring rules:
   `connector_runtime_manifest.proposal.json` may be pinned in a separate
   consumer PR.
 
+## Handover and local readings
+
+The program uses the `cloudflared` (`cloudflared.exe` on Windows) filename,
+registration ID and request counters. The launch specifies one loopback
+endpoint for all web traffic. A local `/origin` reading describes one name,
+not the entire configuration. Until the first delivery all names are closed.
+A readable removal cancels that name's existing streams as well as closing
+it to new requests. The other streams retain their existing lifetimes.
+
+If a whole update cannot be read, a previous complete list for this pairing
+and tunnel can be kept for 72 hours from the **first unreadable delivery**.
+It is not used merely because the program has started. A readable list ends
+the interval. The recorded end survives restarts; within a process a
+monotonic deadline also applies. Across a reboot, a slow wall clock can delay
+the end by its error. Without a usable previous list the names stay closed.
+
+During an exchange, a second launch of this program must be confirmed in
+Avibe's active process record within 120 seconds. The PID and launch ID must
+both match. This is a bound on an unconfirmed trial, not on shutdown of a
+previous version. A handover can finish bookkeeping on the next start.
+If only one process receives a revision (not observed in service), the other
+can pick up removals from the newer complete record on a delivery or the
+next `/origin` reading, including the reading at the end of the exchange.
+This cannot add names or count as delivery of that revision.
+
 ## Independent Stock Pin
 
 The packaged stock manifest `vibe/cloudflared_runtime_manifest.json` remains

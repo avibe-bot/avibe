@@ -27,6 +27,7 @@ var originFailed = errors.New("web request failed")
 
 type connector struct {
 	names                          nameTable
+	trial                          *launchTrial
 	target                         string
 	transport                      *http.Transport
 	log                            *zerolog.Logger
@@ -119,7 +120,8 @@ func (c *connector) status(w http.ResponseWriter, r *http.Request) {
 		Open       bool   `json:"open"`
 		Unreadable bool   `json:"unreadable"`
 		Until      int64  `json:"validUntil,omitempty"`
-	}{"http://" + c.target, received, open, unreadable, until})
+		Confirmed  bool   `json:"confirmed"`
+	}{"http://" + c.target, received, open, unreadable, until, c.trial.confirm()})
 }
 
 func (c *connector) ProxyHTTP(w connection.ResponseWriter, tr *tracing.TracedHTTPRequest, ws bool) (err error) {

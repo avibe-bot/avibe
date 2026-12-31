@@ -135,6 +135,18 @@ func (c *connector) readings(id uuid.UUID, tracker *tunnelstate.ConnTracker) htt
 }
 
 func run(args []string) error {
+	trial, err := newTrial(os.Getenv("AVIBE_CONNECTOR_RECORD"), os.Getenv("AVIBE_CONNECTOR_TRIAL"))
+	if err != nil {
+		return err
+	}
+	if trial != nil {
+		deadline := time.AfterFunc(trialLimit, func() {
+			if trial.expire() {
+				os.Exit(1)
+			}
+		})
+		defer deadline.Stop()
+	}
 	log := zerolog.New(os.Stderr).Level(zerolog.InfoLevel).With().Timestamp().Logger()
 	addr, origin, config, err := launch(args, os.Getenv, &log)
 	if err != nil {
@@ -150,6 +162,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	c.trial = trial
 	c.names.store = storeFor(os.Getenv("AVIBE_CONNECTOR_STATE"), os.Getenv("AVIBE_CONNECTOR_PAIRING"), config.NamedTunnel.Credentials.TunnelID.String())
 	config.Observer = connection.NewObserver(&log)
 	tracker := tunnelstate.NewConnTracker(&log)
