@@ -151,12 +151,18 @@ class EngineUnavailableError(RuntimeError):
     """The Hub path is unavailable; callers may use explicitly configured Direct mode."""
 
     def __init__(
-        self, error_key: str, *, reason: str | None = None, os_errno: int | None = None,
+        self,
+        error_key: str,
+        *,
+        reason: str | None = None,
+        os_errno: int | None = None,
+        download_failure_cause: str | None = None,
     ) -> None:
         super().__init__(error_key)
         self.error_key = error_key
         self.reason = reason
         self.os_errno = os_errno
+        self.download_failure_cause = download_failure_cause
         self.direct_mode_available = True
 
 
@@ -601,7 +607,10 @@ class EngineSupervisor:
         if binary is None:
             reason = str(managed.get("reason") or "engine_not_installed")
             raise EngineUnavailableError(
-                "models.engine.install_failed", reason=reason, os_errno=managed.get("os_errno"),
+                "models.engine.install_failed",
+                reason=reason,
+                os_errno=managed.get("os_errno"),
+                download_failure_cause=managed.get("download_failure_cause"),
             )
         install_id = Path(str(managed.get("install_dir") or binary.parent)).name
         instance_dir, runtime_secrets = self.state_store.prepare_instance(install_id)
@@ -689,6 +698,7 @@ class EngineSupervisor:
                 else None
             )
             error_reason: str | None = None
+            download_failure_cause: str | None = None
             if health == "not_installed":
                 candidate_reason = (
                     install_state.get("reason")
@@ -697,6 +707,9 @@ class EngineSupervisor:
                 )
                 if isinstance(candidate_reason, str) and candidate_reason:
                     error_reason = candidate_reason
+                candidate_cause = managed.get("download_failure_cause")
+                if isinstance(candidate_cause, str) and candidate_cause in {"offline", "disk_full", "other"}:
+                    download_failure_cause = candidate_cause
             return {
                 "host_platform": host_platform,
                 "manifest": deepcopy(launched["contract_manifest"]) if launched is not None else self.installer.contract_manifest(),
@@ -722,6 +735,7 @@ class EngineSupervisor:
                         else None
                     ),
                     "error_reason": error_reason,
+                    "download_failure_cause": download_failure_cause,
                     "download_progress": download_progress,
                 },
             }

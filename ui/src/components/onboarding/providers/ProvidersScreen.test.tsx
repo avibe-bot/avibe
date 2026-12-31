@@ -2887,4 +2887,72 @@ describe('ProvidersScreen — the engine', () => {
       vi.useRealTimers();
     }
   });
+
+  it('distinguishes disk-full and other download failure causes on both the gateway card and the open dialog Subscription tab', async () => {
+    const diskFull = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    });
+    const diskErr = new ApiCallError('engine_down', 'down');
+    diskErr.reason = 'model_hub_engine_archive_download_failed';
+    diskErr.downloadFailureCause = 'disk_full';
+    serve({ runtime: diskFull, sources: [] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    const view = renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(within(gatewayCard()).getByText('There is not enough disk space for the download. It continues by itself once there is room.')).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(gatewayCard()).getByText('磁盘空间不够，下载没有成功。腾出空间以后会自动继续。')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+
+    // Other cause (e.g. TLS cert or server refusal): card and open dialog Subscription tab share the same copy.
+    view.unmount();
+    const otherCause = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'other',
+        download_progress: null,
+      },
+    });
+    const otherErr = new ApiCallError('engine_down', 'down');
+    otherErr.reason = 'model_hub_engine_archive_download_failed';
+    otherErr.downloadFailureCause = 'other';
+    serve({ runtime: otherCause, sources: [] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(otherErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(otherCause);
+
+    const user = userEvent.setup();
+    renderScreen({ runtimeRead: readyRegion(otherCause) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(within(gatewayCard()).getByText('The download did not finish. It is tried again by itself.')).toBeTruthy();
+
+    await user.click(cardFor('openai'));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('The download did not finish. It is tried again by itself.')).toBeTruthy();
+    expect(dialog.querySelector('.setup-add-wait-icon')).toBeNull();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(dialog).getByText('下载没有成功，会自动再试。')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+  });
 });

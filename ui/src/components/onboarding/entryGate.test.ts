@@ -399,6 +399,18 @@ describe('Direct-only Antigravity admission', () => {
       engine_lifecycle: { state: 'blocked', reason: 'engine_withdrawn' },
       status: { installed_version: null, verified: false, listening: null, health: 'not_installed' },
     }],
+    ['download failed because disk is full', {
+      ...RUNTIME_OK,
+      status: {
+        installed_version: null,
+        verified: false,
+        listening: null,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    }],
     ['non-download install failure (damaged/checksum)', {
       ...RUNTIME_OK,
       status: {

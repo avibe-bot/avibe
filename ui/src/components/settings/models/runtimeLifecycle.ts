@@ -5,7 +5,7 @@
 // (see RuntimeNotStartedAction.test.tsx).
 import type { ModelsApi } from './modelsApi';
 import { foldRegionRead, type RegionRead } from './regionRead';
-import type { AgentSupply, RuntimeDependency } from './types';
+import type { AgentSupply, RuntimeDependency, RuntimeDownloadFailureCause } from './types';
 
 const FRESH_RUNTIME: unique symbol = Symbol('model-hub-fresh-runtime');
 
@@ -42,16 +42,41 @@ export const runtimeIsRunning = (runtime: RuntimeDependency): boolean =>
 export const runtimeIsDownloading = (runtime: RuntimeDependency): boolean =>
   runtime.status.health === 'installing' || runtime.status.download_progress != null;
 
+const isDownloadFailureCause = (value: unknown): value is RuntimeDownloadFailureCause =>
+  value === 'offline' || value === 'disk_full' || value === 'other';
+
+const errorDownloadFailureCauseOf = (error: unknown): RuntimeDownloadFailureCause | null => {
+  if (!error || typeof error !== 'object') return null;
+  const cause = (error as { downloadFailureCause?: unknown; download_failure_cause?: unknown }).downloadFailureCause
+    ?? (error as { download_failure_cause?: unknown }).download_failure_cause;
+  return isDownloadFailureCause(cause) ? cause : null;
+};
+
+export const runtimeDownloadFailureCause = (
+  runtime: RuntimeDependency | null | undefined,
+  error?: unknown,
+): RuntimeDownloadFailureCause | null => {
+  if (runtime && (runtimeIsRunning(runtime) || runtimeIsDownloading(runtime) || runtime.status.verified)) {
+    return null;
+  }
+  const fromError = errorDownloadFailureCauseOf(error);
+  if (fromError !== null) return fromError;
+  if (isDownloadFailureCause(runtime?.status.download_failure_cause)) {
+    return runtime.status.download_failure_cause;
+  }
+  if (
+    runtime?.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
+    || errorReasonOf(error) === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
+  ) {
+    return 'offline';
+  }
+  return null;
+};
+
 export const runtimeDownloadStopped = (
   runtime: RuntimeDependency | null | undefined,
   error?: unknown,
-): boolean => {
-  if (runtime && (runtimeIsRunning(runtime) || runtimeIsDownloading(runtime) || runtime.status.verified)) {
-    return false;
-  }
-  return runtime?.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
-    || errorReasonOf(error) === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON;
-};
+): boolean => runtimeDownloadFailureCause(runtime, error) !== null;
 
 export const runtimeNeedsDownload = (runtime: RuntimeDependency | null | undefined): boolean =>
   runtime != null && !runtime.status.verified && (
@@ -59,6 +84,7 @@ export const runtimeNeedsDownload = (runtime: RuntimeDependency | null | undefin
     || runtime.status.health === 'installing'
     || runtime.status.download_progress != null
     || runtime.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
+    || isDownloadFailureCause(runtime.status.download_failure_cause)
   );
 
 const runtimeIsWithdrawn = (runtime: RuntimeDependency): boolean => {
@@ -79,6 +105,7 @@ export const runtimePendingFirstInstall = (runtime: RuntimeDependency | null | u
     return false;
   }
   if (runtime.status.verified) return false;
+  if (runtime.status.download_failure_cause === 'disk_full') return false;
   if (runtime.status.health === 'installing' || runtime.status.download_progress != null) {
     return true;
   }

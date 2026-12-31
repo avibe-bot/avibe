@@ -27,6 +27,7 @@ from typing import IO, Any, Iterator
 
 from config.atomic_io import write_atomic
 from core.dependency_network import (
+    classify_download_failure_cause,
     dependency_error_details,
     dependency_error_message,
     fetch_bytes,
@@ -726,6 +727,11 @@ class ManagedRuntimeManager:
         if matches_manifest is not None and isinstance(pointer.get("install_dir"), str):
             with contextlib.suppress(Exception):  # noqa: BLE001
                 matches_manifest = self._verified_manifest_binary(Path(pointer["install_dir"]), manifest, archive) == binary
+        failure_cause = (
+            classify_download_failure_cause(self._download_error, os_errno=self._install_failure.os_errno)
+            if binary is None
+            else None
+        )
         return {
             "id": self.spec.runtime_id,
             "provider": self.spec.record_provider,
@@ -742,6 +748,7 @@ class ManagedRuntimeManager:
             "reason": self._install_reason if binary is None else None,
             "os_errno": self._install_failure.os_errno if binary is None else None,
             "download_error": self._download_error,
+            "download_failure_cause": failure_cause,
         }
 
     def probe_archive_reachability(self, *, timeout: float = 10.0) -> dict[str, Any]:
@@ -2290,6 +2297,9 @@ class ManagedRuntimeManager:
             else self._install_failure
         )
         self._install_failure = failure
+        failure_cause = classify_download_failure_cause(
+            self._download_error, os_errno=failure.os_errno,
+        )
         return {
             "ok": False,
             "installed": False,
@@ -2307,6 +2317,7 @@ class ManagedRuntimeManager:
             "path": None,
             "download_error": self._download_error,
             **({"os_errno": failure.os_errno} if failure.os_errno is not None else {}),
+            **({"download_failure_cause": failure_cause} if failure_cause is not None else {}),
         }
 
     def _reason(self, suffix: str) -> str:

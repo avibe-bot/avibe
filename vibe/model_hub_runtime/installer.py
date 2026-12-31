@@ -409,6 +409,11 @@ class EngineRuntimeManager(ManagedRuntimeManager):
                 logger.warning("Model Hub engine post-install retention cleanup failed", exc_info=True)
         elif result.get("ok"):
             raise JournalError("engine_stage_not_recorded")
+        else:
+            # Mirror the temporary stager's failure diagnostics back onto the parent
+            # manager so subsequent status() reads report the same closed-list cause.
+            self._install_failure = stager._install_failure
+            self._download_error = stager._download_error
         return result
 
     def packaged_archive_is_here(self) -> bool:
@@ -579,6 +584,13 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             "reason": None if binary else self._install_reason,
             "os_errno": None if binary else self._install_failure.os_errno,
             "download_error": self._download_error,
+            "download_failure_cause": (
+                None
+                if binary
+                else managed_runtime.classify_download_failure_cause(
+                    self._download_error, os_errno=self._install_failure.os_errno,
+                )
+            ),
         }
 
     @property

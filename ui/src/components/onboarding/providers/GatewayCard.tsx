@@ -12,9 +12,11 @@ import { useTranslation } from 'react-i18next';
 
 import type { GatewayAdoptionFailure } from '@/components/settings/models/gatewayAdoption';
 import { formatDownloadProgressMb } from '@/components/settings/models/runtimeLifecycle';
-import type { RuntimeDownloadProgress } from '@/components/settings/models/types';
+import type { RuntimeDownloadFailureCause, RuntimeDownloadProgress } from '@/components/settings/models/types';
 import { Button } from '@/components/ui/button';
 import type { TranslationKey } from '@/i18n/types';
+
+import { downloadFailureCopyKey } from './providerStage';
 
 export type GatewayPhase = 'idle' | 'installing' | 'starting' | 'running' | 'failed' | 'unsupported';
 
@@ -57,17 +59,18 @@ export const GatewayCard: FC<{
   failedStep?: GatewayAdoptionFailure['step'] | null;
   downloadProgress?: RuntimeDownloadProgress | null;
   downloadStopped?: boolean;
+  downloadFailureCause?: RuntimeDownloadFailureCause | null;
   onRetry?: (() => void) | null;
-}> = ({ phase, failedStep, downloadProgress, downloadStopped = false, onRetry }) => {
+}> = ({ phase, failedStep, downloadProgress, downloadStopped = false, downloadFailureCause = null, onRetry }) => {
   const { t, i18n } = useTranslation();
   const busy = BUSY.has(phase);
   const bad = phase === 'failed' || phase === 'unsupported';
   const progressMb = phase === 'installing' ? formatDownloadProgressMb(downloadProgress) : null;
-  const stoppedDownload = phase === 'failed' && downloadStopped;
+  const stoppedDownload = phase === 'failed' && (downloadStopped || downloadFailureCause !== null);
   const liveStatusLine = phase === 'installing'
     ? t('onboarding.providers.gatewayInstalling')
     : stoppedDownload
-      ? t('onboarding.providers.gatewayDownloadStopped')
+      ? t(downloadFailureCopyKey(downloadFailureCause))
       : t(PHASE_LINE[phase]);
   const statusLine = phase === 'installing' && progressMb !== null
     ? t('onboarding.providers.gatewayInstallingProgress', progressMb)

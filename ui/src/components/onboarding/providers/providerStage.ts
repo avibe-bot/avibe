@@ -30,6 +30,7 @@ import type {
   MigrationItem,
   MigrationScan,
   RuntimeDependency,
+  RuntimeDownloadFailureCause,
   Source,
   SourceKind,
 } from '@/components/settings/models/types';
@@ -129,6 +130,14 @@ export const suppliedModelCount = (source: Source): number =>
  * A refusal of the credential is named only when the server named it — the detail
  * key and the provider's status travel together.
  */
+export function downloadFailureCopyKey(
+  cause: RuntimeDownloadFailureCause | null | undefined,
+): TranslationKey {
+  if (cause === 'disk_full') return 'onboarding.providers.gatewayDownloadDiskFull';
+  if (cause === 'other') return 'onboarding.providers.gatewayDownloadFailedOther';
+  return 'onboarding.providers.gatewayDownloadStopped';
+}
+
 export function sourceCheckFailure(
   failure: { code?: string; detail?: string; upstreamStatus?: number } | null,
   options?: { unverifiedApiKey?: boolean; offlineSuspected?: boolean },
