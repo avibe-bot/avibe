@@ -1137,7 +1137,7 @@ def test_invalid_slow_store_removal_batches_are_ignored_in_full(instance, caplog
     assert not any("slow_store_removal" in line for line in caplog.messages)
 
 
-# --- the public road's word on the endpoint key (section 4b) -------------------
+# --- the public road's word on the endpoint key (section 6a) -------------------
 
 
 def _confirm(client, endpoint_id=INSTANCE_ENDPOINT, *, nonce="5a" * 32, proof=None, origin=ORIGIN, **kwargs):
@@ -1200,6 +1200,41 @@ def test_the_direct_ingress_never_confirms_itself(instance, monkeypatch):
     # Nor under any other name than the instance's own public one.
     other = _confirm(app.test_client(), origin="https://elsewhere.example")
     assert other.status_code != 200 and "current" not in (other.get_json() if other.is_json else {})
+    # Nor to the computer itself: a name the gate lets through that is not the public one.
+    local = app.test_client().get(
+        "/api/direct/confirm?n=" + "5a" * 32 + "&p=" + direct_rendezvous.confirm_proof(bytes.fromhex("5a" * 32), INSTANCE_ENDPOINT),
+        base_url="http://127.0.0.1:5123",
+    )
+    assert local.status_code == 404 and "current" not in local.get_json()
+
+
+def test_with_remote_access_turned_off_the_answer_is_not_now(instance):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))  # not withdrawn yet
+    assert _confirm(app.test_client()).get_json() == {"current": True}
+    config.remote_access.vibe_cloud.enabled = False
+    config.save()
+    answer = _confirm(app.test_client())
+    assert answer.status_code == 503 and "current" not in answer.get_json()
+
+
+def test_a_flood_costs_a_counter_and_reads_no_configuration(instance, monkeypatch):
+    from vibe import ui_server
+
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    monkeypatch.setattr(ui_server, "_direct_confirm_limited", lambda: True)
+    real = ui_server._load_remote_access_config
+    loads = []
+
+    def counted(*args, **kwargs):
+        loads.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ui_server, "_load_remote_access_config", counted)
+    assert _confirm(app.test_client()).status_code == 429
+    # The session gate reads the pairing fields for every request, from their snapshot; the route adds nothing.
+    assert all(call.get("network_only") for call in loads) and len(loads) <= 1
 
 
 @pytest.mark.parametrize("query", ["", "?n=" + "5a" * 32, "?n=xyz&p=" + "0" * 64, "?n=" + "5A" * 32 + "&p=" + "0" * 64,

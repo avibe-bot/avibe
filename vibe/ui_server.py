@@ -9992,7 +9992,7 @@ def _direct_confirm_limited() -> bool:
 def direct_confirm():
     """The public road's word on whether this instance still publishes an endpoint key.
 
-    Contract: docs/plans/remote-direct-rendezvous.md, section 4b. A client that
+    Contract: docs/plans/remote-direct-rendezvous.md, section 6a. A client that
     remembers this instance's endpoint ID asks, without a session, through the
     public name, whether that is still the ID published here: ``n`` is 32
     random bytes and ``p`` is ``confirm_proof`` of them and the ID, both as 64
@@ -10003,14 +10003,24 @@ def direct_confirm():
 
     from vibe import direct_rendezvous as rendezvous_state
 
-    config = _load_remote_access_config()
-    hostname = (_remote_access_public_host(config) or "") if config is not None else ""
-    if _is_direct_ingress_request() or not hostname or _effective_normalized_host() != hostname:
+    if _is_direct_ingress_request():
         # Never on the direct ingress: there an instance would confirm itself
         # to the very connection that was dialled from memory.
         return jsonify({"ok": False, "error": "not_found"}), 404
+    # Before any work: anybody may ask, so a flood costs a counter and no more.
     if _direct_confirm_limited():
         return _auth_rate_limit_response()
+    # The pairing fields from their cached snapshot: no copy of the whole configuration.
+    config = _load_remote_access_config(network_only=True)
+    hostname = (_remote_access_public_host(config) or "") if config is not None else ""
+    if not hostname or _effective_normalized_host() != hostname:
+        return jsonify({"ok": False, "error": "not_found"}), 404
+    if not config.remote_access.vibe_cloud.enabled:
+        # Remote access was turned off: say so at once, not when the endpoint has gone.
+        response = jsonify({"ok": False, "error": "direct_not_published"})
+        response.status_code = 503
+        response.headers["Cache-Control"] = "no-store"
+        return response
     nonce, proof = request.args.get("n") or "", request.args.get("p") or ""
     if not _HEX_64.fullmatch(nonce) or not _HEX_64.fullmatch(proof):
         return jsonify({"ok": False, "error": "invalid_request"}), 400
