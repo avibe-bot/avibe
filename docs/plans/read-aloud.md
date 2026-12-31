@@ -40,7 +40,8 @@ for, so only another tap asks for it. What has come is still heard, then the cor
 The voice's maker stalls now and then in the middle of a piece (2 of 152 calls in the evening of 2026-12-31, for up to
 9 s). The player goes on by itself; after half a second of silence the sign shows the waiting it is.
 
-Where the browser cannot (Apple's Lockdown Mode), the sound is WAV, or the player refuses before anything has sounded, the page
+An iPhone has only the managed source, and has it under Apple's Lockdown Mode too (iOS 27.2, simulator). Where a browser has
+none, the sound is WAV, or the player refuses before anything has sounded, the page
 reads in whole pieces as described above, in the same tap and for as long as the page stands.
 
 Each comes as MP3 where avibe.bot can give it (`Accept: audio/mpeg`), else as WAV: MP3 is less than half the size, and
