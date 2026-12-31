@@ -10695,7 +10695,11 @@ def remote_access_auth_callback():
         _set_device_cookie(response, device_id)
         return response
     except TooManyWaiting:
-        return _auth_rate_limit_response()
+        # Nothing was written down about this one. It may be his own, so it reads why, and what helps.
+        response = redirect(f"/new-device/wait?{urlencode({'full': 1, 'next': _safe_remote_redirect_target(next_target)})}")
+        response.delete_cookie(REMOTE_OAUTH_COOKIE_NAME, path="/", secure=True, samesite="Lax")
+        response.delete_cookie(remote_access.SESSION_COOKIE_NAME, path="/", secure=True, httponly=True, samesite="Lax")
+        return response
     except AccountSignInEnded:
         # Committed here: avibe.bot's sign-out of this account session is queued (the worker may
         # not have sent it yet, or will not for a refused pairing). The old cookie goes too.
@@ -12004,6 +12008,7 @@ def new_device_waits():
             return _new_device_link_answer({'state': state})
         return _new_device_link_answer({
             'state': state, 'until': row['waits_until'], 'known': device_guard.somebody_answers(conn, binding, row['subject'], now),
+            'invited': device_guard.of_another(conn, row['subject']),
             'device': {'name': row['display_name'], 'kind': row['kind'], 'at': row['first_at'], 'ip': row['ip'],
                        'country': row['country'], 'via': row['via']}})
 

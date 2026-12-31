@@ -7,6 +7,7 @@ import { Trans, useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
+import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
 import { KeptTail } from '../ui/kept-tail';
 import { deviceTime, recordFrom, regionName, timeParts } from './format';
@@ -129,20 +130,25 @@ export function KnockAnswers({ other = false, busy = false, onAnswer }: { other?
   );
 }
 
-/** What he reads after 「不是我」: the device is out, and what to do about the account. */
-export function AfterNo({ said }: { said: string }) {
+/** What he reads after a no: the device is out, and, where the account is his own, what to do about it. */
+export function AfterNo({ said, other = false }: { said: string; other?: boolean }) {
   return (
     <div className="flex flex-col gap-1 text-[12px] leading-relaxed">
       <p className="font-medium text-foreground">{said}</p>
-      <p className="text-muted">
-        <Trans
-          i18nKey="devices.guard.card.then"
-          components={{ go: <a href={SECURITY_URL} target="_blank" rel="noreferrer" className="whitespace-nowrap font-medium text-cyan-ink underline underline-offset-2" /> }}
-        />
-      </p>
+      {!other && (
+        <p className="text-muted">
+          <Trans
+            i18nKey="devices.guard.card.then"
+            components={{ go: <a href={SECURITY_URL} target="_blank" rel="noreferrer" className="whitespace-nowrap font-medium text-cyan-ink underline underline-offset-2" /> }}
+          />
+        </p>
+      )}
     </div>
   );
 }
+
+export const knockTitle = (t: TFunction, account: string, other: boolean) =>
+  other ? t('devices.guard.card.titleOther', { account }) : t('devices.guard.card.title');
 
 /** The question, on top of whatever page a known device has open, and on the computer that runs Avibe. It
  *  stays until it is answered or put away; put away, the device still waits in 设置 › 设备. */
@@ -163,17 +169,16 @@ export function KnockCard({ device, other = false, answer, more = 0, busy, onAns
   const from = recordFrom(t, i18n.language, device.record);
   return (
     <div
-      role="alertdialog"
-      aria-label={t('devices.guard.card.title')}
+      // It takes no focus, so it is no dialog: `NewDeviceAsk` says aloud that it is here and what became of it.
+      role="region"
+      aria-label={knockTitle(t, device.account, other)}
       data-knock-card={answer ?? 'asks'}
       className="pointer-events-auto flex w-full flex-col gap-3 rounded-xl border border-gold/40 bg-popover px-4 py-3.5 text-popover-foreground shadow-elevation-2"
     >
       <div className="flex items-start gap-3">
         <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-gold/10 text-gold-ink"><Icon size={18} /></span>
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-semibold text-foreground">
-            {other ? t('devices.guard.card.titleOther', { account: device.account }) : t('devices.guard.card.title')}
-          </div>
+          <div className="text-[13px] font-semibold text-foreground">{knockTitle(t, device.account, other)}</div>
           <div className="mt-0.5 truncate text-[13px] text-foreground">{device.name}</div>
           <div className="mt-0.5 text-[11px] leading-relaxed text-muted">
             {[other ? null : device.account, deviceTime(device.record.at, t, i18n.language, 'stamp')].filter(Boolean).join(t('devices.partSeparator'))}
@@ -185,11 +190,11 @@ export function KnockCard({ device, other = false, answer, more = 0, busy, onAns
         </button>
       </div>
       {answer === 'yes' ? (
-        <p role="status" className="text-[12px] leading-relaxed text-mint-ink">{t(other ? 'devices.guard.card.letInOther' : 'devices.guard.card.letIn')}</p>
+        <p className="text-[12px] leading-relaxed text-mint-ink">{t(other ? 'devices.guard.card.letInOther' : 'devices.guard.card.letIn')}</p>
       ) : answer === 'no' ? (
-        <div role="status"><AfterNo said={t('devices.guard.card.keptOut')} /></div>
+        <AfterNo said={t('devices.guard.card.keptOut')} other={other} />
       ) : answer === 'expired' ? (
-        <p role="status" className="text-[12px] leading-relaxed text-muted">{t('devices.guard.card.expired')}</p>
+        <p className="text-[12px] leading-relaxed text-muted">{t('devices.guard.card.expired')}</p>
       ) : (
         <>
           {answer === 'failed' && <p role="alert" className="text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.card.failed')}</p>}
@@ -201,77 +206,105 @@ export function KnockCard({ device, other = false, answer, more = 0, busy, onAns
   );
 }
 
-/** Where the card stands: on top of the page, clear of the status bar, never wider than a phone. */
+/** Where the card stands: on top of the page, clear of the status bar and of the Desktop app's title bar, never wider than a phone.
+ *  A press on it is none on the page: a dialog that is open under it stays open, with what he has typed. */
 export function KnockPlace({ children }: { children: ReactNode }) {
+  const place = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const at = place.current;
+    const mine = (event: Event) => event.stopPropagation();
+    at?.addEventListener('pointerdown', mine);
+    return () => at?.removeEventListener('pointerdown', mine);
+  }, []);
   return (
-    <div className="pointer-events-none fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top))] z-[70] flex justify-center">
+    <div ref={place} className="pointer-events-none fixed inset-x-3 top-[calc(var(--shell-titlebar-inset,0px)+max(0.75rem,env(safe-area-inset-top)))] z-[70] flex justify-center">
       <div className="w-full max-w-[420px] motion-pop-in">{children}</div>
     </div>
   );
 }
 
-export type WaitState = 'waiting' | 'refused' | 'expired' | 'left';
+export type WaitState = 'waiting' | 'refused' | 'expired' | 'left' | 'full';
 
 /** What the new device itself shows after the sign-in, before anything of this Avibe: that it is new, by
  *  which name it is asked about, and the ways in, one beside the other. Both are answered elsewhere and need
  *  nothing here. */
-export function WaitingPage({ device, state = 'waiting', until, known = true, offline = false, onSignOut, onAgain }: {
-  device: NewDevice;
+export function WaitingPage({ device, state = 'waiting', until, known = true, invited = false, offline = false, failed = false, onSignOut, onAgain }: {
+  /** Null where nothing was written down, because too many wait already. */
+  device: NewDevice | null;
   state?: WaitState;
   /** Until when the request stands. */
   until?: string;
-  /** He has a device that may answer. */
+  /** This account has a confirmed device of its own. */
   known?: boolean;
+  /** The account is not the owner's: the computer is not his, and the owner may answer. */
+  invited?: boolean;
+  /** Signing out did not go through. */
+  failed?: boolean;
   offline?: boolean;
   onSignOut?: () => void;
   onAgain?: () => void;
 }) {
   const { t, i18n } = useTranslation();
-  const Icon = kindIcon[device.kind];
+  const Icon = kindIcon[device?.kind ?? 'other'];
   const signOut = (
     <button type="button" onClick={onSignOut} className="text-[12px] text-muted underline-offset-2 hover:text-foreground hover:underline">{t('devices.guard.wait.signOut')}</button>
   );
-  if (state !== 'waiting') {
+  const failure = failed && <p role="alert" className="mt-4 text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.failed')}</p>;
+  // It changes by itself while nobody touches it: what it says now is read out.
+  const said = useRef<HTMLHeadingElement>(null);
+  const over = state !== 'waiting' || !device;
+  const waited = useRef(!over);
+  useEffect(() => {
+    if (over && waited.current) said.current?.focus();
+    waited.current = !over;
+  }, [over]);
+  if (state !== 'waiting' || !device) {
     return (
       <main data-wait-page={state} className="flex min-h-screen items-center justify-center bg-background px-6 text-foreground">
         <div className="w-full max-w-md">
           <div className="mb-6 grid size-12 place-items-center rounded-2xl border border-edge bg-field"><Icon className="size-5 text-muted" /></div>
-          <p className="text-balance text-[15px] leading-relaxed text-foreground">{t(state === 'refused' ? 'devices.guard.wait.refused' : state === 'left' ? 'devices.guard.wait.left' : 'devices.guard.wait.expired')}</p>
+          <h1 ref={said} tabIndex={-1} className="text-balance text-[15px] font-normal leading-relaxed text-foreground outline-none">
+            {t(state === 'refused' ? 'devices.guard.wait.refused' : state === 'left' ? 'devices.guard.wait.left' : state === 'full' ? 'devices.guard.wait.full' : 'devices.guard.wait.expired')}
+          </h1>
+          {failure}
           <div className="mt-7 flex flex-wrap items-center gap-4">
             {state !== 'refused' && <Button variant="brand" onClick={onAgain}>{t('devices.guard.wait.again')}</Button>}
-            {state !== 'left' && signOut}
+            {state !== 'left' && state !== 'full' && signOut}
           </div>
         </div>
       </main>
     );
   }
   const ways: Array<{ id: string; icon: typeof Globe; name: string; how: string; off?: boolean }> = [
-    { id: 'known', icon: Smartphone, name: t('devices.guard.wait.known'), how: t(known ? 'devices.guard.wait.knownHow' : 'devices.guard.wait.knownNone'), off: !known },
-    { id: 'host', icon: Laptop, name: t('devices.guard.wait.host'), how: t('devices.guard.wait.hostHow') },
+    ...(known || !invited ? [{ id: 'known', icon: Smartphone, name: t('devices.guard.wait.known'), how: t(known ? 'devices.guard.wait.knownHow' : 'devices.guard.wait.knownNone'), off: !known }] : []),
+    invited
+      ? { id: 'owner', icon: ShieldCheck, name: t('devices.guard.wait.owner'), how: t('devices.guard.wait.ownerHow') }
+      : { id: 'host', icon: Laptop, name: t('devices.guard.wait.host'), how: t('devices.guard.wait.hostHow') },
   ];
+  const either = ways.filter((way) => !way.off).length > 1;
   return (
     <main data-wait-page="waiting" className="flex min-h-screen items-center justify-center bg-background px-5 py-8 text-foreground">
       <div className="w-full max-w-md md:max-w-2xl">
         {offline && <p role="alert" className="mb-5 rounded-lg border border-gold/40 bg-gold/10 px-3.5 py-2 text-[12px] leading-relaxed text-foreground">{t('devices.guard.wait.offline')}</p>}
         <div className="mb-5 grid size-12 place-items-center rounded-2xl border border-edge bg-field"><Icon className="size-5 text-muted" /></div>
         <h1 className="text-xl font-semibold text-foreground">{t('devices.guard.wait.title')}</h1>
-        <p className="mt-2 text-[14px] leading-relaxed text-muted">{t('devices.guard.wait.lead')}</p>
+        <p className="mt-2 text-[14px] leading-relaxed text-muted">{t(invited ? 'devices.guard.wait.leadInvited' : 'devices.guard.wait.lead')}</p>
         <p className="mt-4 text-[13px] text-foreground">
           <span className="text-muted">{t('devices.guard.wait.thisDevice')}</span>
           <span className="ml-2 font-medium">{[device.name, device.record.country && regionName(device.record.country, i18n.language)].filter(Boolean).join(t('devices.partSeparator'))}</span>
         </p>
         <div className="mt-6 flex items-center justify-between gap-3">
-          <span data-wait-ways="" className="text-[12px] font-semibold text-muted">{t('devices.guard.wait.ways')}</span>
-          <span role="status" data-wait-listening="" className="inline-flex items-center gap-1.5 text-[12px] text-muted">
+          {either ? <span data-wait-ways="" className="text-[12px] font-semibold text-muted">{t('devices.guard.wait.ways')}</span> : <span />}
+          {!offline && <span role="status" data-wait-listening="" className="inline-flex items-center gap-1.5 text-[12px] text-muted">
             <span className="relative flex size-2">
               <span className="absolute inline-flex size-full rounded-full bg-mint opacity-60 motion-safe:animate-ping" />
               <span className="relative inline-flex size-2 rounded-full bg-mint" />
             </span>
             {t('devices.guard.wait.listening')}
-          </span>
+          </span>}
         </div>
         {/* One beside the other where there is room, one under the other on a phone; one surface, hairlines between. */}
-        <ul className="mt-2 overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0 md:grid md:grid-cols-2">
+        <ul className={cn('mt-2 overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0', ways.length > 1 && 'md:grid md:grid-cols-2')}>
           {ways.map((way) => (
             <li key={way.id} data-wait-way={way.id} className="flex items-center gap-3 border-b border-border px-4 py-3 last:border-b-0 md:flex-col md:items-start md:gap-2.5 md:border-b-0 md:border-r md:px-4 md:py-4 md:last:border-r-0">
               <span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${way.off ? 'bg-field text-muted/60' : 'bg-field text-muted'}`}><way.icon size={18} /></span>
@@ -282,9 +315,10 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, of
             </li>
           ))}
         </ul>
-        <p className="mt-2.5 text-[12px] leading-relaxed text-muted">
-          <Trans i18nKey="devices.guard.wait.noScreen" components={{ command: <code className="rounded bg-field px-1 py-0.5 font-mono text-[11px] text-foreground" /> }} />
-        </p>
+        {!invited && <p className="mt-2.5 text-[12px] leading-relaxed text-muted">
+          <Trans i18nKey="devices.guard.wait.noScreen" components={{ command: <code className="whitespace-nowrap rounded bg-field px-1 py-0.5 font-mono text-[11px] text-foreground" /> }} />
+        </p>}
+        {failure}
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
           {until ? <span className="text-[12px] text-muted">{t('devices.guard.wait.until', { time: untilText(t, i18n.language, until) })}</span> : <span />}
           {signOut}

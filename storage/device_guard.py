@@ -174,11 +174,16 @@ def state_of(row, now: int) -> str:
     return "refused" if row["standing"] == REFUSED else "in"
 
 
+def of_another(conn, subject: str) -> bool:
+    """An account that is not the owner's, as far as he was named here."""
+    owner = owner_of(conn)
+    return owner is not None and subject != owner
+
+
 def somebody_answers(conn, binding: str, subject: str, now: int) -> bool:
-    """Whether a confirmed device of this account, or of the owner, could say yes. That there is one, not which."""
-    accounts = [each for each in {subject, owner_of(conn)} if each]
+    """Whether this account has a confirmed device of its own that could say yes. That there is one, not which."""
     return conn.scalar(select(known.c.key).select_from(known.join(sessions, sessions.c.session_id == known.c.session_id)).where(
-        known.c.binding == binding, known.c.standing == KNOWN, known.c.subject.in_(accounts),
+        known.c.binding == binding, known.c.standing == KNOWN, known.c.subject == subject,
         sessions.c.cookie_exp > now, sessions.c.expires_at > now).limit(1)) is not None
 
 

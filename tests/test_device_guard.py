@@ -140,13 +140,15 @@ def test_who_may_answer(install, monkeypatch, his):  # noqa: F811
     member = knock(install, monkeypatch, "member", role="member", source="email")
     theirs = waiting(his)[0]
     assert theirs["group"] == "others" and theirs["account"]["email"] == "member@test.invalid"
+    assert (stands(member)["known"], stands(member)["invited"]) == (False, True), "nobody but the owner can let him in yet"
     assert answer(his, theirs["id"], True).get_json() == {"state": "yes"}
     sign_in(monkeypatch, install, member, "member", role="member", source="email")
     # A member answers for his own next device, and for nobody else's.
     knock(install, monkeypatch, "member", role="member", source="email")
     own, = waiting(member)
     assert own["group"] == "mine"
-    knock(install, monkeypatch)
+    of_owner = stands(knock(install, monkeypatch))
+    assert (of_owner["known"], of_owner["invited"]) == (True, False)
     owners = next(row for row in waiting(his) if row["group"] == "mine")
     assert answer(member, owners["id"], True).get_json() == {"state": "gone"} and len(waiting(his)) == 2
     assert answer(member, own["id"], True).get_json() == {"state": "yes"}
@@ -222,7 +224,13 @@ def test_the_terminal_lets_one_in(install, monkeypatch, his, capsys):  # noqa: F
     monkeypatch.setattr("builtins.input", lambda _question: next(said))
     assert remote_allow.waiting_count(install) == 2 and remote_allow.run() == 0
     assert (stands(first)["state"], stands(second)["state"]) == ("in", "refused")
-    assert "203.0.113.24" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "203.0.113.24" in said and "with your account" in said
+    knock(install, monkeypatch, "member", role="member", source="email")
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda question: asked.append(question) or "no")
+    assert remote_allow.run() == 0
+    assert asked[0].startswith("It is signed in as member@test.invalid.") and "with your account" not in capsys.readouterr().out
 
 
 def test_turning_it_off_is_no_silent_yes(install, monkeypatch, his):  # noqa: F811
@@ -299,13 +307,12 @@ def test_the_link_in_the_mail_refuses_who_still_waits(install, monkeypatch, his)
 
 
 def test_strangers_cannot_fill_the_list(install, monkeypatch, his):  # noqa: F811
-    monkeypatch.setattr(ui_server, "_auth_rate_limited", lambda: False)
+    monkeypatch.setattr(ui_server, "_auth_rate_limited", lambda **_: False)
     for _ in range(device_guard.MAX_WAITING):
         knock(install, monkeypatch)
     browser = new_browser()
-    with pytest.raises(AssertionError):
-        sign_in(monkeypatch, install, browser)
-    assert len(waiting(his)) == device_guard.MAX_WAITING
+    assert sign_in(monkeypatch, install, browser).headers["Location"] == "/new-device/wait?full=1&next=%2Finbox"
+    assert len(waiting(his)) == device_guard.MAX_WAITING and stands(browser) == {"state": "none"} and not is_in(browser)
     answer(his, waiting(his)[0]["id"], False)
     assert sign_in(monkeypatch, install, browser).headers["Location"].startswith("/new-device/wait")
 

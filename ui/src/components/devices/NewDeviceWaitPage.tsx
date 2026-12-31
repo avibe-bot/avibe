@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { apiFetch } from '@/lib/apiFetch';
+import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import { WaitingPage, type NewDevice, type WaitState } from './NewDevice';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
-type Stand = { state: WaitState; device: NewDevice; until?: string; known: boolean };
+type Stand = { state: WaitState; device: NewDevice; until?: string; known: boolean; invited: boolean };
+/** Then nobody answered, and it is asked again. */
+const DEADLINE_MS = 12_000;
 const ASK_MS = 3_000;
 /** Nobody answers a page left open all day every three seconds. */
 const ASK_LATER_MS = 15_000;
@@ -18,6 +20,9 @@ export function NewDeviceWaitPage() {
   const [stand, setStand] = useState<Stand | null>(null);
   const [offline, setOffline] = useState(false);
   const [left, setLeft] = useState(false);
+  const [failed, setFailed] = useState(false);
+  // Too many wait already: nothing was written down about this one, so there is nothing to ask after.
+  const [full] = useState(() => new URLSearchParams(window.location.search).has('full'));
   const unnamed = t('devices.kindName.other');
 
   const signIn = useCallback(() => {
@@ -26,16 +31,18 @@ export function NewDeviceWaitPage() {
   }, []);
 
   useEffect(() => {
-    if (left) return undefined;
+    if (left || full) return undefined;
     let over = false;
     let timer: number | undefined;
     let asked = 0;
     const ask = async () => {
       window.clearTimeout(timer);
       try {
-        const response = await apiFetch('/auth/new-device/wait', { cache: 'no-store' });
-        if (!response.ok) throw new Error(String(response.status));
-        const body = await response.json() as Record<string, unknown> & { device?: Record<string, unknown> };
+        const body = await withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
+          const response = await apiFetch('/auth/new-device/wait', { cache: 'no-store', signal });
+          if (!response.ok) throw new Error(String(response.status));
+          return await response.json() as Record<string, unknown> & { device?: Record<string, unknown> };
+        });
         if (over) return;
         setOffline(false);
         // Confirmed: through the ordinary door. Nothing asked for here: that door says who may come in.
@@ -47,7 +54,7 @@ export function NewDeviceWaitPage() {
         const record = recordFromWire(body.device);
         if (record && (body.state === 'waiting' || body.state === 'refused' || body.state === 'expired')) {
           setStand({
-            state: body.state, known: body.known === true, until: typeof body.until === 'number' ? new Date(body.until * 1000).toISOString() : undefined,
+            state: body.state, known: body.known === true, invited: body.invited === true, until: typeof body.until === 'number' ? new Date(body.until * 1000).toISOString() : undefined,
             device: { name: String(body.device?.name || unnamed), kind: deviceKindFromWire(body.device?.kind), account: '', record },
           });
           if (body.state !== 'waiting') return;
@@ -67,24 +74,37 @@ export function NewDeviceWaitPage() {
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', again);
     };
-  }, [left, signIn, unnamed]);
+  }, [full, left, signIn, unnamed]);
 
   const leave = async () => {
+    setFailed(false);
     try {
-      await apiFetch('/auth/new-device/leave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      await withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
+        const response = await apiFetch('/auth/new-device/leave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal });
+        if (!response.ok) throw new Error(String(response.status));
+      });
+      setLeft(true);
     } catch {
-      // It ends by itself within the day.
+      setFailed(true);  // It still waits, and somebody could still let it in.
     }
-    setLeft(true);
   };
 
-  if (!stand) return <main aria-busy="true" className="min-h-screen bg-background" />;
+  if (full) return <WaitingPage device={null} state="full" onAgain={signIn} />;
+  if (!stand) {
+    return (
+      <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background px-6">
+        {offline && <p role="alert" className="max-w-md rounded-lg border border-gold/40 bg-gold/10 px-3.5 py-2 text-[12px] leading-relaxed text-foreground">{t('devices.guard.wait.offline')}</p>}
+      </main>
+    );
+  }
   return (
     <WaitingPage
       device={stand.device}
       state={left ? 'left' : stand.state}
       until={stand.until}
       known={stand.known}
+      invited={stand.invited}
+      failed={failed}
       offline={offline}
       onSignOut={() => void leave()}
       onAgain={signIn}

@@ -37,6 +37,8 @@ export class LostAnswer extends Error {
   }
 }
 
+/** An answer about a new device, and its switch: then the page says that it did not go through, and looks how it stands. */
+const GUARD_DEADLINE_MS = 20_000;
 const PREVIEW_DEADLINE_MS = 10_000;
 
 async function postWithDeadline(path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -205,13 +207,13 @@ export const devicesApi = {
   },
   /** How it stands afterwards: somebody else may have answered, or nobody in time. */
   answerWaiting: async (id: string, yes: boolean): Promise<'yes' | 'no' | 'expired' | 'gone'> => {
-    const { state } = await post(`/api/devices/waiting/${encodeURIComponent(id)}`, { yes });
+    const { state } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post(`/api/devices/waiting/${encodeURIComponent(id)}`, { yes }, signal));
     if (state === 'yes' || state === 'no' || state === 'expired' || state === 'gone') return state;
     throw new DevicesApiError(200, 'unknown_answer', {});
   },
   /** Answers how many devices count as confirmed from now. */
   setGuard: async (on: boolean): Promise<number> => {
-    const { body } = await call('/api/devices/guard', { method: 'PUT', body: { on } });
+    const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on }, signal }));
     return typeof body.known === 'number' ? body.known : 0;
   },
   signOut: async (id: string) => signOutAnswer(await post(`/api/devices/${encodeURIComponent(id)}/sign-out`)),

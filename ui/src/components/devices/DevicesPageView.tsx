@@ -23,7 +23,7 @@ import { KeptTail } from '../ui/kept-tail';
 import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, signedInText, timeParts, unrecognized, upperFirst } from './format';
-import { GuardRow, KnockAnswers, recordSeen, recordYes } from './NewDevice';
+import { AfterNo, GuardRow, KnockAnswers, recordSeen, recordYes } from './NewDevice';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
 import { RebindDialogs } from './RebindViews';
 import { ThisDeviceRouteBand, ThisDeviceRouteSkeleton } from './ThisDeviceRouteBand';
@@ -39,7 +39,7 @@ import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
   AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, GuardState, OptimizeState, ProxyAccess, Reach, RebindDialog,
-  ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth,
+  ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth, WaitingAnswer,
 } from './types';
 
 const functionKeys = {
@@ -188,6 +188,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   guard?: GuardState;
   /** Whether it is on, for everybody: what signing a device out means follows from it. */
   guardOn?: boolean;
+  /** The waiting device answered in its detail a moment ago. */
+  answering?: WaitingAnswer;
 };
 
 /** Content a design frame draws inside the shipped detail and 「添加设备」 so a proposal is reviewed
@@ -631,7 +633,8 @@ function ActivityRow({ item, wide }: { item: DeviceActivity; wide?: boolean }) {
 }
 
 /** A device's detail: where it is, what it offers, what it did lately, one way out. */
-function DeviceDetail({ device, account, member, healthHistory, proposed, guardOn = false, actions }: {
+function DeviceDetail({ device, account, member, healthHistory, proposed, guardOn = false, answer, actions }: {
+  answer?: WaitingAnswer['answer'];
   device: Device; account?: string; member: boolean; healthHistory?: boolean | null; proposed?: ReactNode; actions: DevicesPageActions;
   /** New devices need a yes, so signing in again does not bring this one back by itself. */
   guardOn?: boolean;
@@ -771,7 +774,9 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
         {device.waiting && (
           // The same question as on the card, the same two answers.
           <div className="border-t border-border px-6 py-4 max-md:px-5">
-            <KnockAnswers other={device.group === 'others'} onAnswer={(yes) => actions.onAnswerWaiting?.(device.id, yes)} />
+            {answer === 'no'
+              ? <div role="status"><AfterNo said={t('devices.guard.card.keptOut')} other={device.group === 'others'} /></div>
+              : <KnockAnswers other={device.group === 'others'} busy={answer === 'busy'} onAnswer={(yes) => actions.onAnswerWaiting?.(device.id, yes)} />}
           </div>
         )}
         {device.kind !== 'host' && !device.waiting && (
@@ -923,7 +928,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 
 export function DevicesPageView({
   reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, view = 'page', add, proposal, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -937,7 +942,9 @@ export function DevicesPageView({
   const mine = effectiveDevices.filter((each) => each.group === 'mine');
   const others = effectiveDevices.filter((each) => each.group === 'others');
   const unattributed = effectiveDevices.filter((each) => each.group === 'unattributed');
-  const opened = effectiveDevices.find((each) => each.id === detail);
+  // Refused, it has left the list and is still read.
+  const answered = answering?.device.id === detail ? answering : undefined;
+  const opened = effectiveDevices.find((each) => each.id === detail) ?? answered?.device;
   const owner = viewer === 'owner';
   const account = viewerAccount;
   const on = reach.state === 'on';
@@ -1259,7 +1266,7 @@ export function DevicesPageView({
       )}
 
       {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />}
-      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} actions={actions} />}
+      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}

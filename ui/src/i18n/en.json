@@ -10750,6 +10750,10 @@
       "wait": {
         "title": "This is a new device",
         "lead": "It can open this Avibe once you confirm it.",
+        "leadInvited": "It can open this Avibe once its owner allows it.",
+        "owner": "The owner of this Avibe",
+        "ownerHow": "Ask them to open Avibe and tap “Allow”",
+        "full": "Too many new devices are already waiting, so this one cannot come in for now. Answer them first on a device you use, or on the computer that runs Avibe, then sign in again.",
         "thisDevice": "This device",
         "ways": "Either way works",
         "known": "A device you use",

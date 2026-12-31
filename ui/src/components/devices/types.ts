@@ -98,6 +98,8 @@ export type DeviceRecord = {
 /** 「新设备需要我确认」 as the page shows it. `justOn`: turned on a moment ago here, with how many devices count as
  *  confirmed from now. Absent for whoever may not turn it. */
 export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boolean; failed?: boolean };
+/** A device that was answered in its detail: refused, it stays open there until what to do next is read. */
+export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };
 
 export type ActivityEvent =
   | { kind: 'signedIn' }

@@ -21,6 +21,7 @@ TEXT = {
     "off": "New devices do not need your confirmation: the switch under Settings > Devices is off.",
     "none": "No device is waiting.",
     "question": "Is this you? Type yes to let it in, no to refuse it, or press Enter to leave it waiting: ",
+    "question_other": "It is signed in as {email}. Type yes to allow it, no to refuse it, or press Enter to leave it waiting: ",
     "yes": "It is let in.",
     "no": "It is refused.",
     "after_no": "Somebody is signing in with your account. At avibe.bot, under Account security, sign out other devices, then change how you sign in.",
@@ -62,13 +63,14 @@ def run() -> int:
     with engine.connect() as conn:
         rows = device_guard.waiting(conn, binding, None, int(time.time()))
         on = device_guard.is_on(conn)
+        others = {row["key"] for row in rows if device_guard.of_another(conn, row["subject"])}
     if not rows:
         print(TEXT["none" if on else "off"])
         return 0
     for row in rows:
         print(_facts(row))
         try:
-            said = input(TEXT["question"]).strip().lower()
+            said = input(TEXT["question_other"].format(email=row["email"]) if row["key"] in others else TEXT["question"]).strip().lower()
         except (EOFError, KeyboardInterrupt):
             print()
             return 1
@@ -83,7 +85,7 @@ def run() -> int:
             end_confirmed_device(config, binding, row["key"], actor="host")
             state = "no"
         print(TEXT[state])
-        if state == "no":
+        if state == "no" and row["key"] not in others:
             print(TEXT["after_no"])
     return 0
 

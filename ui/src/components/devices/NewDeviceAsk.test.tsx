@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '../../i18n';
 import { announceDevicesWaiting } from '../../lib/devicesWaiting';
-import { NewDeviceAsk } from './NewDeviceAsk';
+import { Dialog, DialogContent, DialogTitle } from '../ui/dialog';
+import { NewDeviceAsk, NO_ANSWER_MS } from './NewDeviceAsk';
 import type { Device } from './types';
 
 const api = vi.hoisted(() => ({ waiting: vi.fn(), answerWaiting: vi.fn() }));
@@ -15,6 +16,9 @@ const knock = (id: string, more: Partial<Device> = {}): Device => ({
   record: { at: new Date().toISOString(), country: 'CN', ip: '203.0.113.24', seen: 'tunnel' }, waiting: { until: new Date(Date.now() + 86_400_000).toISOString() }, ...more,
 });
 let list: Device[];
+const card = () => document.querySelector('[data-knock-card]');
+/** The finger that was on its way to something else is gone. */
+const settled = () => act(async () => { await new Promise((done) => setTimeout(done, NO_ANSWER_MS + 30)); });
 
 describe('the question about a new device, on whatever page is open', () => {
   beforeEach(async () => {
@@ -29,21 +33,24 @@ describe('the question about a new device, on whatever page is open', () => {
     render(<NewDeviceAsk />);
     expect(await screen.findByText('一台新设备等你确认')).toBeTruthy();
     expect(screen.getByText('中国 · 203.0.113.24')).toBeTruthy();
+    await settled();
     vi.useFakeTimers({ shouldAdvanceTime: true });
     fireEvent.click(screen.getByRole('button', { name: '是我' }));
     expect(await screen.findByText('已确认。')).toBeTruthy();
     expect(api.answerWaiting).toHaveBeenCalledWith('a', true);
     await act(async () => { await vi.advanceTimersByTimeAsync(2_700); });
-    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(card()).toBeNull();
   });
 
   it('keeps what to do next after a no until it is put away', async () => {
     render(<NewDeviceAsk />);
-    fireEvent.click(await screen.findByRole('button', { name: '不是我' }));
+    await screen.findByText('Safari a');
+    await settled();
+    fireEvent.click(screen.getByRole('button', { name: '不是我' }));
     expect(await screen.findByText('已拒绝。')).toBeTruthy();
     expect(screen.getByRole('link', { name: '账号安全' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '收起' }));
-    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(card()).toBeNull();
   });
 
   it('asks about another account by its name, one after the other', async () => {
@@ -51,8 +58,10 @@ describe('the question about a new device, on whatever page is open', () => {
     render(<NewDeviceAsk />);
     expect(await screen.findByText('sara@example.test 的一台新设备等你确认')).toBeTruthy();
     expect(screen.getByText('还有 1 台等你确认')).toBeTruthy();
+    await settled();
     fireEvent.click(screen.getByRole('button', { name: '不允许' }));
     expect(await screen.findByText('已拒绝。')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '收起' }));
     expect(await screen.findByText('Safari b')).toBeTruthy();
   });
@@ -62,21 +71,69 @@ describe('the question about a new device, on whatever page is open', () => {
     await screen.findByText('Safari a');
     list = [];
     act(() => announceDevicesWaiting());
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    await waitFor(() => expect(card()).toBeNull());
     list = [knock('c')];
     act(() => announceDevicesWaiting());
     fireEvent.click(await screen.findByRole('button', { name: '收起' }));
     act(() => announceDevicesWaiting());
     await waitFor(() => expect(api.waiting).toHaveBeenCalledTimes(4));
-    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(card()).toBeNull();
   });
 
   it('says when the answer did not go through, and can be asked again', async () => {
     api.answerWaiting.mockRejectedValueOnce(new Error('offline'));
     render(<NewDeviceAsk />);
-    fireEvent.click(await screen.findByRole('button', { name: '是我' }));
+    await screen.findByText('Safari a');
+    await settled();
+    fireEvent.click(screen.getByRole('button', { name: '是我' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '是我' }));
     expect(await screen.findByText('已确认。')).toBeTruthy();
+  });
+
+  it('takes no answer from a finger that was already on its way, for the next device neither', async () => {
+    list = [knock('a'), knock('b')];
+    render(<NewDeviceAsk />);
+    fireEvent.click(await screen.findByRole('button', { name: '是我' }));
+    expect(api.answerWaiting).not.toHaveBeenCalled();
+    await settled();
+    list = [knock('b')];  // Answered elsewhere: the next one stands in the same place.
+    act(() => announceDevicesWaiting());
+    await screen.findByText('Safari b');
+    fireEvent.click(screen.getByRole('button', { name: '是我' }));
+    expect(api.answerWaiting).not.toHaveBeenCalled();
+    await settled();
+    fireEvent.click(screen.getByRole('button', { name: '是我' }));
+    await waitFor(() => expect(api.answerWaiting).toHaveBeenCalledWith('b', true));
+  });
+
+  it('says aloud that it is here and what became of it, and takes no focus', async () => {
+    list = [knock('a', { group: 'others', account: 'sara@example.test' })];
+    render(<><input aria-label="mine" /><NewDeviceAsk /></>);
+    screen.getByLabelText('mine').focus();
+    const line = screen.getByRole('status');
+    await waitFor(() => expect(line.textContent).toBe('sara@example.test 的一台新设备等你确认 · Safari a'));
+    expect(screen.getByRole('region').getAttribute('aria-label')).toBe('sara@example.test 的一台新设备等你确认');
+    expect(document.activeElement).toBe(screen.getByLabelText('mine'));
+    await settled();
+    fireEvent.click(screen.getByRole('button', { name: '允许' }));
+    await waitFor(() => expect(line.textContent).toBe('已允许。 · Safari a'));
+  });
+
+  it('leaves a dialog that is open under it open', async () => {
+    const closed = vi.fn();
+    render(<><Dialog open onOpenChange={closed}><DialogContent aria-describedby={undefined}><DialogTitle>mine</DialogTitle></DialogContent></Dialog><NewDeviceAsk /></>);
+    await screen.findByText('Safari a');
+    await settled();
+    const yes = screen.getByText('是我');
+    expect(yes.closest('[aria-hidden="true"]')).toBeNull();
+    fireEvent.pointerDown(yes);
+    fireEvent.click(yes);
+    await waitFor(() => expect(api.answerWaiting).toHaveBeenCalled());
+    await settled();
+    expect(closed).not.toHaveBeenCalled();
+    fireEvent.pointerDown(document.body);
+    fireEvent.click(document.body);
+    await waitFor(() => expect(closed, 'the page around it still closes it').toHaveBeenCalled());
   });
 });

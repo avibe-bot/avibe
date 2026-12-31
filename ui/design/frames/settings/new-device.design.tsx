@@ -20,13 +20,13 @@ const page = (name: string, title: string, state: StrikeState, size = { width: 3
 const PHONE = { width: 390, height: 844 };
 const DESKTOP = { width: 1280, height: 800 };
 const until = new Date(DESIGN_NOW + 86_400_000).toISOString();
-const waits = (name: string, title: string, state: WaitState, more: { known?: boolean; offline?: boolean } = {}, size = PHONE): FrameSpec => ({
+const waits = (name: string, title: string, state: WaitState, more: { known?: boolean; invited?: boolean; offline?: boolean; failed?: boolean } = {}, size = PHONE): FrameSpec => ({
   name, title, ...size, status: 'shipped',
-  render: () => <WaitingPage device={device} state={state} until={until} {...more} />,
+  render: () => <WaitingPage device={state === 'full' ? null : device} state={state} until={until} {...more} />,
 });
 const card = (name: string, title: string, more: { other?: boolean; answer?: KnockAnswer; more?: number } = {}): FrameSpec => ({
   name, title, width: 420, height: 300, status: 'shipped',
-  render: () => <KnockPlace><KnockCard device={device} {...more} /></KnockPlace>,
+  render: () => <KnockPlace><KnockCard device={more.other ? { ...device, account: 'sara@example.test' } : device} {...more} /></KnockPlace>,
 });
 
 const listed = (extra: Partial<Device>): Device => ({
@@ -63,10 +63,13 @@ export default frames([
   card('card', '卡片 · 他自己的账号'),
   card('card-other', '卡片 · 别人的账号，由主人回答', { other: true, more: 1 }),
   card('card-yes', '卡片 · 点了「是我」', { answer: 'yes' }),
+  card('card-no-other', '卡片 · 别人的账号，点了「不允许」', { other: true, answer: 'no' }),
   card('card-no', '卡片 · 点了「不是我」', { answer: 'no' }),
   waits('wait-phone', '手机 · 新设备登录后停在这一页', 'waiting'),
   waits('wait-alone-phone', '手机 · 还没有别的设备能确认', 'waiting', { known: false }),
   waits('wait-offline-phone', '手机 · 断网了', 'waiting', { offline: true }),
+  waits('wait-invited-phone', '手机 · 别人的账号，第一台设备：由所有者允许', 'waiting', { known: false, invited: true }),
+  waits('wait-full-phone', '手机 · 等着的已经太多', 'full'),
   waits('wait-refused-phone', '手机 · 被拒绝了', 'refused'),
   waits('wait-expired-phone', '手机 · 过了 24 小时没人确认', 'expired'),
   waits('wait-desktop', '桌面 · 同一页', 'waiting', {}, DESKTOP),
