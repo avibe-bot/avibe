@@ -1,0 +1,110 @@
+name: Windows speaks, after the install script and in the App
+
+on:
+  push:
+    branches: [check/windows-both]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-both
+  cancel-in-progress: true
+
+jobs:
+  both:
+    name: ${{ matrix.how }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [installer, app]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 979d5aafa7a7c288137813dda4aafe363dd233c0
+          path: target
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: The wheel of this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SETUPTOOLS_SCM_PRETEND_VERSION: 3.3.1rc1
+          HATCH_VCS_PRETEND_VERSION: 3.3.1rc1
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          New-Item -ItemType Directory -Force target\ui\dist | Out-Null
+          Set-Content target\ui\dist\index.html '<!doctype html><html><body></body></html>'
+          python target\scripts\prepare_local_show_runtime_manifest.py
+          if ($LASTEXITCODE) { exit 1 }
+          uv build --wheel --python 3.12 --out-dir built target
+          if ($LASTEXITCODE) { exit 1 }
+          $wheel = @(Get-Item built\avibe_os-*.whl)
+          if ($wheel.Count -ne 1) { throw 'no single wheel' }
+          "WHEEL=$($wheel[0].FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Host $wheel[0].Name (Get-FileHash $wheel[0].FullName).Hash
+      - if: matrix.how == 'installer'
+        name: As the site says, with this wheel
+        shell: pwsh
+        run: |
+          $env:AVIBE_INSTALL_PACKAGE_SPEC = $env:WHEEL
+          irm https://avibe.bot/install.ps1 | iex
+          $bin = "$env:USERPROFILE\.local\bin"
+          $new = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          Write-Host 'In a new window vibe is found:' ($new -split ';' -contains $bin)
+          & "$bin\vibe.exe" version
+          & "$bin\vibe.exe" stop
+          "VIBE_DIR=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $pythons = @(Get-Item "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")
+          if ($pythons.Count -ne 1) { Get-ChildItem -Recurse -Depth 4 "$env:USERPROFILE\.avibe\runtime" | Select-Object FullName -First 40; throw 'no single environment' }
+          "PY=$($pythons[0].FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - if: matrix.how == 'app'
+        name: The published App, this wheel in its Python
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download gh-v3.3.0rc13 --repo $env:GITHUB_REPOSITORY --pattern 'Avibe_3.3.0-rc.13_x86_64-pc-windows-msvc.exe' --dir pkg
+          $installDir = Join-Path $env:RUNNER_TEMP 'avibe-desktop-install'
+          $proc = Start-Process -FilePath (Get-Item pkg\*.exe).FullName -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "installer: $($proc.ExitCode)" }
+          $pythons = @(Get-Item "$env:LOCALAPPDATA\bot.avibe.desktop\runtime\*\*\python\python.exe")
+          if ($pythons.Count -ne 1) { throw 'no single Python' }
+          $py = $pythons[0].FullName
+          & $py -I -B -m vibe version
+          uv pip install --python $py --break-system-packages --no-deps --reinstall $env:WHEEL
+          if ($LASTEXITCODE) { exit 1 }
+          & $py -I -B -m vibe version
+          "PY=$py" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # The App's host puts this folder in front of the PATH (desktop/runtime-host/src/launcher.rs).
+          $bin = Join-Path (Split-Path (Split-Path $py)) 'bin'
+          Get-ChildItem $bin | Select-Object Name
+          "VIBE_DIR=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "VIBE_CMD=$(ConvertTo-Json -Compress @($py, '-I', '-B', '-m', 'vibe'))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Most people have only Windows PowerShell
+        shell: powershell
+        run: |
+          $keep = $env:Path -split ';' | Where-Object { $_ -and $_ -notmatch 'PowerShell\\7|\\Git\\|\\Git$' }
+          "PATH_NOW=$($keep -join ';')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          foreach ($d in "$env:ProgramFiles\PowerShell\7", "${env:ProgramFiles(x86)}\PowerShell\7") { if (Test-Path $d) { Rename-Item $d '7-away' } }
+      - name: Speak
+        shell: cmd
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+        run: |
+          "%PY%" -uB win\whole.py "%RUNNER_TEMP%\work" vibey
+      - if: failure()
+        shell: cmd
+        run: |
+          "%PY%" -c "import glob,os,sys; sys.stdout.reconfigure(encoding='utf-8',errors='replace'); [print('#####',p,'\n'+'\n'.join(open(p,encoding='utf-8',errors='replace').read().splitlines()[-100:])) for p in glob.glob(os.environ['RUNNER_TEMP']+r'\work\avibe\logs\*.log')]"
