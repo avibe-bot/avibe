@@ -90,9 +90,9 @@ def _card(engine, main, turn, event='backend_failure', again=None):  # noqa: F81
                                        content={'text': 'It failed', **({'failure_retry': {'delivery_id': again}} if again else {})})['id']
 
 
-@pytest.mark.parametrize('ends, card', [('canceled', None), ('failed', None), ('failed', 'quota_warning')])
+@pytest.mark.parametrize('ends, card', [('canceled', None), ('failed', None), ('failed', 'quota_warning'), ('completed', 'backend_failure')])
 async def test_where_no_card_says_why_it_says_nothing(talk, partner, management_http, ends, card):  # noqa: F811
-    """He stopped it himself, or somebody else has already said it."""
+    """He stopped it himself, or it went on after what the card tells of, and chose to say nothing."""
     from tests.two_rooms import begin
 
     engine, owner, wakes = talk  # noqa: F811
