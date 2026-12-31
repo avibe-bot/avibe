@@ -167,7 +167,7 @@ import { pendingInitialMessageHandoff } from '@/lib/chatInitialMessage';
 import { sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
 import { ActivityStrip, PendingSendLine, QueueRow, QueueStrip } from './ChatQueueAndActivity';
 import { UnconfirmedRows } from './ChatUnconfirmedRows';
-import { isSendingRow, isUnconfirmedRow, isWaitingRow, resendParts } from '../../lib/unconfirmedRow';
+import { canTakeBack, isSendingRow, isUnconfirmedRow, isWaitingRow, resendParts } from '../../lib/unconfirmedRow';
 import { ChatHeaderBar, ChatRoutePicker, Compose, type TitleFieldHandle } from './ChatHeaderAndCompose';
 import { MAX_RETAINED_MESSAGES, OLDER_PAGE_SIZE, Transcript } from './ChatTranscript';
 import { ChatMissing, MessageRow, ThinkingBubble, type MessageRowProps } from './ChatMessageRow';
@@ -4532,23 +4532,46 @@ export const ChatPage: React.FC = () => {
   // row is actually gone — otherwise a failed delete would leave the message
   // both queued (still scheduled to send) and editable in the composer, i.e. a
   // duplicate turn. Append (not replace) so an existing draft isn't clobbered.
+  // ``heardBy``: who has it when it was too late, for a message that stands in the chat.
   const recallQueued = useCallback(
-    async (item: WorkbenchMessage) => {
+    async (item: WorkbenchMessage, heardBy?: string) => {
       const sid = sessionId;
-      if (!sid) return;
+      // An input that takes no words now (a voice take is being written into it) would lose them.
+      if (!sid || (composerRef.current && !composerRef.current.canRestoreUnsent())) return;
       try {
-        const { removed } = await api.removeQueuedMessage(sid, item.id);
-        // Bail if the user switched sessions during the request — otherwise we'd
-        // stage the old row's text into a different session's composer.
-        if (sessionIdRef.current !== sid) return;
+        const { removed, taken } = await api.removeQueuedMessage(sid, item.id, { recall: true });
+        // The user left this chat during the request: the words wait in its draft, not in another chat's composer.
+        if (sessionIdRef.current !== sid || !composerRef.current) {
+          if (!removed || !item.text) return;
+          const { text } = await api.getSessionDraft(sid);
+          const draft = text.trim() ? `${text} ${item.text}` : item.text;
+          if (item.quote?.state === 'ok' && !sessionDraftQuotes.get(sid)) sessionDraftQuotes.set(sid, item.quote);
+          for (const passage of passagesOf(item)) passages.add(sid, passage);
+          api.cacheSessionDraft(sid, draft);
+          await api.setSessionDraft(sid, draft);
+          return;
+        }
         // ``removed: false`` means the row was already gone (double-click, or a
         // concurrent flush/other tab). Don't stage the text — that would requeue
         // a duplicate — just resync the queue.
         if (!removed) {
+          if (taken && heardBy) {
+            showToast(t('chat.queue.alreadySeen', { name: heardBy }), 'warning');
+            // It stands where it is, as one a Turn has taken. A read now can fall between the queue and the chat, and
+            // would take it off the page.
+            queueRowsRef.current = queueRowsRef.current.filter((m) => m.id !== item.id);
+            setQueue((prev) => prev.filter((m) => m.id !== item.id));
+            const afterTranscriptRead = transcriptReadGenerationRef.current;
+            setTakenRows((prev) => [...prev.filter(({ row }) => row.id !== item.id), { row: item, afterTranscriptRead }]);
+            return;
+          }
           void refreshQueue();
           return;
         }
+        queueRowsRef.current = queueRowsRef.current.filter((m) => m.id !== item.id); // A read that lands first must not take it for taken.
         setQueue((prev) => prev.filter((m) => m.id !== item.id));
+        // A read of the queue that came first has it as taken by a Turn, and keeps it standing.
+        setTakenRows((prev) => (prev.some(({ row }) => row.id === item.id) ? prev.filter(({ row }) => row.id !== item.id) : prev));
         if (item.quote?.state === 'ok' && !sessionDraftQuotes.get(sid)) setDraftQuote(item.quote);
         for (const passage of passagesOf(item)) passages.add(sid, passage);
         if (item.text) composerRef.current?.appendText(item.text);
@@ -4556,7 +4579,7 @@ export const ChatPage: React.FC = () => {
         if (sessionIdRef.current === sid) void refreshQueue();
       }
     },
-    [api, sessionId, refreshQueue, setDraftQuote],
+    [api, sessionId, refreshQueue, setDraftQuote, showToast, t],
   );
 
   const sendQueueNow = useCallback(async () => {
@@ -5531,6 +5554,13 @@ export const ChatPage: React.FC = () => {
   const conversationBotName = conversationBot
     ? botDisplayName(conversationBot)
     : topicPartnerName ?? (mainChat ? session?.title?.trim() || t('bots.mainDefaultName') : null);
+  // His own words that wait in the chat go back into the input as those in the queue do.
+  const heardBy = conversationBotName || agentDisplayName || undefined;
+  const recallFromQueue = useCallback((item: WorkbenchMessage) => recallQueued(item), [recallQueued]);
+  const takeBack = useMemo(() => {
+    const ids = new Set(waitingRows.filter(canTakeBack).map((row) => row.id));
+    return ids.size === 0 ? undefined : { ids, run: (item: WorkbenchMessage) => void recallQueued(item, heardBy) };
+  }, [heardBy, recallQueued, waitingRows]);
   const [resetDialogSessionId, setResetDialogSessionId] = useState<string | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
   const [resetError, setResetError] = useState<{ sessionId: string; message: string } | null>(null);
@@ -6744,6 +6774,7 @@ export const ChatPage: React.FC = () => {
           onQuoteSelection={quoteSelectionToComposer}
           onQuoteMessage={quoteMessage}
           onReact={reactToMessage}
+          onTakeBack={takeBack}
           onAskInNewSession={botConversation && !askedPartner ? undefined : askInNewSession}
           readOnly={!canSend}
           followingTailRef={followingTailRef}
@@ -6777,7 +6808,7 @@ export const ChatPage: React.FC = () => {
             pendingIds={pendingRowIds}
             sendingIds={sendingRowIds}
             onRemove={removeQueued}
-            onRecall={recallQueued}
+            onRecall={recallFromQueue}
             onSendNow={sendQueueNow}
             sendingNow={sendingQueueNow}
             botName={conversationBotName}
