@@ -104,7 +104,7 @@ def restart_line(steps: tuple[str, ...] | None, at: datetime) -> str:
     fact = "Avibe stopped and cut this work off" + (" between two steps" if steps == () else "")
     fact += f"; it is back since {format_harness_time(at)}."
     if steps is None:
-        fact += " Which step was running then is not known: a command may have taken effect, an answer did not arrive."
+        fact += " Which step was running then is not known: a command may have taken effect."
     elif len(steps) == 1:
         fact += f" {steps[0]} was running then; it may have taken effect even if it is marked as aborted."
     elif steps:

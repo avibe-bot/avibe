@@ -5,6 +5,7 @@ no initial prompt, no replay on refusal and no continuation past a result.
 """
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -305,6 +306,7 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
         monkeypatch.setattr(deliveries, "RESTART_BACKENDS", frozenset({"vibey", "codex"}))
         with cut.engine.begin() as conn:
             deliveries.enqueue_queued(conn, scope_id=None, session_id=sid, text="next")
+    manager._restart_ready_at = datetime(2026, 12, 31, 13, 38, 0, tzinfo=timezone.utc)
     _restart(cut)
     if mode.startswith("rollback"):
         if run:
@@ -319,8 +321,13 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
     elif message != "say:done":
         assert len(cut.starts) == 1
         assert cut.contexts[0].platform_specific["turn_token"] == cut.turn_id
-        assert cut.starts[0][1].startswith("[Harness: Avibe stopped and cut this work off; it is back since ")
-        assert "Which step was running then is not known:" in cut.starts[0][1]
+        # A letter or topic reply may already have reached its reader. Check
+        # the entire input: a prefix cannot rule out a claim of non-delivery.
+        assert cut.starts[0][1] == (
+            "[Harness: Avibe stopped and cut this work off; it is back since 2026-12-31 13:38:00 UTC+00:00. "
+            "Which step was running then is not known: a command may have taken effect. "
+            "This is not a new request: the work goes on from here]"
+        )
         if mode == "shutdown":
 
             async def finish():
