@@ -1973,6 +1973,19 @@ async def _prepare_takeover(
     provisioned: list[dict[str, str]] = []
     source_ids: list[str] = list(retained_source_ids or ())
     item_sources: dict[str, dict[str, str]] = {}
+    stood_in: dict[str, list[str]] = {}
+
+    def copied(item: NativeMigrationItem, source_id: str, credential_ref: str) -> None:
+        identity = _retained_key_identity(item)
+        item_sources[identity] = {
+            "source_id": source_id, "credential_ref": credential_ref,
+            "key_fingerprint": _retained_key_fingerprint(item),
+            **({
+                "store_backend": item.backend, "store_routing": item.native_store_routing or "",
+            } if item.native_store_revision else {}),
+        }
+        stood_in.setdefault(identity, []).extend(item.source_paths)
+
     native_sources: dict[str, list[tuple[str, str]]] = {}
     catalog = bundled_catalog_wire_efforts_by_model()
     handoff_attempted = False
@@ -2016,13 +2029,7 @@ async def _prepare_takeover(
                             item.native_provider_id or item.vendor, candidate.id,
                         ))
                         source_ids.append(candidate.id)
-                        item_sources[_retained_key_identity(item)] = {
-                            "source_id": candidate.id, "credential_ref": candidate.credential_ref,
-                            "key_fingerprint": _retained_key_fingerprint(item),
-                            **({
-                        "store_backend": item.backend, "store_routing": item.native_store_routing or "",
-                    } if item.native_store_revision else {}),
-                        }
+                        copied(item, candidate.id, candidate.credential_ref)
                         break
                 if reused:
                     continue
@@ -2099,13 +2106,7 @@ async def _prepare_takeover(
                 native_sources.setdefault(item.backend, []).append((
                     item.native_provider_id or item.vendor, source.id,
                 ))
-                item_sources[_retained_key_identity(item)] = {
-                    "source_id": source.id, "credential_ref": source.credential_ref,
-                    "key_fingerprint": _retained_key_fingerprint(item),
-                    **({
-                        "store_backend": item.backend, "store_routing": item.native_store_routing or "",
-                    } if item.native_store_revision else {}),
-                }
+                copied(item, source.id, source.credential_ref)
         if updated.vibey_supply_pending:
             # Once every Source of the batch is in place, reused identities too.
             # Optional catalog enrichment must not add a network wait to migration.
@@ -2142,6 +2143,7 @@ async def _prepare_takeover(
                 updated, backend, native_sources=native_sources.get(backend, ()), fetch_catalog=False,
             )
         updated = updated.revalidated()
+        kept = (host.migration_journal.completed() or {}).get("retained_native_ids", {})
         await run_owned_in_thread(_check_files, edits)
         record = {
             "version": 1, "phase": "prepared",
@@ -2159,6 +2161,14 @@ async def _prepare_takeover(
             "retained_native_ids": {} if clean_api_keys else {
                 identity: copy for identity, copy in item_sources.items()
             },
+            # For a project that is away when its key should be cleaned (``_leave_absent_out``). No secret in either.
+            "copies": {
+                identity: {**copy, "backend": item.backend, "source_paths": sorted({*stood_in.get(identity, ()), *item.source_paths})}
+                for item in [*selected, *retained_keys] if item.secret and item.kind != "oauth_native"
+                for identity in (_retained_key_identity(item),)
+                if (copy := item_sources.get(identity) or kept.get(identity))
+            } if clean_api_keys else {},
+            "shell_files": sorted({path for item in cleanup_items if item.shell_variables for path in item.source_paths}),
             # A cleanup batch withdraws these kept keys, retiring their receipts.
             # Identities and material fingerprints both retire: a receipt
             # written under an earlier route still names this withdrawn key.
@@ -2222,6 +2232,65 @@ def _read_files(
         raise silent from None
 
 
+def _folder_is_there(folder: Path, edits: Iterable[NativeFileEdit] = ()) -> bool | None:
+    """None: it does not answer. A silent drive can still know the folder's name, so the files themselves are read."""
+    def look() -> bool:
+        for edit in edits:
+            edit.look()
+        return folder.exists()
+
+    try:
+        return read_folder_sync(folder, look)
+    except FolderTimeout:
+        return None
+    except (TakeoverStateError, OSError):
+        return True  # It is there; the step itself says what is wrong with a file.
+
+
+def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path]) -> bool:
+    """A project that is away with its drive, or gone, keeps nobody waiting: the rest of the takeover goes on without it.
+
+    Its key is in the Hub already. Whether it still stands in the file is unknown, so nothing goes back from here, for
+    the Hub's copy may be the only one, and the receipt keeps the place to be cleaned (``settle_absent``). Returns
+    whether the record changed.
+    """
+    edits = [NativeFileEdit.from_payload(raw) for raw in record["files"]]
+    folders: dict[Path, list[NativeFileEdit]] = {}
+    for edit in edits:
+        folders.setdefault(edit.path.parent, []).append(edit)
+    had_files = {edit.path.parent for edit in edits if edit.before is not None}
+    away = {
+        folder for folder, there in zip(folders, side_by_side(lambda folder: _folder_is_there(folder, folders[folder]), folders))
+        if there is None or not there and folder in had_files
+    }
+    if not away:
+        return False
+    left = [edit for edit in edits if edit.path.parent in away]
+    if record["phase"] in {"prepared", "reverting"} and any(edit.before != edit.after for edit in left):
+        record.update(phase="prepared", forward_only=True)
+        paths = {str(edit.path) for edit in left if edit.before != edit.after}
+        # The project may name a variable of a shell start file. It stays there until somebody cleans again.
+        shell = {str(edit.path) for edit in edits if str(edit.path) in record.get("shell_files", ())}
+        for edit in edits:
+            if str(edit.path) in shell and edit.before != edit.after and edit.path.parent not in away:
+                try:
+                    edit.apply(reverse=True)
+                except TakeoverStateError:
+                    pass  # Changed by himself meanwhile: his.
+        left += [edit for edit in edits if str(edit.path) in shell and edit not in left]
+        roots = sorted(roots, key=lambda root: len(root.parts), reverse=True)
+        for identity, copy in record.get("copies", {}).items():
+            here = {path for path in copy["source_paths"] if path in paths}
+            if here or shell & set(copy["source_paths"]):
+                projects = sorted({str(root) for path in here if (root := next((r for r in roots if Path(path).is_relative_to(r)), None))})
+                record["retained_native_ids"][identity] = {
+                    **{key: value for key, value in copy.items() if key != "source_paths"}, **({"clean_in": projects} if projects else {}),
+                }
+    gone = {edit.path for edit in left}
+    record["files"] = [edit.to_payload() for edit in edits if edit.path not in gone]
+    return True
+
+
 def _check_applied_files(record: Mapping[str, Any]) -> None:
     _read_files(map(NativeFileEdit.from_payload, record["files"]), lambda edit: edit.check(applied=True), MigrationPausedError)
 
@@ -2248,6 +2317,71 @@ def _restore_files(record: Mapping[str, Any]) -> None:
     _read_files(ours, NativeFileEdit.look, MigrationPausedError)
     for edit in ours:
         edit.apply(reverse=True)
+
+
+async def _go_on_without_the_absent(host: MigrationHost, record: dict[str, Any]) -> None:
+    roots = await asyncio.to_thread(host.migration_project_roots)
+    if await run_owned_in_thread(_leave_absent_out, record, roots):
+        host.migration_journal.save(record)
+
+
+async def settle_absent(
+    host: MigrationHost, *, mask_credential: Callable[[str], str], validate_base_url: Callable[[object], Optional[str]],
+) -> bool:
+    """Clean the keys that stood in a project which was away during a takeover. Returns whether one still is."""
+    async with host._migration_lock:
+        receipt = host.migration_journal.completed()
+        owed = [copy for copy in (receipt or {}).get("retained_native_ids", {}).values() if copy.get("clean_in")]
+        if not owed or host.migration_journal.load() is not None:
+            return bool(owed)
+        config = host.store.load()
+        live = {source.id: source.credential_ref for source in config.sources}
+        roots = {str(root) for root in await asyncio.to_thread(host.migration_project_roots)}
+        changed = False
+        for copy in owed:
+            # He removed the project or the copy, or that assistant signs in for itself again: the file is his.
+            wanted = _retained_copy_live(copy, live) and config.agents[copy["backend"]].mode == "hub"
+            still = [
+                project for project in copy["clean_in"] if wanted and project in roots and not await run_owned_in_thread(
+                    _clean_project, host, config, Path(project), copy, mask_credential, validate_base_url,
+                )
+            ]
+            if still != copy["clean_in"]:
+                changed = True
+                copy["clean_in"] = still
+                if not still:
+                    del copy["clean_in"]
+        if changed:
+            NativeTakeoverJournal(host.migration_journal.path.with_name("last-completed.json")).save(receipt)
+        return any(copy.get("clean_in") for copy in owed)
+
+
+def _clean_project(
+    host: MigrationHost, config: ModelHubConfig, project: Path, copy: Mapping[str, Any],
+    mask_credential: Callable[[str], str], validate_base_url: Callable[[object], Optional[str]],
+) -> bool:
+    """Whether nothing is left to do there. Decided by what stands in the files now, not by what stood there."""
+    if not _folder_is_there(project):
+        return False
+    found = scan_native_configs(
+        config, mask_credential=mask_credential, home=host.migration_home, validate_base_url=validate_base_url,
+        secret_backends=(copy["backend"],), project_roots=(project,),
+    )
+    if any(item.notes_key == _SILENT_NOTE for item in found):
+        return False
+    here = [item for item in found if item.backend == copy["backend"] and item.secret and any(
+        Path(path).is_relative_to(project) for path in item.source_paths
+    )]
+    copied = [item for item in here if _retained_key_fingerprint(item) == copy["key_fingerprint"]]
+    if not copied or len(copied) != len(here):
+        return True  # Gone, or he keeps another key there now: a find of its own, and his decision.
+    try:
+        for edit in plan_native_cleanup(copied, home=host.migration_home, project_roots=(project,), _include_shell=False):
+            if edit.before != edit.after and edit.path.is_relative_to(project):
+                edit.apply()
+    except TakeoverStateError:
+        pass  # Not a file we can change without him.
+    return True
 
 
 async def _revert_takeover(host: MigrationHost, record: dict[str, Any]) -> None:
@@ -2343,6 +2477,7 @@ async def _resume_takeover(
     host.migration_blocked_backends.update(record["backends"])
     if verify_idle is None:
         raise MigrationConflictError
+    await _go_on_without_the_absent(host, record)
     if record["phase"] == "reverting":
         await _revert_takeover(host, record)
         raise MigrationConflictError
@@ -2400,6 +2535,7 @@ async def _resume_takeover(
             # Recovery may start with an equal persisted Hub config but stale
             # launch consumers. Reconcile before any possible publication.
             host._reconcile_native_auth(tuple(record["backends"]))
+        await _go_on_without_the_absent(host, record)
         await run_owned_in_thread(_check_applied_files, record)
         # Store mutations are replayable and must still match their cleaned
         # state before a grant can be published to CPA.
@@ -2452,6 +2588,7 @@ async def _resume_takeover(
         await _verify_clean_native_stores(host, record)
         # Runtime start is another await boundary. A new saved login or
         # consumer introduced there must not disappear behind a receipt.
+        await _go_on_without_the_absent(host, record)
         await run_owned_in_thread(_check_applied_files, record)
         if invalid_source_ids:
             terminal_config = host._clone_config(updated)
@@ -2488,7 +2625,7 @@ async def _resume_takeover(
             position for source_id in record["source_ids"] for position in host._added_to(source_id)
         ]
     except BaseException:
-        if record["phase"] in {"prepared", "withdrawn"}:
+        if record["phase"] in {"prepared", "withdrawn"} and not record.get("forward_only"):
             await _revert_takeover(host, record)
         raise
 
