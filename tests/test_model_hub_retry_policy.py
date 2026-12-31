@@ -8,12 +8,14 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from email.utils import format_datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
 from aiohttp import web
 import pytest
 
 from config.v2_config import ModelHubBackendModelConfig, ModelHubSourceStateConfig
+from core.async_timeouts import timeout
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.classification import ResolutionDecision
 from core.handlers.model_hub.provenance import render_turn_outcome_copy
@@ -811,41 +813,98 @@ def test_half_open_projection_cannot_hide_action_or_native_blockers(tmp_path):
     asyncio.run(run())
 
 
-def test_a_message_on_a_new_machine_waits_for_the_engine_however_long_the_net_is_away(tmp_path):
-    """Nobody is asked and nobody is blamed: the request says why it waits, and the first engine lets it go on."""
+def _new_machine(tmp_path, *, arrives_after):
+    """No engine and no net; the engine can be fetched after ``arrives_after`` attempts. Nothing else is made up."""
+    service, clock = clock_service(tmp_path, outcomes=[
+        _outcome(RawOutcomeKind.SUCCESS, status=200, source_id="src_recovery01") for _ in range(2)
+    ])
+    attempts, installed = [], service.adapter.status
+
+    async def status():
+        return replace(await installed(), installed_version=None if len(attempts) <= arrives_after else "test")
+
+    async def ensure_installed(**_kwargs):
+        attempts.append(clock.now())
+        if len(attempts) <= arrives_after:
+            raise EngineUnavailableError("models.engine.install_failed", reason=(
+                "model_hub_engine_install_already_running" if len(attempts) == 1 else "model_hub_engine_archive_download_failed"
+            ))
+
+    service.adapter.status, service.adapter.ensure_installed = status, ensure_installed
+    service._engine_synced = True  # He added his provider before the engine was here.
+
+    def ask(seen):
+        return asyncio.create_task(service.resolve_with_recovery(
+            backend="codex", model_id="shared-model", request={}, recovery_observer=seen.append,
+        ))
+    return service, clock, attempts, ask
+
+
+async def _told(seen):
+    async with timeout(5):
+        while not seen:
+            await asyncio.sleep(0.01)
+    assert (seen[0]["phase"], seen[0]["reason"], seen[0]["source_id"]) == ("waiting", "engine_missing", None)
+
+
+@pytest.fixture
+def at_once(monkeypatch):
+    monkeypatch.setattr("core.handlers.model_hub.service.ENGINE_SOON_SECONDS", 0.01)
+
+
+def test_messages_on_a_new_machine_wait_for_one_engine_however_long_the_net_is_away(tmp_path, at_once):
+    """Nobody is asked and nobody is blamed: they say why they wait, and the first engine lets them go on."""
 
     async def run():
-        service, clock = clock_service(tmp_path, outcomes=[
-            _outcome(RawOutcomeKind.SUCCESS, status=200, source_id="src_recovery01"),
-        ])
-        absent, refused, seen, slept = [True], [0], [], []
-        installed = service.adapter.status
-
-        async def status():
-            return replace(await installed(), installed_version=None if absent[0] else "test")
-
-        async def ensure_installed(**_kwargs):
-            assert absent[0] or len(slept) == 40
-            if absent[0]:
-                refused[0] += 1
-                raise EngineUnavailableError("models.engine.install_failed", reason="model_hub_engine_archive_download_failed")
+        service, clock, attempts, ask = _new_machine(tmp_path, arrives_after=40)
+        gate, slept = asyncio.Event(), []
 
         async def sleep(seconds):
             slept.append(seconds)
             clock.advance(seconds)
-            absent[0] = len(slept) < 40  # Twenty minutes: far more than a provider would be waited for.
+            await gate.wait()
 
-        service.adapter.status, service.adapter.ensure_installed = status, ensure_installed
         service.recovery.sleep = sleep
-        service._engine_synced = True  # He added his provider before the engine was here.
-        resolved = await service.resolve_with_recovery(
-            backend="codex", model_id="shared-model", request={}, recovery_observer=seen.append,
-        )
-        assert resolved.source_id == "src_recovery01" and len(service.adapter.invocations) == 1
-        assert refused[0] == 40 and set(slept) == {30.0}
-        assert (seen[0]["phase"], seen[0]["reason"], seen[0]["source_id"]) == ("waiting", "engine_missing", None)
-        assert {each["reason"] for each in seen if each} == {"engine_missing"} and seen[-1] is None
+        first, second = [], []
+        waiting = [ask(first), ask(second)]
+        await _told(first)
+        await _told(second)
+        gate.set()
+        for resolved in await asyncio.gather(*waiting):
+            assert resolved.source_id == "src_recovery01"
+        assert len(service.adapter.invocations) == 2 and first[-1] is second[-1] is None
+        # Twenty minutes, far more than a provider would be waited for, and one attempt at a time for both.
+        assert slept == [30.0] * 40 and len({*attempts[:41]}) == 41
         assert service.recovery.annotations(service.store.load()) == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ends", ["he stops it", "the Model Hub is switched off", "Avibe stops"])
+def test_a_wait_for_the_first_engine_ends_at_once(tmp_path, at_once, ends):
+    async def run():
+        service, _clock, attempts, ask = _new_machine(tmp_path, arrives_after=10**6)
+        service.recovery.sleep = lambda _seconds: asyncio.Event().wait()
+        seen = []
+        waiting = ask(seen)
+        await _told(seen)
+        async with timeout(5):
+            if ends == "he stops it":
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
+                assert not service._first_engine_task.done()  # The next message finds it going on.
+                service._first_engine_task.cancel()
+            else:
+                if ends == "Avibe stops":
+                    service.adapter.stop = AsyncMock()
+                    await service.stop()
+                else:
+                    service.store.load().enabled = False
+                    service.recovery.notify()
+                with pytest.raises(ModelHubError, match="engine_down"):
+                    await waiting
+        assert service.adapter.invocations == [] and len(attempts) <= 2 and seen[-1] is None
 
     asyncio.run(run())
 

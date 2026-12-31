@@ -278,6 +278,7 @@ _FETCH_WAITS_S = (5, 10, 20, 40, 60, 120, 300)
 
 
 ENGINE_DOWNLOAD_FAILED = "model_hub_engine_archive_download_failed"
+ENGINE_INSTALL_ALREADY_RUNNING = "model_hub_engine_install_already_running"
 
 
 def _resume_cause(error: Exception) -> str:
@@ -285,7 +286,7 @@ def _resume_cause(error: Exception) -> str:
     cause = error.__context__ if isinstance(error, ModelHubError) and error.__context__ is not None else error
     reason = getattr(cause, "reason", None) or (cause.args[0] if cause.args else None)
     if type(reason) is str and reason in {
-        "model_hub_engine_install_already_running", ENGINE_DOWNLOAD_FAILED,
+        ENGINE_INSTALL_ALREADY_RUNNING, ENGINE_DOWNLOAD_FAILED,
         "engine_owner_busy", "engine_recovery_waiting_for_idle",
         "engine_recovery_pending", "engine_withdrawn", "engine_updating", "previous_engine_alive"}:
         return reason
@@ -435,7 +436,7 @@ class _ModelHubUsageAndProbeMixin:
                 # Another part of this start holds the installation for a moment. Giving up here
                 # left the engine down until somebody asked for it.
                 cause = _resume_cause(exc)
-                if cause == "model_hub_engine_install_already_running" and (wait := next(waits, None)):
+                if cause == ENGINE_INSTALL_ALREADY_RUNNING and (wait := next(waits, None)):
                     try:
                         await asyncio.wait_for(self._startup_wait_stopped.wait(), timeout=wait)
                     except asyncio.TimeoutError:
@@ -2206,6 +2207,7 @@ class _ModelHubUsageAndProbeMixin:
                 updated.runtime_default_applied = True
                 await self._save_projection_neutral(previous, updated)
                 self._startup_wait_stopped.set()
+                self.recovery.notify()  # A message that waits for the first engine is told now.
                 self._runtime_resume_failed = False
                 self._runtime_resume_deferred = False
                 self._runtime_resume_retry_requested = False
