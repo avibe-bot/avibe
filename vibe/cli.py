@@ -17624,7 +17624,7 @@ def build_parser(*, account_browser: bool = False):
     _add_pagination_args(runs_list_parser, help_command="vibe runs list --help")
     _add_json_noop(runs_list_parser)
     runs_show_parser = runs_subparsers.add_parser("show", help="Show one Agent run")
-    runs_show_parser.add_argument("run_id", nargs="?")
+    runs_show_parser.add_argument("run_id", nargs="?", help="Its id, or what `vibe send` printed: main/57")
     _add_brief_arg(runs_show_parser, list_command="vibe runs list")
     _add_json_noop(runs_show_parser)
     runs_cancel_parser = runs_subparsers.add_parser(
