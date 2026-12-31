@@ -77,6 +77,7 @@ async def test_after_a_wait_for_the_quota(talk, here, told):  # noqa: F811
     ('he wrote elsewhere and was answered there', True),
     ('he wrote and was answered elsewhere', True),
     ('something else spoke', True),  # A Watch, which had not to do with what he asked.
+    ('something else spoke, and then he wrote', True),
     ('he wrote and was answered, and now a command never ran', True),
     ('he wrote and was answered in his chat app', False),
     ('he wrote and was answered in another chat app', True),
@@ -114,6 +115,9 @@ async def test_behind_a_wait_for_the_quota_that_found_nothing_left_to_say(talk, 
             watch = store.insert_delivery(conn, delivery_id='watch', session_id=PERSON, priority='p3', state='queued', dispatch_text='Green.', snapshot=store.message_snapshot(
                 scope_id=None, session_id=PERSON, platform='avibe', author='harness', source='harness', message_type='harness', text='Green.'))
         await step(engine, await begin(engine, watch, 'turn_between'), 'say', address=here, words='The build is green.')
+        if 'then he wrote' in meanwhile:
+            send(owner, here, 'And how late is it?', key='more')
+            await hear(engine, 'turn_between', wakes[-1])
         assert end(engine, 'turn_between', text='{}')
     _, later = await _accept(gate, PERSON)
     if 'never ran' in meanwhile:

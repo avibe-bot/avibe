@@ -471,7 +471,7 @@ def _answered_meanwhile(conn: Connection, turn_id: str, heard: Mapping[str, Any]
         for later in conn.execute(sql(
             "SELECT id FROM session_turns WHERE session_id = :sid AND created_at > (SELECT created_at FROM session_turns WHERE id = :asked) "
             "AND +terminal_outcome = 'completed' ORDER BY created_at DESC"), {"sid": session_id, "asked": asked}).scalars().all()
-        for word in spoken(conn, later) if _heard_last(conn, later))
+        if (his := _heard_last(conn, later)) for word in spoken(conn, later, his["heard_at"]))  # What it said before he wrote was about something else.
 
 
 def _in_a_group(im_room: str | None) -> bool:
