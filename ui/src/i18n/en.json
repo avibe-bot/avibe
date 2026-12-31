@@ -3242,6 +3242,7 @@
           "dynamic_shell": "The key comes from a command and can't be read.",
           "ambiguous_shell": "The key differs between files.",
           "unreadable": "No permission to read this file.",
+          "silent": "Avibe can't read this project's folder right now.",
           "reference": "The referenced variable has no value.",
           "helper": "The key comes from a script and can't be read.",
           "token": "This login token isn't supported.",

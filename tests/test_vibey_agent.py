@@ -1009,7 +1009,7 @@ def _migration_project(tmp_path, monkeypatch):
 async def test_stalled_models_scan_does_not_hold_another_folders_chat(
     engine, session, tmp_path, published, monkeypatch,
 ):
-    from core.handlers.model_hub.rpc import ModelHubError, dispatch_model_hub_rpc
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
 
     service, settings = _migration_project(tmp_path, monkeypatch)
     partner = _Harness(engine, tmp_path, "avibe", [[Done(assistant("here"))]])
@@ -1030,9 +1030,10 @@ async def test_stalled_models_scan_does_not_hold_another_folders_chat(
     monkeypatch.setattr(Path, "open", park)
 
     async def scan():
-        with pytest.raises(ModelHubError) as error:
-            await dispatch_model_hub_rpc(service, "migration_scan", {})
-        assert (error.value.status, error.value.code) == (409, "migration_item_conflict")
+        # Named, never left out: a row with a config blocker holds back the switch of its backend.
+        rows = (await dispatch_model_hub_rpc(service, "migration_scan", {}))["items"]
+        [lost] = [row for row in rows if str(settings) in row["source_paths"]]
+        assert lost["config_blocker"] and lost["proposed_action"] != "import"
 
     first = asyncio.create_task(scan())
     try:
