@@ -36,7 +36,7 @@ def test_words_that_stand_alone_are_read_as_they_stand(command, said):
     *(f"{work}; {HI}" for work in ('$null = [IO.File]::Delete($p)', '$null = [System.IO.Directory]::CreateDirectory($d)', '$a = [Diagnostics.Process]::Start($p)',
                                    '$w = [IO.StreamWriter]::new($p)')),
     # What stands behind the text changes it.
-    "vibe send main/1 @'\nThere are {0} GB left.\n'@ -f $free", "vibe send main/1 (@'\nThere are {0} GB left.\n'@ -f $free)", "vibe send main/1 @'\nIt is NN.\n'@.Replace('NN', $n)",
+    "vibe send main/1 @'\nThere are {0} GB left.\n'@ -f $free", "vibe send main/1 (@'\nThere are {0} GB left.\n'@ -f $free)", "vibe send main/1 (@'\nThere are {0} GB left.\n'@\n-f $free)", "vibe send main/1 @'\nIt is NN.\n'@.Replace('NN', $n)",
     # Two texts are not one.
     "$private = @'\nFor me alone.\n'@\n@'\nHi\n'@ | vibe send main/1", "@'\nFor me alone.\n'@\n@'\nHi\n'@ | vibe send main/1",
     # An example, or a brief for somebody else.
