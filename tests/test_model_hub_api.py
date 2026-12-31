@@ -1594,6 +1594,21 @@ async def test_a_start_without_a_net_starts_the_engine_when_the_net_is_back(tmp_
 
 
 @pytest.mark.asyncio
+async def test_a_page_that_shows_the_download_is_not_kept_waiting_for_minutes(tmp_path, monkeypatch):
+    """Without anybody looking the long wait stays; a page that asks every few seconds brings the next attempt nearer once."""
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe.ENGINE_MISSING_RETRY_SECONDS", 0.2)
+    service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 1, (300,))
+    await asyncio.sleep(0.3)
+    assert len(attempts) == 1
+    for _ in range(100):
+        await service.runtime_status()
+        if len(attempts) == 2:
+            break
+        await asyncio.sleep(0.02)
+    assert len(attempts) == 2 and await asyncio.wait_for(service._runtime_resume_task, 2) is True
+
+
+@pytest.mark.asyncio
 async def test_who_asks_while_the_start_waits_for_the_net_tries_at_once(tmp_path, monkeypatch):
     service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 1, (30,))
     await asyncio.wait_for(service._prepare_engine_for_demand(), 2)

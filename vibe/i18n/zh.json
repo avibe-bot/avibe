@@ -1720,7 +1720,7 @@
     },
     "recovery": {
       "waiting": "正在等待重试模型请求，预计 {seconds} 秒后再次尝试",
-      "engine_missing": "模型要用的组件还在下载。这条消息先留着，下好了会自己接着做。",
+      "engine_missing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
       "waiting_minutes": "正在等待重试模型请求，预计 {minutes} 分钟后再次尝试",
       "attempting": "正在重试模型请求…",
       "pending": "正在等待下一次模型请求…",

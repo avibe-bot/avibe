@@ -71,7 +71,7 @@ from .resolver import (
     resolve_model_hub_turn,
     source_after_cooldown_recovery,
 )
-from .retry import source_identity
+from .retry import ENGINE_MISSING_RETRY_SECONDS, source_identity
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .usage import ServiceCatalogEntry, SourceIdentity
@@ -454,6 +454,12 @@ class _ModelHubUsageAndProbeMixin:
     def _resume_when_the_net_is_back(self) -> None:
         """Nobody has to ask for the engine. Whoever does, or repairs it, is not held up by this."""
 
+        wait = _FETCH_WAITS_S[min(self._runtime_fetch_failures, len(_FETCH_WAITS_S) - 1)]
+        self._runtime_fetch_failures += 1
+        self._resume_after(wait)
+        logger.warning("Model Hub engine could not be fetched; trying again in %s s", wait)
+
+    def _resume_after(self, wait: float) -> None:
         def resume() -> None:
             if self._runtime_resume_failed and not self._runtime_resume_stopped and self._runtime_resume_task.done():
                 self._runtime_resume_task = asyncio.create_task(
@@ -461,12 +467,16 @@ class _ModelHubUsageAndProbeMixin:
                     name="model-hub-runtime-resume",
                 )
 
-        wait = _FETCH_WAITS_S[min(self._runtime_fetch_failures, len(_FETCH_WAITS_S) - 1)]
-        self._runtime_fetch_failures += 1
         if self._runtime_resume_timer is not None:
             self._runtime_resume_timer.cancel()
         self._runtime_resume_timer = asyncio.get_running_loop().call_later(wait, resume)
-        logger.warning("Model Hub engine could not be fetched; trying again in %s s", wait)
+
+    def _somebody_looks_at_the_download(self) -> None:
+        """Then no five minutes from one attempt to the next: the rhythm of a message that waits."""
+
+        timer = self._runtime_resume_timer
+        if timer is not None and timer.when() - asyncio.get_running_loop().time() > ENGINE_MISSING_RETRY_SECONDS:
+            self._resume_after(ENGINE_MISSING_RETRY_SECONDS)
 
     async def _ensure_runtime_dependency(
         self,
@@ -2078,6 +2088,7 @@ class _ModelHubUsageAndProbeMixin:
         return self.provenance.latest_for_model(backend, model_id)
 
     async def runtime_status(self) -> dict:
+        self._somebody_looks_at_the_download()
         status = await self.reconcile_runtime_installation()
         if status is None:
             status = await self._engine_call(self.adapter.status())
