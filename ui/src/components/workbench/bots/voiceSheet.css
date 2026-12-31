@@ -27,3 +27,20 @@
 @media (prefers-reduced-motion: reduce) {
   .voice-bars > i { animation: none; }
 }
+
+/* Before the first sound: the same four, low as dots, one after the other a little
+   higher. It says that it is about to speak, and turns into the moving bars without anything changing place. */
+.voice-bars.voice-bars-waiting > i {
+  animation: voice-wait 1200ms ease-in-out infinite;
+}
+.voice-bars.voice-bars-waiting > i:nth-child(1) { transform: scaleY(0.2); animation-delay: 0ms; }
+.voice-bars.voice-bars-waiting > i:nth-child(2) { transform: scaleY(0.2); animation-delay: 150ms; }
+.voice-bars.voice-bars-waiting > i:nth-child(3) { transform: scaleY(0.2); animation-delay: 300ms; }
+.voice-bars.voice-bars-waiting > i:nth-child(4) { transform: scaleY(0.2); animation-delay: 450ms; }
+@keyframes voice-wait {
+  0%, 60%, 100% { transform: scaleY(0.2); }
+  30% { transform: scaleY(0.5); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-bars.voice-bars-waiting > i { animation: none; }
+}

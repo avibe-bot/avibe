@@ -115,6 +115,20 @@ export type ClaimProblem =
   | { code: 'rate_limited'; seconds?: number }
   | { code: 'unknown'; raw: string };
 
+/** State of the in-place sign-in recovery flow for a damaged binding (`can_sign_in: true`). */
+export type DamagedSignInView = {
+  /** `idle`: show 「重新登录」; `starting`: POST in flight; `waiting`: open at avibe.bot;
+   *  `retrying`: open, instance retrying avibe.bot; `finishing`: accepting/pairing;
+   *  `cancelling`: cancel in flight. */
+  phase: 'idle' | 'starting' | 'waiting' | 'retrying' | 'finishing' | 'cancelling';
+  /** Link to open avibe.bot again while waiting/retrying. */
+  userUrl?: string;
+  /** Refusal from the last sign-in or clearing attempt. */
+  refusal?: RebindRefusal;
+  /** Local clearing preview/commit is in flight. */
+  clearing?: boolean;
+};
+
 /** How this Avibe is reached. */
 export type Reach =
   /** Not bound, in a browser: one action, the name is chosen at avibe.bot. */
@@ -129,9 +143,9 @@ export type Reach =
   /** Bound, and this browser stopped being this computer the moment it was: it opened Avibe at a
    *  private-network address, which now needs a sign-in. `host` only when the local API said it. */
   | { state: 'moved'; host?: string }
-  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; organization?: boolean }
+  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, switched off: the domain is kept. */
-  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; organization?: boolean }
+  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; damagedRefusal?: RebindRefusal; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** The state is being read for the first time. */
   | { state: 'loading' }
   /** The state could not be read. */
@@ -328,10 +342,23 @@ export type AddressState = {
 
 // ── Binding remote access again (docs/plans/local-remote-access-rebind.md) ──────────────────────
 
+export type SignInAttempt = {
+  claimId: string;
+  state: string;
+  userUrl?: string;
+  expiresAt?: string;
+  code?: string;
+  /** Only with `code: 'other_account'`: the account that confirmed the refusal, never the Owner. */
+  confirmingEmail?: string;
+  retryAfterSeconds?: number;
+  healthReconnect?: boolean;
+};
+
 export type RebindRefusal =
   | { code: 'active_pairing_recent' | 'binding_unavailable' | 'issuer_replay_refused' | 'expired' | 'declined'
       | 'unreachable' | 'local_binding_changed' | 'operation_in_progress' | 'claim_in_progress' | 'confirmation_expired'
-      | 'invalid_return' }
+      | 'invalid_return' | 'other_avibe' }
+  | { code: 'other_account'; email?: string }
   | { code: 'rate_limited'; seconds?: number }
   | { code: 'unknown'; raw: string };
 
@@ -349,9 +376,9 @@ export type RebindState =
   /** avibe.bot refused in one of the two ways that allow binding as a new computer.
    *  `hint`: whose Avibe it is, masked, when it is another account's. */
   | { state: 'asNewOffered'; reason: 'predecessor_unrecoverable' | 'other_account'; hint?: string; busy?: boolean; refusal?: RebindRefusal }
-  /** Sealed binding credentials are damaged or missing (`needs_reentry`): only binding as a new
-   *  computer from this page can recover it (ui/design: remote-access/avault-recovery/connection-damaged*). */
-  | { state: 'damaged'; busy?: boolean; refusal?: RebindRefusal; organization?: boolean }
+  /** Sealed binding credentials are damaged or missing (`needs_reentry`): sign in again when
+   *  `canSignIn` is true, else bind as a new computer (ui/design: remote-access/avault-recovery/*). */
+  | { state: 'damaged'; canSignIn?: boolean; attempt?: SignInAttempt | null; busy?: boolean; refusal?: RebindRefusal; organization?: boolean }
   /** A reset was started and has not finished: Avibe continues it. */
   | { state: 'resetting' }
   /** Something this page cannot handle: the terminal command can. */
@@ -363,8 +390,9 @@ export type RebindDialog =
   | { kind: 'confirm' }
   /** After avibe.bot did not accept deleting the old binding (this computer's key no longer
    *  works), or when the saved link on this computer is damaged/missing (`damaged: true`): clear
-   *  this computer only, then bind as a new computer. */
-  | { kind: 'asNewLocal'; healthConnected: boolean; hasOpenMailbox?: boolean; damaged?: boolean; organization?: boolean }
+   *  this computer only, then bind as a new computer. `canSignIn`: sign-in recovery is offered,
+   *  so clearing does not say the old binding is lost for good. */
+  | { kind: 'asNewLocal'; healthConnected: boolean; hasOpenMailbox?: boolean; damaged?: boolean; canSignIn?: boolean; organization?: boolean }
   /** Binding as a new computer by first deleting the old binding at avibe.bot (the instance's new
    *  preview). `releaseAt` / `holdDays`: how long the name stays the original account's. */
   | { kind: 'asNewCloud'; healthConnected: boolean; hasOpenMailbox?: boolean; releaseAt?: string; holdDays?: number }
@@ -425,3 +453,9 @@ export type ThisDeviceMeasure = {
 };
 
 export type { DeviceDirectPath, DeviceUsing };
+
+/** What came of turning remote access on, when it was more than a new address of one's own. `replaces`: the computer the
+ *  address was on; `shared`: others could open it already; `organization`: it belongs there. */
+export type ClaimDone = { host: string; email: string; organization?: string; shared?: boolean; replaces?: string;
+  /** That computer calls itself what this one does: it may be this one. */
+  replacesPerhaps?: boolean };

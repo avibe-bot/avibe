@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { at, projectOf, topicServer } from '../__fixtures__/topicServer';
 import { answerTopic, applyTopicList, applyTopicPage, dropTopic, EMPTY_TOPIC_STATE, expectTopic, heldRow, moveTopic, noteUnreadPlace, putTopic, type TopicChange, type TopicState } from './state';
@@ -150,4 +150,60 @@ it('a Project the answer no longer names leaves with its rows', async () => {
     projects: [{ ...projectOf('a'), total: 0, unread: 0 }], open: {}, unread_projects: {},
   };
   expect(Object.keys(applyTopicList(answer)(list).groups).sort()).toEqual(['a', 'root']);
+});
+
+it('drops a promoted chat and restores a returned chat on server moved payloads', async () => {
+  vi.useFakeTimers();
+  const { createTopicListSource } = await import('./source');
+  const server = topicServer({ projects: ['a'] });
+  const projChat = server.put('sesproj1', { place: 'a', at: at(20) });
+  const rootChat = server.put('sesroot1', { place: null, at: at(10) });
+  let latest: TopicState = EMPTY_TOPIC_STATE;
+  const source = createTopicListSource();
+  source.connect({
+    api: () => server.api as never,
+    hasReader: () => true,
+    openProjects: async () => ['a'],
+    isOpen: () => true,
+    unreadKnown: () => true,
+    inTree: () => true,
+    publish: (state) => { latest = state; },
+    projects: { begin: () => 0, accept: () => true },
+    listRead: () => {},
+  });
+  try {
+    await source.readList();
+    expect(ids(latest, 'a')).toEqual(['sesproj1']);
+    expect(ids(latest, 'root')).toEqual(['sesroot1']);
+
+    // Promotion from Project: project_id is absent -> row leaves Project and does NOT appear in root.
+    server.chats.delete('sesproj1');
+    source.onActivity({ event: 'moved', session_id: 'sesproj1', previous_project_id: 'a' } as never);
+    expect(ids(latest, 'a')).toEqual([]);
+    expect(latest.groups.a.total).toBe(0);
+    expect(ids(latest, 'root')).toEqual(['sesroot1']);
+
+    // Promotion from no-Project root: project_id is absent, previous_project_id is null -> row leaves root.
+    server.chats.delete('sesroot1');
+    source.onActivity({ event: 'moved', session_id: 'sesroot1', previous_project_id: null } as never);
+    expect(ids(latest, 'root')).toEqual([]);
+    expect(latest.groups.root.total).toBe(0);
+
+    // Going back to Project: previous_project_id is absent, project_id set -> row returns to Project.
+    server.chats.set('sesproj1', projChat);
+    source.onActivity({ event: 'moved', session_id: 'sesproj1', project_id: 'a' } as never);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ids(latest, 'a')).toEqual(['sesproj1']);
+    expect(latest.groups.a.total).toBe(1);
+
+    // Going back to no-Project root: project_id: null -> row returns to root.
+    server.chats.set('sesroot1', rootChat);
+    source.onActivity({ event: 'moved', session_id: 'sesroot1', project_id: null } as never);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ids(latest, 'root')).toEqual(['sesroot1']);
+    expect(latest.groups.root.total).toBe(1);
+  } finally {
+    source.dispose();
+    vi.useRealTimers();
+  }
 });

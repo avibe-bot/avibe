@@ -1387,6 +1387,7 @@ def test_client_send_key_is_per_reader_session_and_24h_from_submission(isolated_
 
     now = "2026-05-26T20:00:00Z"
     monkeypatch.setattr(message_deliveries, "utc_now_iso", lambda: now)
+    monkeypatch.setattr(message_deliveries, "turn_now_iso", lambda: now)
 
     async def enqueue(payload):
         _settle_reserved_delivery(payload, state="queued")

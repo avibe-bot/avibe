@@ -55,6 +55,14 @@ describe('quiet Model Hub recovery label', () => {
     expect(result.current).toEqual({ active: false, label: null });
   });
 
+  it('says that the first engine is still being fetched, not that a provider is retried', async () => {
+    const { result } = mount([progress({ reason: 'engine_missing', next_eligible_at: null })]);
+    act(() => vi.advanceTimersByTime(5000));
+    expect(result.current.label).toBe('What the models need is still downloading. This message is answered by itself afterwards.');
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(result.current.label).toBe('模型要用的组件还在下载，下载好以后会自动回复这条消息。');
+  });
+
   it('reveals at server start + 5s when a reload lands between display ticks', () => {
     vi.setSystemTime(start + 3250);
     const { result } = mount();

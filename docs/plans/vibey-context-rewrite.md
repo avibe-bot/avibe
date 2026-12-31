@@ -35,7 +35,7 @@ All rows below are **locked**, and built-in unless marked **person**.
 | --- | --- |
 | `agent-identity`, `coding-rules` | Always. Vibey partner preamble for the built-in Agent, neutral otherwise; concise tool, ripgrep, parallel call, session-id, and final response guidelines (including `reply` if offered). Tool schemas are declared structurally without a duplicate `available-tools` prose list. |
 | `base-capabilities-intro`, `agent-working-principles` | Always; placed before `<project_context>`. |
-| `gpt-reporting-prompt` | Resolved model vendor is OpenAI; placed before `<project_context>`. |
+| `gpt-reporting-prompt`, `deepseek-news-prompt` | At most one, by the vendor of the resolved model (`FAMILY_SECTIONS`); placed before `<project_context>`. |
 | `instruction-contract` | Always. Opens project context, with precedence when files apply; without files the subtree rule and closing tag are together here. |
 | `file:<absolute path>` **person** | One per included file: global Avibe home `AGENTS.md`, then root through cwd, including a Bot's own home instructions. First readable of `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD` per directory; realpath deduplication, worktree shadowing and blank filtering apply. The shared 65,536-byte budget goes to global then nearest first. Truncation notice stays in the cut span; omitted files have no separate row. |
 | `instruction-close` | After rendered files: any omitted-file notice and the closing tag. |

@@ -2361,11 +2361,10 @@ def _remote_examples_text() -> str:
     return dedent(
         """\
         Examples:
-          vibe remote
+          vibe remote login
           vibe remote status
           vibe remote start
           vibe remote stop
-          vibe remote pair vrp_abc123
           vibe remote rebind
         """
     )
@@ -2375,11 +2374,11 @@ def _remote_pair_examples_text() -> str:
     return dedent(
         """\
         Guidance:
-          Use this when avibe.bot has given you a pairing key.
+          Only if you already have a key from avibe.bot. Without one, sign in instead:
+          `vibe remote login`.
           To bind a computer again, or to bind it to another account, use
           `vibe remote rebind`; it needs no key.
-          For the guided setup flow, run `vibe remote`.
-          Without a key, the CLI resumes a recoverable local pairing, or prompts if none is pending.
+          Without a key, the CLI resumes a recoverable local pairing if one is pending.
           To replace an uncertain pending attempt, explicitly supply a fresh key and the same backend URL.
           Pairing saves the binding and starts the tunnel. On a computer that was already
           bound it replaces that binding. If the address stays the same, devices that are
@@ -2388,10 +2387,7 @@ def _remote_pair_examples_text() -> str:
           A pairing key works once. If it fails, a new one is needed.
 
         Examples:
-          vibe remote
           vibe remote pair vrp_abc123
-          vibe remote pair --device-name "Mac Studio"
-          vibe remote pair --backend-url https://avibe.bot
         """
     )
 
@@ -2405,7 +2401,7 @@ def _remote_rebind_help_text() -> str:
           refused       The same. avibe.bot refusing the binding does not say whether the
                         Avibe was deleted or bound from another computer.
           not bound     Binds this computer: prints a link, waits for it to be approved
-                        on avibe.bot, then shows the account and the domain and asks
+                        on avibe.bot, then shows the account and the address and asks
                         you to accept them.
           unfinished    Continues the earlier attempt or reset. It never starts a
                         second one.
@@ -2430,14 +2426,13 @@ def _remote_rebind_help_text() -> str:
           and the command asks separately whether to clear this computer only. It
           lists what is lost and asks first.
 
-        Taking the old name back
-          A name given up is kept for the account that had it for 30 days. An Avibe
-          gives it up when it is deleted on avibe.bot (by Unbind, by Bind as a new
-          computer, or on avibe.bot itself) or when its domain is changed, not when
-          only this computer is cleared.
-          To use it again, choose it at the naming step on avibe.bot, signed in with
-          that account, or later in Devices, under "Change the domain". avibe.bot
-          decides whether the name can be taken.
+        Taking the old address back
+          If the old Avibe still exists, open the link that login or rebind prints, sign
+          in with the account that owns it and choose to use an address you already have.
+          The people with access keep it. If the address opens another computer now, that
+          one can no longer be opened remotely once this one is bound. The name of a
+          deleted Avibe is kept 30 days for the account that had it: choose it when asked
+          for a name. avibe.bot decides whether you get it.
 
         Examples:
           vibe remote rebind
@@ -4939,15 +4934,15 @@ def cmd_who(args) -> int:
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
-        from core.bots import bot_handle_for_session_id
         from core.inbox_events import publish_bots_changed
-        from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+        from storage.agent_session_rows import bot_handle_for_session, reserve_write_lock, visible_bot_session_agent_id
 
         engine = _open_session_engine(read_only=False)
         try:
-            handle = bot_handle_for_session_id(target)
+            handle = None
             changed = False
             with engine.begin() as conn:
+                handle = bot_handle_for_session(conn, target)
                 if handle:
                     reserve_write_lock(conn)
                     if visible_bot_session_agent_id(conn, target):
@@ -6435,14 +6430,17 @@ def _card_topic(conn, session_id: str | None, named: str, caller: dict[str, str]
 
 
 def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
-    from storage.agent_session_rows import is_bot_session_id
-
     named = (getattr(args, "topic", None) or "").strip()
-    if not named and not is_bot_session_id(session_id):
+    if not named and not session_id:
         return {}
     engine = _open_vault_engine(read_only=True)
     try:
         with engine.connect() as conn:
+            if not named:
+                from storage.agent_session_rows import is_bot_session
+
+                if not is_bot_session(conn, session_id):
+                    return {}
             return _card_topic(conn, session_id, named, _vault_caller_metadata())
     finally:
         engine.dispose()
@@ -13757,10 +13755,12 @@ def cmd_start(
         print("Web UI:")
         print(f"  {ui_url}")
         print("")
-        print("Want to open this Web UI from another device or a remote server?")
-        print("  Run: vibe remote")
-        print("  Avibe will guide you through creating a private avibe.bot URL.")
-        print("")
+        cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
+        if not getattr(cloud, "instance_id", ""):
+            print("Want to open this Web UI from another device?")
+            print("  Run: vibe remote login")
+            print("  It prints a link. Sign in there and choose a name.")
+            print("")
 
         # If running over SSH, avoid trying to open a browser on the server.
         should_open_browser = config.ui.open_browser if open_browser is None else open_browser
@@ -14579,11 +14579,12 @@ def _print_remote_status(result: dict) -> None:
 
 #: Binding states that need the person at this computer; ordinary states add no line.
 _REMOTE_BINDING_STATUS_LINES = {
-    "binding_rejected": "refused by avibe.bot. See: vibe remote rebind",
+    "binding_rejected": "refused by avibe.bot. Bind again, with the same address if you like: vibe remote login",
     "pairing_recovery_required": "an earlier attempt is unfinished. Continue it: vibe remote rebind",
     "resetting": "a reset is unfinished. Continue it: vibe remote rebind",
     "unbinding": "being removed on avibe.bot. See: vibe remote rebind",
     "reset_repair_required": "a reset cannot finish. See: vibe remote rebind",
+    "needs_reentry": "damaged or missing. Sign in again: vibe remote login",
 }
 
 #: `vibe remote start` refusals that are about the binding, not the tunnel.
@@ -14632,56 +14633,17 @@ def _remote_disabled_lines() -> tuple[str, ...]:
     )
 
 
-def _read_pairing_key_from_args(args) -> str:
-    pairing_key = (getattr(args, "pairing_key", None) or "").strip()
-    if pairing_key:
-        return pairing_key
-    try:
-        return getpass.getpass("Paste pairing key (input hidden): ").strip()
-    except (EOFError, KeyboardInterrupt):
-        return ""
-
-
-def _print_remote_setup_intro() -> None:
-    print("Avibe Cloud remote access")
-    print("")
-    print("This connects your local Avibe Web UI to a private avibe.bot URL.")
-    print("Your agent and code still run on this machine; the remote URL only opens the local Web UI through a managed secure tunnel.")
-    print("")
-    print("Step 1: Get your pairing key")
-    print("  1. Open https://avibe.bot")
-    print("  2. Sign up or log in")
-    print("  3. Create a new remote-access bot")
-    print("  4. Claim your personal domain")
-    print("  5. Copy the one-time pairing key")
-    print("")
-
-
-def _wait_for_pairing_key_ready() -> bool:
-    try:
-        input("Press Enter when you have copied the pairing key, or Ctrl+C to cancel.")
-        return True
-    except (EOFError, KeyboardInterrupt):
-        print("")
-        return False
-
-
-def _print_remote_pair_start() -> None:
-    print("")
-    print("Step 2: Pair this device")
-
-
 def _print_remote_pair_failure(result: dict) -> None:
     error_code = str(result.get("error") or "unknown_error")
     if error_code in {"invalid_pairing_key", "pairing_key_expired", "pairing_key_used"}:
-        print("Pairing key is invalid or expired.", file=sys.stderr)
-        print("Create a new pairing key at https://avibe.bot, then run:", file=sys.stderr)
-        print("  vibe remote", file=sys.stderr)
+        print("This pairing key is not valid any more: it was used or replaced, or it has expired.", file=sys.stderr)
+        print("Bind this computer by signing in instead, without a key:", file=sys.stderr)
+        print("  vibe remote login", file=sys.stderr)
         return
     if error_code in {"pairing_request_failed", "backend_http_error"}:
         print("Could not reach Avibe Cloud.", file=sys.stderr)
         print("Check your network connection, then run:", file=sys.stderr)
-        print("  vibe remote", file=sys.stderr)
+        print("  vibe remote pair", file=sys.stderr)
         if result.get("detail"):
             print(f"Detail: {result['detail']}", file=sys.stderr)
         return
@@ -14695,7 +14657,7 @@ def _print_remote_pair_failure(result: dict) -> None:
         if result.get("detail"):
             print(f"Detail: {result['detail']}", file=sys.stderr)
         print("Fix the local config problem, then run:", file=sys.stderr)
-        print("  vibe remote", file=sys.stderr)
+        print("  vibe remote pair", file=sys.stderr)
         return
     if error_code == "pairing_save_failed_after_redeem":
         orphan = result.get("orphaned_binding") or {}
@@ -14757,18 +14719,18 @@ def _print_remote_pair_failure(result: dict) -> None:
             print("  vibe remote pair", file=sys.stderr)
         return
     if error_code == "pairing_failure_retired":
-        print("The failed pairing record was cleared. Get a fresh pairing key, then run the following command to enter it securely:", file=sys.stderr)
-        print("  vibe remote pair", file=sys.stderr)
+        print("The record of the failed attempt was cleared. Bind this computer by signing in:", file=sys.stderr)
+        print("  vibe remote login", file=sys.stderr)
         return
     if error_code == "invalid_pairing_response":
         print("Avibe Cloud returned incomplete pairing data.", file=sys.stderr)
-        print("Create a fresh pairing key and run:", file=sys.stderr)
-        print("  vibe remote", file=sys.stderr)
+        print("Bind this computer by signing in instead:", file=sys.stderr)
+        print("  vibe remote login", file=sys.stderr)
         return
     print(f"Remote access setup failed: {error_code}", file=sys.stderr)
     if result.get("detail"):
         print(f"Detail: {result['detail']}", file=sys.stderr)
-    print("Run 'vibe remote' to try again.", file=sys.stderr)
+    print("Run 'vibe remote' to see what to do next.", file=sys.stderr)
 
 
 def _print_remote_start_failure(start_result: dict) -> None:
@@ -14846,21 +14808,13 @@ def _print_remote_already_configured(result: dict) -> None:
     print("To change the domain, open Devices in Avibe.")
 
 
-def _run_remote_pair(args, *, guided: bool) -> int:
+def _run_remote_pair(args) -> int:
     from vibe import remote_access
 
     pending_operation_exists = remote_access.pending_pairing_record_exists()
-    if guided:
-        current = remote_access.status()
-        if current.get("paired") and not pending_operation_exists:
-            _print_remote_already_configured(current)
-            return 0
-
-    # The guided entry point (``vibe`` / ``vibe remote``) is admitted at the
-    # management floor so it can report what is already configured, but past this
-    # line it performs exactly what ``vibe remote pair`` does: it writes this
-    # machine's identity. Refusing here, before a pairing key is solicited or
-    # spent, keeps both entry points on the one Owner answer.
+    # Bare ``vibe remote`` is admitted at the management floor so it can report what is
+    # configured, but a saved pairing it finishes writes this machine's identity, as
+    # ``vibe remote pair`` does. Refuse here, before anything is resumed or a key is spent.
     from vibe.authorization import InstanceAuthorizationError, require_instance_role
 
     try:
@@ -14875,26 +14829,22 @@ def _run_remote_pair(args, *, guided: bool) -> int:
         )
         return 1
 
-    if guided and not pending_operation_exists:
-        _print_remote_setup_intro()
-        if not _wait_for_pairing_key_ready():
-            print("Remote access setup cancelled.")
-            return 1
-        _print_remote_pair_start()
-
     provided_pairing_key = (getattr(args, "pairing_key", None) or "").strip()
-    if provided_pairing_key or not pending_operation_exists:
-        pairing_key = _read_pairing_key_from_args(args)
-    else:
-        pairing_key = ""
+    pairing_key = provided_pairing_key
     if not pairing_key and not pending_operation_exists:
-        payload = {"ok": False, "error": "missing_pairing_key", "hint": "Run 'vibe remote' to restart setup."}
+        from vibe.remote_login import TEXT as login_text
+
         if getattr(args, "json", False):
-            _print_cli_payload("remote_pair", **payload)
-        else:
-            print("Pairing failed: missing pairing key.", file=sys.stderr)
-            print("Run 'vibe remote' to restart setup.", file=sys.stderr)
-        return 1
+            _print_cli_payload("remote_pair", ok=False, error="missing_pairing_key", hint="Run 'vibe remote login'.")
+            return 1
+        # Whoever comes from avibe.bot's page for older versions has a key: ask for it first.
+        try:
+            pairing_key = getpass.getpass(login_text["key_prompt"]).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("", file=sys.stderr)
+        if not pairing_key:
+            print(login_text["no_key"], file=sys.stderr)
+            return 1
 
     from vibe import remote_login_agent
 
@@ -14960,15 +14910,12 @@ def _run_remote_pair(args, *, guided: bool) -> int:
 
 
 def cmd_remote_pair(args):
-    return _run_remote_pair(args, guided=False)
+    return _run_remote_pair(args)
 
 
 def cmd_remote_login(args):
-    from vibe import remote_login, remote_login_agent, remote_login_release
+    from vibe import remote_login, remote_login_agent
 
-    if not remote_login_release.awake():
-        print("To turn on remote access, run:\n  vibe remote", file=sys.stderr)
-        return 2
     if getattr(args, "carry", False):
         return remote_login_agent.carry()
     if (named := getattr(args, "account", None)) is not None:
@@ -14981,12 +14928,12 @@ def cmd_remote_login(args):
 
 
 def cmd_remote_setup(args):
-    """Bare `vibe remote`: the guided pairing. Awake, it finishes a saved pairing and otherwise signs in."""
-    from vibe import remote_access, remote_login, remote_login_release
+    """Bare `vibe remote`: finishes a saved pairing, otherwise the sign-in."""
+    from vibe import remote_access, remote_login
 
-    if remote_login_release.awake() and (not remote_access.pending_pairing_record_exists() or remote_login.state() == "unanswered"):
-        return cmd_remote_login(args)
-    return _run_remote_pair(args, guided=True)
+    if remote_access.pending_pairing_record_exists() and remote_login.state() != "unanswered":
+        return _run_remote_pair(args)
+    return cmd_remote_login(args)
 
 
 def cmd_remote_rebind(args):
@@ -17134,11 +17081,11 @@ def build_parser(*, account_browser: bool = False):
     remote_parser = subparsers.add_parser(
         "remote",
         help="Manage Avibe Cloud remote access",
-        description="Start a guided Avibe Cloud remote-access setup, or manage the remote-access tunnel.",
+        description="Bind this computer to an avibe.bot account by signing in, or manage the remote-access tunnel.",
         epilog=_remote_examples_text(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe remote --help",
-        error_hint="Run 'vibe remote' for guided setup, or use one of the remote subcommands below.",
+        error_hint="Run 'vibe remote login' to bind this computer, or use one of the remote subcommands below.",
     )
     remote_subparsers = remote_parser.add_subparsers(
         dest="remote_command",
@@ -17147,9 +17094,9 @@ def build_parser(*, account_browser: bool = False):
 
     from vibe.remote_login import TEXT as _login_text
 
-    # No ``help``: the list of commands does not name it while it sleeps.
     remote_login_parser = remote_subparsers.add_parser(
         "login",
+        help=_login_text["help"],
         description=_login_text["description"],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe remote login --help",
@@ -17168,17 +17115,17 @@ def build_parser(*, account_browser: bool = False):
 
     remote_pair_parser = remote_subparsers.add_parser(
         "pair",
-        help="Pair with a one-time pairing key from avibe.bot",
+        help="Bind with a pairing key you already have (use login instead)",
         description="Redeem an Avibe Cloud pairing key, save remote-access config, and start the managed tunnel.",
         epilog=_remote_pair_examples_text(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe remote pair --help",
-        error_hint="Pass a pairing key or omit it to be prompted securely.",
+        error_hint="Pass the pairing key, or run 'vibe remote login' to bind without one.",
     )
     remote_pair_parser.add_argument(
         "pairing_key",
         nargs="?",
-        help="One-time pairing key from avibe.bot. Omit to enter it securely.",
+        help="One-time pairing key from avibe.bot.",
     )
     remote_pair_parser.add_argument(
         "--backend-url",
@@ -19941,6 +19888,10 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
+    if args.value is not None and caller and caller.session_id:
+        with invocation.stores.session_engine.connect() as conn:
+            if sessions.is_bot_session(conn, caller.session_id):
+                return dict(ok=False, code='partner_caller')
     # For all at once: the final message is a slip for the system (``core.closing_slip``), and every Session speaks as the
     # partners do. Any other handle is a backend.
     backend = args.handle[1:]

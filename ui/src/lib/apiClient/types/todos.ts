@@ -29,8 +29,12 @@ export type TodoItem = {
   message_id: string;
   n: number;
   session_id: string;
-  partner: string;
+  /** The partner whose chat or topic it stands in; null in an ordinary chat. */
+  partner: string | null;
   topic: string | null;
+  /** The chat's title, which names an ordinary chat's row, and the program that answers there, for its face. */
+  title?: string | null;
+  agent_backend?: string | null;
   kind: TodoKind;
   line: string;
   words: TodoWords | null;

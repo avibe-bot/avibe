@@ -1,16 +1,20 @@
 import type * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Archive, CircleCheck, Eye, EyeOff, FolderInput, GitFork, Hash, Pencil, Pin, PinOff } from 'lucide-react';
+import { Archive, CircleCheck, Eye, EyeOff, FolderInput, GitFork, Hash, Pencil, Pin, PinOff, UserPlus } from 'lucide-react';
 
 import { useApi } from '../../context/ApiContext';
 import type { WorkbenchSession } from '../../context/ApiContext';
+import { useBots } from '../../context/BotsContext';
 import { useComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { useWorkbenchProjectsActions } from '../../context/WorkbenchProjectsContext';
 import { useToast } from '../../context/ToastContext';
 import { useUnsavedChangesActionGuard } from '../../context/useUnsavedChangesActionGuard';
+import { BACKEND_LABEL, type Backend } from '../../lib/backendAccent';
+import type { Bot } from '../../lib/bots';
 import { changeSessionVisibility } from '../../lib/sessionVisibilityActions';
 import { archiveRequestIsLive, isSessionReadOnly, isSessionRestorableAfterArchive } from './sessionArchived';
+import { BecomePartnerDialog } from './bots/BecomePartnerDialog';
 import { ArchiveSessionDialog } from './ArchiveSessionDialog';
 import type { SessionActionDescriptor } from './sessionActions';
 import { sessionLeaveAction, useEndTopic } from './useEndTopic';
@@ -58,12 +62,17 @@ export interface SessionActionsOptions {
    *  renamed, pinned, or hidden — the server refuses those writes — and the Web
    *  does not fork it (owner decision 2026-11-02), so only Reference remains. */
   botSession?: boolean;
+  /** Opt-in: mount the "Turn into a Bot" row & dialog (chat header `···` only,
+   *  never a topic-list row menu; Product 2026-12-30). */
+  onBecamePartner?: (bot: Bot) => void;
 }
 
 export interface SessionActionsHandle {
   actions: SessionActionDescriptor[];
   /** Render this next to the menu — it carries its own open state. */
   archiveDialog: React.ReactNode;
+  /** Dialog that asks for the partner's name; mounted beside the chat header menu. */
+  partnerDialog: React.ReactNode;
   /** Open the archive confirm dialog (menu row, or the ⌘⇧D shortcut). */
   requestArchive: () => void;
   /** ``requestArchive`` can actually do something — i.e. there is a writable
@@ -84,6 +93,7 @@ export const useSessionActions = ({
   onSessionPatched,
   archiveHint,
   botSession = false,
+  onBecamePartner,
 }: SessionActionsOptions): SessionActionsHandle => {
   const { t } = useTranslation();
   const api = useApi();
@@ -100,6 +110,15 @@ export const useSessionActions = ({
   // instance outlives any one session (ChatPage is reused across ids), so a boolean
   // would be inherited by the next session — see archiveRequestIsLive.
   const [archiveRequestId, setArchiveRequestId] = useState<string | null>(null);
+  const [becomingId, setBecomingId] = useState<string | null>(null);
+  const {
+    canManage: canManageBots,
+    limit: botLimit,
+    atLimit: botsFull,
+    mainBot,
+    displayName: botName,
+    promoteChat,
+  } = useBots();
   const [pinning, setPinning] = useState(false);
   const [forking, setForking] = useState(false);
   const [movingVisibility, setMovingVisibility] = useState(false);
@@ -296,8 +315,34 @@ export const useSessionActions = ({
       disabled: movingVisibility,
       onSelect: () => void toggleVisibility(),
     });
+    // Last of its group, only in the chat's own ⋯ (opt-in via onBecamePartner), for active
+    // ordinary Workbench chats (excluding IM scopes, Bot chats, and partner topics). Hidden
+    // background chats are eligible and come out to the foreground (Product 2026-12-30).
+    const isWorkbenchChat = !target.scope_id || target.scope_id.startsWith('avibe::project::');
+    const partnerRow: SessionActionDescriptor | null =
+      onBecamePartner && canManageBots && lifecycleWritable && !botSession && !partnerTopic && isWorkbenchChat
+        ? (() => {
+            const backend = target.agent_backend ?? 'vibey';
+            const otherProgram = backend !== 'vibey';
+            return {
+              id: 'partner',
+              group: 'continue',
+              icon: UserPlus,
+              label: t('bots.fromChat.menu'),
+              disabled: otherProgram || botsFull,
+              title: otherProgram
+                ? t('bots.fromChat.otherProgram', { backend: BACKEND_LABEL[backend as Backend] ?? backend })
+                : botsFull && botLimit
+                  ? `${t('bots.fromChat.full', { max: botLimit.max, main: mainBot ? botName(mainBot) : t('bots.mainDefaultName') })} ${t('bots.fromChat.places', { taken: botLimit.count, max: botLimit.max })}`
+                  : undefined,
+              onSelect: () => setBecomingId(target.id),
+            };
+          })()
+        : null;
+    const tail: SessionActionDescriptor[] = [];
+    if (partnerRow) tail.push(partnerRow);
     if (leaveAction === 'archive') {
-      rows.push({
+      tail.push({
         id: 'archive',
         group: 'lifecycle',
         icon: Archive,
@@ -307,7 +352,7 @@ export const useSessionActions = ({
         onSelect: requestArchive,
       });
     }
-    return rows;
+    return tail.length > 0 ? [...rows, ...tail] : rows;
   }, [
     target,
     insertTarget,
@@ -328,6 +373,12 @@ export const useSessionActions = ({
     requestArchive,
     archiveHint,
     lifecycleWritable,
+    onBecamePartner,
+    canManageBots,
+    botsFull,
+    botLimit,
+    mainBot,
+    botName,
     botSession,
   ]);
 
@@ -345,9 +396,23 @@ export const useSessionActions = ({
     />
   ) : null;
 
+  const partnerDialog = onBecamePartner && target && becomingId === target.id ? (
+    <BecomePartnerDialog
+      key={target.id}
+      session={target}
+      onOpenChange={(open) => setBecomingId(open ? target.id : null)}
+      onBecome={async (displayName) => {
+        if (!promoteChat) throw new Error(t('bots.fromChat.failed'));
+        const bot = await promoteChat(target.id, displayName);
+        onBecamePartner(bot);
+      }}
+    />
+  ) : null;
+
   return {
     actions,
     archiveDialog,
+    partnerDialog,
     requestArchive,
     canArchive: leaveAction !== null,
   };

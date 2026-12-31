@@ -300,6 +300,10 @@ def test_device_storage_waiting_and_unusable_use_exact_cli_texts():
             "Not enough disk space for phone features. Free up space, then restart Avibe once. "
             "Tell the user this; do not restart Avibe yourself."
         )
+        assert cli_device.next_for_error(capability, "device_storage_waiting", {"reason": "windows_unavailable"}) == (
+            "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. "
+            "We're fixing it. Opening Avibe and chatting work as usual."
+        )
         assert cli_device.next_for_error(capability, "device_storage_unusable", {}) == (
             "The device data on this Avibe can't be used. The user clears it in Settings > Devices, then links the "
             "phone again."
@@ -478,6 +482,18 @@ def test_device_list_waiting_storage_says_restart_once_instead_of_the_no_phone_s
         _code, body, _ = run(monkeypatch, capsys, "vibe device list",
                              FakeService(list_devices={"devices": [host], "device_storage": storage}))
         assert body["next"] == cli_device.PHONES_UNAVAILABLE_NEXT and "device_storage" not in body
+    # Windows unavailable sentence never gets the restart-avoidance tail appended.
+    win_sentence = (
+        "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. "
+        "We're fixing it. Opening Avibe and chatting work as usual."
+    )
+    _code, body, _ = run(
+        monkeypatch,
+        capsys,
+        "vibe device list",
+        FakeService(list_devices={"devices": [host], "device_storage": {"state": "waiting", "next": win_sentence}}),
+    )
+    assert body["next"] == win_sentence and "device_storage" not in body
 
 
 def test_health_requests_refused_by_the_service_show_the_refusal_only(monkeypatch, capsys):
@@ -630,6 +646,15 @@ def test_device_channel_not_ready_is_one_text_for_every_command():
     for capability in (None, *cli_device.CAPABILITIES):
         for fields in ({}, {"reason": "failed"}, {"device": "My iPhone"}):
             assert cli_device.next_for_error(capability, "device_channel_not_ready", fields) == NOT_READY_TEXT
+        assert cli_device.next_for_error(
+            capability, "device_channel_not_ready", {"reason": "windows_unavailable"}
+        ) == (
+            "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. "
+            "We're fixing it. Opening Avibe and chatting work as usual."
+        )
+        assert cli_device.next_for_error(
+            capability, "device_channel_not_ready", {"reason": "no_restart"}
+        ) == cli_device._UNAVAILABLE
     lowered = NOT_READY_TEXT.lower()
     assert "nothing was sent to a phone and nothing was changed" in lowered
     assert "is set" not in lowered.replace("say anything was set", "") and "still set" not in lowered

@@ -2420,5 +2420,19 @@ def test_what_is_a_row_of_buttons(block, labels):
     assert reply.text.strip() == ('Text.' if labels else ('Text.\n' + block).strip())
 
 
+@pytest.mark.parametrize("text, left", [
+    ("Two:\n\n![a.png](file:///a.png)\n\n[b.txt](file:///b.txt)\n", "Two:\n\n"),
+    ("One\n\n![a](file:///a.png) [b](file:///b.txt)\n\nTwo", "One\n\nTwo"),
+    ("One\n[a](file:///a.txt)\nTwo\n\n\nThree", "One\nTwo\n\n\nThree"),
+    ("[a](file:///a.txt)", ""),
+    # What is said with the name, and what is none of a file.
+    ("See [a](file:///a.txt).\n\n- [b](file:///b.txt)\n", None), ("| [a](file:///a.txt) |\n", None),
+    ("```\n![a](file:///a.png)\n```\n\n\nEnd", None), ("[a](https://x.example/a)\n\n\nEnd", None),
+])
+def test_a_line_of_nothing_but_files_goes_where_they_follow(text, left):
+    assert reply_enhancer.without_file_lines(text, lambda *_, **__: True) == (text if left is None else left)
+    assert reply_enhancer.without_file_lines(text, lambda *_, **__: False) == text
+
+
 if __name__ == "__main__":
     unittest.main()

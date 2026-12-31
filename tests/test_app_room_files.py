@@ -21,6 +21,7 @@ def files(tmp_path):
 
 
 quoted = []  # What each of Telegram's own messages answers.
+read = []  # What he can read there: words, captions, names of files.
 
 
 def telegram(monkeypatch, breaks):
@@ -32,12 +33,14 @@ def telegram(monkeypatch, breaks):
 
     async def call_api(_token, method, payload=None, **_):
         seen.append(("text", payload.get("message_thread_id")))
+        read.append(payload.get("text") or payload.get("rich_message"))
         quoted.append(payload.get("reply_parameters"))
         return {"result": {"message_id": len(seen)}}
 
     async def multipart(_token, method, payload, path, field, **_):
         breaks(field)
         seen.append((field, payload.get("message_thread_id")))
+        read.append(payload.get("caption"))
         quoted.append(payload.get("reply_parameters"))
         return {"result": {"message_id": len(seen)}}
 
@@ -56,6 +59,7 @@ def discord(monkeypatch, breaks):
     async def post(content=None, file=None, **_):
         breaks("photo" if file and file.filename.endswith("png") else "document" if file else "text")
         seen.append(("document" if file else "text", 7))
+        read.append(file.filename if file else content)
         return SimpleNamespace(id=len(seen))
 
     thread.send, thread.guild, above.send = post, SimpleNamespace(id=1), AsyncMock(side_effect=AssertionError("the channel above it"))
@@ -74,10 +78,12 @@ def slack(monkeypatch, breaks):
     async def upload(**kwargs):
         breaks("photo" if kwargs["filename"].endswith("png") else "document")
         seen.append(("document", kwargs["thread_ts"]))
+        read.append(kwargs["title"])
         return {"file": {"id": "F1"}}
 
     async def post(**kwargs):
         seen.append(("text", kwargs["thread_ts"]))
+        read.append(kwargs)
         return {"ts": "9"}
 
     client = SlackBot(SlackConfig(bot_token="xoxb-test"))
@@ -92,14 +98,16 @@ def lark(monkeypatch, breaks):
 
     seen = []
 
-    async def reply(parent, kind, _content, **_):
+    async def reply(parent, kind, content, **_):
+        read.append(content if kind == "interactive" else None)
         seen.append(({"interactive": "text", "image": "photo", "file": "document"}[kind], parent))
         return SimpleNamespace(success=lambda: True, data={"message_id": str(len(seen))})
 
     class Uploads:
         @asynccontextmanager
-        async def post(self, url, **_):
+        async def post(self, url, data=None, **_):
             breaks("photo" if url.endswith("/images") else "document")
+            read.extend(value for options, _, value in data._fields if options["name"] == "file_name")
             yield SimpleNamespace(json=AsyncMock(return_value={"code": 0, "data": {"image_key": "i", "file_key": "f"}}))
 
         async def __aenter__(self):
@@ -123,6 +131,7 @@ def wechat(monkeypatch, breaks):
 
     async def send_message(_url, _token, _user, _context, items, **_):
         seen.append(({1: "text", 2: "photo", 4: "document"}[items[0]["type"]], None))
+        read.append({1: items[0].get("text_item"), 4: (items[0].get("file_item") or {}).get("file_name")}.get(items[0]["type"]))
         return {}
 
     def uploads(kind):
@@ -176,6 +185,37 @@ async def test_a_picture_without_a_name_goes_alone(app, tmp_path):
     (tmp_path / "plot.png").write_bytes(PNG)
     assert (await app.say(f"![](file://{tmp_path}/plot.png)"))["ok"]
     assert app.seen == [(app.picture, app.place)] and (app.name != "telegram" or quoted == [{"message_id": 172}])
+
+
+async def test_a_file_is_not_named_above_itself(app, tmp_path):
+    """The owner's first try in Slack, 2026-12-29: under the words the names stood once more, and then came the files."""
+    (tmp_path / "notes.pdf").write_bytes(b"%PDF-1.4")
+    read.clear()
+    assert (await app.say(f"Here.\n\n[notes.pdf](file://{tmp_path}/notes.pdf)\n"))["ok"]
+    assert str(read).count("notes.pdf") == (2 if app.name == "discord" else 1), read
+
+
+async def test_what_the_app_does_not_name_keeps_its_name_in_the_words(app, tmp_path):
+    """Two pictures without a word say nothing of which is which, and Discord shows the name on the disk."""
+    (tmp_path / "x1.png").write_bytes(PNG)
+    (tmp_path / "x2.pdf").write_bytes(b"%PDF-1.4")
+    read.clear()
+    assert (await app.say(f"Here.\n\n![Before](file://{tmp_path}/x1.png)\n\n[Contract Miller](file://{tmp_path}/x2.pdf)"))["ok"]
+    said = str(read)
+    assert said.count("Before") == 1 and said.count("Contract Miller") == 1, read
+
+
+async def test_a_lost_file_nobody_hears_of_leaves_its_name(app, engine, tmp_path, monkeypatch):  # noqa: F811
+    """What the system shows for a model that did not send it: no command waits for what became of it."""
+    from core import speech
+
+    (tmp_path / "notes.pdf").write_bytes(b"%PDF-1.4")
+    app.broken["document"] = SendRejected("too large")
+    whole = speech.send_to_room
+    monkeypatch.setattr(speech, "send_to_room", lambda *args, **more: whole(*args, **more, heard=False))
+    read.clear()
+    assert (await app.say(f"Here.\n\n[notes.pdf](file://{tmp_path}/notes.pdf)"))["ok"]
+    assert "notes.pdf" in str(read)
 
 
 async def test_a_number_of_ours_is_no_message_of_telegram(monkeypatch, tmp_path):

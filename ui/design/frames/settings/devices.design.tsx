@@ -225,6 +225,13 @@ const designFrames = frames([
   // 1. Remote access off: one action, no key.
   frame('off', '未开启 · 浏览器：一个动作，去 avibe.bot 起名后自动回来', at(700),
     { reach: { state: 'off', surface: 'browser' }, devices: onlyHost }),
+  // Back from avibe.bot with more than a new address of his own: said once, in the terminal's words. A new address says nothing here.
+  frame('claimed-address', '刚从 avibe.bot 回来：换过来一个已有的地址，别人本来就能打开它', at(900),
+    { reach: { state: 'on', host, tunnel: 'connecting' }, devices: onlyHost, claimDone: { host, email: account, replaces: 'MacBook Air', shared: true } }),
+  frame('claimed-organization', '同上 · 绑到组织：现在只有他能打开', at(900),
+    { reach: { state: 'on', host, tunnel: 'connecting' }, devices: onlyHost, claimDone: { host, email: account, organization: 'Example Studio' } }),
+  frame('claimed-address-phone', '同上 · 375 宽', PHONE,
+    { reach: { state: 'on', host, tunnel: 'connecting' }, devices: onlyHost, claimDone: { host, email: account, replaces: 'MacBook Air', shared: true, organization: 'Example Studio' } }),
   frame('off-network-open', '未绑定 · 监听地址是网络地址：本机那一行下面一句，和「只允许这台电脑」（在这台电脑上看）', at(700),
     { reach: { state: 'off', surface: 'browser' }, devices: [macbook({ self: true, networkOpen: true })] }),
   frame('off-this-computer-only', '同上 · 在这台电脑上按下之后（不问，直接生效）：这一行只说事实，只有这台电脑能打开，没有按钮', at(700),
@@ -511,9 +518,23 @@ const designFrames = frames([
       fixtures: fixtures(lang === 'en' ? { copy: copyFor(en) } : {}),
     };
     const hostOnly = [macbook({ self: true, name: lang === 'en' ? "Max's MacBook Pro" : 'Max 的 MacBook Pro' })];
+    const windowsHostOnly = [macbook({
+      self: true,
+      name: lang === 'en' ? "Max's Windows PC" : 'Max 的 Windows 电脑',
+      client: { kind: 'runtime', version: '3.3.0', platform: 'Windows' },
+    })];
     const hostWithPhone = [...hostOnly, iphone()];
     const readySnap = devicesFromWire(deviceStorageAnswers.ready.devices_page[lang]);
     const waitingSnap = devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]);
+    const windowsUnavailableSnap = devicesFromWire({
+      ...deviceStorageAnswers.waiting.devices_page[lang],
+      device_storage: {
+        state: 'waiting',
+        next: lang === 'en'
+          ? "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. We're fixing it. Opening Avibe and chatting work as usual."
+          : 'iPhone 上的闹钟、提醒和健康，在 Windows 上暂时还用不了，正在修。打开 Avibe、聊天都不受影响。',
+      },
+    });
     const unusableSnap = devicesFromWire(deviceStorageAnswers.unusable.devices_page[lang]);
     const resetSnap = devicesFromWire(deviceStorageAnswers.reset_pending.devices_page[lang]);
     const lightOnly = {
@@ -531,8 +552,40 @@ const designFrames = frames([
       frame(
         `storage-waiting-phone${suffix}`,
         `设备数据等待重启恢复 · 手机宽度 · ${lang}`,
-        { width: 390, height: 980 },
+        { width: 390, height: 1180 },
         { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting-android-phone${suffix}`,
+        `设备数据等待重启恢复 · 安卓手机页 · 手机宽度 · ${lang}`,
+        { width: 390, height: 1180 },
+        { reach: on, devices: hostOnly, add: 'android', deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting-narrow-phone${suffix}`,
+        `设备数据等待重启恢复 · 320px 最长名字 · ${lang}`,
+        { width: 320, height: 1320 },
+        {
+          reach: { ...on, host: 'alexandra-engineering-workstation-primary.avibe.bot' },
+          viewerAccount: 'alexandra.montgomery-fitzwilliam@engineering-example.com',
+          devices: [macbook({
+            self: true,
+            name: lang === 'en'
+              ? 'Alexandra Montgomery-Fitzwilliam’s MacBook Pro 16-inch Workstation'
+              : '亚历山德拉·蒙哥马利-菲茨威廉的 MacBook Pro 16 英寸工作站',
+          })],
+          deviceStorage: waitingSnap.deviceStorage,
+          deviceClearAction: waitingSnap.deviceClearAction,
+        },
+        extra,
+      ),
+      frame(
+        `storage-windows-unavailable-phone${suffix}`,
+        `Windows 暂时还用不了手机功能 · 手机宽度 · ${lang}`,
+        { width: 390, height: 1220 },
+        { reach: on, devices: windowsHostOnly, deviceStorage: windowsUnavailableSnap.deviceStorage, deviceClearAction: windowsUnavailableSnap.deviceClearAction },
         extra,
       ),
       frame(
@@ -580,8 +633,29 @@ const designFrames = frames([
       frame(
         `storage-waiting${suffix}`,
         `设备数据等待重启恢复 · 桌面 · ${lang}`,
-        at(740),
+        at(900),
         { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting-android${suffix}`,
+        `设备数据等待重启恢复 · 安卓手机页 · 桌面 · ${lang}`,
+        at(900),
+        { reach: on, devices: hostOnly, add: 'android', deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-waiting-dialog${suffix}`,
+        `设备数据等待重启恢复 · 添加设备弹窗 · 桌面 · ${lang}`,
+        at(820),
+        { reach: on, devices: hostWithPhone, add: 'iphone', deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-windows-unavailable${suffix}`,
+        `Windows 暂时还用不了手机功能 · 桌面 · ${lang}`,
+        at(920),
+        { reach: on, devices: windowsHostOnly, deviceStorage: windowsUnavailableSnap.deviceStorage, deviceClearAction: windowsUnavailableSnap.deviceClearAction },
         extra,
       ),
       frame(

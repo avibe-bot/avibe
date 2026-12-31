@@ -105,8 +105,18 @@ async def test_a_command_it_wrote_as_its_text_is_shown_as_what_it_says(engine, s
     assert buttons == (['再算一遍', '剩料怎么用', '换成别的尺寸'] if seen == GROK else [])
 
 
-async def test_where_the_first_had_no_words_the_later_ones_count(engine, slip, tmp_path):  # noqa: F811
-    assert _shown(await _ends(engine, tmp_path, '{}', 'It is 42.')) == ['It is 42.']
+#: Word for word what Gemini 4 Neon wrote behind the line, after a goodbye (2026-12-31).
+NOTE = 'User prompt represents an isolated farewell, matching the condition to withhold output.\n{}'
+
+
+@pytest.mark.parametrize('looks_first', [True, False])
+@pytest.mark.parametrize('again, seen', [(NOTE, []), (NOTE[:-3], []), ('{}', []), ("vibe send main/3 <<'MSG_END'\nBye!\nMSG_END", ['Bye!'])])
+async def test_an_end_without_a_word_is_believed(engine, slip, tmp_path, looks_first, again, seen):  # noqa: F811
+    """Silence was its answer, and what it writes behind the line are its reasons; but not words it wanted to send."""
+    ends = [[Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))]] if looks_first else []
+    harness = _Harness(engine, tmp_path, 'avibe', [*ends, *([Done(assistant(each))] for each in ('{}', again))], session_id=SID)
+    await asyncio.wait_for(harness.agent.handle_message(harness.request('Say bye to him', **ASKED)), 20)
+    assert _shown(harness) == seen and len(harness.provider.requests) == 2 + looks_first
 
 
 @pytest.mark.parametrize('ends', ['server', 'quota_exceeded', 'length', 'a command first'])
@@ -190,6 +200,7 @@ async def test_what_he_asked_in_a_chat_app_goes_to_him_alone(engine, slip, tmp_p
     if dm:
         [call] = carried.await_args_list
         assert (call.args[2]['text'], call.args[4].to_key(), call.args[5]) == ('It is 42.', room, '7')
+        assert call.kwargs == {'heard': False}  # No command waits to hear what became of a file.
     else:
         assert not carried.await_count
 

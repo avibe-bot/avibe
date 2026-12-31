@@ -2136,7 +2136,11 @@ is priced. Without a price table the service fields carry counts only.
 
 ## Runtime installation and host support
 
-Every runtime response carries `host_platform`, and every status carries `error_key`.
+Every runtime response carries `host_platform`, and every status carries `error_key`,
+optional `error_reason` (machine reason token such as `model_hub_engine_archive_download_failed`
+when an install or preparation failed, otherwise `null`), and optional `download_progress`
+(`{downloaded_bytes, total_bytes?}` read from the partial archive under the installer lock
+while an engine archive is being fetched, otherwise `null`, independent of `status.health`).
 The server detects the Avibe host; clients never substitute the browser platform.
 `manifest.resolution` is the one host-admission projection: `resolved` means a trusted
 inventory contains an exact `host_platform` asset; `unresolved` means no trusted local

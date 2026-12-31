@@ -716,6 +716,12 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
                 _checked_sqlite_paths.pop(target, None)
     for engine in engines:
         engine.dispose()
+    try:
+        from storage.agent_session_rows import invalidate_promoted_bot_cache
+
+        invalidate_promoted_bot_cache(db_path)
+    except Exception:
+        pass
 
 
 def _read_pool_metric(pool: object, method_name: str) -> int:

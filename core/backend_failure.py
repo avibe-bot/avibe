@@ -24,7 +24,7 @@ from core.native_dispatch_phase import (
     mark_prewrite_recovery_required,
     prewrite_failure_evidence,
 )
-from storage.agent_session_rows import is_bot_session_id
+from storage.agent_session_rows import is_bot_session, is_bot_session_id
 from vibe.i18n import t as i18n_t
 from vibe.message_types import spec_for
 
@@ -65,9 +65,12 @@ def private_diagnostic(context: Any, turn_id: str | None = None) -> bool:
     tid = turn_id or spec.get('turn_token')
     target = spec.get('agent_session_target')
     sid = spec.get('agent_session_id') or (target.get('id') if isinstance(target, dict) else None)
-    if not tid or not is_bot_session_id(sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)):
+    candidate = sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)
+    if not tid or not candidate:
         return False
     with get_cached_sqlite_engine().connect() as conn:
+        if not is_bot_session(conn, candidate):
+            return False
         return any(row.get('room_id') for row in store.deliveries_for_turn(conn, tid))
 
 
@@ -191,14 +194,15 @@ def _failure_identity(
     # the shared identity both the live notification and every linked Run can carry.
     # Legacy callers without a turn token still fall back to the Harness Run id.
     #
-    # Non-harness contexts have no run to align to, so a backend's explicit id
-    # still wins there and that path is unchanged.
+    # Outside Harness, keep a backend's own id unless it is the bare Turn
+    # token. Shutdown and restart must name that same Turn alike.
+    turn_identity = _turn_failure_identity(context, request)
     harness_identity = harness_run_identity(context, request)
     if harness_identity:
-        return _turn_failure_identity(context, request) or harness_identity
+        return turn_identity or harness_identity
 
     if identity:
-        return identity
+        return turn_identity if turn_identity == f"turn:{identity}" else identity
 
     for source in (getattr(request, "context", None), context):
         payload = getattr(source, "platform_specific", None) or {}
@@ -209,7 +213,7 @@ def _failure_identity(
         ):
             identity = str(payload.get(key) or "").strip()
             if identity:
-                return identity
+                return turn_identity if key == "turn_token" else identity
 
     if request is not None:
         identity = str(getattr(request, "_backend_failure_id", "") or "").strip()
@@ -306,7 +310,7 @@ def backend_failure_notification_output(
             "failure_id": identity,
         }
     )
-    return MessageOutput(
+    notice = MessageOutput(
         completes_turn=False,
         completes_run=False,
         detached=terminal.detached,
@@ -316,6 +320,14 @@ def backend_failure_notification_output(
         run_id=terminal.run_id,
         metadata=metadata,
     )
+    # On update the old service may have sent the notice under its bare id.
+    # Check that receipt on the same route; never write a second form.
+    turn_id = metadata.get("turn_id")
+    if turn_id and identity == f"turn:{turn_id}":
+        old = replace(notice, idempotency_key=f"backend-failure:{turn_id}")
+        if alias := old.native_message_id(context):
+            return replace(notice, native_message_id_aliases=(alias,))
+    return notice
 
 
 def _acknowledges_target(

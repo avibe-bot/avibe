@@ -1,8 +1,8 @@
-"""Computer Use's Windows-only, atomically job-owned Node process.
+"""Atomically job-owned Windows processes for Computer Use and Show.
 
 JOB_LIST assigns the child at CreateProcess time; post-creation assignment is
 not a substitute (the parent can die in between). HANDLE_LIST inherits only
-stdin and null output, never the non-inheritable kill-on-close job handle.
+the standard streams, never the non-inheritable kill-on-close job handle.
 Unsupported Job assignment fails closed. This is lifecycle containment, not a
 sandbox against arbitrary code running as the same Windows user.
 """
@@ -58,6 +58,7 @@ def _api() -> Any:
         "DuplicateHandle": (
             [w.HANDLE, w.HANDLE, w.HANDLE, ctypes.POINTER(w.HANDLE), w.DWORD, w.BOOL, w.DWORD], w.BOOL,
         ),
+        "GetSystemDirectoryW": ([w.LPWSTR, w.UINT], w.UINT),
         "CreateProcessW": (
             [w.LPCWSTR, w.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, w.BOOL,
              w.DWORD, ctypes.c_void_p, w.LPCWSTR, ctypes.POINTER(StartupInfoEx),
@@ -170,8 +171,31 @@ class WindowsKernelPipe:
             self._pipe = None
 
 
+def _batch_launch(api, command: list[str], env: dict[str, str]) -> tuple[str, str, dict[str, str]]:
+    # A .cmd/.bat shim is not a CreateProcess image. Use the system interpreter,
+    # never COMSPEC or a search through a potentially writable working directory.
+    directory = ctypes.create_unicode_buffer(32768)
+    if not 0 < api.GetSystemDirectoryW(directory, len(directory)) < len(directory):
+        raise _error()
+    interpreter = directory.value + r"\cmd.exe"
+    # /s strips the outer pair. Keep every argument inside its own quotes,
+    # disable AutoRun and delayed expansion, and prevent %VAR% expansion by
+    # inserting percent signs only during cmd's single variable expansion pass.
+    if any(any(c in arg for c in '\0\r\n"') for arg in command):
+        raise OSError("Invalid Windows batch argument")
+    if any("%" in arg for arg in command):
+        marker = "AVIBE_PERCENT_" + uuid.uuid4().hex
+        env = {**env, marker: "%"}
+        command = [arg.replace("%", f"%{marker}%") for arg in command]
+    arguments = " ".join(f'"{arg}"' for arg in command)
+    line = f'"{interpreter}" /d /v:off /s /c "{arguments}"'
+    if len(line.encode("utf-16-le")) > 8191 * 2:
+        raise OSError("Windows batch command too long")
+    return interpreter, line, env
+
+
 class WindowsProcess:
-    """Minimal Popen surface needed by Computer Use; owns the whole tree.
+    """Minimal Popen surface; owns the whole tree. Unspecified streams use NUL.
 
     Construct/wait on a worker when called from asyncio. ``kill`` and ``poll``
     are nonblocking. Call ``close`` after reaping to release the process handle.
@@ -180,6 +204,8 @@ class WindowsProcess:
     def __init__(
         self, command: list[str], *, env: dict[str, str],
         cwd: str | None = None, stdin: IO[Any] | None = None,
+        stdout: IO[Any] | None = None, stderr: IO[Any] | None = None,
+        new_process_group: bool = False, allow_batch: bool = False,
     ) -> None:
         self.args = command
         self.returncode: int | None = None
@@ -187,15 +213,19 @@ class WindowsProcess:
         self._handle = None
         self._api = _api()
         try:
-            self._launch(command, env, cwd, stdin)
+            self._launch(command, env, cwd, stdin, stdout, stderr, new_process_group, allow_batch)
         except BaseException:
             self.close()
             raise
 
-    def _launch(self, command, env, cwd, stdin) -> None:
+    def _launch(self, command, env, cwd, stdin, stdout, stderr, new_process_group, allow_batch) -> None:
         import msvcrt
 
         api = self._api
+        if allow_batch and command[0].lower().endswith((".cmd", ".bat")):
+            application, line, env = _batch_launch(api, command, env)
+        else:
+            application, line = command[0], subprocess.list2cmdline(command)
         self._job = api.CreateJobObjectW(None, None)
         if not self._job:
             raise _error()
@@ -212,10 +242,14 @@ class WindowsProcess:
             # caller's originals inheritable in a multi-threaded Controller.
             with open(os.devnull, "r+b", buffering=0) as null:
                 current = api.GetCurrentProcess()
-                for stream in (stdin if stdin is not None else null, null):
+                streams = [stdin, stdout]
+                if stderr is not stdout:
+                    streams.append(stderr)
+                for stream in streams:
+                    source = null if stream is None else stream
                     duplicate = api.HANDLE()
                     if not api.DuplicateHandle(
-                        current, msvcrt.get_osfhandle(stream.fileno()), current,
+                        current, msvcrt.get_osfhandle(source.fileno()), current,
                         ctypes.byref(duplicate), 0, True, 2,  # DUPLICATE_SAME_ACCESS
                     ):
                         raise _error()
@@ -242,16 +276,18 @@ class WindowsProcess:
             startup.StartupInfo.dwFlags = 0x100  # STARTF_USESTDHANDLES
             startup.StartupInfo.hStdInput = inherited[0]
             startup.StartupInfo.hStdOutput = inherited[1]
-            startup.StartupInfo.hStdError = inherited[1]
+            startup.StartupInfo.hStdError = inherited[-1]
             startup.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
             environment = ctypes.create_unicode_buffer(
                 "\0".join(f"{key}={value}" for key, value in sorted(env.items(), key=lambda item: item[0].upper())) + "\0\0"
             )
-            command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+            command_line = ctypes.create_unicode_buffer(line)
             # Atomic membership applies even if the parent dies before resume.
             flags = 0x00080000 | 0x00000400 | 0x00000004 | 0x08000000
+            if new_process_group:
+                flags |= 0x00000200  # CREATE_NEW_PROCESS_GROUP
             if not api.CreateProcessW(
-                command[0], command_line, None, None, True, flags,
+                application, command_line, None, None, True, flags,
                 environment, cwd, ctypes.byref(startup), ctypes.byref(info),
             ):
                 raise _error()

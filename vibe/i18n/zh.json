@@ -55,6 +55,10 @@
       "title": "汇报方式（GPT 模型）",
       "hint": "仅用于 OpenAI GPT 模型：直白汇报并给出自己的判断，把不确定性当作信息，对结论负责，不一味含糊。"
     },
+    "deepseek-news-prompt": {
+      "title": "你说一声，不等于让它动手（DeepSeek 模型）",
+      "hint": "仅用于 DeepSeek 模型：你只是说某件事做好了时，提醒它可以看一看、说出哪里对不上，只改动、发布、发送或删除你要求的内容。"
+    },
     "bot-identity-prompt": {
       "title": "Bot 身份",
       "hint": "仅用于伙伴（Bot）：告诉它自己的名字、代号和唯一的永久对话，并说明其他 Agent 发来的消息不是你说的。"
@@ -190,6 +194,7 @@
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
     "storageWaiting": "重启一次 Avibe，手机功能就能用了。",
     "storageLowSpace": "磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。",
+    "storageWindowsUnavailable": "iPhone 上的闹钟、提醒和健康，在 Windows 上暂时还用不了，正在修。打开 Avibe、聊天都不受影响。",
     "storageUnusable": "这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。",
     "expired": "设备语音请求已过期。",
     "localOnly": "设备语音需要通过本机宿主使用。",
@@ -226,7 +231,7 @@
   "mail": {
     "notice": {
       "asksToSend": "{name}写了一封信给 {address}，等你点「发送」：{subject}",
-      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「移出通讯录」，再加一次。",
+      "keyChanged": "{address} 换了钥匙。可能是对方换了电脑，也可能是有人冒充。先用别的办法问问对方；是本人，就把这个地址再加一次。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
       "firstLetter": "{address} 第一次写信给你。",
       "firstLetterTo": "{address} 第一次写信给{name}。",
       "firstLetterMany": "{count} 位第一次写信给你。",
@@ -235,7 +240,7 @@
       "ownAsk": "你账号里出现了一台新的 Avibe：{address}。是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",
       "ownAskAgain": "你账号里的 {address} 是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",
       "ownAskFriend": "通讯录里的 {address} 也在你的账号里。这台是你的吗？到通讯录的「我的实例」里回答。回答之前一切照旧。",
-      "ownKey": "你的另一台 Avibe {address} 换了钥匙，和它的信停了。是你重装过它，就在通讯录里点「是我的」；不是，就点「不是我的」。",
+      "ownKey": "你的另一台 Avibe {address} 换了钥匙。是你重装过它，就在通讯录里点「是我的」；不是，就点「不是我的」。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
       "newPair": "这台 Avibe（{address}）换了主人，信箱跟着换了新钥匙。请把你加进通讯录的人重新加你一次，信才会接着通。之前没寄出的信，不会再寄了。",
       "startedAnew": "这台 Avibe（{address}）换过电脑或清空过，信箱的钥匙换了。请把你加进通讯录的人重新加你一次，才能接着通信。之前寄来、还没收到的信打不开了：把你加进通讯录的人会看到没送到，别人不会知道。",
       "dayFull": "{name}今天给 {address} 写满了 {count} 封信，要到 {time} 才能再写。去「邮件」看看它们在聊什么。"
@@ -249,6 +254,16 @@
     "applyOnStart": "配置将在下次启动时应用。",
     "applyUnacknowledged": "控制器未确认后端刷新请求。",
     "restartAccepted": "{agent} 已重启。正在进行的工作会在原来的运行环境中完成，新的对话轮次会使用新的运行环境。"
+  },
+  "readAloud": {
+    "invalid_piece": "要念的段落应该是从 0 开始的数字。",
+    "voice_unavailable": "这个 Avibe 现在不能念消息。",
+    "session_send_forbidden": "能在这个对话里发消息的人才能让它念出来。",
+    "not_found": "没有这条可以念的消息。",
+    "voice_consent_required": "先允许使用语音，再点一次。",
+    "nothing_to_read": "这条没有能念的文字。",
+    "voice_used_up": "这个月念完了。",
+    "voice_failed": "没念出来，再点一次。"
   },
   "errors": {
     "agentModelRequired": "请先在 Avibe 中为 {backend} Agent 或会话选择模型。",
@@ -831,6 +846,10 @@
       "bot_agent_backend": "只有 Vibey Agent 可以设为伙伴。",
       "bot_agent_disabled": "请先启用这个 Agent，再设为伙伴。",
       "bot_agent_is_bot": "这个 Agent 已经是伙伴。",
+      "bot_chat_not_found": "找不到这个话题。",
+      "bot_chat_not_eligible": "这个话题不能变成伙伴。",
+      "bot_chat_already_bot": "这个话题已经是伙伴了。",
+      "bot_chat_backend": "只有 Vibey 的话题能变成伙伴。",
       "bot_limit_reached": "最多 {limit} 位伙伴（不含{main}），移出一位后可以再添加。移出的伙伴会保留对话和记忆。",
       "mainBotDefaultName": "歪比",
       "bot_agent_builtin": "内置的 Vibey Agent 保持为 Agent，不能设为伙伴。",
@@ -1705,6 +1724,7 @@
     },
     "recovery": {
       "waiting": "正在等待重试模型请求，预计 {seconds} 秒后再次尝试",
+      "engine_missing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
       "waiting_minutes": "正在等待重试模型请求，预计 {minutes} 分钟后再次尝试",
       "attempting": "正在重试模型请求…",
       "pending": "正在等待下一次模型请求…",

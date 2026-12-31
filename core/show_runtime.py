@@ -68,9 +68,12 @@ from core.show_runtime_failures import (
 )
 from core.show_runtime_address import runtime_address
 from core.show_runtime_source import retired_show_runtime_source
+from vibe.computer_process import WindowsProcess
 from vibe.desktop_runtime import DESKTOP_NODE_BIN_ENV, bundled_desktop_node_bin
 from vibe.shutdown_diagnostics import register_shutdown_hook
 
+
+_RuntimeProcess = subprocess.Popen[str] | WindowsProcess
 
 logger = logging.getLogger(__name__)
 _RUNTIME_BIN = "avibe-show-runtime"
@@ -276,7 +279,7 @@ class ShowRuntimeWebSocketTarget:
     url: str
     headers: dict[str, str] = field(repr=False)
     _base_url: str | None = None
-    _process: subprocess.Popen[str] | None = None
+    _process: _RuntimeProcess | None = None
 
 
 @dataclass(frozen=True)
@@ -845,7 +848,7 @@ class _ShowManifestRuntimeManager(ManagedRuntimeManager):
 @dataclass(frozen=True)
 class _RuntimeTransport:
     base_url: str
-    process: subprocess.Popen[str]
+    process: _RuntimeProcess
     key: str = field(repr=False)
 
 
@@ -875,6 +878,20 @@ def _runtime_stdin(key: str) -> Iterator[IO[bytes]]:
         with os.fdopen(write_fd, "wb") as writer:
             writer.write(key.encode("ascii"))
         yield reader
+
+
+def _spawn_runtime(
+    command: list[str], *, stdin: IO[bytes], stdout: IO[str], stderr: IO[str], env: dict[str, str],
+) -> _RuntimeProcess:
+    if os.name == "nt":
+        # Forced UI shutdown cannot run stop(). Bind Node and its descendants
+        # to this owner's job at birth, before Node can start esbuild.
+        return WindowsProcess(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, env=env, new_process_group=True, allow_batch=True,
+        )
+    return subprocess.Popen(
+        command, stdin=stdin, stdout=stdout, stderr=stderr, text=True, env=env, **isolated_subprocess_kwargs(),
+    )
 
 
 class ShowRuntimeManager:
@@ -927,7 +944,7 @@ class ShowRuntimeManager:
         self._download_error: dict[str, Any] | None = None
         self._managed_command: list[str] | None = None
         self._availability = ShowRuntimeAvailability()
-        self._process: subprocess.Popen[str] | None = None
+        self._process: _RuntimeProcess | None = None
         self._transport: _RuntimeTransport | None = None
         self._base_url: str | None = None
         self._vault_snapshot = None
@@ -1110,7 +1127,7 @@ class ShowRuntimeManager:
                     ):
                         startup_deadline = asyncio.get_running_loop().time() + _STARTUP_READY_TIMEOUT_SECONDS
                         start_phase = "spawn"
-                        self._process = subprocess.Popen(
+                        self._process = _spawn_runtime(
                             [
                                 *command,
                                 "--workspace-root",
@@ -1127,9 +1144,7 @@ class ShowRuntimeManager:
                             stdin=stdin,
                             stdout=stdout,
                             stderr=stderr,
-                            text=True,
                             env=child_env,
-                            **isolated_subprocess_kwargs(),
                         )
                     start_phase = "readiness"
                     process = self._process
@@ -1204,7 +1219,7 @@ class ShowRuntimeManager:
         return published
 
     def _transport_headers(
-        self, base_url: str, process: subprocess.Popen[str] | None, headers: Mapping[str, str] | None = None,
+        self, base_url: str, process: _RuntimeProcess | None, headers: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
         result = {k: v for k, v in (headers or {}).items() if k.lower() != _TRANSPORT_HEADER}
         transport = self._transport
@@ -1347,7 +1362,7 @@ class ShowRuntimeManager:
         base_url: str,
         path: str,
         *,
-        process: subprocess.Popen[str] | None,
+        process: _RuntimeProcess | None,
         headers: dict[str, str],
         body: bytes | None,
         phase_timeout_seconds: float,
@@ -1533,7 +1548,7 @@ class ShowRuntimeManager:
     async def _invalidate_runtime_snapshot_if_unhealthy(
         self,
         base_url: str,
-        process: subprocess.Popen[str] | None,
+        process: _RuntimeProcess | None,
         *,
         reason: str,
         caller: str,
@@ -1558,7 +1573,7 @@ class ShowRuntimeManager:
     async def _invalidate_runtime_snapshot(
         self,
         base_url: str,
-        process: subprocess.Popen[str] | None,
+        process: _RuntimeProcess | None,
         *,
         reason: str,
         caller: str,
@@ -1768,7 +1783,7 @@ class ShowRuntimeManager:
     async def _wait_for_startup_health(
         self,
         base_url: str,
-        process: subprocess.Popen[str],
+        process: _RuntimeProcess,
         *,
         deadline: float,
     ) -> str | None:
@@ -1804,6 +1819,17 @@ class ShowRuntimeManager:
                 logger.warning("Show server transport cleanup failed")
         self._base_url = None
         self._clear_capability_state()
+        if isinstance(process, WindowsProcess):
+            # Even a dead root can leave live descendants. Do not wait for
+            # outstanding transport references to release the job.
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.warning("Show Runtime process did not exit after job close")
+            finally:
+                process.close()
+            return
         if not process or process.poll() is not None:
             return
         signal_process_tree(process, signal.SIGTERM, logger, "show runtime")

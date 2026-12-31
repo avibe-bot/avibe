@@ -411,6 +411,13 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             raise JournalError("engine_stage_not_recorded")
         return result
 
+    def packaged_archive_is_here(self) -> bool:
+        """Whether this package's own engine can be installed without a net."""
+        fetcher = _EngineFetcher(runtime_dir=self.runtime_dir, offline=True, raw=self.bundled_manifest_bytes())
+        manifest = fetcher._load_manifest(allow_network=False)
+        archive = fetcher._manifest_archive_for_platform(manifest) if manifest else None
+        return archive is not None and fetcher._resolve_manifest_archive(archive) is not None
+
     def fetch_packaged_archive(self) -> str:
         """Put the archive of this package's own engine on the disk while an older Avibe still runs.
 

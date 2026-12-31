@@ -481,6 +481,29 @@ describe('AppShell macOS login session notice', () => {
     }
   });
 
+  it('is not asked for by who may not manage the instance, and is once they may', async () => {
+    api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'stale_login_session' });
+    instanceAuth.capabilities.can_manage_instance = false;
+    const page = () => (
+      <MemoryRouter initialEntries={['/inbox']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/inbox" element={<div>inbox</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    );
+    render(page());
+    await screen.findByText('inbox');
+    await act(async () => { await Promise.resolve(); });
+    expect(api.getMacOSLoginSessionStatus).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+    cleanup();
+    instanceAuth.capabilities.can_manage_instance = true;
+    render(page());
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('errors.stale_login_session'));
+  });
+
   it('rechecks the state while the Workbench stays visible', async () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     const intervalSpy = vi.spyOn(window, 'setInterval').mockImplementation((callback) => {

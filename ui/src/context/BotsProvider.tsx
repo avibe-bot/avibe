@@ -19,6 +19,7 @@ import {
   botLimitReached,
   keepBotOrder,
   nextBotActivityReadOrder,
+  notePartnerSessions,
   type Bot,
   type BotLimit,
   type MainBotUnavailableCode,
@@ -91,6 +92,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
       const refreshStatuses = pendingStatusReconcileRef.current;
       pendingStatusReconcileRef.current = false;
       const nextUnavailable = canManage ? (unavailable ?? null) : null;
+      notePartnerSessions(next);
       setBots(next);
       orderRef.current = next.map((bot) => bot.handle);
       setLimit(canManage ? limit : null);
@@ -134,6 +136,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
     } catch (err) {
       if (!canManage && err instanceof ApiError && err.status === 403) {
         pendingStatusReconcileRef.current = false;
+        notePartnerSessions([]);
         setBots([]);
         orderRef.current = [];
         sessionIdsRef.current = new Set();
@@ -259,6 +262,22 @@ function useBotManagement({
     [api, canManage, rawBots, setBots, afterWrite],
   );
 
+  const promoteChat = useCallback(
+    async (sessionId: string, displayName: string): Promise<Bot> => {
+      const bot = await api.promoteChatToBot({ session_id: sessionId, display_name: displayName });
+      setBots((prev) => {
+        const next = prev.some((each) => each.handle === bot.handle || each.session_id === bot.session_id)
+          ? prev.map((each) => (each.handle === bot.handle || each.session_id === bot.session_id ? bot : each))
+          : [...prev, bot];
+        notePartnerSessions(next);
+        return next;
+      });
+      await afterWrite();
+      return bot;
+    },
+    [api, setBots, afterWrite],
+  );
+
   const openProfile = useCallback(
     (request: BotProfileRequest) => {
       if (canManage) setProfileRequest(request);
@@ -271,6 +290,7 @@ function useBotManagement({
   return {
     afterWrite,
     setHideDetails,
+    promoteChat,
     openProfile,
     profileRequest: canManage ? profileRequest : null,
     closeProfile,
@@ -325,6 +345,7 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       refresh: roster.refresh,
       holdOrder: roster.holdOrder,
       setHideDetails: management.setHideDetails,
+      promoteChat: management.promoteChat,
       openProfile: management.openProfile,
       profileRequest: management.profileRequest,
       closeProfile: management.closeProfile,
@@ -345,6 +366,7 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
     management.afterWrite,
     roster.refresh,
     management.setHideDetails,
+    management.promoteChat,
     management.openProfile,
     management.profileRequest,
     management.closeProfile,

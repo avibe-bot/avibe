@@ -480,10 +480,23 @@ def _marked_trigger(rows):
     from storage.rooms import MAIN_CHATS_SQL
 
     d, t = message_deliveries, session_turns
-    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), and_(
-        rows.c.session_id.op('GLOB')(BOT_SESSION_ID_PREFIX + '*'), rows.c.session_id.op('IN')(literal_column(f'({MAIN_CHATS_SQL})')),
-        select(1).select_from(d.join(t, t.c.id == d.c.turn_id)).where(
-            d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1).correlate(rows).exists())))
+    return and_(
+        rows.c.type.in_((HARNESS_TYPE, 'annotation')),
+        or_(
+            rows.c.session_id.like('top%'),
+            and_(
+                rows.c.session_id.op('IN')(literal_column(f'({MAIN_CHATS_SQL})')),
+                select(1).select_from(d.join(t, t.c.id == d.c.turn_id)).where(
+                    d.c.message_id == rows.c.id,
+                    func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1,
+                ).correlate(rows).exists(),
+            ),
+            select(1).select_from(d.join(t, t.c.id == d.c.turn_id)).where(
+                d.c.message_id == rows.c.id,
+                func.json_extract(t.c.terminal_evidence_json, '$.partner_private') == 1,
+            ).correlate(rows).exists(),
+        ),
+    )
 
 
 def _search_visibility(rows, context):
@@ -517,6 +530,38 @@ def project_triggers(conn, rows, context):
     return bool(ids)
 
 
+def redact_inaccessible_message_scopes(
+    conn: Connection,
+    rows: list[dict[str, Any]],
+    authorization_context: Any,
+) -> bool:
+    """Clear historical Project ``scope_id`` values a non-manager cannot read (e.g. promoted chat history)."""
+    if not rows or not isinstance(authorization_context, AuthorizationContext):
+        return False
+    from storage.project_access_service import can_read_project, manages, project_id_from_scope_id
+
+    if manages(authorization_context):
+        return False
+
+    cache: dict[str, bool] = {}
+    changed = False
+    for row in rows:
+        scope_id = row.get("scope_id")
+        if not isinstance(scope_id, str) or not scope_id:
+            continue
+        pid = project_id_from_scope_id(scope_id)
+        if not pid:
+            continue
+        allowed = cache.get(pid)
+        if allowed is None:
+            allowed = can_read_project(conn, authorization_context, pid)
+            cache[pid] = allowed
+        if not allowed:
+            row["scope_id"] = None
+            changed = True
+    return changed
+
+
 def _attach_transcript_identity(
     conn: Connection,
     payloads: list[dict[str, Any]],
@@ -544,6 +589,7 @@ def _attach_transcript_identity(
     message_quotes.project(conn, enriched, authorization_context)
     seen_messages.attach(conn, enriched)
     message_reactions.attach(conn, enriched, authorization_context)
+    redact_inaccessible_message_scopes(conn, enriched, authorization_context)
     return assistant_history.present_message_authors(conn, enriched)
 
 
@@ -2244,7 +2290,11 @@ def _bot_ending_predicate():
                 func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
 
 
-def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...]:
+def unread_message_predicates(
+    only_session: str | None = None,
+    *,
+    only_session_is_bot: bool | None = None,
+) -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
     Do not combine these with SQL OR: SQLite can choose a platform/history walk.
@@ -2256,13 +2306,12 @@ def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...
     if workspace is None:
         return catalog
     if only_session:
-        # Generated Session ids never belong to the reserved Bot namespace.
-        # A targeted read pays for at most one kind of special notice.
         from storage.agent_session_rows import is_bot_session_id
 
         if only_session == WORKSPACE_NOTICE_SESSION_ID:
             return (*catalog, workspace)
-        return (*catalog, _bot_ending_predicate()) if is_bot_session_id(only_session) else catalog
+        is_bot = only_session_is_bot if only_session_is_bot is not None else is_bot_session_id(only_session)
+        return (*catalog, _bot_ending_predicate()) if is_bot else catalog
     return (*catalog, workspace, _bot_ending_predicate())
 
 
@@ -2404,6 +2453,7 @@ def unread_counts_by_session(
     include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
     only_session: str | None = None,
+    only_session_is_bot: bool | None = None,
     session_ids: Iterable[str] | None = None,
     include_marks: bool = False,
     marked_unread: list[str] | None = None,
@@ -2441,7 +2491,7 @@ def unread_counts_by_session(
         query = query.where(messages.c.session_id.not_in(hidden))
     # The branches are disjoint: one statement, and each arm still seeks its own index.
     targeted_lookup = bool(only_session or session_ids is not None)
-    predicates = unread_message_predicates(only_session)
+    predicates = unread_message_predicates(only_session, only_session_is_bot=only_session_is_bot)
     arms = []
     for idx, predicate in enumerate(predicates):
         arm = query.where(predicate)
@@ -2673,8 +2723,20 @@ def session_unread_summary(
 
     # Check this Session once in the masked snapshot. An unrestricted reader
     # can see legacy orphans, but restricted reads require a matching Session.
+    from storage.agent_session_rows import (
+        BOT_SESSION_METADATA_VALUE,
+        MAIN_SESSION_METADATA_KEY,
+        decode_metadata_object,
+        is_bot_session,
+        is_bot_session_id,
+    )
+
     readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots, topics)
-    lookup = select(agent_sessions.c.status, agent_sessions.c.visibility).where(agent_sessions.c.id == session_id)
+    lookup = select(
+        agent_sessions.c.status,
+        agent_sessions.c.visibility,
+        agent_sessions.c.metadata_json,
+    ).where(agent_sessions.c.id == session_id)
     if readable_sessions is not None:
         lookup = lookup.where(readable_sessions)
     session = conn.execute(lookup).one_or_none()
@@ -2683,6 +2745,13 @@ def session_unread_summary(
             return empty
     elif session.status == "archived" or session.visibility not in _visibilities(topics):
         return empty
+
+    only_session_is_bot = is_bot_session_id(session_id) or (
+        session is not None
+        and decode_metadata_object(session.metadata_json).get(MAIN_SESSION_METADATA_KEY)
+        == BOT_SESSION_METADATA_VALUE
+        and is_bot_session(conn, session_id)
+    )
 
     base_filters = [
         messages.c.session_id == session_id,
@@ -2695,7 +2764,7 @@ def session_unread_summary(
     first_key: tuple[str, str] | None = None
     first_id: str | None = None
 
-    for predicate in unread_message_predicates(session_id):
+    for predicate in unread_message_predicates(session_id, only_session_is_bot=only_session_is_bot):
         count = int(
             conn.execute(
                 select(func.count()).select_from(messages).where(*base_filters, predicate)

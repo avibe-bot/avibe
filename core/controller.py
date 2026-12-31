@@ -2513,7 +2513,7 @@ class Controller:
         """Archive one Workbench session through its serialized lifecycle."""
 
         from core.services import sessions as workbench_sessions_service
-        from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_reserved_bot_session
+        from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_reserved_bot_session
 
         if (
             not isinstance(raw_session_id, str)
@@ -2523,15 +2523,14 @@ class Controller:
             raise ValueError("invalid Workbench session ID")
         if raw_session_id == WORKSPACE_NOTICE_SESSION_ID:
             raise workbench_sessions_service.ReservedSessionError(raw_session_id)
-        if is_bot_session_id(raw_session_id):
 
-            def owned_by_bot() -> bool:
-                with _sqlite_engine_scope() as engine:
-                    with engine.connect() as conn:
-                        return is_reserved_bot_session(conn, raw_session_id)
+        def owned_by_bot() -> bool:
+            with _sqlite_engine_scope() as engine:
+                with engine.connect() as conn:
+                    return is_reserved_bot_session(conn, raw_session_id)
 
-            if await asyncio.to_thread(owned_by_bot):
-                raise workbench_sessions_service.ReservedSessionError(raw_session_id)
+        if await asyncio.to_thread(owned_by_bot):
+            raise workbench_sessions_service.ReservedSessionError(raw_session_id)
 
         async def retire_session_resources() -> None:
             js_kernels = getattr(self, "computer_js_kernels", None)

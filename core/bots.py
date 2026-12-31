@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import Connection
 
 from config import paths
@@ -52,20 +52,32 @@ from core.bot_voices import BOT_VOICES, DEFAULT_BOT_VOICE, voice_in_force
 from core.inbox_events import publish_bots_changed, publish_definitions_updated, publish_mailboxes_updated
 from storage.agent_session_rows import (
     BOT_SESSION_ID_PREFIX,
+    BOT_SESSION_METADATA_VALUE,
+    MAIN_SESSION_METADATA_KEY,
     SYSTEM_BOT_HANDLES,
+    bot_session_id_for_handle,
+    bump_promoted_bots_gen,
+    forget_promoted_bot_committed,
+    is_bot_session,
     is_bot_session_id,
+    note_promoted_bot_committed,
     reserve_write_lock,
     visible_bot_session_agent_id,
     visible_bot_session_ids,
 )
 from storage.agent_session_rows import hidden_bot_session_ids as stored_hidden_bot_session_ids
 from storage.messages_service import canonical_message_timestamp
-from storage.models import agent_sessions, agents, mail_names as mailbox_names, messages
+from storage.models import agent_sessions, agents, mail_names as mailbox_names, messages, scope_settings, scopes
 from vibe.authorization import AuthorizationContext, require_instance_read, require_instance_role
 
 logger = logging.getLogger(__name__)
 
 BOT_BACKEND = "vibey"
+
+
+def bot_chat_backend_supported(backend: Any) -> bool:
+    """Single eligibility predicate for turning an ordinary chat into a partner: Vibey-only."""
+    return str(backend or "").strip() == BOT_BACKEND
 BOT_HANDLE_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,23}$")
 BOT_HANDLE_MAX_LENGTH = 24
 #: The hidden system Bots to come: the memory and operations Bots (D2, D10).
@@ -256,6 +268,14 @@ class Bot:
     removal_counts: Optional[dict[str, int]] = None
     #: The voice it speaks with (``core/bot_voices.py``): the one chosen, else the default.
     voice: str = DEFAULT_BOT_VOICE
+    #: Non-None when this partner kept an existing ordinary chat's Session id (``from-chat``).
+    kept_session_id: Optional[str] = None
+    #: Origin metadata when promoted from an ordinary chat; None for ordinary Bots.
+    from_chat: Optional[dict[str, Any]] = None
+    #: Live active name of the chat's former Project (None if it had none or the Project was archived/deleted).
+    from_chat_project_name: Optional[str] = None
+    #: Returned ordinary chat placement details populated by ``remove_bot`` for ``from_chat`` partners.
+    returned_chat: Optional[dict[str, Any]] = None
 
     @property
     def builtin(self) -> bool:
@@ -263,11 +283,19 @@ class Bot:
 
     @property
     def session_id(self) -> str:
-        return bot_session_id(self.handle)
+        return self.kept_session_id or bot_session_id(self.handle)
 
     @property
     def directory(self) -> Path:
         return bot_directory(self.handle)
+
+    @property
+    def session_workdir(self) -> str:
+        if self.from_chat:
+            kept = str(self.from_chat.get("workdir") or "").strip()
+            if kept:
+                return kept
+        return str(self.directory)
 
     @property
     def role(self) -> str:
@@ -301,7 +329,7 @@ class Bot:
         }
 
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             **self.roster_payload(),
             "role": self.role,
             "agent_name": self.agent.name,
@@ -311,6 +339,12 @@ class Bot:
             "created_at": canonical_message_timestamp(self.agent.created_at),
             "last_user_message_at": self.last_user_message_at,
         }
+        if self.from_chat is not None:
+            payload["from_chat"] = {
+                "title": str(self.from_chat.get("title") or "").strip() or None,
+                "project_name": self.from_chat_project_name,
+            }
+        return payload
 
 
 def bot_from_agent(agent: VibeAgent) -> Optional[Bot]:
@@ -321,6 +355,8 @@ def bot_from_agent(agent: VibeAgent) -> Optional[Bot]:
     if record is None:
         return None
     avatar = record.get("avatar")
+    kept_sid = str(record.get("session_id") or "").strip() or None
+    from_chat = dict(record["from_chat"]) if isinstance(record.get("from_chat"), dict) else None
     return Bot(
         handle=str(record["handle"]),
         display_name=str(record.get("display_name") or ""),
@@ -329,12 +365,14 @@ def bot_from_agent(agent: VibeAgent) -> Optional[Bot]:
         # Records written before the switch existed have no value: details stay hidden.
         hide_details=record.get("hide_details") is not False,
         voice=voice_in_force(record.get("voice")),
+        kept_session_id=kept_sid,
+        from_chat=from_chat,
     )
 
 
 def bot_voice(conn: Connection, handle: str) -> Optional[str]:
     """The voice a Bot's words are read aloud in, wherever they are read; None when no such Bot is there."""
-    agent_id = visible_bot_session_agent_id(conn, bot_session_id(handle))
+    agent_id = visible_bot_session_agent_id(conn, bot_session_id_for_handle(conn, handle))
     row = conn.execute(select(agents).where(agents.c.id == agent_id)).mappings().one_or_none() if agent_id else None
     bot = bot_from_agent(VibeAgentStore._from_row(row)) if row else None
     return bot.voice if bot else None
@@ -419,10 +457,45 @@ def _agent_rows(conn: Connection) -> list[VibeAgent]:
     return [VibeAgentStore._from_row(row) for row in rows]
 
 
+def _hydrate_from_chat_projects(conn: Connection, bots: list[Bot]) -> list[Bot]:
+    """Populate live active Project names for partners promoted from ordinary chats."""
+    from storage import project_access_service
+
+    scope_ids = sorted(
+        {
+            project_access_service.project_scope_id(str(bot.from_chat["project_id"]))
+            for bot in bots
+            if bot.from_chat and bot.from_chat.get("project_id")
+        }
+    )
+    if not scope_ids:
+        return bots
+    rows = conn.execute(
+        select(
+            scopes.c.native_id,
+            func.coalesce(func.nullif(scopes.c.display_name, ""), scopes.c.native_id).label("name"),
+        )
+        .select_from(scopes.outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
+        .where(
+            scopes.c.id.in_(scope_ids),
+            scopes.c.platform == "avibe",
+            scopes.c.scope_type == "project",
+            or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0),
+        )
+    ).all()
+    active_names = {str(native_id): str(name) for native_id, name in rows if native_id and name}
+    return [
+        replace(bot, from_chat_project_name=active_names.get(str(bot.from_chat.get("project_id") or "")))
+        if bot.from_chat
+        else bot
+        for bot in bots
+    ]
+
+
 def list_bots_in(conn: Connection) -> list[Bot]:
     """Every Bot, the main Bot first, then in creation order: its Agent's."""
     bots = [bot for bot in map(bot_from_agent, _agent_rows(conn)) if bot is not None]
-    return sorted(bots, key=_creation_order)
+    return sorted(_hydrate_from_chat_projects(conn, bots), key=_creation_order)
 
 
 def list_visible_bots_in(conn: Connection) -> list[Bot]:
@@ -630,7 +703,7 @@ class BotService:
     @staticmethod
     def roster_avatar_path(conn: Connection, handle: str, *, authorization_context: AuthorizationContext) -> Path:
         require_instance_read(authorization_context)
-        if visible_bot_session_agent_id(conn, bot_session_id(handle)) is None:
+        if visible_bot_session_agent_id(conn, bot_session_id_for_handle(conn, handle)) is None:
             raise _not_found(handle)
         return BotService._avatar_file(BotService._require_bot(conn, handle))
 
@@ -685,6 +758,7 @@ class BotService:
 
         context = require_instance_role(authorization_context, "member")
         directory = bot_directory(bot.handle)
+        expected_workdir = bot.session_workdir
         if (
             directory.is_dir()
             and (directory / ".git").exists()
@@ -700,7 +774,7 @@ class BotService:
                             row,
                             session_id=bot.session_id,
                             agent={"id": bot.agent.id, "name": bot.agent.name},
-                            workdir=str(directory),
+                            workdir=expected_workdir,
                             location=None,
                             legacy_builtin=False,
                         )
@@ -717,12 +791,13 @@ class BotService:
                         except LookupError:
                             pass
         directory = ensure_bot_directory(bot.handle)
+        expected_workdir = bot.session_workdir if bot.from_chat else str(directory)
         with self.engine.begin() as conn:
             return workbench_sessions_service.ensure_bot_session(
                 conn,
                 session_id=bot.session_id,
                 agent={"id": bot.agent.id, "name": bot.agent.name},
-                workdir=str(directory),
+                workdir=expected_workdir,
                 title=bot.display_name or None,
                 authorization_context=context,
             )
@@ -957,32 +1032,408 @@ class BotService:
             conn.exec_driver_sql("BEGIN")
             return removal_counts(conn, self._removable(conn, handle, context))
 
+    def promote_chat(
+        self,
+        session_id: str,
+        *,
+        display_name: Any,
+        authorization_context: Any = None,
+    ) -> tuple[Bot, dict[str, Any]]:
+        """Turn an active ordinary Vibey chat into a partner, keeping its Session id, memory, Tasks and Watches."""
+        from storage import empty_topic, project_access_service
+        from storage.workbench_sessions_service import sync_bot_route
+
+        context = require_instance_role(authorization_context, "member")
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise BotError("bot_chat_not_eligible", "Only an ordinary chat can become a partner", status=409)
+        name = _clean_display_name(display_name, required=True)
+
+        def _validate_chat(conn: Connection) -> tuple[Mapping[str, Any], Optional[str]]:
+            row = conn.execute(select(agent_sessions).where(agent_sessions.c.id == sid).limit(1)).mappings().first()
+            if row is None or not empty_topic.visible_to_context(row["metadata_json"], context):
+                raise BotError("bot_chat_not_found", f"Session '{sid}' not found", status=404, session_id=sid)
+            if row["status"] != "active" or row["visibility"] not in ("foreground", "background"):
+                raise BotError("bot_chat_not_eligible", "Only an active chat can become a partner", status=409)
+            if is_bot_session(conn, sid):
+                raise BotError("bot_chat_already_bot", "This chat is already a partner", status=409)
+            origin_project_id: Optional[str] = None
+            if row["scope_id"] is not None:
+                origin_project_id = project_access_service.project_id_from_scope_id(row["scope_id"])
+                if origin_project_id is None:
+                    raise BotError("bot_chat_not_eligible", "Only an ordinary Workbench chat can become a partner", status=409)
+            if not bot_chat_backend_supported(row["agent_backend"]):
+                raise BotError(
+                    "bot_chat_backend",
+                    f"Only Vibey chats can become partners; this chat runs on {row['agent_backend']}",
+                    status=409,
+                    backend=str(row["agent_backend"] or ""),
+                )
+            return row, origin_project_id
+
+        with self.engine.connect() as conn:
+            require_room_for_bot(conn)
+            preview_row, _ = _validate_chat(conn)
+            prior_agent: Optional[VibeAgent] = None
+            if preview_row["agent_id"]:
+                prior_row = conn.execute(
+                    select(agents).where(agents.c.id == preview_row["agent_id"]).limit(1)
+                ).mappings().first()
+                if prior_row is not None:
+                    prior_agent = VibeAgentStore._from_row(prior_row)
+
+        origin_title = " ".join(str(preview_row["title"] or "").split()) or None
+        model = str(preview_row["model"] or "").strip() or (
+            str(prior_agent.model or "").strip() if prior_agent is not None else ""
+        ) or None
+        reasoning_effort = str(preview_row["reasoning_effort"] or "").strip() or (
+            str(prior_agent.reasoning_effort or "").strip() if prior_agent is not None else ""
+        ) or None
+        if not model:
+            for follows in (self.store.get_main_bot_agent(), self.store.get_builtin_default_agent_for_backend(BOT_BACKEND)):
+                if follows is not None and str(follows.model or "").strip():
+                    model = follows.model
+                    reasoning_effort = reasoning_effort or follows.reasoning_effort
+                    break
+        system_prompt = (
+            prior_agent.system_prompt
+            if prior_agent is not None and not is_builtin_default_agent(prior_agent) and prior_agent.system_prompt
+            else None
+        )
+
+        transition: dict[str, Any] = {}
+        promoted: dict[str, Bot] = {}
+        base = fallback_handle_base(name)
+
+        def before_insert(conn: Connection, agent: VibeAgent) -> None:
+            require_room_for_bot(conn)
+            row, origin_project_id = _validate_chat(conn)
+            resolved = free_handle(conn, base)
+            if resolved != agent.normalized_name:
+                raise _HandleMoved(resolved)
+            kept_workdir = str(row["workdir"] or "").strip() or str(bot_directory(resolved))
+            from_chat_record = {
+                "scope_id": row["scope_id"],
+                "project_id": origin_project_id,
+                "title": " ".join(str(row["title"] or "").split()) or None,
+                "agent_id": row["agent_id"],
+                "agent_name": row["agent_name"],
+                "workdir": kept_workdir,
+                "session_id": sid,
+            }
+            agent.metadata[BOT_METADATA_KEY]["from_chat"] = from_chat_record
+            transition.clear()
+            transition.update(
+                session_id=sid,
+                previous_scope_id=row["scope_id"],
+                previous_project_id=origin_project_id,
+                pinned=bool(row["pinned"]),
+                kept_workdir=kept_workdir,
+                session_anchor=sid,
+                raw_metadata=row["metadata_json"],
+                was_empty=False,
+            )
+
+        def after_insert(conn: Connection, agent: VibeAgent) -> None:
+            raw = transition["raw_metadata"]
+            try:
+                meta = json.loads(raw) if isinstance(raw, str) and raw else {}
+            except (TypeError, ValueError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            removed_owner = meta.pop(empty_topic.OPENED_EMPTY_BY_KEY, None)
+            removed_token = meta.pop(empty_topic.OPENED_EMPTY_TOKEN_KEY, None)
+            if removed_owner is not None or removed_token is not None:
+                transition["was_empty"] = True
+                if isinstance(removed_owner, str) and removed_owner:
+                    empty_topic.forget_candidate(conn, removed_owner, sid)
+                empty_topic.forget_private_index(conn, sid)
+            meta[MAIN_SESSION_METADATA_KEY] = BOT_SESSION_METADATA_VALUE
+            now_z = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            conn.execute(
+                update(agent_sessions)
+                .where(agent_sessions.c.id == sid)
+                .values(
+                    agent_id=agent.id,
+                    agent_name=agent.name,
+                    scope_id=None,
+                    visibility="foreground",
+                    title=name,
+                    workdir=transition["kept_workdir"],
+                    session_anchor=transition["session_anchor"],
+                    metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                    updated_at=now_z,
+                )
+            )
+            sync_bot_route(conn, sid, agent_id=agent.id)
+            bump_promoted_bots_gen(conn)
+            promoted["bot"] = self._require_bot(conn, agent.normalized_name)
+
+        for _attempt in range(5):
+            with self.engine.connect() as conn:
+                candidate = free_handle(conn, base)
+            try:
+                self.store._create(
+                    name=candidate,
+                    backend=BOT_BACKEND,
+                    description=origin_title,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    system_prompt=system_prompt,
+                    store_metadata={
+                        BOT_METADATA_KEY: {
+                            "handle": candidate,
+                            "display_name": name,
+                            "avatar": None,
+                            "session_id": sid,
+                        }
+                    },
+                    user_context=context,
+                    before_insert=before_insert,
+                    after_insert=after_insert,
+                )
+            except _HandleMoved:
+                continue
+            break
+        else:
+            raise BotError("bot_handle_taken", "Could not reserve a Bot handle; try again", status=409)
+
+        if transition.get("was_empty"):
+            empty_topic.note_public_committed(self.engine, sid)
+        bot = promoted["bot"]
+        note_promoted_bot_committed(self.engine, sid, bot.handle)
+        ensure_bot_directory(bot.handle)
+        publish_bots_changed(
+            bot.handle,
+            moved={"session_id": sid, "previous_project_id": transition.get("previous_project_id")},
+        )
+        return bot, {
+            "session_id": sid,
+            "previous_scope_id": transition.get("previous_scope_id"),
+            "previous_project_id": transition.get("previous_project_id"),
+            "pinned": bool(transition.get("pinned")),
+            "was_empty": bool(transition.get("was_empty")),
+        }
+
     def remove_bot(self, handle: str, *, authorization_context: Any = None) -> Bot:
-        """Drop the Bot role, keeping the Agent, the Session, and the directory (D4 ``remove``)."""
+        """Drop the Bot role. Ordinary Bots keep a hidden Session; promoted chats return to being ordinary chats."""
         from uuid import uuid4
+        from storage import project_access_service
         from storage.background_turn_runs import run_update_event_transaction
         from storage.bot_removal import removal_counts
 
         context = require_instance_role(authorization_context, "member")
+        returned_chat: Optional[dict[str, Any]] = None
         with run_update_event_transaction(self.engine) as conn:
             reserve_write_lock(conn)
             bot = self._removable(conn, handle, context)
             record = dict(agent_bot_record(bot.agent) or {})
-            record["pause_id"] = f"{bot.agent.id}:{uuid4().hex}"
-            counts = removal_counts(conn, bot, pause_id=record["pause_id"])
             from core import mail_names
 
             now = datetime.now(timezone.utc)
-            record["removed_at"] = now.isoformat()
-            self._write_record(conn, bot.agent, record)
-            closed = mail_names.close_mailbox(conn, handle, now, removed=True)
+            if bot.from_chat is not None:
+                counts = removal_counts(conn, bot, pause_id=None)
+                origin = bot.from_chat
+                origin_project_id = str(origin.get("project_id") or "").strip() or None
+                restored_project_id = (
+                    origin_project_id
+                    if origin_project_id and project_access_service.is_active_project(conn, origin_project_id)
+                    else None
+                )
+                restored_scope_id = (
+                    project_access_service.project_scope_id(restored_project_id)
+                    if restored_project_id
+                    else None
+                )
+                restored_agent_id: Optional[str] = None
+                restored_agent_name: Optional[str] = None
+                origin_agent_id = str(origin.get("agent_id") or "").strip() or None
+                if origin_agent_id:
+                    candidate_row = conn.execute(
+                        select(agents).where(agents.c.id == origin_agent_id).limit(1)
+                    ).mappings().first()
+                    if candidate_row is not None:
+                        candidate_agent = VibeAgentStore._from_row(candidate_row)
+                        if (
+                            candidate_agent.archived_at is None
+                            and candidate_agent.enabled
+                            and candidate_agent.backend == BOT_BACKEND
+                            and agent_bot_record(candidate_agent) is None
+                        ):
+                            restored_agent_id = candidate_agent.id
+                            restored_agent_name = candidate_agent.name
+                if restored_agent_id is None:
+                    fallback_row = conn.execute(
+                        select(agents)
+                        .where(
+                            agents.c.backend == BOT_BACKEND,
+                            agents.c.archived_at.is_(None),
+                            agents.c.enabled.is_(True),
+                            agents.c.source == "builtin",
+                            func.json_extract(agents.c.metadata_json, "$.builtin_default") == 1,
+                        )
+                        .limit(1)
+                    ).mappings().first()
+                    if fallback_row is not None:
+                        restored_agent_id = str(fallback_row["id"])
+                        restored_agent_name = str(fallback_row["name"])
+                    else:
+                        restored_agent_id = None
+                        restored_agent_name = str(origin.get("agent_name") or BOT_BACKEND)
+
+                session_row = conn.execute(
+                    select(agent_sessions).where(agent_sessions.c.id == bot.session_id).limit(1)
+                ).mappings().first()
+                restored_title = str(origin.get("title") or "").strip() or (
+                    str(session_row["title"]).strip() if session_row and session_row["title"] else None
+                )
+                if session_row is not None:
+                    try:
+                        meta = json.loads(session_row["metadata_json"] or "{}")
+                    except (TypeError, ValueError):
+                        meta = {}
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    meta.pop(MAIN_SESSION_METADATA_KEY, None)
+                    conn.execute(
+                        update(agent_sessions)
+                        .where(agent_sessions.c.id == bot.session_id)
+                        .values(
+                            scope_id=restored_scope_id,
+                            agent_id=restored_agent_id,
+                            agent_name=restored_agent_name,
+                            title=restored_title,
+                            metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                            updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        )
+                    )
+                    returned_chat = {
+                        "session_id": bot.session_id,
+                        "scope_id": restored_scope_id,
+                        "project_id": restored_project_id,
+                        "title": restored_title,
+                        "visibility": str(session_row["visibility"] or "foreground"),
+                        "pinned": bool(session_row["pinned"]),
+                    }
+                record["removed_at"] = now.isoformat()
+                record.pop("session_id", None)
+                self._write_record(conn, bot.agent, record)
+                # Preserve historical topic/partner turn privacy after the chat returns to a
+                # Viewer-readable Project: mark turns that spoke by send or handled topic input
+                # so private_steps and search filtering continue to hide them independently of
+                # whether the Session is currently a partner.
+                conn.exec_driver_sql(
+                    """UPDATE session_turns
+                       SET terminal_evidence_json = json_set(
+                           CASE WHEN json_valid(terminal_evidence_json)
+                                 AND json_type(terminal_evidence_json) = 'object'
+                                THEN terminal_evidence_json ELSE '{}' END,
+                           '$.partner_private', json('true')
+                       )
+                       WHERE session_id = ?
+                         AND (
+                             json_type(CASE WHEN json_valid(terminal_evidence_json) THEN terminal_evidence_json END, '$.speaks_by_send') = 'true'
+                             OR EXISTS (
+                                 SELECT 1 FROM message_deliveries d
+                                 WHERE d.turn_id = session_turns.id
+                                   AND (d.room_id IS NOT NULL OR d.id LIKE 'topic:%')
+                             )
+                         )""",
+                    (bot.session_id,),
+                )
+                # Fence any pending partner-topic deliveries (queued or interrupt_waiting)
+                # before the chat returns to a Project so they cannot start in the ordinary chat.
+                from core.session_turns import SessionTurnManager
+                from storage import message_deliveries as md_store
+
+                pending_topic_rows = conn.exec_driver_sql(
+                    """SELECT id, state FROM message_deliveries
+                       WHERE session_id = ?
+                         AND state IN ('queued', 'interrupt_waiting')
+                         AND (room_id IS NOT NULL OR id LIKE 'topic:%')""",
+                    (bot.session_id,),
+                ).all()
+                for pending_did, pending_state in pending_topic_rows:
+                    if pending_state == "interrupt_waiting":
+                        SessionTurnManager.retire_waiting_successor(
+                            conn, bot.session_id, str(pending_did), reason="partner_removed",
+                        )
+                    else:
+                        md_store.retire_queued_with_run(conn, bot.session_id, str(pending_did))
+                from storage import matters
+
+                matters.session_ended(conn, bot.session_id, how="left")
+                conn.exec_driver_sql(
+                    """UPDATE run_definitions
+                       SET metadata_json = json_set(
+                           metadata_json,
+                           '$.watch_target.partner_private', json('true')
+                       )
+                       WHERE definition_type = 'watch'
+                         AND session_id = ?
+                         AND json_valid(metadata_json)
+                         AND json_type(metadata_json, '$.watch_target.speaks_by_send') = 'true'""",
+                    (bot.session_id,),
+                )
+                # What has ended and still waits to be told carries the words of a private command: only that it ended is told here.
+                from storage import background as bg_store, background_turn_runs as bg_runs
+                from storage.job_watch_privacy import only_that_it_ended
+                from storage.models import agent_runs, run_definitions
+
+                private_job_runs = conn.execute(
+                    select(agent_runs)
+                    .join(run_definitions, run_definitions.c.id == agent_runs.c.definition_id)
+                    .where(
+                        run_definitions.c.definition_type == "watch",
+                        run_definitions.c.session_id == bot.session_id,
+                        func.json_valid(run_definitions.c.metadata_json) == 1,
+                        func.json_type(run_definitions.c.metadata_json, "$.watch_target.partner_private") == "true",
+                        agent_runs.c.run_type != "watch_runtime",  # The command itself, which goes on.
+                        # Behind a long Turn it is claimed, and its words stand in the queue.
+                        agent_runs.c.status.in_(("pending", "queued", "running", "processing")),
+                    )
+                ).mappings().all()
+                for run in private_job_runs:
+                    told = only_that_it_ended(dict(run), run["definition_id"])
+                    if run["delivery_id"]:
+                        if not md_store.retire_queued_with_run(conn, bot.session_id, str(run["delivery_id"])):
+                            continue  # The partner has it already.
+                    elif run["status"] in ("running", "processing"):  # On its way into the queue, which asks whether it was cancelled.
+                        if not bg_runs.cancel_bound_run(conn, run["id"], bot.session_id, None):
+                            continue
+                    if run["delivery_id"] or run["status"] in ("running", "processing"):
+                        told.update(id=uuid4().hex[:12], delivery_id=None, status="queued", started_at=None)
+                    bg_store.enqueue_run_in_connection(conn, told)
+                conn.execute(
+                    update(agents)
+                    .where(agents.c.id == bot.agent.id)
+                    .values(archived_at=now.isoformat(), enabled=False, updated_at=now.isoformat())
+                )
+                bump_promoted_bots_gen(conn)
+                closed = mail_names.close_mailbox(conn, handle, now, removed=True)
+            else:
+                record["pause_id"] = f"{bot.agent.id}:{uuid4().hex}"
+                counts = removal_counts(conn, bot, pause_id=record["pause_id"])
+                record["removed_at"] = now.isoformat()
+                self._write_record(conn, bot.agent, record)
+                closed = mail_names.close_mailbox(conn, handle, now, removed=True)
         if closed:
             publish_mailboxes_updated()
+        if returned_chat is not None:
+            forget_promoted_bot_committed(self.engine, returned_chat["session_id"], handle)
         for kind, key in (("scheduled", "tasks"), ("watch", "watches")):
             if counts[key]:
                 publish_definitions_updated(definition_type=kind)
-        publish_bots_changed(handle)
-        return replace(bot, removal_counts=counts)
+        publish_bots_changed(
+            handle,
+            moved=(
+                {"session_id": returned_chat["session_id"], "project_id": returned_chat["project_id"]}
+                if returned_chat is not None
+                else None
+            ),
+        )
+        return replace(bot, removal_counts=counts, returned_chat=returned_chat)
 
     def set_avatar_image(self, handle: str, data: bytes, *, authorization_context: Any = None) -> Bot:
         """Store an uploaded avatar as ``avatar.png`` in the Bot's directory, scaled to 256px (D5)."""

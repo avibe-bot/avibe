@@ -100,6 +100,10 @@ export const transcriptWindowsOverlap = (
 export const isWorkbenchClaimedDelivery = (message: WorkbenchMessage): boolean =>
   message.projection === 'claimed_delivery';
 
+/** Drawn from its Inbox card, which has the words and none of the rest: whatever was put on it since, the server's
+ *  row takes its place. */
+const isFromInboxCard = (message: WorkbenchMessage): boolean => message.projection === 'inbox_card';
+
 /** Merge a fetched anchor window without trimming away the row it is meant to reveal. */
 export const mergeAnchorWindow = (
   existing: WorkbenchMessage[],
@@ -146,6 +150,7 @@ export const mergeById = (
     const inc = incomingById.get(m.id);
     if (!inc) return m;
     if (isWorkbenchClaimedDelivery(m)) return inc;
+    if (isFromInboxCard(m)) return inPlaceOf(m, inc);
     if (
       revisionOf(inc) !== null
       || (revisionOf(m) === null && inc.withdrawn === true && m.withdrawn !== true)
@@ -180,7 +185,7 @@ export const insertMessageOrdered = (
     const heldRev = revisionOf(held);
     const nextRev = revisionOf(msg);
     const hasNewerRevision = heldRev !== null && nextRev !== null && nextRev > heldRev;
-    if (!isWorkbenchClaimedDelivery(held) && !hasNewerRevision) return existing;
+    if (!isWorkbenchClaimedDelivery(held) && !isFromInboxCard(held) && !hasNewerRevision) return existing;
     const next = existing.slice();
     next[existingIndex] = inPlaceOf(held, msg);
     next.sort(byCreatedThenId);

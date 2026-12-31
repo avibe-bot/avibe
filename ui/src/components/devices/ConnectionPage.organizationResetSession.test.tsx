@@ -139,10 +139,13 @@ describe('Organization damaged-reset refreshes /api/session for the Devices page
     const confirmDialog = await screen.findByRole('dialog');
     fireEvent.click(within(confirmDialog).getByRole('button', { name: zh.devices.rebind.asNew.localAction }));
 
-    // The cleared dialog stays open with the organization copy taken from before the reset.
+    // The cleared dialog stays open with ONLY title, first sentence, and Close for an organization.
     const doneDialog = await screen.findByRole('dialog');
     expect(await within(doneDialog).findByText(zh.devices.rebind.resetDoneTitle)).toBeTruthy();
-    expect(within(doneDialog).getByText(said('请组织的管理员再绑定一次这台电脑。'))).toBeTruthy();
+    expect(within(doneDialog).getByText(said(zh.devices.rebind.resetDone))).toBeTruthy();
+    expect(within(doneDialog).queryByText(zh.devices.rebind.nameBack.title)).toBeNull();
+    expect(within(doneDialog).queryByRole('button', { name: zh.devices.rebind.toDevices })).toBeNull();
+    expect(within(doneDialog).queryByText(/管理员|administrator/i)).toBeNull();
 
     // /api/session is re-read automatically after the reset.
     await waitFor(() => expect(api.getAuthSession.mock.calls.length).toBeGreaterThan(sessionCallsBeforeReset));

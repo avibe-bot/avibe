@@ -139,6 +139,49 @@ def _notices(engine, session_id):
         ]
 
 
+@pytest.mark.parametrize("writer", ["shutdown", "bare_id", "before_update"])
+def test_restart_keeps_the_one_notice_already_sent_during_shutdown(isolated_state, tmp_path, writer):
+    """MESSAGE-DELIVERY-030: shutdown can commit a notice but lose the terminal write."""
+    from core.backend_failure import emit_backend_failure, emit_replayed_backend_failure
+    from core.handlers.model_hub.provenance import ENGINE_DOWN_TURN_OUTCOME
+    from vibe.i18n import t
+
+    cut = _accepted_turn(tmp_path, backend="claude")
+    controller = cut.manager.controller
+    context = cut.context(cut.session_id)
+    context.platform_specific["turn_token"] = cut.turn_id
+    notice = t("turn.interrupted.serviceRestart", "zh")
+    if writer == "before_update":
+        # The previous version committed a receipt under the bare Turn id.
+        asyncio.run(emit_replayed_backend_failure(
+            controller, context, "claude", notice, failure_id=cut.turn_id, turn_id=cut.turn_id,
+        ))
+    else:
+        emit = controller.emit_agent_message
+
+        async def lose_terminal(ctx, kind, text, **kwargs):
+            if kind == "result":
+                raise InterruptedError("service exited before settlement")
+            return await emit(ctx, kind, text, **kwargs)
+
+        gateway = SimpleNamespace(correlation=SimpleNamespace(terminal_projection=lambda *_a, **_kw: ENGINE_DOWN_TURN_OUTCOME))
+        with (patch.object(controller, "model_hub_turn_gateway", gateway, create=True),
+              patch.object(controller, "shutdown_requested", True, create=True),
+              patch.object(controller, "emit_agent_message", lose_terminal),
+              pytest.raises(InterruptedError, match="before settlement")):
+            asyncio.run(emit_backend_failure(
+                controller, context, "claude", "502 engine_down", failure_id=cut.turn_id if writer == "bare_id" else None,
+            ))
+    first, = _notices(cut.engine, cut.session_id)
+    assert first["text"] == notice and first["metadata"]["turn_id"] == cut.turn_id
+    expected_id = cut.turn_id if writer == "before_update" else f"turn:{cut.turn_id}"
+    assert first["metadata"]["failure_id"] == expected_id
+    _restart(cut)
+    with cut.engine.connect() as conn:
+        assert message_deliveries.get_turn(conn, cut.turn_id)["terminal_evidence_kind"] == "restart_runtime_missing"
+    assert [row["id"] for row in _notices(cut.engine, cut.session_id)] == [first["id"]]
+
+
 def _restart_failure_notice(tmp_path, *, backend, delivery="ready", before_restart=None, jobs=None):
     """Recover an accepted Turn through the real notice dispatcher and storage."""
     cut = _accepted_turn(tmp_path, backend=backend, delivery=delivery, jobs=jobs)
@@ -1344,6 +1387,7 @@ def test_retry_facts_use_one_short_public_reason(isolated_state, tmp_path, monke
     assert f": {expected}. Retry was requested at " in dispatch.await_args.args[0]["text"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("scenario", ["held", "switched", "legacy_retry", "new_input"])
 async def test_retry_wakes_held_work_through_fifo(isolated_state, tmp_path, published, monkeypatch, scenario):
     """MESSAGE-DELIVERY-026: the controller must send real successors, not the old assistant tail."""

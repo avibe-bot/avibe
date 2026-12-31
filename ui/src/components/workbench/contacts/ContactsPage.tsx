@@ -1038,6 +1038,7 @@ export function ContactsPage({
           onOpenAllLetters={() => openMail({ card: targetId, name: partnerName })}
           onEditFriend={!ownMatch ? friendsState.editFriend : partnerName ? (input) => friendsState.editFriend({ ...input, partner: partnerName }) : undefined}
           onRemoveFriend={handleRemoveFriend}
+          onAddAgain={!ownMatch && lettersEnabled ? openAddDialog : undefined}
           onBlockFriend={friendsState.blockFriend}
           onBack={!isDesktop || cardFromMail ? handleCardBack : undefined}
           backLabel={cardBackLabel}

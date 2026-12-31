@@ -104,7 +104,7 @@ export const AppsFileBrowserRow = React.memo(function AppsFileBrowserRow({
       onKeyDown={(ev) => onKeyDown(ev, full)}
       onContextMenu={(e) => onContextMenu(e, full)}
       className={clsx(
-        'flex w-full items-center px-3 py-1.5 text-left text-[12.5px] transition',
+        'flex w-full items-center px-3 py-1.5 text-left text-[12.5px]',
         isDropTarget
           ? 'bg-cyan-soft text-foreground ring-1 ring-inset ring-cyan'
           : isSelected

@@ -114,11 +114,11 @@ _REFUSED = (
 )
 _KEY_CHANGED = (
     "Not sent: {avibe} has a new key. "
-    "Your user has to remove it from the contacts and add it again; then write again."
+    "If your user has not taken it yet, they add the address again in Contacts. Then write again."
 )
 _OWNER_KEY_CHANGED = (
     "Not sent: {avibe} has a new key. "
-    "Remove it from the contacts and add it again; then the letter can be written again."
+    "If you have not taken it yet, add the address again in Contacts. Then the letter can be written again."
 )
 _UNKNOWN = "It is not known whether the letter to {to_addr} was sent."
 # ``{avibe}`` is the part of the address after the @.
@@ -146,7 +146,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "files_missing": "Not sent: avibe.bot did not have all of its files when it was to go. Send it again with its files.",
     "files_full": "Not sent: too many files already wait for {avibe}. Send it again without its files, or later.",
     "file_changed": "Not sent: one of its files was changed before it had gone up. Send it again with its files.",
-    "takes_no_files": "Not sent: {avibe} cannot take files yet. Send it again without its files, or once {avibe} is updated.",
+    "takes_no_files": "Not sent: its files could not go to {avibe}: it may not be updated yet, or files are switched off there or at avibe.bot. Send it again without them, or later.",
     "not_up": "Not sent: its files could not go up within seven days. Make sure that they are still where they were, then send it again with its files.",
     "file_is_ours": "Not sent: one of its files is among Avibe's own data, which goes to nobody.",
     # Only a stranger's letter: a contact's waits for the next slot.

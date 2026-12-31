@@ -69,6 +69,12 @@ def test_deadline_expiry_is_not_recovery(deadline):
     assert "recovered" not in text
 
 
+def test_a_first_engine_that_is_still_fetched_is_told_in_its_own_words():
+    controller = controller_for([snapshot(reason="engine_missing", source_id=None, next_eligible_at=None)])
+    assert "still downloading" in recovery_status_text(controller, "turn-exact", "en", now=NOW)
+    assert "还在下载" in recovery_status_text(controller, "turn-exact", "zh", now=NOW)
+
+
 def test_attempting_and_cleared_progress():
     controller = controller_for([snapshot(phase="attempting", next_eligible_at=None)])
     assert recovery_status_text(controller, "turn-exact", "en", now=NOW) == (
@@ -235,6 +241,8 @@ def test_the_page_is_given_the_wait_without_the_provider_behind_it():
 
     body = {"foreground": "running", "in_flight": True, "model_recovery": [snapshot()]}
     assert _session_runtime_projection(body)["model_recovery"] == [snapshot(source_id=None, reason=None)]
+    missing = {**body, "model_recovery": [snapshot(reason="engine_missing")]}
+    assert _session_runtime_projection(missing)["model_recovery"] == [snapshot(source_id=None, reason="engine_missing")]
     # A partner's work may be in a room this guest cannot see.
     assert "model_recovery" not in _session_runtime_projection(body, shared_bot=True)
     assert "model_recovery" not in _session_runtime_projection({**body, "foreground": "idle"})

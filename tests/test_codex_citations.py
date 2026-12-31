@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.citations import body_digest, finalize_citations, materialize_citations
+from core.closing_slip import Drawn
 from core.reply_enhancer import strip_silent_blocks
 from modules.agents.codex import search_history
 from modules.agents.codex.event_handler import (
@@ -484,7 +485,7 @@ class CodexCitationResolutionTests(IsolatedCodexHome, unittest.IsolatedAsyncioTe
         await self.handler._on_item_completed(
             agent_message("thread-a", f"Cited.{marker('turn0view0')}"), self.request
         )
-        self.handler._append_generated_images = lambda text, params, request: f"{text}\n\n![img](a.png)"
+        self.handler._drawn = lambda text, params, request: Drawn(text, "![img](a.png)", "")
 
         await self.handler._on_turn_completed(turn_completed("thread-a"), self.request)
 

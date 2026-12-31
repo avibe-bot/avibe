@@ -8,7 +8,7 @@ import re
 from sqlalchemy import bindparam, select, text as sql_text
 
 from core import surface_v1 as wire
-from core.bots import bot_session_id
+from storage.agent_session_rows import bot_session_id_for_handle
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
 from storage import device_surface_registry as registry, message_deliveries as deliveries
 from storage import workbench_sessions_service as sessions
@@ -36,7 +36,7 @@ def reserve_in(conn, link, request_id: str, text: str, *, origin: dict | None = 
     Surface bearer and managed hardware have distinct binding lifetimes. They
     share request identity, admission, output attribution and Delivery ownership.
     """
-    sid = bot_session_id(link.bot)
+    sid = bot_session_id_for_handle(conn, link.bot)
     claim = registry.claim_request(conn, link, request_id, target=wire.target(link.bot),
                                    payload={"type": "input.text", "text": text})
     if not claim.created:
@@ -115,7 +115,7 @@ def _status(conn, link, request_id) -> dict:
     if request is None:
         raise wire.SurfaceError("request_not_found", 404)
     delivery = deliveries.get_delivery(conn, request["delivery_id"]) if request["delivery_id"] else None
-    if delivery is None or delivery["session_id"] != bot_session_id(link.bot):
+    if delivery is None or delivery["session_id"] != bot_session_id_for_handle(conn, link.bot):
         raise wire.SurfaceError("request_unavailable", 503)
     original = delivery
     delivery = _current_delivery(conn, original)
@@ -225,7 +225,7 @@ def _output_page(conn, link, status, after):
         for mid in ids - {None}:
             recipients.setdefault(mid, []).append(origins[row["id"]])
     sole = bool(members) and all(value and value[0] == link.surface_id for value in origins.values())
-    sid = bot_session_id(link.bot)
+    sid = bot_session_id_for_handle(conn, link.bot)
     parents = [mid for mid, values in recipients.items()
                if all(value and value[0] == link.surface_id for value in values)
                and values[0][1] == status["request_id"]]

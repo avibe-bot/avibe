@@ -14,7 +14,7 @@ import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { useWorkbenchProjectsSnapshotGetter } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
-import { BOT_SESSION_ID_PREFIX, conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames } from '../../lib/bots';
+import { botSessionIdForHandle, conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, type Bot } from '../../lib/bots';
 import type { VoiceTarget } from '../voice/VoiceCard';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { BrowserHandovers } from './BrowserHandovers';
@@ -408,6 +408,11 @@ export const ChatPage: React.FC = () => {
   const showChatSignal = searchParams.get('view') === 'chat';
   // A notification tap carries ?from=notification (core/web_push_notifications.py).
   const openedFromNotification = searchParams.get('from') === 'notification';
+  // A link to a message brings the window around it. A notification names one too, and opens the chat at its end.
+  const linkedMessageRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    linkedMessageRef.current = openedFromNotification ? null : deepLinkMessageId;
+  }, [deepLinkMessageId, openedFromNotification]);
   const api = useApi();
   const {
     capabilities,
@@ -419,7 +424,7 @@ export const ChatPage: React.FC = () => {
   // before the Bot list has answered; the list supplies the face.
   const botsState = useBots();
   const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = botsState;
-  const mainChat = isBotSessionId(sessionId);
+  const botForHandleRef = useLatestRef(botForHandle);
   const pendingStoreVersion = useSyncExternalStore(subscribePendingTopic, pendingTopicVersion, () => 0);
   const isPendingCreate = isPendingTopicId(sessionId);
   const pendingTopic = isPendingCreate ? readPendingTopic(sessionId) : null;
@@ -565,6 +570,16 @@ export const ChatPage: React.FC = () => {
     sessionId,
   ]);
   const session = isPendingCreate ? optimisticPendingSession : (loadedSession ?? adoptedOnRender);
+  const sessionIsBotMain = Boolean(
+    session
+    && sessionId
+    && !isPartnerTopicId(sessionId)
+    && session.id === sessionId
+    && session.visibility !== 'topic'
+    && (session.metadata?.kind === 'bot' || session.metadata?.kind === 'main'),
+  );
+  const mainChat = isBotSessionId(sessionId) || Boolean(botForSession(sessionId)) || sessionIsBotMain;
+  const mainChatRef = useLatestRef(mainChat);
   const editedSessionIdRef = useRef<string | null>(null);
   const pendingAdoptedPatchRef = useRef<{
     sessionId: string;
@@ -1118,6 +1133,7 @@ export const ChatPage: React.FC = () => {
   // dropping the oldest rows is invisible only when the reader is pinned to the
   // bottom, far below them.
   const followingTailRef = useRef(true);
+  const readerRestRef = useRef<(() => Promise<void>) | null>(null);
   // Set inside the pinned oldest-trim updater so the [messages] effect can
   // re-point the older cursor against the COMMITTED transcript (robust to a racing
   // append, and idempotent under a double-invoked updater). The newest-side trim
@@ -1130,6 +1146,8 @@ export const ChatPage: React.FC = () => {
   const [jumpTarget, setJumpTarget] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const handledJumpRef = useRef<string | null>(null);
+  // The message the chat was asked to open at, and whether it stood at its end then, as a chat just opening does.
+  const tappedRef = useRef<{ id: string; atEnd: boolean } | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const [messageFontSize, setMessageFontSize] = useState(() => normalizeChatMessageFontSize(undefined));
   const [loading, setLoading] = useState(true);
@@ -1616,7 +1634,7 @@ export const ChatPage: React.FC = () => {
   // their events carry the id of its Session.
   const personIdRef = useLatestRef(
     session?.id === sessionId
-      ? session?.person_id ?? (session?.partner ? `${BOT_SESSION_ID_PREFIX}${session.partner}` : sessionId)
+      ? session?.person_id ?? (session?.partner ? botSessionIdForHandle(session.partner) : sessionId)
       : sessionId,
   );
   // Until the row of a topic is here the page cannot tell whose it is. Whom else it was told of since it asked is kept:
@@ -1681,9 +1699,7 @@ export const ChatPage: React.FC = () => {
     const inboxRow = inboxRef.current.inboxSessions?.find((row) => row.session_id === id) ?? null;
     const bot = inboxRow?.partner
       ? botForHandle(inboxRow.partner)
-      : isBotSessionId(id)
-        ? botForSession(id)
-        : undefined;
+      : botForSession(id);
     const session = listedSession(getProjectsTree(), id, inboxRow?.project_id ?? null)
       ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null, bot?.session_id ?? null) : null);
     if (!session) return null;
@@ -1731,6 +1747,7 @@ export const ChatPage: React.FC = () => {
     knownFromLists,
     unpaint: unpaintChatSnapshot,
     drop: dropChatSnapshot,
+    whenReaderRests: () => readerRestRef.current?.(),
   });
   // Same-route refreshes can overlap (for example, the initial load and an
   // authorization refresh). Only the latest bootstrap may commit state: a
@@ -1781,6 +1798,15 @@ export const ChatPage: React.FC = () => {
   // an older successful fallback; the next successful generation still wins.
   const transcriptReadGenerationRef = useRef(0);
   const committedTranscriptReadGenerationRef = useRef(0);
+  // A chat is first drawn from what this device knew, perhaps one message, and the server's first window, by
+  // whichever read brings it, puts its history above that. A reader who pulls up at once is still moving the
+  // page when it comes, and iOS takes back the write that would hold their place: they were left at the top of
+  // that history, days back. So it goes in at rest, as an older page does. A link brings a window of its own
+  // and waits for nothing. Undefined when nothing is to be waited for.
+  const untilFirstWindowMayLand = useCallback(
+    () => (isChatSnapshotPainted() && !linkedMessageRef.current ? readerRestRef.current?.() : undefined),
+    [isChatSnapshotPainted],
+  );
   const beginTranscriptSnapshotRead = useCallback((requestSessionId: string) => {
     const generation = ++transcriptReadGenerationRef.current;
     return () => {
@@ -2141,6 +2167,8 @@ export const ChatPage: React.FC = () => {
       // a long chat is actually recovered (Codex P2).
       const held = messagesRef.current;
       const res = await api.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
+      const atRest = untilFirstWindowMayLand();
+      if (atRest) await atRest;
       if (!claimTranscriptSnapshot()) return;
       // Only when the last one left out came: how the window on screen is counted, a read of the tail does not change.
       if (res.last_detail_at) noteDetail({ session_id: sessionId, created_at: res.last_detail_at });
@@ -2181,7 +2209,7 @@ export const ChatPage: React.FC = () => {
     // settled groups from storage (a recovered turn gets its chip; a still-running
     // turn keeps/re-hydrates its card). Coalesced + no-op when the toggle is off.
     scheduleActivityRefresh();
-  }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, noteDetail]);
+  }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, noteDetail, untilFirstWindowMayLand]);
 
   // When `revise_latest` turns on while a Bot chat is already open, re-read its
   // tail in place so rows fetched while the switch was off pick up revision
@@ -2869,6 +2897,8 @@ export const ChatPage: React.FC = () => {
         };
       }
       const bootstrap = await api.getSessionBootstrap(sessionId);
+      const atRest = untilFirstWindowMayLand();
+      if (atRest) await atRest;
       // Drop a response if the user switched chats or a newer bootstrap for
       // this route began while it was in flight.
       if (!requestIsCurrent()) return;
@@ -3577,12 +3607,16 @@ export const ChatPage: React.FC = () => {
         const currentSessionId = sessionIdRef.current;
         if (!currentSessionId) return;
         if (offlineSessionIdRef.current === currentSessionId) return;
+        const botSid = handle ? (botForHandleRef.current(handle)?.session_id ?? botSessionIdForHandle(handle)) : null;
         const personId = personIdRef.current;
-        if (!personId || !isBotSessionId(personId)) {
-          toldOfOthersRef.current.add(handle ? `${BOT_SESSION_ID_PREFIX}${handle}` : '*');
+        const isCurrentPartner =
+          (botSid !== null && (personId === botSid || currentSessionId === botSid))
+          || (mainChatRef.current && (!handle || !botForHandleRef.current(handle)));
+        if (!personId || (!isBotSessionId(personId) && !isCurrentPartner)) {
+          toldOfOthersRef.current.add(botSid ?? '*');
           return;
         }
-        if (handle && personId !== `${BOT_SESSION_ID_PREFIX}${handle}`) return;
+        if (handle && !isCurrentPartner && personId !== botSid) return;
         sessionRowRefreshGateRef.current.invalidate();
         void workbenchEventsCallbacksRef.current.refreshSessionRow();
         void workbenchEventsCallbacksRef.current.reconcile();
@@ -4398,6 +4432,7 @@ export const ChatPage: React.FC = () => {
   // 「急停」 ends the running Turn of whoever answers here, whatever room it works for.
   const stopMessage = useCallback(async () => {
     if (!sessionId) return;
+    setError(null);
     try {
       const res = await api.cancelSession(sessionId);
       // Drop a stale response after a chat switch — it must not clear B's
@@ -4640,6 +4675,9 @@ export const ChatPage: React.FC = () => {
     const targetMsg = deepLinkMessageId;
     if (!targetMsg || !sessionId) return;
     if (handledJumpRef.current === targetMsg) return;
+    if (tappedRef.current?.id !== targetMsg) {
+      tappedRef.current = { id: targetMsg, atEnd: session?.id !== sessionId || followingTailRef.current };
+    }
     // Wait until THIS session's initial data is present (refresh resolved and
     // the loaded session matches the route) — before that the loaded-vs-around
     // decision and the scroll target wouldn't be meaningful.
@@ -4672,8 +4710,13 @@ export const ChatPage: React.FC = () => {
     // A notification tap (?from=notification) always lands on the latest
     // message and stays pinned to the tail, even when newer rows arrived after
     // the notified message. Centering on a specific message is reserved for
-    // explicit message links (in-app Search, mentions, shared links).
+    // explicit message links (in-app Search, mentions, shared links). Whoever has
+    // pulled up since the tap is reading already, and stays where they are.
     if (openedFromNotification) {
+      if (tappedRef.current.atEnd && !followingTailRef.current) {
+        clearParam();
+        return;
+      }
       if (historicalWindowRef.current) {
         void reloadLatestMessages().then((installed) => {
           if (installed && requestSessionId === sessionIdRef.current) {
@@ -4787,7 +4830,7 @@ export const ChatPage: React.FC = () => {
   // re-enables the NEXT navigation to that id — it can't double-fire the
   // current jump.
   useEffect(() => {
-    if (!deepLinkMessageId) handledJumpRef.current = null;
+    if (!deepLinkMessageId) handledJumpRef.current = tappedRef.current = null;
   }, [deepLinkMessageId]);
 
   // Clear a pending highlight timer on unmount so it can't fire after teardown.
@@ -5269,10 +5312,28 @@ export const ChatPage: React.FC = () => {
     },
     [handleSessionPatched],
   );
+  const handleBecamePartner = useCallback(
+    (bot: Bot) => {
+      handleSessionPatched(
+        {
+          scope_id: null,
+          project_id: null,
+          visibility: 'foreground',
+          title: bot.display_name || null,
+          ...(bot.agent_name ? { agent_name: bot.agent_name } : {}),
+        },
+        bot.session_id,
+      );
+      sessionRowRefreshGateRef.current.invalidate();
+      void workbenchEventsCallbacksRef.current.refreshSessionRow();
+    },
+    [handleSessionPatched],
+  );
   const moveDialogOpen = canMoveTopic && session != null && moveDialogSessionId === session.id;
   const {
     actions: sessionActions,
     archiveDialog: sessionArchiveDialog,
+    partnerDialog: sessionPartnerDialog,
     requestArchive,
     canArchive,
   } = useSessionActions({
@@ -5289,6 +5350,7 @@ export const ChatPage: React.FC = () => {
     // The provider cache feeds the sidebar, not this page's own session copy. The
     // write resolves after an await, so only patch if we're still on that session.
     onSessionPatched: handleSessionPatched,
+    onBecamePartner: handleBecamePartner,
     archiveHint: ARCHIVE_SHORTCUT_LABEL,
   });
 
@@ -6685,6 +6747,7 @@ export const ChatPage: React.FC = () => {
           onAskInNewSession={botConversation && !askedPartner ? undefined : askInNewSession}
           readOnly={!canSend}
           followingTailRef={followingTailRef}
+          readerRestRef={readerRestRef}
           showHarnessMessages={details.harnessMessages}
             activity={transcriptActivity}
             footer={transcriptFooter}
@@ -6797,6 +6860,7 @@ export const ChatPage: React.FC = () => {
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
+      {sessionPartnerDialog}
       {moveDialogOpen && session && (
         <ChatTopicMoveHost
           session={session}

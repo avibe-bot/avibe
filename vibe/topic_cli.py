@@ -215,6 +215,8 @@ def _read(payload: dict, args: Any) -> str:
         blocks.append("Nothing was said here yet.")
     if payload["older"]:
         blocks.append(f"Older: vibe topic read {address}/{payload['older']}")
+    if payload.get("newer"):  # Who looks up to a number for his own answer takes the end for the end (2026-12-30).
+        blocks.append(f"{payload['newer']} newer: vibe topic read {address}")
     return "\n\n".join(blocks)
 
 

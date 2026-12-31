@@ -112,13 +112,14 @@ def _denial(conn, sid, handle, *, stale=False, own=False):
 
 def _whose(engine, topic) -> str | None:
     """The partner who speaks in this topic, told to the owner's Agents alone."""
-    from core.bots import bot_handle_for_session_id
     from storage import project_access_service as access, rooms
+    from storage.agent_session_rows import bot_handle_for_session
     from vibe.authorization import default_authorization_context
 
     with engine.connect() as conn:
         if access.can_read_partner_topic(conn, default_authorization_context()):
-            return bot_handle_for_session_id(rooms.person_of(conn, topic))
+            person = rooms.person_of(conn, topic)
+            return bot_handle_for_session(conn, person) if person else None
     return None
 
 
@@ -133,10 +134,15 @@ def send_room(controller, request) -> dict | None:
     args = request.arguments
     caller = caller_context_from_env(request.caller_env)
     sid = caller.session_id if caller else None
-    handle = rooms.address_of(sid) if sid else None
     raw = args['address']
     name, _, suffix = raw.strip().partition('/')
     engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        handle = rooms.address_of(sid, conn=conn) if sid else None
+        in_own_room = bool(rooms.spoken_in(sid, name, conn=conn)) if sid else False
+        if name == sid != handle and not is_bot_session(conn, sid):
+            name, raw = handle, handle + raw.strip()[len(sid):]
+            in_own_room = bool(rooms.spoken_in(sid, name, conn=conn))
     token, call = _call_of(engine, args.get('speech_call'), sid, args.get('operation_key'))
     if call and call.session_id != sid:
         return {'ok': False, 'code': 'room_no_live_turn'}
@@ -145,15 +151,9 @@ def send_room(controller, request) -> dict | None:
         return {'ok': False, 'code': 'todo_elsewhere'} if todo else _to_a_room(engine, sid, handle, token, call, name, suffix, args)
     if token and token.startswith(ROOMS_ONLY):
         token = call = None
-    if name == sid != handle:
-        # ``ses_vibey`` can be an ordinary chat of the Agent vibey, and goes by its own id as every other does. To a partner
-        # its full id names itself as somebody else would: a letter.
-        with engine.connect() as conn:
-            if not is_bot_session(conn, sid):
-                name, raw = handle, handle + raw.strip()[len(sid):]
     if is_partner_topic(name) and (other := _whose(engine, name)) not in (None, handle):
         return {'ok': False, 'code': 'room_of_another', 'address': name, 'handle': other}
-    if not rooms.spoken_in(sid, name):
+    if not in_own_room:
         return None  # Another Session, or nobody: a letter.
     if not token and caller.is_a_definitions_command and name == handle:
         return None  # A script says nothing to a person. Its words wake the Session it belongs to, as they always have.

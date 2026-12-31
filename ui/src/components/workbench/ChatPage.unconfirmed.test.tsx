@@ -79,7 +79,8 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('../../lib/apiFetch', () => ({
-  apiFetch: (...args: unknown[]) => mocks.apiFetch(...args),
+  // The chat also asks whether voice is there (lib/voiceConsent); what is counted here are sends.
+  apiFetch: (...args: unknown[]) => (args[0] === '/api/asr/status' ? Promise.reject(new Error('no voice here')) : mocks.apiFetch(...args)),
 }));
 
 vi.mock('../../context/ApiContext', () => ({

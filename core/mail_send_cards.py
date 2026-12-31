@@ -37,15 +37,14 @@ async def propose(engine, uid: str, bot: str, address: str, topic, translate) ->
 
 async def _card(engine, bot, topic, number: str, facts: dict, text, translate) -> bool:
     """``number`` names the message: a crash between the two never shows it twice."""
-    from core.bots import bot_session_id
     from core.message_mirror import persist_agent_message_async
     from modules.im.base import MessageContext
     from storage import rooms
-
-    session = bot_session_id(bot)
+    from storage.agent_session_rows import bot_session_id_for_handle
 
     def prepare() -> tuple[str, str]:
         with engine.connect() as conn:
+            session = bot_session_id_for_handle(conn, bot)
             name = mail_names.called(conn, bot, translate("error.bots.mainBotDefaultName"))
             room = rooms.open_topic(conn, session, topic) or session  # He may have ended the topic since.
         return room, _inert(text(name))

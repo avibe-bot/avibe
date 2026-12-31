@@ -24,7 +24,8 @@ def _check(deadline):
 
 
 def _discover(conn, home, selected, deadline):
-    from core.bots import bot_handle_for_session_id, is_valid_handle
+    from core.bots import is_valid_handle
+    from storage.agent_session_rows import bot_handle_for_session
     from storage.bot_session_maintenance import _candidates, _repairs, PAGE_SIZE
     from storage.workbench_sessions_service import MainSessionArchivedError, MainSessionInvariantError
 
@@ -36,7 +37,7 @@ def _discover(conn, home, selected, deadline):
         candidates = _candidates(conn, after)
         for agent_id, sid in candidates:
             _check(deadline)
-            handle = bot_handle_for_session_id(sid)
+            handle = bot_handle_for_session(conn, sid)
             if not is_valid_handle(handle):
                 continue
             location = bot_home.location(handle)
@@ -138,12 +139,39 @@ def _rewrite_metadata(conn, mapper, deadline, *, tasks):
     return malformed
 
 
+def _rewrite_agent_from_chat_workdirs(conn, mapper, deadline):
+    malformed = 0
+    for row_id, raw, valid in conn.exec_driver_sql(
+        "SELECT id, metadata_json, json_valid(metadata_json) FROM agents "
+        "WHERE json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json END, '$.bot.from_chat.workdir') IS NOT NULL"
+    ):
+        _check(deadline)
+        try:
+            obj = json.loads(raw, parse_constant=_reject_constant) if valid else None
+        except (ValueError, TypeError, RecursionError):
+            obj = None
+            valid = False
+        if not valid and raw is not None:
+            malformed += 1
+            continue
+        bot_record = obj.get("bot") if isinstance(obj, dict) else None
+        from_chat = bot_record.get("from_chat") if isinstance(bot_record, dict) else None
+        stored = from_chat.get("workdir") if isinstance(from_chat, dict) else None
+        if isinstance(stored, str) and (new := mapper.translate(stored)) is not None:
+            conn.exec_driver_sql(
+                "UPDATE agents SET metadata_json=json_set(metadata_json, '$.bot.from_chat.workdir', ?) WHERE id=?",
+                (new, row_id),
+            )
+    return malformed
+
+
 def _rewrite(conn, mapper, deadline):
     # Single prefix translation UPDATE per scalar column, no LIKE or SQL case folding.
     # The SQLite scalar calls the actual snapshot mapper, including for noncanonical stored paths.
     conn.connection.driver_connection.create_function('home_rebase', 1, lambda p: mapper.translate(p) if isinstance(p, str) else None,
                                                      deterministic=True)
     bad = sum(_rewrite_metadata(conn, mapper, deadline, tasks=t) for t in (False, True))
+    bad += _rewrite_agent_from_chat_workdirs(conn, mapper, deadline)
     for table, col in (('scope_settings', 'workdir'), ('media_objects', 'local_path')):
         conn.exec_driver_sql(f'UPDATE {table} SET {col}=home_rebase({col}) WHERE home_rebase({col}) IS NOT NULL')
     return bad

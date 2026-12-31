@@ -11,6 +11,8 @@ import { ExternalLink, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import type { GatewayAdoptionFailure } from '@/components/settings/models/gatewayAdoption';
+import { formatDownloadProgressMb } from '@/components/settings/models/runtimeLifecycle';
+import type { RuntimeDownloadProgress } from '@/components/settings/models/types';
 import { Button } from '@/components/ui/button';
 import type { TranslationKey } from '@/i18n/types';
 
@@ -53,32 +55,52 @@ const installGuideUrl = (language: string): string =>
 export const GatewayCard: FC<{
   phase: GatewayPhase;
   failedStep?: GatewayAdoptionFailure['step'] | null;
+  downloadProgress?: RuntimeDownloadProgress | null;
+  downloadStopped?: boolean;
   onRetry?: (() => void) | null;
-}> = ({ phase, failedStep, onRetry }) => {
+}> = ({ phase, failedStep, downloadProgress, downloadStopped = false, onRetry }) => {
   const { t, i18n } = useTranslation();
   const busy = BUSY.has(phase);
   const bad = phase === 'failed' || phase === 'unsupported';
+  const progressMb = phase === 'installing' ? formatDownloadProgressMb(downloadProgress) : null;
+  const stoppedDownload = phase === 'failed' && downloadStopped;
+  const liveStatusLine = phase === 'installing'
+    ? t('onboarding.providers.gatewayInstalling')
+    : stoppedDownload
+      ? t('onboarding.providers.gatewayDownloadStopped')
+      : t(PHASE_LINE[phase]);
+  const statusLine = phase === 'installing' && progressMb !== null
+    ? t('onboarding.providers.gatewayInstallingProgress', progressMb)
+    : liveStatusLine;
 
   return (
     <div
       className="setup-gateway"
       data-state={phase}
       {...(bad && failedStep ? { 'data-failed-step': failedStep } : {})}
-      // The whole card is one status: a reader should hear what the gateway is
-      // doing, not a name and then, separately, a line that changed.
-      role="status"
-      aria-live="polite"
+      {...(stoppedDownload ? { 'data-failure-kind': 'download-stopped' } : {})}
     >
       <span className="setup-gateway-name">{t('onboarding.providers.gatewayName')}</span>
-      <span className="setup-gateway-tagline" {...(bad ? { 'data-tone': 'error' } : {})}>
+      <span
+        className="setup-gateway-tagline"
+        {...(bad ? { 'data-tone': 'error' } : {})}
+        {...(progressMb === null ? { role: 'status', 'aria-live': 'polite' as const } : {})}
+      >
         {busy && (
           <RefreshCw
             className="setup-gateway-spinner motion-safe:animate-spin inline-block align-[-2px] me-1.5"
             aria-hidden="true"
           />
         )}
-        {t(PHASE_LINE[phase])}
+        {statusLine}
       </span>
+      {/* While MB progress is ticking, keep polite live announcements on the stable
+          phase sentence without re-reading the changing byte count every 2 s. */}
+      {progressMb !== null && (
+        <span className="sr-only" role="status" aria-live="polite">
+          {liveStatusLine}
+        </span>
+      )}
       {bad && onRetry && (
         <Button
           type="button"

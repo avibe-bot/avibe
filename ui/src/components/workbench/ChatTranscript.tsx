@@ -24,7 +24,7 @@ import { NoticeFoldBar } from './NoticeFoldBar';
 import { findFoldedNoticeId, groupNoticeRuns, stableNoticeGroupKeys } from '../../lib/noticeGroups';
 import { prefersReducedMotion } from '../../lib/motion';
 import { timestampOrderTimeMs, transcriptOrderTimeMs } from '../../lib/transcriptOrder';
-import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, type ScrollAnchor } from '../../lib/transcriptScrollAnchor';
+import { anchorForTouched, messageTop, pickScrollAnchor, resolveScrollAnchor, topInContent, type ScrollAnchor } from '../../lib/transcriptScrollAnchor';
 import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
@@ -95,6 +95,8 @@ const OLDER_AT_TOP_PX = 120;
 const SETTLE_QUIET_MS = 150;
 const SETTLE_QUIET_NO_SCROLLEND_MS = 400;
 const SETTLE_SCROLLEND_LOST_MS = 1500;
+// The longest a chat's first window waits for the reader to come to rest.
+const READER_REST_MAX_MS = 10_000;
 // A write that held the reader's place, put back by the platform within this
 // long (iOS finishing a scroll animation of its own: measured 80 ms after the
 // write), is made once more.
@@ -256,6 +258,9 @@ interface TranscriptProps {
   // tail. Lifted so the retained-window trim (ChatPage.appendMessage) can tell
   // when dropping the oldest rows is safe (reader pinned to the bottom).
   followingTailRef: React.MutableRefObject<boolean>;
+  /** Set here while mounted: settles once the reader's finger, and the movement it gave the page, are at rest;
+   *  at once when they are not moving it. */
+  readerRestRef?: React.MutableRefObject<(() => Promise<void>) | null>;
   // Rows the reader sent that are no Message yet (usePendingSends).
   // ``sentRowFollow`` changes on each send, and brings the
   // bottom of the transcript, where the sent row is, into view.
@@ -377,6 +382,7 @@ export const Transcript = memo(function Transcript({
   readOnly,
   showHarnessMessages = true,
   followingTailRef,
+  readerRestRef,
   pendingIds = NO_PENDING_ROWS,
   sendingIds = NO_PENDING_ROWS,
   seenLater = null,
@@ -1179,6 +1185,18 @@ export const Transcript = memo(function Transcript({
     settleWaitersRef.current.add(finish);
     check();
   }), [isAtRest]);
+  // For what the page itself puts in above the reader (a chat's first window). It costs time only: a finger
+  // that never lifts, or whose lifting was never told, does not keep it away.
+  useLayoutEffect(() => {
+    if (!readerRestRef) return undefined;
+    const atRest = () => (personDriving()
+      ? Promise.race([whenSettled(), new Promise<void>((resolve) => { window.setTimeout(resolve, READER_REST_MAX_MS); })])
+      : Promise.resolve());
+    readerRestRef.current = atRest;
+    return () => {
+      if (readerRestRef.current === atRest) readerRestRef.current = null;
+    };
+  }, [personDriving, readerRestRef, whenSettled]);
   // The platform is carrying the reader: hold the chips as drawn until rest (see above).
   const carryReader = useCallback(() => {
     // Activity off: no chips will ever come, so nothing is tracked, held or re-rendered on the scroll path.
@@ -1284,6 +1302,8 @@ export const Transcript = memo(function Transcript({
       el.scrollTop += delta;
       noteOpenWrite('anchor-hold', el, before, el.scrollTop);
       const applied = el.scrollTop - before;
+      // An anchor inside a message can move while its message's top stands, so the message's place is read anew.
+      const rowTop = messageTop(target, content);
       takebackRef.current = { from: before, to: el.scrollTop, at: performance.now() };
       lastWriteAtRef.current = takebackRef.current.at;
       pendingWriteScrollEndRef.current = true;
@@ -1302,7 +1322,7 @@ export const Transcript = memo(function Transcript({
           anchorRef.current = {
             ...target,
             top: currentTop,
-            rowTop: target.rowTop === undefined ? undefined : target.rowTop + delta,
+            rowTop: rowTop ?? (target.rowTop === undefined ? undefined : target.rowTop + delta),
           };
         } else {
           captureAnchor();
@@ -1311,7 +1331,7 @@ export const Transcript = memo(function Transcript({
         anchorRef.current = {
           ...target,
           top: target.top + applied,
-          rowTop: target.rowTop === undefined ? undefined : target.rowTop + applied,
+          rowTop: rowTop ?? (target.rowTop === undefined ? undefined : target.rowTop + applied),
         };
       }
     }
@@ -1454,6 +1474,9 @@ export const Transcript = memo(function Transcript({
   // down on the transcript can still be on the screen after one lifted
   // elsewhere, and a touch that ends outside it never reaches its handlers.
   useEffect(() => {
+    const lifted = (event: Event) => {
+      touchesRef.current = (event as TouchEvent).touches.length;
+    };
     const count = (event: TouchEvent) => {
       touchesRef.current = event.touches.length;
       // A touch starting or ending on the transcript is the reader's: what scrolls after it is
@@ -1462,6 +1485,8 @@ export const Transcript = memo(function Transcript({
       // A finger on the screen takes over from any rubber band, and from the
       // glide to the latest message.
       if (event.type === 'touchstart') {
+        // Where the finger lies can leave the page meanwhile, and its lifting is then told to that element alone.
+        for (const type of ['touchend', 'touchcancel'] as const) event.target?.addEventListener(type, lifted, { once: true, passive: true });
         if (!pinnedRef.current) carryReader();
         bottomBounceRef.current = false;
         lastInputAtRef.current = performance.now();
@@ -2227,6 +2252,7 @@ export const Transcript = memo(function Transcript({
         onPickFor={setPickEmojiFor}
         onQuote={!readOnly ? onQuoteMessage : undefined}
         onReact={react}
+        aloud={!readOnly}
         todoPlace={todoPlace}
       />
       <div

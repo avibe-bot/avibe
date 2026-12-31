@@ -688,6 +688,26 @@ scenarios:
     reason: The command runs as a process at a terminal of its own, through the real reset, claim, journal and publication. An Agent is refused. The move itself is made at avibe.bot and tested there.
     supporting_tests:
       - tests/test_remote_login_move.py
+  - id: AUTH-SETUP-966
+    name: A computer whose binding has lost its credentials gets the same Avibe back by signing in, and only that one
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_damaged_binding_gets_its_avibe_back_by_signing_in
+    reason: The page's own requests at the computer and those of a signed-in device at its address, through the real admission, claim, journal, publication and registry, on a home that knows its address. Another Avibe is declined and changes nothing. Only avibe.bot and avault are peers; the sign-in itself is made at avibe.bot and tested there.
+    supporting_tests:
+      - tests/test_remote_sign_in_again.py
+  - id: AUTH-SETUP-968
+    name: A page on the computer binds it into an organisation, and only the browser that began it brings the key
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_page_on_the_computer_binds_it_into_an_organisation
+    reason: The page's own requests, the browser's return and a sign-in from afar, through the real admission, claim, journal, publication and session check. Only avibe.bot is a peer; the choice itself is made there and tested there.
+    supporting_tests:
+      - tests/test_page_claim.py
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered
@@ -1953,7 +1973,7 @@ scenarios:
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 keeps a generic 503/network failure out of /setup when GET /health reports phase=database_migrating and rechecks when phase clears even if /ready is 401
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 still routes a truly unconfigured instance (setup_state.needs_setup=true) to /setup
   - id: AUTH-SETUP-942
-    name: OpenCode V2 OAuth propagates attemptID across code completion, cancellation, runtime apply, and Settings readback
+    name: OpenCode V2 OAuth applies the completed attempt and cancels a second submitted code before dispatch
     status: covered
     kind: happy_path
     layer: scenario
@@ -2071,4 +2091,21 @@ scenarios:
       reads its byte count. The pending start survives a closed terminal and
       honors an explicit Stop. Without a UI owner the CLI shows the binding
       while waiting and reports a download failure separately from the published pairing.
+  - id: AUTH-SETUP-967
+    name: First-run API key saved while engine download is blocked stays standby offline, seeds Vibey on discovery, and admits entry before engine recovery
+    status: covered
+    kind: recovery
+    layer: scenario
+    surface: web
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_hub_api_key_onboarding_while_engine_download_is_blocked
+    notes: >-
+      Real ModelHubService, on-disk config store, and loopback HTTP discovery via
+      probe_models while the engine download is blocked. Proves offline transport
+      failure preserves standby/unverified without burning vibey_supply_pending,
+      later discovery seeds Vibey once and yields a runnable supply while the engine
+      is still pending install, engine recovery keeps the seeded route intact, and a
+      real 401 refusal still marks an unverified key error. Complementary UI unit
+      coverage lives in ProvidersScreen.test.tsx, AddSourceDialog.test.tsx, and
+      entryGate.test.ts.
 next_priority: []

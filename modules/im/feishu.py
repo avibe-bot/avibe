@@ -1170,6 +1170,9 @@ class FeishuBot(BaseIMClient):
             logger.error("Error uploading markdown to Feishu: %s", exc)
             raise
 
+    def shows_title(self, title: str, file_path: str, *, is_image: bool) -> bool:
+        return not is_image  # A picture goes without any name.
+
     async def upload_file_from_path(
         self,
         context: MessageContext,

@@ -22,7 +22,7 @@ TEXT = {
         "\n"
         "After binding, it starts Avibe if it is not running. On a computer that is already\n"
         "bound it changes nothing and starts nothing. Where avibe.bot refuses the old binding,\n"
-        "for example because its Avibe was moved to another computer, it asks before it clears\n"
+        "for example because its address opens another computer now, it asks before it clears\n"
         "what is left of it. The questions are for the person who will own this Avibe: an Agent\n"
         "does not answer them, but uses --account."
     ),
@@ -39,6 +39,22 @@ TEXT = {
         "An earlier attempt was cut off before the answer of avibe.bot arrived. This computer\n"
         "is not bound. A new link takes its place."
     ),
+    "again": (
+        "The saved binding of this computer is damaged or missing. If its Avibe still exists on\n"
+        "avibe.bot, you get it back by signing in with the account that owns it. The address, who\n"
+        "can open it, the workspace and the chats stay. Phones and browsers have to sign in once\n"
+        "more.\n"
+        "\n"
+        "You will get a link. Open it on any device and sign in. Then come back here: this\n"
+        "terminal shows the account and the address and asks you to confirm.\n"
+        "If you cannot sign in to that account, or the Avibe was deleted, this computer can only\n"
+        "be bound as a new one:\n"
+        "  vibe remote rebind"
+    ),
+    "again_by_hand": (
+        "The person who owns this Avibe can sign in again and keep everything. He runs this\n"
+        "by hand in a terminal on this computer; an SSH session works:\n" + COMMAND
+    ),
     "elsewhere": (
         "This command cannot bind the computer as it stands, and changed nothing. To see\n"
         "what can be done, or to finish what was started:\n"
@@ -52,19 +68,29 @@ TEXT = {
     ),
     "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
     "belongs": "This Avibe belongs to the organization {organization}.",
-    "moved": "It was moved here from {computer}, which can no longer be opened from elsewhere.",
+    "moved": "Its address opened {computer} before. That computer can no longer be opened remotely.",
+    "moved_perhaps": (
+        "Its address opened a computer named {computer} before, and this one has the same name. If\n"
+        "that was a different computer, it can no longer be opened remotely."
+    ),
     "refused": (
         "avibe.bot refuses this computer's binding to {host}.\n"
-        "Its Avibe was moved to another computer, bound again from there, or deleted. This\n"
-        "computer cannot tell which.\n"
+        "The address opens another computer now, or the Avibe was bound again from there or\n"
+        "deleted. This computer cannot tell which.\n"
         "\n"
-        "You can bind it again: move that Avibe back if it still exists, or claim a new\n"
-        "address. What is left of the old binding on this computer is cleared first."
+        "You can bind it again: use that address on this computer if it still exists, or claim\n"
+        "a new one. What is left of the old binding on this computer is cleared first."
+    ),
+    "refused_by_hand": (
+        "avibe.bot refuses the binding that is left on this computer. To bind it again, by hand in\n"
+        "a terminal on this computer:\n"
+        "  vibe remote login\n"
+        "It says what clearing the old binding costs here and asks before it gives a link."
     ),
     "refused_unchanged": (
         "This does not change:\n"
         "  - The Avibe on avibe.bot, its address, the people with access, and the computer it\n"
-        "    is on now. That one goes on until you move the Avibe back in the next step."
+        "    opens now. That one goes on until you take the address back in the next step."
     ),
     "refused_question": "Type yes to clear the old binding and get a link. Press Enter to leave everything as it is: ",
     "tunnel_not_running": (
@@ -97,7 +123,7 @@ def standing() -> int | None:
     # An unfinished attempt, a refused or a damaged binding: what is done about it can delete, so it is not done here.
     remote_rebind._print_state(now, tunnel, remote_rebind._context(), reason)
     print()
-    print(TEXT["elsewhere"])
+    print(TEXT[{"needs_reentry": "again_by_hand", "binding_rejected": "refused_by_hand"}.get(now, "elsewhere")])
     return 1
 
 
@@ -118,8 +144,8 @@ def run() -> int:
         inside = remote_login_agent._inside_avibe()
         print(remote_login_agent.TEXT["inside"] if inside else TEXT["not_interactive"], file=sys.stderr)
         return 1
-    refused = state() == "binding_rejected"
-    if not refused and (code := standing()) is not None:
+    refused, again = (state() == each for each in ("binding_rejected", "needs_reentry"))
+    if not refused and not again and (code := standing()) is not None:
         return code
     if (ended := remote_login_agent.end_waiting()) is False:
         print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
@@ -131,7 +157,9 @@ def run() -> int:
         return 1
     if state() == "unanswered":
         print(TEXT["unanswered"])
-    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish)
+    if again:
+        print(TEXT["again"])
+    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish, **({"damaged": True} if again else {}))
 
 
 def _runs() -> bool:
@@ -194,7 +222,7 @@ def say_change(attempt: dict) -> None:
     if organization := attempt.get("organization"):
         print(TEXT["belongs"].format(organization=organization))
     if replaces := attempt.get("replaces"):
-        print(TEXT["moved"].format(computer=replaces))
+        print(TEXT["moved_perhaps" if attempt.get("replaces_perhaps") else "moved"].format(computer=replaces))
 
 
 def say_standing(host: str, email: str, *, started: bool) -> int:

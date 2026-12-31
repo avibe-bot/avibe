@@ -126,9 +126,9 @@ def _write(*, create: bool = False):
 
 
 def _registered_bot(conn, bot: str) -> str | None:
-    from core.bots import bot_session_id
+    from storage.agent_session_rows import bot_session_id_for_handle
 
-    return visible_bot_session_agent_id(conn, bot_session_id(bot))
+    return visible_bot_session_agent_id(conn, bot_session_id_for_handle(conn, bot))
 
 
 def _used_credential(conn, digest: str) -> bool:

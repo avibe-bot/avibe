@@ -1,0 +1,27 @@
+{"type":"api-request-route","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"queue-operation","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"queue-operation","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"user","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-4","parentUuid":null,"isSidechain":false,"message":{"role":"user","content":"input"}}
+{"type":"attachment","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-5","parentUuid":"row-4","isSidechain":false}
+{"type":"attachment","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-6","parentUuid":"row-5","isSidechain":false}
+{"type":"attachment","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-7","parentUuid":"row-6","isSidechain":false}
+{"type":"attachment","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-8","parentUuid":"row-7","isSidechain":false}
+{"type":"attachment","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-9","parentUuid":"row-8","isSidechain":false}
+{"type":"atis-latch","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"attachment","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-11","parentUuid":"row-9","isSidechain":false}
+{"type":"attachment","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-12","parentUuid":"row-11","isSidechain":false}
+{"type":"attachment","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-13","parentUuid":"row-12","isSidechain":false}
+{"type":"api-request-shape","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"api-request-blob","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"api-request-blob","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"api-request","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"tools-used","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"assistant","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-19","parentUuid":"row-13","isSidechain":false,"message":{"role":"assistant","id":"message-19","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Read","id":"call-19"}]},"requestRef":"request-19","apiBlockIndex":0}
+{"type":"assistant","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-20","parentUuid":"row-19","isSidechain":false,"message":{"role":"assistant","id":"message-19","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Read","id":"call-20"}]},"requestRef":"request-19","apiBlockIndex":1}
+{"type":"user","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-21","parentUuid":"row-19","sourceToolAssistantUUID":"row-19","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-19"}]}}
+{"type":"user","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-22","parentUuid":"row-20","sourceToolAssistantUUID":"row-20","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-20"}]}}
+{"type":"api-request","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"last-prompt","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"atis-latch","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"api-request-route","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"assistant","sessionId":"11111111-1111-4111-8111-111111111111","cwd":"/project","uuid":"row-27","parentUuid":"row-22","isSidechain":false,"message":{"role":"assistant","id":"message-27","stop_reason":"end_turn","content":[{"type":"text","text":"both reads finished"}]},"requestRef":"request-27","apiBlockIndex":0}

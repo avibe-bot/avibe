@@ -107,7 +107,7 @@ describe('friendsModel', () => {
     expect(none.line).toBe('还没有来往');
 
     const stopped = buildOutsideFriendRow(makeFriend({ state: 'stopped' }), t, NOW, () => '');
-    expect(stopped.line).toBe('它换了钥匙，信停了');
+    expect(stopped.line).toBe('它换了钥匙，写给它的信停了');
     expect(stopped.tone).toBe('warning');
   });
 

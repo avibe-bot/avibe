@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from core import mail, mail_enclosed, mail_goes_up as store, mail_sources
+from core import mail, mail_enclosed, mail_goes_up as store, mail_names, mail_sources
 from core.mail import MailError
 from core.mail_fetch import Beside
 from core.mail_goes_up import KIND, STATE
@@ -90,9 +90,17 @@ class GoesUp(Beside):
         if not store.OPEN or not (scope := self._scope()):
             return [], False
         with self.engine.connect() as conn:
-            rows, lost = store.rows(conn, scope), conn.scalar(store.orphans(scope).limit(1))
+            if store.switched_off(conn):
+                return [], False
+            rows, lost = self._rows(conn, scope), conn.scalar(store.orphans(scope).limit(1))
         there = [hand for hand in HANDS if hand not in occupied and (self._next(hand, rows, take=False) or lost)]
         return [RuntimeWorkItem(hand, hand) for hand in there][:limit], False
+
+    @staticmethod
+    def _rows(conn, scope: dict) -> list[store.Row]:
+        """An ordinary mail rests, its files too, while none may go out from this computer."""
+        rows = store.rows(conn, scope)
+        return rows if mail_names.sending_released(conn) else [row for row in rows if not row.ordinary or row.state != STATE]
 
     async def process(self, item: RuntimeWorkItem) -> None:
         delay = await self.exchange.supervisor.run_sync(lambda: self.step(item.partition_key))
@@ -144,7 +152,9 @@ class GoesUp(Beside):
         if not (scope := self._scope()):
             return None
         with self.engine.connect() as conn:
-            rows, lost = store.rows(conn, scope), conn.scalars(store.orphans(scope)).all()
+            if store.switched_off(conn):
+                return None
+            rows, lost = self._rows(conn, scope), conn.scalars(store.orphans(scope)).all()
         if lost:
             self._write(lambda conn: mail.outbox_end(conn, outbox.c.row_id.in_(lost) & (outbox.c.state == STATE), "failed"))
         found = self._next(hand, rows, take=True)
@@ -156,7 +166,7 @@ class GoesUp(Beside):
             except Exception as exc:
                 self._stopped(scope, row, under, job, exc)
         with self.engine.connect() as conn:
-            now, dues = mail._now(), [datetime.fromisoformat(row.due_at) for row in store.rows(conn, scope) if row.state == STATE]
+            now, dues = mail._now(), [datetime.fromisoformat(row.due_at) for row in self._rows(conn, scope) if row.state == STATE]
         return max(1.0, (min(dues) - now).total_seconds()) if dues and min(dues) > now else None
 
     def _write(self, change) -> object:
@@ -182,13 +192,15 @@ class GoesUp(Beside):
         if job == "begin":
             from core.mail_relay import NoFiles
 
-            peer, can = relay.lookup_files(instance_id=row.target_id, stranger=row.stranger)
-            turn.validate_target(peer)
-            if not turn.commit(turn.store.may_go_up, row.letter_id, peer):
-                self._forget(row.uid, under)  # It has ended, or he has been asked about a key.
-                return
-            if not can:
-                raise NoFiles("takes_no_files")
+            peer = None  # An ordinary mail: whether it may go is asked where it leaves.
+            if not row.ordinary:
+                peer, can = relay.lookup_files(instance_id=row.target_id, stranger=row.stranger)
+                turn.validate_target(peer)
+                if not turn.commit(turn.store.may_go_up, row.letter_id, peer):
+                    self._forget(row.uid, under)  # It has ended, or he has been asked about a key.
+                    return
+                if not can:
+                    raise NoFiles("takes_no_files")
             under.peer, under.places = peer, relay.begin_files(key_id, peer, row.letter_id, [mail_enclosed.lies(each["size"]) for each in row.said["files"]])
             if not row.said.get("begun"):
                 self._note(scope, row.uid, begun=True)
@@ -237,7 +249,7 @@ class GoesUp(Beside):
                 data = mail_sources.read(row.source(n), place)
             except MailError as exc:  # By the name that the letter gives it. On the disk it may have one that he has never seen.
                 raise MailError(exc.code, name=each["name"]) from None
-            sealed = identity.seal_piece(turn.snapshot, recipient=turn._recipient(under.peer), piece=piece, data=data, config=turn.config)
+            sealed = identity.seal_piece(turn.snapshot, recipient=turn._recipient(under.peer) if under.peer else None, piece=piece, data=data, config=turn.config)
             del data
             said = mail_store.put(address, sealed, self._stop(hand), mail_store.signs(lambda: self._note(scope, row.uid, moved=mail._now().isoformat())))
             if said.answer != mail_store.Answer.ASK:  # Unknown: the next try begins with the question whether it lies there.
@@ -254,7 +266,7 @@ class GoesUp(Beside):
     def _note(self, scope: dict, uid: str, *, arrived: int = 0, wait: float = 0, **said) -> None:
         def change(conn):
             have = store.payload(conn, scope, uid)
-            if have is None or conn.scalar(select(outbox.c.state).filter_by(**scope, row_id=uid)) != STATE:
+            if have is None or conn.scalar(select(outbox.c.state).where(store._of(scope, uid))) != STATE:
                 return  # Ended meanwhile. Why stands there already.
             if arrived:
                 have.update(gone=min(have["gone"] + arrived, sum(each["size"] for each in have["files"])), tries=0, why=None, moved=mail._now().isoformat())
@@ -271,6 +283,8 @@ class GoesUp(Beside):
         word = exc.word if isinstance(exc, NoFiles) else exc.code if isinstance(exc, MailError) else None
         if isinstance(exc, RelayError) and exc.code == Failure.NO_MAILBOX:  # The directory says what `files/begin` would say.
             word = "no_mailbox"
+        if row.ordinary and word == "takes_no_files":  # avibe.bot takes none of these now. It has before, or this mail would not wait here.
+            word, exc = None, _Break("store_refuses", _LONG)
         if word in ENDS:
             self._end(scope, row, under, word, name=getattr(exc, "details", {}).get("name"))
             return

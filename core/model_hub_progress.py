@@ -61,6 +61,8 @@ def recovery_status_text(
         if age < 5:
             continue
         phase = snapshot.get("phase")
+        if snapshot.get("reason") == "engine_missing":
+            return t("modelHub.recovery.engine_missing", language)
         if phase == "attempting":
             return t("modelHub.recovery.attempting", language)
         if phase != "waiting":

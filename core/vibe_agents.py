@@ -1142,9 +1142,10 @@ class VibeAgentStore:
         user_context: Any = None,
         store_metadata: Optional[dict[str, Any]] = None,
         before_insert: Any = None,
+        after_insert: Any = None,
     ) -> VibeAgent:
         """``create``, plus the catalog's own writes: ``store_metadata`` (store-owned keys, such as a Bot's fields)
-        and ``before_insert(conn, agent)``, a check run under the write lock in the inserting transaction."""
+        and ``before_insert``/``after_insert`` callbacks run under the write lock in the inserting transaction."""
         from storage import resource_access_service
 
         raw_name, normalized = _validated_public_agent_name(name)
@@ -1194,6 +1195,8 @@ class VibeAgentStore:
                         created_by_user_id=context.subject,
                         updated_by_user_id=context.subject,
                     )
+                if after_insert is not None:
+                    after_insert(conn, agent)
         except IntegrityError as exc:
             raise ValueError(f"agent '{name}' already exists") from exc
         return agent
@@ -1256,8 +1259,13 @@ class VibeAgentStore:
                 changes = {key: values[key] for key in ("model", "reasoning_effort") if key in values}
                 if speed is not _UNSET:
                     changes["speed"] = speed
-                route_changed = sync_bot_route(conn, bot_session_id(record["handle"]), agent_id=existing.id,
-                                               seed=only_if_model_unset, **changes)
+                route_changed = sync_bot_route(
+                    conn,
+                    str(record.get("session_id") or "").strip() or bot_session_id(record["handle"]),
+                    agent_id=existing.id,
+                    seed=only_if_model_unset,
+                    **changes,
+                )
                 if route_changed is not None:
                     values.pop("reasoning_effort", None)
                 elif speed is not _UNSET:

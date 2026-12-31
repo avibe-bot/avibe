@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from config import paths
 from config.v2_config import V2Config
 from tests.test_pairing_recovery import pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
@@ -16,7 +17,6 @@ from vibe import authorization, cli, desktop_local_instance as local, personal_c
 
 @pytest.fixture(autouse=True)
 def service(monkeypatch):
-    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
     seen = SimpleNamespace(running=False, starts=0, code=0, tunnel=True, older=False)
     read_state = remote_rebind.read_state
 
@@ -61,6 +61,17 @@ def test_one_link_one_yes_and_avibe_runs(terminal, service, monkeypatch, capsys,
     assert out.rstrip().endswith("open https://fixture.avibe.bot\nand sign in as actual@fixture.test.") and "another name" not in out
     assert len(terminal.prompts) == 1 and terminal.peer.decisions == ["owner-id"] and service.starts == 1
     assert _binding()[0] == "inst_A" and "pairing key" not in out.lower() and terminal.peer.key not in out
+
+
+def test_a_server_where_avibe_never_ran_has_no_settings_yet(terminal, service, capsys):
+    """Installed a minute ago: the page for servers says to sign in before the first start."""
+    paths.get_config_path().unlink()
+    terminal.answers = ["y"]
+
+    assert remote_login.run() == 0
+
+    out = capsys.readouterr().out
+    assert "Bound." in out and _binding()[0] == "inst_A" and service.starts == 1
 
 
 @pytest.mark.parametrize("answer", ["", "n", "yes please", EOFError, KeyboardInterrupt])
@@ -185,23 +196,25 @@ def test_avibe_is_started_unless_both_halves_run(terminal, service, running, sta
     assert remote_login.run() == 0 and service.starts == starts
 
 
-def test_asleep_nobody_is_led_to_it(terminal, monkeypatch, capsys):
-    monkeypatch.delenv("AVIBE_REMOTE_LOGIN")
-    monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a link was asked for"))
+def test_pair_without_a_key_names_the_new_way_and_changes_nothing(terminal, monkeypatch, capsys):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: "")
 
-    assert _command(monkeypatch, "remote", "login") == 2
-    said = capsys.readouterr()
-    assert said.err == "To turn on remote access, run:\n  vibe remote\n" and not said.out
+    assert cli.cmd_remote_pair(SimpleNamespace(pairing_key=None)) == 1
 
-    asked = []
-    monkeypatch.setattr(cli, "_run_remote_pair", lambda _args, *, guided: asked.append(guided) or 0)
-    assert _command(monkeypatch, "remote") == 0 and asked == [True]
-    capsys.readouterr()
-    for argv in (("remote", "--help"), ("remote", "pair", "--help"), ("remote", "rebind", "--help")):
-        assert _command(monkeypatch, *argv) == 0 and "remote login" not in capsys.readouterr().out
+    assert "vibe remote login" in capsys.readouterr().err and not _binding()[0] and not terminal.peer.calls
 
 
 def test_only_the_owner_reaches_it():
     assert cli._CLI_COMMAND_FLOORS[("remote", "login")] == "owner"
     commands = [command for _requests, commands in authorization.OWNER_ONLY.values() for command in commands]
     assert ("remote", "login") in commands
+
+
+def test_an_avibe_bot_that_does_not_know_the_word_still_binds(terminal, service, capsys):
+    terminal.peer.refused_modes = ("page", "login")
+    terminal.answers = ["y"]
+
+    assert remote_login.run() == 0
+
+    assert [sent["mode"] for path, sent in terminal.peer.calls if path == "/api/v1/claims"] == ["login", "link"]
+    assert _binding()[0] == "inst_A" and "Ready." in capsys.readouterr().out

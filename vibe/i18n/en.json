@@ -55,6 +55,10 @@
       "title": "How to report (GPT models)",
       "hint": "Only added for OpenAI GPT models: report plainly with its own judgment, treat uncertainty as information, and own conclusions instead of hedging."
     },
+    "deepseek-news-prompt": {
+      "title": "News is not a request (DeepSeek models)",
+      "hint": "Only added for DeepSeek models: when you just mention that something is done, it is asked to say what does not match, and to change, publish, send or delete only what you asked for."
+    },
     "bot-identity-prompt": {
       "title": "You are a Bot",
       "hint": "For a Bot only: tells it its name, its handle and its one permanent conversation, and that other Agents' messages are not yours."
@@ -190,6 +194,7 @@
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
     "storageWaiting": "Restart Avibe once to use phone features.",
     "storageLowSpace": "Not enough disk space for phone features. Free up space, then restart Avibe once.",
+    "storageWindowsUnavailable": "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. We're fixing it. Opening Avibe and chatting work as usual.",
     "storageUnusable": "The device data on this Avibe can't be used. Clear it, then link your phone again.",
     "expired": "Device voice request expired.",
     "localOnly": "Device voice requires the local host.",
@@ -226,7 +231,7 @@
   "mail": {
     "notice": {
       "asksToSend": "{name} has written a letter to {address}. It waits for your \"Send\": {subject}",
-      "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"Remove from Contacts\" and add it again.",
+      "keyChanged": "{address} has a new key. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, add this address again. Until then, letters to it are stopped, and letters from it are kept under Strangers.",
       "firstLetter": "{address} wrote to you for the first time.",
       "firstLetterTo": "{address} wrote to {name} for the first time.",
       "firstLetterMany": "{count} strangers wrote to you for the first time.",
@@ -235,7 +240,7 @@
       "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
       "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
       "ownAskFriend": "{address} from your Contacts is also in your account. Is this Avibe yours? Answer in Contacts, under “My other Avibes”. Until then nothing changes.",
-      "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”.",
+      "ownKey": "Your other Avibe {address} has a new key. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”. Until then, letters to it are stopped, and letters from it are kept under Strangers.",
       "newPair": "This Avibe ({address}) has a new owner, so its mailboxes have a new key. Ask those who have you in their contacts to add you again, then letters go on. Letters that had not gone out yet were not sent.",
       "startedAnew": "This Avibe ({address}) was moved to another computer or cleared, and its mailbox has a new key. Ask those who have you in their contacts to add you again to go on writing. Letters sent before and not yet received can't be opened: those who have you in their contacts see that theirs did not arrive, other senders are not told.",
       "dayFull": "{name} has written {count} letters to {address} today and can write again at {time}. See in Mail what they are talking about."
@@ -249,6 +254,16 @@
     "applyOnStart": "Configuration will apply on next start.",
     "applyUnacknowledged": "Backend refresh was not acknowledged by the controller.",
     "restartAccepted": "{agent} restarted. Running work finishes where it started; new turns use the new runtime."
+  },
+  "readAloud": {
+    "invalid_piece": "The part to read is a number from 0.",
+    "voice_unavailable": "Messages cannot be read aloud on this Avibe.",
+    "session_send_forbidden": "Only people who can write in this chat can have a message read aloud.",
+    "not_found": "There is no such message to read.",
+    "voice_consent_required": "Allow voice first, then tap again.",
+    "nothing_to_read": "Nothing here to read aloud.",
+    "voice_used_up": "Reading aloud is used up for this month.",
+    "voice_failed": "It was not read. Tap again."
   },
   "errors": {
     "agentModelRequired": "Select a model for the {backend} Agent or Session in Avibe before running it.",
@@ -831,6 +846,10 @@
       "bot_agent_backend": "Only Vibey Agents can be set as Bots.",
       "bot_agent_disabled": "Enable the Agent before setting it as a Bot.",
       "bot_agent_is_bot": "This Agent is already a Bot.",
+      "bot_chat_not_found": "That topic was not found.",
+      "bot_chat_not_eligible": "This topic cannot become a Bot.",
+      "bot_chat_already_bot": "This topic is already a Bot.",
+      "bot_chat_backend": "Only a Vibey topic can become a Bot.",
       "bot_limit_reached": "You can have up to {limit} Bots, not counting {main}. Remove one to add another; its conversation and memory are kept.",
       "mainBotDefaultName": "Vibey",
       "bot_agent_builtin": "The built-in Vibey Agent stays an Agent and cannot be set as a Bot.",
@@ -1705,6 +1724,7 @@
     },
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
+      "engine_missing": "What the models need is still downloading. This message is answered by itself afterwards.",
       "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",

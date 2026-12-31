@@ -189,6 +189,11 @@ def get_remote_access_key_dir() -> Path:
     return get_state_dir() / "vault" / "remote-access"
 
 
+def get_remote_access_move_path() -> Path:
+    """From when on the plaintext credentials of an upgraded home may move there."""
+    return get_state_dir() / "remote-access-move.json"
+
+
 def get_remote_binding_path() -> Path:
     return get_remote_access_key_dir() / "binding.json"
 

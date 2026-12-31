@@ -26,6 +26,24 @@ export type VoiceTelemetryOutcome =
   | 'kept'
   | 'interrupted';
 
+export type VoiceRealtimeErrorCode =
+  | 'realtime_timeout'
+  | 'realtime_closed'
+  | 'realtime_socket_error'
+  | 'upstream_timeout'
+  | 'upstream_finish_timeout'
+  | 'upstream_buffer_overflow'
+  | 'upstream_unavailable'
+  | 'upstream_closed'
+  | 'client_idle_timeout'
+  | 'client_start_timeout'
+  | 'finish_hedged'
+  | 'liveness_timeout'
+  | 'queue_overflow'
+  | 'empty'
+  | 'cloud_unavailable'
+  | 'other';
+
 export type VoiceTelemetryEvent = {
   event: 'segment_transcription' | 'dictation_finalized' | 'dictation_inserted' | 'dictation_gated';
   outcome: VoiceTelemetryOutcome;
@@ -46,6 +64,11 @@ export type VoiceTelemetryEvent = {
   realtime?: boolean;
   firstPreviewMs?: number;
   stopToFinalMs?: number;
+  tokenMs?: number;
+  wsOpenMs?: number;
+  readyMs?: number;
+  realtimeHedged?: boolean;
+  realtimeError?: VoiceRealtimeErrorCode;
   retry?: boolean;
   /** The silence gate's evidence (`dictation_gated`): readings that reached it, and the loudest. */
   voicedReadings?: number;

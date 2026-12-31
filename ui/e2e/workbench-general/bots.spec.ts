@@ -257,9 +257,9 @@ for (const theme of ['light'] as const) {
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-inbox-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
 
     await bell.click();
-    const sessions = popover.getByRole('switch', { name: '会话消息' });
+    const sessions = popover.getByRole('switch', { name: '话题消息' });
     await expect(sessions).toHaveAttribute('aria-checked', 'false');
-    await expect(popover).toContainText('会话消息照常进收件箱');
+    await expect(popover).toContainText('话题消息照常进收件箱');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-menu-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
     // The click resolves once it is dispatched; the save reaches the route afterwards.
     await sessions.click();
@@ -270,7 +270,7 @@ for (const theme of ['light'] as const) {
     await expect(page).toHaveURL(/\/settings\/notifications/);
     await expect(popover).toBeHidden();
     await expect(page.getByRole('heading', { name: '通知', level: 1 })).toBeVisible();
-    await expect(page.getByRole('switch', { name: '会话消息' })).toHaveAttribute('aria-checked', 'true');
+    await expect(page.getByRole('switch', { name: '话题消息' })).toHaveAttribute('aria-checked', 'true');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-settings-${theme}.png` });
 
     // The full Inbox: the same one list, and the switches behind one button.
@@ -332,10 +332,10 @@ for (const theme of ['light'] as const) {
     // No rename: the name is not a click-to-edit title, and the menu offers no
     // rename, archive, pin, hide, or fork.
     await expect(header.locator('input')).toHaveCount(0);
-    await header.getByRole('button', { name: 'Session actions' }).first().click();
-    const actions = page.getByRole('group', { name: 'Session actions' });
+    await header.getByRole('button', { name: 'Conversation actions' }).first().click();
+    const actions = page.getByRole('group', { name: 'Conversation actions' });
     await expect(actions.getByRole('button')).toHaveText([
-      /^Find in chat(?:Ctrl\+F|⌘F)$/,
+      /^Find in conversation(?:Ctrl\+F|⌘F)$/,
       'Edit profile',
       'Reset conversation',
     ]);
@@ -366,8 +366,8 @@ for (const theme of ['light'] as const) {
     await page.mouse.move(900, 300);
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-conversation-${theme}.png` });
 
-    await header.getByRole('button', { name: 'Session actions' }).first().click();
-    await page.getByRole('group', { name: 'Session actions' }).getByRole('button', { name: 'Edit profile' }).click();
+    await header.getByRole('button', { name: 'Conversation actions' }).first().click();
+    await page.getByRole('group', { name: 'Conversation actions' }).getByRole('button', { name: 'Edit profile' }).click();
     const dialog = page.getByRole('dialog', { name: 'Edit profile' });
     await expect(dialog.getByRole('textbox').first()).toHaveValue('首席安全官');
     await expect(dialog.getByText('@cso')).toBeVisible();
@@ -599,8 +599,8 @@ for (const theme of ['light'] as const) {
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-hide-details-on-${theme}.png` });
 
     const header = page.locator('[data-chat-header]');
-    await header.getByRole('button', { name: '会话操作' }).first().click();
-    const toggle = page.getByRole('group', { name: '会话操作' }).getByRole('switch', { name: '隐藏细节' });
+    await header.getByRole('button', { name: '对话操作' }).first().click();
+    const toggle = page.getByRole('group', { name: '对话操作' }).getByRole('switch', { name: '隐藏细节' });
     await toggle.click();
     await expect.poll(() => patches).toEqual([{ hide_details: false }]);
     await expect(toggle).toHaveAttribute('aria-checked', 'false');
@@ -1320,7 +1320,7 @@ test('two open tabs follow a Bot removal and a switch change to the server\'s ba
   const popover = a.getByRole('dialog', { name: '收件箱' });
   await expect(popover).not.toContainText('首席安全官');
   await popover.getByRole('button', { name: '通知设置' }).click();
-  await popover.getByRole('switch', { name: '会话消息' }).click();
+  await popover.getByRole('switch', { name: '话题消息' }).click();
 
   // Both tabs show the number the server gives every reader.
   await expect.poll(() => badgeTotal()).toBe(3);
@@ -1338,9 +1338,9 @@ test('on a phone the Inbox opens with one plain search bar', async ({ page }) =>
   await serveBots(page, 'zh', [MAIN, CSO, PM]);
   await page.setViewportSize({ width: 390, height: 844 });
   await open(page, '/inbox', { lang: 'zh', theme: 'light' });
-  const search = page.locator('main').getByRole('button', { name: '搜索全部会话' });
+  const search = page.locator('main').getByRole('button', { name: '搜索全部对话' });
   await expect(search).toBeVisible();
-  await expect(search).toHaveText('搜索全部会话');
+  await expect(search).toHaveText('搜索全部对话');
   expect(await search.evaluate((node) => {
     const style = getComputedStyle(node);
     return [node.getBoundingClientRect().height, style.borderTopWidth, style.boxShadow];
@@ -1366,12 +1366,12 @@ for (const theme of ['light'] as const) {
     await expect(nav.getByRole('link', { name: '工作台' })).toBeVisible();
     await expect(nav.getByRole('button', { name: '新建', exact: true })).toHaveCount(0);
     await expect(page.locator('main').getByRole('button', { name: '首席安全官，2 条未读', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '在 中文项目 里新建会话' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '在 中文项目 里新开' })).toBeVisible();
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-phone-workbench-${theme}.png` });
 
     // The brand header stays the brand (logo and name, as before), 44px tall, with no
-    // page action in it; the tab names the page for assistive tech only. New project
-    // sits on the Projects title row, and both sections are titled alike.
+    // page action in it; the tab names the page for assistive tech only. The topics section
+    // carries the `+` button, and both sections are titled alike.
     const brand = page.locator('header').filter({ has: page.getByRole('link', { name: /Avibe/ }) });
     await expect(brand).toBeVisible();
     expect((await brand.boundingBox())!.height).toBeCloseTo(44, 0);
@@ -1379,23 +1379,23 @@ for (const theme of ['light'] as const) {
     await expect(brand.getByRole('link', { name: /Avibe/ })).toHaveAttribute('href', '/');
     await expect(brand.getByRole('button')).toHaveCount(0);
     const titles = page.locator('main').getByRole('heading', { level: 2 });
-    await expect(titles).toHaveText(['伙伴', '项目']);
+    await expect(titles).toHaveText(['伙伴', '话题']);
     const looks = await titles.evaluateAll((nodes) => nodes.map((node) => {
       const style = getComputedStyle(node);
       return [style.fontSize, style.fontWeight, style.color, style.letterSpacing, node.getBoundingClientRect().left].join(' ');
     }));
     expect(new Set(looks).size).toBe(1);
-    const projectsRow = page.locator('main div').filter({ has: page.getByRole('heading', { name: '项目', level: 2 }) }).last();
-    await expect(projectsRow.getByRole('button', { name: '新建项目' })).toBeVisible();
+    const topicsRow = page.locator('main div').filter({ has: page.getByRole('heading', { name: '话题', level: 2 }) }).last();
+    await expect(topicsRow.getByRole('button', { name: '新建' })).toBeVisible();
     // A project row has no chevron (the whole row opens it, and its folder opens with
-    // it), and its ＋ and the New project button are plain icons, the ⋯'s own color.
+    // it), and its ＋ and the New button are plain icons, the ⋯'s own color.
     const projectToggle = page.locator('main').getByRole('button', { name: /^中文项目/ });
     await expect(projectToggle).toHaveAttribute('aria-expanded', 'false');
     await expect(projectToggle.locator('svg')).toHaveCount(1);
     const tone = (name: string | RegExp) => page.locator('main').getByRole('button', { name }).first().evaluate((node) => getComputedStyle(node).color);
     const plain = await tone('项目操作');
-    expect(await tone('在 中文项目 里新建会话')).toBe(plain);
-    expect(await tone('新建项目')).toBe(plain);
+    expect(await tone('在 中文项目 里新开')).toBe(plain);
+    expect(await tone('新建')).toBe(plain);
     // The first section clears the header by the page's own top padding, no more.
     const headerBottom = (await brand.boundingBox())!.y + (await brand.boundingBox())!.height;
     const firstGap = (await titles.first().boundingBox())!.y - headerBottom;

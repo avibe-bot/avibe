@@ -3417,10 +3417,9 @@ class ScheduledTaskService:
         session_id = str(run.get("session_id") or "").strip()
         if not session_id:
             return None
-        if is_bot_session_id(session_id):
-            with get_cached_sqlite_engine().connect() as conn:
-                if is_bot_session(conn, session_id):
-                    return session_id
+        with get_cached_sqlite_engine().connect() as conn:
+            if is_bot_session(conn, session_id):
+                return session_id
         kind = str(run.get("run_type") or run.get("request_type") or "")
         if run.get("source_kind") == "callback":
             return session_id
@@ -3437,7 +3436,7 @@ class ScheduledTaskService:
         # The main Bot conversation is visible to instance readers. Only name
         # another publicly visible Bot there; project-private Sessions use the
         # existing system-notification surface with its source-link contract.
-        if source == MAIN_BOT_SESSION_ID or not is_bot_session_id(source):
+        if source == MAIN_BOT_SESSION_ID or not source:
             return False
         with get_cached_sqlite_engine().connect() as conn:
             return bool(visible_bot_session_agent_id(conn, source) and visible_bot_session_agent_id(conn, MAIN_BOT_SESSION_ID))

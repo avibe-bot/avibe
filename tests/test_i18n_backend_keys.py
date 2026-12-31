@@ -436,6 +436,17 @@ def test_the_command_fires_refusal_sentences_resolve_in_every_language() -> None
             "磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。",
         ),
         (
+            "device.storageWindowsUnavailable",
+            "en",
+            "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. "
+            "We're fixing it. Opening Avibe and chatting work as usual.",
+        ),
+        (
+            "device.storageWindowsUnavailable",
+            "zh",
+            "iPhone 上的闹钟、提醒和健康，在 Windows 上暂时还用不了，正在修。打开 Avibe、聊天都不受影响。",
+        ),
+        (
             "device.storageUnusable",
             "en",
             "The device data on this Avibe can't be used. Clear it, then link your phone again.",

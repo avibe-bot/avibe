@@ -34,7 +34,9 @@
 // the viewport. The row straddling the viewport top is the anchor only when no
 // row starts below it on screen (one row taller than the viewport): an image
 // that loads in the part of that row above the edge would otherwise grow it
-// under the reader without anything below it being compensated.
+// under the reader without anything below it being compensated. In such a row the
+// anchor is its first paragraph, list item or block that starts on screen, for the
+// same reason: what the reader's eyes are on is inside it.
 //
 // A row is a message row (``data-message-id``) or a row standing for several of
 // them (``data-transcript-row``): a collapsed Harness group is one element for
@@ -144,8 +146,51 @@ export const pickScrollAnchor = (
     if (rect.top < viewport.bottom || !straddling) return anchorAt(el, rect, contentTop, content);
     break;
   }
-  return straddling ? anchorAt(straddling.el, straddling.rect, contentTop, content) : null;
+  if (!straddling) return null;
+  const block = blockOnScreen(straddling.el, viewport);
+  return block ? anchorInside(block, contentTop, content) : anchorAt(straddling.el, straddling.rect, contentTop, content);
 };
+
+const MESSAGE_BLOCKS = ['p', 'li', 'pre', 'table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'].map((tag) => `[data-message-bubble] ${tag}`).join(',');
+
+/** The first block of a message's text that starts on screen. Blocks follow each other down the page, so a few
+ *  reads find it in a text of any length; one that is not drawn (inside a closed fold) says nothing of its place. */
+function blockOnScreen(row: HTMLElement, viewport: ScrollViewport): HTMLElement | null {
+  const blocks = row.querySelectorAll<HTMLElement>(MESSAGE_BLOCKS);
+  let lo = 0;
+  let hi = blocks.length;
+  let found: { el: HTMLElement; top: number } | null = null;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    let at = mid;
+    let rect = blocks[at].getBoundingClientRect();
+    while (rect.height === 0 && at + 1 < hi) rect = blocks[++at].getBoundingClientRect();
+    if (rect.height > 0 && rect.top < viewport.top) lo = at + 1;
+    else {
+      if (rect.height > 0) found = { el: blocks[at], top: rect.top };
+      hi = mid;
+    }
+  }
+  return found && found.top < viewport.bottom ? found.el : null;
+}
+
+/** Where the message around an anchor inside it stands in the content; undefined when the anchor is not inside one. */
+export const messageTop = (anchor: ScrollAnchor, content: HTMLElement): number | undefined => {
+  const row = anchor.el.dataset.messageId === undefined ? anchor.el.closest<HTMLElement>('[data-message-id]') : null;
+  return row && content.contains(row) ? topInContent(row, content.getBoundingClientRect().top, content) : undefined;
+};
+
+/** An anchor on a block inside a message. Drawn anew, the block is gone, and the message's row is held instead. */
+function anchorInside(block: HTMLElement, contentTop: number, content?: Element): ScrollAnchor {
+  const anchor: ScrollAnchor = { el: block, top: topInContent(block, contentTop, content) };
+  if (content?.contains(block)) anchor.item = itemIn(content, block);
+  const row = block.closest<HTMLElement>('[data-message-id]');
+  if (row?.dataset.messageId) {
+    anchor.rowId = row.dataset.messageId;
+    anchor.rowTop = topInContent(row, contentTop, content);
+  }
+  return anchor;
+}
 
 /**
  * The anchor for a change the reader makes: the row holding what they touched

@@ -337,7 +337,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   const { botForSession, botForHandle, openProfile: openBotProfile, setHideDetails } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
-  const botConversation = isBotSessionId(session.id);
+  const botConversation = isBotSessionId(session.id) || Boolean(conversationBot) || session.metadata?.kind === 'bot';
   const isBotTarget = Boolean(
     conversationBot
     || (botConversation

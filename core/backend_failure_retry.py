@@ -86,7 +86,7 @@ def _private_retry(conn, notice):
 
     meta = notice['metadata']
     if meta.get('retry_owner_only') or turn_speech.private_retry(conn, meta['turn_id']):
-        if turn_speech.snapshot(conn, notice['session_id'], 'vibey') == '{}':
+        if not turn_speech.keeps_topics(conn, notice['session_id'], 'vibey'):
             raise RetryUnavailable('retry_not_available')
         return True
     return False
@@ -519,7 +519,7 @@ def admission_denial(
     prior = retry_binding(delivery) or {}
     if prior.get('retry_owner_only') and not prior.get('carry_wake'):
         from storage import turn_speech
-        if turn_speech.snapshot(conn, delivery['session_id'], backend) == '{}':
+        if not turn_speech.keeps_topics(conn, delivery['session_id'], backend):
             return 'retry_not_available'
     # A no-write requeue consumes the first claim, not the continuation's resume target.
     if native := prior.get("claude_native"):

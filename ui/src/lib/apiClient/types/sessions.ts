@@ -415,7 +415,8 @@ export type WorkbenchMessage = {
   native_message_id: string | null;
   parent_native_message_id: string | null;
   // Server-owned read projection. Durable Message rows never carry this field.
-  projection?: 'claimed_delivery' | null;
+  // ``inbox_card``: the page's own, a row drawn from an Inbox card (chatListSeed).
+  projection?: 'claimed_delivery' | 'inbox_card' | null;
   // Queue/bootstrap include unaccepted steers as well as editable queued rows.
   // Durable transcript Messages do not carry Delivery state.
   state?: string;

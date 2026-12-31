@@ -72,7 +72,7 @@ def make_way(conn: Connection, room: str) -> None:
     from core.todos import named
 
     rows = message_todos.open_in(conn, [room])
-    if waiting := [named(room, number_for(conn, room, row["message_id"]), row["n"]) for row in rows
+    if waiting := [named(room, number_for(conn, room, row["message_id"]), row["n"], conn=conn) for row in rows
                    if row["kind"] != "ending" or not asks(conn, room, row["message_id"])]:
         raise NotNow("open_todos", refs=", ".join(waiting))
     last = next((content for _, content in asked(conn, room, 1)), {})

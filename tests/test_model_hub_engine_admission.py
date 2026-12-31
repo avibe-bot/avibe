@@ -280,7 +280,7 @@ async def test_the_regular_engine_check_goes_on_after_its_first_round(monkeypatc
         separate_asyncio_timeout(monkeypatch)
     monkeypatch.setattr(module.random, "uniform", lambda low, high: 0.01)
     owner = adapter()
-    owner.lifecycle = SimpleNamespace(_status={})
+    owner.lifecycle = SimpleNamespace(_status={}, predecessor=None)
     rounds = []
 
     async def recovered():

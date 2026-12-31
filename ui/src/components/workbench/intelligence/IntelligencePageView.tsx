@@ -42,7 +42,7 @@ const GROUP_CLASS =
   'card-rows divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
 
 const ROW_BUTTON_CLASS =
-  'relative flex w-full items-center gap-3 text-left transition hover:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-mint/60';
+  'relative flex w-full items-center gap-3 text-left hover:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-mint/60';
 
 const TONE_TEXT = {
   empty: 'text-destructive-ink',

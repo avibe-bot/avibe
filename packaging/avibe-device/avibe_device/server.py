@@ -27,6 +27,7 @@ except ModuleNotFoundError as exc:
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .controls import DeviceControls
+from .farewell import is_farewell
 from .host import OPEN_SECONDS, REASONS, VOICE_SERVICE_REASONS, Host, HostFailure, failure_detail
 from .pairing import Pairing
 
@@ -523,7 +524,7 @@ class Conversation:
                 wake = None
                 await self.host.call("idle_begin", conversation_id=self.conversation_id)
                 if not await self._turns():
-                    return  # Local farewell, fault or request limit closes the link.
+                    return  # The request limit closes the link.
                 self.phase = "conversation_end"
                 self.end_ack_seen = False
                 end = {"type": "conversation", "state": "end", "session_id": self.session_id}
@@ -819,7 +820,7 @@ class Conversation:
                 frames = await self._reply(utterance, deadline, enter, log)
                 if frames is None:
                     log["outcome"] = "farewell"
-                    return False
+                    return self.idle_link
                 if frames == "silent":
                     log["outcome"] = "silent" if utterance.started else "no_speech"
                     return True
@@ -907,7 +908,7 @@ class Conversation:
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)
         if not words:
             return "", "not_heard"
-        if words == "先不聊了":
+        if is_farewell(text):
             return "", None
         return text, "played"
 

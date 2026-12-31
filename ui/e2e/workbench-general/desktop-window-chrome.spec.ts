@@ -187,7 +187,7 @@ for (const desktop of [false, true]) {
     await expect(header).toHaveCount(1);
     // Desktop carries the session menu right after the title — not among the
     // page-level controls on the right.
-    const sessionMenu = header.getByRole('button', { name: 'Session actions', exact: true });
+    const sessionMenu = header.getByRole('button', { name: 'Conversation actions', exact: true });
     await expect(sessionMenu).toHaveCount(1);
     await expect(sessionMenu).toBeVisible();
     const titleBox = await header.getByRole('button', { name: '中文窗口会话' }).boundingBox();

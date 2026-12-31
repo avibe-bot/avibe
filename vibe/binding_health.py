@@ -1,13 +1,14 @@
 """Generation-scoped evidence from the scheduled, authenticated revision read.
 
-An issuer rejection is not a deletion verdict. This module never clears a pairing,
-changes the access preference, or stops a running connector.
+A rejection prevents new starts. Only repeated explicit withdrawal can stop a
+running connector. Neither changes the pairing or the user's access preference.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import http.client
 import json
+import math
 import time
 from urllib.parse import quote, urlsplit
 
@@ -27,18 +28,29 @@ def rejected_at(config: V2Config | None) -> float | None:
 
 
 def rejected_at_epoch(epoch: str | None) -> float | None:
+    return _rejection(epoch).get('since')
+
+
+def withdrawn_at_epoch(epoch: str | None) -> float | None:
+    return _rejection(epoch).get('withdrawn_at')
+
+
+def _rejection(epoch: str | None) -> dict:
     if not epoch:
-        return None
+        return {}
     try:
         record = json.loads(_path().read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
-        return None
+        return {}
     if not isinstance(record, dict) or record.get("epoch") != epoch or type(record.get("since")) not in (int, float):
-        return None
-    return record["since"]
+        return {}
+    stamp = record.get('withdrawn_at')
+    if type(stamp) is not int and not (type(stamp) is float and math.isfinite(stamp)):
+        record.pop('withdrawn_at', None)
+    return record
 
 
-def _set(config: V2Config, *, rejected: bool) -> None:
+def _set(config: V2Config, *, rejected: bool, withdrawn: bool = False) -> None:
     """Pairing writers share this lock. A delayed read cannot affect another generation."""
     expected_epoch = pairing_epoch(config)
     if not expected_epoch:
@@ -53,8 +65,12 @@ def _set(config: V2Config, *, rejected: bool) -> None:
         if error or (journal and not remote_access._issuer_replay_refused(journal)):
             return  # An exact redeem may already have committed; recovery owns this verdict.
         if rejected:
-            if rejected_at(current) is None:
-                write_atomic(_path(), json.dumps({"epoch": epoch, "since": time.time()}))
+            record = _rejection(epoch)
+            if not record or (withdrawn and 'withdrawn_at' not in record):
+                record = record or {"epoch": epoch, "since": time.time()}
+                if withdrawn:
+                    record['withdrawn_at'] = time.time()
+                write_atomic(_path(), json.dumps(record))
         else:
             _path().unlink(missing_ok=True)
 
@@ -108,7 +124,11 @@ def read_revision(config: V2Config) -> dict:
                 break
             data = json.loads(raw)
             if response.status == 401 and data == {"error": "invalid_device_secret"}:
-                raise remote_access.BackendRequestError(401, {"error": "invalid_device_secret"})
+                if (raw == b'{"error":"invalid_device_secret"}'
+                        and response.getheader('X-Avibe-Device') == 'withdrawn'
+                        and not getattr(response, 'length', None)):
+                    raise remote_access._DeviceWithdrawn(401, data)
+                raise remote_access.BackendRequestError(401, data)
             if response.status == 200 and isinstance(data, dict):
                 remote_access._normalize_authorization_revision(data.get("authorization_revision"))
                 return data
@@ -124,27 +144,58 @@ class RevisionMonitor:
     epoch: str | None = None
     first: float | None = None
     next_probe: float = 0.0
+    withdrawals: int = 0
+    withdrawal_seconds: float = 0.0
+    last_withdrawal: float | None = None
+    interval_seconds: float = 15
 
     def reset(self) -> None:
         self.epoch, self.first, self.next_probe = None, None, 0.0
+        self.withdrawals, self.withdrawal_seconds, self.last_withdrawal = 0, 0.0, None
 
     def due(self, config: V2Config, now: float) -> bool:
         epoch = pairing_epoch(config)
         if epoch != self.epoch or not config.remote_access.vibe_cloud.enabled:
-            self.epoch, self.first, self.next_probe = epoch, None, 0.0
+            self.reset()
+            self.epoch = epoch
         return now >= self.next_probe
 
-    def observe(self, config: V2Config, result: str, now: float) -> None:
-        if pairing_epoch(config) != self.epoch:
-            return
-        if result == "rejected":
+    def _observe_withdrawal(self, result: str, now: float) -> bool:
+        if result != 'withdrawn':
+            self.last_withdrawal = None
+            if result != 'unknown':
+                self.withdrawals, self.withdrawal_seconds = 0, 0.0
+            return False
+        # Allow a skipped tick and request latency, but cap the credit for a long sleep.
+        if self.last_withdrawal is not None and now > self.last_withdrawal:
+            self.withdrawal_seconds += min(now - self.last_withdrawal, 2.5 * self.interval_seconds)
+        self.last_withdrawal = now
+        self.withdrawals += 1
+        return self.withdrawals >= 6 and self.withdrawal_seconds >= 120
+
+    def observe(self, config: V2Config, result: str, now: float) -> bool:
+        """Return whether this observation confirms withdrawal of the current pairing."""
+        if not self.epoch or pairing_epoch(config) != self.epoch:
+            return False
+        confirmed = self._observe_withdrawal(result, now)
+        record = _rejection(self.epoch)
+        if result in ('rejected', 'withdrawn'):
             if self.first is None:
                 self.first = now
-            elif now - self.first >= 15 and rejected_at(config) is None:
+            if confirmed and 'withdrawn_at' not in record:
+                _set(config, rejected=True, withdrawn=True)
+            elif now - self.first >= 15 and not record:
                 _set(config, rejected=True)
         else:
             self.first = None
-            if result == "accepted" and rejected_at(config) is not None:
+            if result == 'accepted' and record:
                 _set(config, rejected=False)
-        since = rejected_at(config)
-        self.next_probe = now + (300 if since is not None and time.time() - since >= 120 else 15)
+        record = _rejection(self.epoch)
+        withdrawn_at = record.get('withdrawn_at')
+        if withdrawn_at is not None:
+            slow = time.time() >= withdrawn_at + 3600
+        else:
+            slow = bool(record) and not self.withdrawals and time.time() - record['since'] >= 120
+        self.next_probe = now + (300 if slow else 15)
+        # A deferred stop needs a fresh word, not a second confirmation window.
+        return result == 'withdrawn' and withdrawn_at is not None

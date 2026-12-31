@@ -49,18 +49,31 @@ timestamp nor a late notification callback proves this. The terminal path does
 not resolve zone files, scan recovery, touch a second store or await I/O. A lost
 signal leaves the durable result awaiting wake. An active conversation must
 finish and acknowledge its matching `conversation/end` before notification.
+A locally recognized farewell ends the active conversation quietly through
+that same handshake, leaving the negotiated link and owner in place for
+standby, eligible results, and the next wake. A missing or mismatched
+acknowledgment still closes the link.
 
 The single production projector partitions the ordered current output revisions
-into covered and skipped (empty `spoken_text`) only. Direct proactive result
-speech requires both a recent same-device request and one complete sentence
-within the existing speech budget. When allowed to notify, a longer result or
-a non-recent eligible result uses the localized fixed notice with no output
-receipt keys. Missing or bad facts, incomplete pages, ambiguous attribution,
-invalid content and failed results earn neither. A notice drain consumes only
-its live opportunity; a full matching result drain settles only its covered
-revisions. Wake recovery and badge revalidation use the same bounded durable
-window. A reconnect can reconstruct news, never a live opportunity. Web-only
-news has the same 24-hour expiry and scope invalidation as speakable results.
+into covered and skipped (empty `spoken_text`) only. At initial idle selection,
+direct result speech requires a recent same-device request and one complete
+spoken part within the existing playback budget. In verified daytime it also
+requires at most 12 characters for Chinese or mixed Chinese and English, or
+55 for English. Count the actual projected sentence with Python `len`, including
+spaces and punctuation. The 55-character limit also covers Latin-script text,
+including fullwidth Latin letters at their original width. Any non-Latin
+letter or number outside ASCII uses the conservative 12-character limit.
+Quiet hours, including an unverified time zone, still use the existing
+selection rule. Wake recovery and explicit reads retain the playback budget
+of 120 characters and two complete sentences.
+An eligible result that misses the direct speech criteria uses the localized
+fixed notice with no output receipt keys. Missing or bad facts, incomplete
+pages, ambiguous attribution, invalid content and failed results earn neither.
+A notice drain consumes only its live opportunity. A full matching result drain
+settles only its covered revisions. Wake recovery and badge revalidation use
+the same bounded durable window. A reconnect can reconstruct news, never a
+live opportunity. Web-only news has the same 24-hour expiry and scope
+invalidation as speakable results.
 
 `runtime.voice_hardware_timezone`, `runtime.voice_hardware_quiet_start` and
 `runtime.voice_hardware_quiet_end` are optional persisted preferences. With no
@@ -101,10 +114,12 @@ filter. It does not submit a Delivery and still requires the current scoped,
 complete result within its original 24-hour retention and playback limits.
 An unnegotiated legacy wake retains its existing recovery policy.
 
-Read-only selection runs off-loop under `_bound`; revalidate one offered
-request at notify/start, after ready before tts/start, and after the device's
-matching `playback/started` before the first binary frame. If a daytime
-result ages out during preparation before its first notify/start, its
+The initial scan runs off-loop under `_bound`. It selects the offer before the
+three existing authorizations of that same offer at notify/start, after ready
+before tts/start, and after the device's matching `playback/started` before
+the first binary frame. These checks continue to enforce the current owner,
+output revision, request age and time window. If a daytime result ages out
+during preparation before its first notify/start, its
 unchanged daytime opportunity can prepare one fixed notice using the remaining
 preparation and notify budget. There is no extra deep scan. After notify/start,
 a result that ages out or a result-content chime that crosses from daytime into

@@ -27,6 +27,7 @@ LOOKUP_TEXT = "find this bot conversation"
 MANAGEMENT = (
     ("POST", "/api/bots"),
     ("POST", "/api/bots/set"),
+    ("POST", "/api/bots/from-chat"),
     ("POST", "/api/bots/handle-suggestion"),
     ("PATCH", "/api/bots/visible"),
     ("DELETE", "/api/bots/visible"),

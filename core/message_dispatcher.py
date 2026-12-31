@@ -67,6 +67,7 @@ from core.reply_enhancer import (
     inline_links,
     process_reply,
     strip_file_links,
+    without_file_lines,
     strip_silent_blocks,
 )
 from core.run_settlement import (
@@ -1521,19 +1522,19 @@ class ConsolidatedMessageDispatcher:
             notify(RuntimeWorkLane.MATTER_NEWS)
         return ended
 
-    async def _bring_out(self, context: MessageContext, said: str) -> None:
-        """What a person waits for and the model wrote twice where nobody reads it is shown to him (``closing_slip.unsaid``). A fault
-        here never costs the Turn its end."""
+    async def _bring_out(self, context: MessageContext, said: str, drawn: closing_slip.Drawn | None) -> None:
+        """What a person waits for and the model wrote twice where nobody reads it is shown to him (``closing_slip.unsaid``), and what
+        its program has drawn. A fault here never costs the Turn its end."""
         from core import speech
 
         def show():
             engine, session_id, turn_id, _ = self._whose_slip(context)
-            return engine, closing_slip.bring_out(engine, session_id, turn_id, said)
+            return engine, closing_slip.bring_out(engine, session_id, turn_id, said, drawn)
 
         try:
             engine, row = await asyncio.to_thread(show)
-            if row:  # The Turn waits for the app, and his next message behind it.
-                became = await asyncio.wait_for(speech.send_to_room(self.controller, engine, row, *row[speech.TO_CARRY]), closing_slip.CARRY_SECONDS)
+            if row and row.get(speech.TO_CARRY):  # The Turn waits for the app, and his next message behind it.
+                became = await asyncio.wait_for(speech.send_to_room(self.controller, engine, row, *row[speech.TO_CARRY], heard=False), closing_slip.CARRY_SECONDS)
                 if not became["ok"]:
                     logger.warning("The last words of Turn=%s did not reach the chat app: %s", row[speech.TO_CARRY][0], became.get("code"))
         except Exception:
@@ -3317,15 +3318,18 @@ class ConsolidatedMessageDispatcher:
         said_something = bool(text and text.strip())
         last_text = text if another_program else output_semantics.metadata.get(closing_slip.SAID)
         asked_again = another_program or output_semantics.metadata.get(closing_slip.CAME_BACK) is True
-        if ours := {closing_slip.SAID, closing_slip.CAME_BACK} & set(output_semantics.metadata):  # For here alone: they are no facts about the Turn.
+        drawn = output_semantics.metadata.get(closing_slip.DRAWN)
+        if ours := {closing_slip.SAID, closing_slip.CAME_BACK, closing_slip.DRAWN} & set(output_semantics.metadata):  # For here alone: they are no facts about the Turn.
             output_semantics = replace(output_semantics, metadata={k: v for k, v in output_semantics.metadata.items() if k not in ours})
         if speech_end and not is_error and not a_script_reads_it and last_text is not None and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
+            if drawn:  # Whether anybody sees them is decided by itself (``closing_slip.undrawn``).
+                last_text = drawn.said
             ended = await self._end_with_slip(context, last_text, goes_on=not another_program)
             if another_program:
                 text, in_vain = ended.words, ended.in_vain
                 last_words = len(text) or last_words or (0 if slips else False)  # An end on a bare slip may have told nobody anything.
         if speech_end and not is_error and not a_script_reads_it and asked_again and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
-            await self._bring_out(context, text or '')
+            await self._bring_out(context, materialize_citations(text or '', citations), drawn)
         elif speech_end and slips and another_program and not a_script_reads_it:
             text = closing_slip.read(text or '').prose  # He pressed Stop: nothing of it counts, and nobody is shown half of it.
         elif slips and another_program and not speech_end and '{' in (text or ''):
@@ -4084,6 +4088,13 @@ class ConsolidatedMessageDispatcher:
                 # ``enhanced`` (extracted file links + quick-reply buttons) was
                 # computed above for persistence; reuse it for delivery.
                 display_text = enhanced.text if enhanced.text.strip() else text
+                if one_try and enhanced.files:  # As in ``say_in_room``. Of words that are nothing but files the names stay.
+                    kept = process_reply(  # The buttons first: they go out by themselves, wherever the files stand.
+                        raw_text, include_quick_replies=quick_replies_on, keep_file_links=True,
+                        allow_unseparated_quick_replies=self._supports_quick_replies(quick_reply_target),
+                    )
+                    display_text = process_reply(
+                        without_file_lines(kept.text, im_client.shows_title), include_quick_replies=False).text.strip() or display_text
                 # Everything downstream of here is a text-only copy - the IM
                 # sends, the split parts, the summary, the .md attachment, the
                 # status footer and the live stream - so the citations are
@@ -5111,12 +5122,14 @@ class ConsolidatedMessageDispatcher:
                         file_name=upload_title,
                     )
 
-    async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None) -> tuple[int, int]:
+    async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None, heard: bool = True) -> tuple[int, int]:
         """Words of a partner into a room of a chat app: the text, in as many parts as the app needs, then its files. How many
-        parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them."""
+        parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them. ``heard``:
+        somebody waits to hear what became of it. Of a file that did not go nobody else would know, so its name stays."""
         word = ONE_TRY.get()
-        said = process_reply(without_citation_markers(words), include_quick_replies=False)
-        text = said.text.strip()
+        words = without_citation_markers(words)
+        said = process_reply(words, include_quick_replies=False)
+        text = process_reply(without_file_lines(words, im_client.shows_title) if heard and said.files else words, include_quick_replies=False).text.strip()
         if target.platform == "wechat":
             text = await asyncio.to_thread(im_client.format_markdown, text)
         parts = await asyncio.to_thread(self.split_room_reply, target, text) if text else []  # A file without a name of its own.

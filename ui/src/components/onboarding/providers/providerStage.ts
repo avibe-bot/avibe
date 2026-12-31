@@ -102,6 +102,9 @@ export type SourceCheck =
   | { kind: 'connected'; models: number }
   /** The provider refused the key itself. `status` is its 401/403 when it said one. */
   | { kind: 'rejected'; status: number | null }
+  /** A newly saved API key could not be checked yet (for example offline). Calm,
+   *  not an error, and retried automatically once online. */
+  | { kind: 'unchecked' }
   /** The check could not reach an answer: network, engine, or an unnamed failure. */
   | { kind: 'failed' }
   /**
@@ -127,10 +130,19 @@ export const suppliedModelCount = (source: Source): number =>
  * key and the provider's status travel together.
  */
 export function sourceCheckFailure(
-  failure: { detail?: string; upstreamStatus?: number } | null,
+  failure: { code?: string; detail?: string; upstreamStatus?: number } | null,
+  options?: { unverifiedApiKey?: boolean; offlineSuspected?: boolean },
 ): SourceCheck {
   if (failure?.detail === 'modelHub.errors.authentication_failed') {
     return { kind: 'rejected', status: failure.upstreamStatus ?? null };
+  }
+  if (
+    options?.unverifiedApiKey
+    && options?.offlineSuspected
+    && failure?.code === 'discovery_failed'
+    && failure.upstreamStatus === undefined
+  ) {
+    return { kind: 'unchecked' };
   }
   return { kind: 'failed' };
 }
@@ -148,6 +160,8 @@ export const checkLine = (t: TFunction, check: SourceCheck | undefined): string 
       return check.status === null
         ? t('onboarding.providers.cardRejected')
         : t('onboarding.providers.cardRejectedStatus', { status: check.status });
+    case 'unchecked':
+      return t('onboarding.providers.cardUnchecked');
     case 'failed':
       return t('onboarding.providers.cardCheckFailed');
     case 'changed':
@@ -171,7 +185,11 @@ export function byCheckAttention(
 ): Source[] {
   const rank = (source: Source): number => {
     const kind = checks.get(sourceCheckKey(source))?.kind;
-    return kind === 'rejected' || kind === 'failed' || kind === 'changed' ? 0 : kind === 'checking' ? 1 : 2;
+    return kind === 'rejected' || kind === 'failed' || kind === 'changed'
+      ? 0
+      : kind === 'checking' || kind === 'unchecked'
+        ? 1
+        : 2;
   };
   return [...sources].sort((left, right) => rank(left) - rank(right));
 }
@@ -198,6 +216,7 @@ export function nothingPassed(
     // source behind, and that source still supplies nothing.
     const check = checks.get(sourceCheckKey(source));
     if (check && check.kind !== 'checking') {
+      if (check.kind === 'unchecked') return false;
       if (check.kind === 'connected' && check.models > 0) return false;
       // The key works and the list it already supplies stands until the person
       // updates it: the card leads to that question, and saying here that nothing
@@ -809,6 +828,7 @@ export type ProviderActionKind =
   | 'continue'
   | 'add'
   | 'retrySupply'
+  | 'downloading'
   | 'connecting'
   | 'checking';
 
@@ -828,7 +848,16 @@ export type SupplyState =
   /** A read failed. Nothing is coming unless someone asks again. */
   | { kind: 'unreadable' }
   /** An authoritative answer, whichever way it went. */
-  | { kind: 'read'; hasSource: boolean };
+  | {
+    kind: 'read';
+    hasSource: boolean;
+    /** True when at least one staged source is checked/proven and usable to continue
+     *  even while an installable engine is still on its way. */
+    hasCheckedSource?: boolean;
+    /** True when every staged source is still unchecked (saved without a net), so
+     *  Continue waits until a check goes through instead of advancing unseeded. */
+    hasUncheckedOnly?: boolean;
+  };
 
 export type ProviderActionState = {
   kind: ProviderActionKind;
@@ -871,6 +900,12 @@ export function providerAction(input: {
   supply: SupplyState;
   /** The engine is installing or starting. */
   gatewayBusy: boolean;
+  /** Specifically, the engine archive is being fetched (as opposed to starting). */
+  gatewayDownloading?: boolean;
+  /** The engine is still on its way on an enabled, supported, non-withdrawn host,
+   *  so a checked key is enough to continue to assistants while the first message
+   *  waits for the engine. */
+  enginePendingInstall?: boolean;
   /** The flow is admitted to the Hub and the Hub is serving it: the configuration
    *  prerequisite the next screen is gated on, plus the authoritative runtime read —
    *  never this screen's own attempt, and never one without the other. Writing and
@@ -882,8 +917,20 @@ export function providerAction(input: {
    *  answers would leave the person to find the answer on the next screen. */
   checking?: boolean;
 }): ProviderActionState {
-  if (input.gatewayBusy) return { kind: 'connecting', count: 0 };
   if (input.verifying || input.checking) return { kind: 'checking', count: 0 };
+  if (input.gatewayBusy) {
+    // A checked key (whose models are known) lets the person continue to assistants
+    // even while the engine is still downloading on an installable host.
+    if (
+      input.enginePendingInstall
+      && input.supply.kind === 'read'
+      && input.supply.hasSource
+      && input.supply.hasCheckedSource === true
+    ) {
+      return { kind: 'continue', count: 0, blocked: false };
+    }
+    return { kind: input.gatewayDownloading ? 'downloading' : 'connecting', count: 0 };
+  }
   if (input.pendingCount > 0) {
     // Ahead of the inventory on purpose: a scan that arrived is an answer of its
     // own, and taking over a key it found does not depend on knowing what else is
@@ -896,8 +943,16 @@ export function providerAction(input: {
   }
   if (input.supply.kind === 'reading') return { kind: 'checking', count: 0 };
   if (input.supply.kind === 'unreadable') return { kind: 'retrySupply', count: 0 };
-  if (input.supply.hasSource) return { kind: 'continue', count: 0, blocked: !input.hubAdmitted };
-  return { kind: 'add', count: 0, blocked: !input.hubAdmitted };
+  if (input.supply.hasSource) {
+    const canContinueWithHub = input.hubAdmitted && input.supply.hasUncheckedOnly !== true;
+    const canContinueWhileDownloading = Boolean(input.enginePendingInstall) && input.supply.hasCheckedSource === true;
+    return {
+      kind: 'continue',
+      count: 0,
+      blocked: !(canContinueWithHub || canContinueWhileDownloading),
+    };
+  }
+  return { kind: 'add', count: 0, blocked: !(input.hubAdmitted || input.enginePendingInstall) };
 }
 
 /** Kinds `providerAction` only ever produces from a positive pending count. */
@@ -929,11 +984,12 @@ export const PLAIN_LABEL = {
   // The shared label, not a new one: the contract lets the active owner publish
   // Retry as the CTA while Continue is held, and this is that.
   retrySupply: 'common.retry',
+  downloading: 'onboarding.providers.actionDownloading',
   connecting: 'onboarding.providers.actionConnecting',
   checking: 'onboarding.providers.actionChecking',
 } as const satisfies Record<Exclude<ProviderActionKind, CountedActionKind>, TranslationKey>;
 
-const BUSY_ACTIONS = new Set<ProviderActionKind>(['connecting', 'checking']);
+const BUSY_ACTIONS = new Set<ProviderActionKind>(['downloading', 'connecting', 'checking']);
 
 /** The arrow means the press leaves this screen. Adding a provider and asking for a
  *  read again both stay here, so neither wears it. */

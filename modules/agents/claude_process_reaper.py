@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import signal
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -15,12 +16,16 @@ from pathlib import Path
 
 import psutil
 
+from core.caller_context import AVIBE_SESSION_ID_ENV
+
 KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
 NODE_EXECUTABLES = {"node", "nodejs", "node.exe"}
 AVIBE_CLAUDE_PROCESS_OWNER_ENV = "AVIBE_CLAUDE_PROCESS_OWNER"
 AVIBE_CLAUDE_SESSION_OWNER = "session"
 AVIBE_CLAUDE_AUTH_OWNER = "auth"
 CLAUDE_PROCESS_REGISTRY_NAME = "claude_processes.json"
+# How long the close of a CLI waits to learn what runs under it.
+CLAUDE_COMMANDS_READ_SECONDS = 2.0
 # This process's registry writer. Registering is called on the service's
 # event loop, so reading the process's start token and rewriting the file run
 # here instead, one write at a time; the registry's file lock orders them
@@ -327,7 +332,9 @@ def _process_table() -> str:
     lines: list[str] = []
     for process in psutil.process_iter(["pid", "ppid", "cmdline", "name"]):
         info = process.info
-        command = " ".join(info.get("cmdline") or []) or (info.get("name") or "")
+        # One line each, whatever an argument holds: a script passed with -c can
+        # contain lines that would read as processes of their own.
+        command = " ".join((" ".join(info.get("cmdline") or []) or info.get("name") or "").split())
         if command:
             lines.append(f"{info['pid']} {info.get('ppid') or 0} {command}")
     return "\n".join(lines)
@@ -582,6 +589,135 @@ async def stop_claude_process(
         except Exception:
             logger.debug("Claude CLI pid=%s did not report its exit", pid, exc_info=True)
     return _process_returncode(process) is not None
+
+
+def _is_avibes_own_job(process: psutil.Process) -> bool:
+    """Whether Avibe started this process for itself, not for the chat.
+
+    A command inherits the chat's id. ``runtime.independent_process_env`` takes
+    it from the service and from the helper that restarts or updates it, which
+    can still stand under the shell that called for them. macOS shows an empty
+    environment for its own shells: those are commands. One that cannot be read
+    may be Avibe's, so it counts as such.
+    """
+    try:
+        env = process.environ()
+    except (psutil.Error, OSError):
+        return True
+    return bool(env) and AVIBE_SESSION_ID_ENV not in env
+
+
+def _commands_under(roots: list[psutil.Process]) -> list[psutil.Process]:
+    """The commands under ``roots``, without Avibe's own jobs and what those run.
+
+    A child is never older than its parent. Windows keeps the number of a parent
+    that has gone, and the process that has the number now did not start it.
+    """
+    if not roots:
+        return []
+    children: dict[int, list[psutil.Process]] = {}
+    for process in psutil.process_iter(["ppid"]):
+        children.setdefault(process.info["ppid"], []).append(process)
+    seen = {root.pid for root in roots}
+    commands: list[psutil.Process] = []
+    parents = list(roots)
+    while parents:
+        parent = parents.pop()
+        if not _still_running(parent):  # Gone since: the children listed under its number may be another's.
+            continue
+        for child in children.get(parent.pid, []):
+            try:
+                if child.pid in seen or child.create_time() < parent.create_time() or _is_avibes_own_job(child):
+                    continue
+            except (psutil.Error, OSError):
+                continue  # Gone meanwhile; the others still count.
+            seen.add(child.pid)
+            commands.append(child)
+            parents.append(child)
+    return commands
+
+
+def _still_running(process: psutil.Process) -> bool:
+    try:
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except (psutil.Error, OSError):
+        return False
+
+
+async def claude_commands(process: object | None) -> list[psutil.Process]:
+    """The commands a live Claude CLI has under it.
+
+    Read before the CLI is closed: its exit hands them to init, and nothing
+    names them any more. Each keeps its start time, so a reused pid is no match.
+    Empty when they cannot be read in time: the CLI is closed all the same.
+    """
+    pid = _process_pid(process)
+    if pid is None or _process_returncode(process) is not None:
+        return []
+
+    def under_cli() -> list[psutil.Process]:
+        cli = psutil.Process(pid)
+        # Once our child has gone, its number is somebody else's.
+        return _commands_under([cli]) if cli.ppid() == os.getpid() else []
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(under_cli), CLAUDE_COMMANDS_READ_SECONDS)
+    except Exception:
+        logging.getLogger(__name__).warning("Could not list the commands of Claude CLI pid=%s", pid, exc_info=True)
+        return []
+
+
+async def end_commands_of_killed_claude(
+    process: object | None,
+    commands: list[psutil.Process],
+    *,
+    logger: logging.Logger,
+    terminate_timeout: float = 2.0,
+) -> None:
+    """Do for a killed CLI what one that leaves by itself does: end its commands.
+
+    Claude Code gives each a process group of its own, so the kill of a CLI that
+    hangs reaches none of them. An exit not known yet counts as a kill: the CLI
+    has been told to go, and nobody looks after it any more.
+    """
+    if not commands or _process_returncode(process) in (0, 128 + signal.SIGTERM):
+        return
+    give_up = time.monotonic() + terminate_timeout + CLAUDE_COMMANDS_READ_SECONDS
+
+    def signal_running(kill: bool) -> int:
+        nonlocal commands
+        # Read again: a shell may have gone on to its next command, and a process that was only being
+        # started has its own environment by now. What stands under Avibe's own job goes with it.
+        running = [command for command in commands if _still_running(command)]
+        own = [command for command in running if _is_avibes_own_job(command)]
+        kept = {*own, *_commands_under(own)}
+        commands = [command for command in running if command not in kept]
+        commands += _commands_under(commands)
+        count = 0
+        for command in commands:
+            if time.monotonic() > give_up:  # Nobody waits for this any more.
+                break
+            try:
+                command.kill() if kill else command.terminate()  # psutil refuses a reused pid.
+                count += 1
+            except (psutil.Error, OSError):
+                logger.debug("Failed to signal Claude command pid=%s", command.pid, exc_info=True)
+        return count
+
+    def end_running() -> int:
+        count = signal_running(kill=False)
+        deadline = time.monotonic() + terminate_timeout
+        while any(_still_running(command) for command in commands) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        signal_running(kill=True)
+        return count
+
+    try:
+        waited = max(0.0, give_up - time.monotonic())
+        if count := await asyncio.wait_for(asyncio.to_thread(end_running), waited):
+            logger.warning("Ended %d command(s) that a killed Claude CLI had left running", count)
+    except Exception:
+        logger.warning("Could not end the commands of a killed Claude CLI", exc_info=True)
 
 
 async def _reap_pid_set(

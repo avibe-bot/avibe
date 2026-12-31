@@ -119,8 +119,10 @@ test('a refused realtime socket costs its token: the next take opens with a fres
   await holdFor(page, at, 2_000);
   await expect.poll(() => sent(page)).toEqual([FINAL_TEXT, REALTIME_TEXT]);
   const sockets = await page.evaluate(() => window.voiceNetLog.sockets);
-  expect(sockets).toHaveLength(2);
-  expect(sockets[1]).not.toBe(sockets[0]);
+  // Take 1 tries once with token-1 (refused -> invalidated immediately), retries once with a fresh
+  // token-2 (also refused -> invalidated), then falls back to HTTP; take 2 opens with token-3.
+  expect(sockets).toHaveLength(3);
+  expect(new Set(sockets).size).toBe(3);
 });
 
 test('a take that cannot be transcribed survives a reload, and lands from its pending item once the network is back', async ({ page }) => {

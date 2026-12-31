@@ -12,7 +12,7 @@
 // connected card that changes under a selection, a footer that offers a batch the
 // dialog would refuse, an engine that installs twice, a dismissed capsule that
 // moves the button.
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as React from 'react';
 import { I18nextProvider } from 'react-i18next';
@@ -279,6 +279,8 @@ type ScreenOptions = {
   capability?: SetupCapability;
   gatewayEnabled?: boolean | null;
   runtimeRead?: RegionRead<RuntimeDependency>;
+  onRuntimeObserved?: (runtime: RuntimeDependency) => void;
+  onLater?: () => void;
   flow?: Partial<SetupFlowState>;
 };
 
@@ -288,6 +290,8 @@ const Harness: React.FC<ScreenOptions & { handle: React.RefObject<SetupScreenHan
   capability = 'enabled',
   gatewayEnabled = true,
   runtimeRead = readyRegion(runtimeOf('ok')),
+  onRuntimeObserved,
+  onLater,
   flow,
 }) => {
   // The shell owns the flow state, so the test does too: a screen that kept its
@@ -306,6 +310,8 @@ const Harness: React.FC<ScreenOptions & { handle: React.RefObject<SetupScreenHan
         gatewayEnabled={gatewayEnabled}
         runtimeRead={runtimeRead}
         onRetrySetup={retrySetup}
+        onRuntimeObserved={onRuntimeObserved}
+        onLater={onLater}
         flowState={flowState}
         setFlowState={setFlowState}
         onActionChange={(action) => { actions.push(action); }}
@@ -1530,7 +1536,7 @@ describe('ProvidersScreen — the engine', () => {
     // Nothing else is possible while the engine is coming up, and the shell is
     // told so rather than left to infer it.
     expect(lastAction()).toMatchObject({
-      labelKey: 'onboarding.providers.actionConnecting',
+      labelKey: 'onboarding.providers.actionDownloading',
       disabled: true,
       busy: true,
       icon: 'spinner',
@@ -2134,5 +2140,751 @@ describe('ProvidersScreen — the engine', () => {
     expect(modelsApi.installRuntime).not.toHaveBeenCalled();
     expect(modelsApi.scanMigration).not.toHaveBeenCalled();
     expect(gatewayCard().dataset.state).toBe('idle');
+  });
+
+  it('shows live MB progress while fetching, even when startup fetch leaves health at not_installed', async () => {
+    const fetching = runtimeOf('not_installed', {
+      status: {
+        verified: false,
+        health: 'not_installed',
+        download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+      },
+    });
+    serve({ runtime: fetching });
+    renderScreen({ runtimeRead: readyRegion(fetching) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
+    expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionDownloading', disabled: true, busy: true });
+    // The polite live region announces only the stable phase sentence without re-reading MB on every poll.
+    expect(within(gatewayCard()).getByRole('status').textContent).toBe('Downloading what the models need…');
+    // Startup is already fetching: do not start a second install beside it.
+    expect(modelsApi.installRuntime).not.toHaveBeenCalled();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(gatewayCard()).getByText('正在下载模型要用的组件… 23 / 54 MB')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+  });
+
+  it('shows downloading copy without numbers when total size is unknown', async () => {
+    const installing = runtimeOf('installing', {
+      status: {
+        verified: false,
+        health: 'installing',
+        download_progress: { downloaded_bytes: 12_000_000 },
+      },
+    });
+    serve({ runtime: installing });
+    renderScreen({ runtimeRead: readyRegion(installing) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
+    expect(within(gatewayCard()).getByText('Downloading what the models need…')).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(gatewayCard()).getByText('正在下载模型要用的组件…')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+  });
+
+  it('shows the stopped-download copy with Retry when archive download fails, while keeping other failures distinct', async () => {
+    const stopped = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_progress: null,
+      },
+    });
+    const err = new ApiCallError('engine_down', 'down');
+    err.reason = 'model_hub_engine_archive_download_failed';
+    serve({ runtime: stopped });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValue(err);
+    renderScreen({ runtimeRead: readyRegion(stopped) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(gatewayCard().dataset.failureKind).toBe('download-stopped');
+    expect(within(gatewayCard()).getByText('The download did not finish. It continues by itself once you are online.')).toBeTruthy();
+    expect(within(gatewayCard()).getByRole('button', { name: 'Retry' })).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(gatewayCard()).getByText('下载没有成功，连上网以后会自动继续。')).toBeTruthy();
+      expect(within(gatewayCard()).getByRole('button', { name: '重试' })).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+  });
+
+  it('keeps existing copy for starting and non-download failures', async () => {
+    const starting = deferred<RuntimeDependency>();
+    serve({ runtime: runtimeOf('not_started') });
+    vi.mocked(modelsApi.startRuntime).mockReturnValueOnce(starting.promise);
+    renderScreen({ runtimeRead: readyRegion(runtimeOf('not_started')) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('starting'));
+    expect(within(gatewayCard()).getByText('Starting Model Hub…')).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionConnecting', disabled: true, busy: true });
+
+    await act(async () => { starting.reject(new ApiCallError('engine_down', 'start failed')); });
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(gatewayCard().dataset.failureKind).toBeUndefined();
+    expect(within(gatewayCard()).getByText('Model Hub is not ready. Try again.')).toBeTruthy();
+  });
+
+  it('recovers a red stopped-download card by itself when background retries fetch and start the engine', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const fetching = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+        },
+      });
+      const unpacking = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: { downloaded_bytes: 54_000_000, total_bytes: 54_000_000 },
+        },
+      });
+      const verifiedBeforeStart = runtimeOf('down', {
+        status: {
+          verified: true,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const ready = runtimeOf('ok', {
+        status: {
+          verified: true,
+          health: 'ok',
+          error_reason: null,
+          download_progress: null,
+        },
+      });
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      const starting = deferred<RuntimeDependency>();
+      serve({ runtime: stopped });
+      vi.mocked(modelsApi.startRuntime)
+        .mockRejectedValueOnce(err)
+        .mockReturnValueOnce(starting.promise);
+      vi.mocked(modelsApi.getRuntimeStatus)
+        .mockResolvedValueOnce(stopped)
+        .mockResolvedValueOnce(fetching)
+        .mockResolvedValueOnce(unpacking)
+        .mockResolvedValueOnce(verifiedBeforeStart)
+        .mockResolvedValue(ready);
+
+      const onRuntimeObserved = vi.fn();
+      const { show } = renderScreen({
+        runtimeRead: readyRegion(stopped),
+        onRuntimeObserved,
+      });
+
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      expect(gatewayCard().dataset.state).toBe('failed');
+      expect(gatewayCard().dataset.failureKind).toBe('download-stopped');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
+
+      // Background retry starts downloading (5s passive poll).
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(gatewayCard().dataset.state).toBe('installing');
+      expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
+
+      // Archive finishes downloading and is being unpacked under the installer lock (full size reported): never flashes red.
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(gatewayCard().dataset.state).toBe('installing');
+      expect(within(gatewayCard()).getByText('Downloading what the models need… 54 of 54 MB')).toBeTruthy();
+
+      // Binary is now verified while activation/start is still in flight (down + verified + stale reason + null progress):
+      // transitions to Starting Model Hub… without flashing red.
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(gatewayCard().dataset.state).toBe('starting');
+      expect(within(gatewayCard()).getByText('Starting Model Hub…')).toBeTruthy();
+      expect(within(gatewayCard()).queryByRole('button', { name: 'Retry' })).toBeNull();
+
+      // Start finishes and shell observes ready: card turns ready and primary button unlocks.
+      await act(async () => {
+        starting.resolve(ready);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await show({ runtimeRead: readyRegion(ready) });
+      expect(gatewayCard().dataset.state).toBe('running');
+      expect(within(gatewayCard()).queryByRole('button', { name: 'Retry' })).toBeNull();
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps showing the fetch when Retry hits install_already_running', async () => {
+    const fetching = runtimeOf('not_installed', {
+      status: {
+        verified: false,
+        health: 'not_installed',
+        download_progress: { downloaded_bytes: 18_000_000, total_bytes: 54_000_000 },
+      },
+    });
+    const alreadyRunning = new ApiCallError('engine_down', 'already running');
+    alreadyRunning.reason = 'model_hub_engine_install_already_running';
+    serve({ runtime: runtimeOf('not_installed', { status: { verified: false, health: 'not_installed' } }) });
+    vi.mocked(modelsApi.installRuntime).mockRejectedValueOnce(alreadyRunning);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(fetching);
+
+    renderScreen({
+      runtimeRead: readyRegion(runtimeOf('not_installed', { status: { verified: false, health: 'not_installed' } })),
+    });
+
+    await waitFor(() => expect(within(gatewayCard()).getByText('Downloading what the models need… 18 of 54 MB')).toBeTruthy());
+    expect(gatewayCard().dataset.state).toBe('installing');
+  });
+
+  it('pauses passive recovery polling while the page is in the background', async () => {
+    vi.useFakeTimers();
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let visibility: DocumentVisibilityState = 'hidden';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      serve({ runtime: stopped });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+
+      renderScreen({ runtimeRead: readyRegion(stopped) });
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      const callsAfterFailure = vi.mocked(modelsApi.getRuntimeStatus).mock.calls.length;
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+      expect(vi.mocked(modelsApi.getRuntimeStatus).mock.calls.length).toBe(callsAfterFailure);
+
+      visibility = 'visible';
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.getRuntimeStatus).mock.calls.length).toBe(callsAfterFailure + 1);
+    } finally {
+      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
+      else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows downloading copy (not Starting Model Hub) while retrying an unverified stopped download', async () => {
+    const stopped = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_progress: null,
+      },
+    });
+    const retrying = deferred<RuntimeDependency>();
+    serve({ runtime: stopped });
+    vi.mocked(modelsApi.startRuntime).mockReturnValueOnce(retrying.promise);
+
+    renderScreen({ runtimeRead: readyRegion(stopped) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
+    expect(within(gatewayCard()).getByText('Downloading what the models need…')).toBeTruthy();
+    expect(within(gatewayCard()).queryByText('Starting Model Hub…')).toBeNull();
+    expect(modelsApi.startRuntime).toHaveBeenCalledTimes(1);
+
+    const err = new ApiCallError('engine_down', 'down');
+    err.reason = 'model_hub_engine_archive_download_failed';
+    await act(async () => { retrying.reject(err); });
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(within(gatewayCard()).getByText('The download did not finish. It continues by itself once you are online.')).toBeTruthy();
+  });
+
+  it('opens AddSourceDialog from + and Add more while fetching and when download stopped, and unlocks Continue once a checked API key lands', async () => {
+    const fetching = runtimeOf('not_installed', {
+      status: {
+        verified: false,
+        health: 'not_installed',
+        download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+      },
+    });
+    const checkedOpenai = source({
+      id: 'src_openai_key',
+      vendor: 'openai',
+      display_name: 'OpenAI',
+      masked_credential: 'sk-proj-…1234',
+      models: [modelOf('gpt-5')],
+    });
+    serve({ runtime: fetching, sources: [] });
+    vi.spyOn(modelsApi, 'createApiKeySource').mockImplementation(async () => {
+      vi.mocked(modelsApi.listSources).mockResolvedValue([checkedOpenai]);
+      return { source: checkedOpenai, added_to: [], adopted_by: [] };
+    });
+
+    const user = userEvent.setup();
+    renderScreen({ runtimeRead: readyRegion(fetching) });
+    await settled();
+
+    // "+" opens the window while downloading; Subscription shows the waiting notice.
+    await user.click(cardFor('openai'));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('What the models need is still downloading (23 of 54 MB). You can sign in here afterwards.')).toBeTruthy();
+
+    // Switching to API Key and adding a checked key succeeds immediately and unlocks Continue while still downloading.
+    await user.click(within(dialog).getByRole('button', { name: 'API Key' }));
+    await user.type(within(dialog).getByLabelText('OpenAI API Key'), 'sk-valid-123');
+    await user.click(within(dialog).getByRole('button', { name: 'Add' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(lastAction()).toMatchObject({
+      labelKey: 'onboarding.providers.actionContinue',
+      disabled: false,
+    }));
+    expect(gatewayCard().dataset.state).toBe('installing');
+  });
+
+  it('shows calm unchecked copy offline, keeps Set up later open, and unlocks Continue by itself once online re-check passes', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const unchecked = savedKey('src_offline_key', 'openai');
+      const checked: Source = { ...unchecked, verification_pending: null, models: [modelOf('gpt-5')] };
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      serve({ runtime: stopped, sources: [unchecked] });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockImplementationOnce(async () => {
+          vi.mocked(modelsApi.listSources).mockResolvedValue([checked]);
+          return { source: checked, removed_hops: [], interrupted: [] };
+        });
+
+      renderScreen({ runtimeRead: readyRegion(stopped), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(cardFor('openai').dataset.check).toBe('unchecked');
+      expect(within(cardFor('openai')).getByText('Saved. It is checked once you are online.')).toBeTruthy();
+      expect(summary()?.dataset.tone).toBeUndefined();
+      expect(screen.getByRole('button', { name: 'Set up later' })).toBeTruthy();
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+
+      // Browser comes online -> automatic late re-check runs immediately and unlocks Continue by itself.
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('openai').dataset.check).toBe('connected');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('opens the key dialog automatically with the key field ready when a late online check rejects the key', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const unchecked = savedKey('src_bad_offline', 'anthropic');
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      serve({ runtime: stopped, sources: [unchecked] });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockRejectedValueOnce(rejectedListing(401));
+
+      renderScreen({ runtimeRead: readyRegion(stopped), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('anthropic').dataset.check).toBe('unchecked');
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      // 30s automatic late check runs -> 401 rejection -> card turns rejected AND SourceKeyDialog opens to re-enter.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('anthropic').dataset.check).toBe('rejected');
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByLabelText('New API Key')).toBeTruthy();
+      expect(within(dialog).getByText(/Key rejected \(401\)/)).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps discovery_failed without upstreamStatus as failed (not unchecked) when online with engine ok', async () => {
+    const mistyped = savedKey('src_mistyped', 'openai');
+    serve({
+      runtime: runtimeOf('ok'),
+      sources: [mistyped],
+      listing: {
+        src_mistyped: new ApiCallError('discovery_failed', undefined, true, [], [], [], 502),
+      },
+    });
+    renderScreen({ runtimeRead: readyRegion(runtimeOf('ok')) });
+    await settled();
+
+    await waitFor(() => expect(cardFor('openai').dataset.check).toBe('failed'));
+    expect(within(cardFor('openai')).getByText('Could not check the key · try again')).toBeTruthy();
+    expect(summary()?.dataset.tone).toBe('error');
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+  });
+
+  it('keeps the 30s late check calm without taking Continue away from a good key beside an unchecked key', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const good = source({
+        id: 'src_good_key',
+        vendor: 'openai',
+        display_name: 'OpenAI',
+        masked_credential: 'sk-good-…1234',
+        models: [modelOf('gpt-5')],
+      });
+      const unchecked = savedKey('src_pending_key', 'anthropic');
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      const pendingLateCheck = deferred<{ source: Source; removed_hops: never[]; interrupted: never[] }>();
+      serve({ runtime: stopped, sources: [good, unchecked] });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockReturnValueOnce(pendingLateCheck.promise);
+
+      renderScreen({ runtimeRead: readyRegion(stopped), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(cardFor('anthropic').dataset.check).toBe('unchecked');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+
+      // 30s late check fires and stays in flight: neither the unchecked card nor Continue flickers.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+      });
+      expect(cardFor('anthropic').dataset.check).toBe('unchecked');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+      expect(screen.queryByRole('button', { name: 'Set up later' })).toBeNull();
+
+      pendingLateCheck.reject(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the main Add button enabled when download stopped with no key, and shows stopped copy with no spinner inside the dialog', async () => {
+    const stopped = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_progress: null,
+      },
+    });
+    const err = new ApiCallError('engine_down', 'down');
+    err.reason = 'model_hub_engine_archive_download_failed';
+    serve({ runtime: stopped, sources: [] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+
+    const { handle } = renderScreen({ runtimeRead: readyRegion(stopped) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    await waitFor(() => expect(lastAction()).toMatchObject({
+      labelKey: 'onboarding.providers.actionAdd',
+      disabled: false,
+    }));
+
+    await act(async () => { handle.current?.activate(); });
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('The download did not finish. It continues by itself once you are online.')).toBeTruthy();
+    expect(dialog.querySelector('.setup-add-wait-icon')).toBeNull();
+  });
+
+  it('keeps retrying an unchecked key every 30s across multiple failing intervals until a later check passes', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const unchecked = savedKey('src_repeat_check', 'openai');
+      const checked: Source = { ...unchecked, verification_pending: null, models: [modelOf('gpt-5')] };
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      serve({ runtime: stopped, sources: [unchecked] });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockImplementationOnce(async () => {
+          vi.mocked(modelsApi.listSources).mockResolvedValue([checked]);
+          return { source: checked, removed_hops: [], interrupted: [] };
+        });
+
+      renderScreen({ runtimeRead: readyRegion(stopped), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('openai').dataset.check).toBe('unchecked');
+      expect(vi.mocked(modelsApi.refreshSource)).toHaveBeenCalledTimes(1);
+
+      // Three consecutive 30s intervals each fire one more check while remaining calm unchecked.
+      for (const expectedCalls of [2, 3, 4]) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30_000);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(vi.mocked(modelsApi.refreshSource)).toHaveBeenCalledTimes(expectedCalls);
+        expect(cardFor('openai').dataset.check).toBe('unchecked');
+        expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+      }
+
+      // Fourth 30s interval passes -> unlocks Continue by itself.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.refreshSource)).toHaveBeenCalledTimes(5);
+      expect(cardFor('openai').dataset.check).toBe('connected');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('treats an early key before download bytes arrive as unchecked, then flips to failed once bytes prove the machine is online', async () => {
+    vi.useFakeTimers();
+    try {
+      const freshNotInstalled = runtimeOf('not_installed', {
+        status: {
+          verified: false,
+          health: 'not_installed',
+          download_progress: null,
+        },
+      });
+      const installingNoBytes = runtimeOf('installing', {
+        status: {
+          verified: false,
+          health: 'installing',
+          download_progress: null,
+        },
+      });
+      const downloading = runtimeOf('installing', {
+        status: {
+          verified: false,
+          health: 'installing',
+          download_progress: { downloaded_bytes: 5_000_000, total_bytes: 54_000_000 },
+        },
+      });
+      const key = savedKey('src_early_key', 'openai');
+      serve({ runtime: freshNotInstalled, sources: [key] });
+      vi.mocked(modelsApi.installRuntime).mockResolvedValueOnce(installingNoBytes);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(downloading);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502));
+
+      renderScreen({ runtimeRead: readyRegion(freshNotInstalled), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('openai').dataset.check).toBe('unchecked');
+
+      // Download progress arrives at 2s (proving internet is up), rendering live MB progress.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+        await Promise.resolve();
+      });
+      expect(gatewayCard().textContent).toContain('5 of 54 MB');
+
+      // Next 30s check fails while bytes are arriving -> transitions from unchecked to failed.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(28_000);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('openai').dataset.check).toBe('failed');
+      expect(within(cardFor('openai')).getByText('Could not check the key · try again')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('opens an unchecked card on press with an edit cue, and keeps an offline in-place key replacement calm until a late check passes', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const initial = savedKey('src_offline_edit', 'anthropic');
+      const replacedUnchecked: Source = {
+        ...initial,
+        masked_credential: 'sk-ant-…9999',
+        credential_generation: 'vp_gen_replaced',
+        verification_pending: 'vp_gen_replaced',
+        models: [],
+      };
+      const replacedChecked: Source = {
+        ...replacedUnchecked,
+        verification_pending: null,
+        models: [modelOf('claude-sonnet-4-6')],
+      };
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      serve({ runtime: stopped, sources: [initial] });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockImplementationOnce(async () => {
+          vi.mocked(modelsApi.listSources).mockResolvedValue([replacedChecked]);
+          return { source: replacedChecked, removed_hops: [], interrupted: [] };
+        });
+      vi.spyOn(modelsApi, 'replaceCredential').mockImplementationOnce(async () => {
+        vi.mocked(modelsApi.listSources).mockResolvedValue([replacedUnchecked]);
+        return { source: replacedUnchecked, removed_hops: [], interrupted: [] };
+      });
+
+      renderScreen({ runtimeRead: readyRegion(stopped), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const card = cardFor('anthropic');
+      expect(card.dataset.check).toBe('unchecked');
+      expect((card as HTMLButtonElement).disabled).toBe(false);
+      expect(card.querySelector('.setup-provider-add-mark')).toBeTruthy();
+
+      // Pressing the unchecked card opens SourceKeyDialog to change or remove the key.
+      fireEvent.click(card);
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByText(/Saved\. It is checked once you are online\./)).toBeTruthy();
+      expect(within(dialog).getByRole('button', { name: 'Remove' })).toBeTruthy();
+
+      // Replacing a mistyped key in place while still offline keeps it calm as unchecked.
+      fireEvent.change(within(dialog).getByLabelText('New API Key'), { target: { value: 'sk-ant-fixed-9999' } });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Save and check' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(cardFor('anthropic').dataset.check).toBe('unchecked');
+      expect(within(cardFor('anthropic')).getByText('Saved. It is checked once you are online.')).toBeTruthy();
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+
+      // When online later, automatic check validates the replaced key and unlocks Continue by itself.
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('anthropic').dataset.check).toBe('connected');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

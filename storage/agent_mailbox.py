@@ -172,10 +172,16 @@ def _query(sid, incoming, where, now, *, number=None, body=False, target=None, c
         SELECT m.*, m.{peer}_session_id AS peer, s.status AS peer_status,
             r.delivery_id, r.cancel_requested, r.session_id AS target, r.source_actor, r.source_kind, r.run_type,
             d.session_id AS session_id, d.dedupe_key, d.message_id,
-            CASE WHEN s.id='ses_main' THEN 'main' WHEN s.id='ses_'||json_extract(g.metadata_json,'$.bot.handle')
+            CASE WHEN s.id='ses_main' THEN 'main'
+              WHEN s.id=coalesce(nullif(json_extract(g.metadata_json,'$.bot.session_id'),''),
+                'ses_'||json_extract(g.metadata_json,'$.bot.handle'))
               AND json_extract(g.metadata_json,'$.bot.removed_at') IS NULL
               THEN json_extract(g.metadata_json,'$.bot.handle') END AS handle,
-            EXISTS(SELECT 1 FROM agent_sessions WHERE id=substr(m.{peer}_session_id,5)) AS shadowed,
+            EXISTS(SELECT 1 FROM agent_sessions WHERE id=coalesce(
+              CASE WHEN s.id=coalesce(nullif(json_extract(g.metadata_json,'$.bot.session_id'),''),
+                'ses_'||json_extract(g.metadata_json,'$.bot.handle'))
+              THEN json_extract(g.metadata_json,'$.bot.handle') END,
+              substr(m.{peer}_session_id,5))) AS shadowed,
             EXISTS(SELECT 1 FROM agent_messages a LEFT JOIN agent_runs ar ON ar.id=a.run_id
               LEFT JOIN message_deliveries ad ON ad.id=ar.delivery_id WHERE a.answers=m.number AND
               ({HAS_COME}
