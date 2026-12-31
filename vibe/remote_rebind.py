@@ -234,12 +234,18 @@ TEXT = {
     ),
     "bound": "Bound. This computer's Avibe is at https://{host}, owned by {email}.",
     "bound_sign_in": "Sign in at that address on your other devices.",
-    "tunnel_not_running": "The tunnel is not running yet. Start it with:\n  vibe remote start",
+    "tunnel_wait": "Checking the connection, up to 20 seconds.",
+    "tunnel_not_running": (
+        "This computer is bound, but its tunnel is not running, so the address does not open.\n"
+        "Start it with:\n"
+        "  vibe remote start"
+    ),
     "tunnel_not_connected": (
-        "The tunnel has no connection to Cloudflare yet, so the address does not open. It keeps\n"
-        "trying. To look again, run:\n"
+        "This computer is bound, but its address does not open yet: it has no connection to\n"
+        "Cloudflare, the service that leads visitors to it. It keeps trying. To look again, run:\n"
         "  vibe remote status\n"
-        "If it stays this way, this computer's network may be blocking outgoing port 7844."
+        "If this lasts more than a few minutes, a firewall may be blocking outgoing port 7844\n"
+        "(TCP and UDP)."
     ),
     "remote_disabled": "Remote access is disabled in this computer's settings and stays disabled.",
     "link_declined": "Not bound: the answer was not yes, so nothing was bound. To try again:\n" + LOGIN,
@@ -654,6 +660,24 @@ def read_state() -> tuple[str, bool, str | None]:
     if state not in STATE_LABELS:
         state = state if isinstance(state, str) and _CODE.fullmatch(state) else "unknown"
     return state, bool(view.get("connector_still_running")), reason if reason == "issuer_replay_refused" else None
+
+
+def what_keeps_it_closed() -> str | None:
+    """Why the address of this bound computer does not open, as a key of TEXT. None once Cloudflare has a connection."""
+    from vibe.remote_access import connector_connects
+
+    if not read_state()[1]:
+        return "tunnel_not_running"
+    if connector_connects(within=1.0):
+        return None
+    print(TEXT["tunnel_wait"], flush=True)
+    try:
+        if connector_connects():
+            return None
+    except KeyboardInterrupt:  # He need not wait: the binding stands.
+        print()
+    # One that has ended meanwhile does not go on trying.
+    return "tunnel_not_connected" if read_state()[1] else "tunnel_not_running"
 
 
 def _print_state(state: str, tunnel: bool, ctx: _Context, reason: str | None = None) -> None:
@@ -1199,9 +1223,7 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
                 print()
                 _say("again_health")  # Last: on the iPhone it needs the address to open.
             return ended
-        from vibe.remote_access import connector_connects
-
-        _say("tunnel_not_running" if not read_state()[1] else "bound_sign_in" if connector_connects() else "tunnel_not_connected")
+        _say(what_keeps_it_closed() or "bound_sign_in")
         if not after_reset:
             print()
             _say("name_back_pointer")

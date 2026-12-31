@@ -1490,16 +1490,18 @@ def status(
 
 
 def connector_connects(*, within: float = 20.0) -> bool:
-    """Whether Cloudflare has registered a connection of the running connector, waiting for one ``within`` seconds.
+    """Whether Cloudflare has registered a connection of a running connector, waiting for one ``within`` seconds.
 
     Only then does the address open. That the process runs says nothing of it: it goes on dialing for as long as it
     lives, also for a tunnel that Cloudflare does not know."""
     deadline = time.monotonic() + within
     while True:
-        active = _state_connector("active") or {}
-        metrics_url = active.get("metrics_url")
-        # No process is no answer yet: `start` puts a second connector in the place of one that did not connect.
-        if isinstance(metrics_url, str) and _is_cloudflared_pid(active.get("pid")):
+        # While one takes over from another, any of them carries the address. No process is no answer yet: `start`
+        # puts a second connector in the place of one that did not connect.
+        for connector in filter(None, map(_state_connector, ("active", "candidate", "draining"))):
+            metrics_url = connector.get("metrics_url")
+            if not isinstance(metrics_url, str) or not _is_cloudflared_pid(connector.get("pid")):
+                continue
             try:
                 if (tunnel_quality.scrape_metrics(metrics_url).registered_connections or 0) > 0:
                     return True

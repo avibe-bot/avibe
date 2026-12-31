@@ -14536,6 +14536,18 @@ def _remote_access_result_status(result: dict) -> str:
     return "not bound"
 
 
+def _tunnel_connected(result: dict) -> bool | None:
+    """Whether Cloudflare has a connection of the running tunnel. None where it does not run or cannot be asked."""
+    from vibe import remote_access
+
+    if result.get("running") and remote_access._running_connector_has_metrics(result.get("pid")):
+        return remote_access.connector_connects(within=1.0)
+    return None
+
+
+_RUNNING_TUNNEL = {True: "connected", False: "running, not connected to Cloudflare", None: "running"}
+
+
 def _print_remote_status(result: dict) -> None:
     print("Remote access:")
     print(f"  Status: {_remote_access_result_status(result)}")
@@ -14548,7 +14560,7 @@ def _print_remote_status(result: dict) -> None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
     if result.get("running") is not None:
         if result.get("running"):
-            print("  Tunnel: running" + ("" if result.get("tunnel_connected", True) else ", no connection to Cloudflare yet"))
+            print(f"  Tunnel: {_RUNNING_TUNNEL[result.get('tunnel_connected')]}")
         elif download := result.get("cloudflared_download"):
             total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
             print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
@@ -14770,15 +14782,16 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
             print("Step 3: Binding saved")
         _print_remote_start_failure(start_result)
         return
-    from vibe import remote_access, remote_rebind
+    from vibe import remote_rebind
 
-    connected = remote_access.connector_connects()
+    closed = remote_rebind.what_keeps_it_closed()
+    connected = closed is None
     if connected:
         print("Step 3: Remote access is ready")
     else:
         if not binding_reported:
             print("Step 3: Binding saved")
-        print(remote_rebind.TEXT["tunnel_not_connected"])
+        print(remote_rebind.TEXT[closed])
         print("")
     public_url = result.get("public_url")
     if public_url:
@@ -14798,15 +14811,16 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
 
 def _print_remote_already_configured(result: dict) -> None:
     print("Remote access is already configured.")
+    connected = _tunnel_connected(result)
     public_url = result.get("public_url")
     if public_url:
         print("")
-        print("Open:")
+        print("Once it is connected, open:" if connected is False else "Open:")
         print(f"  {public_url}")
         print("")
         print("When you open this URL, sign in with the same avibe.bot account to access this local Web UI.")
     print("")
-    print(f"Tunnel: {'running' if result.get('running') else 'stopped'}")
+    print(f"Tunnel: {_RUNNING_TUNNEL[connected] if result.get('running') else 'stopped'}")
     print("")
     print("Useful commands:")
     print("  vibe remote status   Show the remote URL and tunnel status")
@@ -14973,8 +14987,8 @@ def cmd_remote_status(args):
         config = None  # status() reports its defaults for a config that does not load.
     result = remote_access.status(config)
     result["connector_requested"] = remote_access.connector_requested()
-    if result.get("running") and remote_access._running_connector_has_metrics(result.get("pid")):
-        result["tunnel_connected"] = remote_access.connector_connects(within=1.0)
+    if (connected := _tunnel_connected(result)) is not None:
+        result["tunnel_connected"] = connected
     if result.get("paired") and result.get("enabled") and not result.get("running"):
         from core.cloudflared_runtime import CloudflaredRuntimeManager
 

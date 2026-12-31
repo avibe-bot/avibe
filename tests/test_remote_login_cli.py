@@ -177,22 +177,30 @@ def test_binding_stands_and_nothing_is_called_ready_when_avibe_does_not_run(term
     assert service.starts == (0 if code == "older" else 1)
 
 
-def test_the_address_is_not_called_ready_before_the_tunnel_is_connected(terminal, service, monkeypatch, capsys):
-    monkeypatch.setattr(remote_access, "connector_connects", lambda: False)
+@pytest.mark.parametrize("meanwhile", ["it goes on trying", "it ends", "Ctrl+C"])
+def test_the_address_is_not_called_ready_before_the_tunnel_is_connected(terminal, service, monkeypatch, capsys, meanwhile):
+    def connects(within=20.0):
+        if within > 1:
+            service.tunnel = meanwhile != "it ends"
+            if meanwhile == "Ctrl+C":
+                raise KeyboardInterrupt
+        return False
+
+    monkeypatch.setattr(remote_access, "connector_connects", connects)
     terminal.answers = ["y"]
 
     assert remote_login.run() == 1
 
     captured = capsys.readouterr()
-    assert _binding()[0] == "inst_A" and "Ready." not in captured.out
-    assert "no connection to Cloudflare yet, so the address does not open" in captured.err
+    assert _binding()[0] == "inst_A" and "Ready." not in captured.out and remote_rebind.TEXT["tunnel_wait"] in captured.out
+    assert captured.err.strip() == remote_rebind.TEXT["tunnel_not_running" if meanwhile == "it ends" else "tunnel_not_connected"]
 
 
 @pytest.mark.parametrize("connected", [True, False])
 def test_rebind_names_other_devices_only_once_the_tunnel_is_connected(terminal, monkeypatch, capsys, connected):
     read_state = remote_rebind.read_state
     monkeypatch.setattr(remote_rebind, "read_state", lambda: (read_state()[0], True, read_state()[2]))
-    monkeypatch.setattr(remote_access, "connector_connects", lambda: connected)
+    monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: connected)
     terminal.answers = ["y"]
 
     assert remote_rebind._link(remote_rebind._context(), after_reset=False) == 0

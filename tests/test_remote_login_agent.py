@@ -109,6 +109,17 @@ def test_the_link_comes_at_once_and_the_named_account_binds_without_a_question(h
     assert "open https://fixture.avibe.bot" in capsys.readouterr().out
 
 
+def test_what_waits_says_that_it_is_bound_although_the_tunnel_is_not_connected(halves, service, monkeypatch, capsys):
+    monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: False)
+    assert _command(monkeypatch, "login", "--account", OWNER) == 0 and halves.finish() == 0
+    capsys.readouterr()
+
+    assert _command(monkeypatch, "login", "--wait") == 1
+    said = capsys.readouterr()
+    assert _instance() == "inst_A" and "Ready." not in said.out
+    assert said.err.strip() == remote_rebind.TEXT["tunnel_not_connected"] and said.err.startswith("This computer is bound, but")
+
+
 @pytest.mark.parametrize("named", [
     "other@fixture.test", "actual@fixture.tes", "xactual@fixture.test", "actual@fixture.test.example", "someone-else",
     "act\u212aal@fixture.test", "owner-i", "OWNER-ID"])
