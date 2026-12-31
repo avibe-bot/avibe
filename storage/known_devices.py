@@ -137,6 +137,14 @@ def end_link(conn, row: Mapping[str, Any], now: int) -> None:
         channel.revoke(conn, and_(links.c.binding == row["binding"], links.c.subject == row["subject"], links.c.device_id == row["device_id"]), now)
 
 
+def tell_ended(conn, row: Mapping[str, Any], *, now: int, actor: str, actor_subject: str | None) -> None:
+    """The activity's line about an extension that was signed out, or refused while it waited."""
+    from storage import device_activity
+
+    device_activity.record(conn, kind="keptOut" if row["standing"] == "waiting" else "signedOut", binding=row["binding"], subject=row["subject"],
+                           device=row["device_id"], now=now, actor=actor, actor_subject=actor_subject, name=row["display_name"])
+
+
 def recorded(conn, session_id: str) -> bool:
     """Whether the browser of this session is known by its cookie."""
     return conn.scalar(select(known.c.key).where(known.c.session_id == session_id, known.c.browser.is_not(None)).limit(1)) is not None
@@ -245,11 +253,14 @@ def address_changed(conn, session_ids) -> None:
     conn.execute(known.update().where(known.c.session_id.in_(session_ids)).values(session_id=None))
 
 
-def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: str | None, keep: str | None) -> None:
+def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: str | None, keep: str | None) -> list[Mapping[str, Any]]:
     """Signed out by somebody else, or by the mail's link: it comes back as a new device. Its link can still say that it is gone.
 
     What was signed out is the entry in the list, not only a session: a device whose sign-in ran out and which still
     gets notifications is forgotten as well. ``subject`` and ``device_id``: None is every one; ``keep``: the caller's session.
+
+    An extension that waits goes along, for its link has ended with the others. Returns the extensions as they stood: they
+    have no session by which the sign-out could tell of them.
     """
     chosen = [known.c.binding == binding]
     if subject is not None:
@@ -258,9 +269,13 @@ def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: s
         chosen.append(known.c.device_id == device_id)
     if keep:
         chosen.append(known.c.session_id.is_distinct_from(keep))
-    ended = list(conn.scalars(select(known.c.key).where(known.c.standing.in_(_CAME_IN), or_(known.c.session_id.in_(session_ids), and_(*chosen)))))
+    rows = conn.execute(select(known).where(or_(
+        and_(known.c.standing.in_(_CAME_IN), or_(known.c.session_id.in_(session_ids), and_(*chosen))),
+        and_(known.c.standing == "waiting", known.c.kind == EXTENSION, *chosen)))).mappings().all()
+    ended = [row["key"] for row in rows]
     conn.execute(mails.delete().where(mails.c.device_key.in_(ended)))
     conn.execute(known.update().where(known.c.key.in_(ended)).values(standing=GONE, session_id=None))
+    return [row for row in rows if row["kind"] == EXTENSION]
 
 
 def retire(conn, binding: str) -> None:
@@ -328,4 +343,6 @@ def use_link(conn, binding: str, token: str, now: int):
             link_used_at=now, standing="refused" if row["standing"] == "waiting" else GONE))
         end_link(conn, row, now)
         _owed(conn, row["key"])
+        if row["kind"] == EXTENSION and row["standing"] in _CAME_IN:
+            tell_ended(conn, row, now=now, actor="link", actor_subject=None)
     return state, row

@@ -18,6 +18,8 @@ interface SavedAccount {
   pendingSignOut?: AccountSession;
   pendingRevokes?: Record<string, PendingRevoke>;
   expectsConsent?: boolean;
+  /** Instances that ended this link: signed out there, refused, or access is over. Kept, for the link that could say so is gone. */
+  ended?: string[];
 }
 interface ConsentScope { pin: InstancePin; accountId: string; credentialDigest: string }
 interface Consent { scope: ConsentScope; nonce: string; groupId: number; tab: Tab }
@@ -125,6 +127,11 @@ export class LinkController {
     const next = this.queue.then(operation);
     this.queue = next.catch(() => {});
     return next;
+  }
+
+  private setEnded(id: string, ended: boolean) {
+    const others = (this.saved.ended ?? []).filter((each) => each !== id);
+    this.saved.ended = ended ? [...others, id] : others;
   }
 
   private persist() { return chrome.storage.local.set({ avibeBrowserAccount: this.saved }); }
@@ -241,7 +248,7 @@ export class LinkController {
           confirmation: confirmation && this.canDial(row, confirmation.pin) ? confirmation.token : undefined,
           disconnectGeneration: secret ? await credentialGeneration(secret.credential) : undefined,
           status: confirmation ? 'key-changed' : this.live.has(row.id) ? 'connected' :
-            this.waits.has(row.id) ? 'waits' : this.failed.has(row.id) ? 'identity-failed' : !this.canDial(row, pin) ? 'unavailable' :
+            this.waits.has(row.id) ? 'waits' : this.saved.ended?.includes(row.id) ? 'link-ended' : this.failed.has(row.id) ? 'identity-failed' : !this.canDial(row, pin) ? 'unavailable' :
             this.unreachable.has(row.id) ? 'route-unavailable' : 'available' };
       })),
     };
@@ -440,6 +447,7 @@ export class LinkController {
     try {
       if (confirmed) this.resetRetry(pin.id);
       this.failed.delete(pin.id);
+      this.setEnded(pin.id, false);
       this.unreachable.delete(pin.id);
       let secret = Object.hasOwn(this.saved.links, pin.id) ? this.saved.links[pin.id] : undefined;
       if (secret?.bindingId !== pin.bindingId) secret = undefined;
@@ -467,6 +475,7 @@ export class LinkController {
         if ((this.handover ?? this.pending)?.scope.pin.id === pin.id) await this.takeBack('instance-ended', false);
         delete this.saved.links[pin.id];
         this.resetRetry(pin.id);
+        if (['invalid_link', 'credential_retired'].includes(error.code)) this.setEnded(pin.id, true);
         await this.persist();
       }
       if (error instanceof ChannelError && error.code === 'new_device_waits') {
@@ -476,7 +485,7 @@ export class LinkController {
         this.unreachable.add(pin.id);
       } else {
         this.waits.delete(pin.id);
-        this.failed.add(pin.id);
+        if (!this.saved.ended?.includes(pin.id)) this.failed.add(pin.id);
       }
       this.scheduleReconnect(pin.id);
     } finally { channel?.close(); this.changed(); }
@@ -685,6 +694,7 @@ export class LinkController {
         if (frame.code === 'invalid_link') {
           if ((this.handover ?? this.pending)?.scope.pin.id === pin.id) await this.takeBack('instance-ended', false);
           delete this.saved.links[pin.id];
+          this.setEnded(pin.id, true);
           await this.persist();
           channel.close('invalid_link');
         }

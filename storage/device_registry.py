@@ -882,8 +882,9 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             known_devices.address_changed(conn, ids)
         else:
             # The same choice as `stmt`, over every device remembered and not only those with a session.
-            known_devices.forget(conn, ids, binding=binding, device_id=device_id, keep=caller if device_id is None else None,
-                                 subject=subject if (caller if device_id is None else not owner) else None)
+            for row in known_devices.forget(conn, ids, binding=binding, device_id=device_id, keep=caller if device_id is None else None,
+                                            subject=subject if (caller if device_id is None else not owner) else None):
+                known_devices.tell_ended(conn, row, now=now, actor=actor or (keeper.device_id if keeper else 'host'), actor_subject=subject)
         prune(conn, now)
     from vibe.account_signout_worker import notify_committed
     notify_committed()

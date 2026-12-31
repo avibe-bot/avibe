@@ -95,9 +95,6 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
   the answer: a no, the mail's link, the switch going off or a full waiting room retire it in the same write, a day without an
   answer when it comes next. Linked again by a person, it may ask again. Turning the switch on confirms the extensions that
   have been in and still can come. Where it came from is not known here, so nothing is said of it.
-  Before `SHIPS_BROWSER_EXTENSION_READY` goes on: tell the open pages only when something new was written; a sentence of its
-  own in the popup when a link ended here (today it says that the identity could not be verified); "sign out all others" takes
-  a waiting extension's card along; one that was in and is ended by the mail's button leaves its line in the activity.
 
 | `standing` | Meaning |
 | --- | --- |
