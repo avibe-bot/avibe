@@ -61,7 +61,7 @@ jobs:
             LANG=C.UTF-8 \
             bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash'
 
-          VIBE_LAUNCHER="$(env PATH="$ISO_ROOT/profile/.local/bin:/usr/local/bin:/usr/bin:/bin" command -v vibe)"
+          VIBE_LAUNCHER="$(PATH="$ISO_ROOT/profile/.local/bin:/usr/local/bin:/usr/bin:/bin" command -v vibe)"
           VIBE_DIR="$(dirname "$VIBE_LAUNCHER")"
           ls -la "$VIBE_LAUNCHER" "$VIBE_DIR/.vibe.avibe-generation"
           GEN_DIR="$(cat "$VIBE_DIR/.vibe.avibe-generation")"
