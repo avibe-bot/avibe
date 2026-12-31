@@ -150,10 +150,12 @@ def _late_query(book, instances, now):
     letter_where = (c.route == "outgoing", c.quiet.is_(None), c.peer_instance_id.in_(instances), c.from_bot != "")
     joined = mail_outbox.join(mail_letters, c.id == o.row_id)
 
-    # Local open states (waiting, held, files): hits ix_mail_outbox_state.
+    # Local open states (waiting, held, files) that have never been sent over the wire: hits ix_mail_outbox_accepted.
+    # A row with attempted_at set may already have arrived (the letter page says "uncertain"), so never call it unsent.
     local_open = select(*cols).select_from(joined).where(
         *scoped,
         o.state.in_(("waiting", "held", "files")),
+        o.attempted_at.is_(None),
         o.queued_at <= late_cutoff,
         o.reason.is_(None) | ~o.reason.startswith("asks_", autoescape=True),
         o.stranger.is_not(True) | in_his_threads(o.row_id),
