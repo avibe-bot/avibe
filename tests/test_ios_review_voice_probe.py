@@ -124,7 +124,7 @@ class Mock:
                 return send(body={"account": {"email": POISON if mode == "other_account" else probe.EMAIL},
                                   "instances": rows})
             assert args.get("state") == [STATE]
-            if path == "/oauth/authorize":
+            if path == "/oauth/authorize" and not mode.startswith("one_page"):
                 return send(307, Location=f"/oauth/consent?{url.query}")
             if path == "/oauth/consent":
                 if mode == "interactive_consent":
@@ -134,12 +134,12 @@ class Mock:
                     target = html.escape(finish, quote=True)
                     return send(body=f'<meta id="__next-page-redirect" http-equiv="refresh" content="1;url={target}">'.encode())
                 return send(307, Location=finish)
-            if path == "/oauth/consent/finish":
+            if path in ("/oauth/consent/finish", "/oauth/authorize"):
                 if mode == "consent_changed":
                     return send(307, Location=f"/oauth/consent?{url.query}&show_card=1")
-                tail = urlencode({"state": "wrong" if mode == "bad_state" else STATE, "code": CODE})
-                site = provider if mode == "foreign_callback" else instance
-                return send(307, Location=f"{site}/auth/callback?{tail}")
+                tail = urlencode({"state": "wrong" if mode.endswith("bad_state") else STATE, "code": CODE})
+                site = provider if mode.endswith("foreign_callback") else instance
+                return send(302 if mode.startswith("one_page") else 307, Location=f"{site}/auth/callback?{tail}")
         if role == "provider":
             assert not cookies and req.headers["Origin"] == account
             assert (method, path, args) == ("POST", "/auth/v1/token", {"grant_type": ["password"]})
@@ -257,6 +257,9 @@ def test_host_cookie_rejected_on_insecure_origin():
 @pytest.mark.parametrize(("mode", "result", "detail", "http", "consent", "posts"), [
     ("normal", "passed", "ok", 200, "granted", 1),
     ("streamed", "passed", "ok", 200, "granted", 1),
+    ("one_page", "passed", "ok", 200, "granted", 1),
+    ("one_page_bad_state", "failed", "oidc", 302, None, 0),
+    ("one_page_foreign_callback", "failed", "oidc", 302, None, 0),
     ("long", "passed", "ok", 200, "granted", 1),
     ("null", "skipped", "consent_not_granted", 200, "unknown", 0),
     ("status_fallback", "skipped", "consent_not_granted", 200, "unknown", 0),
@@ -316,7 +319,7 @@ def test_http_probe(mode, result, detail, http, consent, posts, capsys):
     if detail == "instance_not_listed":
         assert not any(role == "instance" or path.startswith("/oauth/") for role, _, path in fixture.calls)
     assert all(ident.version == 4 for ident in fixture.ids)
-    chars = {"normal": 17, "streamed": 17, "long": 999, "partial": 16, "poison_text": len(POISON)}.get(mode, 0)
+    chars = {"normal": 17, "streamed": 17, "one_page": 17, "long": 999, "partial": 16, "poison_text": len(POISON)}.get(mode, 0)
     match = "true" if result == "passed" else "false"
     assert outcome.line(7) == (f"[rehearsal] step=voice_transcribe result={result} http={http} chars={chars} "
                                f"words_match={match} ms=7 detail={detail}")
