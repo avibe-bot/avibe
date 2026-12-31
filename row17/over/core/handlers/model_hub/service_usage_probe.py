@@ -286,8 +286,9 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
 _INSTALL_WAITS_S = (0.25, 0.5, 1, 2, 4, 8, 15, 30)
 # From a start that could not fetch the engine to the next attempt; the last one repeats until the net is back.
 _FETCH_WAITS_S = (5, 10, 20, 40, 60, 120, 300)
-# How often an import that stopped at a silent folder looks again.
+# How often an import that stopped at a silent folder looks again, and how often it tries a login it cannot confirm.
 _TAKEOVER_RETRY_S = 30
+_TAKEOVER_LOGIN_TRIES = 3
 
 
 ENGINE_DOWNLOAD_FAILED = "model_hub_engine_archive_download_failed"
@@ -427,7 +428,7 @@ class _ModelHubUsageAndProbeMixin:
 
         from vibe.native_oauth_store import NativeOAuthError
 
-        said = None
+        said, unconfirmed = None, 0
         while True:
             try:
                 await asyncio.wait_for(self._takeover_stopped.wait(), timeout=_TAKEOVER_RETRY_S)
@@ -440,11 +441,20 @@ class _ModelHubUsageAndProbeMixin:
             except MigrationPausedError:
                 continue
             except Exception as exc:
-                if not self._takeover_is_open():
+                left = self._open_takeover()
+                if left is None:
                     break  # It has been brought back, and says so once.
+                # A dead login looks like a line that is down. Trying it waits for every running answer and holds up
+                # new ones meanwhile, so it ends here; his own press or a new sign-in goes on from the journal.
+                unconfirmed += isinstance(exc, ModelHubError) and any(
+                    credential["kind"] == "oauth" and credential["source_id"] not in left.get("validated_source_ids", [])
+                    for credential in left.get("credentials", [])
+                )
                 # Somebody changed what the journal holds, or a login: no later look mends that, and one at the
                 # keychain may ask the person each time.
-                if isinstance(exc, (TakeoverStateError, MigrationConflictError, NativeOAuthError)):
+                if unconfirmed == _TAKEOVER_LOGIN_TRIES or isinstance(
+                    exc, (TakeoverStateError, MigrationConflictError, NativeOAuthError),
+                ):
                     logger.exception("Model Hub import cannot be finished; its assistants stay closed")
                     return
                 # All else passes: an engine that is down, an assistant that runs outside of Avibe just now.
@@ -454,11 +464,11 @@ class _ModelHubUsageAndProbeMixin:
         logger.info("Model Hub import that waited for a folder is settled")
         self._resume_runtime_later()
 
-    def _takeover_is_open(self) -> bool:
+    def _open_takeover(self) -> dict | None:
         try:
-            return self.migration_journal.load() is not None
+            return self.migration_journal.load()
         except (TakeoverStateError, OSError):
-            return True  # Unknown is not settled.
+            return {}  # Unknown is not settled.
 
     async def _resume_runtime_intent(self) -> bool | None:
         waits = iter(_INSTALL_WAITS_S)

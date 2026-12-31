@@ -21,7 +21,7 @@ import scene  # noqa: E402
 WORK, VENV, MUST = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
 DISK = Path("/mnt/silent")
 bad, said, numbers = [], [0], []
-SCENES = os.environ.get("SCENES") or "press silent unplugged login"
+SCENES = os.environ.get("SCENES") or "page press silent unplugged login"
 
 
 def must(ok, what):
@@ -223,6 +223,82 @@ def start_without(name, away, back, seconds):
         print(f"    after one more restart: {phase()!r}", flush=True)
 
 
+def on_the_page():
+    """The same two presses by the mouse, and what he reads."""
+    from playwright.sync_api import sync_playwright
+
+    fresh(9)
+    shots = Path("shots-disk")
+    shots.mkdir(exist_ok=True)
+    play = sync_playwright().start().chromium.launch()
+
+    def opened(where):
+        page = play.new_page(viewport={"width": 1280, "height": 900}, locale="zh-CN")
+        page.goto(kit.BASE + where, wait_until="domcontentloaded")
+        return page
+
+    def read(page, name):
+        page.screenshot(path=str(shots / f"page-{name}.png"))
+        text = " ".join(page.evaluate("[...document.querySelectorAll('[role=dialog],[role=alert],[data-sonner-toast],[role=status]')].map(e => e.innerText).join(' | ')").split())
+        print(f"    THE PAGE {name}: {text[:700]!r}", flush=True)
+        return text
+
+    first = opened("/settings/models")
+    first.get_by_role("button", name="迁移配置").first.click()
+    start = first.get_by_role("dialog").get_by_role("button", name="开始迁移")
+    first.wait_for_function("() => [...document.querySelectorAll('[role=dialog] button')].some(b => b.innerText.includes('开始迁移') && !b.disabled)", timeout=20_000)
+    box = first.get_by_role("dialog").get_by_role("checkbox", name="同时清理")
+    if box.count() and not box.first.is_checked():
+        box.first.click()
+    read(first, "1-the disk answers")
+    before = [path.read_bytes() for path in files]
+    silence()
+    began = time.monotonic()
+    start.click()
+    try:
+        first.get_by_role("dialog").get_by_role("alert").wait_for(timeout=35_000)
+    except Exception:  # noqa: BLE001
+        pass
+    refused = round(time.monotonic() - began, 1)
+    says = read(first, "2-start migration while it is silent")
+    must("无法安全迁移" in says and refused < 15, f"the page says after {refused} s that it cannot be done")
+    second = opened("/settings/backends/claude")
+    began = time.monotonic()
+    second.locator("[role=radio]").first.wait_for(timeout=20_000)
+    read(second, "3-the page of Claude Code")
+    direct = scene.Service(kit.BASE).call("models/agents")
+    mode = next((each["mode"] for each in direct["agents"] if each["backend"] == "claude"), None)
+    print(f"    Claude Code runs on: {mode}", flush=True)
+    if mode != "hub":
+        second.locator("[role=radio]").filter(has_text="推荐").first.click()
+        try:
+            second.get_by_role("dialog").wait_for(timeout=20_000)
+            second.wait_for_timeout(1500)
+        except Exception:  # noqa: BLE001
+            pass
+        took = round(time.monotonic() - began, 1)
+        says = read(second, "4-the switch while it is silent")
+        must("读不到这个项目的文件夹" in says and took < 20, f"the switch names the folder that cannot be read, after {took} s")
+        must(not second.get_by_role("dialog").get_by_role("button", name="开始迁移").is_enabled(), "nothing can be imported from there meanwhile")
+    chatted = written(20)
+    must(chatted is not None and chatted < 10, f"a chat is answered all the while: {chatted} s")
+    answers()
+    must([path.read_bytes() for path in files] == before, "no file was touched")
+    second.close()
+    time.sleep(1)
+    start.click()
+    try:
+        first.get_by_role("dialog").wait_for(state="hidden", timeout=30_000)
+    except Exception:  # noqa: BLE001
+        pass
+    says = read(first, "5-the same press with the disk back")
+    must(not first.get_by_role("dialog").count() and keys_in() == [False, False], f"the same press works afterwards, keys in the files {keys_in()}")
+    first.reload()
+    first.wait_for_timeout(4000)
+    first.screenshot(path=str(shots / "page-6-afterwards.png"))
+    play.close()
+
+
 def pressed():
     chosen = wanted()
     before = [path.read_bytes() for path in files]
@@ -270,6 +346,9 @@ def pressed():
 
 try:
     print(f"    a chat in the folder that answers: {written(90)} s", flush=True)
+    if "page" in SCENES:
+        on_the_page()
+        fresh(1)
     if "press" in SCENES:
         pressed()
     if "silent" in SCENES:
