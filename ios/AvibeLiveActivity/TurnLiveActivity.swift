@@ -122,7 +122,6 @@ struct TurnActivityFace: View {
                     .scaleEffect(1.12)
                     .frame(width: size, height: size)
                     .clipShape(Circle())
-                    .accessibilityHidden(true)
             case .emoji(let emoji, let hue):
                 ZStack {
                     Circle().fill(TurnActivityStyle.emojiFill(hue: hue))
@@ -132,7 +131,6 @@ struct TurnActivityFace: View {
                         .minimumScaleFactor(0.5)
                 }
                 .frame(width: size, height: size)
-                .accessibilityHidden(true)
             case .initial(let hue):
                 ZStack {
                     Circle().fill(TurnActivityStyle.initialFill(hue: hue))
@@ -143,7 +141,6 @@ struct TurnActivityFace: View {
                         .minimumScaleFactor(0.5)
                 }
                 .frame(width: size, height: size)
-                .accessibilityHidden(true)
             case .image(let data):
                 // Decode at 3x scale so an 84 px (or 64 px) thumbnail measures
                 // 28 pt (or 21.3 pt), staying within the island's presentation slot.
@@ -153,7 +150,6 @@ struct TurnActivityFace: View {
                         .scaledToFill()
                         .frame(width: size, height: size)
                         .clipShape(Circle())
-                        .accessibilityHidden(true)
                 } else {
                     mark
                 }
@@ -169,7 +165,6 @@ struct TurnActivityFace: View {
             .scaledToFit()
             .frame(width: size, height: size)
             .clipShape(Circle())
-            .accessibilityHidden(true)
     }
 }
 
@@ -214,6 +209,7 @@ struct TurnActivityCard: View {
         let detail = shown.detail(locale: locale)
         HStack(alignment: .top, spacing: 12) {
             TurnActivityFace(attributes: attributes, size: 36)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title ?? attributes.agentName)
                     .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.tail)
