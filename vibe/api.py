@@ -9530,6 +9530,8 @@ def get_version_info(*, explicit: bool = False) -> dict:
     result["build"] = build.as_dict()
     if managed_by:
         result["managed_by"] = managed_by
+        if (layers := program_layer_status()) is not None:
+            result["program_layer"] = layers
     else:
         from core.update_checker import UpdateState
 
@@ -9552,6 +9554,52 @@ def get_version_info(*, explicit: bool = False) -> dict:
             else:
                 result["host_actions"].append("install")
     return result
+
+
+_PROGRAM_LAYER_STATUS_SECONDS = 5.0
+_program_layer_status: tuple[float, dict | None] | None = None
+
+
+def program_layer_status() -> dict | None:
+    """The program layers of a desktop-managed Runtime (`core/program_layer.py`); None where there are none.
+
+    Every open page asks for the version again and again, and each answer proves
+    two signatures and reads a layer's list, so one answer serves for a moment.
+    """
+
+    from core.program_layer import ProgramLayers
+
+    global _program_layer_status
+    if _program_layer_status is None or time.monotonic() - _program_layer_status[0] > _PROGRAM_LAYER_STATUS_SECONDS:
+        _program_layer_status = time.monotonic(), ProgramLayers().status()
+    return _program_layer_status[1]
+
+
+def change_program(program: str) -> dict:
+    """Change to the layer that is ready, by its name, or `back` to the program that ran before.
+
+    The name is the one the person was shown: a newer layer that arrived since
+    is another decision.
+    """
+
+    from core.program_layer import LayerError, ProgramLayers
+    from vibe.program_layer_switch import request_change
+
+    layers = ProgramLayers()
+    if not layers.available:
+        return {"ok": False, "error": "not_available"}
+    if program == "back":
+        target = layers.previous()
+        if target == (layers.active or "sealed"):
+            return {"ok": False, "error": "nothing_before"}
+        return request_change(target, why="back")
+    try:
+        ready = layers.ready()
+    except LayerError as exc:
+        return {"ok": False, "error": exc.reason}
+    if ready is None or ready["name"] != program:
+        return {"ok": False, "error": "no_update_available"}
+    return request_change(program, why="update")
 
 
 def self_update_refusal() -> dict | None:

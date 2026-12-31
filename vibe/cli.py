@@ -14364,6 +14364,18 @@ def _execute_home_stop(
     return 0
 
 
+def cmd_desktop_program(*, use: str | None, back: bool) -> int:
+    """Which program this desktop Runtime runs (docs/plans/program-layer.md), or a change of it as from the update panel."""
+    from vibe import api
+
+    if use is None and not back:
+        print(json.dumps(api.program_layer_status(), indent=2))
+        return 0
+    result = api.change_program("back" if back else str(use))
+    print(json.dumps(result, indent=2))
+    return 1 if result.get("ok") is False else 0
+
+
 def cmd_desktop_stop_home(expect_runtime_id: str) -> int:
     """Desktop-only home-scoped rollback stop (never shared with plain ``vibe stop``)."""
     from vibe.desktop_runtime import (
@@ -16723,6 +16735,10 @@ def build_parser(*, account_browser: bool = False):
     desktop_subparsers.add_parser("remove-backends")
     desktop_notifications_parser = desktop_subparsers.add_parser("notifications")
     desktop_notifications_parser.add_argument("--limit", type=_notification_limit, default=50)
+    desktop_program_parser = desktop_subparsers.add_parser("program")
+    desktop_program_change = desktop_program_parser.add_mutually_exclusive_group()
+    desktop_program_change.add_argument("--use", metavar="LAYER")
+    desktop_program_change.add_argument("--back", action="store_true")
     desktop_stop_home_parser = desktop_subparsers.add_parser("stop-home")
     desktop_stop_home_parser.add_argument("--expect-runtime-id", required=True, metavar="RUNTIME_ID")
     restart_parser = subparsers.add_parser("restart", help="Restart all services")
@@ -19556,6 +19572,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("desktop", "endpoint"): "member",
     ("desktop", "remove-backends"): "member",
     ("desktop", "notifications"): "member",
+    ("desktop", "program"): "owner",
     ("desktop", "stop-home"): "owner",
     ("surface", "invite"): "owner",
     ("surface", "rotate"): "owner",
@@ -20125,6 +20142,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         sys.exit(cmd_desktop_remove_backends())
     if args.command == "desktop" and args.desktop_command == "notifications":
         sys.exit(cmd_desktop_notifications(args.limit))
+    if args.command == "desktop" and args.desktop_command == "program":
+        sys.exit(cmd_desktop_program(use=args.use, back=args.back))
     if args.command == "desktop" and args.desktop_command == "stop-home":
         sys.exit(cmd_desktop_stop_home(args.expect_runtime_id))
     if args.command == "restart":

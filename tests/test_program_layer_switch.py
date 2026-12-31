@@ -1,0 +1,264 @@
+"""The points of a restart job where a change of program can be refused or taken back."""
+
+from __future__ import annotations
+
+import io
+import json
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+
+from core.program_layer import SEALED, LayerError
+from vibe import program_layer_switch, restart_supervisor, switch_proof
+from vibe.program_layer_switch import ProgramSwitch
+
+OLD, NEW = "7301-aaaaaaaaaaaa", "7302-bbbbbbbbbbbb"
+
+
+class Layers:
+    """What `ProgramLayers` answers, with every record kept."""
+
+    available = True
+
+    def __init__(self, tmp_path, *, active=OLD, touches=(), withdrawn=()):
+        self.active, self.withdrawn, self.records = active, withdrawn, []
+        self.loader = SimpleNamespace(TRY_ENV="AVIBE_PROGRAM_LAYER", ROOTS_PATH=str(tmp_path / "site/roots.json"))
+        self.layer = SimpleNamespace(root=str(tmp_path / NEW), about={"touches": list(touches)}, check_all=lambda: None)
+
+    def index(self):
+        return None, self.withdrawn
+
+    def touches(self, about):
+        return tuple(about["touches"])
+
+    def installed(self, name):
+        if name not in (OLD, NEW):
+            raise LayerError("layer_refused", name)
+        return self.layer
+
+    def commit(self, name, *, came_from, why):
+        self.records.append(("commit", name, came_from, why))
+
+    def reject(self, name, *, why):
+        self.records.append(("reject", name, why))
+
+
+@pytest.fixture
+def copies(monkeypatch):
+    from storage import daily_backup
+
+    made = []
+    monkeypatch.setattr(daily_backup, "has_copy_of", lambda day: bool(made))
+    monkeypatch.setattr(daily_backup, "make_copy", lambda *, before=None: made.append(before))
+    return made
+
+
+@pytest.fixture
+def switch(tmp_path, monkeypatch, copies):
+    monkeypatch.setattr(ProgramSwitch, "_fetch_engine", lambda self, log: "done")
+
+    def make(program=NEW, **about):
+        layers = Layers(tmp_path, **about)
+        return ProgramSwitch(program, why="update", layers=layers), layers
+
+    return make
+
+
+def answers(monkeypatch, program):
+    from vibe import internal_client
+
+    monkeypatch.setattr(internal_client, "health_identity_sync", lambda: {"program": program})
+
+
+def test_a_change_makes_the_days_copy_first_and_one_more_once_nothing_writes(switch, copies, monkeypatch):
+    change, layers = switch()
+    assert change.prepare(io.StringIO()) is None
+    assert copies == [None]
+    change.stopping()
+    assert change.stopped() is None
+    assert copies == [None, NEW]
+    answers(monkeypatch, NEW)
+    assert change.ready() is None
+    assert layers.records == [("commit", NEW, OLD, "update")]
+
+
+@pytest.mark.parametrize(
+    ("program", "about"),
+    [(OLD, {}), ("7303-cccccccccccc", {}), (NEW, {"withdrawn": (NEW,)})],
+    ids=["already running", "not installed", "withdrawn"],
+)
+def test_what_may_not_run_is_refused_before_anything_stops(switch, program, about):
+    change, layers = switch(program, **about)
+    assert change.prepare(io.StringIO()).startswith("program refused:")
+    assert change.go_back() is False and layers.records == []
+
+
+def test_without_the_days_copy_nothing_stops(switch, monkeypatch):
+    from storage import daily_backup
+
+    def no_copy(**_):
+        raise daily_backup.DailyBackupError("this file system cannot clone")
+
+    monkeypatch.setattr(daily_backup, "make_copy", no_copy)
+    change, _ = switch()
+    assert "cannot clone" in change.prepare(io.StringIO())
+
+
+@pytest.mark.parametrize("touches", [(), ("database",)])
+def test_a_layer_that_touches_the_database_does_not_start_without_the_copy_right_before_it(switch, monkeypatch, touches):
+    from storage import daily_backup
+
+    change, layers = switch(touches=touches)
+    assert change.prepare(io.StringIO()) is None
+    change.stopping()
+
+    def full(**_):
+        raise daily_backup.DailyBackupError("disk full")
+
+    monkeypatch.setattr(daily_backup, "make_copy", full)
+    refusal = change.stopped()
+    assert (refusal is None) is (touches == ())
+    if touches:
+        assert change.go_back() is True
+        assert layers.records == [("reject", NEW, "no database copy: disk full")]
+
+
+def test_a_service_that_runs_another_program_is_not_the_change(switch, monkeypatch):
+    # The loader puts the sealed program in place of a layer it refuses, and that one is ready too.
+    change, layers = switch()
+    change.prepare(io.StringIO())
+    change.stopping()
+    answers(monkeypatch, SEALED)
+    assert SEALED in change.ready()
+    assert change.go_back() is True
+    assert [record[0] for record in layers.records] == ["reject"]
+
+
+def test_only_the_two_processes_of_the_new_program_are_told_what_to_run(switch, monkeypatch, tmp_path):
+    change, _ = switch()
+    monkeypatch.delenv("AVIBE_PROGRAM_LAYER", raising=False)
+    with change.starting() as launcher:
+        assert launcher.main == str(tmp_path / NEW / "vibe" / "service_main.py")
+        assert program_layer_switch.os.environ["AVIBE_PROGRAM_LAYER"] == NEW
+        assert len(program_layer_switch.os.environ[switch_proof.SECRET_ENV]) == 64
+    assert "AVIBE_PROGRAM_LAYER" not in program_layer_switch.os.environ
+    assert switch_proof.SECRET_ENV not in program_layer_switch.os.environ
+
+
+def test_going_back_makes_no_copy_and_the_layer_left_is_not_offered_again(switch, copies, monkeypatch):
+    change, layers = switch(OLD, active=NEW)
+    assert change.prepare(io.StringIO()) is None
+    change.stopping()
+    assert change.stopped() is None and copies == []
+    answers(monkeypatch, OLD)
+    assert change.ready() is None
+    assert layers.records == [("commit", OLD, NEW, "update"), ("reject", NEW, "gone back from")]
+
+
+class Web:
+    """This computer's public address, answered by the Web UI that holds `secret`."""
+
+    def __init__(self, secret=None, login="https://avibe.bot/oauth/authorize?client_id=x"):
+        self.secret, self.login, self.asked = secret, login, []
+
+    def get(self, url, *, timeout, allow_redirects, headers=None):
+        self.asked.append((url, headers))
+        if url.endswith("/health"):
+            challenge = headers[switch_proof.CHALLENGE]
+            proof = {switch_proof.PROOF: switch_proof.digest(self.secret, challenge)} if self.secret else {}
+            return SimpleNamespace(status_code=200, headers=proof)
+        return SimpleNamespace(status_code=302 if self.login else 503, headers={"Location": self.login} if self.login else {})
+
+
+def outside(switch, monkeypatch, web, *, inside=None):
+    from config.v2_config import V2Config
+    from vibe import remote_access
+
+    change, layers = switch(touches=("sign-in",))
+    change.prepare(io.StringIO())
+    change.stopping()
+    answers(monkeypatch, NEW)
+    now = [0.0]
+    monkeypatch.setattr(program_layer_switch.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(program_layer_switch.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(enabled=True)))
+    monkeypatch.setattr(V2Config, "load", classmethod(lambda cls: config))
+    monkeypatch.setattr(remote_access, "_public_health_url", lambda loaded: "https://alex.avibe.bot/health")
+    monkeypatch.setattr(remote_access, "_public_probe_session", lambda: nullcontext(web))
+    monkeypatch.setattr(ProgramSwitch, "_inside", lambda self: inside)
+    if web.secret == "right":
+        web.secret = change._secret
+    return change, layers, now
+
+
+def test_a_layer_that_touches_sign_in_is_kept_once_it_answers_from_outside(switch, monkeypatch):
+    web = Web("right")
+    change, layers, _ = outside(switch, monkeypatch, web)
+    assert change.ready() is None
+    assert [record[0] for record in layers.records] == ["commit"]
+    assert [url for url, _ in web.asked] == ["https://alex.avibe.bot/health", "https://alex.avibe.bot/auth/login?next=%2F"]
+    assert all("cookie" not in {name.lower() for name in headers or {}} for _, headers in web.asked)
+
+
+@pytest.mark.parametrize(
+    ("web", "inside"),
+    [(Web("0" * 64), None), (Web(None), None), (Web("right", login=None), None), (Web("right", login="http://avibe.bot/"), None),
+     (Web("right"), "vault (OperationalError)")],
+    ids=["another program answers", "no proof", "no sign-in page", "not https", "the vault cannot be read"],
+)
+def test_without_it_the_old_program_returns_after_two_minutes(switch, monkeypatch, web, inside):
+    change, layers, now = outside(switch, monkeypatch, web, inside=inside)
+    assert change.ready().startswith("not reachable from outside:")
+    assert 120 <= now[0] < 130
+    assert change.go_back() is True and layers.records[0][:2] == ("reject", NEW)
+
+
+def test_the_proof_answers_only_a_challenge_and_only_for_ten_minutes(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(switch_proof.time, "monotonic", lambda: now[0])
+    monkeypatch.setenv(switch_proof.SECRET_ENV, "ab" * 32)
+    switch_proof.take_secret()
+    assert switch_proof.SECRET_ENV not in program_layer_switch.os.environ
+    challenge = "cd" * 32
+    assert switch_proof.answer(challenge) == {switch_proof.PROOF: switch_proof.digest("ab" * 32, challenge)}
+    assert switch_proof.answer(None) == switch_proof.answer("cd") == switch_proof.answer("zz" * 32) == {}
+    now[0] = 600.0
+    assert switch_proof.answer(challenge) == {}
+    monkeypatch.setenv(switch_proof.SECRET_ENV, "nonsense")
+    switch_proof.take_secret()
+    assert switch_proof.answer(challenge) == {}
+
+
+@pytest.mark.parametrize(("stopped", "runs"), [(True, 2), (False, 1)])
+def test_the_job_starts_the_old_program_again_only_when_it_had_stopped_it(monkeypatch, stopped, runs):
+    jobs = []
+
+    class Switch:
+        def __init__(self, program, *, why):
+            assert (program, why) == (NEW, "update")
+
+        def go_back(self):
+            return stopped
+
+    def job(**kwargs):
+        jobs.append(kwargs)
+        return 3 if kwargs.get("switch") else 0
+
+    monkeypatch.setattr(restart_supervisor, "ProgramSwitch", Switch)
+    monkeypatch.setattr(restart_supervisor, "_run_restart_job", job)
+    code = restart_supervisor.main(["--job-id", "j", "--delay-seconds", "2", "--trigger", "update", "--program", NEW])
+    assert code != 0 and len(jobs) == runs
+    if stopped:
+        assert (jobs[1]["trigger"], jobs[1]["delay_seconds"], jobs[1].get("switch")) == ("program-layer-back", 0.0, None)
+
+
+def test_the_restart_command_carries_the_program(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(restart_supervisor.subprocess, "Popen", lambda command, **_: seen.update(command=command) or SimpleNamespace(pid=1))
+    monkeypatch.setattr(restart_supervisor, "remote_restart_refusal", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "outside_desktop_session", lambda: False)
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/app/bin/vibe")
+    restart_supervisor.schedule_restart(trigger="update", program=NEW)
+    assert seen["command"][0] == "/app/bin/vibe" and seen["command"][-2:] == ["--program", NEW]
+    assert json.dumps(seen["command"])

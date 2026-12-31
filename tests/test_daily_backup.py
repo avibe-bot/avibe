@@ -1,0 +1,100 @@
+"""The copy a program layer needs: taken from a database that is in use, and complete."""
+
+from __future__ import annotations
+
+import shutil
+import sqlite3
+import sys
+import threading
+from contextlib import closing
+from datetime import date, datetime, timedelta
+
+import pytest
+
+from storage import daily_backup
+
+NOW = datetime(2026, 12, 31, 18, 0, 0)
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(daily_backup.paths, "get_state_backups_dir", lambda: tmp_path / "backups")
+    monkeypatch.setattr(daily_backup.sys, "platform", "linux")
+    if sys.platform != "darwin":
+        # Hosted runners' disks cannot clone; the order of the two copies is what is tested.
+        monkeypatch.setattr(daily_backup, "_clone_file", lambda source, target: shutil.copyfile(source, target))
+    database = tmp_path / "vibe.sqlite"
+    with closing(sqlite3.connect(database)) as conn:
+        conn.executescript(
+            "PRAGMA journal_mode = WAL; CREATE TABLE alembic_version (version_num TEXT);"
+            "INSERT INTO alembic_version VALUES ('0162'); CREATE TABLE pairs (left INTEGER, right INTEGER);"
+        )
+    return database
+
+
+def rows(path):
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        return conn.execute("SELECT count(*), sum(left), sum(right) FROM pairs").fetchone()
+
+
+def test_a_copy_made_under_writes_and_checkpoints_is_one_committed_moment(home):
+    stop, failures = threading.Event(), []
+
+    def write():
+        try:
+            with closing(sqlite3.connect(home, timeout=20, isolation_level=None)) as conn:
+                conn.execute("PRAGMA wal_autocheckpoint = 3")
+                number = 0
+                while not stop.is_set():
+                    number += 1
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("INSERT INTO pairs VALUES (?, 0)", (number,))
+                    conn.execute("UPDATE pairs SET right = left WHERE left = ?", (number,))
+                    conn.execute("COMMIT")
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error as exc:
+            failures.append(exc)
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        for minute in range(12):
+            copy = daily_backup.make_copy(before="7301-0123456789ab", now=NOW + timedelta(minutes=minute), source=home)
+            count, left, right = rows(copy)
+            assert left == right and (count == 0 or left == count * (count + 1) // 2)
+    finally:
+        stop.set()
+        writer.join()
+    assert failures == []
+    assert not list(copy.parent.glob(".*")) and not list(copy.parent.glob("*-wal"))
+
+
+def test_one_copy_a_day_and_seven_are_kept(home):
+    for day in range(10):
+        daily_backup.make_copy(now=NOW + timedelta(days=day), source=home)
+    names = sorted(path.name for path in daily_backup.daily_backup_dir().iterdir())
+    assert names == [f"{(date(2026, 12, 31) + timedelta(days=day)).isoformat()}.sqlite" for day in range(3, 10)]
+    assert daily_backup.has_copy_of(date(2027, 1, 9)) and not daily_backup.has_copy_of(date(2027, 1, 10))
+    first = daily_backup.make_copy(now=NOW + timedelta(days=9), source=home)
+    written = first.stat().st_mtime_ns
+    assert daily_backup.make_copy(now=NOW + timedelta(days=9), source=home).stat().st_mtime_ns == written
+
+
+def test_a_nearly_full_disk_drops_the_oldest_and_keeps_the_new_one(home, monkeypatch):
+    for day in range(3):
+        daily_backup.make_copy(now=NOW + timedelta(days=day), source=home)
+    monkeypatch.setattr(daily_backup.shutil, "disk_usage", lambda path: type("Usage", (), {"free": 1}))
+    newest = daily_backup.make_copy(now=NOW + timedelta(days=3), source=home)
+    assert list(daily_backup.daily_backup_dir().iterdir()) == [newest]
+
+
+def test_no_copy_leaves_nothing_behind_and_says_why(home, monkeypatch):
+    def broken(source, target):
+        target.write_bytes(b"half")
+        raise OSError(45, "not supported")
+
+    monkeypatch.setattr(daily_backup, "_clone_file", broken)
+    with pytest.raises(daily_backup.DailyBackupError, match="not supported"):
+        daily_backup.make_copy(now=NOW, source=home)
+    assert list(daily_backup.daily_backup_dir().iterdir()) == []

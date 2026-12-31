@@ -98,7 +98,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use, ui_liveness
+from vibe import direct_path_use, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import declared_proxy, local_origin, ui_network_access
@@ -4842,6 +4842,7 @@ async def api_health():
 async def health():
     result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
+    result.headers.update(switch_proof.answer(request.headers.get(switch_proof.CHALLENGE)))
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
@@ -9273,6 +9274,27 @@ async def update_auto_update():
     if not isinstance(payload, dict) or set(payload) != {"enabled"} or type(payload["enabled"]) is not bool:
         return jsonify({"ok": False, "error": "invalid_request"}), 422
     return await _run_update_control("auto_update", payload["enabled"])
+
+
+@app.route("/api/update/program", methods=["POST"])
+def update_program():
+    """Change this desktop Runtime's program: to the layer that is ready, or back. `core/program_layer.py`."""
+    from vibe import api, runtime
+
+    payload = request.json
+    if not isinstance(payload, dict) or set(payload) != {"program"} or not isinstance(payload["program"], str):
+        return jsonify({"ok": False, "error": "invalid_request"}), 422
+    with _RESTART_CONTROL_LOCK:
+        if _restart_in_flight():
+            return jsonify({"ok": False, "error": "update_in_progress"}), 409
+        if runtime.desktop_provenance_refusal(include_ui=True) is not None:
+            return jsonify({"ok": False, "error": "not_desktop_managed"}), 409
+        result = api.change_program(payload["program"])
+        if result.get("ok") is False:
+            return jsonify(result), 409
+        status = runtime.read_status()
+        runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
+    return jsonify({"ok": True, "restart": result})
 
 
 @app.route("/api/desktop/update/request", methods=["POST"])
@@ -22935,6 +22957,7 @@ def run_ui_server(host: str, port: int) -> None:
     from vibe import runtime
 
     entered = time.monotonic()
+    switch_proof.take_secret()
     bind_result_value = os.environ.pop(runtime._UI_BIND_RESULT_ENV, None)
     bind_result = Path(bind_result_value) if bind_result_value else None
     # Direct/container entry and reload must pass the same admission boundary

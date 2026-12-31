@@ -101,6 +101,36 @@ Two rules keep a bad layer from leaving a computer without Avibe:
   count once it is ready. The fourth start in a row that never got there runs
   the sealed program, and so does everything it launches.
 
+## The client
+
+`core/program_layer.py` is the running program's side. In the controller of a
+desktop Runtime that takes pre-releases, `ProgramLayerService` reads `keys.json`
+and `index.json` from `https://dl.avibe.bot/program/` once a minute and keeps
+each only when its signature holds and its number is not lower than the one
+already here; the same number over other bytes is refused. When either cannot be
+read, nothing new comes. The offered layer is unpacked beside the running
+program, compared with its signed list, and waits. It is offered only when its
+packages' requirements are exactly those of the sealed Runtime.
+
+`GET /api/version` carries `program_layer`: what runs, what is ready and what
+that touches, and where back leads. `POST /api/update/program` with the name of
+the ready layer, or `back`, changes the program; `vibe desktop program` does the
+same on the command line. Both start the restart supervisor, which stays the
+program being left (`vibe/program_layer_switch.py`):
+
+1. It makes sure of the day's copy of the database while the old program still
+   runs, and takes one more once nothing writes any more.
+2. It starts the other program, waits until it is ready and says it is that
+   program, and for a layer that touches sign-in, until the look from outside
+   (`vibe/program_layer_probe.py`) has passed.
+3. Only then does it move the pointer. If anything before that fails, it starts
+   the program it left, and that layer is not offered on this computer again.
+
+A layer that is withdrawn, or whose key the root no longer names, is left within
+a minute. A pointer to a layer that no longer may run is dropped when the
+service starts, so every `vibe` command runs the program the service runs.
+`history.jsonl` keeps one line for every change, with its reason.
+
 ## Going back
 
 The previous layer stays installed, and the sealed program is always there.
@@ -138,3 +168,10 @@ loader. The restart into the layer and the way back each took about 4 s,
 `/ready` kept naming the sealed Runtime's id, a layer that could not start was
 noticed after 3.6 s, and the sealed tree's hash did not change. The signed
 Python of a real app on macOS has not run this yet.
+
+Run 52945575210 (Linux) tried the client from end to end, with the published
+3.3.0rc11 as the sealed app and signed layers from a local address. Changing by
+the command and by the panel's request took 4 to 6 s, 2.6 to 2.9 s of them
+without an answer. A layer that could not start, one that was withdrawn, one
+altered on disk, and a change cut off by `SIGKILL` each ended on the program
+that ran before, or on the sealed one.

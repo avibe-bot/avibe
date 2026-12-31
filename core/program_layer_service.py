@@ -1,0 +1,123 @@
+"""Keeps the offered program layer installed and ready, and leaves one that was withdrawn.
+
+Runs in the controller of an installed desktop Runtime whose app takes
+pre-releases. Once a minute it reads the signed index; when that cannot be
+read or proved, nothing new comes and what runs stays. It never changes the
+program because something newer is there: that is the person's press
+(`POST /api/update/program`). The one change it makes itself is to go back from
+a layer that was withdrawn or whose key was thrown out.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextlib import suppress
+from datetime import date
+from typing import Any, Callable
+
+from core.dependency_network import DependencyNetworkError
+from core.program_layer import LayerError, ProgramLayers
+
+logger = logging.getLogger(__name__)
+
+_INTERVAL_SECONDS = 60.0
+#: After a layer could not be installed: a full disk or a bad download is not asked again every minute.
+_RETRY_SECONDS = 15 * 60.0
+
+
+def takes_prereleases() -> bool:
+    from vibe.desktop_update_status import read_desktop_update_status
+
+    status = read_desktop_update_status()
+    return bool(status and status["prereleases"])
+
+
+class ProgramLayerService:
+    def __init__(
+        self,
+        layers: ProgramLayers | None = None,
+        *,
+        wanted: Callable[[], bool] = takes_prereleases,
+        change: Callable[[str, str], Any] | None = None,
+    ) -> None:
+        self.layers = ProgramLayers() if layers is None else layers
+        self._wanted = wanted
+        self._change = _request_change if change is None else change
+        self._task: asyncio.Task | None = None
+        self._retry_at = 0.0
+        self._leaving = False
+
+    def start(self) -> None:
+        """Called once this service is ready, which is what the loader's count of failed starts waits for."""
+
+        if self.layers.loader is None or self._task is not None:
+            return
+        self._task = asyncio.create_task(self._run(), name="program-layers")
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def _run(self) -> None:
+        try:
+            await asyncio.to_thread(self._arrived)
+        except Exception:  # noqa: BLE001 - layers never keep a ready service from working
+            logger.exception("Program layers could not be settled at the start")
+        while self.layers.available:
+            try:
+                await asyncio.to_thread(self.look)
+            except Exception:  # noqa: BLE001
+                logger.exception("Looking for a program layer failed")
+            await asyncio.sleep(_INTERVAL_SECONDS)
+
+    def _arrived(self) -> None:
+        self.layers.settle()
+        self.layers.started()
+
+    def look(self) -> None:
+        """One round: read the index, leave what may not stay, keep the offered layer installed."""
+
+        if not self._wanted() and self.layers.active is None:
+            return
+        try:
+            self.layers.refresh()
+        except (LayerError, DependencyNetworkError, OSError, ValueError) as exc:
+            logger.debug("The program layer index was not used: %s", exc)
+        if (why := self.layers.must_leave()) is not None:
+            if not self._leaving:
+                logger.warning("Leaving program layer %s: %s", self.layers.active, why)
+                self._leaving = True
+                self._change(self.layers.previous(), "withdrawn")
+            return
+        self._copy_the_database()
+        if not self._wanted() or time.monotonic() < self._retry_at:
+            return
+        try:
+            if name := self.layers.install_offered():
+                logger.info("Program layer %s is installed and ready", name)
+        except (LayerError, DependencyNetworkError, OSError) as exc:
+            self._retry_at = time.monotonic() + _RETRY_SECONDS
+            logger.warning("The offered program layer was not installed: %s", exc)
+
+    def _copy_the_database(self) -> None:
+        """The day's copy, which a layer needs before it may start."""
+
+        from storage import daily_backup
+
+        if daily_backup.has_copy_of(date.today()):
+            return
+        try:
+            daily_backup.make_copy()
+        except (daily_backup.DailyBackupError, OSError) as exc:
+            logger.warning("No copy of the database today: %s", exc)
+
+
+def _request_change(program: str, why: str) -> dict[str, Any]:
+    from vibe.program_layer_switch import request_change
+
+    return request_change(program, why=why)
