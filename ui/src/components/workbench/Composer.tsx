@@ -1665,7 +1665,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           setVoiceWeakConnection(weak);
         },
       });
-      let wireSendReported = false;
       session.realtime = new voiceRuntime.VoiceRealtimeSession({
         before: insertion.before,
         after: insertion.after,
@@ -1673,7 +1672,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         signal: abortController.signal,
         onWireSend: (backedUp) => {
           if (recordingSessionRef.current !== session || unmountedRef.current || session.abortController.signal.aborted) return;
-          wireSendReported = true;
           session.liveness?.noteWireSend(backedUp);
         },
         onWireEcho: (kind) => {
@@ -1737,18 +1735,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           session.activity.observePcm(samples);
           if (session.realtimeState === 'connecting' || session.realtimeState === 'active') {
             session.liveness?.observePcm(samples);
-            const backedUpBeforeSend = session.realtime?.wireBackedUp
-              ? session.realtime.wireBackedUp()
-              : session.realtimeState === 'connecting';
-            wireSendReported = false;
             if (session.realtime?.sendPcm(samples) === false) {
               session.realtimeState = 'failed';
               session.realtime.abort();
               session.liveness?.noteNetworkFailure();
               pipeline.enableProgressiveFallback?.();
               activateHttpFallback(session);
-            } else if (!wireSendReported) {
-              session.liveness?.noteWireSend(backedUpBeforeSend);
             }
           }
         },

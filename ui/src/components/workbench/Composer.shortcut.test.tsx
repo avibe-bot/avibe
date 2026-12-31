@@ -86,14 +86,20 @@ vi.mock('../../lib/voiceRecording', async (importOriginal) => ({
 vi.mock('../../lib/voiceRealtime', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../lib/voiceRealtime')>(),
   VoiceRealtimeSession: class {
-    constructor(options: { reply?: string }) {
+    private readonly options: { onWireSend?: (backedUp: boolean) => void };
+
+    constructor(options: { reply?: string; onWireSend?: (backedUp: boolean) => void }) {
+      this.options = options;
       voiceMocks.realtimeOptions.push(options);
     }
 
     start = voiceMocks.realtimeStart;
     finish = voiceMocks.realtimeFinish;
     abort = voiceMocks.realtimeAbort;
-    sendPcm = vi.fn();
+    sendPcm = vi.fn(() => {
+      this.options.onWireSend?.(false);
+      return true;
+    });
   },
 }));
 

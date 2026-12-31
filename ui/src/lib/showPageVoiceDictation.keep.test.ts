@@ -1279,8 +1279,7 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
         return {
           // Line pinched for 15 s: handshake never finishes and outbound frames back up.
           start: () => new Promise(() => undefined),
-          sendPcm: () => true,
-          wireBackedUp: () => true,
+          sendPcm: () => { options.onWireSend?.(true); return true; },
           finish: () => new Promise(() => undefined),
           abort: realtimeAbort,
         };
@@ -1355,8 +1354,7 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
         realtimeOptions = options;
         return {
           start: async () => undefined,
-          sendPcm: () => true,
-          wireBackedUp: () => false,
+          sendPcm: () => { options.onWireSend?.(false); return true; },
           finish: () => new Promise(() => undefined),
           abort: vi.fn(),
         };
@@ -1424,8 +1422,7 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
         realtimeOptions = options;
         return {
           start: async () => undefined,
-          sendPcm: () => true,
-          wireBackedUp: () => false,
+          sendPcm: () => { options.onWireSend?.(false); return true; },
           finish: () => new Promise((resolve) => { resolveRealtime = resolve; }),
           abort: realtimeAbort,
         };
@@ -1493,10 +1490,9 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
       keep: { target: 'ses_a', intent: 'send' },
     }, {
       getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
-      createRealtime: () => ({
+      createRealtime: (options) => ({
         start: async () => undefined,
-        sendPcm: () => true,
-        wireBackedUp: () => false,
+        sendPcm: () => { options.onWireSend?.(false); return true; },
         finish: () => new Promise((resolve) => { resolveRealtime = resolve; }),
         abort: vi.fn(),
       }),
@@ -1548,8 +1544,7 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
         realtimeOptions = options;
         return {
           start: async () => undefined,
-          sendPcm: () => true,
-          wireBackedUp: () => backedUp,
+          sendPcm: () => { options.onWireSend?.(backedUp); return true; },
           finish: () => new Promise((resolve) => { resolveRealtime = resolve; }),
           abort: vi.fn(),
         };
@@ -1637,8 +1632,7 @@ describe('ShowPageVoiceDictation weak-connection hint and immediate release fall
         realtimeOptions = options;
         return {
           start: async () => undefined,
-          sendPcm: () => true,
-          wireBackedUp: () => false,
+          sendPcm: () => { options.onWireSend?.(false); return true; },
           finish: async () => ({ text: '第一句，继续说', cleanup: 'success' as const }),
           abort: vi.fn(),
         };

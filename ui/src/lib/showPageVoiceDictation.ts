@@ -61,7 +61,7 @@ type VoicePipeline = Pick<VoiceRecordingPipeline, 'abort' | 'finish' | 'start'> 
   enableProgressiveFallback?: (segmentMs?: number) => void;
 };
 type VoiceRealtime = Pick<VoiceRealtimeSession, 'abort' | 'finish' | 'sendPcm' | 'start'>
-  & Partial<Pick<VoiceRealtimeSession, 'timings' | 'wireBackedUp'>>;
+  & Partial<Pick<VoiceRealtimeSession, 'timings'>>;
 type VoiceQueue = Pick<VoiceTranscriptionQueue, 'enqueue'>;
 
 export type VoiceDictationMetrics = {
@@ -286,7 +286,6 @@ export class ShowPageVoiceDictation {
   private speechWithoutPreviewMs = 0;
   private live = true;
   private readonly liveness: VoiceLiveLiveness;
-  private wireSendReported = false;
   private readonly keeper: VoiceTakeKeeper | null;
   /** What the take's capture did, from the microphone request on (lib/voiceCaptureTrace). */
   private readonly trace: VoiceCaptureTrace;
@@ -442,10 +441,6 @@ export class ShowPageVoiceDictation {
             const realtime = this.realtime;
             if (realtime) {
               const generation = this.realtimeGeneration;
-              const backedUpBeforeSend = realtime.wireBackedUp
-                ? realtime.wireBackedUp()
-                : this.realtimeState === 'connecting';
-              this.wireSendReported = false;
               const accepted = realtime.sendPcm(samples);
               // A full pre-start queue (`sendPcm` returning false without raising an error)
               // would silently drop mid-take audio if the socket later opened and finished.
@@ -462,15 +457,6 @@ export class ShowPageVoiceDictation {
                 realtime.abort();
                 this.liveness.noteNetworkFailure();
                 this.realtimeFailed();
-              } else if (
-                accepted !== false
-                && !this.wireSendReported
-                && this.realtimeGeneration === generation
-                && !this.abortController.signal.aborted
-                && !this.stopped
-                && this.captureState === 'live'
-              ) {
-                this.liveness.noteWireSend(backedUpBeforeSend);
               }
             }
           }
@@ -840,7 +826,6 @@ export class ShowPageVoiceDictation {
           || this.stopped
           || this.captureState !== 'live'
         ) return;
-        this.wireSendReported = true;
         this.liveness.noteWireSend(backedUp);
       },
       onWireEcho: (kind) => {
