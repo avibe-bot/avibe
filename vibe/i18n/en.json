@@ -211,7 +211,8 @@
   "newDevice": {
     "asks": "A new device is waiting for you to confirm it",
     "signedIn": "A new device signed in",
-    "line": "{device}, {time}",
+    "line": "{device}, {country}, {time}",
+    "linePlain": "{device}, {time}",
     "unknown": "Unknown device"
   },
   "systemSchedule": {

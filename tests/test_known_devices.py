@@ -393,6 +393,20 @@ def test_a_link_says_nothing_to_whoever_guesses_and_ends_after_seven_days(instal
     assert listing(browser)
 
 
+def test_the_owner_reads_whose_device_it_was(install, monkeypatch):
+    from core.handlers import mobile_health
+
+    his, guest = new_browser(), new_browser()
+    sign_in(monkeypatch, install, his)
+    sign_in(monkeypatch, install, guest, "member", role="editor")
+    tokens = [row["token"] for row in rows(remote_new_device_mails)]
+    said = lambda: [ask(new_browser(), "/auth/new-device", token)["device"]["other"] for token in tokens]  # noqa: E731
+    assert said() == [False, False], "nobody named the owner yet"
+    for owner in ({"owner_subject": "owner", "owner": ""}, {"owner_subject": None, "owner": "owner@test.invalid"}):
+        monkeypatch.setattr(mobile_health, "remembered_owner", lambda _config, owner=owner: (owner, 0))
+        assert said() == [False, True]
+
+
 def test_the_link_needs_the_page_of_this_avibe(install, monkeypatch):
     browser = new_browser()
     sign_in(monkeypatch, install, browser)
@@ -424,6 +438,11 @@ def test_the_mail_says_what_home_wrote_down_and_is_tried_until_it_is_taken(insta
             assert owed()["next_at"] >= time.time() + 7000
     assert not rows(remote_new_device_mails)
     assert len(rung) == 1, "one notice, however often the mail is tried"
+    clock = time.strftime("%H:%M", time.localtime(device["first_at"]))
+    for country, language, line in (("CN", "zh", f"Safari · iOS，中国，{clock}"), ("US", "en", f"Safari · iOS, United States, {clock}"),
+                                    (None, "zh", f"Safari · iOS，{clock}"), ("ZZ9", "en", f"Safari · iOS, {clock}")):
+        new_device_notices._ring({**device, "country": country}, "signed_in", language)
+        assert rung[-1][1] == line
     suffix, body = calls[0]
     assert suffix == "/new-device" and all(call == calls[0] for call in calls)
     assert set(body) == {"id", "kind", "locale", "token", "device", "account", "at", "utc_offset_minutes", "country", "ip", "seen"}

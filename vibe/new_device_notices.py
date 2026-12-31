@@ -8,7 +8,10 @@ wrote down itself. ``docs/plans/new-device-sign-in.md``.
 from __future__ import annotations
 
 from datetime import datetime
+from functools import cache
+import json
 import logging
+from pathlib import Path
 import time
 
 from sqlalchemy import func, select
@@ -81,12 +84,20 @@ def _settle(row, answer, now):
         conn.execute(mails.update().where(*mine).values(next_at=now + pause))
 
 
+@cache
+def _country_names() -> dict[str, list[str]]:
+    """``[English, Chinese]`` by code, as ``Intl.DisplayNames`` has them, which the pages and the mail ask."""
+    return json.loads((Path(__file__).parent / "data" / "country_names.json").read_text(encoding="utf-8"))
+
+
 def _ring(device, kind, language) -> None:
     from core.web_push_notifications import push_new_device
     from vibe.i18n import t
 
     clock = datetime.fromtimestamp(device["first_at"]).strftime("%H:%M")
-    line = t("newDevice.line", language, device=device["display_name"] or t("newDevice.unknown", language), time=clock)
+    names = _country_names().get(device["country"] or "")
+    line = t("newDevice.line" if names else "newDevice.linePlain", language, device=device["display_name"] or t("newDevice.unknown", language),
+             time=clock, **({"country": names[language == "zh"]} if names else {}))
     key, asks = device["key"], kind == "asks"
 
     def still_there() -> bool:
