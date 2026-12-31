@@ -7,7 +7,7 @@ import { Trans, useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
 import { Button } from '../ui/button';
-import { recordFrom, timeParts } from './format';
+import { recordFrom, recordSeen, timeParts } from './format';
 import type { DeviceKind, DeviceRecord } from './types';
 
 /** A device as it is spoken of everywhere. */
@@ -22,9 +22,6 @@ export type NewDevice = {
 const SECURITY_URL = 'https://avibe.bot/app/account/security';
 const kindIcon = { host: Laptop, iphone: Smartphone, desktop: Monitor, browser: Globe, other: MonitorSmartphone } as const;
 
-/** How this Avibe knows the address. */
-export const recordSeen = (t: TFunction, record: DeviceRecord): string | null =>
-  record.seen ? t(record.seen === 'direct' ? 'devices.guard.seen.direct' : 'devices.guard.seen.tunnel') : null;
 /** A time with its date, for what is read on another day than it was written. */
 const datedTime = (t: TFunction, language: string, iso: string): string => {
   const parts = timeParts(iso, language);

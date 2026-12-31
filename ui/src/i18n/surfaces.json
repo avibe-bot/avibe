@@ -949,7 +949,9 @@
     "devices.unbind.done",
     "devices.unbind.notChanged",
     "devices.unbind.thatComputer",
-    "devices.guard",
+    "devices.guard.facts",
+    "devices.guard.strike",
+    "devices.guard.activity",
     "domainField"
   ],
   "agents": [
@@ -2051,7 +2053,9 @@
     "devices.unbind.nameKeptNamed",
     "devices.unbind.nameKeptDaysNamed_one",
     "devices.unbind.nameKeptDaysNamed_other",
-    "devices.unbind.nameKeptPlainNamed"
+    "devices.unbind.nameKeptPlainNamed",
+    "devices.guard.seen.direct",
+    "devices.guard.seen.tunnel"
   ],
   "agentsHarness": [
     "agents.graph.status.active",

@@ -14,7 +14,7 @@ const page = (name: string, title: string, state: StrikeState, size = { width: 3
   render: () => <StrikePage device={device} host="max-app.avibe.bot" state={state} />,
 });
 
-export default frames([
+const designFrames = frames([
   page('link-phone', '手机 · 邮件里的按钮打开的一页：打开它什么都不会发生', 'ask'),
   page('link-done-phone', '手机 · 点了「让它退出」', 'done'),
   page('link-used-phone', '手机 · 这个链接用过了', 'used'),
@@ -22,3 +22,5 @@ export default frames([
   page('link-gone-phone', '手机 · 这台设备已经不在了', 'gone'),
   page('link-desktop', '桌面 · 同一页', 'ask', { width: 1280, height: 800 }),
 ]);
+
+export default designFrames;
