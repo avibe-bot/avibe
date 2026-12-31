@@ -3450,7 +3450,9 @@ class TurnCorrelationRegistry:
             )
             if decision.action == "fallback" and decision.reason is not None:
                 if decision.reason == "model_unavailable" and "upstream_error_code" not in detail:
-                    observed = next((code for code in machine_error_codes(outcome) if code in MODEL_UNAVAILABLE_CODES), None)
+                    codes = machine_error_codes(outcome)
+                    observed = next((code for code in codes if code in MODEL_UNAVAILABLE_CODES), None) or next(
+                        (code for code in codes if code in UPSTREAM_MACHINE_ERROR_CODES), None)
                     if observed:
                         detail["upstream_error_code"] = observed
                 trace.failed_attempts.append(

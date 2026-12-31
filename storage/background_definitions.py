@@ -659,6 +659,19 @@ class _BackgroundDefinitionsMixin:
                 # removed, and the ownership sweep stops the job, so the command never
                 # runs unowned and no follow-up targets the dead Session.
                 values["deleted_at"] = bg._utc_now_iso()
+            if target.get("speaks_by_send") is True and target.get("partner_private") is not True:
+                import json
+
+                from storage.agent_session_rows import is_bot_session
+                from storage.job_watch_privacy import origin_turn_is_partner_private
+
+                sid = values.get("session_id")
+                if sid and (is_bot_session(conn, sid) or origin_turn_is_partner_private(conn, sid, target)):
+                    raw_meta = values.get("metadata_json")
+                    parsed_meta = bg._json_loads(raw_meta, None) if isinstance(raw_meta, str) else None
+                    if isinstance(parsed_meta, dict) and isinstance(parsed_meta.get(bg.WATCH_TARGET_METADATA_KEY), dict):
+                        parsed_meta[bg.WATCH_TARGET_METADATA_KEY]["partner_private"] = True
+                        values["metadata_json"] = json.dumps(parsed_meta, ensure_ascii=False, separators=(",", ":"))
             bg.upsert_definition_in_connection(conn, values, expect=None, definition_type="watch")
         return str(values["id"])
 
@@ -830,6 +843,37 @@ class _BackgroundDefinitionsMixin:
             ).first()
             if unsettled is not None:
                 return False
+            job_target = bg.watch_job_target(payload.get("metadata"))
+            sid = values.get("session_id")
+            if job_target is not None and job_target.get("speaks_by_send") is True and sid:
+                import json
+
+                from storage.agent_session_rows import is_bot_session
+                from storage.job_watch_privacy import only_that_it_ended, origin_turn_is_partner_private
+
+                stored_private = (
+                    conn.exec_driver_sql(
+                        """SELECT json_type(
+                               CASE WHEN json_valid(metadata_json) THEN metadata_json END,
+                               '$.watch_target.partner_private'
+                           ) FROM run_definitions WHERE id = ? LIMIT 1""",
+                        (values["id"],),
+                    ).scalar()
+                    == "true"
+                )
+                is_partner_private = (
+                    job_target.get("partner_private") is True
+                    or stored_private
+                    or origin_turn_is_partner_private(conn, sid, job_target)
+                )
+                if is_partner_private:
+                    raw_meta = values.get("metadata_json")
+                    parsed_meta = bg._json_loads(raw_meta, None) if isinstance(raw_meta, str) else None
+                    if isinstance(parsed_meta, dict) and isinstance(parsed_meta.get(bg.WATCH_TARGET_METADATA_KEY), dict):
+                        parsed_meta[bg.WATCH_TARGET_METADATA_KEY]["partner_private"] = True
+                        values["metadata_json"] = json.dumps(parsed_meta, ensure_ascii=False, separators=(",", ":"))
+                    if not is_bot_session(conn, sid):
+                        run_values = only_that_it_ended(run_values, values["id"])
             if not bg.upsert_definition_in_connection(
                 conn, values, expect=expect, definition_type="watch", extra_predicates=extra_predicates,
             ):

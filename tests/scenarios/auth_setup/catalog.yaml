@@ -688,6 +688,16 @@ scenarios:
     reason: The command runs as a process at a terminal of its own, through the real reset, claim, journal and publication. An Agent is refused. The move itself is made at avibe.bot and tested there.
     supporting_tests:
       - tests/test_remote_login_move.py
+  - id: AUTH-SETUP-966
+    name: A computer whose binding has lost its credentials gets the same Avibe back by signing in, and only that one
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_a_damaged_binding_gets_its_avibe_back_by_signing_in
+    reason: The page's own requests at the computer and those of a signed-in device at its address, through the real admission, claim, journal, publication and registry, on a home that knows its address. Another Avibe is declined and changes nothing. Only avibe.bot and avault are peers; the sign-in itself is made at avibe.bot and tested there.
+    supporting_tests:
+      - tests/test_remote_sign_in_again.py
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered
@@ -1953,7 +1963,7 @@ scenarios:
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 keeps a generic 503/network failure out of /setup when GET /health reports phase=database_migrating and rechecks when phase clears even if /ready is 401
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 still routes a truly unconfigured instance (setup_state.needs_setup=true) to /setup
   - id: AUTH-SETUP-942
-    name: OpenCode V2 OAuth propagates attemptID across code completion, cancellation, runtime apply, and Settings readback
+    name: OpenCode V2 OAuth applies the completed attempt and cancels a second submitted code before dispatch
     status: covered
     kind: happy_path
     layer: scenario

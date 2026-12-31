@@ -13,7 +13,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from core import mail_failures, mail_lines, mail_names
 from core.agent_input import mail_failure_notice_text, mail_notice_text
-from core.bots import bot_session_id
+from storage.agent_session_rows import bot_session_id_for_handle
 from core.inbox_events import bus
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
 from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _notice_id, _telling, _unread_count, _unread_outside, mailbox_enabled, numbered
@@ -75,7 +75,7 @@ def _has_newer_unread_letter(conn: Connection, bot: str, boundary: object, *, te
 def _retired_unseen_delivery(conn: Connection, bot: str, delivery_id: str) -> bool:
     d = message_deliveries.c
     history = conn.scalar(select(d.delivery_history_json).where(
-        d.id == delivery_id, d.session_id == bot_session_id(bot), d.state == "retired", d.message_id.is_(None),
+        d.id == delivery_id, d.session_id == bot_session_id_for_handle(conn, bot), d.state == "retired", d.message_id.is_(None),
     ))
     if not history:
         return False
@@ -115,7 +115,7 @@ def notify_arrival(engine: Engine, bot_handle: str) -> None:
 
 
 def _eligible(conn: Connection, bot: str) -> bool:
-    return bool(mail_names.letters_released(conn) and visible_bot_session_agent_id(conn, bot_session_id(bot))
+    return bool(mail_names.letters_released(conn) and visible_bot_session_agent_id(conn, bot_session_id_for_handle(conn, bot))
                 and (mail_names.open_generation(conn) or conn.scalar(mail_lines.pending(bot))))
 
 
@@ -144,7 +144,7 @@ def _owed(conn: Connection, bot: str, *, failed: bool = False) -> bool:
     terminal_at = conn.scalar(select(t.terminal_at).join_from(
         message_deliveries, session_turns, t.id == d.turn_id,
     ).where(
-        d.id == delivery_id, d.session_id == bot_session_id(bot), d.state == "accepted",
+        d.id == delivery_id, d.session_id == bot_session_id_for_handle(conn, bot), d.state == "accepted",
         t.session_id == d.session_id, t.state == "terminal", t.start_receipt_outcome == "accepted",
     ))
     return bool(terminal_at) and _has_newer_unread_letter(conn, bot, boundary, terminal_at=terminal_at)
@@ -204,7 +204,7 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
 
 def _admit(conn: Connection, bot: str, text: str, delivery_id: str) -> dict:
     envelope = InputEnvelope(
-        session_id=bot_session_id(bot), scope_id=None, sender=InputSender("harness"), kind="harness",
+        session_id=bot_session_id_for_handle(conn, bot), scope_id=None, sender=InputSender("harness"), kind="harness",
         provenance=InputProvenance(source="harness", origin="harness", trigger="mail"),
         text=text, dispatch_text=text, to_bot=True,
         metadata={"scheduled_provenance": {"platform_specific": {"task_trigger_kind": "mail"}}},
@@ -235,7 +235,7 @@ class MailNoticeHandler:
             bots = conn.scalars(query.order_by("bot").limit(limit + 1)).all()
             items = []
             for bot in bots[:limit]:
-                sid = bot_session_id(bot)
+                sid = bot_session_id_for_handle(conn, bot)
                 owed = not ordinary or conn.scalar(mail_lines.pending(bot)) or _next_notice(conn, bot)
                 blocked = (not owed or not visible_bot_session_agent_id(conn, sid)
                            or deliveries.active_turn(conn, sid) is not None
@@ -248,15 +248,18 @@ class MailNoticeHandler:
 
         bot = item.observation
 
-        def still_enabled() -> bool:
+        def resolve_session() -> str | None:
             with self.manager._sqlite_engine().connect() as conn:
-                return _eligible(conn, bot)
+                if not _eligible(conn, bot):
+                    return None
+                return bot_session_id_for_handle(conn, bot)
 
-        if not await asyncio.to_thread(still_enabled):
+        sid = await asyncio.to_thread(resolve_session)
+        if not sid:
             return
         try:
             await self.manager.deliver(DeliveryRequest(
-                session_id=bot_session_id(bot), priority="p3", has_content=True,
+                session_id=sid, priority="p3", has_content=True,
                 reserve_when_idle=lambda conn: _reserve(conn, bot),
             ))
         except IdleReservationDeferred:

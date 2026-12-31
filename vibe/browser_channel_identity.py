@@ -210,6 +210,15 @@ def _custody_matches(checkpoint, active, epoch):
                for item in (checkpoint.ack, checkpoint.put))
 
 
+def registered_epoch() -> str | None:
+    """The pairing that this computer's browser key was made under, as its file says; ``None`` where it says nothing."""
+    try:
+        state = _read_key()
+        return state["active"]["pairing_epoch"] if state and state["active"] else None
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
 def custody_intact(db, checkpoint, epoch):
     """Inspect local evidence only; never invoke the custody helper during readback."""
     state = _read_key()

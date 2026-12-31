@@ -1,6 +1,8 @@
 import { createRoot } from 'react-dom/client';
 import { createHashRouter, RouterProvider } from 'react-router-dom';
 import { ApiProvider, type WorkbenchProject } from '../../src/context/ApiContext';
+import { BotRosterProvider } from '../../src/context/BotRosterProvider';
+import { BotsProvider } from '../../src/context/BotsProvider';
 import { WorkbenchProjectsProvider } from '../../src/context/WorkbenchProjectsProvider';
 import { WorkbenchInboxContext } from '../../src/context/WorkbenchInboxContext';
 import { InstanceAuthorizationContext } from '../../src/context/InstanceAuthorizationContext';
@@ -38,6 +40,19 @@ const invalidate = () => streams.forEach((stream) => stream.dispatchEvent(new Me
 })));
 window.addEventListener('storage', (event) => { if (event.key === storageKey) invalidate(); });
 
+// Five topic rows per expanded project keep the neighbor header inside the
+// 664px phone viewport while still overflowing `#app-shell-scroll` for swipe-scroll tests.
+const SESSIONS_PER_PROJECT = 5;
+const sessionsOf = (projectId: string) => Array.from({ length: SESSIONS_PER_PROJECT }, (_, index) => ({
+  id: `${projectId}-session-${index}`, title: `Conversation ${index + 1}`, project_id: projectId,
+  scope_id: projects.find((p) => p.id === projectId)?.scope_id ?? null, status: 'active', agent_status: 'idle',
+  agent_id: null, agent_name: null, agent_backend: 'vibey',
+  pinned: false, visibility: 'foreground', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
+  last_active_at: '2026-01-01T00:00:00Z', metadata: {},
+  partner: null, sorted_at: '2026-01-01T00:00:00Z', sentence: null,
+  capabilities: { can_chat: true, can_move: true, can_edit: true }, unread: 0,
+}));
+
 // Hermetic transport: the actual API client/provider and both real project
 // surfaces run here, but no request can reach a workstation Avibe service.
 window.fetch = async (input, init) => {
@@ -48,6 +63,9 @@ window.fetch = async (input, init) => {
   // opens a stream. A local answer without `event_stream_transport` (an older
   // Runtime) selects EventSource, which is this fixture's event transport.
   if (url.pathname === '/api/session') return reply({ remote: false });
+  if (url.pathname === '/api/config') return reply({ language: 'en' });
+  if (url.pathname === '/api/bots') return reply({ ok: true, bots: [] });
+  if (url.pathname === '/api/archived-chats') return reply({ total: 0, rows: [], next: null });
   if (url.pathname === '/api/projects/order') {
     const payload = JSON.parse(String(init?.body));
     if (JSON.stringify(payload.expected_order) !== JSON.stringify(readProjects().map((p) => p.id))) {
@@ -57,15 +75,30 @@ window.fetch = async (input, init) => {
     invalidate();
     return reply({ projects: readProjects() });
   }
+  if (url.pathname === '/api/topic-list') {
+    const open: Record<string, { rows: ReturnType<typeof sessionsOf>; next: null; unread_rest: number }> = {};
+    for (const entry of url.searchParams.getAll('open')) {
+      const place = entry.split(':')[0];
+      if (place && place !== 'root') {
+        open[place] = { rows: sessionsOf(place), next: null, unread_rest: 0 };
+      }
+    }
+    return reply({
+      root: { rows: [], next: null, unread_rest: 0, total: 0, unread: 0 },
+      projects: readProjects().map((p) => ({ ...p, total: SESSIONS_PER_PROJECT, unread: 0 })),
+      open,
+      unread_projects: {},
+    });
+  }
+  if (url.pathname === '/api/topic-list/page') {
+    const place = url.searchParams.get('place') ?? '';
+    const rows = place && place !== 'root' ? sessionsOf(place) : [];
+    return reply({ rows, next: null, unread_rest: 0, total: rows.length, unread: 0 });
+  }
   if (url.pathname === '/api/projects' || url.pathname === '/api/workbench/projects-bootstrap') return reply({ projects: readProjects(), sessions: {} });
   if (url.pathname === '/api/sessions') {
-    const projectId = url.searchParams.get('project_id');
-    return reply({ sessions: Array.from({ length: 8 }, (_, index) => ({
-      id: `${projectId}-session-${index}`, title: `Conversation ${index + 1}`, project_id: projectId,
-      scope_id: projects.find((p) => p.id === projectId)?.scope_id, status: 'active', agent_status: 'idle',
-      pinned: false, visibility: 'foreground', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
-      last_active_at: '2026-01-01T00:00:00Z', metadata: {},
-    })), next_before_id: null });
+    const projectId = url.searchParams.get('project_id') ?? '';
+    return reply({ sessions: projectId ? sessionsOf(projectId) : [], next_before_id: null });
   }
   return reply({});
 };
@@ -75,7 +108,7 @@ export function Fixture() {
     remote: false, instanceKind: null, instanceRole: 'owner',
     capabilities: { ...OWNER_INSTANCE_CAPABILITIES, can_read_instance: false },
   }}><ToastContext.Provider value={{ showToast: noop }}><ApiProvider><UnsavedChangesProvider>
-    <WorkbenchProjectsProvider><WorkbenchInboxContext.Provider value={{
+    <BotRosterProvider><BotsProvider><WorkbenchProjectsProvider><WorkbenchInboxContext.Provider value={{
       inboxSessions: [], unreadBySession: {}, totalUnread: 0, unreadSessions: 0,
       badgeTotal: 0, nextCursor: null, feedStatus: 'loaded',
       loading: false, loadingMore: false, refresh: async () => {}, loadMore: async () => {},
@@ -85,7 +118,7 @@ export function Fixture() {
         <aside className="hidden h-full w-64 shrink-0 border-r border-border md:flex" data-testid="desktop-tree"><WorkbenchSidebar /></aside>
         <main id="app-shell-scroll" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 md:hidden" data-testid="mobile-tree"><ProjectsPage /></main>
       </div>
-    </WindowManagerContext.Provider></WorkbenchInboxContext.Provider></WorkbenchProjectsProvider>
+    </WindowManagerContext.Provider></WorkbenchInboxContext.Provider></WorkbenchProjectsProvider></BotsProvider></BotRosterProvider>
   </UnsavedChangesProvider></ApiProvider></ToastContext.Provider></InstanceAuthorizationContext.Provider>;
 }
 // The app loads these with the chat page and the first-screen prefetch.

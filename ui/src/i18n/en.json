@@ -4556,6 +4556,8 @@
     "sandbox_request_timeout": "There was no answer in time. Please try again.",
     "setup_window_closed": "The setup window closed. Please try again.",
     "sandbox_ready_timeout": "The verified Vault sandbox did not start. Check your connection, update Avibe, and retry.",
+    "context_replay_state_unavailable": "This browser couldn't save a record of this confirmation, so nothing was approved, signed or shown. Check that site storage isn't blocked or full and your device clock is right, then try again.",
+    "context_replay_contention": "Another Avibe window was confirming a Vault step at the same time, so this step didn't finish. Close extra windows or wait a moment, then try again.",
     "vault_passkey_reset_protected_items_exist": "This vault still has Protected items, so the passkey can't be reset.",
     "vault_passkey_reset_conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
     "vault_passkey_not_configured": "No passkey is set up for this vault.",
@@ -6486,7 +6488,9 @@
         "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
-      }
+      },
+      "bodyFromChat": "Its conversation and memory are kept. It goes back to “{{project}}” as the topic “{{title}}”, and you can go on there.",
+      "bodyFromChatNoProject": "Its conversation and memory are kept. It goes back to being the topic “{{title}}”, in no Project, and you can go on there."
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",
     "menu": {
@@ -6638,6 +6642,23 @@
       "failed": "The sample did not play. Tap again.",
       "speaking": "Speaking",
       "unsaved": "It was not saved. Tap again."
+    },
+    "fromChat": {
+      "menu": "Turn into a Bot",
+      "otherProgram": "Only a Vibey topic can become a Bot. This one runs on {{backend}}.",
+      "title": "Turn into a Bot",
+      "description": "Its conversation and memory are kept; this becomes its main chat. It moves from “{{project}}” to your Bots.",
+      "descriptionNoProject": "Its conversation and memory are kept; this becomes its main chat. It appears among your Bots.",
+      "viewersNotice": "Viewers of this Avibe will see this conversation, including what was said before.",
+      "later": "Face and role can be changed later.",
+      "confirm": "Turn into a Bot",
+      "done": "{{name}} is a Bot now",
+      "failed": "It did not work. Try again.",
+      "name": "Name",
+      "namePlaceholder": "e.g. Chief Security Officer",
+      "nameRequired": "Give the Bot a name.",
+      "full": "Up to {{max}} Bots, not counting {{main}}. Remove one to add another.",
+      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {
@@ -7927,6 +7948,16 @@
     },
     "pendingSend": {
       "sending": "Sending…"
+    },
+    "aloud": {
+      "read": "Read aloud",
+      "stop": "Stop",
+      "waiting": "About to read",
+      "speaking": "Reading aloud",
+      "usedUp": "Used up for this month. Back on {{date}}",
+      "failed": "It was not read. Tap again",
+      "recording": "You are recording. Tap again after",
+      "nothing": "Nothing here to read aloud"
     }
   },
   "vaults": {
@@ -9699,7 +9730,14 @@
       "deny": "Don't allow",
       "saveFailed": "Couldn't save your choice. Try again.",
       "settingTitle": "Voice input",
-      "settingDescription": "A third-party AI speech service turns what you say into text; avibe.bot doesn't keep your recordings. Applies to your account on this Avibe."
+      "settingDescription": "A third-party AI speech service turns what you say into text; avibe.bot doesn't keep your recordings. Applies to your account on this Avibe.",
+      "both": {
+        "title": "Turn on voice?",
+        "body": "What you say goes to a third-party AI service to be turned into text, with a little of the current conversation. When you tap “Read aloud”, that message’s text goes to the same service to be turned into speech; it can contain personal content such as health data.",
+        "details": "Recordings and text go through avibe.bot to Alibaba Cloud Model Studio (Singapore), where they are turned into text and tidied, or turned into speech. avibe.bot keeps neither. The provider keeps them for a while; see the privacy policy. You can change this anytime in Settings › General.",
+        "settingTitle": "Voice",
+        "settingDescription": "A third-party AI service turns what you say into text and reads messages aloud; avibe.bot keeps neither. Applies to your account on this Avibe."
+      }
     }
   },
   "mcpHub": {
@@ -11096,7 +11134,7 @@
         "notMine": "{{avibe}} is not mine",
         "notMineHint": "All partners of that Avibe leave, and their letters go to Junk.",
         "notMineFriendHint": "It stays in your contacts, among the others you added.",
-        "keyChanged": "This Avibe has another key, and letters with it have stopped. You may have reinstalled it, or somebody may be posing as it."
+        "keyChanged": "This Avibe has another key, and letters to it have stopped. You may have reinstalled it, or somebody may be posing as it."
       },
       "gone": {
         "subtitle": "You said that this one is not yours.",
@@ -11229,7 +11267,7 @@
       "inviteHint": "Give a friend or colleague one of your Bots' addresses, and they can write to it. You can also tap \"Add\" and enter their address.",
       "myOtherAvibe": "My other Avibe",
       "row": {
-        "stopped": "Its key changed; letters have stopped",
+        "stopped": "Its key changed; letters to it have stopped",
         "paused": "Paused",
         "dealingWithTime": "Writing with {{partner}} · {{time}}",
         "dealing": "Writing with {{partner}}",
@@ -11250,7 +11288,7 @@
         "addressLabel": "Address",
         "keyLabel": "Mail key",
         "keySince": "Unchanged since {{date}}",
-        "keyStoppedShort": "Its key changed; letters have stopped.",
+        "keyStoppedShort": "Its key changed; letters to it have stopped.",
         "addedByOwner": "{{date}}, added by you",
         "addedByBot": "{{date}}, added by {{bot}}",
         "addedByThem": "{{date}}, requested by them, approved by you",
@@ -11258,7 +11296,8 @@
         "addedByBotNoDate": "Added by {{bot}}",
         "addedByThemNoDate": "Requested by them, approved by you",
         "ownUnknown": "Only that Avibe knows what it is doing or waiting on.",
-        "stoppedNotice": "Its key changed, so letters have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"Remove from Contacts\" and add it again.",
+        "stoppedNotice": "It has a new key. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"Add again\". Until then, letters to it are stopped, and letters from it are kept under Strangers.",
+        "addAgain": "Add again",
         "edit": "Edit name and note",
         "remove": "Remove from Contacts",
         "removing": "Removing…",
@@ -11411,10 +11450,10 @@
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
           "avibe": "From another Avibe, not in Contacts",
-          "new_key": "A Bot wrote to it before, but its key has changed"
+          "new_key": "Its key has changed"
         },
         "facts": {
-          "new_key": "{{partner}} wrote to it before, but its key has changed, so somebody else may be writing now. So it lies here like a stranger’s letter, and {{partner}} was not woken."
+          "new_key": "The key of this address has changed, and somebody else may be writing. So for now it is kept here like a stranger’s letter, and {{partner}} was not woken."
         },
         "add": "Add to Contacts",
         "block": "Block",

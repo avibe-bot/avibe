@@ -1185,7 +1185,7 @@ const MessageRowInner = memo(function MessageRowInner({
               onRevisionShown={onRevisionShown}
             />
           )}
-          <MessageMarks own={false} reactions={message.reactions} onReact={reactHere} />
+          <MessageMarks own={false} messageId={message.id} reactions={message.reactions} onReact={reactHere} />
           {isAgent && <WordMarks message={message} canReact={Boolean(onReact)} />}
         </div>
       ) : null}

@@ -50,7 +50,10 @@ from storage.agent_session_rows import (
     SESSION_SPEED_FAST,
     SESSION_SPEED_METADATA_KEY,
     WORKSPACE_NOTICE_SESSION_ID,
+    _bot_session_id_column,
+    bot_handle_for_session,
     bot_route_row,
+    bot_session_id_for_handle,
     bot_session_ids,
     create_agent_session_row,
     deliberate_session_title,
@@ -156,10 +159,10 @@ def partner_handles(conn: Connection, ids: set[str]) -> dict:
 
 def _partner_facts(conn, agent_id, handle) -> dict[str, Any]:
     """What a topic says about the partner who answers in it, read from its permanent Session."""
-    sid = f"ses_{handle}"
+    sid = bot_session_id_for_handle(conn, handle) if handle else None
     c = agent_sessions.c
-    row = conn.execute(select(agent_sessions).where(c.id == sid)).mappings().first() if handle else None
-    if not row or visible_bot_session_agent_id(conn, sid) != agent_id:
+    row = conn.execute(select(agent_sessions).where(c.id == sid)).mappings().first() if sid else None
+    if not row or not sid or visible_bot_session_agent_id(conn, sid) != agent_id:
         return {"person_id": None}
     metadata = _load_metadata(row["metadata_json"])
     facts = {key: row[key] for key in ("agent_id", "agent_name", "agent_backend", "agent_variant", "model",
@@ -219,7 +222,8 @@ def _row_to_payload(
     speed = session_speed(metadata)
     edited = metadata.get("context_edited") is True
     if not include_local_details:
-        metadata = {}
+        kind = metadata.get(MAIN_SESSION_METADATA_KEY)
+        metadata = {MAIN_SESSION_METADATA_KEY: kind} if kind in (MAIN_SESSION_METADATA_VALUE, BOT_SESSION_METADATA_VALUE) else {}
     return {
         **({"context_edited": True} if edited else {}),
         "id": row["id"],
@@ -834,7 +838,7 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
 
     reserve_write_lock(conn)
     handle = partner_handles(conn, {agent_id}).get(agent_id)
-    if not handle or visible_bot_session_agent_id(conn, f"ses_{handle}") != agent_id:
+    if not handle or visible_bot_session_agent_id(conn, bot_session_id_for_handle(conn, handle)) != agent_id:
         raise LookupError("partner_not_found")
     if project_id is not None and not project_access_service.is_active_project(conn, project_id):
         raise LookupError("project_not_found")
@@ -1387,10 +1391,10 @@ def _bot_session_repairs(
 
 def _current_bot_session_agent(conn: Connection, session_id: str) -> Mapping[str, Any] | None:
     """Resolve the handle independently of the Session's possibly damaged Agent reference."""
-    from core.bots import bot_handle_for_session_id, is_valid_handle
+    from core.bots import is_valid_handle
     from core.vibe_agents import VibeAgentStore, is_main_bot_agent
 
-    handle = bot_handle_for_session_id(session_id)
+    handle = bot_handle_for_session(conn, session_id)
     if not is_valid_handle(handle):
         return None
     metadata = case((func.json_valid(agents.c.metadata_json), agents.c.metadata_json), else_="{}")
@@ -1398,6 +1402,7 @@ def _current_bot_session_agent(conn: Connection, session_id: str) -> Mapping[str
         select(agents).where(
             agents.c.enabled == 1, agents.c.archived_at.is_(None), agents.c.backend == "vibey",
             func.json_extract(metadata, "$.bot.handle") == handle,
+            _bot_session_id_column() == session_id,
             func.json_extract(metadata, "$.bot.removed_at").is_(None),
         ).limit(2)
     ).mappings().all()
@@ -1476,7 +1481,7 @@ def ensure_bot_session(
     context = require_instance_role(authorization_context, "member")
     if desktop_mini_owner_key(context) is None:
         raise ProjectAccessDeniedError
-    from core.bots import bot_handle_for_session_id, is_valid_handle
+    from core.bots import bot_from_agent, is_valid_handle
     from core.vibe_agents import VibeAgentStore, is_builtin_default_agent
 
     query = select(agent_sessions).where(agent_sessions.c.id == session_id)
@@ -1493,12 +1498,16 @@ def ensure_bot_session(
             if not needs_repair:
                 return get_session(conn, session_id, authorization_context=context)
 
-    handle = bot_handle_for_session_id(session_id)
+    handle = bot_handle_for_session(conn, session_id)
     location = BotSessionHome.capture().location(handle) if is_valid_handle(handle) else None
     reserve_write_lock(conn)
     row = conn.execute(query).mappings().first()
     agent = _current_bot_session_agent(conn, session_id)
-    if agent is None or location is None or location.workdir != workdir:
+    bot_record = bot_from_agent(VibeAgentStore._from_row(agent)) if agent is not None else None
+    expected_workdir = bot_record.session_workdir if (bot_record and bot_record.from_chat) else (
+        location.workdir if location is not None else None
+    )
+    if agent is None or location is None or expected_workdir != workdir:
         if row is not None and row["status"] == "archived":
             raise MainSessionArchivedError()
         raise MainSessionInvariantError("the reserved session does not identify its current Bot and directory")
@@ -1808,11 +1817,10 @@ def update_session(
     ``system`` itself is not assignable in the other direction either: see the
     ``visibility`` branch below.
     """
-    # A Bot may be reconnected concurrently. Only its namespace needs the role decided under lock.
-    if is_bot_session_id(session_id):
-        reserve_write_lock(conn)
-    is_bot_session_row = is_bot_session(conn, session_id)
     authorization = require_instance_role(authorization_context, "member")
+    # A Bot may be promoted or reconnected concurrently; resolve its role under lock.
+    reserve_write_lock(conn)
+    is_bot_session_row = is_bot_session(conn, session_id)
     requested_fields = {
         name
         for name, value in (
@@ -1831,7 +1839,6 @@ def update_session(
         if value is not _UNSET
     }
     if is_partner_topic(session_id):
-        reserve_write_lock(conn)
         if not project_access_service.can_read_partner_topic(conn, authorization):
             raise LookupError("not_found")
         if requested_fields - {"title", "pinned", "scope_id"} or (
@@ -1842,8 +1849,6 @@ def update_session(
         is_bot_session_row and not requested_fields.issubset(BOT_SESSION_UPDATABLE_FIELDS)
     ):
         raise ReservedSessionError(str(session_id))
-    if not is_bot_session_id(session_id):
-        reserve_write_lock(conn)
     existing = conn.execute(
         select(
             agent_sessions.c.id,

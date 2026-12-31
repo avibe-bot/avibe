@@ -49,9 +49,9 @@ class Spoken:
     instead: int | None = None
 
 
-def _word(sid, mid, number, answers, app_room=None):
+def _word(sid, mid, number, answers, app_room=None, *, conn=None):
     kind = 'app' if app_room else 'room' if mid else 'session'
-    return Spoken(kind, sid, mid, number, answers, f'{app_room or rooms.address_of(sid)}/{number}')
+    return Spoken(kind, sid, mid, number, answers, f'{app_room or rooms.address_of(sid, conn=conn)}/{number}')
 
 
 def spoken(conn: Connection, turn_id: str, since: str | None = None) -> list[Spoken]:
@@ -59,7 +59,7 @@ def spoken(conn: Connection, turn_id: str, since: str | None = None) -> list[Spo
     rows = conn.exec_driver_sql(f'''SELECT n.receiver_session_id, n.room_message_id, n.number, n.answers,
         json_extract(m.metadata_json, '$.{APP_ROOM}'), json_extract(m.metadata_json, '$.carried.code')
         FROM agent_messages n LEFT JOIN messages m ON m.id=n.room_message_id WHERE n.sender_turn_id=? AND n.created_at > ? ORDER BY n.number''', (turn_id, since or '')).all()
-    return [_word(*row[:5]) for row in rows if row[5] not in _NOT_THERE]
+    return [_word(*row[:5], conn=conn) for row in rows if row[5] not in _NOT_THERE]
 
 
 class RoomRefused(Refused):
@@ -75,7 +75,7 @@ def _reference(conn, sid, target):
     if type(target) is int and 0 < target < 2**63:
         target = conn.exec_driver_sql('''SELECT room_message_id FROM agent_messages
             WHERE number=? AND receiver_session_id=? AND held_state='room' ''', (target, sid)).scalar()
-    error = RoomRefused('room_wrong_answer', address=rooms.address_of(sid), number=requested)
+    error = RoomRefused('room_wrong_answer', address=rooms.address_of(sid, conn=conn), number=requested)
     if not isinstance(target, str) or not target:
         raise error
     row = conn.exec_driver_sql('''SELECT id, type, context_seq FROM messages WHERE id=? AND session_id=?
@@ -117,7 +117,7 @@ def _live(conn, turn_id, call, *, marked=True):
         # A command of another backend has none of its own; that its Turn has begun was seen before (``speech_route._call_of``).
         if call.response_seq is None or turn_speech.live_call(turn_id, call):
             return
-    raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id))
+    raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id, conn=conn))
 
 
 def _keep(conn, sid, agent, text, turn, name, platform, app_room=None):
@@ -358,7 +358,7 @@ def prior(conn, caller, address, number, text, key) -> Spoken | None:
         return None
     if not saved.room_message_id or saved.fingerprint != _fingerprint(caller, address, number, text):
         raise RoomRefused('room_unavailable')
-    return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.answers, address if '::' in address else None)
+    return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.answers, address if '::' in address else None, conn=conn)
 
 
 def opened(conn, caller, text, key) -> Spoken | None:
@@ -406,7 +406,7 @@ def bring_out(conn: Connection, source: str, turn: str, unsaid, *, prepared) -> 
         row[TO_CARRY] = (turn, room, native)
     else:
         parsed = process_reply(without_citation_markers(unsaid.words), keep_file_links=True)
-        sid = rooms.spoken_in(source, unsaid.address)
+        sid = rooms.spoken_in(source, unsaid.address, conn=conn)
         if not sid or sid != source and conn.exec_driver_sql('SELECT status FROM agent_sessions WHERE id=?', (sid,)).scalar() != 'active':
             raise RoomRefused('room_not_found', address=unsaid.address)  # He has ended the topic, or it is gone.
         try:
@@ -468,14 +468,14 @@ def speak_in_app(conn: Connection, caller: CallInstance, room, number: int | Non
     _live(conn, turn, caller, marked=False)
     native = answered(conn, source, address, number) if number else None
     if _read(text, prepared, quick_replies=False).secret_requests:
-        raise RoomRefused('room_secret_request', address=address, handle=rooms.address_of(source))
+        raise RoomRefused('room_secret_request', address=address, handle=rooms.address_of(source, conn=conn))
     agent, name = _agent_of(conn, source, ran)
     row = _keep(conn, source, agent, text, turn, name, room.platform, app_room=room)
     if not row.get('number'):
         raise RoomRefused('room_unavailable')
     row[TO_CARRY] = (turn, room, native)
     _stamp(conn, caller, turn, row, source, key, _fingerprint(caller, address, number, text), number)
-    return _word(source, row['id'], row['number'], number, address)
+    return _word(source, row['id'], row['number'], number, address, conn=conn)
 
 
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
@@ -494,8 +494,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     if (saved := prior(conn, caller, address, number, text, key)):
         return saved
     turn, ran = _turn_of(conn, caller)
-    handle = rooms.address_of(source)
-    sid = rooms.spoken_in(source, address)
+    handle = rooms.address_of(source, conn=conn)
+    sid = rooms.spoken_in(source, address, conn=conn)
     main = sid == source
     app = main and turn_speech.chat_app(conn, sid) is not None
     if app and (not there or there[0] != turn):
@@ -539,7 +539,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         for link in process_reply(row['text'], keep_file_links=True).files:
             raise RoomRefused('room_file_refused', file=link.path, reason='not_registered')
     _stamp(conn, caller, turn, row, sid, key, fingerprint, answers)
-    word = _word(sid, row['id'], assigned, answers)
+    word = _word(sid, row['id'], assigned, answers, conn=conn)
     if todo:
         from core.todos import put_with
 

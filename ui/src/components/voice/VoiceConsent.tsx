@@ -17,6 +17,7 @@ import {
   knownVoiceConsent,
   noteVoiceStatus,
   refreshVoiceConsent,
+  useReadAloudOffered,
   useVoiceConsent,
   useVoiceConsentAsking,
 } from '../../lib/voiceConsent';
@@ -25,12 +26,15 @@ import {
 // ui/design: composer/voice-consent/*): one question per account on this Avibe, before the
 // microphone first opens. The body says where speech goes; "Learn more" opens the small print
 // (where it goes by name, retention, where to change it). Only Allow records a yes.
+//
+// Where a partner's messages can be read aloud, their text goes the same way under the same answer: the question and the
+// switch then say both (`both`). Elsewhere nothing here says a word of it.
 
 const VOICE_PRIVACY_URL = 'https://avibe.bot/privacy#voice';
 
 /** "Learn more" and the small print it opens: where speech goes by name, retention, where to
  *  change it, and the privacy policy. */
-function VoiceConsentDetails({ defaultExpanded }: { defaultExpanded: boolean }) {
+function VoiceConsentDetails({ both, defaultExpanded }: { both: boolean; defaultExpanded: boolean }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const detailsId = useId();
@@ -49,7 +53,7 @@ function VoiceConsentDetails({ defaultExpanded }: { defaultExpanded: boolean }) 
       </button>
       {expanded && (
         <p id={detailsId} className="text-xs leading-relaxed text-muted">
-          {t('voice.consent.details')}
+          {t(both ? 'voice.consent.both.details' : 'voice.consent.details')}
           <a href={VOICE_PRIVACY_URL} target="_blank" rel="noopener noreferrer" className="ml-1 text-accent-ink underline-offset-2 hover:underline">
             {t('voice.consent.privacyPolicy')}
           </a>
@@ -62,6 +66,7 @@ function VoiceConsentDetails({ defaultExpanded }: { defaultExpanded: boolean }) 
 /** The question, drawn as given. A dialog on a desktop, a sheet on a phone. */
 export function VoiceConsentDialog({
   open,
+  both = false,
   busy = false,
   defaultExpanded = false,
   onAllow,
@@ -69,6 +74,8 @@ export function VoiceConsentDialog({
   onClose,
 }: {
   open: boolean;
+  /** Messages can be read aloud here, so it says both. */
+  both?: boolean;
   busy?: boolean;
   /** Show the small print from the start (a design frame of it opened). */
   defaultExpanded?: boolean;
@@ -82,11 +89,11 @@ export function VoiceConsentDialog({
     <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
       <DialogContent className="max-w-sm" closeLabel={t('voice.dismiss')}>
         <DialogHeader>
-          <DialogTitle>{t('voice.consent.title')}</DialogTitle>
-          <DialogDescription className="text-sm leading-relaxed">{t('voice.consent.body')}</DialogDescription>
+          <DialogTitle>{t(both ? 'voice.consent.both.title' : 'voice.consent.title')}</DialogTitle>
+          <DialogDescription className="text-sm leading-relaxed">{t(both ? 'voice.consent.both.body' : 'voice.consent.body')}</DialogDescription>
         </DialogHeader>
         {/* Mounted with the dialog, so each opening starts with the small print closed. */}
-        <VoiceConsentDetails defaultExpanded={defaultExpanded} />
+        <VoiceConsentDetails both={both} defaultExpanded={defaultExpanded} />
         <DialogFooter>
           <Button variant="ghost" disabled={busy} onClick={onDeny}>{t('voice.consent.deny')}</Button>
           <Button variant="brand" disabled={busy} onClick={onAllow}>{t('voice.consent.allow')}</Button>
@@ -100,6 +107,7 @@ export function VoiceConsentDialog({
  *  (`gateVoicePress`, `askVoiceConsent`). */
 export function VoiceConsentHost() {
   const asking = useVoiceConsentAsking();
+  const both = useReadAloudOffered();
   const consent = useVoiceConsent();
   const { showToast } = useToast();
   const { t } = useTranslation();
@@ -138,6 +146,7 @@ export function VoiceConsentHost() {
   return (
     <VoiceConsentDialog
       open={asking && consent !== 'granted' && (consent !== undefined || readFailed)}
+      both={both}
       busy={busy}
       onAllow={() => answer('granted')}
       onDeny={() => answer('declined')}
@@ -150,6 +159,7 @@ export function VoiceConsentHost() {
 export function VoiceInputSetting() {
   const { t } = useTranslation();
   const consent = useVoiceConsent();
+  const both = useReadAloudOffered();
   const { showToast } = useToast();
   const [available, setAvailable] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -172,16 +182,17 @@ export function VoiceInputSetting() {
   // Shown where the reader can use voice here (the status read answers them).
   if (!available) return null;
   const enabled = consent === 'granted';
+  const title = t(both ? 'voice.consent.both.settingTitle' : 'voice.consent.settingTitle');
   return (
     <SettingsPanel
       variant="preference"
-      title={t('voice.consent.settingTitle')}
-      description={t('voice.consent.settingDescription')}
+      title={title}
+      description={t(both ? 'voice.consent.both.settingDescription' : 'voice.consent.settingDescription')}
       actions={(
         <ToggleSwitch
           enabled={enabled}
           disabled={busy || consent === undefined}
-          label={t('voice.consent.settingTitle')}
+          label={title}
           onClick={() => {
             if (!enabled) {
               askVoiceConsent();

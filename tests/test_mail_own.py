@@ -283,6 +283,46 @@ def test_another_key_never_joins_by_itself(his):
     assert three["state"] == "friend" and his.relay.keys["Three"].key_id in {key for _, key in his.relay.marks["Two"]}
 
 
+def test_what_one_of_his_own_writes_from_a_new_computer_waits_for_his_word(homes, his):  # noqa: F811
+    from tests.test_mail_strangers import _knows, _pair, _pull, _rows
+
+    _open(his)
+    his.open.discard("One")  # The new computer has nobody in its Contacts yet, so it writes as a stranger.
+    his.rounds(2, "Two")
+    assert [entry["avibe"] for entry in _group(his, "Two")[0]] == ["one"]
+    _knows(his, "Two", "One", **_pair())
+    _send(his, "from my new computer")
+    _pull(his)
+    assert [(r.stranger, r.quiet) for r in _rows(his, "Two")] == [("new_key", None)] and _wakes(his, "Two") == []
+    one = _group(his, "Two")[0][0]
+    assert one["state"] == "stopped" and _notices(his, "Two").count("mail.notice.ownKey") == 1
+    letter = _rows(his, "Two")[0].id
+    page = _api(his, "Two", "thread", id=letter)  # The answer is on its card: neither of the two buttons here could give it.
+    assert page["about"]["name"] is None and not page["addable"] and not page["blockable"]
+    _api(his, "Two", "own", id=one["id"], answer="mine")
+    his.rounds(2, "Two")
+    for ask in _group(his, "Two")[1]:
+        _api(his, "Two", "own", id=ask["id"], answer="mine")
+        his.rounds(2, "Two")
+    assert _group(his, "Two")[0][0]["state"] == "friend" and [r.stranger for r in _rows(his, "Two")] == [None]
+
+
+def test_one_that_is_no_longer_known_to_be_his_is_a_stranger_under_any_key(homes, his):  # noqa: F811
+    """While it is away its card is hidden, so nothing may send him there."""
+    from tests.test_mail_strangers import _knows, _pair, _pull, _rows
+
+    _open(his)
+    his.open.discard("One")
+    his.rounds(2, "Two")
+    with his.use("Two").engine.begin() as conn:
+        grants._put(conn, grants.Friends(his.store("Two")).scope, mail_own.AWAY, "One", {}, his.relay.now, due=his.relay.now + timedelta(days=30))
+    his.relay.owned["One"] = "nobody"
+    _knows(his, "Two", "One", **_pair())
+    _send(his, "hello")
+    _pull(his)
+    assert [(r.stranger, r.quiet) for r in _rows(his, "Two")] == [("avibe", None)] and "mail.notice.ownKey" not in _notices(his, "Two") and _wakes(his, "Two") == []
+
+
 def test_one_without_a_mailbox_makes_no_entry_and_is_not_looked_up_every_time(his):
     his.relay.owned["Three"] = "he"
     his.relay.override["own"] = (200, {"avibes": ["Three"]})

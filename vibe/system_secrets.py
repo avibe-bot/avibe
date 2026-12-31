@@ -8,12 +8,14 @@ import json
 import logging
 import os
 import secrets
+import stat
 import sys
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -27,7 +29,17 @@ from config.v2_config import (
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
 logger = logging.getLogger(__name__)
-REMOTE_ACCESS_SEALING_ENABLED = False
+
+
+def _remote_access_moves_on(platform: str) -> bool:
+    # Windows waits: a damaged binding cannot be cleared there yet.
+    return platform != "win32"
+
+
+REMOTE_ACCESS_SEALING_ENABLED = _remote_access_moves_on(sys.platform)
+# A version older than this form starts on a moved binding and keeps it, but remote access stays closed there. So
+# whoever may still go back to one is moved later.
+REMOTE_ACCESS_MOVE_WAIT_SECONDS = 7 * 24 * 3600
 REMOTE_FIELDS = tuple(item for item in FIELDS if item.group == 'remote.vibe_cloud')
 ACTIVE_FIELDS = tuple(item for item in FIELDS if item.group != "remote.vibe_cloud")
 
@@ -71,6 +83,18 @@ def remote_key_home() -> Path:
     or a computer nobody has signed in to, cannot stop Remote Access.
     """
     return paths.get_remote_access_key_dir()
+
+
+def _drop_unusable_key() -> None:
+    """A key file cut short opens nothing, and avault neither uses nor replaces it."""
+    key = remote_key_home() / "machine.key"
+    try:
+        found = key.lstat()
+        if stat.S_ISREG(found.st_mode) and found.st_size != 32:
+            key.unlink()
+            logger.warning("Removed the damaged Remote Access key file: all its credentials are sealed anew")
+    except FileNotFoundError:
+        pass
 
 
 def _store_of(key: str) -> dict[str, Path]:
@@ -132,12 +156,63 @@ def _section(doc: dict, item: CredentialField) -> dict:
     return node if isinstance(node, dict) else {}
 
 
+def _move_from() -> int | None:
+    """From when on a plaintext binding of this home may move; None while no valid note says it."""
+    try:
+        start = json.loads(read_snapshot(paths.get_remote_access_move_path(), encoding="utf-8"))["from"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return start if type(start) is int and start <= time.time() + REMOTE_ACCESS_MOVE_WAIT_SECONDS else None
+
+
+def _write_move_note(start: int, **more: bool) -> None:
+    write_atomic(paths.get_remote_access_move_path(), json.dumps({"from": start, **more}))
+
+
+def note_new_home() -> None:
+    """This version has just made the home's database: no earlier one has run here, so nobody goes back to one."""
+    from vibe.runtime import read_service_instance_lock_record
+
+    try:
+        # A command may do it before any service has run: the installer with a pairing key does.
+        _write_move_note(0, **({} if read_service_instance_lock_record() else {"before_first_start": True}))
+    except OSError:
+        logger.info("The note of a new home was not written; its remote access moves after the usual wait")
+
+
+def begin_move_wait_anew() -> None:
+    """The version that ran last cannot open the moved form, and somebody who went back to it may do it again.
+
+    A home that a command of this version has made, and in which no service has run yet, looks the same and does not wait.
+    """
+    note = paths.get_remote_access_move_path()
+    try:
+        made_here = json.loads(read_snapshot(note, encoding="utf-8")).get("before_first_start") is True
+    except (OSError, ValueError, AttributeError, RecursionError):
+        made_here = False
+    try:
+        if made_here:
+            _write_move_note(0)
+        else:
+            note.unlink(missing_ok=True)
+    except OSError:  # Never in the way of a start. A folder that refuses this refuses the move as well.
+        logger.warning("The date of the remote access move could not be taken back", exc_info=True)
+
+
+def _move_is_due() -> bool:
+    start = _move_from()
+    return start is not None and start <= time.time()
+
+
 class SystemSecretStore:
     def __init__(self, config_path: Path | None = None, *, allow_remote_access_sealing: bool | None = None):
         self.config_path = config_path or paths.get_config_path()
         self.root = paths.get_state_dir() / "vault" / "system"
-        self.allow_remote_access_sealing = (REMOTE_ACCESS_SEALING_ENABLED if allow_remote_access_sealing is None
-                                            else allow_remote_access_sealing)
+        self._allowed = allow_remote_access_sealing
+
+    @cached_property
+    def allow_remote_access_sealing(self) -> bool:
+        return REMOTE_ACCESS_SEALING_ENABLED and _move_is_due() if self._allowed is None else self._allowed
 
     def path(self, key: str, generation: str) -> Path:
         item = BY_KEY[key]
@@ -149,6 +224,8 @@ class SystemSecretStore:
         """No lock and no published envelope until every replacement verifies."""
         from config.platform_registry import get_platform_descriptor
 
+        if all(updates.get(item.key) for item in REMOTE_FIELDS) and self.allow_remote_access_sealing:
+            _drop_unusable_key()
         result = {}
         for key, value in updates.items():
             item = BY_KEY[key]
@@ -950,6 +1027,13 @@ def maintain_config_credentials(cancel_event=None) -> bool:
         # migrator must not make plaintext backups, even on a bad read.
         config = V2Config.load(store.config_path, recover=False)
         cloud = config.remote_access.vibe_cloud
+        if REMOTE_ACCESS_SEALING_ENABLED:
+            start = _move_from()
+            if cloud.has_sealed_credentials():
+                if start != 0:  # It has moved: no clock set back makes it wait again.
+                    _write_move_note(0)
+            elif start is None:  # The first confirmed start of a version that moves.
+                _write_move_note(int(time.time()) + REMOTE_ACCESS_MOVE_WAIT_SECONDS)
         if (store.allow_remote_access_sealing and any(getattr(cloud, item.field) for item in REMOTE_FIELDS)
                 and all(cloud.has_credential(item.field) for item in REMOTE_FIELDS)):
             try:

@@ -69,7 +69,7 @@ from core.agent_core.messages import (
 )
 from core.agent_core.tools.base import CallInstance, JobStatus, ToolResult
 from core.message_dispatcher import ConsolidatedMessageDispatcher
-from core.prompt_registry import prompt_text
+from core.prompt_registry import FAMILY_SECTIONS, prompt_text
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from core.session_turns import SessionTurnManager
 from modules.agents.vibey import VibeyAgent
@@ -4406,9 +4406,9 @@ async def test_the_system_prompt_lists_every_tool_the_run_offers(engine, session
     assert "Be concise in your responses" not in system
 
 
-@pytest.mark.parametrize("model,gpt", (("gpt-5.5", True), ("test-model", False)))
-async def test_the_gpt_reporting_section_follows_the_model_the_turn_is_sent_to(
-    engine, session, tmp_path, published, model, gpt
+@pytest.mark.parametrize("model,section", (("gpt-5.5", "gpt-reporting-prompt"), ("deepseek-v4-flash", "deepseek-news-prompt"), ("test-model", None)))
+async def test_the_section_of_a_family_follows_the_model_the_turn_is_sent_to(
+    engine, session, tmp_path, published, model, section
 ) -> None:
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))]])
     request = harness.request("hi")
@@ -4418,7 +4418,9 @@ async def test_the_gpt_reporting_section_follows_the_model_the_turn_is_sent_to(
 
     sent = harness.provider.requests[0]
     assert sent.endpoint.model_id == model
-    assert sent.system.count(prompt_text("gpt-reporting-prompt")) == int(gpt)
+    assert [each for each in FAMILY_SECTIONS.values() if prompt_text(each) in sent.system] == ([section] if section else [])
+    if section:  # Product text stands before what a Project says.
+        assert sent.system.index(prompt_text(section)) < sent.system.index("<project_context>")
 
 
 @pytest.mark.parametrize("finds_rg", (True, False))

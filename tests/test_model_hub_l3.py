@@ -39,6 +39,7 @@ from config.v2_config import (
     ModelHubSourceStateConfig,
     model_hub_fixed_menu_ids,
 )
+from core.async_timeouts import timeout
 from core.handlers.model_hub.adapter import (
     DiscoveredModel,
     EngineEnsureResult,
@@ -4827,7 +4828,8 @@ def test_resolver_settles_a_bodyless_attempt_that_beats_cancellation(
         )
         await asyncio.wait_for(invoke_started.wait(), timeout=1)
         release_invoke.set()
-        await asyncio.wait_for(handle_ready.wait(), timeout=1)
+        async with timeout(1):  # On 3.10 wait_for waits in a task of its own, and the cancel would come turns later.
+            await handle_ready.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=1)
@@ -4883,7 +4885,8 @@ def test_resolver_meters_an_observed_stream_that_beats_cancellation(
         )
         await asyncio.wait_for(invoke_started.wait(), timeout=1)
         release_invoke.set()
-        await asyncio.wait_for(handle_ready.wait(), timeout=1)
+        async with timeout(1):  # On 3.10 wait_for waits in a task of its own, and the cancel would come turns later.
+            await handle_ready.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=1)
@@ -8347,6 +8350,22 @@ _RELAY_MODEL_REQUIRED = {
 }
 
 
+# A relay that speaks only Chat Completions, whose other paths refuse a request without saying what they miss.
+_RELAY_CHAT_READS_THE_REQUEST = {
+    **dict.fromkeys(_RELAY_MODEL_REQUIRED, {"error": {"type": "invalid_request_error", "message": "Bad request"}}),
+    "/v1/chat/completions": {
+        "error": {"type": "invalid_request_error", "param": "messages", "message": "messages is required"},
+    },
+}
+# One that speaks both, and asks for the model first on Responses, as OpenAI does.
+_RELAY_BOTH_READ_THE_REQUEST = {
+    **_RELAY_CHAT_READS_THE_REQUEST,
+    "/v1/responses": {
+        "error": {"type": "invalid_request_error", "param": "model", "message": "Missing required parameter: 'model'."},
+    },
+}
+
+
 _ALL_FORMATS = ("anthropic", "openai_responses", "openai_chat")
 _MIXED = ("claude-sonnet-4-5", "gpt-5")
 _CLAUDE = ("claude-sonnet-4-5", "claude-opus-4-6", "gpt-5")
@@ -8365,6 +8384,8 @@ _OPENAI = ("gpt-5", "o4-mini", "claude-sonnet-4-5")
         (("openai_responses", "openai_chat"), _CLAUDE, "relay-live-key", True, "openai_responses"),
         (("anthropic", "openai_chat"), _MIXED, "relay-live-key", True, "openai_chat"),
         (("openai_chat",), _CLAUDE, "relay-live-key", True, "openai_chat"),
+        (_RELAY_CHAT_READS_THE_REQUEST, _MIXED, "relay-live-key", True, "openai_chat"),
+        (_RELAY_BOTH_READ_THE_REQUEST, _MIXED, "relay-live-key", True, "openai_responses"),
         (("anthropic",), _MIXED, "relay-live-key", True, "anthropic"),
         # Responses is enough on its own, as Chat Completions is.
         (("anthropic", "openai_responses"), _MIXED, "relay-live-key", True, "openai_responses"),
@@ -8375,7 +8396,7 @@ _OPENAI = ("gpt-5", "o4-mini", "claude-sonnet-4-5")
 )
 def test_custom_auto_names_the_format_a_relay_answers_once_its_listing_accepts_the_key(
     tmp_path: Path,
-    speaks: tuple[str, ...],
+    speaks: tuple[str, ...] | dict[str, dict],
     listed: tuple[str, ...],
     stored_key: str,
     listing_gated: bool,
@@ -8395,7 +8416,9 @@ def test_custom_auto_names_the_format_a_relay_answers_once_its_listing_accepts_t
         "openai_responses": "/v1/responses",
         "openai_chat": "/v1/chat/completions",
     }
-    spoken = {paths[protocol] for protocol in speaks}
+    answers = speaks if isinstance(speaks, dict) else {
+        paths[protocol]: _RELAY_MODEL_REQUIRED[paths[protocol]] for protocol in speaks
+    }
     state_store = EngineStateStore(tmp_path / "engine-state")
     adapter = CLIProxyEngineAdapter(supervisor=Mock(lifecycle=None, _published_release=None), state_store=state_store)
 
@@ -8409,9 +8432,9 @@ def test_custom_auto_names_the_format_a_relay_answers_once_its_listing_accepts_t
             requests.append((request.method, request.path))
             if supplied(request) != live_key:
                 return web.json_response({"code": "INVALID_API_KEY", "message": "Invalid API key"}, status=401)
-            if request.path not in spoken:
+            if request.path not in answers:
                 return web.Response(status=404, text="404 page not found")
-            return web.json_response(_RELAY_MODEL_REQUIRED[request.path], status=400)
+            return web.json_response(answers[request.path], status=400)
 
         async def relay_models(request: web.Request) -> web.Response:
             requests.append((request.method, request.path))

@@ -441,6 +441,7 @@ const reportVoiceFinalization = (
     stopToFinalMs: session.realtimeFinalAt == null || session.stoppedAt == null
       ? undefined
       : session.realtimeFinalAt - session.stoppedAt,
+    ...(session.realtime?.timings?.() ?? {}),
     retry: session.retryCount > 0,
   });
   session.reportedAttemptCount = attemptCount;
@@ -467,6 +468,7 @@ const reportVoiceInsertion = (session: VoiceRecordingSession): void => {
     stopToFinalMs: session.realtimeFinalAt == null || session.stoppedAt == null
       ? undefined
       : session.realtimeFinalAt - session.stoppedAt,
+    ...(session.realtime?.timings?.() ?? {}),
     stopToInsertionMs: session.stoppedAt == null
       ? undefined
       : Date.now() - session.stoppedAt,

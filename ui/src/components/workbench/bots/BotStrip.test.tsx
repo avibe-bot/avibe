@@ -259,6 +259,43 @@ describe('BotStrip', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
+  it('keeps the returned chat open when removing a from_chat Bot from the strip', async () => {
+    api.removeBot.mockResolvedValue(undefined);
+    const promoted: Bot = {
+      ...bot('designer', 'Designer'),
+      session_id: 'sesabc1234567',
+      from_chat: { title: 'Mobile interaction design', project_name: 'avibe' },
+    };
+    const all = [bot('main', '', true), promoted];
+    const value = state({
+      bots: all,
+      botForSession: (sessionId) => all.find((each) => each.session_id === sessionId),
+    });
+    const LocationEcho = () => <span data-testid="loc">{useLocation().pathname}</span>;
+    render(
+      <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
+        <BotsContext.Provider value={value}>
+          <MemoryRouter initialEntries={['/chat/sesabc1234567']}>
+            <LocationEcho />
+            <BotStrip unreadBySession={{}} />
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'Designer' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'bots.menu.remove' }));
+
+    const dialog = await screen.findByRole('dialog');
+    const confirm = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'bots.menu.remove' });
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
+
+    await waitFor(() => expect(api.removeBot).toHaveBeenCalledWith('designer'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByTestId('loc').textContent).toBe('/chat/sesabc1234567');
+  });
+
   // docs/plans/bots.md D12; ui/design: sidebar/bots/at-limit. The strip's room goes to the
   // Bots: with every place taken there is no Add at all, not a disabled one.
   it('offers Add while a place is free and drops it once every place is taken', () => {

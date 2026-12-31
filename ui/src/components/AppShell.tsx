@@ -113,9 +113,13 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; to
 }) => {
   const { t, i18n } = useTranslation();
   const api = useApi();
-  const [state, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
+  // Only who may restart Avibe is told, and only they may ask.
+  const mayAsk = useInstanceAuthorization().capabilities.can_manage_instance;
+  const [answered, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
+  const state = mayAsk ? answered : null;
 
   useEffect(() => {
+    if (!mayAsk) return undefined;
     let active = true;
     const read = () => {
       if (document.visibilityState !== 'visible') return;
@@ -133,7 +137,7 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; to
       window.clearInterval(interval);
       stopReactivation();
     };
-  }, [api]);
+  }, [api, mayAsk]);
 
   // Inside the iPhone App, the device-link probe lights this after its three back-offs; in a
   // computer browser tab or Desktop app, the page's existing `/api/version` read lights it directly.

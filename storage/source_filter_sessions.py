@@ -60,7 +60,8 @@ def _projection(*, default_agent_id: str | None = None, runtime_name: str | None
     backend = func.coalesce(agents.c.backend, sessions.c.agent_backend)
     metadata, valid_metadata = _agent_metadata()
     bot = func.json_extract(metadata, "$.bot.handle")
-    bot_session = or_(sessions.c.id == "ses_main", sessions.c.id == literal("ses_").concat(bot))
+    bot_sid = func.coalesce(func.nullif(func.json_extract(metadata, "$.bot.session_id"), ""), literal("ses_").concat(bot))
+    bot_session = or_(sessions.c.id == "ses_main", sessions.c.id == bot_sid)
     available = and_(
         or_(agents.c.id.is_(None), valid_metadata),
         or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled == 1),
@@ -208,11 +209,12 @@ def list_source_filter_sessions(
     # by browsing/search. A previously selected id remains removable in settings.
     metadata, _ = _agent_metadata()
     bot = func.json_extract(metadata, "$.bot.handle")
+    bot_sid = func.coalesce(func.nullif(func.json_extract(metadata, "$.bot.session_id"), ""), literal("ses_").concat(bot))
     bot_removed = func.json_extract(metadata, "$.bot.removed_at")
     query = query.where(
         sessions.c.status == "active", visibility,
         or_(
-            func.coalesce(sessions.c.id != literal("ses_").concat(bot), True),
+            func.coalesce(sessions.c.id != bot_sid, True),
             and_(bot_removed.is_(None), agents.c.archived_at.is_(None)),
         ),
     )

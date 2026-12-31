@@ -66,7 +66,8 @@ behave as before. A CI budget keeps it that way.
   load one at a time in idle time, so later navigation does not wait, and a
   page can still be opened after the connection drops. A navigation that does
   reach an unloaded page is a transition: the current screen stays until the
-  page is ready. A page whose download fails shows the existing error card,
+  page is ready. A page whose download fails is quietly tried once more (for up
+  to 30 s while a reload is under way), then shows the existing error card,
   whose reload recovers it; so does opening the page again, which downloads it
   anew. A background download that fails leaves nothing behind.
 - **Deferred parts of the shell**: the chat composer's Lexical editor loads with

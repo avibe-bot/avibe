@@ -4556,6 +4556,8 @@
     "sandbox_request_timeout": "等了太久没有回应，请重试。",
     "setup_window_closed": "设置窗口被关闭了，请再点一次。",
     "sandbox_ready_timeout": "已验证的保险库沙箱未能启动。请检查网络、更新 Avibe 后重试。",
+    "context_replay_state_unavailable": "浏览器没能保存这次确认的记录，所以没有批准、签名或显示任何内容。请检查浏览器是否禁止了本地存储、空间是否已满、设备时间是否准确，然后再试一次。",
+    "context_replay_contention": "另一个 Avibe 窗口正在确认保险库操作，所以这一步没有完成。请关闭多余的窗口，或者稍等片刻再试一次。",
     "vault_passkey_reset_protected_items_exist": "保险库里还有保护档条目，无法重置通行密钥。",
     "vault_passkey_reset_conversion_in_flight": "有一项转为保护档正在进行，完成或取消后再重置通行密钥。",
     "vault_passkey_not_configured": "这个保险库还没有设置通行密钥。",
@@ -6486,7 +6488,9 @@
         "and": "{{first}}和 {{second}}",
         "commands_one": "{{count}} 个正在跑的命令会停掉，不会再开始。",
         "commands_other": "{{count}} 个正在跑的命令会停掉，不会再开始。"
-      }
+      },
+      "bodyFromChat": "对话和记忆都会保留，它变回「{{project}}」里的话题「{{title}}」，可以接着聊。",
+      "bodyFromChatNoProject": "对话和记忆都会保留，它变回话题「{{title}}」，不在哪个项目里，可以接着聊。"
     },
     "notForDefaultAgent": "它是默认 Agent，先把默认换成别的 Agent 才能设为伙伴。",
     "menu": {
@@ -6638,6 +6642,23 @@
       "failed": "试听暂时放不出来，再点一次。",
       "speaking": "正在念",
       "unsaved": "没有存上，再点一次。"
+    },
+    "fromChat": {
+      "menu": "变成伙伴",
+      "otherProgram": "只有 Vibey 的话题能变成伙伴，这个话题是 {{backend}} 的。",
+      "title": "变成伙伴",
+      "description": "对话和记忆都会保留，这里就是它的主对话。它从「{{project}}」搬到伙伴里。",
+      "descriptionNoProject": "对话和记忆都会保留，这里就是它的主对话。它会出现在伙伴里。",
+      "viewersNotice": "这台 Avibe 的查看者会看到这里的对话，包括以前的。",
+      "later": "头像和职责以后可以改。",
+      "confirm": "变成伙伴",
+      "done": "{{name}}已成为伙伴",
+      "failed": "没有变成，再试一次。",
+      "name": "名称",
+      "namePlaceholder": "例如：首席安全官",
+      "nameRequired": "请给伙伴起个名字。",
+      "full": "最多 {{max}} 位伙伴（不含{{main}}），移出一位后可以再添加",
+      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {
@@ -7927,6 +7948,16 @@
     },
     "pendingSend": {
       "sending": "发送中…"
+    },
+    "aloud": {
+      "read": "念出来",
+      "stop": "停下",
+      "waiting": "就要念了",
+      "speaking": "正在念",
+      "usedUp": "这个月念完了，{{date}}再来",
+      "failed": "没念出来，再点一次",
+      "recording": "你正在说话，说完再点",
+      "nothing": "这条没有能念的文字"
     }
   },
   "vaults": {
@@ -9699,7 +9730,14 @@
       "deny": "不允许",
       "saveFailed": "没能保存你的选择，请再试一次。",
       "settingTitle": "语音输入",
-      "settingDescription": "用第三方 AI 语音服务把你说的话转成文字，avibe.bot 不保存录音。只对你的账号在这个 Avibe 上生效。"
+      "settingDescription": "用第三方 AI 语音服务把你说的话转成文字，avibe.bot 不保存录音。只对你的账号在这个 Avibe 上生效。",
+      "both": {
+        "title": "开启语音？",
+        "body": "你说的话会交给第三方 AI 服务转成文字，会带上当前对话里的少量文字；你点「念出来」时，那条消息的文字会交给它变成声音，里面可能有健康数据等个人内容。",
+        "details": "录音和文字都经 avibe.bot 发给阿里云百炼（新加坡），在那里转成文字、整理，或变成声音。avibe.bot 不保存；服务商会保留一段时间，见隐私政策。随时可以在设置 › 常规里更改。",
+        "settingTitle": "语音",
+        "settingDescription": "用第三方 AI 服务把你说的话转成文字、把消息念出来，avibe.bot 不保存。只对你的账号在这个 Avibe 上生效。"
+      }
     }
   },
   "mcpHub": {
@@ -11096,7 +11134,7 @@
         "notMine": "{{avibe}} 不是我的",
         "notMineHint": "这台上的伙伴会一起离开，它们的信进垃圾箱。",
         "notMineFriendHint": "它还在通讯录里，回到「联系人」那一组。",
-        "keyChanged": "这台的钥匙换了，和它的信停了。可能是你重装过它，也可能是有人在冒充。"
+        "keyChanged": "这台的钥匙换了，写给它的信停了。可能是你重装过它，也可能是有人在冒充。"
       },
       "gone": {
         "subtitle": "你说过，这台不是你的。",
@@ -11229,7 +11267,7 @@
       "inviteHint": "把一位伙伴的地址告诉朋友或同事，他就能给它写信。也可以点「添加」，填对方的地址。",
       "myOtherAvibe": "我的另一台",
       "row": {
-        "stopped": "它换了钥匙，信停了",
+        "stopped": "它换了钥匙，写给它的信停了",
         "paused": "已暂停",
         "dealingWithTime": "和{{partner}}来往 · {{time}}",
         "dealing": "和{{partner}}来往",
@@ -11246,7 +11284,7 @@
         "addressLabel": "地址",
         "keyLabel": "邮件钥匙",
         "keySince": "从 {{date}}起没有变过",
-        "keyStoppedShort": "它换了钥匙，信停了。",
+        "keyStoppedShort": "它换了钥匙，写给它的信停了。",
         "addedByOwner": "{{date}}，你加的",
         "addedByBot": "{{date}}，{{bot}}加的",
         "addedByThem": "{{date}}，对方来加、你同意的",
@@ -11254,7 +11292,8 @@
         "addedByBotNoDate": "{{bot}}加的",
         "addedByThemNoDate": "对方来加、你同意的",
         "ownUnknown": "它在做什么、在等什么，只有那台 Avibe 知道。",
-        "stoppedNotice": "它的钥匙换了，信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就点「移出通讯录」，再加一次。",
+        "stoppedNotice": "它换了钥匙。可能是对方换了电脑，也可能是有人冒充。先用别的办法问问对方；是本人，就点「再加一次」。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
+        "addAgain": "再加一次",
         "edit": "改名字和备注",
         "remove": "移出通讯录",
         "removing": "正在移除…",
@@ -11411,10 +11450,10 @@
         "loadFailed": "暂时读不到陌生人的来信，稍后再试。",
         "reason": {
           "avibe": "另一台 Avibe 上的，不在通讯录里",
-          "new_key": "伙伴给它写过信，但它的钥匙换了"
+          "new_key": "它的钥匙换了"
         },
         "facts": {
-          "new_key": "{{partner}}给它写过信，但它的钥匙换了，现在写信的可能是别人。所以按陌生人的信放在这里，没有叫醒{{partner}}。"
+          "new_key": "这个地址的钥匙换了，写信的可能是别人。所以先当陌生人的信放在这里，没有叫醒{{partner}}。"
         },
         "add": "加进通讯录",
         "block": "拉黑",
