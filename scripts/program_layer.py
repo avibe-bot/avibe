@@ -26,6 +26,7 @@ Standard library only: it runs as ``python3 -I`` before anything is installed.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import contextlib
 import hashlib
@@ -59,7 +60,6 @@ KEY_NAME = "PROGRAM_LAYER"
 
 #: What needs a person's yes before it travels in a layer, by path.
 KINDS = {
-    "database": r"storage/(?:alembic/|migrations\.py$|migration_policy\.py$|compatibility\.py$)",
     "vault": r"(?:core|vibe|storage)/[^/]*(?:vault|avault)[^/]*(?:\.py$|/)|ui/src/lib/(?:vault|useProtectedVault)[^/]*$",
     # A fault in one of these shuts every device out, or takes one person for another. The Web
     # server itself is not here: the look from outside after the change is for all of it.
@@ -76,8 +76,10 @@ _SAME_FILES = ("uv.lock", "desktop/runtime-sources.json", "scripts/show_runtime_
 _ROOTS = "desktop/program-layer/roots.json"
 _SHELL = ("desktop/src-tauri/src/", "desktop/runtime-host/src/")
 _PROGRAM = ("vibe/", "core/", "config/", "modules/", "storage/", "ui/src/", "main.py")
-_MIGRATIONS = "storage/alembic/versions/"
-_ADDITIVE_RE = re.compile(r"^MIGRATION_COMPATIBILITY = ['\"]additive['\"]$", re.MULTILINE)
+#: What shapes the database: the migrations and, in the rest of the program, every statement of this form.
+_DATABASE = ("storage/alembic", "storage/models.py", "storage/migrations.py", "storage/migration_policy.py", "storage/compatibility.py")
+_SHAPES = r"(create|alter|drop)[[:space:]]+((virtual|unique)[[:space:]]+)*(table|index|trigger|view)"
+_SHAPES_RE = re.compile(_SHAPES.replace("[[:space:]]", r"\s"), re.IGNORECASE)
 _TAG_RE = re.compile(r"(?:gh-)?v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?")
 _CONSENT_RE = re.compile(r"program-layer consent ([0-9a-f]{40}) ((?:deputy|steward) [0-9]+(?: (?:deputy|steward) [0-9]+)?)")
 
@@ -99,9 +101,11 @@ class LayerError(RuntimeError):
     """This commit does not become a layer, or this document is not published."""
 
 
-def _git(*arguments: str, repo: Path = ROOT) -> bytes:
+def _git(*arguments: str, repo: Path = ROOT, nothing: int = 0) -> bytes:
+    """`nothing` is the exit code by which a search says that it found nothing."""
+
     result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, timeout=120)
-    if result.returncode:
+    if result.returncode not in (0, nothing):
         raise LayerError(f"git {arguments[0]} failed: {result.stderr.decode(errors='replace').strip()[:200]}")
     return result.stdout
 
@@ -183,12 +187,35 @@ def _version_key(tag: str) -> tuple[int, ...]:
     return *map(int, core.split(".")), int(candidate) if candidate else 1 << 30
 
 
+def shapes_database(revision: str, *, repo: Path) -> tuple[bytes, frozenset[str]]:
+    """What gives the database its form at `revision`: the migrations, and every such statement elsewhere.
+
+    Some stores add their columns and triggers when they are opened, outside the
+    migrations. Their statements are compared, not their files: most changes to
+    those files leave the database alone.
+    """
+
+    migrations = _git("ls-tree", revision, "--", *_DATABASE, repo=repo)
+    statements = set()
+    found = _git("grep", "-lziE", _SHAPES, revision, "--", *_PROGRAM, repo=repo, nothing=1).decode().split("\0")
+    for path in (name.partition(":")[2] for name in found):
+        if not path.endswith(".py") or path.startswith(_DATABASE):
+            continue
+        tree = ast.parse(_at(revision, path, repo=repo) or b"")
+        spoken = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)}  # Docstrings.
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Constant, ast.JoinedStr)) and id(node) not in spoken and _SHAPES_RE.search(text := ast.unparse(node)):
+                statements.add(text)
+    return migrations, frozenset(statements)
+
+
 def carries_over(tag: str, source_sha: str, merges: Sequence[Merge], *, repo: Path) -> bool:
     """Whether a layer of this commit may lie over the app sealed at `tag`.
 
     The app must know the root key and hold the same packages, tools and Python.
-    No migration in between may be one an older program cannot live with, and no
-    merge may have changed the app's shell and the program together.
+    What gives the database its form must be the same in both: whoever goes back
+    then finds the database as he left it. And no merge may have changed the
+    app's shell and the program together.
     """
 
     roots = _at(tag, _ROOTS, repo=repo)
@@ -198,15 +225,12 @@ def carries_over(tag: str, source_sha: str, merges: Sequence[Merge], *, repo: Pa
         return False
     if _dependencies(_at(tag, "pyproject.toml", repo=repo) or b"") != _dependencies(_at(source_sha, "pyproject.toml", repo=repo) or b""):
         return False
-    for merge in merges:
-        if any(path.startswith(_SHELL) for path in merge.files) and any(path.startswith(_PROGRAM) for path in merge.files):
-            return False
-        for path in merge.files:
-            if path.startswith(_MIGRATIONS) and path.endswith(".py"):
-                source = _at(source_sha, path, repo=repo)
-                if source is None or not _ADDITIVE_RE.search(source.decode()):
-                    return False
-    return True
+    if shapes_database(tag, repo=repo) != shapes_database(source_sha, repo=repo):
+        return False
+    return not any(
+        any(path.startswith(_SHELL) for path in merge.files) and any(path.startswith(_PROGRAM) for path in merge.files)
+        for merge in merges
+    )
 
 
 def _consent(api: Any, merge: Merge, number: int, head_sha: str, merged_at: Any) -> dict[str, Any]:

@@ -130,8 +130,12 @@ def test_only_a_newer_commit_with_a_green_full_run_and_no_stop(master):
         {"desktop/runtime-sources.json": "{ }"},
         {"scripts/show_runtime_source_pin.json": "{ }"},
         {"pyproject.toml": '[project]\nrequires-python = ">=3.10"\ndependencies = ["fastapi", "new"]\n'},
-        {"storage/alembic/versions/0002_x.py": 'MIGRATION_COMPATIBILITY = "breaking"\n'},
-        {"storage/alembic/versions/0002_x.py": "# no class\n"},
+        {"storage/alembic/versions/0002_x.py": 'MIGRATION_COMPATIBILITY = "additive"\n'},
+        {"storage/migrations.py": "1"},
+        {"storage/models.py": "1"},
+        {"storage/pool.py": 'def opened(db):\n    db.execute("""CREATE TABLE IF NOT EXISTS\n        lines (n, more)""")\n'},
+        {"core/lines.py": 'SQL = f"ALTER TABLE {NAME} ADD COLUMN extra"\n'},
+        {"core/lines.py": "SQL = 'drop  trigger if exists t'\n"},
         {"desktop/src-tauri/src/lib.rs": "1", "core/b.py": "1"},
     ],
 )
@@ -145,6 +149,18 @@ def test_what_only_a_new_app_can_carry_closes_the_road_until_the_next_one(master
     assert master.admit(sha).over == {"3.3.0rc11": 2}
 
 
+def test_a_store_may_change_around_the_statements_that_shape_it(master):
+    store = 'def opened(db):\n    db.execute("CREATE INDEX IF NOT EXISTS i ON t (a)")\n'
+    master.merge(**{"storage/pool.py": store})
+    master.git("tag", "-d", BASE)
+    master.git("tag", BASE)
+    later = f'"""Every start may create index i."""\nimport json\n\n\n{store}\n\ndef read(db):\n    return db.execute("SELECT 1")\n'
+    assert master.admit(master.merge(**{"storage/pool.py": later})).over == {"3.3.0rc11": 2}
+    refused(master, master.merge(**{"storage/pool.py": later.replace("(a)", "(a, b)")}), "no released app can carry")
+    # What came and went again since the app was sealed never reached a computer.
+    assert master.admit(master.merge(**{"storage/pool.py": later})).over == {"3.3.0rc11": 2}
+
+
 def test_the_shell_alone_does_not_close_it(master):
     master.merge(**{"desktop/src-tauri/src/lib.rs": "1"})
     assert master.admit(master.merge(**{"core/a.py": "1"})).over == {"3.3.0rc11": 1}
@@ -153,7 +169,6 @@ def test_the_shell_alone_does_not_close_it(master):
 @pytest.mark.parametrize(
     ("path", "text", "kind"),
     [
-        ("storage/alembic/versions/0002_x.py", 'MIGRATION_COMPATIBILITY = "additive"\n', "database"),
         ("vibe/remote_access.py", "1", "sign-in"),
         ("storage/vault_service.py", "1", "vault"),
         (f"{PAGE}.ts", "1", "vault"),
@@ -201,7 +216,7 @@ def test_the_kinds_by_path():
     ):
         assert publisher.touches([path]) == ["sign-in"], path
     assert publisher.touches(["vibe/ui_server.py", "storage/device_registry_view.py", "vibe/binding_health.py"]) == []
-    assert publisher.touches(["vibe/direct_ingress.py", "storage/migrations.py", "core/avault_verification.py"]) == ["database", "vault", "sign-in"]
+    assert publisher.touches(["vibe/direct_ingress.py", "storage/migrations.py", "core/avault_verification.py"]) == ["vault", "sign-in"]
 
 
 # ----- the files ---------------------------------------------------------------

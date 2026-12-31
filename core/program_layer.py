@@ -45,7 +45,7 @@ BASE_URL = "https://dl.avibe.bot/program"
 #: accepted is decided by signatures alone, so a wrong place can only withhold.
 BASE_URL_ENV = "AVIBE_PROGRAM_LAYER_URL"
 #: What a layer can touch that a person has to agree to: it never installs itself.
-TOUCHES = ("database", "vault", "sign-in")
+TOUCHES = ("vault", "sign-in")
 SEALED = "sealed"
 
 _USER_AGENT = "avibe-program-layer"

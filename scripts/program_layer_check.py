@@ -12,6 +12,9 @@ press. What reads the index, finds itself withdrawn and asks for the way back is
 the layer's own code: one that broke it could start and answer well, and we
 could never call it back.
 
+A layer never changes the form of the database. `admit` compares the statements
+that could; here the released program's database is looked at before and after.
+
 The full run has tested the program itself; this tests that it lies over that app.
 """
 
@@ -27,11 +30,13 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
@@ -198,10 +203,19 @@ class App:
     def layers(self) -> dict[str, Any]:
         return self.ask("GET", "/api/version")["program_layer"]
 
+    def offered(self) -> bool:
+        return (self.layers()["ready"] or {}).get("name") == self.plan["name"]
+
     def use(self) -> None:
-        self.until("the layer is offered", lambda: (self.layers()["ready"] or {}).get("name") == self.plan["name"], 240)
+        self.until("the layer is offered", self.offered, 240)
         self.vibe("desktop", "program", "--use", self.plan["name"])
         self.runs(self.plan["version"])
+
+    def shape(self) -> set[tuple[str, ...]]:
+        """The tables, indexes and triggers of the home's database."""
+
+        with closing(sqlite3.connect(f"file:{self.home / '.avibe' / 'state' / 'vibe.sqlite'}?mode=ro", uri=True)) as database:
+            return set(database.execute("select type, name, coalesce(sql, '') from sqlite_master"))
 
     def leaves_by_itself(self) -> None:
         """Withdrawn, with nobody pressing anything: it reads its index once a minute."""
@@ -252,7 +266,12 @@ def main() -> int:
     try:
         app.vibe("start", "--no-open-browser")
         app.runs(app.sealed_version)
+        app.until("the layer is offered", app.offered, 240)
+        before = app.shape()
         app.use()
+        if changed := before ^ app.shape():
+            raise SystemExit(f"the layer changes the form of the database: {sorted(name for _type, name, _sql in changed)}")
+        print("the database keeps its form: yes", flush=True)
         page = app.ask("GET", "/").decode()
         with zipfile.ZipFile(args.layer) as source:
             script = re.search(r'src="(/[^"]+\.js)"', source.read("vibe/ui/dist/index.html").decode())[1]

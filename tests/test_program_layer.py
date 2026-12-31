@@ -109,11 +109,11 @@ def refused(channel, reason):
 
 
 def test_an_offered_layer_is_installed_beside_the_running_program_and_waits(channel):
-    name = channel.publish(7301, touched={"database": 7280, "vault": 7250})
+    name = channel.publish(7301, touched={"sign-in": 7280, "vault": 7250})
     channel.layers.refresh()
     assert channel.layers.ready() is None  # Offered, and not here yet.
     assert channel.layers.install_offered() == name
-    assert channel.layers.ready() == {"name": name, "version": "3.3.0rc11.post7301", "touches": ["database"]}
+    assert channel.layers.ready() == {"name": name, "version": "3.3.0rc11.post7301", "touches": ["sign-in"]}
     assert channel.layers.install_offered() is None
     # Nothing runs it until somebody changes the program.
     assert not (channel.home / "current.json").exists()
@@ -256,12 +256,12 @@ def test_a_layer_for_another_app_or_an_older_one_is_not_offered(channel):
 
 
 def test_a_layer_says_what_it_touches_since_the_program_that_runs(channel):
-    first = install(channel, 7301, touched={"database": 7290})
-    assert channel.layers.ready()["touches"] == ["database"]
+    first = install(channel, 7301, touched={"vault": 7290})
+    assert channel.layers.ready()["touches"] == ["vault"]
     channel.layers.commit(first, came_from=SEALED, why="update")
     channel.running(first)
-    # The same old database step is in every later layer; it is not news any more.
-    install(channel, 7305, touched={"database": 7290, "sign-in": 7304})
+    # The same old change to the Vault is in every later layer; it is not news any more.
+    install(channel, 7305, touched={"vault": 7290, "sign-in": 7304})
     assert channel.layers.ready()["touches"] == ["sign-in"]
 
 

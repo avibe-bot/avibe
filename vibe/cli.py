@@ -19575,7 +19575,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("desktop", "endpoint"): "member",
     ("desktop", "remove-backends"): "member",
     ("desktop", "notifications"): "member",
-    ("desktop", "program"): "owner",
+    ("desktop", "program"): "member",
     ("desktop", "stop-home"): "owner",
     ("surface", "invite"): "owner",
     ("surface", "rotate"): "owner",

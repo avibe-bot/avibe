@@ -109,7 +109,7 @@ class ProgramSwitch:
         self._stopping = True
 
     def stopped(self) -> str | None:
-        """Copy the database while nothing writes to it. A layer that changes it does not start without the copy."""
+        """Copy the database while nothing writes to it. A layer that touches the Vault or sign-in does not start without the copy."""
 
         if not self._forward:
             return None

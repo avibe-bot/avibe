@@ -26,6 +26,7 @@ from pathlib import Path
 from config import paths
 from storage.backups import _clone_file
 from storage.lock import MigrationFileLock
+from storage.registry_binding import IncompatibleDatabaseRevisionError, RegistryBinding
 
 logger = logging.getLogger(__name__)
 
@@ -93,31 +94,32 @@ def clone_live_database(source: Path, target: Path) -> None:
     The write transaction keeps every other writer out, so the WAL can only be
     copied back into the database meanwhile, never reset. The database is cloned
     first and its WAL second: whatever a checkpoint moved in between is in both.
-    Opening the clone replays its WAL, as after a crash.
+    Opening the clone replays its WAL, as after a crash. The binding refuses a
+    database that was exchanged for another one meanwhile.
     """
-    source = source.resolve()
-    partial = target.with_name(f".{target.name}.partial")
-    sidecars = [(Path(f"{source}-wal"), Path(f"{partial}-wal"))]
-    for path in (partial, *(copy for _, copy in sidecars), Path(f"{partial}-shm")):
+    staged = target.with_name(f".{target.name}.partial")
+    wal = Path(f"{staged}-wal")
+    for path in (staged, wal, Path(f"{staged}-shm")):
         path.unlink(missing_ok=True)
     try:
-        with closing(sqlite3.connect(f"{source.as_uri()}?mode=rw", uri=True, timeout=10, isolation_level=None)) as live:
+        binding = RegistryBinding(source)
+        with closing(binding.open_writer(sqlite3.connect, timeout=10, isolation_level=None)) as live:
             live.execute("BEGIN IMMEDIATE")
             try:
-                _clone_file(source, partial)
-                for wal, copy in sidecars:
-                    if wal.exists():
-                        _clone_file(wal, copy)
+                binding.check()
+                _clone_file(binding.path, staged)
+                if (written := Path(f"{binding.path}-wal")).exists():
+                    _clone_file(written, wal)
             finally:
                 live.execute("ROLLBACK")
-        with closing(sqlite3.connect(partial)) as copy:
+        with closing(sqlite3.connect(staged)) as copy:
             copy.execute("PRAGMA journal_mode = DELETE")
             copy.execute("SELECT version_num FROM alembic_version").fetchone()
-        partial.replace(target)
-    except (OSError, sqlite3.Error) as exc:
+        staged.replace(target)
+    except (OSError, sqlite3.Error, IncompatibleDatabaseRevisionError) as exc:
         raise DailyBackupError(f"{type(exc).__name__}: {exc}") from exc
     finally:
-        for path in (partial, Path(f"{partial}-wal"), Path(f"{partial}-shm"), Path(f"{partial}-journal")):
+        for path in (staged, wal, Path(f"{staged}-shm"), Path(f"{staged}-journal")):
             path.unlink(missing_ok=True)
 
 
