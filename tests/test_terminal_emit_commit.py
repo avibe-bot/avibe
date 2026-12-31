@@ -149,6 +149,7 @@ async def _blocked_at(dispatcher, monkeypatch, name: str) -> asyncio.Event:
     return entered
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("owner", ["runner", "agent_initiated"])
 @pytest.mark.parametrize("interruption", ["none", "cancel", "refresh", "refresh_no_drain", "shutdown"])
 @pytest.mark.parametrize("backlog", [False, True])
@@ -288,6 +289,7 @@ def test_contended_terminal_keeps_cleanup_fenced_until_evidence_commits(
     asyncio.run(exercise())
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     "branch",
     ["silent", "duplicate", "suppressed", "delivered"],
@@ -329,6 +331,7 @@ def test_a_terminal_result_reaches_the_runner_with_its_evidence(managers, monkey
     harness.controller.agent_service.release_runtime_turn.assert_called_once()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     ("branch", "surface"),
     [
@@ -446,6 +449,7 @@ def _fail_first_turn_write(manager, monkeypatch, *, failures: int = 1) -> list[s
     return calls
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_the_runner_commits_the_evidence_when_the_turn_write_fails(managers, monkeypatch) -> None:
     """``_finish_durable_terminal_result`` logs and returns when its write raises. The
     runner's release then commits the evidence the commit handed to that write,
@@ -501,6 +505,7 @@ def test_the_runner_write_is_a_no_op_when_the_turn_write_lands(managers, monkeyp
     assert harness.turn(turn_id)["terminal_evidence_kind"] == "terminal_result"
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_a_release_without_a_commit_hands_the_runner_no_evidence(managers, monkeypatch) -> None:
     """A Turn released without a terminal emit (a backend's no-result release) gives the
     runner nothing to commit: it terminalizes as ``runner_release``, as before."""

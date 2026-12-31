@@ -52,6 +52,7 @@ async def test_marked_half_stays_in_activity(engine, session, tmp_path, publishe
     assert _shown(h) == (['notify'], ['Half.'])
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("scripts,chat,activity", [
     ([_cut("Half.", again=False)], ["Half.", "notify"], []),
     ([_cut(LONG, again=False)], [LONG, "notify"], []),
@@ -175,6 +176,7 @@ async def test_a_clean_end_without_an_answer_leaves_the_half_in_activity(
     assert _shown(harness) == ([], ["Half."]) and not harness.controller.terminals[0]["is_error"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_room_still_gets_each_text_once(
     engine, session, tmp_path, published, continuation_policy,  # noqa: F811
 ):

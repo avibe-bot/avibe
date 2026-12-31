@@ -154,6 +154,7 @@ def test_the_blocks_follow_the_way_a_session_speaks(monkeypatch, speaks, app_roo
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507,
 # #5962, #5981, #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, for live disk-precedence
 # wording in PRECEDENCE and bot-memory.md, and since a partner speaks in a room of a chat app with ``vibe send``.
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("case,digest", [
     ("web", "feaa508614685f5cfbfbe32510748051faac727f49a131d35a8b0e42bfc3e1b2"),
     # The main Bot with a bound DM is told who writes there.
@@ -235,6 +236,7 @@ async def test_list_uses_detached_selection_and_tracks_sources(preview_host, ses
     assert not host.harness.provider.requests and not agent._runtimes
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_turn_and_preview_never_query_retired_table_even_after_restart(engine, session, published, tmp_path, monkeypatch):
     monkeypatch.setattr("modules.agents.vibey.agent.cache_cold", lambda *args, **kwargs: False)
     path = tmp_path / "AGENTS.md"

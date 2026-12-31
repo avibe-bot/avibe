@@ -14,6 +14,7 @@ from tests.test_turn_last_reply_store import _seed
 pytestmark = pytest.mark.no_sqlite_template
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_tracking_migration_preserves_all_preexisting_rows(tmp_path, historical_parent_graph):
     path = tmp_path / "state.sqlite"
     migrations.run_migrations(path, revision="20261120_0092")
