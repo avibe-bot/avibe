@@ -1087,6 +1087,9 @@ export function DevicesPage() {
       unlinkedHealth={snapshot.unlinkedHealth}
       healthHistory={snapshot.healthHistory}
       unrecognizedChange={unrecognizedChange}
+      tunnelRenewedElsewhere={snapshot.tunnelRenewedElsewhere}
+      remote={remote}
+      organization={instanceKind === 'organization'}
       // 「解除绑定」 as the instance reports it: running, or done, with the name it had and its day
       // (30 days where the instance gives none).
       unbind={unbindProp}

@@ -226,6 +226,8 @@ export type DevicesSnapshot = {
   deviceChannelWait?: DeviceChannelWait;
   /** True only on a quiet home left unmoved at its start (`device_channel_restart`): one restart links a phone. */
   deviceChannelRestart?: true;
+  /** True only when another copy of this Avibe took over tunnel renewal (`tunnel_renewed_elsewhere`, owner only). */
+  tunnelRenewedElsewhere?: true;
   /** Optional device-storage readiness (`device_storage` of `GET /api/devices`). */
   deviceStorage?: DeviceStorageState;
   /** Which Clear control the instance authorizes (`device_clear_action` of `GET /api/devices`).
@@ -287,6 +289,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
     unbind: unbindFromWire(body.unbind),
     ...(deviceChannelWait ? { deviceChannelWait } : {}),
     ...(body.device_channel_restart === true ? { deviceChannelRestart: true as const } : {}),
+    ...(body.tunnel_renewed_elsewhere === true ? { tunnelRenewedElsewhere: true as const } : {}),
     ...(deviceStorage ? { deviceStorage } : {}),
     deviceClearAction: deviceClearActionFromWire(body.device_clear_action),
   };
@@ -669,9 +672,11 @@ export function rebindFromWire(raw: unknown): RebindState {
         ? rebindRefusal(attemptCode === 'installation_unverified' ? (reason === 'active_pairing_recent' ? reason : 'binding_unavailable') : attemptCode,
           typeof attempt.retry_after_seconds === 'number' ? attempt.retry_after_seconds : undefined)
         : undefined;
+      const rejected = body.binding_state === 'binding_rejected';
       return {
         state: 'ready',
-        rejected: body.binding_state === 'binding_rejected' || undefined,
+        rejected: rejected || undefined,
+        tunnelRenewedElsewhere: (!rejected && body.tunnel_renewed_elsewhere === true) || undefined,
         tunnelRunning: body.connector_still_running === true || undefined,
         replayRefused: reason === 'issuer_replay_refused' || undefined,
         refusal,
