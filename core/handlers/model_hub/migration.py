@@ -105,6 +105,10 @@ class MigrationConflictError(ValueError):
     pass
 
 
+class MigrationPausedError(MigrationConflictError):
+    """A confirmed takeover stands before a folder that does not answer. Its journal stays, and it goes on from there."""
+
+
 class MigrationCredentialsInvalidError(RuntimeError):
     """Custody transferred, but one or more grants require Hub reauthentication."""
 
@@ -2195,21 +2199,36 @@ def _check_files(edits: Iterable[NativeFileEdit], *, applied: bool = False) -> N
         edit.check(applied=applied)
 
 
+def _read_files(
+    edits: Iterable[NativeFileEdit], read: Callable[[NativeFileEdit], None], silent: type[MigrationConflictError],
+) -> None:
+    """A step that only reads has a limit for each folder. Behind it the caller lets go of its locks: every model
+    request takes them, and a start of Avibe waits for a takeover it finds unfinished."""
+    folders: dict[Path, list[NativeFileEdit]] = {}
+    for edit in edits:
+        folders.setdefault(edit.path.parent, []).append(edit)
+
+    def look(folder: Path) -> None:
+        for edit in folders[folder]:
+            read(edit)
+
+    try:
+        side_by_side(lambda folder: read_folder_sync(folder, lambda: look(folder)), folders)
+    except FolderTimeout:
+        raise silent from None
+
+
 def _check_applied_files(record: Mapping[str, Any]) -> None:
-    _check_files(map(NativeFileEdit.from_payload, record["files"]), applied=True)
+    _read_files(map(NativeFileEdit.from_payload, record["files"]), lambda edit: edit.check(applied=True), MigrationPausedError)
 
 
 def _compare_files(record: Mapping[str, Any]) -> None:
     """Most files of a record are only compared, one for each project and name. That comes before the first key is taken
-    out, the keychain's too, and with a limit: a project that falls silent now refuses the takeover, also at the next start."""
-    folders: dict[Path, list[NativeFileEdit]] = {}
-    for edit in map(NativeFileEdit.from_payload, record["files"]):
-        if edit.before == edit.after:
-            folders.setdefault(edit.path.parent, []).append(edit)
-    try:
-        side_by_side(lambda folder: read_folder_sync(folder, lambda: _check_files(folders[folder])), folders)
-    except FolderTimeout:
-        raise MigrationConflictError from None
+    out, the keychain's too: a project that falls silent now refuses the takeover, also at the next start."""
+    _read_files(
+        map(NativeFileEdit.from_payload, record["files"]),
+        lambda edit: edit.check() if edit.before == edit.after else edit.look(), MigrationConflictError,
+    )
 
 
 def _apply_files(record: Mapping[str, Any]) -> None:
@@ -2219,12 +2238,12 @@ def _apply_files(record: Mapping[str, Any]) -> None:
 
 
 def _restore_files(record: Mapping[str, Any]) -> None:
-    for raw in reversed(record["files"]):
-        edit = NativeFileEdit.from_payload(raw)
-        # A compare-only guard never owned any bytes. An external edit must
-        # stop forward publication, but cannot prevent rollback of our writes.
-        if edit.before != edit.after:
-            edit.apply(reverse=True)
+    # A compare-only guard never owned any bytes. An external edit must
+    # stop forward publication, but cannot prevent rollback of our writes.
+    ours = [edit for edit in map(NativeFileEdit.from_payload, reversed(record["files"])) if edit.before != edit.after]
+    _read_files(ours, NativeFileEdit.look, MigrationPausedError)
+    for edit in ours:
+        edit.apply(reverse=True)
 
 
 async def _revert_takeover(host: MigrationHost, record: dict[str, Any]) -> None:

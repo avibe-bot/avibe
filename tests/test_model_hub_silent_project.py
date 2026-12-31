@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -349,3 +350,88 @@ def _ended(revert, order):
         if len(order) > 1:  # The first process is gone and brings nothing back.
             await revert(host, record)
     return after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped_at", ["prepared", "exposed"])
+async def test_a_start_does_not_wait_for_a_folder_an_unfinished_import_needs(silent, two_projects, monkeypatch, stopped_at):
+    """Keys are out already when Avibe ends. The next start meets a silent folder: everything else goes on, no lock is
+    held, and the import is brought back or finished by itself once the folder answers."""
+    from core.handlers.model_hub import migration, service_usage_probe
+
+    service, _, good, gone = two_projects
+    files = [project / ".claude/settings.json" for project in (good, gone)]
+    before = [path.read_bytes() for path in files]
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+    revert, real = migration._revert_takeover, {name: getattr(migration, name) for name in ("_apply_files", "_check_applied_files")}
+
+    def ends(record):
+        real["_apply_files"](record)
+        raise OSError("the process ends here")
+
+    async def nothing(host, record):
+        return None
+
+    monkeypatch.setattr(migration, "_revert_takeover", nothing)
+    monkeypatch.setattr(migration, "_apply_files" if stopped_at == "prepared" else "_check_applied_files",
+                        ends if stopped_at == "prepared" else lambda record: ends({"files": []}))
+    with pytest.raises(ModelHubError):
+        await service.migration_apply(ids, clean_api_keys=True)
+    assert service.migration_journal.load()["phase"] == stopped_at
+    assert all(b"fixture-" not in path.read_bytes() for path in files)
+    monkeypatch.setattr(migration, "_revert_takeover", revert)
+    for name, step in real.items():
+        monkeypatch.setattr(migration, name, step)
+
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.2)
+    silent.root = gone
+    began = time.monotonic()
+    await service.recover_runtime_intent()
+    assert time.monotonic() - began < 9
+    assert service.migration_blocked_backends == {"claude"} and service.migration_journal.load() is not None
+    await asyncio.wait_for(service._ensure_engine_synced(), 8)  # What every model request asks for first.
+    assert not service._takeover_task.done()
+
+    silent.root = None
+    silent.answer()
+    await asyncio.wait_for(asyncio.shield(service._takeover_task), 15)
+    now = [path.read_bytes() for path in files]
+    assert now == before if stopped_at == "prepared" else all(b"fixture-" not in data for data in now)
+    assert not service.migration_blocked_backends
+    left = service.migration_journal.load()
+    assert left is None or left["phase"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_an_import_that_meets_a_silent_folder_behind_the_keys_says_so_and_ends_by_itself(silent, two_projects, monkeypatch):
+    from core.handlers.model_hub import migration, service_usage_probe
+
+    service, _, good, gone = two_projects
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+    real = migration._apply_files
+
+    def then_silent(record):
+        real(record)
+        silent.root = gone
+
+    monkeypatch.setattr(migration, "_apply_files", then_silent)
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.2)
+    with pytest.raises(ModelHubError) as refused:
+        await service.migration_apply(ids, clean_api_keys=True)
+    assert (refused.value.code, refused.value.status) == ("migration_recovery_pending", 409)
+    silent.root = None
+    silent.answer()
+    await asyncio.wait_for(asyncio.shield(service._takeover_task), 15)
+    assert not service.migration_blocked_backends and len(service.store.load().sources) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_stop_does_not_wait_for_the_next_look_at_a_silent_folder(two_projects):
+    service, *_ = two_projects
+    service.adapter.stop = AsyncMock()
+    service._finish_takeover_later()
+    began = time.monotonic()
+    await service.stop()
+    assert time.monotonic() - began < 2 and service._takeover_task is None
+    service._finish_takeover_later()
+    assert service._takeover_task is None
