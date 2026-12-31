@@ -4513,7 +4513,7 @@ def retire_waiting_successor(
     *,
     reason: str,
 ) -> bool:
-    """Retire an ``interrupt_waiting`` replacement Delivery, its ``waiting`` Turn, and the predecessor link."""
+    """Retire an ``interrupt_waiting`` replacement Delivery and unlink its predecessor after its Turn is terminal."""
     delivery = get_delivery(conn, delivery_id)
     if (
         delivery is None
@@ -4523,14 +4523,17 @@ def retire_waiting_successor(
     ):
         return False
     successor_turn_id = str(delivery.get("turn_id") or "")
-    successor = get_turn(conn, successor_turn_id) if successor_turn_id else None
     if successor_turn_id:
+        successor = get_turn(conn, successor_turn_id)
         if (
             successor is None
             or successor["session_id"] != session_id
             or successor["initial_delivery_id"] != delivery_id
             or delivery.get("turn_role") != "initial"
-            or successor["state"] != "waiting"
+            or successor["state"] != "terminal"
+            or successor["terminal_outcome"] != "not_written"
+            or successor["settled_by"] != reason
+            or successor["terminal_evidence_kind"] != reason
         ):
             return False
     run_ids = agent_run_ids_for_delivery(conn, delivery)
@@ -4545,16 +4548,6 @@ def retire_waiting_successor(
             session_id=session_id,
             delivery_id=delivery_id,
         ):
-            return False
-    if successor is not None:
-        settled = terminalize_turn(
-            conn,
-            successor_turn_id,
-            outcome="not_written",
-            settled_by=reason,
-            evidence_kind=reason,
-        )
-        if not settled.get("changed"):
             return False
     retired = cas_delivery(
         conn,

@@ -1344,6 +1344,7 @@ class BotService:
                 )
                 # Fence any pending partner-topic deliveries (queued or interrupt_waiting)
                 # before the chat returns to a Project so they cannot start in the ordinary chat.
+                from core.session_turns import SessionTurnManager
                 from storage import message_deliveries as md_store
 
                 pending_topic_rows = conn.exec_driver_sql(
@@ -1355,7 +1356,7 @@ class BotService:
                 ).all()
                 for pending_did, pending_state in pending_topic_rows:
                     if pending_state == "interrupt_waiting":
-                        md_store.retire_waiting_successor(
+                        SessionTurnManager.retire_waiting_successor(
                             conn, bot.session_id, str(pending_did), reason="partner_removed",
                         )
                     else:
