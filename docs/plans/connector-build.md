@@ -132,6 +132,35 @@ Workflow-only publication artifacts (`public-readback.json` and
 `connector_runtime_manifest.proposal.json`) are uploaded for review and never
 edit checked-in manifests.
 
+### Pre-Release Guardrails and Publication Sequence
+
+Before the first dispatch of `.github/workflows/connector-release.yml` — even
+with `publish: false` (`prepare` only) — two repository protections must be
+configured first:
+
+1. Create and protect the `connector-release` GitHub Environment (required
+   reviewers and `master`-only deployment policy). Do not dispatch the workflow
+   before this environment exists and is protected.
+2. Add a tag ruleset preventing `connector-runtime-v*` tag updates and deletion
+   so published tags remain immutable.
+
+Publication and mirroring rules:
+
+- **Dedicated release window:** run connector signing and publication in a
+  dedicated slot, never concurrently with an Avibe application publication.
+- **Two-signer approval flow:** a `publish: true` run requires manual approval
+  for both signing environments (`sign-macos` and `sign-windows`) together,
+  followed by all three unprivileged native smoke jobs before `publish` runs.
+- **Spent tag on upload failure:** `publish` creates the immutable tag before
+  uploading release assets. If an upload fails partway through, that tag
+  revision is spent and cannot be reused — a new revision, a fresh five-target
+  build, and fresh signing approvals are required.
+- **Manual mirror and public byte check:** after publication succeeds, the
+  Release Lead manually starts `.github/workflows/release-mirror.yml` and
+  checks the public `dl.avibe.bot` bytes and checksums before
+  `connector_runtime_manifest.proposal.json` may be pinned in a separate
+  consumer PR.
+
 ## Independent Stock Pin
 
 The packaged stock manifest `vibe/cloudflared_runtime_manifest.json` remains
