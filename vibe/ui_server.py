@@ -10121,6 +10121,7 @@ def direct_rendezvous():
     rendezvous_state.log_path_guard(payload.get("path_guard"))
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
+    rendezvous_state.log_dial_faults(payload.get("dial_faults"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
@@ -12365,6 +12366,7 @@ def api_session():
                 "instance_role": "owner",
                 **_session_experiments(context),
                 "capabilities": context.capability_projection(),
+                "owns_instance": context.owns_instance,
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
                 # UI can recognise them as its own. Only a direct loopback
@@ -12429,6 +12431,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
+                        "owns_instance": context.owns_instance,
                         **_session_experiments(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
@@ -17307,7 +17310,7 @@ async def sessions_messages_create(session_id: str):
                                             authorization_context=getattr(g, "authorization_context", None))
 
     def _current_delivery_response() -> tuple[dict, dict | None]:
-        from storage import message_deliveries, unanswered
+        from storage import message_deliveries
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
         with engine.connect() as conn:
@@ -17358,11 +17361,6 @@ async def sessions_messages_create(session_id: str):
             # An upsert of an existing notice is not new user communication.
             try:
                 broker.publish("message.updated", retry_notice)
-                with engine.connect() as conn:  # The topic he had asked in: it is being tried again.
-                    source = (message_deliveries.failure_retry_binding(current) or {}).get("source_turn_id")
-                    asked = [messages_service.get_message(conn, mid) for mid in unanswered.about(conn, source)]
-                for row in filter(None, asked):
-                    broker.publish("message.updated", row)
             except Exception:
                 logger.warning("Could not publish retry notice", exc_info=True)
         return payload, accepted
@@ -17939,10 +17937,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
         _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
-    # ``taken``: it is on its way to the Agent or there already. Of a steer without a receipt nobody knows.
-    taken = not removed and (row["state"] in ("claimed", "pending_steer", "steering", "interrupt_waiting", "accepted")
-                             or row["state"] == "reserved" and bool(row.get("current_attempt_id")))
-    return jsonify({"removed": bool(removed), **({"taken": True} if taken else {})})
+    return jsonify({"removed": bool(removed)})
 
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
@@ -18345,13 +18340,6 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         if data.pop('quote', None) is not None:
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
-            changed = True
-        if data.pop('unanswered', None) is not None:
-            # It leads to another chat; not everybody who reads this one may open that.
-            from storage import unanswered
-
-            with _projects_engine().connect() as conn:
-                unanswered.attach(conn, [data], context)
             changed = True
         if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.

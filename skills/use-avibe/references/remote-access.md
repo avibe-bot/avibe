@@ -2,14 +2,10 @@
 
 ### Remote access (Avibe Cloud)
 
-These endpoints drive the managed `avibe.bot` tunnel that exposes the local Web UI to other devices. They are paired with the `remote_access.vibe_cloud` block under `/api/config`.
+These endpoints drive the managed `avibe.bot` tunnel that exposes the local Web UI to other devices. They are paired with the `remote_access.vibe_cloud` block under `/api/config`. None of them binds a computer: that is the user's own step, see [Bind Avibe Cloud remote access](#bind-avibe-cloud-remote-access).
 
 - `GET /api/remote-access/status`
   - returns `enabled`, `paired`, `public_url`, `running` (tunnel up), `pid`, `pid_state`, plus `binary_found` / `binary_path` / `binary_version` for the resolved `cloudflared` executable. Use `running: true` to assert the tunnel is up.
-- `POST /api/remote-access/vibe-cloud/pair`
-  - only for a key the user already has; never ask for one. To bind a computer, see [Bind Avibe Cloud remote access](#bind-avibe-cloud-remote-access)
-  - payload: `{"pairing_key": "vrp_..."}`
-  - exchanges the one-time key for an OIDC client, tunnel token, and persists the full `remote_access.vibe_cloud` block; on success Avibe launches the cloudflared tunnel
 - `POST /api/remote-access/start`
   - payload: `{}`
   - starts the cloudflared tunnel using the persisted binding config
