@@ -546,3 +546,15 @@ def test_a_fault_of_the_waits_costs_no_strike(talk, monkeypatch):  # noqa: F811
     with talk[0].begin() as conn:
         message_todos.put(conn, PERSON, 'msg', 0, by=message_reactions.AGENT, line='choose')
         assert message_todos.strike(conn, 'msg', 0, by=message_reactions.AGENT)
+
+
+async def test_a_word_whose_number_once_failed_gets_the_partners_with_its_mark(talk, here, turn):  # noqa: F811
+    engine, owner, _ = talk
+    row, _ = await _one(talk, here, turn)
+    sender = "SELECT sender_session_id FROM agent_messages WHERE room_message_id=?"
+    with engine.begin() as conn:
+        before = conn.exec_driver_sql(sender, (row["id"],)).scalar_one()
+        conn.exec_driver_sql("DELETE FROM agent_messages WHERE room_message_id=?", (row["id"],))
+    change(owner, here, row, waits=True)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql(sender, (row["id"],)).scalar_one() == before == PERSON
