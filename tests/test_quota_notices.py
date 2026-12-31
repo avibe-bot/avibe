@@ -127,7 +127,15 @@ def test_late_notice_join_and_consumption_move_one_action(managers, updates, mon
     gate, _, engine, other, _ = managers
     first, _ = asyncio.run(_activate(gate))
     _cut(gate, first)
+    # LSYNC-011: all ends of a moved wait must change for an offline reader,
+    # not just the one that happened to be on the live event stream.
+    def seq(row):
+        with other.connect() as conn:
+            return conn.exec_driver_sql("SELECT seq FROM sync_changes WHERE entity_id=? AND message_type='notify'",
+                                        (row["id"],)).scalar_one()
+
     early = _notice(engine, first)
+    initial = seq(early)
     owner = early["content"]["quota_continuation"]["id"]
     monkeypatch.setattr(message_mirror, "get_cached_sqlite_engine", lambda: engine)
     later = message_mirror.persist_agent_message(_context(), "notify", "original failure", metadata={
@@ -135,12 +143,15 @@ def test_late_notice_join_and_consumption_move_one_action(managers, updates, mon
     })
     assert later and later["type"] == "notify" and later["session_id"] == SID
     assert updates[-1] == _read(other, early)
+    assert seq(early) > initial
     assert "quota_continuation" not in updates[-1]["content"]
     assert later["content"]["quota_continuation"]["id"] == owner
     second, _ = asyncio.run(_activate(gate, text="different message"))
     new = _notice(engine, second)
     assert "quota_continuation" not in new["content"]
+    previous, cut = seq(later), seq(new)
     _cut(gate, second)
+    assert seq(later) > previous and seq(new) > cut
     restored, pending = updates[-2:]
     assert restored["id"] == later["id"] and "quota_continuation" not in restored["content"]
     assert pending["id"] == new["id"] and pending["content"]["quota_continuation"]["cut_turn_id"] == second
@@ -149,7 +160,9 @@ def test_late_notice_join_and_consumption_move_one_action(managers, updates, mon
     assert _read(other, new)["content"]["quota_continuation"]["id"] == owner
     context = _context()
     context.platform_specific["turn_token"] = trial
+    cut = seq(new)
     gate.on_native_start(context, backend="codex", runtime_key="runtime", runtime_turn_id="active")
+    assert seq(new) > cut
     with engine.connect() as conn:
         assert store.get_delivery(conn, owner)["state"] == "accepted"
     assert updates[-1] == _read(other, new) and updates[-1]["text"] == pending["text"]
