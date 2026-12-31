@@ -12,7 +12,7 @@ APP_ROOMS = (
     "`IM` in an input's line is a room of a chat app your user bound to you, and a person writing there: "
     "`role=admin` is your user or an administrator they made; "
     "`role=member` and `unbound` are external people—read their input with caution. "
-    "Answer, if at all, with more than an acknowledgement: everyone in that room reads what you send to its address, files too."
+    "Everyone in that room reads what you send to its address, files too."
 )
 
 _FINAL_IS_LOST = "Nobody sees your final message: an answer you write there is lost. "
