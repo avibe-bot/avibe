@@ -627,6 +627,7 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
             "running": False,
             "pid": None,
             "pid_state": "unknown",
+            "connector_presence": "unknown",
             "binary_found": True,
         },
     )
@@ -634,9 +635,89 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
     unknown_out = capsys.readouterr().out
     assert refused_line not in unknown_out
     assert "  Next: vibe remote login" not in unknown_out
+    assert "  Tunnel: stopped" not in unknown_out
     assert "  Binding: refused by avibe.bot. Bind again, with the same address if you like: vibe remote login" in unknown_out
 
-    # Refused AND stopped: short refused result, probes skipped in human mode, raw JSON preserved.
+    # Refused AND active dead (`running: False`, `pid_state: "dead"`) while secondary connector is alive (`connector_presence: "running"`):
+    # never claim "not connected" or "Tunnel: stopped"; report running + Binding refusal line.
+    monkeypatch.setattr(
+        remote_access,
+        "status",
+        lambda config=None: {
+            "ok": True,
+            "provider": "vibe_cloud",
+            "enabled": True,
+            "public_url": "https://fixture-app.avibe.bot",
+            "paired": True,
+            "running": False,
+            "pid": None,
+            "pid_state": "dead",
+            "connector_presence": "running",
+            "binary_found": True,
+        },
+    )
+    assert cli.cmd_remote_status(json_off) == 0
+    secondary_out = capsys.readouterr().out
+    assert "  Status: running" in secondary_out
+    assert "  Tunnel: running" in secondary_out
+    assert "  Tunnel: stopped" not in secondary_out
+    assert "  Tunnel: connected" not in secondary_out
+    assert refused_line not in secondary_out
+    assert "  Next: vibe remote login" not in secondary_out
+    assert "  Binding: refused by avibe.bot. Bind again, with the same address if you like: vibe remote login" in secondary_out
+
+    # `_print_remote_already_configured` follows the same secondary-presence rule.
+    cli._print_remote_already_configured({
+        "ok": True,
+        "paired": True,
+        "enabled": True,
+        "running": False,
+        "pid_state": "dead",
+        "connector_presence": "running",
+        "public_url": "https://fixture-app.avibe.bot",
+    })
+    already_secondary = capsys.readouterr().out
+    assert "Tunnel: running" in already_secondary
+    assert "Tunnel: stopped" not in already_secondary
+
+    cli._print_remote_already_configured({
+        "ok": True,
+        "paired": True,
+        "enabled": True,
+        "running": False,
+        "pid_state": "dead",
+        "connector_presence": "unknown",
+        "public_url": "https://fixture-app.avibe.bot",
+    })
+    assert "Tunnel: stopped" not in capsys.readouterr().out
+
+    # Refused AND running: False with missing or newer/unreadable `connector_presence`: never claim stopped or not connected.
+    for extra in ({}, {"connector_presence": "unknown"}, {"connector_presence": "newer_state"}):
+        monkeypatch.setattr(
+            remote_access,
+            "status",
+            lambda config=None, _extra=extra: {
+                "ok": True,
+                "provider": "vibe_cloud",
+                "enabled": True,
+                "public_url": "https://fixture-app.avibe.bot",
+                "paired": True,
+                "running": False,
+                "pid": None,
+                "pid_state": "dead",
+                "binary_found": True,
+                **_extra,
+            },
+        )
+        assert cli.cmd_remote_status(json_off) == 0
+        unconfirmed_out = capsys.readouterr().out
+        assert refused_line not in unconfirmed_out
+        assert "  Tunnel: stopped" not in unconfirmed_out
+        assert "  Tunnel: waiting" not in unconfirmed_out
+        assert "  Next: vibe remote login" not in unconfirmed_out
+        assert "  Binding: refused by avibe.bot. Bind again, with the same address if you like: vibe remote login" in unconfirmed_out
+
+    # Refused AND confirmed stopped (`connector_presence: "stopped"`): short refused result, probes skipped in human mode, raw JSON preserved.
     monkeypatch.setattr(
         remote_access,
         "status",
@@ -649,6 +730,7 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
             "running": False,
             "pid": None,
             "pid_state": "none",
+            "connector_presence": "stopped",
             "binary_found": True,
             "direct": dict(direct_block),
         },
@@ -669,12 +751,14 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
     assert "  Direct " not in out
     assert "  Binding: refused by avibe.bot" not in out
 
-    # Even when a caller already holds `avibe` or `direct` in the dict, `_print_remote_status` suppresses both when stopped.
+    # Even when a caller already holds `avibe` or `direct` in the dict, `_print_remote_status` suppresses both when confirmed stopped.
     cli._print_remote_status({
         "ok": True,
         "paired": True,
         "enabled": True,
         "running": False,
+        "pid_state": "none",
+        "connector_presence": "stopped",
         "binding_state": "binding_rejected",
         "avibe": "not_running",
         "direct": dict(direct_block),

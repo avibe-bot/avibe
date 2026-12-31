@@ -344,6 +344,25 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
 
 // ── /api/remote-access/status ───────────────────────────────────────────────────────────────────
 
+/** True only when backend status explicitly confirms every tracked connector slot is stopped. */
+export function connectorConfirmedStopped(status: RemoteAccessStatus | null | undefined): boolean {
+  return Boolean(
+    status
+    && status.connector_presence === 'stopped'
+    && !status.running
+    && status.pid_state !== 'unknown',
+  );
+}
+
+/** True when backend reports a non-stopped connector presence (`running`, `unknown`, or any newer/unreadable value). */
+export function connectorPresenceNotStopped(status: RemoteAccessStatus | null | undefined): boolean {
+  return Boolean(
+    status
+    && status.connector_presence !== undefined
+    && status.connector_presence !== 'stopped',
+  );
+}
+
 /**
  * The tunnel, said only as strongly as the status supports. "Not connected" needs evidence that
  * there is no connection: the connector is not running, it registered none while its metrics were
@@ -356,7 +375,10 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
  */
 export function tunnelFromStatus(status: RemoteAccessStatus | null, now: number = Date.now(), justStarted = false): TunnelStatus {
   if (!status || !status.paired || status.pid_state === 'unknown') return { state: 'unknown' };
-  if (!status.running) return { state: 'down' };
+  if (!status.running) {
+    if (connectorPresenceNotStopped(status)) return { state: 'unknown' };
+    return { state: 'down' };
+  }
   const quality = status.tunnel_quality;
   if (!quality) return { state: justStarted ? 'connecting' : 'unknown' };
   if (!(now - Date.parse(quality.sampled_at) <= 150_000)) return { state: 'unknown' };

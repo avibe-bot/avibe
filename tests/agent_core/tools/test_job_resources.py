@@ -189,14 +189,24 @@ async def test_overrun_after_exit_with_no_pipe_stays_with_its_session(tmp_path, 
                       'GroupGuard.__init__ = small\n')
     monkeypatch.setattr(jobs, '_WRAPPER', FrozenScript(str(root / 'job_wrapper.py'), str(helper)))
     host = jobs.LocalJobHost(str(tmp_path / 'jobs'))
-    job = await host.start('(sleep 0.4; sleep 5 & sleep 5 & wait) >/dev/null 2>&1 & exit 7',
+    # An external delay can itself be process three (shell, subshell, sleep).
+    # Keep only the subshell waiting until the host has observed the original exit.
+    os.mkfifo(tmp_path / 'gate')
+    job = await host.start('(read -r -t 10 <>gate || exit 1; sleep 5 & sleep 5 & wait) >/dev/null 2>&1 & exit 7',
                            cwd=str(tmp_path), env={'PATH': '/bin:/usr/bin'}, timeout_s=None, call=instance())
     try:
         assert await host.wait(job, deadline_s=3) == JobStatus('exited', 7)
-        for _ in range(60):
-            if host.stop_reason(job):
-                break
-            await asyncio.sleep(0.05)
+        assert not host.stop_reason(job)
+        # Keep the FIFO open even if the subshell has not reached read yet.
+        gate = os.open(tmp_path / 'gate', os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(gate, b'go\n')
+            for _ in range(60):
+                if host.stop_reason(job):
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            os.close(gate)
         assert host.stop_reason(job) == 'processes:3:2'
         assert host.status(job) == JobStatus('exited', 7)
         # A page of stale job links ahead of a real notice used to starve it

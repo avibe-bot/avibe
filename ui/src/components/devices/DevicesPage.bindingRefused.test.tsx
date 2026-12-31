@@ -1,9 +1,10 @@
 /** @vitest-environment jsdom */
 // Refused binding (`binding_rejected`) local presentation on `/settings/remote-access` and
-// `/settings/remote-access/connection`. Protects the single truthful local result: no running,
-// waiting, or paused status beside a refused binding, no toggle/copy/open actions on the refused
-// card, exact approved zh/en copy, and no `/api/remote-access/rebind` call from remote browsers.
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+// `/settings/remote-access/connection`. Protects the single truthful local result once every
+// tracked connector slot is confirmed stopped (`connector_presence === 'stopped'`), keeps the off
+// switch and avoids "not connected" claims while any active or secondary connector is running,
+// unknown, or unconfirmed, and never calls `/api/remote-access/rebind` from remote browsers.
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -12,6 +13,7 @@ import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
+import { TunnelDetails } from '../remoteAccess/TunnelDetails';
 import { DevicesApiError, devicesApi } from './api';
 import { ConnectionPage } from './ConnectionPage';
 import { DevicesPage } from './DevicesPage';
@@ -162,6 +164,7 @@ describe('Refused binding local presentation', () => {
         paired: true,
         running: false,
         pid_state: 'none',
+        connector_presence: 'stopped',
         public_url: `https://${HOST}`,
       } as never);
       vi.spyOn(devicesApi, 'rebind').mockResolvedValue({
@@ -197,6 +200,7 @@ describe('Refused binding local presentation', () => {
       paired: true,
       running,
       pid_state: running ? 'cloudflared' : 'none',
+      connector_presence: running ? 'running' : 'stopped',
       public_url: `https://${HOST}`,
       ...(running ? { tunnel_quality: HEALTHY_QUALITY() } : {}),
     } as never));
@@ -224,6 +228,172 @@ describe('Refused binding local presentation', () => {
     expect(screen.queryByRole('switch')).toBeNull();
   });
 
+  it('keeps the off switch ON and avoids "not connected" when running=false but a secondary connector is alive, unknown, or unconfirmed, then switches once connector_presence is stopped', async () => {
+    let presence: 'running' | 'unknown' | 'stopped' | 'newer' | undefined = 'running';
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: false,
+      pid_state: 'dead',
+      ...(presence !== undefined ? { connector_presence: presence } : {}),
+      public_url: `https://${HOST}`,
+    } as never));
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready', rejected: true, tunnelRunning: false });
+
+    // 1. Secondary alive (`connector_presence: 'running'` while active PID is dead / running: false).
+    mountDevices(LOCAL_OWNER);
+    const liveSwitch = await screen.findByRole('switch');
+    expect(liveSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect(screen.queryByText(zh.devices.reach.down)).toBeNull();
+
+    // 2. Secondary unknown (`connector_presence: 'unknown'`).
+    presence = 'unknown';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(devicesApi.status).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true');
+    expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
+    expect(screen.queryByText(zh.devices.reach.down)).toBeNull();
+
+    // 3. Missing or newer/unreadable `connector_presence` does NOT confirm stopped (mounted fresh per value).
+    cleanup();
+    for (const unconfirmed of [undefined, 'newer'] as const) {
+      presence = unconfirmed;
+      mountDevices(LOCAL_OWNER);
+      const sw = await screen.findByRole('switch');
+      expect(sw.getAttribute('aria-checked')).toBe('true');
+      expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
+      cleanup();
+    }
+
+    // 4. Once every slot is confirmed stopped (`connector_presence: 'stopped'`), the refused card takes over.
+    presence = 'running';
+    mountDevices(LOCAL_OWNER);
+    expect((await screen.findByRole('switch')).getAttribute('aria-checked')).toBe('true');
+    presence = 'stopped';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(await screen.findByText(said(zh.devices.reach.refused))).toBeTruthy();
+    expect(screen.queryByRole('switch')).toBeNull();
+    cleanup();
+
+    // ConnectionPage: secondary alive/unknown/missing never shows 未连接 or 可用; shows 未知 until confirmed stopped.
+    for (const state of ['running', 'unknown', undefined, 'newer'] as const) {
+      presence = state;
+      mountConnection(LOCAL_OWNER);
+      expect(await screen.findByText(zh.devices.connection.stateUnknown)).toBeTruthy();
+      expect(screen.queryByText('未连接')).toBeNull();
+      expect(screen.queryByText(zh.devices.connection.available)).toBeNull();
+      cleanup();
+    }
+
+    presence = 'stopped';
+    mountConnection(LOCAL_OWNER);
+    expect(await screen.findByText('未连接')).toBeTruthy();
+    expect(screen.queryByText(zh.devices.connection.available)).toBeNull();
+  });
+
+  it('does not claim remote access closed when a remote Stop fails while a secondary connector is still running', async () => {
+    vi.spyOn(devicesApi, 'stop').mockResolvedValue({ ok: false });
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: false,
+      pid_state: 'dead',
+      connector_presence: 'running',
+      public_url: `https://${HOST}`,
+    } as never);
+
+    mountDevices(REMOTE_OWNER);
+    const sw = await screen.findByRole('switch');
+    expect(sw.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(sw);
+
+    expect(await screen.findByText(said(zh.devices.problem.failed))).toBeTruthy();
+    expect(screen.queryByText(said(zh.devices.problem.closedFromAfar))).toBeNull();
+    expect(screen.queryByText(said(zh.devices.problem.offFromAfar))).toBeNull();
+  });
+
+  it('follows a transient connector_presence=unknown back to paused without waiting for the 30 s refresh timer', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready' });
+      const statusSpy = vi.spyOn(devicesApi, 'status')
+        .mockResolvedValueOnce({
+          ok: true,
+          enabled: true,
+          paired: true,
+          running: false,
+          pid_state: 'none',
+          connector_presence: 'unknown',
+          public_url: `https://${HOST}`,
+        } as never)
+        .mockResolvedValue({
+          ok: true,
+          enabled: true,
+          paired: true,
+          running: false,
+          pid_state: 'none',
+          connector_presence: 'stopped',
+          public_url: `https://${HOST}`,
+        } as never);
+
+      mountDevices(LOCAL_OWNER);
+      expect((await screen.findByRole('switch')).getAttribute('aria-checked')).toBe('true');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      await waitFor(() => {
+        expect(statusSpy).toHaveBeenCalledTimes(2);
+        expect(screen.getByText(zh.devices.reach.paused)).toBeTruthy();
+      });
+      expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps off control ON and avoids "not connected" on non-refused status and TunnelDetails when a secondary connector is alive or unknown', async () => {
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready' });
+    const secondaryStatus = {
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: false,
+      pid_state: 'dead',
+      connector_presence: 'running' as const,
+      public_url: `https://${HOST}`,
+    };
+    vi.spyOn(devicesApi, 'status').mockResolvedValue(secondaryStatus as never);
+
+    mountDevices(LOCAL_OWNER);
+    const sw = await screen.findByRole('switch');
+    expect(sw.getAttribute('aria-checked')).toBe('true');
+    expect(screen.queryByText(zh.devices.reach.paused)).toBeNull();
+    expect(screen.queryByText(zh.devices.reach.down)).toBeNull();
+    cleanup();
+
+    mountConnection(LOCAL_OWNER);
+    expect(await screen.findByText(zh.devices.connection.stateUnknown)).toBeTruthy();
+    expect(screen.queryByText('未连接')).toBeNull();
+    cleanup();
+
+    render(<TunnelDetails status={secondaryStatus as never} diagnostics={null} now={Date.now()} />);
+    expect(screen.getByText(zh.devices.reach.tunnelUnknown)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.connection.noNetworkPath)).toBeNull();
+  });
+
   it('does not show the refused card when binding is refused but connector pid_state is unknown', async () => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
@@ -231,6 +401,7 @@ describe('Refused binding local presentation', () => {
       paired: true,
       running: false,
       pid_state: 'unknown',
+      connector_presence: 'unknown',
       public_url: `https://${HOST}`,
     } as never);
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready', rejected: true });
@@ -248,6 +419,7 @@ describe('Refused binding local presentation', () => {
       paired: true,
       running: false,
       pid_state: 'none',
+      connector_presence: 'stopped',
       public_url: `https://${HOST}`,
     } as never);
     const rebindSpy = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready', rejected: true, tunnelRunning: false });
@@ -266,6 +438,7 @@ describe('Refused binding local presentation', () => {
       paired: true,
       running: false,
       pid_state: 'none',
+      connector_presence: 'stopped',
       public_url: `https://${HOST}`,
     } as never);
     let mode: 'rejected' | 'error500' | 'error403' = 'rejected';
@@ -330,6 +503,7 @@ describe('Refused binding local presentation', () => {
       paired: true,
       running: false,
       pid_state: 'none',
+      connector_presence: 'stopped',
       public_url: `https://${HOST}`,
     } as never);
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({
@@ -352,6 +526,7 @@ describe('Refused binding local presentation', () => {
       paired: true,
       running: false,
       pid_state: 'none',
+      connector_presence: 'stopped',
       public_url: `https://${HOST}`,
     } as never);
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({

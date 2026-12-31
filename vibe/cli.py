@@ -14707,13 +14707,26 @@ _REMOTE_BINDING_REFUSED_STATUS = (
 )
 
 
+def _connector_confirmed_stopped(result: dict) -> bool:
+    """True only when backend status explicitly confirms every tracked connector slot is stopped."""
+    return (
+        result.get("connector_presence") == "stopped"
+        and result.get("running") is False
+        and result.get("pid_state") != "unknown"
+    )
+
+
+def _connector_presence_not_stopped(result: dict) -> bool:
+    """True when backend reports a non-stopped connector presence (`running`, `unknown`, or newer/unreadable)."""
+    return "connector_presence" in result and result.get("connector_presence") != "stopped"
+
+
 def _is_refused_and_stopped(result: dict) -> bool:
-    """True only when avibe.bot refused the binding AND no connector runs."""
+    """True only when avibe.bot refused the binding AND every tracked connector is confirmed stopped."""
     return (
         bool(result.get("ok"))
         and result.get("binding_state") == "binding_rejected"
-        and result.get("running") is False
-        and result.get("pid_state") != "unknown"
+        and _connector_confirmed_stopped(result)
     )
 
 
@@ -14722,7 +14735,7 @@ def _remote_access_result_status(result: dict) -> str:
         return "error"
     if _is_refused_and_stopped(result):
         return _REMOTE_BINDING_REFUSED_STATUS
-    if result.get("running"):
+    if result.get("running") or result.get("connector_presence") == "running":
         return "running"
     if result.get("paired"):
         return "bound"
@@ -14770,8 +14783,12 @@ def _print_remote_status(result: dict) -> None:
     if result.get("enabled") is not None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
     if not refused and result.get("running") is not None:
-        if result.get("running"):
+        if result.get("running") or result.get("connector_presence") == "running":
             print(f"  Tunnel: {_RUNNING_TUNNEL[result.get('tunnel_connected')]}")
+        elif _connector_presence_not_stopped(result) or (
+            result.get("binding_state") == "binding_rejected" and not _connector_confirmed_stopped(result)
+        ):
+            pass  # Do not claim stopped or waiting when secondary slots are unknown or unconfirmed.
         elif download := result.get("cloudflared_download"):
             total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
             print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
@@ -15039,7 +15056,10 @@ def _print_remote_already_configured(result: dict) -> None:
         print("")
         print("When you open this URL, sign in with the same avibe.bot account to access this local Web UI.")
     print("")
-    print(f"Tunnel: {_RUNNING_TUNNEL[connected] if result.get('running') else 'stopped'}")
+    if result.get("running") or result.get("connector_presence") == "running":
+        print(f"Tunnel: {_RUNNING_TUNNEL[connected]}")
+    elif not _connector_presence_not_stopped(result):
+        print("Tunnel: stopped")
     if behind in _AVIBE_BEHIND:
         print(_AVIBE_BEHIND[behind])
     print("")
