@@ -4657,19 +4657,21 @@ final class AppModel: ObservableObject {
     /// which can only go by the public name. What he wrote stays: local
     /// storage and databases are not touched.
     ///
-    /// `cleaned` is called when the removal is done. It is not called while
-    /// the store of `selection` is not the one in use: nothing was removed
-    /// then, and the caller keeps what it knows for a later stay.
+    /// Returns whether the removal has begun; `cleaned` is called when it
+    /// is done. While the store of `selection` is not the one in use
+    /// nothing is removed and `false` is returned: the caller keeps what it
+    /// knows and comes again.
+    @discardableResult
     func reloadPageAfterFormerEndpoint(
         for selection: DirectIrohSelection,
         cleaned: @escaping @MainActor () -> Void = {}
-    ) {
+    ) -> Bool {
         guard
             let target = directPathController?.selectedTarget,
             DirectIrohSelection(target) == selection,
             target.storeIdentifier == websiteDataStore.identifier
         else {
-            return
+            return false
         }
         // The App's own copy of the page, which a cold start would show
         // before any load. A capture that is under way is fenced first, so
@@ -4698,6 +4700,7 @@ final class AppModel: ObservableObject {
             // there.
             self?.reloadShownPage(of: selection)
         }
+        return true
     }
 
     private func reloadShownPage(of selection: DirectIrohSelection) {

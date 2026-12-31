@@ -222,43 +222,55 @@ final class DirectHomeMemoryTests: XCTestCase {
         // public name's word comes. What says that it carried must not end with the path.
         let other = DirectEndpointID(bytes: Data(repeating: 0xBB, count: 32))!
         let keys = remembering()
-        XCTAssertNil(keys.carried(for: home))
+        XCTAssertEqual(keys.carried(for: home), .nothing)
         XCTAssertTrue(keys.markCarried(endpoint, for: home))
         XCTAssertTrue(keys.markCarried(endpoint, for: home))
+        // Reader on 58f413f8: the mark of one endpoint is not written over by another's. What
+        // the first carried is still unsettled, and the second path has to wait.
+        XCTAssertFalse(keys.markCarried(other, for: home))
+        XCTAssertEqual(keys.carried(for: home), .endpoint(endpoint))
         // It is there after a new launch, and after the record is forgotten: by the public name's
         // no, by an answer without a direct path, by a sign-in that is asked for.
-        XCTAssertEqual(launch().carried(for: home), endpoint)
+        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
         launch().reject(endpoint, for: home)
         XCTAssertNil(launch().remembered(for: home, host: host))
-        XCTAssertEqual(launch().carried(for: home), endpoint)
+        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
         launch().forget(home)
-        XCTAssertEqual(launch().carried(for: home), endpoint)
+        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
         // Remembering an endpoint again does not take it away; nor does a yes for another one.
         XCTAssertTrue(launch().remember(offer(endpoint: other), for: home, host: host))
         launch().confirmed(other, for: home)
-        XCTAssertEqual(launch().carried(for: home), endpoint)
+        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
+        // Nor does a cleaning that was begun for another endpoint.
+        launch().unmarkCarried(other, for: home)
+        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
         // The public name's yes for it does, with or without a record of it.
         launch().confirmed(endpoint, for: home)
-        XCTAssertNil(launch().carried(for: home))
+        XCTAssertEqual(launch().carried(for: home), .nothing)
         XCTAssertNotNil(launch().remembered(for: home, host: host))
         // So does the cleaning of the page.
         XCTAssertTrue(launch().markCarried(other, for: home))
-        launch().unmarkCarried(for: home)
-        XCTAssertNil(launch().carried(for: home))
-        // Where it cannot be written, it does not stand: the path has to wait for the yes.
+        launch().unmarkCarried(other, for: home)
+        XCTAssertEqual(launch().carried(for: home), .nothing)
+        // Where it cannot be written, it does not stand: the path has to wait for the yes. And
+        // a Keychain that cannot be read does not say that there is no mark.
+        XCTAssertTrue(launch().markCarried(endpoint, for: home))
         keychain.status = errSecInteractionNotAllowed
         XCTAssertFalse(launch().markCarried(endpoint, for: home))
+        XCTAssertEqual(launch().carried(for: home), .unreadable)
         keychain.status = nil
+        XCTAssertEqual(launch().carried(for: home), .endpoint(endpoint))
+        launch().unmarkCarried(endpoint, for: home)
         keychain.failsWrites = true
         XCTAssertFalse(launch().markCarried(endpoint, for: home))
         keychain.failsWrites = false
-        XCTAssertNil(launch().carried(for: home))
+        XCTAssertEqual(launch().carried(for: home), .nothing)
         // It ends with the key: signing out, and a list that no longer names the instance.
         for event in [HealthAccountEvent.signedOut(explicit: true), .authenticated(accountID: "acct_1", instanceIDs: ["inst_9"])] {
             let again = remembering()
             XCTAssertTrue(again.markCarried(endpoint, for: home))
             again.accountEvent(event)
-            XCTAssertNil(launch().carried(for: home))
+            XCTAssertEqual(launch().carried(for: home), .nothing)
         }
     }
 

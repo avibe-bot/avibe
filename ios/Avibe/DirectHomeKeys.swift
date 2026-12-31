@@ -395,8 +395,10 @@ final class DirectHomeKeys {
         guard var state = settled() else {
             return false
         }
-        if state.carried?[binding.name] == endpointID.hex {
-            return true
+        if let stands = state.carried?[binding.name] {
+            // The mark of another endpoint is not written over: what that
+            // one carried is still unsettled, and this path waits.
+            return stands == endpointID.hex
         }
         var carried = state.carried ?? [:]
         carried[binding.name] = endpointID.hex
@@ -405,15 +407,20 @@ final class DirectHomeKeys {
     }
 
     /// The endpoint a path from memory has carried to since the public
-    /// name's last yes for it, or nil.
-    func carried(for binding: DirectHomeBinding) -> DirectEndpointID? {
-        settled()?.carried?[binding.name].flatMap { DirectEndpointID(hex: $0) }
+    /// name's last yes for it. While the Keychain cannot be read that is
+    /// not known, which is not the same as no mark.
+    func carried(for binding: DirectHomeBinding) -> DirectIrohMark {
+        guard let state = settled() else {
+            return .unreadable
+        }
+        return state.carried?[binding.name].flatMap { DirectEndpointID(hex: $0) }.map { .endpoint($0) } ?? .nothing
     }
 
     /// The page was cleaned and loaded again by the public name, or an
-    /// answer that came by the public origin named the endpoint.
-    func unmarkCarried(for binding: DirectHomeBinding) {
-        guard var state = settled(), state.carried?[binding.name] != nil else {
+    /// answer that came by the public origin named the endpoint. Only the
+    /// mark of `endpointID` goes: one written since for another stays.
+    func unmarkCarried(_ endpointID: DirectEndpointID, for binding: DirectHomeBinding) {
+        guard var state = settled(), state.carried?[binding.name] == endpointID.hex else {
             return
         }
         state.carried?[binding.name] = nil
@@ -546,7 +553,7 @@ extension DirectIrohMemory {
             reject: { keys.reject($1, for: binding($0)) },
             carried: { keys.carried(for: binding($0)) },
             carrying: { keys.markCarried($1, for: binding($0)) },
-            unmark: { keys.unmarkCarried(for: binding($0)) },
+            unmark: { keys.unmarkCarried($1, for: binding($0)) },
             confirm: { host, endpointID in await confirmer.confirm(host: host, endpointID: endpointID) },
             confirmed: { keys.confirmed($1, for: binding($0)) },
             dialledLocally: { keys.noteLocalDial() },

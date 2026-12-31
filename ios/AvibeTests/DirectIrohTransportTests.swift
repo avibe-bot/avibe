@@ -3015,6 +3015,10 @@ final class DirectIrohTransportTests: XCTestCase {
         var mark: DirectEndpointID?
         /// Whether the mark can be written (the Keychain is open).
         var canMark = true
+        /// Whether the Keychain can be read at all.
+        var readable = true
+        /// Whether the page's store is the one in use, so that it can be cleaned.
+        var canClean = true
         private(set) var events: [String] = []
         private(set) var asked: [DirectIrohPending<DirectHomeConfirmation>] = []
 
@@ -3038,9 +3042,14 @@ final class DirectIrohTransportTests: XCTestCase {
                         self.offer = nil
                     }
                 },
-                carried: { [unowned self] _ in self.mark },
+                carried: { [unowned self] _ in
+                    guard self.readable else {
+                        return .unreadable
+                    }
+                    return self.mark.map { .endpoint($0) } ?? .nothing
+                },
                 carrying: { [unowned self] _, endpointID in
-                    guard self.canMark else {
+                    guard self.canMark, self.mark == nil || self.mark == endpointID else {
                         self.events.append("mark refused")
                         return false
                     }
@@ -3048,9 +3057,11 @@ final class DirectIrohTransportTests: XCTestCase {
                     self.mark = endpointID
                     return true
                 },
-                unmark: { [unowned self] _ in
+                unmark: { [unowned self] _, endpointID in
                     self.events.append("unmark")
-                    self.mark = nil
+                    if self.mark == endpointID {
+                        self.mark = nil
+                    }
                 },
                 confirm: { [unowned self] host, endpointID in
                     await self.ask(host, endpointID)
@@ -3064,8 +3075,13 @@ final class DirectIrohTransportTests: XCTestCase {
                 dialledLocally: { [unowned self] in self.events.append("local") },
                 fault: { [unowned self] fault, source in self.events.append("fault \(fault.rawValue) \(source.rawValue)") },
                 notHome: { [unowned self] _, cleaned in
+                    guard self.canClean else {
+                        self.events.append("reload refused")
+                        return false
+                    }
                     self.events.append("reload")
                     cleaned()
+                    return true
                 }
             )
         }
@@ -3743,6 +3759,66 @@ final class DirectIrohTransportTests: XCTestCase {
         other.asked[0].resolve(.alive)
         try await eventually("the page is cleaned") { other.events.last == "unmark" }
         XCTAssertEqual(other.events, ["ask alice-app.avibe.bot", "reload", "unmark"])
+    }
+
+    func testAMarkOfAnotherEndpointIsSettledBeforeAnythingIsDialledFromMemory() async throws {
+        // Reader on 58f413f8: a path to one endpoint carried without a yes; meanwhile another is
+        // remembered. Dialling that one would write over the first one's mark. The public name
+        // is asked about the first, and nothing is dialled from memory in this stay.
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.recently = true
+        memory.mark = Memory.otherEndpoint
+        let harness = memoryHarness(memory)
+        harness.select()
+        try await eventually("the public name is asked about what carried") { memory.asked.count == 1 }
+        XCTAssertEqual(harness.engine.bound.count, 0)
+        memory.asked[0].resolve(.another)
+        try await eventually("the page is cleaned") { memory.events.last == "unmark" }
+        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "reject", "reload", "unmark"])
+        XCTAssertNil(memory.mark)
+        // The endpoint that is remembered was not the one asked about: it stays.
+        XCTAssertNotNil(memory.offer)
+        XCTAssertEqual(harness.engine.bound.count, 0)
+    }
+
+    func testAMarkThatCouldNotBeReadOrAPageThatCouldNotBeCleanedIsComeBackTo() async throws {
+        // Reader on 58f413f8. The Keychain is shut when the stay begins: that is not "no mark",
+        // and nothing is dialled from memory. It is read at the next request.
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.recently = true
+        memory.mark = DirectIrohFixtures.instanceEndpoint
+        memory.readable = false
+        let harness = memoryHarness(memory)
+        harness.select()
+        try await eventually("the instance is asked") { harness.rendezvous.requests.count == 1 }
+        XCTAssertEqual(memory.events, [])
+        XCTAssertEqual(harness.engine.bound.count, 0)
+
+        memory.readable = true
+        memory.offer = nil
+        // The page's store is not the one in use: nothing can be cleaned now.
+        memory.canClean = false
+        harness.rendezvous.held[0].fail(DirectRendezvousFetchError.failed)
+        try await eventually("a retry is set") { harness.scheduler.pending.contains(0.25) }
+        XCTAssertTrue(harness.scheduler.fire(0.25))
+        try await eventually("the public name is asked about what carried") { memory.asked.count == 1 }
+        memory.asked[0].resolve(.alive)
+        try await eventually("the cleaning could not begin") { memory.events.last == "reload refused" }
+        XCTAssertEqual(memory.mark, DirectIrohFixtures.instanceEndpoint)
+
+        // The mark stands, and at the next request the public name is asked again.
+        memory.canClean = true
+        harness.rendezvous.held[1].fail(DirectRendezvousFetchError.failed)
+        try await eventually("the next retry is set") { harness.scheduler.pending.contains(1) }
+        XCTAssertTrue(harness.scheduler.fire(1))
+        try await eventually("the next request is sent") { harness.rendezvous.requests.count == 3 }
+        try await eventually("the public name is asked again") { memory.asked.count == 2 }
+        memory.asked[1].resolve(.alive)
+        try await eventually("the page is cleaned") { memory.events.last == "unmark" }
+        XCTAssertEqual(memory.events.filter { $0 == "reload" }.count, 1)
+        XCTAssertNil(memory.mark)
     }
 
     func testAfterThePublicNamesYesAPathThatEndsOwesNothing() async throws {

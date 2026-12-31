@@ -52,6 +52,15 @@ struct DirectIrohRemembered: Equatable, Sendable {
     let confirmedRecently: Bool
 }
 
+/// What is kept of a path from memory that carried without the public
+/// name's yes (`DirectIrohMemory.carried`).
+enum DirectIrohMark: Equatable, Sendable {
+    /// The Keychain cannot be read now: not known.
+    case unreadable
+    case nothing
+    case endpoint(DirectEndpointID)
+}
+
 struct DirectIrohMemory {
     /// The endpoint to dial again for this selection, or nil.
     var remembered: @MainActor (DirectIrohSelection) -> DirectIrohRemembered?
@@ -65,17 +74,18 @@ struct DirectIrohMemory {
     /// arrives after the selection it was asked for has ended.
     var reject: @MainActor (DirectIrohSelection, DirectEndpointID) -> Void
     /// The endpoint a path from memory has carried to since the public name
-    /// last said yes for it, or nil. Kept with the App's keys, so it is
-    /// there after the path, the stay and the App's process have ended.
-    var carried: @MainActor (DirectIrohSelection) -> DirectEndpointID?
+    /// last said yes for it. Kept with the App's keys, so it is there after
+    /// the path, the stay and the App's process have ended.
+    var carried: @MainActor (DirectIrohSelection) -> DirectIrohMark
     /// A path from memory is about to carry to this endpoint without the
     /// public name's yes of this stay: marked, before its first stream.
-    /// Returns whether the mark stands; where it does not, the path waits.
+    /// Returns whether the mark stands; where it does not (the Keychain is
+    /// shut, or another endpoint's mark is still unsettled), the path waits.
     var carrying: @MainActor (DirectIrohSelection, DirectEndpointID) -> Bool
-    /// The mark is taken away: the page was cleaned and loaded again, or an
-    /// answer that came by the public origin named the marked endpoint. (The
-    /// public name's yes takes it away by itself.)
-    var unmark: @MainActor (DirectIrohSelection) -> Void
+    /// The mark of this endpoint is taken away: the page was cleaned and
+    /// loaded again, or an answer that came by the public origin named it.
+    /// (The public name's yes takes it away by itself.)
+    var unmark: @MainActor (DirectIrohSelection, DirectEndpointID) -> Void
     /// Asks the public name whether it still leads to this endpoint ID.
     var confirm: @Sendable (_ host: String, DirectEndpointID) async -> DirectHomeConfirmation
     /// The public name said yes.
@@ -87,10 +97,12 @@ struct DirectIrohMemory {
     /// What a path brought into the page did not come from the instance, or
     /// cannot be told to have: the path is closed already, and everything in
     /// the page's store that can hold code is to be removed and the page
-    /// loaded again, from where the public name leads. `cleaned` is called
-    /// once the removal is done.
-    var notHome: @MainActor (DirectIrohSelection, _ cleaned: @escaping @MainActor () -> Void) -> Void = { _, cleaned in
+    /// loaded again, from where the public name leads. Returns whether
+    /// that has begun (not while the selection's store is not the one in
+    /// use); `cleaned` is called once the removal is done.
+    var notHome: @MainActor (DirectIrohSelection, _ cleaned: @escaping @MainActor () -> Void) -> Bool = { _, cleaned in
         cleaned()
+        return true
     }
 }
 
@@ -783,7 +795,23 @@ final class DirectIrohTransport {
         else {
             return
         }
+        if !markIsRead, let memory {
+            // Until it could be read: the Keychain may be shut when a stay
+            // begins, and a mark that was not read is not "no mark".
+            switch memory.carried(selection) {
+            case .unreadable:
+                break
+            case .nothing:
+                markIsRead = true
+                marked = nil
+            case .endpoint(let endpointID):
+                markIsRead = true
+                marked = endpointID
+            }
+        }
         if session == nil, let wait = probeHoldRemaining() {
+            // The word for what a path carried is owed whatever is dialled.
+            askAboutMark()
             // The last links to this instance connected and carried
             // nothing: whatever asked now (a new selection, a return, an
             // update of the same network, the ladder), the rendezvous is
@@ -808,11 +836,6 @@ final class DirectIrohTransport {
             return
         }
         selectionKey = key
-        if !markIsRead {
-            // Once for a stay: the Keychain may have been shut before.
-            markIsRead = true
-            marked = memory?.carried(selection)
-        }
         startFromMemory(selection, key: key)
         askAboutMark()
         stamp += 1
@@ -955,7 +978,7 @@ final class DirectIrohTransport {
                 // loaded again.
                 if offer.endpointID == stood {
                     marked = nil
-                    memory?.unmark(selection)
+                    memory?.unmark(selection, stood)
                 } else {
                     cleanThePage(selection)
                 }
@@ -1103,12 +1126,21 @@ final class DirectIrohTransport {
         guard
             let memory, !memoryTried, session == nil, dialStamp == nil, held == nil,
             // Only the kept key is admitted without a request.
-            selectionKeyIsKept, probeHoldRemaining() == nil
+            selectionKeyIsKept, probeHoldRemaining() == nil,
+            // Not before it is known what a path carried earlier.
+            markIsRead
         else {
             return
         }
         memoryTried = true
         guard let known = memory.remembered(selection), known.offer.endpointID != key.endpointID else {
+            return
+        }
+        guard marked == nil || marked == known.offer.endpointID else {
+            // A path to another endpoint carried without a yes and that is
+            // still unsettled: the public name is asked about that one
+            // first (`askAboutMark`), and nothing is dialled from memory.
+            Self.logger.info("Direct transport: an earlier path is unsettled; nothing is dialled from memory")
             return
         }
         let offer = known.offer
@@ -1214,18 +1246,21 @@ final class DirectIrohTransport {
     }
 
     /// What a path brought into the page is not the instance's, or cannot
-    /// be told to be: cleaned and loaded again, once. The mark goes when the
-    /// removal is done, unless a path has been marked anew meanwhile.
+    /// be told to be: cleaned and loaded again, once. The mark of that
+    /// endpoint, and only of that one, goes when the removal is done.
     private func cleanThePage(_ selection: DirectIrohSelection) {
         guard let memory else {
             return
         }
-        let hadMark = marked != nil
-        marked = nil
-        memory.notHome(selection) { [weak self] in
-            if hadMark, self?.marked == nil {
-                memory.unmark(selection)
+        let stood = marked
+        let began = memory.notHome(selection) {
+            if let stood {
+                memory.unmark(selection, stood)
             }
+        }
+        if began {
+            // Where it could not begin, the mark stands and is asked about again.
+            marked = nil
         }
     }
 
@@ -1414,7 +1449,7 @@ final class DirectIrohTransport {
         }
         // Sooner while a path carries, or is about to, without the public
         // name's yes, and while a mark waits for its word.
-        let withoutWord = pathLacksYes || marked != nil
+        let withoutWord = pathLacksYes || marked != nil || held != nil
             || (dialStamp != nil && dialSource == .memory && publicWord != .current)
         let again = withoutWord ? timing.confirmWithoutWordSeconds : timing.confirmEverySeconds
         confirmTimer = scheduler.schedule(after: again) { [weak self] in
@@ -2341,6 +2376,7 @@ final class DirectIrohTransport {
         dialSource = .answer
         selectionKey = nil
         selectionKeyIsKept = false
+        markIsRead = false
         failures = 0
         pageRetries = 0
         // Another network: what is remembered may be reachable here.
