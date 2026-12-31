@@ -8092,9 +8092,12 @@ def make_session_cookie(
     account_enroll_before: int | None = None,
     previous: Mapping[str, Any] | None = None,
     owner_signed_out: Mapping[str, Any] | None = None,
+    browser: str | None = None,
+    origin: Any = None,
 ) -> str:
     """Issue a new session. ``previous`` (from :func:`same_browser_session`) is the session this
-    browser already holds; the new one takes over its device row and it is signed out."""
+    browser already holds; the new one takes over its device row and it is signed out. ``browser`` is
+    the private cookie this browser carries, ``origin`` from where it came (``storage.known_devices``)."""
     cloud, _ = resolve_remote_access(config)
     if not cloud.session_secret:
         raise ValueError("Remote access session secret is not configured")
@@ -8143,7 +8146,7 @@ def make_session_cookie(
     cookie = _encode_session_cookie(cloud.signing_secret, payload)
     register_device_session(config, payload, validated_claims, device_headers or {}, fresh=True,
                             account_session_ref=account_session_ref, account_enroll_before=account_enroll_before,
-                            previous=previous, owner_signed_out=owner_signed_out)
+                            previous=previous, owner_signed_out=owner_signed_out, browser=browser, origin=origin)
     return cookie
 
 
@@ -8155,7 +8158,7 @@ def device_binding(config: V2Config) -> str:
 
 
 def register_device_session(config, identity, claims, headers, *, fresh=True, account_session_ref=None,
-                            account_enroll_before=None, previous=None, owner_signed_out=None):
+                            account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None):
     from vibe.account_session_revoke import pairing_epoch
     from storage import device_health_registry, device_registry
     from storage.db import get_cached_sqlite_engine
@@ -8168,8 +8171,12 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
         expires_at=identity['auth_time'] + SESSION_ABSOLUTE_TTL_SECONDS, now=int(time.time()), fresh=True,
         epoch=pairing_epoch(config) if account_session_ref else None, reference=account_session_ref,
         account_enroll_before=account_enroll_before, previous=previous,
-        owner_signed_out=owner_signed_out,
+        owner_signed_out=owner_signed_out, browser=browser, origin=origin,
+        notify_epoch=pairing_epoch(config) if browser else None,
     )
+    if browser:
+        from vibe.new_device_notices import notify_committed as new_device_committed
+        new_device_committed()
     if replaced == device_registry.ENDED:
         from storage.device_account_signout import AccountSignInEnded
         from vibe.account_signout_worker import notify_committed

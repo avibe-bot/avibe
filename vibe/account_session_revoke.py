@@ -43,17 +43,24 @@ def pairing_epoch_for_identity(backend_url, instance_id, instance_secret):
 
 def dispatch(credentials, reference):
     """Exactly one request, no redirects, no unbounded bodies/errors, no target in URL."""
+    if not _REF.fullmatch(reference):
+        return None
+    return post_once(credentials, '/account-sessions/revoke', {'account_session_ref': reference}, lambda response: response.status)
+
+
+def post_once(credentials, suffix, body, read):
+    """One POST of this paired instance to its issuer. Returns what ``read`` takes from the answer, or None when nobody answered."""
     from vibe import remote_access
 
     base, instance, secret = credentials
-    if not _REF.fullmatch(reference) or instance in {'.', '..'}:
+    if instance in {'.', '..'}:
         return None
     try:
         target, _ = remote_access._normalize_pairing_backend_url(base)
         if target is None:
             return None  # Local URL/DNS admission is not a refusal from the issuer.
         path = (urlsplit(target.base_url).path.rstrip('/') + '/api/v1/instances/' + quote(instance, safe='')
-                + '/account-sessions/revoke')
+                + suffix)
         proxy = remote_access._validated_backend_proxy_url(target.base_url)
         if target.requires_proxy and not proxy:
             return None
@@ -63,10 +70,10 @@ def dispatch(credentials, reference):
                     conn.connect()
                 except (OSError, http.client.HTTPException):
                     continue  # No revoke bytes sent. Try the next validated address.
-                conn.request('POST', path, body=json.dumps({'account_session_ref': reference}).encode(),
+                conn.request('POST', path, body=json.dumps(body).encode(),
                              headers={'Host': target.host_header, 'Content-Type': 'application/json',
                                       'X-Vibe-Device-Secret': secret})
-                return conn.getresponse().status
+                return read(conn.getresponse())
             finally:
                 conn.close()
         return None

@@ -1,0 +1,270 @@
+"""A device that signs in for the first time: recorded at home, told once, and ended by the link in its mail."""
+
+import json
+import time
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from storage import known_devices
+from storage.db import get_cached_sqlite_engine
+from storage.importer import ensure_sqlite_state
+from storage.models import device_activity_events, remote_device_sessions, remote_known_devices, remote_new_device_mails
+from tests.test_instance_device_registry import ORIGIN, install, listing, login, sign_out  # noqa: F401 - install is a fixture
+from tests.test_remote_access_vibe_cloud import _session_claims
+from tests.ui_server_test_helpers import csrf_headers
+from vibe import new_device_notices, remote_access, ui_server
+
+DAY = 86400
+TUNNEL = {"CF-Connecting-IP": "203.0.113.24", "CF-IPCountry": "CN", "CF-Ray": "1"}
+SAFARI = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 Version/26.1 Mobile Safari/604.1"}
+
+
+@pytest.fixture(autouse=True)
+def fresh(install):  # noqa: F811
+    install.remote_access.vibe_cloud.instance_secret = "device-secret"
+    install.save()
+    with ui_server._auth_ratelimit_lock:
+        ui_server._auth_ratelimit.clear()
+    ui_server._remembered_sessions.clear()
+
+
+def lapse(browser):
+    """The sign-in ran out: the browser drops its session cookie and keeps the one it is known by."""
+    browser.set_cookie(remote_access.SESSION_COOKIE_NAME, "", domain="alex.avibe.bot")
+
+
+def sign_in(monkeypatch, config, browser, subject="owner", *, headers=TUNNEL, role="owner", holding=None):
+    """The whole way through /auth/login and /auth/callback; only avibe.bot's answer is made up.
+
+    ``holding``: a session this browser got in another tab meanwhile, and proves at the callback."""
+    lapse(browser)
+    start = httpx.URL(browser.get("/auth/login?next=/inbox", base_url=ORIGIN).headers["Location"])
+    monkeypatch.setattr(remote_access, "exchange_oauth_code", lambda *_a, **_k: {
+        "claims": {"email": f"{subject}@test.invalid", "sub": subject, "nonce": start.params["nonce"]},
+        "session_claims": _session_claims(config, role=role)})
+    if holding:
+        browser.set_cookie(remote_access.SESSION_COOKIE_NAME, holding, domain="alex.avibe.bot")
+    answer = browser.get(f"/auth/callback?code=ok&state={start.params['state']}", base_url=ORIGIN, headers={**SAFARI, **headers})
+    assert answer.status_code == 302, answer.get_data(as_text=True)
+    return answer
+
+
+def rows(table):
+    with get_cached_sqlite_engine().connect() as conn:
+        return [dict(row) for row in conn.execute(select(table)).mappings()]
+
+
+def kinds():
+    return [row["kind"] for row in rows(device_activity_events)]
+
+
+def new_browser():
+    return ui_server.app.test_client()
+
+
+def ask(browser, path, token):
+    answer = browser.post(path, base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={"token": token})
+    assert answer.status_code == 200, answer.get_data(as_text=True)
+    return answer.get_json()
+
+
+def owed():
+    row, = rows(remote_new_device_mails)
+    return row
+
+
+def test_a_first_sign_in_is_recorded_and_told_once(install, monkeypatch):
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser)
+    device, = rows(remote_known_devices)
+    assert (device["display_name"], device["ip"], device["country"], device["via"]) == ("Safari · iOS", "203.0.113.24", "CN", "tunnel")
+    first = owed()
+    assert first["token"] not in json.dumps(device), "home keeps only the hash of the link once the mail is out"
+    shown = next(row for row in listing(browser)["mine"] if row["current"])
+    assert shown["first_seen"] == {"at": device["first_at"], "ip": "203.0.113.24", "country": "CN", "via": "tunnel"}
+    sign_in(monkeypatch, install, browser)
+    assert len(rows(remote_known_devices)) == 1 and owed()["id"] == first["id"]
+    assert kinds() == ["firstSignedIn", "signedIn"]
+    sign_in(monkeypatch, install, new_browser())
+    assert len(rows(remote_new_device_mails)) == 2, "a private window is a device of its own"
+    sign_in(monkeypatch, install, browser, "member", role="member")
+    assert len(rows(remote_new_device_mails)) == 3, "one browser is a device of its own for each account"
+
+
+@pytest.mark.parametrize("headers,expected", [
+    ({}, (None, None, None)),
+    ({"CF-Connecting-IP": "203.0.113.24", "CF-IPCountry": "XX"}, ("203.0.113.24", None, "tunnel")),
+    ({"CF-Connecting-IP": "2001:db8::1", "CF-IPCountry": "T1"}, ("2001:db8::1", None, "tunnel")),
+    ({"CF-Connecting-IP": "<b>evil</b>", "CF-IPCountry": "CN"}, (None, None, None)),
+])
+def test_nothing_is_guessed_about_the_origin(install, monkeypatch, headers, expected):
+    sign_in(monkeypatch, install, new_browser(), headers=headers)
+    device, = rows(remote_known_devices)
+    assert (device["ip"], device["country"], device["via"]) == expected
+
+
+def test_an_expired_sign_in_stays_known_and_a_long_absence_does_not(install, monkeypatch):
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser)
+    device, = rows(remote_known_devices)
+    for away, comings in ((399 * DAY, 1), (400 * DAY, 2)):
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(remote_device_sessions.delete())
+            conn.execute(remote_known_devices.update().values(last_seen=int(time.time()) - away))
+        sign_in(monkeypatch, install, browser)
+        assert kinds().count("firstSignedIn") == comings
+    assert rows(remote_known_devices)[0]["key"] != device["key"]
+
+
+def test_a_device_from_before_is_taken_over_without_a_word(install, monkeypatch):
+    # As an older version left it: a live session, and nothing remembered about its device.
+    old = ui_server.app.test_client()
+    old.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
+    assert not rows(remote_known_devices)
+    answer = old.get("/api/devices", base_url=ORIGIN)
+    assert answer.status_code == 200 and ui_server.REMOTE_OAUTH_DEVICE_COOKIE_NAME in answer.headers.get("set-cookie", "")
+    device, = rows(remote_known_devices)
+    assert device["recorded"] == 0 and "first_seen" not in next(r for r in answer.get_json()["mine"] if r["current"])
+    sign_in(monkeypatch, install, old)
+    assert len(rows(remote_known_devices)) == 1 and not rows(remote_new_device_mails)
+    assert "firstSignedIn" not in kinds()
+
+
+def test_an_old_device_that_signs_in_again_before_anything_else_is_not_new(install, monkeypatch):
+    # The callback itself is the first request that carries the old session.
+    sign_in(monkeypatch, install, new_browser(), holding=login(install, "owner", "owner"))
+    assert not rows(remote_new_device_mails) and rows(remote_known_devices)[0]["recorded"] == 0
+
+
+def test_signed_out_by_himself_it_was_here_signed_out_by_the_owner_it_is_new(install, monkeypatch):
+    owner, other = new_browser(), new_browser()
+    sign_in(monkeypatch, install, owner)
+    sign_in(monkeypatch, install, other)
+    assert other.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(other, ORIGIN), json={}).status_code == 200
+    sign_in(monkeypatch, install, other)
+    assert kinds().count("firstSignedIn") == 2
+    target = next(row["id"] for row in listing(owner)["mine"] if not row["current"] and row["kind"] != "host")
+    assert sign_out(owner, target + "/sign-out").status_code == 200
+    assert len(rows(remote_new_device_mails)) == 1, "nobody is told that a device can open this Avibe when it no longer can"
+    sign_in(monkeypatch, install, other)
+    assert kinds().count("firstSignedIn") == 3
+
+
+def test_the_link_ends_exactly_that_device_and_only_when_pressed(install, monkeypatch):
+    stranger, bystander, reader = new_browser(), new_browser(), new_browser()
+    sign_in(monkeypatch, install, bystander)
+    sign_in(monkeypatch, install, stranger)
+    tokens = {row["device_key"]: row["token"] for row in rows(remote_new_device_mails)}
+    current = next(row["id"] for row in listing(stranger)["mine"] if row["current"])
+    key = next(row["key"] for row in rows(remote_known_devices) if row["device_id"] == current)
+    for _ in range(3):  # Mail scanners open links.
+        looked = ask(reader, "/auth/new-device", tokens[key])
+        assert looked["state"] == "ask" and looked["device"]["account"] == "owner@test.invalid"
+    assert listing(stranger)
+    assert ask(reader, "/auth/new-device/end", tokens[key])["state"] == "done"
+    assert stranger.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+    assert listing(bystander)
+    assert ask(reader, "/auth/new-device/end", tokens[key])["state"] == "used"
+    ended = next(row for row in rows(device_activity_events) if row["kind"] == "signedOut")
+    assert ended["actor_id"] == "link" and json.loads(ended["detail"])["name"] == "Safari · iOS"
+    # It comes again: a new device, a new link; the old one stays spent.
+    sign_in(monkeypatch, install, stranger)
+    assert kinds().count("firstSignedIn") == 3
+    assert ask(reader, "/auth/new-device/end", tokens[key]) == {"state": "gone", "device": None}
+    assert listing(stranger)
+
+
+def test_a_link_says_nothing_to_whoever_guesses_and_ends_after_seven_days(install, monkeypatch):
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser)
+    token = owed()["token"]
+    for guess in ("x" * 43, "", "../" * 9, None):
+        assert ask(new_browser(), "/auth/new-device", guess) == {"state": "gone", "device": None}
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_known_devices.update().values(link_until=int(time.time())))
+    assert ask(new_browser(), "/auth/new-device/end", token)["state"] == "expired"
+    assert listing(browser)
+
+
+def test_the_link_needs_the_page_of_this_avibe(install, monkeypatch):
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser)
+    foreign = new_browser().post("/auth/new-device/end", base_url=ORIGIN, headers={"Origin": "https://evil.example"}, json={"token": owed()["token"]})
+    assert foreign.status_code == 403 and listing(browser)
+
+
+def run_notices(monkeypatch, *answers):
+    calls, rung = [], []
+    left = list(answers)
+    monkeypatch.setattr("vibe.account_session_revoke.post_once", lambda _credentials, suffix, body, _read: calls.append((suffix, body)) or left.pop(0))
+    monkeypatch.setattr("core.web_push_notifications.push_new_device", lambda *words: rung.append(words[:2]) or True)
+    return calls, rung
+
+
+def due_now():
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_new_device_mails.update().values(next_at=0))
+
+
+def test_the_mail_says_what_home_wrote_down_and_is_tried_until_it_is_taken(install, monkeypatch):
+    calls, rung = run_notices(monkeypatch, None, (404, None), (503, None), (429, "7200"), (204, None))
+    sign_in(monkeypatch, install, new_browser())
+    device, first = rows(remote_known_devices)[0], owed()
+    for attempt in range(5):
+        due_now()
+        new_device_notices.run_once(lambda: install)
+        if attempt == 3:
+            assert owed()["next_at"] >= time.time() + 7000
+    assert not rows(remote_new_device_mails)
+    assert len(rung) == 1, "one notice, however often the mail is tried"
+    suffix, body = calls[0]
+    assert suffix == "/new-device" and all(call == calls[0] for call in calls)
+    assert set(body) == {"id", "kind", "locale", "token", "device", "account", "at", "utc_offset_minutes", "country", "ip", "seen"}
+    assert (body["id"], body["token"], body["at"], body["ip"], body["country"], body["seen"]) == (
+        first["id"], first["token"], device["first_at"], "203.0.113.24", "CN", "tunnel")
+
+
+def test_a_refused_mail_is_not_repeated_and_an_old_one_is_let_go(install, monkeypatch):
+    calls, _ = run_notices(monkeypatch, (400, None))
+    sign_in(monkeypatch, install, new_browser())
+    new_device_notices.run_once(lambda: install)
+    assert len(calls) == 1 and not rows(remote_new_device_mails)
+    sign_in(monkeypatch, install, new_browser())
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_new_device_mails.update().values(created_at=int(time.time()) - 2 * DAY - 1))
+    new_device_notices.run_once(lambda: install)
+    assert len(calls) == 1 and not rows(remote_new_device_mails)
+
+
+def test_a_sign_in_does_not_wait_for_mail_or_notice(install, monkeypatch):
+    def never(*_a, **_k):
+        raise AssertionError("a sign-in asks nobody")
+
+    monkeypatch.setattr("vibe.account_session_revoke.post_once", never)
+    monkeypatch.setattr("core.web_push_notifications.push_new_device", never)
+    sign_in(monkeypatch, install, new_browser())
+
+
+def test_no_session_without_its_device(install, monkeypatch):
+    """The record is part of the sign-in: where it cannot be written, nobody gets in unseen."""
+    monkeypatch.setattr(known_devices, "arrive", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("no store")))
+    browser = new_browser()
+    start = httpx.URL(browser.get("/auth/login", base_url=ORIGIN).headers["Location"])
+    monkeypatch.setattr(remote_access, "exchange_oauth_code", lambda *_a, **_k: {
+        "claims": {"email": "owner@test.invalid", "sub": "owner", "nonce": start.params["nonce"]}, "session_claims": _session_claims(install)})
+    answer = browser.get(f"/auth/callback?code=ok&state={start.params['state']}", base_url=ORIGIN)
+    assert answer.status_code >= 400 and not rows(remote_device_sessions)
+
+
+def test_every_walk_over_the_devices_is_bounded_by_an_index(install):
+    ensure_sqlite_state()
+    with get_cached_sqlite_engine().connect() as conn:
+        for sql in ("SELECT key FROM remote_known_devices WHERE session_id = 'x'",
+                    "SELECT * FROM remote_known_devices WHERE binding='b' AND subject='s' AND browser='x'",
+                    "SELECT * FROM remote_known_devices WHERE link_hash='x' AND binding='b'",
+                    "SELECT key FROM remote_known_devices WHERE last_seen <= 1 ORDER BY last_seen LIMIT 32",
+                    "SELECT min(next_at) FROM remote_new_device_mails"):
+            plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql))
+            assert "SEARCH" in plan and "TEMP B-TREE" not in plan, (sql, plan)

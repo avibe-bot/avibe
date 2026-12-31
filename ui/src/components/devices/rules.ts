@@ -3,7 +3,7 @@
 import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
-import { dayText, healthText } from './format';
+import { dayText, healthText, recordFrom } from './format';
 import { instanceUrl } from './paths';
 import type { Device, DeviceActivity, DeviceFunction, RenameDevice, TunnelSetting } from './types';
 
@@ -67,7 +67,13 @@ export function activityText(t: TFunction, language: string, item: DeviceActivit
   switch (event.kind) {
     case 'signedIn':
       return device ? t('devices.activity.signedIn', { device }) : t('devices.activity.formerSignedIn');
+    case 'firstSignedIn': {
+      const said = device ? t('devices.guard.activity.firstSignedIn', { device }) : t('devices.guard.activity.formerFirstSignedIn');
+      const from = recordFrom(t, language, event);
+      return from ? t('devices.guard.activity.from', { said, from }) : said;
+    }
     case 'signedOut':
+      if (event.link) return device ? t('devices.guard.activity.signedOutLink', { device }) : t('devices.guard.activity.formerSignedOutLink');
       if (event.actor) {
         return device
           ? t('devices.activity.signedOutBy', { device, actor: event.actor })

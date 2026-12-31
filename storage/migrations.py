@@ -228,6 +228,8 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
     "instance_address_clearings",
     "instance_address_clearing_receipts",
     "remote_device_sessions",
+    "remote_known_devices",
+    "remote_new_device_mails",
     "remote_device_push_links",
     "remote_device_deadlines",
     "show_session_events",

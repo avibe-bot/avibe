@@ -3,7 +3,7 @@ import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
 import { formatRelativeTime } from '@/lib/relativeTime';
-import type { ClientKind, Device, DeviceClient, DeviceConnection, HealthData, PathKind } from './types';
+import type { ClientKind, Device, DeviceClient, DeviceConnection, DeviceRecord, HealthData, PathKind } from './types';
 
 const DAY = 86_400_000;
 
@@ -48,6 +48,19 @@ export function deviceTime(
   if (style === 'ago' && at >= startOfDay(now) - 6 * DAY) return formatRelativeTime(iso, t, now, { alwaysRelative: true });
   return style === 'stamp' ? t('devices.time.dated', { date, time }) : date;
 }
+
+/** 「中国」, China: a country by its two letters, in the page's language; null for letters that name none. */
+export function regionName(code: string, language: string): string | null {
+  try {
+    return new Intl.DisplayNames([language], { type: 'region', fallback: 'none' }).of(code) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 「中国 · 203.0.113.24」; what is not known is left out. */
+export const recordFrom = (t: TFunction, language: string, record: Pick<DeviceRecord, 'country' | 'ip'>): string | null =>
+  [record.country && regionName(record.country, language), record.ip].filter(Boolean).join(t('devices.partSeparator')) || null;
 
 const clientKeys = {
   runtime: 'devices.client.runtime',

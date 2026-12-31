@@ -1,0 +1,171 @@
+"""The devices that signed in here, remembered beyond their sessions (docs/plans/new-device-sign-in.md).
+
+A device is one browser, or one app, of one account. This instance gives each a private cookie before its sign-in
+and keeps only a hash of it: nothing avibe.bot says makes a device known. Every write runs in the transaction of the
+sign-in or sign-out it belongs to, so a session never exists without its device.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+from typing import Any, Mapping, NamedTuple
+
+from sqlalchemy import or_, select
+
+from storage.models import remote_device_sessions as sessions
+from storage.models import remote_known_devices as known
+from storage.models import remote_new_device_mails as mails
+
+REMEMBERED_SECONDS = 400 * 86400  # As long as a browser keeps a cookie at most.
+LINK_SECONDS = 7 * 86400
+SEEN, GONE = "seen", "gone"
+_TOUCH_SECONDS = 3600
+
+
+class Origin(NamedTuple):
+    """From where a sign-in came, as this instance itself knows it. ``via``: ``tunnel`` (Cloudflare says so), ``direct``, or None."""
+
+    ip: str | None = None
+    country: str | None = None
+    via: str | None = None
+
+
+def browser_hash(token: str) -> str:
+    return hashlib.sha256(b"known-device:v1:" + token.encode()).hexdigest()
+
+
+def link_hash(token: str) -> str:
+    return hashlib.sha256(b"new-device-link:v1:" + token.encode()).hexdigest()
+
+
+def _owed(conn, device_key: str) -> None:
+    conn.execute(mails.delete().where(mails.c.device_key == device_key))
+
+
+def _drop(conn, key: str) -> None:
+    _owed(conn, key)
+    conn.execute(known.delete().where(known.c.key == key))
+
+
+def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], origin: Origin,
+           epoch: str | None, now: int, replaces: str | None = None) -> bool:
+    """A sign-in of this browser, in the transaction that records its session. True: the first one of this device.
+
+    ``replaces``: the live session this browser proved it held until now. Whoever held one was here before.
+    """
+    sid, subject = identity["browser_session_id"], identity["sub"]
+    current = dict(session_id=sid, device_id=device["device_id"], kind=device["kind"], display_name=device["display_name"],
+                   email=identity["email"], last_seen=now)
+    mine = (known.c.binding == binding, known.c.subject == subject)
+    row = conn.execute(select(known).where(*mine, known.c.browser == browser)).mappings().first()
+    if row and row["standing"] != GONE and row["last_seen"] > now - REMEMBERED_SECONDS:
+        conn.execute(known.update().where(known.c.key == row["key"]).values(**current))
+        return False
+    if row:
+        _drop(conn, row["key"])
+    if replaces:
+        # The browser lost its private cookie, or had none yet: the session it still held says who it is.
+        if conn.execute(known.update().where(*mine, known.c.session_id == replaces, known.c.standing != GONE)
+                        .values(**current, browser=browser)).rowcount:
+            return False
+    key = secrets.token_hex(16)
+    values = dict(key=key, binding=binding, subject=subject, browser=browser, standing=SEEN, first_at=now, **current)
+    if replaces:
+        conn.execute(known.insert().values(**values, recorded=0))
+        return False
+    token = secrets.token_urlsafe(32)
+    conn.execute(known.insert().values(**values, recorded=1, **origin._asdict(), link_hash=link_hash(token), link_until=now + LINK_SECONDS))
+    if epoch:
+        conn.execute(mails.insert().values(id=secrets.token_urlsafe(32), device_key=key, epoch=epoch, kind="signed_in", token=token,
+                                           rung=0, attempts=0, created_at=now, next_at=now))
+    return True
+
+
+def recorded(conn, session_id: str) -> bool:
+    return conn.scalar(select(known.c.key).where(known.c.session_id == session_id).limit(1)) is not None
+
+
+def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str, now: int) -> None:
+    """A device that was signed in before devices were remembered. Nobody is told about it, and it gets no first coming."""
+    row = conn.execute(select(sessions).where(sessions.c.session_id == session_id, sessions.c.binding == binding,
+                                              sessions.c.subject == subject, sessions.c.expires_at > now)).mappings().first()
+    if row is None or recorded(conn, session_id):
+        return
+    current = {name: row[name] for name in ("session_id", "device_id", "kind", "display_name", "email")}
+    held = conn.execute(select(known.c.key, known.c.standing).where(known.c.binding == binding, known.c.subject == subject,
+                                                                    known.c.browser == browser)).first()
+    if held and held.standing != GONE:
+        conn.execute(known.update().where(known.c.key == held.key).values(**current, last_seen=now))
+        return
+    if held:
+        _drop(conn, held.key)
+    conn.execute(known.insert().values(key=secrets.token_hex(16), binding=binding, subject=subject, browser=browser, standing=SEEN,
+                                       recorded=0, first_at=row["signed_in_at"], last_seen=now, **current))
+
+
+def touch(conn, session_id: str, now: int) -> None:
+    conn.execute(known.update().where(known.c.session_id == session_id, known.c.last_seen < now - _TOUCH_SECONDS).values(last_seen=now))
+
+
+def signed_out_itself(conn, session_id: str) -> None:
+    """Signed out on the device itself: the session ends, the device was here all the same."""
+    conn.execute(known.update().where(known.c.session_id == session_id).values(session_id=None))
+
+
+def forget(conn, session_ids, now: int) -> None:
+    """Signed out by somebody else, or by the mail's link: it comes back as a new device. Its link can still say that it is gone."""
+    ended = list(conn.scalars(select(known.c.key).where(known.c.session_id.in_(session_ids))))
+    conn.execute(mails.delete().where(mails.c.device_key.in_(ended)))
+    conn.execute(known.update().where(known.c.key.in_(ended)).values(standing=GONE, session_id=None))
+
+
+def retire(conn, binding: str) -> None:
+    conn.execute(mails.delete().where(mails.c.device_key.in_(select(known.c.key).where(known.c.binding == binding))))
+    conn.execute(known.delete().where(known.c.binding == binding))
+
+
+def prune(conn, now: int) -> None:
+    """A small page each time a session is written; the index on ``last_seen`` bounds both walks."""
+    old = select(known.c.key).where(known.c.last_seen <= now - REMEMBERED_SECONDS).order_by(known.c.last_seen).limit(32)
+    gone = select(known.c.key).where(known.c.last_seen <= now - LINK_SECONDS, known.c.standing == GONE,
+                                     or_(known.c.link_until.is_(None), known.c.link_until <= now)).order_by(known.c.last_seen).limit(32)
+    for page in (old, gone):
+        if keys := list(conn.scalars(page)):
+            conn.execute(mails.delete().where(mails.c.device_key.in_(keys)))
+            conn.execute(known.delete().where(known.c.key.in_(keys)))
+
+
+def first_comings(conn, binding: str, session_ids) -> dict[str, dict[str, Any]]:
+    """What was written down when a device first came, by the session it holds now."""
+    rows = conn.execute(select(known.c.session_id, known.c.first_at, known.c.ip, known.c.country, known.c.via).where(
+        known.c.session_id.in_(session_ids), known.c.binding == binding, known.c.recorded == 1))
+    return {row.session_id: dict(at=row.first_at, ip=row.ip, country=row.country, via=row.via) for row in rows}
+
+
+# ── The link in the mail ──────────────────────────────────────────────────────────────────────────
+
+
+def by_link(conn, binding: str, token: str):
+    return conn.execute(select(known).where(known.c.link_hash == link_hash(token), known.c.binding == binding)).mappings().first()
+
+
+def link_state(row, now: int) -> str:
+    """``gone`` also answers a token nobody was given: it says nothing about which devices there are."""
+    if row is None:
+        return "gone"
+    if row["link_used_at"]:
+        return "used"
+    if row["standing"] == GONE:
+        return "gone"
+    return "expired" if row["link_until"] <= now else "ask"
+
+
+def use_link(conn, binding: str, token: str, now: int):
+    """Spend it, once, under the write lock. Returns the state before and the device."""
+    row = by_link(conn, binding, token)
+    state = link_state(row, now)
+    if state == "ask":
+        conn.execute(known.update().where(known.c.key == row["key"]).values(link_used_at=now, standing=GONE))
+        _owed(conn, row["key"])
+    return state, row

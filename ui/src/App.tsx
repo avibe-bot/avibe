@@ -119,6 +119,7 @@ const AppsTerminalPage = lazyPage(() =>
 const AppsEditorPage = lazyPage(() =>
   withCopy('apps', () => import('./components/workbench/AppsEditorPage')).then((m) => m.AppsEditorPage),
 );
+const NewDeviceLinkPage = lazyPage(() => withCopy('settings', () => import('./components/devices/NewDeviceLinkPage')).then((m) => m.NewDeviceLinkPage));
 // The desktop pet window's page: its own small surface, outside the Workbench
 // shell. It sits behind AuthGuard's login and authorization gates, and is
 // exempt only from the setup redirect (docs/plans/2026-10-01-desktop-pet.md).
@@ -1411,6 +1412,8 @@ const router = createBrowserRouter(
         </ErrorBoundary>
       )}
     />
+    {/* What the link in the mail about a new device opens: outside the sign-in, the link itself is the right to it. */}
+    <Route path="/new-device" element={<ErrorBoundary variant="page"><NewDeviceLinkPage /></ErrorBoundary>} />
     <Route element={<ErrorBoundary variant="page"><RouterRoot /></ErrorBoundary>}>
       <Route
         element={(

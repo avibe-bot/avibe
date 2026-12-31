@@ -14,7 +14,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import remote_device_deadlines as deadlines
 from storage.models import remote_account_refs as account_refs
 from storage.models import remote_device_sessions as sessions
-from storage import device_activity, device_functions, device_health_registry, device_proofs
+from storage import device_activity, device_functions, device_health_registry, device_proofs, known_devices
 from storage import device_push_registry as device_push
 from storage.models import remote_device_push_links as links, state_meta
 from vibe.authorization import normalize_instance_role
@@ -87,6 +87,7 @@ def retire_binding(binding, *, epoch=None, now):
         conn.execute(links.delete().where(links.c.binding == binding))
         conn.execute(account_refs.delete().where(account_refs.c.cookie_binding == binding))
         conn.execute(ext.delete().where(ext.c.session_id.in_(old_sids)))
+        known_devices.retire(conn, binding)
         conn.execute(sessions.delete().where(sessions.c.binding == binding))
 
 
@@ -257,6 +258,7 @@ def prune(conn, now):
     conn.execute(account_refs.delete().where(account_refs.c.sid.in_(expired_sessions)))
     conn.execute(ext.delete().where(ext.c.session_id.in_(expired_sessions)))
     conn.execute(sessions.delete().where(sessions.c.session_id.in_(expired_sessions)))
+    known_devices.prune(conn, now)
 
 
 class SessionNotRegistered(RuntimeError):
@@ -353,7 +355,8 @@ def _hand_over(conn, binding, subject, old, new_sid, identity, role, cap, now):
 
 
 def record_session(binding, identity, role, metadata, *, expires_at, now, fresh, epoch=None, reference=None,
-                   account_enroll_before=None, previous=None, owner_signed_out=None):
+                   account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None,
+                   notify_epoch=None):
     """Record a session. A fresh one may replace `previous`, the same browser's own live session
     (proved by its cookie on this very request), and returns ``(old sid, Health cleanup)`` then.
 
@@ -362,7 +365,10 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
     the owner's "sign out this device" ended it and that has not been finished yet, and this
     sign-in is the owner's (``reference`` is only ever the owner's), no session is recorded: the
     mark is used up, avibe.bot's sign-out of this exact account session is queued, and ``ENDED``
-    is returned. The old tombstone stays as it is."""
+    is returned. The old tombstone stays as it is.
+
+    ``browser`` is the private cookie of the browser that signs in, ``origin`` from where it came: the device is
+    remembered with its session, and a first coming leaves its mail (for the pairing ``notify_epoch``) in the same write."""
     if not fresh:
         raise PermissionError("session_registration_requires_sign_in")
     sid, subject = identity["browser_session_id"], identity["sub"]
@@ -429,8 +435,12 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
             if account_enroll_before is not None and int(time.time()) >= account_enroll_before:
                 raise AccountSessionSignedOut('account_session_signed_out')
             enroll(conn, sid=sid, subject=subject, binding=binding, epoch=epoch, reference=reference, expires_at=expires_at)
-        device_activity.record(conn, kind='signedIn', binding=binding, subject=subject,
-                               device=device["device_id"], now=now)
+        first = bool(browser) and known_devices.arrive(
+            conn, binding=binding, identity=identity, browser=known_devices.browser_hash(browser),
+            device={**device, **reported}, origin=origin or known_devices.Origin(), epoch=notify_epoch, now=now,
+            replaces=old["session_id"] if old is not None else None)
+        device_activity.record(conn, kind='firstSignedIn' if first else 'signedIn', binding=binding, subject=subject,
+                               device=device["device_id"], now=now, name=reported["display_name"], origin=origin if first else None)
         if old is not None:
             replaced = old["session_id"], _hand_over(conn, binding, subject, old, sid, identity, role,
                                                      previous["cap"], now)
@@ -497,6 +507,7 @@ def touch(session_id, now, cookie_exp):
                 cookie_exp=func.max(sessions.c.cookie_exp, cookie_exp),
             )
         )
+        known_devices.touch(conn, session_id, now)
 
 
 def begin_push_change(conn, identity, *, now):
@@ -593,6 +604,10 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
             if path and (not current or (current["kind"] == "tunnel" and path["kind"] != "tunnel")):
                 item["current_path"] = path
         item["current"] |= row["session_id"] == caller
+    first = known_devices.first_comings(conn, binding, [row["session_id"] for row in rows]) if rows else {}
+    for row in rows:
+        if row["session_id"] in first:
+            grouped[row["device_id"]].setdefault("first_seen", first[row["session_id"]])
     device_push.join_devices(conn, grouped, binding, subject, owner)
     # A channel bearer outlives the browser cookie and does not require push.
     # Preserve the owner's Settings revocation path without inventing a session,
@@ -625,7 +640,7 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
     return list(grouped.values())
 
 
-def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject,*,visible, codes_only=False):
+def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject,*,visible, codes_only=False, name=None):
     from storage.models import device_function_settings as settings
     pending = device_health_registry.queue_disconnect(conn, binding, subject, device, sids=sids,
                                                       remove_pairing=visible and not keep, codes_only=codes_only)
@@ -635,7 +650,7 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
             detach(conn, binding, subject, device, now)
         conn.execute(settings.delete().where(settings.c.binding==binding,settings.c.subject==subject,settings.c.device_id==device))
     device_activity.record(conn,kind='signedOut',binding=binding,subject=subject,device=device,now=now,
-                           actor=actor,actor_subject=actor_subject)
+                           actor=actor,actor_subject=actor_subject,name=name)
     return pending
 
 
@@ -668,7 +683,8 @@ def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, proof=None, bindin
                            & (channel.links.c.device_id == row['device_id']), now)
         device_push.stop_targets(conn,row['binding'],row['subject'],False,sid,row['device_id'],None,None,now)
     pending = _end_functions(conn,row['binding'],row['subject'],row['device_id'],now,[sid],bool(sibling),row['device_id'],row['subject'],
-                             visible=True)
+                             visible=True,name=row['display_name'])
+    known_devices.signed_out_itself(conn, sid)
     from storage.models import device_session_extensions as ext
     conn.execute(account_refs.delete().where(account_refs.c.sid == sid))
     conn.execute(ext.delete().where(ext.c.session_id == sid))
@@ -684,11 +700,12 @@ def revoke_sid(conn, sid, expiry, now, *, logout=False, proof=None, binding=None
 
 
 def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_epoch=None, delegate=False, receipt_scope=None,
-             prepare=None, by_owner=False, retired_channel_devices=None, open_source=None, address_change=False):
+             prepare=None, by_owner=False, retired_channel_devices=None, open_source=None, address_change=False, actor=None):
     """One atomic selection + revocation; None device means the caller's bulk scope.
 
     ``prepare(conn)`` runs first inside the same transaction, while the rows this
-    call will delete are still readable (the address change snapshots them).
+    call will delete are still readable (the address change snapshots them). ``actor`` names who did it where that
+    is neither the caller's device nor this computer (``link``: the link in the mail about a new device).
     """
     stmt = select(sessions.c.session_id, sessions.c.expires_at).where(
         sessions.c.binding == binding,
@@ -726,8 +743,9 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             if not owner:
                 stmt = stmt.where(sessions.c.subject == subject)
         rows = conn.execute(stmt.with_only_columns(sessions.c.session_id, sessions.c.cookie_exp,
-                            sessions.c.device_id,sessions.c.subject)).all()
+                            sessions.c.device_id,sessions.c.subject,sessions.c.display_name)).all()
         ids = [r.session_id for r in rows]
+        names = {(r.device_id, r.subject): r.display_name for r in rows}
         visible_count = sum(r.cookie_exp > now for r in rows)
         stopped = device_push.stop_targets(
             conn,
@@ -777,7 +795,8 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
         for target, account in keys:
             keep = device_id is None and keeper is not None and target == keeper.device_id
             pending.extend(_end_functions(conn, binding, account, target, now, ids, keep,
-                           keeper.device_id if keeper else 'host', subject, visible=(target, account) in visible, codes_only=not caller))
+                           actor or (keeper.device_id if keeper else 'host'), subject, visible=(target, account) in visible, codes_only=not caller,
+                           name=names.get((target, account))))
         if device_id is None:
             device_proofs.end(conn, now, binding=binding, keeper=caller, subject=subject, address=address_change)
         elif ids:
@@ -818,6 +837,8 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             conn.execute(account_refs.delete().where(account_refs.c.sid.in_(selected_ids)))
             conn.execute(ext.delete().where(ext.c.session_id.in_(selected_ids)))
             conn.execute(sessions.delete().where(stmt.whereclause))
+            if not address_change:  # Nobody removed a device there: the address went away under all of them.
+                known_devices.forget(conn, ids, now)
         prune(conn, now)
     from vibe.account_signout_worker import notify_committed
     notify_committed()
