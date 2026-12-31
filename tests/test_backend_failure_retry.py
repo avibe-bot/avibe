@@ -999,7 +999,9 @@ def _retry_notice(tmp_path, *, backend="claude", not_written=False, content=None
     return session_id, notice, turn, inputs
 
 
-def test_LSYNC_011_retry_state_wakes_the_original_notice_only_after_a_successful_write(isolated_state, tmp_path):
+@pytest.mark.parametrize('failed_hint', [False, True])
+def test_LSYNC_011_retry_state_wakes_the_original_notice_only_after_a_successful_write(isolated_state, tmp_path, monkeypatch, failed_hint):
+    """LSYNC-011: publish only the successful retry transition."""
     from storage.room_journal import position
 
     _, notice, _, _ = _retry_notice(tmp_path)
@@ -1012,13 +1014,19 @@ def test_LSYNC_011_retry_state_wakes_the_original_notice_only_after_a_successful
 
         linked = latest()
         assert linked > head
+        if failed_hint:
+            def unavailable(*_):
+                raise ValueError('malformed optional projection')
+            monkeypatch.setattr('storage.room_journal.touch_message', unavailable)
         for stale in (True, False):
             result = message_deliveries.cas_delivery(
                 conn, retry["id"], expected_version=retry["version"] + int(stale), expected_states=[retry["state"]],
                 values={"state": "retired"}, history_event={"kind": "retire"},
             )
             assert (result is None) is stale
-            assert (latest() == linked) is stale
+            assert (latest() == linked) is (stale or failed_hint)
+            if not stale:
+                assert result['state'] == 'retired'
 
 
 @pytest.mark.parametrize("legacy", [False, True])

@@ -1679,18 +1679,25 @@ def cas_delivery(
         .where(message_deliveries.c.state.in_(tuple(expected_states)))
         .values(**next_values)
     )
-    if (result.rowcount == 1 and current.get('dedupe_key') == f"quota:{current['session_id']}"
-            and values.get("state", current["state"]) != current["state"]):
-        from storage import quota_notices
-        quota_notices.touch(conn, current)
-    if result.rowcount == 1 and FAILURE_RETRY_HISTORY_KIND in (current.get("delivery_history_json") or ""):
-        # The notice carries only the delivery id. Its displayed state changes
-        # on admission, queueing and retirement without a write to messages.
-        binding = failure_retry_binding(current)
-        notice = binding and binding.get("notice_id")
-        if isinstance(notice, str) and failure_retry_state(current) != failure_retry_state({**current, **next_values}):
-            from storage.room_journal import touch_message
-            touch_message(conn, notice)
+    quota_transition = (current.get('dedupe_key') == f"quota:{current['session_id']}"
+                        and values.get("state", current["state"]) != current["state"])
+    retry_transition = FAILURE_RETRY_HISTORY_KIND in (current.get('delivery_history_json') or '')
+    if result.rowcount == 1 and (quota_transition or retry_transition):
+        # A broken notice projection must not roll back the delivery. Keep
+        # lookup and invalidation together under the existing writer.
+        try:
+            with optional_step(conn):
+                if quota_transition:
+                    from storage import quota_notices
+                    quota_notices.touch(conn, current)
+                if retry_transition:
+                    binding = failure_retry_binding(current)
+                    notice = binding and binding.get('notice_id')
+                    if isinstance(notice, str) and failure_retry_state(current) != failure_retry_state({**current, **next_values}):
+                        from storage.room_journal import touch_message
+                        touch_message(conn, notice)
+        except StepFailed:
+            logging.getLogger(__name__).warning('Could not refresh the delivery notice')
     if (result.rowcount == 1 and values.get('state') in ('retired', 'reserved')
             and revision_replies.FACTS in (current.get('delivery_history_json') or '')):
         revision_replies.transition(conn, current, values['state'], history_event or {})

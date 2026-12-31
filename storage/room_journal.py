@@ -69,7 +69,7 @@ _PREFIX = "SELECT seq, changed_at FROM sync_changes WHERE seq > 0 ORDER BY seq L
 
 def prune(engine: Engine, *, cancel_event: Event | None = None) -> int:
     """Drop only an expired prefix. Clock rollback delays pruning, never loses changes."""
-    cutoff = int(time.time()) - 30 * 86400
+    cutoff = int(time.time()) - 10 * 86400
     removed = 0
     for _ in range(10):
         if cancel_event is not None and cancel_event.is_set():

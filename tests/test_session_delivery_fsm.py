@@ -258,17 +258,23 @@ def test_close_after_successor_probe_reads_durable_queue_and_owner(managers) -> 
 
 
 def test_fsm_template_matches_real_empty_metadata(tmp_path, _fsm_schema_template, sqlite_db_factory):
+    from tests.migration_helpers import normalized_schema_dump
+
     reference = tmp_path / "reference.sqlite"
     engine = create_sqlite_engine(reference)
     try:
         metadata.create_all(engine)
         with engine.connect() as connection:
-            assert all(connection.execute(select(table)).first() is None for table in metadata.tables.values())
+            for table in metadata.tables.values():
+                if table.name == 'sync_state':
+                    assert connection.execute(select(table.c.id, table.c.floor_seq)).all() == [(1, 0)]
+                else:
+                    assert connection.execute(select(table)).first() is None
     finally:
         engine.dispose()
     copied = sqlite_db_factory(tmp_path / "copied.sqlite", template=_fsm_schema_template)
     with closing(sqlite3.connect(reference)) as fresh, closing(sqlite3.connect(copied)) as clone:
-        assert list(fresh.iterdump()) == list(clone.iterdump())
+        assert list(normalized_schema_dump(fresh)) == list(normalized_schema_dump(clone))
         for pragma in ("journal_mode", "user_version", "application_id"):
             assert fresh.execute(f"PRAGMA {pragma}").fetchall() == clone.execute(f"PRAGMA {pragma}").fetchall()
         assert clone.execute("PRAGMA integrity_check").fetchone() == ("ok",)
