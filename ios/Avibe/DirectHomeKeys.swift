@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -48,12 +49,66 @@ struct DirectHomeKey: Codable, Equatable {
     }
 }
 
+/// What the App remembers of one instance's endpoint, to dial it again
+/// without asking first: the last answer it accepted that said the key's
+/// admission is a lasting one. Public endpoint information of the person's
+/// own instance, and still kept in the Keychain beside the key: it names
+/// addresses of their home network, and it must not travel in a backup.
+struct DirectHomeRecord: Codable, Equatable {
+    struct Address: Codable, Equatable {
+        let kind: String
+        let address: String
+    }
+
+    /// The instance's host the answer was for.
+    let host: String
+    /// The instance's endpoint ID, 64 lowercase hex characters.
+    let endpointID: String
+    let addresses: [Address]
+    let relayPolicy: String?
+    let relayURL: String?
+    let generation: String
+    /// The instance's tag of the sign-in the answer was given to.
+    let signIn: String
+    /// When the public name last said this endpoint ID is the one it leads
+    /// to (`DirectHomeConfirmer`), as seconds since 1970 on the wall clock,
+    /// which counts sleep and survives a restart. Nil until it has.
+    var confirmedAt: Double?
+
+    /// The answer this record stands for, read again through the same
+    /// checks a fresh answer passes: an address or a relay this build would
+    /// not take from an answer is not taken from memory either.
+    var offer: DirectRendezvousOffer? {
+        guard let id = DirectEndpointID(hex: endpointID) else {
+            return nil
+        }
+        let admitted = addresses.prefix(DirectRendezvous.maxAddresses).compactMap {
+            DirectCandidateAddress.admit(kind: $0.kind, address: $0.address)
+        }
+        let relay = DirectTrialRelay.admit(policy: relayPolicy, url: relayURL)
+        guard !generation.isEmpty, !admitted.isEmpty || relay != nil else {
+            return nil
+        }
+        return DirectRendezvousOffer(
+            generation: generation,
+            endpointID: id,
+            addresses: admitted,
+            relay: relay,
+            lifetimeSeconds: DirectRendezvous.maxLifetimeSeconds,
+            isLasting: true,
+            signIn: signIn
+        )
+    }
+}
+
 /// Everything kept, by `DirectHomeBinding.name`.
 struct DirectHomeState: Codable, Equatable {
     var keys: [String: DirectHomeKey] = [:]
+    /// Absent in an item written before endpoints were remembered.
+    var homes: [String: DirectHomeRecord]?
 
     var isEmpty: Bool {
-        keys.isEmpty
+        keys.isEmpty && (homes ?? [:]).isEmpty
     }
 }
 
@@ -164,19 +219,30 @@ final class DirectHomeKeys {
     private let store: DirectHomeStoring
     private let defaults: UserDefaults
     private let makeKey: () -> DirectIrohLaunchKey?
+    private let now: () -> Date
+
+    /// How long a remembered endpoint may be dialled after the public name
+    /// last confirmed it. The App's own limit: the instance's limits are
+    /// kept by the instance, and the one computer that will not keep them is
+    /// one that is no longer the person's.
+    static let memoryLifetime: TimeInterval = 7 * 24 * 3600
 
     private static let installedKey = "bot.avibe.direct.home.installed"
     private static let owedEraseKey = "bot.avibe.direct.home.owedErase"
     private static let owedListsKey = "bot.avibe.direct.home.owedLists"
+    private static let owedForgetKey = "bot.avibe.direct.home.owedForget"
+    private static let localDialKey = "bot.avibe.direct.home.localDial"
 
     init(
         store: DirectHomeStoring = DirectHomeKeychainStore(),
         defaults: UserDefaults = .standard,
-        makeKey: @escaping () -> DirectIrohLaunchKey? = { try? DirectIrohBinding().makeLaunchKey() }
+        makeKey: @escaping () -> DirectIrohLaunchKey? = { try? DirectIrohBinding().makeLaunchKey() },
+        now: @escaping () -> Date = Date.init
     ) {
         self.store = store
         self.defaults = defaults
         self.makeKey = makeKey
+        self.now = now
     }
 
     /// The key of `binding`: the kept one, or one made and kept now. `nil`
@@ -204,6 +270,105 @@ final class DirectHomeKeys {
             return nil
         }
         return made
+    }
+
+    /// Whether `endpointID` is the kept key of `binding`: only then is a
+    /// lasting admission asked for.
+    func isKept(_ endpointID: DirectEndpointID, for binding: DirectHomeBinding) -> Bool {
+        settled()?.keys[binding.name]?.endpointID == endpointID.hex
+    }
+
+    // MARK: The remembered endpoint
+
+    /// This installation has sent packets to local addresses after an
+    /// accepted answer, so iOS has asked its Local Network question, or will
+    /// not ask it here (it asks once for an installation). Without the mark
+    /// nothing is dialled from memory: a dial before any answer must never
+    /// be what brings that question up. The mark lives in the App's own
+    /// preferences and ends with the App.
+    var hasDialledLocally: Bool {
+        defaults.bool(forKey: Self.localDialKey)
+    }
+
+    func noteLocalDial() {
+        defaults.set(true, forKey: Self.localDialKey)
+    }
+
+    /// The endpoint to dial from memory for `binding` at `host`, or nil:
+    /// nothing remembered, another host, never confirmed by the public name,
+    /// confirmed more than `memoryLifetime` ago, or confirmed "later than
+    /// now" (the clock was set back, which must not lengthen anything).
+    func remembered(for binding: DirectHomeBinding, host: String) -> DirectRendezvousOffer? {
+        guard hasDialledLocally, let record = settled()?.homes?[binding.name], record.host == host,
+              let confirmedAt = record.confirmedAt
+        else {
+            return nil
+        }
+        let age = now().timeIntervalSince1970 - confirmedAt
+        guard age >= 0, age < Self.memoryLifetime else {
+            return nil
+        }
+        return record.offer
+    }
+
+    /// An accepted answer said the key's admission is a lasting one. The
+    /// record of another sign-in, or of another endpoint, is replaced and is
+    /// unconfirmed again; the same one keeps its confirmation.
+    /// Returns whether the public name has still to confirm it.
+    @discardableResult
+    func remember(_ offer: DirectRendezvousOffer, for binding: DirectHomeBinding, host: String) -> Bool {
+        guard offer.isLasting, let signIn = offer.signIn, var state = settled(), state.keys[binding.name] != nil else {
+            return false
+        }
+        var record = DirectHomeRecord(
+            host: host,
+            endpointID: offer.endpointID.hex,
+            addresses: offer.addresses.map { .init(kind: $0.kind.rawValue, address: $0.socketAddress) },
+            relayPolicy: offer.relay?.policy.rawValue,
+            relayURL: offer.relay?.url,
+            generation: offer.generation,
+            signIn: signIn,
+            confirmedAt: nil
+        )
+        if let known = state.homes?[binding.name], known.host == host, known.endpointID == record.endpointID,
+           known.signIn == signIn
+        {
+            record.confirmedAt = known.confirmedAt
+        }
+        guard state.homes?[binding.name] != record else {
+            return record.confirmedAt == nil
+        }
+        var homes = state.homes ?? [:]
+        homes[binding.name] = record
+        state.homes = homes
+        try? store.save(state)
+        return record.confirmedAt == nil
+    }
+
+    /// The public name said `endpointID` is the one it leads to.
+    func confirmed(_ endpointID: DirectEndpointID, for binding: DirectHomeBinding) {
+        guard var state = settled(), var record = state.homes?[binding.name], record.endpointID == endpointID.hex else {
+            return
+        }
+        record.confirmedAt = now().timeIntervalSince1970
+        state.homes?[binding.name] = record
+        try? store.save(state)
+    }
+
+    /// Nothing is remembered of `binding`'s endpoint any more; its key stays.
+    func forget(_ binding: DirectHomeBinding) {
+        guard var state = settled(), state.homes?[binding.name] != nil else {
+            return
+        }
+        state.homes?[binding.name] = nil
+        do {
+            try store.save(state)
+        } catch {
+            // Owed like any erasure: nothing is read before it is done.
+            var owed = defaults.stringArray(forKey: Self.owedForgetKey) ?? []
+            owed.append(binding.name)
+            defaults.set(owed, forKey: Self.owedForgetKey)
+        }
     }
 
     /// The account's sign-in to avibe.bot changed.
@@ -259,6 +424,16 @@ final class DirectHomeKeys {
         } catch {
             return nil
         }
+        let owedForget = defaults.stringArray(forKey: Self.owedForgetKey) ?? []
+        if !owedForget.isEmpty {
+            for name in owedForget {
+                state.homes?[name] = nil
+            }
+            guard (try? store.save(state)) != nil else {
+                return nil
+            }
+            defaults.removeObject(forKey: Self.owedForgetKey)
+        }
         let lists = defaults.array(forKey: Self.owedListsKey) as? [[String]] ?? []
         guard !lists.isEmpty else {
             return state
@@ -271,12 +446,14 @@ final class DirectHomeKeys {
                 continue
             }
             let listed = Set(list.dropFirst())
-            kept.keys = kept.keys.filter { name, _ in
+            let stays: (String) -> Bool = { name in
                 guard let binding = DirectHomeBinding(name: name) else {
                     return false
                 }
                 return binding.accountID == accountID && listed.contains(binding.instanceID)
             }
+            kept.keys = kept.keys.filter { name, _ in stays(name) }
+            kept.homes = kept.homes?.filter { name, _ in stays(name) }
         }
         if kept != state {
             guard (try? store.save(kept)) != nil else {
@@ -285,5 +462,220 @@ final class DirectHomeKeys {
         }
         defaults.removeObject(forKey: Self.owedListsKey)
         return kept
+    }
+}
+
+extension DirectIrohMemory {
+    /// The transport's memory over the App's kept keys and the public name.
+    @MainActor
+    static func kept(in keys: DirectHomeKeys, confirmer: DirectHomeConfirmer) -> DirectIrohMemory {
+        let binding: (DirectIrohSelection) -> DirectHomeBinding = {
+            DirectHomeBinding(accountID: $0.accountID, instanceID: $0.instanceID)
+        }
+        return DirectIrohMemory(
+            remembered: { keys.remembered(for: binding($0), host: $0.host) },
+            remember: { keys.remember($1, for: binding($0), host: $0.host) },
+            forget: { keys.forget(binding($0)) },
+            confirm: { host, endpointID in await confirmer.confirm(host: host, endpointID: endpointID) },
+            confirmed: { keys.confirmed($1, for: binding($0)) },
+            dialledLocally: { keys.noteLocalDial() },
+            fault: { DirectDialFaults.shared.record($0, from: $1) }
+        )
+    }
+}
+
+// MARK: - The public name's word
+
+/// What the public name says of a remembered endpoint ID
+/// (docs/plans/remote-direct-rendezvous.md, section 6a).
+enum DirectHomeConfirmation: Equatable, Sendable {
+    /// `200 {"current": true}`: it is the one the public name leads to.
+    case current
+    /// `200 {"current": false}`: the instance there publishes another. The
+    /// only no.
+    case another
+    /// Everything else: no answer, a timeout, any other status, a page that
+    /// is not the instance's JSON. Nothing is moved and nothing is forgotten.
+    case silence
+}
+
+/// Asks the instance's public name, natively and without a cookie, whether
+/// the endpoint ID the App remembers is still the one published there.
+///
+/// The App's signed rendezvous request cannot answer that: it runs in the
+/// page's WebView and rides whatever the page rides, the remembered
+/// connection included. This request never does. Its session is ephemeral,
+/// has no proxy (the App's listener is a proxy of the page's data store
+/// only), keeps no cookie and follows no redirect, so it goes where the
+/// system's DNS sends the instance's name.
+final class DirectHomeConfirmer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    static let seconds: TimeInterval = 3
+    private static let label = Data("avibe-direct-confirm/1".utf8) + Data([0])
+
+    /// `SHA-256(label || nonce || endpoint ID)` in lowercase hex.
+    static func proof(nonce: Data, endpointID: DirectEndpointID) -> String {
+        SHA256.hash(data: label + nonce + endpointID.bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func url(host: String, nonce: Data, endpointID: DirectEndpointID) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.path = "/api/direct/confirm"
+        components.queryItems = [
+            URLQueryItem(name: "n", value: nonce.map { String(format: "%02x", $0) }.joined()),
+            URLQueryItem(name: "p", value: proof(nonce: nonce, endpointID: endpointID)),
+        ]
+        return components.url
+    }
+
+    /// Reads an answer. Only the instance's own two answers mean anything.
+    static func read(status: Int, mimeType: String?, body: Data) -> DirectHomeConfirmation {
+        guard status == 200, body.count <= 256, (mimeType ?? "").lowercased().hasPrefix("application/json"),
+              let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              object.count == 1, let current = object["current"] as? NSNumber,
+              // The JSON `true` or `false` itself: a number bridges to Bool, and 0 is not a no.
+              CFGetTypeID(current) == CFBooleanGetTypeID()
+        else {
+            return .silence
+        }
+        return current.boolValue ? .current : .another
+    }
+
+    private lazy var session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        configuration.waitsForConnectivity = false
+        configuration.timeoutIntervalForRequest = Self.seconds
+        configuration.timeoutIntervalForResource = Self.seconds
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }()
+
+    func confirm(host: String, endpointID: DirectEndpointID) async -> DirectHomeConfirmation {
+        var nonce = Data(count: 32)
+        let made = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
+        guard made == errSecSuccess, let url = Self.url(host: host, nonce: nonce, endpointID: endpointID) else {
+            return .silence
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (body, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse
+        else {
+            return .silence
+        }
+        return Self.read(status: http.statusCode, mimeType: http.mimeType, body: body)
+    }
+
+    /// A redirect is not the instance's answer.
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+// MARK: - Why a dial ended without a link
+
+/// One fixed word for a dial that ended without a link, and whether it
+/// dialled what the App remembered or what an answer had just named. Counted
+/// here and carried by the next answered rendezvous request (`dial_faults`):
+/// words and counts only, no address, key or time.
+enum DirectDialFault: String, CaseIterable, Sendable {
+    /// Nothing came back from any address or relay in time.
+    case noAnswer = "no_answer"
+    /// The instance closed the connection: the key is not admitted.
+    case refused
+    /// Connected, and the probe's CONNECT got no 200.
+    case no200 = "no_200"
+    /// The App could not open its own endpoint.
+    case bind
+    /// Dialled from memory, and the next answer named another endpoint key.
+    case keyChanged = "key_changed"
+    case wrongPeer = "wrong_peer"
+    /// The App withdrew the dial itself.
+    case givenUp = "given_up"
+    case other
+}
+
+enum DirectDialSource: String, CaseIterable, Sendable {
+    case memory
+    case answer
+}
+
+final class DirectDialFaults: @unchecked Sendable {
+    static let shared = DirectDialFaults()
+    /// The most rows a request carries (the instance's bound).
+    static let limit = 8
+
+    struct Row: Equatable, Sendable {
+        let fault: DirectDialFault
+        let source: DirectDialSource
+        let count: Int
+        /// The pair's running total this row was taken at.
+        let through: Int
+
+        var json: String {
+            "{\"word\":\"\(fault.rawValue)\",\"from\":\"\(source.rawValue)\",\"count\":\(count)}"
+        }
+    }
+
+    private struct Pair: Hashable {
+        let fault: DirectDialFault
+        let source: DirectDialSource
+    }
+
+    private let lock = NSLock()
+    private var totals: [Pair: Int] = [:]
+    private var carried: [Pair: Int] = [:]
+
+    func record(_ fault: DirectDialFault, from source: DirectDialSource) {
+        lock.withLock {
+            let pair = Pair(fault: fault, source: source)
+            totals[pair] = (totals[pair] ?? 0) &+ 1
+        }
+    }
+
+    /// The counts not yet carried, the largest first, at most `limit` rows.
+    var pending: [Row] {
+        lock.withLock {
+            var rows: [Row] = []
+            for source in DirectDialSource.allCases {
+                for fault in DirectDialFault.allCases {
+                    let pair = Pair(fault: fault, source: source)
+                    let total = totals[pair] ?? 0
+                    let left = total - (carried[pair] ?? 0)
+                    if left > 0 {
+                        rows.append(Row(fault: fault, source: source, count: min(left, Int(Int32.max)), through: total))
+                    }
+                }
+            }
+            return Array(
+                rows.enumerated()
+                    .sorted { $0.element.count != $1.element.count ? $0.element.count > $1.element.count : $0.offset < $1.offset }
+                    .prefix(Self.limit)
+                    .map(\.element)
+            )
+        }
+    }
+
+    /// A request that carried `rows` was answered.
+    func answered(_ rows: [Row]) {
+        lock.withLock {
+            for row in rows {
+                let pair = Pair(fault: row.fault, source: row.source)
+                carried[pair] = max(carried[pair] ?? 0, row.through)
+            }
+        }
     }
 }

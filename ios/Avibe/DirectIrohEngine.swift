@@ -543,6 +543,9 @@ final class DirectIrohAuthority: @unchecked Sendable {
 struct DirectIrohTiming: Sendable {
     /// One rendezvous request, the page's own five seconds included.
     var fetchSeconds: TimeInterval = 8
+    /// How often the public name is asked about the endpoint of a path that
+    /// stays open from memory or under a lasting admission.
+    var confirmEverySeconds: TimeInterval = 300
     var bindSeconds: TimeInterval = 2
     /// The handshake with the instance's endpoint, at every admitted
     /// address at once.

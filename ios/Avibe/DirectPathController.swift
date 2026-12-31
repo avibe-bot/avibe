@@ -1750,6 +1750,13 @@ final class DirectPathController {
         guard routeOwner.routes(authority.host, store: store), let port = listenerPort else {
             return .normal
         }
+        // A path dialled from memory, before the public name has said that
+        // it still leads there: what the App sends by itself (a recording
+        // left over, a receipt) waits for that word, three seconds at most.
+        // The page's own requests do not wait.
+        if transport.awaitsPublicWord {
+            return .unavailable
+        }
         return .listener(port: port, allowsFailover: routeOwner.allowsFailover(authority.host, store: store))
     }
 

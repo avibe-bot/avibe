@@ -214,7 +214,9 @@ struct AvibeApp: App {
     private let directRendezvousSource: DirectRendezvousWebViewSource
 
     init() {
-        let source = DirectRendezvousWebViewSource()
+        let source = DirectRendezvousWebViewSource(
+            keptKeys: LaunchServices.current.liveModel ? DirectHomeKeys.shared : nil
+        )
         let services = LaunchServices.current
         let model: AppModel
         if services.liveModel {
@@ -225,7 +227,8 @@ struct AvibeApp: App {
                     DirectHomeKeys.shared.key(
                         for: DirectHomeBinding(accountID: selection.accountID, instanceID: selection.instanceID)
                     )
-                }
+                },
+                memory: .kept(in: .shared, confirmer: DirectHomeConfirmer())
             )
             model = AppModel(
                 directTransport: transport,
