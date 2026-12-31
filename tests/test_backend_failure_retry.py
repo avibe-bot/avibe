@@ -1000,6 +1000,7 @@ def _retry_notice(tmp_path, *, backend="claude", not_written=False, content=None
 
 
 def test_LSYNC_011_retry_state_wakes_the_original_notice_only_after_a_successful_write(isolated_state, tmp_path):
+    """LSYNC-011: publish only the successful retry transition."""
     from storage.room_journal import position
 
     _, notice, _, _ = _retry_notice(tmp_path)
