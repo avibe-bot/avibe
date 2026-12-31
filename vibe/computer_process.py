@@ -1,8 +1,8 @@
-"""Computer Use's Windows-only, atomically job-owned Node process.
+"""Atomically job-owned Windows processes for Computer Use and Show.
 
 JOB_LIST assigns the child at CreateProcess time; post-creation assignment is
 not a substitute (the parent can die in between). HANDLE_LIST inherits only
-stdin and null output, never the non-inheritable kill-on-close job handle.
+the standard streams, never the non-inheritable kill-on-close job handle.
 Unsupported Job assignment fails closed. This is lifecycle containment, not a
 sandbox against arbitrary code running as the same Windows user.
 """
@@ -171,7 +171,7 @@ class WindowsKernelPipe:
 
 
 class WindowsProcess:
-    """Minimal Popen surface needed by Computer Use; owns the whole tree.
+    """Minimal Popen surface; owns the whole tree. Unspecified streams use NUL.
 
     Construct/wait on a worker when called from asyncio. ``kill`` and ``poll``
     are nonblocking. Call ``close`` after reaping to release the process handle.
@@ -180,6 +180,8 @@ class WindowsProcess:
     def __init__(
         self, command: list[str], *, env: dict[str, str],
         cwd: str | None = None, stdin: IO[Any] | None = None,
+        stdout: IO[Any] | None = None, stderr: IO[Any] | None = None,
+        new_process_group: bool = False,
     ) -> None:
         self.args = command
         self.returncode: int | None = None
@@ -187,12 +189,12 @@ class WindowsProcess:
         self._handle = None
         self._api = _api()
         try:
-            self._launch(command, env, cwd, stdin)
+            self._launch(command, env, cwd, stdin, stdout, stderr, new_process_group)
         except BaseException:
             self.close()
             raise
 
-    def _launch(self, command, env, cwd, stdin) -> None:
+    def _launch(self, command, env, cwd, stdin, stdout, stderr, new_process_group) -> None:
         import msvcrt
 
         api = self._api
@@ -212,10 +214,14 @@ class WindowsProcess:
             # caller's originals inheritable in a multi-threaded Controller.
             with open(os.devnull, "r+b", buffering=0) as null:
                 current = api.GetCurrentProcess()
-                for stream in (stdin if stdin is not None else null, null):
+                streams = [stdin, stdout]
+                if stderr is not stdout:
+                    streams.append(stderr)
+                for stream in streams:
+                    source = null if stream is None else stream
                     duplicate = api.HANDLE()
                     if not api.DuplicateHandle(
-                        current, msvcrt.get_osfhandle(stream.fileno()), current,
+                        current, msvcrt.get_osfhandle(source.fileno()), current,
                         ctypes.byref(duplicate), 0, True, 2,  # DUPLICATE_SAME_ACCESS
                     ):
                         raise _error()
@@ -242,7 +248,7 @@ class WindowsProcess:
             startup.StartupInfo.dwFlags = 0x100  # STARTF_USESTDHANDLES
             startup.StartupInfo.hStdInput = inherited[0]
             startup.StartupInfo.hStdOutput = inherited[1]
-            startup.StartupInfo.hStdError = inherited[1]
+            startup.StartupInfo.hStdError = inherited[-1]
             startup.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
             environment = ctypes.create_unicode_buffer(
                 "\0".join(f"{key}={value}" for key, value in sorted(env.items(), key=lambda item: item[0].upper())) + "\0\0"
@@ -250,6 +256,8 @@ class WindowsProcess:
             command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
             # Atomic membership applies even if the parent dies before resume.
             flags = 0x00080000 | 0x00000400 | 0x00000004 | 0x08000000
+            if new_process_group:
+                flags |= 0x00000200  # CREATE_NEW_PROCESS_GROUP
             if not api.CreateProcessW(
                 command[0], command_line, None, None, True, flags,
                 environment, cwd, ctypes.byref(startup), ctypes.byref(info),
