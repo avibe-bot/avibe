@@ -14,6 +14,7 @@ _PLAIN = r"""'[^'\n]*'|"[^"$`\\\n]*\""""
 _STATEMENT = re.compile(rf"""\s*(?:
       (?:vibe\ send\ (?P<to>[^\n|;&<>]*?)<<'(?P<end>\w+)'[ \t]*\r?\n(?P<words>.*?)\n(?P=end)(?=[ \t]*(?:\r?\n|$))
         | vibe\ send\ (?P<before>[^\n|;&<>()]*?)@'[ \t]*\r?\n(?P<behind>(?:(?!\r?\n'@).)*)\r?\n'@(?=[ \t]*(?:;|&&|\r?\n|$))
+        | vibe\ send\ (?P<named>(?:--[\w-]+[ \t]+)*[^\s'"|;&<>()$`-][^\s'"|;&<>()$`]*)[ \t]+'(?P<argued>(?:[^']|'')*)'(?=[ \t]*(?:;|&&|\r?\n|$))
         | (?:@'[ \t]*\r?\n(?P<piped>(?:(?!\r?\n'@).)*)\r?\n'@
             | (?:(?:echo|Write-Output)[ \t]+)?(?:'(?P<single>(?:[^']|'')*)'|"(?P<double>[^"$`\\]*)"))
           [ \t]*\|[ \t]*vibe\ send\ (?P<heard>[^\n|;&<>]*)(?:\d?>(?:&\d|[ \t]*[^\s|;&<>]+)[ \t]*)*(?=[\r\n|;&]|$))
@@ -40,9 +41,9 @@ def said_in(command: str) -> list[tuple[str | None, str]] | None:
     at, said = 0, []
     while (found := _STATEMENT.match(command, at)) and found.end() > at:
         at = found.end()
-        arguments = next((found[each] for each in ("to", "before", "heard") if found[each] is not None), None)
+        arguments = next((found[each] for each in ("to", "before", "named", "heard") if found[each] is not None), None)
         if arguments is not None:
-            words = found["words"] or found["behind"] or found["piped"] or found["double"] or (found["single"] or "").replace("''", "'")
+            words = found["words"] or found["behind"] or found["piped"] or found["double"] or (found["argued"] or found["single"] or "").replace("''", "'")
             said.append((_reader(arguments), words.replace("\r\n", "\n").removesuffix("\r")))
     return None if _SENDS.search(command, at) else said
 
