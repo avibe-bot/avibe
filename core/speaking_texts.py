@@ -54,7 +54,7 @@ _WHAT_STANDS = (
     "What came out differently than asked needs words."
 )
 
-#: The user's to-do list, a partner's alone. The sentence on what belongs there was compared on three model families
+#: The user's to-do list, for whoever speaks (Product, 2026-12-31). The sentence on what belongs there was compared on three model families
 #: (probe, 2026-12-28): without the noting one kept such a thing to itself, without the card one asked for the same twice.
 _TODOS = (
     "`vibe send {handle} --todo 'choose A or B' <<'MSG_END'` keeps your message on the user's to-do list until it is settled. "
@@ -131,7 +131,7 @@ T23_HOSTED_IMAGE_LINE = "   Not sent automatically; to show it, include ![captio
 def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = False, backend: str = "") -> str:
     """Render Row 3 with the partner's own handle in the example; without one, for any other Session."""
     if handle is None:
-        section = T03_SESSION_SECTION + ("\n" + _WHAT_STANDS if topics else "")
+        section = T03_SESSION_SECTION + (f"\n{_WHAT_STANDS}\n{_TODOS}" if topics else "")
     else:
         section = T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION
     if backend == "claude":
