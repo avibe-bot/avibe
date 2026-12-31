@@ -1828,7 +1828,10 @@
   "runtime": {
     "prepare": {
       "prepared": "Show Runtime prepared.",
-      "failed": "Show Runtime preparation failed: {reason}"
+      "failed": "Show Runtime preparation failed: {reason}",
+      "nodeMissing": "Show Pages need Node.js, which this computer does not have.{rest} After installing it, run: vibe runtime prepare",
+      "nodeTooOld": "Show Pages need a newer Node.js than this computer has.{rest} After updating it, run: vibe runtime prepare",
+      "restWorks": " Everything else works."
     },
     "doctor": {
       "archiveCacheReclaimable": "Show Runtime archive cache holds {count} reclaimable archive(s) ({size}); the current and rollback archives are kept.",

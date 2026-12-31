@@ -16190,6 +16190,10 @@ def cmd_runtime(args) -> int:
         install = payload.get("install") if isinstance(payload.get("install"), dict) else {}
         policy = payload.get("policy") if isinstance(payload.get("policy"), dict) else {}
         runtime_prepared = bool(payload.get("ok"))
+        node_words = None if runtime_prepared else {
+            "runtime_node_missing": "runtime.prepare.nodeMissing",
+            "runtime_node_unsupported": "runtime.prepare.nodeTooOld",
+        }.get(str(payload.get("reason") or install.get("reason")))
         if getattr(args, "json", False):
             _print_cli_payload("runtime_prepare", **payload)
         else:
@@ -16204,7 +16208,7 @@ def cmd_runtime(args) -> int:
                     "Show Runtime preparation skipped: {reason}".format(reason=policy.get("reason") or "unknown"),
                     file=sys.stderr,
                 )
-            else:
+            elif not node_words:
                 reason = payload.get("reason") or install.get("reason") or "unknown"
                 print(
                     (
@@ -16281,8 +16285,24 @@ def cmd_runtime(args) -> int:
                     "cloudflared not ready: {reason}".format(reason=cloudflared.get("message") or cloudflared.get("reason") or "install failed"),
                     file=sys.stderr,
                 )
-        strict_ok = runtime_prepared and _git_prepare_satisfies_strict(git)
-        return 1 if getattr(args, "strict", False) and not strict_ok else 0
+            if node_words:
+                # Last, so that whoever installs reads it, and what to do, at the end.
+                rest_works = all(
+                    part.get("ok") or part.get("skipped") or part.get("status") == "skipped"
+                    for part in (askill, avault, model_hub_engine, tmux, git, ripgrep, cloudflared)
+                )
+                print(
+                    i18n_t(node_words, rest=i18n_t("runtime.prepare.restWorks") if rest_works else ""),
+                    file=sys.stderr,
+                )
+        if not getattr(args, "strict", False):
+            return 0
+        git_ok = _git_prepare_satisfies_strict(git)
+        if node_words and git_ok:
+            from vibe.upgrade import RUNTIME_PREPARE_NEEDS_NODE
+
+            return RUNTIME_PREPARE_NEEDS_NODE
+        return 0 if runtime_prepared and git_ok else 1
     if command == "clean":
         dry_run = bool(getattr(args, "dry_run", False))
         keep_previous = getattr(args, "keep_previous", 1)
@@ -16365,7 +16385,7 @@ def cmd_runtime(args) -> int:
 
 
 def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
-    from vibe.upgrade import get_safe_cwd, should_skip_show_runtime_prepare
+    from vibe.upgrade import RUNTIME_PREPARE_NEEDS_NODE, get_safe_cwd, should_skip_show_runtime_prepare
 
     if should_skip_show_runtime_prepare():
         print("\033[33mSkipping Show Runtime preparation because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
@@ -16393,7 +16413,8 @@ def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
         print("Show Runtime prepared.")
         return
     detail = (result.stderr or result.stdout).strip()
-    print("\033[33mShow Runtime preparation failed; Avibe upgrade is still installed.\033[0m")
+    if result.returncode != RUNTIME_PREPARE_NEEDS_NODE:
+        print("\033[33mShow Runtime preparation failed; Avibe upgrade is still installed.\033[0m")
     if detail:
         print(detail)
 

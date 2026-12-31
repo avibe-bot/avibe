@@ -277,8 +277,7 @@ function Install-NodeOptional {
         if ($message) {
             Write-Warning $message
         }
-        Write-Warning "Node.js $NODE_MINIMUM_REQUIREMENT is not available, so managed Show Pages may install/start later when first used."
-        Write-Warning "Continuing with Avibe installation; install Node.js manually if Show Pages runtime reports it missing."
+        Write-Warning "Continuing without Node.js. Only Show Pages need it."
     }
 }
 
@@ -1070,6 +1069,11 @@ function Prepare-ShowRuntime {
     $result = Invoke-NativeCommand -FilePath $stableLauncher -Arguments @("runtime", "prepare", "--strict")
     if ($result.Success) {
         Write-Success "Show Runtime is ready"
+        return
+    }
+    # 3: only Node.js is missing or too old, and the command has said what to do.
+    if ($result.ExitCode -eq 3) {
+        Write-Warning $result.Stderr.Trim()
         return
     }
 

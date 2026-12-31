@@ -4374,6 +4374,45 @@ def test_runtime_prepare_strict_does_not_report_policy_skip_as_ready(monkeypatch
     assert "VIBE_INSTALL_SKIP_SHOW_RUNTIME" in captured.err
 
 
+@pytest.mark.parametrize("rest_works", [True, False])
+@pytest.mark.parametrize(
+    ("reason", "words", "then"),
+    [
+        ("runtime_node_missing", "Show Pages need Node.js, which this computer does not have.", "After installing it"),
+        ("runtime_node_unsupported", "Show Pages need a newer Node.js than this computer has.", "After updating it"),
+    ],
+)
+def test_runtime_prepare_says_what_node_is_missing_for(monkeypatch, capsys, reason, words, then, rest_works):
+    manager = SimpleNamespace(
+        prepare=lambda **_kwargs: {
+            "ok": False,
+            "policy": {"state": "allowed", "reason": None},
+            "install": {"state": "absent", "reason": reason},
+            "runtime": {"state": "unchecked", "reason": None},
+            "status": {},
+        }
+    )
+    monkeypatch.setattr(cli, "_show_runtime_manager_from_args", lambda _args: manager)
+    for tool in ("askill", "tmux", "git", "ripgrep", "cloudflared", "avault", "model_hub_engine"):
+        monkeypatch.setattr(cli, f"_ensure_{tool}_during_prepare", lambda **_kwargs: {"ok": True, "mode": "system"})
+    monkeypatch.setattr(cli, "_ensure_ripgrep_during_prepare", lambda **_kwargs: {"ok": rest_works})
+
+    def prepare(strict):
+        code = cli.cmd_runtime(
+            SimpleNamespace(runtime_command="prepare", offline=False, force=False, json=False, strict=strict)
+        )
+        return code, capsys.readouterr()
+
+    code, said = prepare(strict=True)
+    assert code == 3
+    # The last line, with no word of a failure and none that is not true.
+    rest = " Everything else works." if rest_works else ""
+    assert said.err.splitlines()[-1] == f"{words}{rest} {then}, run: vibe runtime prepare"
+    assert "failed: " not in said.err
+    assert reason not in said.err + said.out
+    assert prepare(strict=False)[0] == 0
+
+
 def test_runtime_prepare_reports_cpa_failure_without_blocking_avibe_upgrade(
     monkeypatch,
     capsys,

@@ -110,6 +110,7 @@ from vibe.cli_paths import (
     resolve_cli_path as _resolve_cli_path,
 )
 from vibe.upgrade import (
+    RUNTIME_PREPARE_NEEDS_NODE,
     _candidate_python,
     activation_block_reason,
     activate_upgrade_candidate,
@@ -9983,6 +9984,8 @@ def _prepare_show_runtime_after_upgrade(vibe_path: str | None, cwd: str) -> str 
     output = (result.stdout or result.stderr or "").strip()
     if result.returncode == 0:
         return output or "Show Runtime prepared."
+    if result.returncode == RUNTIME_PREPARE_NEEDS_NODE and result.stderr:
+        return result.stderr.strip()
     return "Show Runtime preparation failed; avibe upgrade is still installed." + (f"\n{output}" if output else "")
 
 

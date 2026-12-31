@@ -1828,7 +1828,10 @@
   "runtime": {
     "prepare": {
       "prepared": "Show Runtime 已准备完成。",
-      "failed": "Show Runtime 准备失败：{reason}"
+      "failed": "Show Runtime 准备失败：{reason}",
+      "nodeMissing": "Show Page 需要 Node.js，这台电脑上还没有。{rest}装好以后运行：vibe runtime prepare",
+      "nodeTooOld": "Show Page 需要更新版本的 Node.js，这台电脑上的太旧了。{rest}更新以后运行：vibe runtime prepare",
+      "restWorks": "其他功能都可以用。"
     },
     "doctor": {
       "archiveCacheReclaimable": "Show Runtime 归档缓存中有 {count} 个可回收归档（{size}）；当前与回滚归档会被保留。",

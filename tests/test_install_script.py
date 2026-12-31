@@ -284,7 +284,7 @@ def _write_fake_uv(path: Path, uv_log: Path) -> None:
             fi
             if [ "${{VIBE_TEST_RUNTIME_PREPARE_FAIL:-}}" = "1" ]; then
                 echo "node missing" >&2
-                exit 9
+                exit "${{VIBE_TEST_RUNTIME_PREPARE_STATUS:-9}}"
             fi
             echo "Show Runtime ready."
         elif [ "${{1:-}}" = "remote" ] && [ "${{2:-}}" = "pair" ]; then
@@ -1159,7 +1159,7 @@ def test_install_script_continues_when_node_install_fails(tmp_path):
 
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
     assert "Installing Node.js 20.19+ or 22.12+" in install_result.stdout
-    assert "Continuing with Avibe installation" in install_result.stdout
+    assert "Continuing without Node.js. Only Show Pages need it." in install_result.stdout
     assert "avibe-os installed successfully" in install_result.stdout
     assert version_result.returncode == 0, version_result.stdout + version_result.stderr
     assert "avibe-os 9.9.9" in version_result.stdout
@@ -1220,6 +1220,33 @@ def test_install_script_candidate_probes_ignore_python_path_overrides():
     assert "Remove-Item Env:PYTHONHOME" in powershell
     assert "$env:AVIBE_HOME = $runtimeHome" in powershell
     assert "Test-UvCandidate" not in powershell
+
+
+def test_install_script_leaves_the_missing_node_to_the_sentence_of_the_command(tmp_path):
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    path_dir = tmp_path / "path-bin"
+    path_dir.mkdir()
+    _write_fake_uv(path_dir / "uv", tmp_path / "uv-tool-bin-dir.txt")
+
+    env = os.environ.copy()
+    env["HOME"] = str(home_dir)
+    env["PATH"] = os.pathsep.join([str(path_dir), "/usr/bin", "/bin"])
+    env["VIBE_TEST_RUNTIME_PREPARE_FAIL"] = "1"
+    env["VIBE_TEST_RUNTIME_PREPARE_STATUS"] = "3"
+
+    result = _install(env, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "node missing" in result.stdout + result.stderr
+    assert "Show Runtime preparation failed" not in result.stdout
+    assert "Show Runtime is ready" not in result.stdout
+    # The number is the same in all three places.
+    from vibe.upgrade import RUNTIME_PREPARE_NEEDS_NODE
+
+    assert RUNTIME_PREPARE_NEEDS_NODE == 3
+    assert '"$prepare_status" -ne 3' in INSTALL_SCRIPT.read_text(encoding="utf-8")
+    assert "$result.ExitCode -eq 3" in INSTALL_POWERSHELL.read_text(encoding="utf-8")
 
 
 def test_install_script_continues_when_show_runtime_prepare_fails(tmp_path):

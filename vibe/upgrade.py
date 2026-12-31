@@ -1594,6 +1594,11 @@ def get_known_uv_paths(base_env: Mapping[str, str] | None = None) -> list[str]:
     return [os.path.expanduser(f"~/{bin_dir}/uv") for bin_dir in UV_FALLBACK_BIN_DIRS]
 
 
+# `vibe runtime prepare --strict`: only Node.js is missing or too old, and the command has said so in a sentence.
+# install.sh and install.ps1 know the number too.
+RUNTIME_PREPARE_NEEDS_NODE = 3
+
+
 def should_skip_show_runtime_prepare(base_env: Mapping[str, str] | None = None) -> bool:
     env = base_env or os.environ
     return env.get(SHOW_RUNTIME_SKIP_ENV, "").strip().lower() in TRUTHY_ENV_VALUES

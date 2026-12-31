@@ -529,8 +529,7 @@ install_node_optional() {
         return 0
     fi
 
-    warn "Node.js ${NODE_MINIMUM_REQUIREMENT} is not available, so managed Show Pages may install/start later when first used."
-    warn "Continuing with Avibe installation; install Node.js manually if Show Pages runtime reports it missing."
+    warn "Continuing without Node.js. Only Show Pages need it."
     return 0
 }
 
@@ -1179,9 +1178,12 @@ prepare_show_runtime() {
     fi
 
     info "Preparing Show Runtime for this platform..."
-    if "$vibe_cmd" runtime prepare --strict; then
+    local prepare_status=0
+    "$vibe_cmd" runtime prepare --strict || prepare_status=$?
+    if [ "$prepare_status" -eq 0 ]; then
         success "Show Runtime is ready"
-    else
+    # 3: only Node.js is missing or too old, and the command has said what to do.
+    elif [ "$prepare_status" -ne 3 ]; then
         warn "Show Runtime preparation failed; Avibe installation is still complete"
         warn "Run 'vibe runtime prepare' after fixing Node.js or network access"
     fi
