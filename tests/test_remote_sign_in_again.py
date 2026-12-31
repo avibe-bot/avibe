@@ -43,7 +43,6 @@ def _grants(peer, *, seen="inst_A", issued="inst_A"):
 
 @pytest.fixture
 def damaged(claim_peer, custody, monkeypatch):
-    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
     monkeypatch.setattr(claims, "sign_in_claims", claims.SignInClaims())
     answer = SimpleNamespace(body=_response(), sent=[])
 
@@ -353,16 +352,6 @@ def test_a_computer_that_is_not_damaged_has_no_such_way(damaged):
     assert _run()["code"] == "local_binding_changed" and len(damaged.peer.calls) == calls
 
 
-def test_asleep_nothing_offers_it(damaged, monkeypatch):
-    monkeypatch.delenv("AVIBE_REMOTE_LOGIN")
-
-    assert claims.rebind_claims.overview()["can_sign_in"] is False
-    with pytest.raises(claims.ClaimError, match="sign_in_unavailable"):
-        claims.sign_in_claims.start("zh")
-    assert not damaged.peer.calls
-    _untouched(damaged)
-
-
 def test_who_left_the_page_finds_the_link_again(damaged, monkeypatch):
     """The claim waits for him while avibe.bot has no answer yet."""
     import threading
@@ -429,7 +418,6 @@ def at_avibe_bot(custody, install):
 def lived_in(at_avibe_bot, phones, monkeypatch):
     from tests.test_personal_claims import Peer
 
-    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
     cloud, (store, add) = at_avibe_bot.remote_access.vibe_cloud, phones
     phone = add("owner", "alpha").enroll()
     phone.upload(phone.setup(["steps"])[2], 1, ["steps"])

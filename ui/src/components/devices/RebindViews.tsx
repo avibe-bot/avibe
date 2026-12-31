@@ -367,9 +367,8 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
           </DialogHeader>
           <div className="rounded-lg bg-field px-4 py-3 text-[12px] leading-relaxed text-muted">
             <div className="font-semibold text-foreground">{t('devices.rebind.nameBack.title')}</div>
-            <p className="mt-1"><KeptTail text={t('devices.rebind.nameBack.kept')} /></p>
-            <p className="mt-1"><KeptTail text={t('devices.rebind.nameBack.until')} /></p>
-            <p className="mt-1"><KeptTail text={t('devices.rebind.nameBack.how', { old })} /></p>
+            <p className="mt-1"><KeptTail text={t('devices.rebind.nameBack.exists', { old })} /></p>
+            <p className="mt-1"><KeptTail text={t('devices.rebind.nameBack.deleted')} /></p>
           </div>
           <DialogFooter>
             <Button variant="ghost" onClick={actions.onRebindClose}>{t('common.close')}</Button>

@@ -42,6 +42,9 @@ impl Peer {
 }
 /// Stand in only for the private pipe endpoints, not for hosted review or authorization.
 pub(crate) fn peer(subject: &str) -> (MachineAttempt, Peer, String) {
+    peer_with_choices(subject, false)
+}
+pub(crate) fn peer_with_choices(subject: &str, page_choices: bool) -> (MachineAttempt, Peer, String) {
     let ticket = parse(ticket()).unwrap();
     let expiry = ticket.expires_at.clone();
     let (arm, request) = oneshot::channel();
@@ -52,6 +55,8 @@ pub(crate) fn peer(subject: &str) -> (MachineAttempt, Peer, String) {
             ticket,
             subject: subject.into(),
             locale: "en".into(),
+            origin: LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap(),
+            page_choices,
             arm,
             result,
             adoption,
@@ -277,6 +282,89 @@ IFS= read -r recheck || exit 0
                     json!({"op":"arm","v":1,"claim_id":ID,"kind":"existing","existing_instance_id":"fixture-instance","hostname":"reviewed.avibe.bot"})
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn admit_reads_page_choices_only_from_an_exact_single_header_value() {
+        struct ChoicesLocal(AtomicUsize, Vec<&'static str>);
+        #[async_trait::async_trait]
+        impl Transport for ChoicesLocal {
+            async fn send(&self, r: Request) -> Result<Response> {
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(SET_COOKIE, "vibe_csrf_token=fixture; Path=/".parse().unwrap());
+                        Ok(Response {
+                            status: 200,
+                            headers,
+                            body: br#"{"csrf_token":"fixture"}"#.to_vec(),
+                        })
+                    }
+                    1 => {
+                        assert_eq!((r.method, r.url.path()), (Method::POST, ADMIT));
+                        let mut headers = HeaderMap::new();
+                        for value in &self.1 {
+                            headers.append(PAGE_CHOICES_HEADER, value.parse().unwrap());
+                        }
+                        Ok(Response {
+                            status: 204,
+                            headers,
+                            body: vec![],
+                        })
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            }
+        }
+        for (values, expected) in [
+            (vec![], false),
+            (vec!["1"], true),
+            (vec!["0"], false),
+            (vec!["true"], false),
+            (vec!["1", "1"], false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let script = tmp.path().join("fixture.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    r#"IFS= read -r open || exit 1
+printf '%s\n' '{{"v":1,"event":"challenge","challenge":"{}"}}'
+IFS= read -r begin || exit 1
+printf '%s\n' '{}'
+IFS= read -r arm || exit 0
+"#,
+                    "e".repeat(64),
+                    ticket(),
+                ),
+            )
+            .unwrap();
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg(script)
+                .env_clear()
+                .current_dir(tmp.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let (_adoption, live) = watch::channel(true);
+            let (_document, document_retired) = oneshot::channel();
+            let local = Arc::new(ChoicesLocal(AtomicUsize::new(0), values.clone()));
+            let attempt = MachineAttempt::open_source(
+                ClaimSource {
+                    command: ClaimHelperCommand(cmd),
+                    origin: LoopbackOrigin::parse("http://[::1]:5123").unwrap(),
+                    live,
+                },
+                local,
+                "fixture-a".into(),
+                "en",
+                document_retired,
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempt.page_choices(), expected, "header values {values:?}");
+            assert_eq!(attempt.origin().as_str(), "http://[::1]:5123");
         }
     }
 }

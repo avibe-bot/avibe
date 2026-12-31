@@ -624,7 +624,9 @@ export function AccountApp() {
       onFactorStep={claim.factorStep} onPasskey={() => void claim.passkey()}
       onRestart={claim.restart} restartable={claim.restartable} holding={claim.held} onRecover={() => void claim.recoverSaving()} onUpdates={() => setView('updates')}
       onUpgrade={() => void claim.upgradeLocal(requestLocalUpgrade, () => setView('updates'))}
-      onCheckAgain={() => void claim.recheck()} onSignInOther={() => { setView('sign-out'); requestSignOut(); }} onClose={exitClaim} />;
+      onCheckAgain={() => void claim.recheck()} onSignInOther={() => { setView('sign-out'); requestSignOut(); }}
+      onElsewhere={claim.elsewhere ? () => { void claim.openElsewhere().then((opened) => { if (opened) void leave('cancel'); }); } : undefined}
+      onClose={exitClaim} />;
   // A binding in progress keeps its dialog, also while its new sign-in owes a second factor.
   } else if (state.account.status !== 'signed_in') {
     // ui/design: desktop/sign-in/*. The iPhone's steps and words (Max, 2026-11-18); the window keeps

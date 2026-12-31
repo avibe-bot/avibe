@@ -480,7 +480,7 @@ it('Add instance gives supported target-machine instructions and returns with a 
   const invoke = mount(states.signed_in, (request) => ({ ...replies.success, request_id: request.request_id }));
   await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
   fireEvent.click(screen.getByRole('button', { name: 'Add instance' }));
-  expect(screen.getByText('vibe remote')).toBeTruthy();
+  expect(screen.getByText('vibe remote login')).toBeTruthy();
   expect(screen.getByRole('link', { name: 'Open installation guide' }).getAttribute('href')).toBe('https://docs.avibe.bot/get-started/install');
   expect(invoke).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole('button', { name: 'Return and refresh' }));

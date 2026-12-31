@@ -475,18 +475,17 @@ impl NativeSession {
         &mut self,
         body: Value,
         expected: Option<&FactorCookies>,
+        asks_choices: bool,
     ) -> Result<Response, ClientError> {
         if !self.is_account() {
             return Err(ClientError::new("invalid_backend"));
         }
-        self.send_checked(
-            Method::POST,
-            "/api/v1/claims/read",
-            Some(body),
-            HeaderMap::new(),
-            expected,
-        )
-        .await
+        let mut headers = HeaderMap::new();
+        if asks_choices {
+            headers.insert("x-avibe-asks", HeaderValue::from_static("choices"));
+        }
+        self.send_checked(Method::POST, "/api/v1/claims/read", Some(body), headers, expected)
+            .await
     }
     /// Only a GET at the account origin, using the exact credentials frozen for discovery.
     pub(super) async fn read_frozen_account(&mut self, expected: &FactorCookies) -> Result<Response, ClientError> {

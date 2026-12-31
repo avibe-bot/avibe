@@ -33,12 +33,12 @@ const account = (binding: ComputerBinding) => column(
 );
 
 /** The dialog over the Account page, as the person sees it after pressing Bind this computer. */
-const bind = (step: BindStep, { busy = false } = {}) => column(
+const bind = (step: BindStep, { busy = false, elsewhere = false } = {}) => column(
   <AccountDetailsView email={ACCOUNT} busy={false} onBack={noop} onSignOut={noop}>
     {card({ state: 'unbound' })}
     <BindDialog step={step} account={ACCOUNT} busy={busy}
       onNameChange={noop} onPick={noop} onConfirm={noop} onSendCode={noop} onCodeChange={noop} onSubmitCode={noop} onBeginSetup={noop} onSavedCodes={noop}
-      onFactorStep={noop} onPasskey={noop} onRestart={noop} onRecover={noop} onUpdates={noop} onClose={noop} />
+      onFactorStep={noop} onPasskey={noop} onRestart={noop} onRecover={noop} onUpdates={noop} onClose={noop} onElsewhere={elsewhere ? noop : undefined} />
   </AccountDetailsView>,
 );
 
@@ -74,6 +74,7 @@ const states: State[] = [
   // The dialog: claim your own domain.
   { name: 'opening', title: '弹窗 · 正在打开', render: bind({ kind: 'opening' }) },
   { name: 'name', title: '弹窗 · 预填邮箱前缀：可用', render: bind({ kind: 'name', name: 'max', check: 'free' }), both: true },
+  { name: 'name-elsewhere', title: '弹窗 · 同上，多一行：已有地址或组织，去浏览器里选（那里的四页老板看过）', render: bind({ kind: 'name', name: 'max-macmini', check: 'free' }, { elsewhere: true }) },
   { name: 'name-held', title: '弹窗 · 自己保留着的名字放在输入框下面', render: bind({ kind: 'name', name: 'max-macmini', check: 'free', held: HELD }) },
   { name: 'name-checking', title: '弹窗 · 正在查', render: bind({ kind: 'name', name: 'maxwell', check: 'checking' }) },
   { name: 'name-taken', title: '弹窗 · 不可用：不加数字', render: bind({ kind: 'name', name: 'max', check: 'taken' }) },

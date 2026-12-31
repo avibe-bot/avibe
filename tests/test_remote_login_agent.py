@@ -27,7 +27,6 @@ DELIVER_NOW = binding_notice.deliver_now
 
 @pytest.fixture(autouse=True)
 def service(monkeypatch):
-    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
     seen = SimpleNamespace(running=False, starts=[], code=0, tunnel=True, posted=[])
     read_state = remote_rebind.read_state
 
@@ -329,6 +328,41 @@ def test_a_record_that_nobody_can_change_is_a_link_that_has_not_ended(pairing_ho
     end_waiting = agent.end_waiting
     monkeypatch.setattr(agent, "end_waiting", lambda: end_waiting(seconds=0))
     assert agent.still_runs() is True and "has not ended" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("how", ["stop in that instant", "no lock to be had"])
+def test_what_is_bound_says_so_and_starts_avibe_whatever_happens_to_the_record(claim_peer, monkeypatch, service, how):
+    """`vibe remote stop` writes "withdrawn" while the waiting half goes on from bound to starting."""
+    write, me, person, seen = agent._write, agent._me, [], []
+
+    def slow(**facts):
+        if facts.get("state") == "withdrawn":
+            agent.time.sleep(0.4)  # It has read "waiting", and writes its word only now.
+        write(**facts)
+
+    def bound_now():
+        if _instance() and how == "stop in that instant" and not person:
+            person.append(threading.Thread(target=agent.end_waiting, kwargs={"seconds": 0}))
+            person[0].start()
+            agent.time.sleep(0.15)
+        return me()
+
+    monkeypatch.setattr(agent, "_me", bound_now)
+
+    def start(**_how):
+        [one.join(10) for one in person]
+        seen.append(agent._read()["state"])
+        return True
+
+    monkeypatch.setattr(agent, "_write", slow)
+    monkeypatch.setattr(remote_login, "start_avibe", start)
+    if how == "no lock to be had":
+        real = agent._record
+        monkeypatch.setattr(agent, "_record", lambda: (_ for _ in ()).throw(agent.MigrationLockTimeout("held")) if agent._read().get("state") == "waiting" and _instance() else real())
+
+    assert agent._carry(OWNER, lambda _line: None, tick=60) == 0
+
+    assert seen == ["starting"] and agent._read()["state"] == "bound" and _instance() == "inst_A"
 
 
 def test_a_link_withdrawn_before_the_acceptance_never_binds(claim_peer, monkeypatch, service):

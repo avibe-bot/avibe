@@ -119,6 +119,15 @@ impl Names {
     }
 }
 
+fn elsewhere(asks_choices: bool, choices_on_computer: Option<Option<bool>>) -> Result<bool> {
+    match choices_on_computer {
+        None => Ok(false),
+        Some(_) if !asks_choices => Err(bad()),
+        Some(Some(false)) => Ok(false),
+        Some(Some(true) | None) => Ok(true),
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Target {
     pub(super) prefix: String,
@@ -132,6 +141,7 @@ pub(crate) enum Screen {
         selected: Option<String>,
         taken: bool,
         names: Option<Names>,
+        elsewhere: bool,
     },
     Existing {
         prefix: String,
@@ -141,6 +151,7 @@ pub(crate) enum Screen {
     Capacity {
         prefilled: Option<String>,
         names: Option<Names>,
+        elsewhere: bool,
     },
 }
 pub(super) struct Read {
@@ -173,6 +184,8 @@ enum State {
         reclaimable_names: Option<Vec<EligibleName>>,
         #[serde(default, deserialize_with = "supplied")]
         requested_name_state: Option<Requested>,
+        #[serde(default, deserialize_with = "supplied")]
+        choices_on_computer: Option<Option<bool>>,
     },
     Existing {
         hostname: String,
@@ -196,6 +209,7 @@ pub(super) fn parse(
     locale: &str,
     account: &Account,
     requested: Option<&str>,
+    asks_choices: bool,
 ) -> Result<Evidence> {
     let e: Envelope = serde_json::from_slice(body).map_err(|_| bad())?;
     if e.mode != "desktop"
@@ -215,7 +229,9 @@ pub(super) fn parse(
             holding,
             reclaimable_names,
             requested_name_state,
+            choices_on_computer,
         } => {
+            let elsewhere = elsewhere(asks_choices, choices_on_computer)?;
             if prefilled_prefix.as_deref().is_some_and(|s| !new_prefix(s))
                 || prefix.as_deref() != requested.or(prefilled_prefix.as_deref())
                 || (prefix.is_none() && taken)
@@ -243,6 +259,7 @@ pub(super) fn parse(
                     selected: prefix,
                     taken,
                     names,
+                    elsewhere,
                 },
                 target,
             )
@@ -329,9 +346,12 @@ struct Capacity {
     #[serde(deserialize_with = "nullable")]
     prefilled_prefix: Option<String>,
     requested_name_state: Requested,
+    #[serde(default, deserialize_with = "supplied")]
+    choices_on_computer: Option<Option<bool>>,
 }
-pub(super) fn capacity(body: &[u8], requested: Option<&str>) -> Result<Read> {
+pub(super) fn capacity(body: &[u8], requested: Option<&str>, asks_choices: bool) -> Result<Read> {
     let c: Capacity = serde_json::from_slice(body).map_err(|_| bad())?;
+    let elsewhere = elsewhere(asks_choices, c.choices_on_computer)?;
     if c.error != "name_holding_limit_reached"
         || !c.holding.at_limit
         || c.limit != c.holding.limit
@@ -355,6 +375,7 @@ pub(super) fn capacity(body: &[u8], requested: Option<&str>) -> Result<Read> {
         screen: Screen::Capacity {
             prefilled: c.prefilled_prefix,
             names: Some(names),
+            elsewhere,
         },
         target: None,
     })

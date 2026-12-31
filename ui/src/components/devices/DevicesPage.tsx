@@ -34,7 +34,7 @@ import { deviceName } from './format';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, HEALTH_RECONNECT_AFTER_SIGN_IN, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
 import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
 import type {
-  AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute,
+  AddKind, ClaimDone, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute,
 } from './types';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
@@ -141,6 +141,8 @@ export function DevicesPage() {
   // what only its starter may do, is an ordinary visit (the claim flow ends the trip once this
   // page has been shown).
   const [rebindReturn] = useState(() => awayOnClaim('rebind'));
+  const [claimDone, setClaimDone] = useState<ClaimDone | undefined>();
+  const handleCloseClaimDone = useCallback(() => setClaimDone(undefined), []);
   const [claimIssue, setClaimIssue] = useState<ClaimProblem | undefined>(() => (returned && !rebindReturn ? claimProblem(returned) : undefined));
   const alive = useRef(true);
   const readCount = useRef(0);
@@ -274,7 +276,11 @@ export function DevicesPage() {
 
   const onEnd = useCallback((end: ClaimEnd) => {
     if (end.state === 'bound' || end.code === 'already_bound') {
-      if (end.state === 'bound') setStartedAt(Date.now());
+      if (end.state === 'bound') {
+        setStartedAt(Date.now());
+        const { hostname: host, email, organization, shared, replaces, replacesPerhaps } = end.claim;
+        if (host && email && (organization || shared || replaces)) setClaimDone({ host, email, organization, shared, replaces, replacesPerhaps });
+      }
       setClaimIssue(undefined);
     } else {
       setClaimIssue(claimProblem(end.code === 'no_answer' ? undefined : end.code, {
@@ -1042,6 +1048,7 @@ export function DevicesPage() {
       damagedResetDialog={damagedResetDialog}
       damagedResetBusy={damagedResetBusy}
       healthReconnectNotice={healthReconnectNotice}
+      claimDone={claimDone}
       add={add}
       view={location.pathname.replace(/\/+$/, '') === DEVICES_ACTIVITY_PATH ? 'activity' : 'page'}
       onTurnOn={handleTurnOn}
@@ -1059,6 +1066,7 @@ export function DevicesPage() {
       onConfirmClearDamagedBinding={handleConfirmClearDamagedBinding}
       onCloseClearDamagedBinding={handleCloseClearDamagedBinding}
       onDismissHealthReconnect={handleDismissHealthReconnect}
+      onCloseClaimDone={handleCloseClaimDone}
       onThisComputerOnly={handleThisComputerOnly}
       onOpenDevice={handleOpenDevice}
       onCloseDevice={handleCloseDevice}
