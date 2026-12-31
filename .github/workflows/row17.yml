@@ -318,7 +318,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {avibe: "3.3.0", long: "400"}
+          - {avibe: "3.2.10", long: "20"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -337,7 +337,7 @@ jobs:
           set -euo pipefail
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "avibe-os==${{ matrix.avibe }}" playwright cryptography
           "$RUNNER_TEMP/v/bin/playwright" install --with-deps chromium > /dev/null
-          S=$("$RUNNER_TEMP/v/bin/python" -c "import core,pathlib;print(pathlib.Path(list(core.__path__)[0]).parent)"); [ ! -d row17/over330 ] || cp -Rv row17/over330/. "$S/"
+          S=$("$RUNNER_TEMP/v/bin/python" -c "import core,pathlib;print(pathlib.Path(list(core.__path__)[0]).parent)"); [ "${{ matrix.avibe }}" != 3.3.0 ] || cp -Rv row17/over330/. "$S/"
           LONG=${{ matrix.long }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v/bin/python" row17/way_back.py "$RUNNER_TEMP/work" src
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

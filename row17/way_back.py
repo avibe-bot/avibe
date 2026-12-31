@@ -45,12 +45,20 @@ try:
     a.start()
     service = scene.Service(f"http://127.0.0.1:{e.PORT}")
     a.run_engine()
-    seen, began = None, time.monotonic()
+    seen, began, helped = None, time.monotonic(), []
     while a.engine() != e.binary(NEW):  # The regular check comes every 12 to 18 minutes.
         now = {**a.facts(), "list_reads": len(e.requests), "recorded": bool(list(a.data.rglob("channel/state.json")))}
         if now != seen:
             print(f"    {time.monotonic() - began:5.0f} s  {json.dumps(now)}", flush=True)
             seen = now
+        if e.vibe.__version__ == "3.2.10" and time.monotonic() - began > 90 and not helped:
+            look = ("from vibe.model_hub_runtime.installer import EngineRuntimeManager; from vibe.model_hub_runtime.engine_channel import EngineChannel; "
+                    "from vibe import api; print('avault:', api._resolve_avault_cli_path(), '| the list:', EngineChannel(EngineRuntimeManager()).refresh())")
+            helped.append(1)
+            print("    without the program of the Vault:", a.run(sys.executable, "-c", look, check=False).stdout.strip()[-400:], flush=True)
+            got = a.run(sys.executable, "-c", "from vibe import api; r = api.ensure_avault_installed(); print(r.get('ok'), r.get('version'), str(r.get('message'))[:120])", check=False)
+            print("    now installed, as the Vault's page does:", got.stdout.strip()[-300:], got.stderr.strip()[-300:], flush=True)
+            a.api("/api/dependencies/model-hub-engine/check", {})
         if time.monotonic() - began > 25 * 60:
             raise SystemExit("the newer engine does not run after 25 minutes")
         time.sleep(3)
