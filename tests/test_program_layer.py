@@ -109,7 +109,7 @@ def test_an_offered_layer_is_installed_beside_the_running_program_and_waits(chan
     channel.layers.refresh()
     assert channel.layers.ready() is None  # Offered, and not here yet.
     assert channel.layers.install_offered() == name
-    assert channel.layers.ready() == {"name": name, "version": "3.3.0rc11.post7301", "touches": ["database"]}
+    assert channel.layers.ready() == {"name": name, "version": "3.3.0rc11.post7301", "touches": ["database"], "changes": 51}
     assert channel.layers.install_offered() is None
     # Nothing runs it until somebody changes the program.
     assert not (channel.home / "current.json").exists()
