@@ -188,6 +188,7 @@ final class TurnActivityCoordinator {
     private var runningSince: Date?
     private var lookupState: LookupState = .none
     private var dryRunShownTurns: [String: Int] = [:]
+    private var pendingPartnerDismissalChecks: Set<String> = []
     private static let dryRunShownLimit = 128
     private static let partnerDismissalTTL: TimeInterval = 3600
     private var observationRevision = 0
@@ -612,6 +613,7 @@ final class TurnActivityCoordinator {
                 turnID: turn.id
             )
             let dismissedRecently = ledger.dismissedPartners[key].map { timestamp - Double($0) < Self.partnerDismissalTTL } == true
+            let checkingDismissal = pendingPartnerDismissalChecks.contains(key)
             let standingSamePartner = activities().contains {
                 $0.attributes.accountID == observation.target.accountID
                     && $0.attributes.instanceOrigin == observation.target.instanceOrigin
@@ -619,7 +621,7 @@ final class TurnActivityCoordinator {
                     && ($0.state == .active || $0.state == .stale)
             }
             alreadyShown = available
-                ? (dismissedRecently || standingSamePartner)
+                ? (dismissedRecently || checkingDismissal || standingSamePartner)
                 : (dismissedRecently || dryRunShownTurns[key] != nil)
         } else {
             let shownInLedger = ledger.shownTurns[turn.id].map { timestamp - Double($0) < 30 * 86400 } == true
@@ -936,6 +938,7 @@ final class TurnActivityCoordinator {
         cachedAvatar = nil
         clearObservation()
         dryRunShownTurns.removeAll()
+        pendingPartnerDismissalChecks.removeAll()
         departureTask?.cancel()
         epoch += 1
         tokenTasks.values.forEach { $0.cancel() }
@@ -1105,7 +1108,9 @@ final class TurnActivityCoordinator {
         guard ledger.records[record.id]?.observedToken == token,
               activity.token == nil || activity.token == token else { return true }
         if response.status == 503 || response.status == 0 && !response.redirected { throw Failure.unavailable }
-        if [400, 403, 404].contains(response.status) || response.status == 409 && ["activity_conflict", "activity_expired"].contains(response.errorCode ?? "") {
+        if [400, 403, 404].contains(response.status)
+            || (response.status == 409 && ["activity_conflict", "activity_expired"].contains(response.errorCode ?? ""))
+            || (response.status == 409 && response.errorCode == "turn_not_active" && (response.json?["activity"] as? [String: Any]) == nil) {
             // Retire locally here; remove() awaits this mutation and would deadlock.
             await retire(activity, record: record)
             throw Failure.rejected(response.status == 403 ? "push_unavailable" : "failed")
@@ -1157,31 +1162,50 @@ final class TurnActivityCoordinator {
         if let record { await remove(record, reason: reason) }
     }
     private func handleExternalPartnerDismissal(_ record: Record) async {
-        // Guard against observeState and reconcile racing on the same dismissal.
-        guard ledger.records.removeValue(forKey: record.id) != nil else { return }
-        tokenTasks.removeValue(forKey: record.id)?.cancel()
-        stateTasks.removeValue(forKey: record.id)?.cancel()
+        // Take the LIVE ledger row (not the start-time snapshot) so `registeredAt`
+        // reflects whether PUT succeeded, and guard against observeState/reconcile races.
+        guard let current = ledger.records.removeValue(forKey: record.id) else { return }
+        tokenTasks.removeValue(forKey: current.id)?.cancel()
+        // Remove without cancelling: when invoked from observeState, this IS the running task.
+        stateTasks.removeValue(forKey: current.id)
+        let key = Self.partnerSuppressionKey(
+            accountID: current.target.accountID,
+            instanceOrigin: current.target.instanceOrigin,
+            turnID: current.turnID
+        )
+        // If PUT never confirmed this card, the home could not have ended it:
+        // this dismissal was a user swipe. Suppress for one hour immediately.
+        if current.registeredAt == nil {
+            ledger.dismissedPartners[key] = Int(now().timeIntervalSince1970)
+            save()
+            _ = try? await mutations[current.id]?.value
+            _ = try? await request(current.target, "DELETE", Self.base + "/" + current.id, ["reason": "dismissed"])
+            return
+        }
         save()
-        _ = try? await mutations[record.id]?.value
+        pendingPartnerDismissalChecks.insert(key)
+        defer { pendingPartnerDismissalChecks.remove(key) }
+        _ = try? await mutations[current.id]?.value
         // Check with the home before treating a missing/dismissed partner card
-        // as a user swipe: only a row still `tracking` means the user swiped it
-        // away (suppress for one hour). `ended`/`stopped` means the home ended
-        // it, and no answer also avoids suppression ("a card too many is the
-        // smaller harm").
-        guard let response = try? await request(record.target, "GET", Self.base + "/" + record.id, nil),
-              response.status == 200,
+        // as a user swipe: `tracking` or `404` means the user swiped it away
+        // (suppress for one hour). `ended`/`stopped` means the home ended it,
+        // and no answer avoids suppression ("a card too many is the smaller harm").
+        guard let response = try? await request(current.target, "GET", Self.base + "/" + current.id, nil) else {
+            return
+        }
+        if response.status == 404 {
+            ledger.dismissedPartners[key] = Int(now().timeIntervalSince1970)
+            save()
+            return
+        }
+        guard response.status == 200,
               let activity = response.json?["activity"] as? [String: Any],
               activity["status"] as? String == "tracking" else {
             return
         }
-        let key = Self.partnerSuppressionKey(
-            accountID: record.target.accountID,
-            instanceOrigin: record.target.instanceOrigin,
-            turnID: record.turnID
-        )
         ledger.dismissedPartners[key] = Int(now().timeIntervalSince1970)
         save()
-        _ = try? await request(record.target, "DELETE", Self.base + "/" + record.id, ["reason": "dismissed"])
+        _ = try? await request(current.target, "DELETE", Self.base + "/" + current.id, ["reason": "dismissed"])
     }
     private func remove(_ record: Record, reason: String, keepCard: Bool = false) async {
         tokenTasks.removeValue(forKey: record.id)?.cancel()
