@@ -459,7 +459,8 @@ Extend the existing builder/guard and workflows; do not create a second builder.
 
 Extend backup/recovery coverage to all advertised and rollback targets, not just
 the packaged pin. Generic mirror/recovery jobs cannot promote releases or erase
-revocations. Withdraw via an owner-authorized dispatch that adds a permanent
+revocations. A list names the engine to go back to from the start (`shipped_in`,
+`docs/release.md`). Withdraw via an owner-authorized dispatch that adds a permanent
 signed tombstone, names a previously reviewed compatible rollback target, bumps
 sequence, writes the index and purges/revalidates its 60-second cache. Do not
 remove immutable assets or merely delete the entry. Normal updates remain

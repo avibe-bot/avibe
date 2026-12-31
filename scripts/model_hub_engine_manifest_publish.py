@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import model_hub_engine_rehearsal as rehearsal  # noqa: E402
+from scripts.release_asset_download import download_to_path  # noqa: E402
 
 producer, q = rehearsal.producer, rehearsal.q
 channel = q.channel
@@ -83,6 +84,40 @@ def verify_assets(payload):
             q.require_published(directory, Path(work) / 'available')
 
 
+def shipped_engine(version):
+    """The engine a published stable Avibe installs itself, read from its immutable wheel as data."""
+    released = q.resolve_released_avibe(version, rehearsal.api)
+    with tempfile.TemporaryDirectory() as work:
+        wheel = Path(work) / released.wheel_name
+        download_to_path(released.wheel_url, wheel, max_bytes=released.wheel_size)
+        if wheel.stat().st_size != released.wheel_size or q._sha256(wheel) != released.wheel_sha256:
+            raise Error(f'{released.wheel_name} is not the published wheel')
+        return q.bundled_engine_manifest(wheel)
+
+
+def verify_way_back(repo, base, desired, release, version):
+    """An older engine that stands in the list only so that a newer one can be withdrawn.
+
+    It lacks what the newest Avibe's own tests ask for, so no rehearsal of it can succeed. Instead these exact bytes were
+    shipped by a stable Avibe, and their record, reviewed on master, names a minimum that is not lower here.
+    """
+    tag = release.asset_release_tag
+    newer = any(other.revision > release.revision and other.minimum <= release.minimum and not desired.tombstone(other.asset_release_tag)
+                for other in desired.releases)
+    if not newer and tag not in {w.rollback_to for w in desired.revoked}:
+        raise Error('without a rehearsal a release may only be the way back from a newer one')
+    with tempfile.TemporaryDirectory() as work:
+        record = Path(work) / tag
+        record.mkdir()
+        for file in (q.CANDIDATE_FILE, q.MANIFEST_FILE):
+            (record / file).write_bytes(git(repo, 'show', f'{base}:patches/model-hub-engine-candidates/{tag}/{file}'))
+        candidate = q.load_candidate(record)
+    if candidate.manifest_bytes != release.manifest_bytes or channel.stable_version(candidate.min_avibe_version) > release.minimum:
+        raise Error('the way back is not the engine and minimum of its reviewed record')
+    if shipped_engine(version) != release.manifest_bytes:
+        raise Error(f'Avibe {version} does not ship this engine')
+
+
 def preflight(repo, base, head, *, harness):
     previous, _ = manifest(repo, base)
     desired, receipts = manifest(repo, head)
@@ -99,6 +134,9 @@ def preflight(repo, base, head, *, harness):
             continue
         if desired.tombstone(tag):
             raise Error('historical fallback metadata must retain its previously merged identity')
+        if tag in receipts and set(receipts[tag]) == {'shipped_in'}:
+            verify_way_back(repo, base, desired, release, receipts[tag]['shipped_in'])
+            continue
         if tag not in receipts or set(receipts[tag]) != {'run', 'attempt'}:
             raise Error('promotion needs a designated rehearsal run and attempt')
         candidate = rehearsal.verify(harness, tag=tag, previous=previous, **receipts[tag])
