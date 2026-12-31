@@ -123,6 +123,7 @@
    back to the plain surface until it is. A key the provider refused wears the same
    denial edge the gateway card does when it fails. */
 .setup-provider-card[data-state='connected'][data-check='checking'],
+.setup-provider-card[data-state='connected'][data-check='unchecked'],
 .setup-provider-card[data-state='connected'][data-check='failed'],
 .setup-provider-card[data-state='connected'][data-check='changed'],
 .setup-provider-card[data-state='connected'][data-check='rejected'] {
@@ -587,6 +588,28 @@
   font-size: 12px;
   line-height: 1.55;
   color: var(--muted);
+}
+
+.setup-add-wait {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--obs-row-radius);
+  background: var(--card-wash);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.setup-add-wait-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  color: var(--mint-ink);
 }
 
 .setup-add-group {

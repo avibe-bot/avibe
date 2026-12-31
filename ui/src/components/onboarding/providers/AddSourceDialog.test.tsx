@@ -92,6 +92,9 @@ type Options = {
   sources?: Source[];
   selected?: (slot: ProviderSlot) => boolean;
   writable?: boolean;
+  apiKeyWritable?: boolean;
+  engineWaiting?: boolean;
+  downloadProgress?: { downloaded_bytes: number; total_bytes?: number } | null;
 };
 
 const renderDialog = ({
@@ -102,6 +105,9 @@ const renderDialog = ({
   sources = [],
   selected = () => false,
   writable = true,
+  apiKeyWritable,
+  engineWaiting = false,
+  downloadProgress = null,
 }: Options = {}) => {
   const view = render(
     <I18nextProvider i18n={i18n}>
@@ -111,6 +117,9 @@ const renderDialog = ({
         detected={detected}
         pendingCount={pendingCount}
         writable={writable}
+        apiKeyWritable={apiKeyWritable}
+        engineWaiting={engineWaiting}
+        downloadProgress={downloadProgress}
         sources={sources}
         sourceReads={createSourceCollectionReadAuthority()}
         isSelected={selected}
@@ -129,6 +138,9 @@ const renderDialog = ({
         detected={next.detected ?? detected}
         pendingCount={next.pendingCount ?? pendingCount}
         writable={next.writable ?? writable}
+        apiKeyWritable={next.apiKeyWritable ?? apiKeyWritable}
+        engineWaiting={next.engineWaiting ?? engineWaiting}
+        downloadProgress={next.downloadProgress !== undefined ? next.downloadProgress : downloadProgress}
         sources={next.sources ?? sources}
         sourceReads={createSourceCollectionReadAuthority()}
         isSelected={next.selected ?? selected}
@@ -913,5 +925,70 @@ describe('AddSourceDialog — what comes back from an authorization', () => {
 
     await chooseMethod(user, 'API Key');
     expect(within(body()).getByLabelText('API key')).toBeTruthy();
+  });
+
+  it('shows waiting copy on Subscription while fetching, keeps API Key writable, and unlocks sign-in live without losing the draft', async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderDialog({
+      vendor: 'openai',
+      writable: false,
+      apiKeyWritable: true,
+      engineWaiting: true,
+      downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+    });
+
+    expect(within(body()).getByText('What the models need is still downloading (23 of 54 MB). You can sign in here afterwards.')).toBeTruthy();
+    expect(primary().disabled).toBe(true);
+    expect((within(body()).getByRole('button', { name: 'Sign in with ChatGPT' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Without known size, no brackets.
+    rerender({
+      vendor: 'openai',
+      writable: false,
+      apiKeyWritable: true,
+      engineWaiting: true,
+      downloadProgress: null,
+    });
+    expect(within(body()).getByText('What the models need is still downloading. You can sign in here afterwards.')).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(body()).getByText('模型要用的组件还在下载，下载好以后就可以在这里登录。')).toBeTruthy();
+      rerender({
+        vendor: 'openai',
+        writable: false,
+        apiKeyWritable: true,
+        engineWaiting: true,
+        downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+      });
+      expect(within(body()).getByText('模型要用的组件还在下载（23 / 54 MB），下载好以后就可以在这里登录。')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+
+    // Switch to API Key, type a key (Add is enabled even while engine is downloading).
+    await chooseMethod(user, 'API Key');
+    const keyField = within(body()).getByLabelText('OpenAI API Key') as HTMLInputElement;
+    await user.type(keyField, 'sk-typed-draft-123');
+    expect(primary().disabled).toBe(false);
+
+    // Switch back to Subscription, then the engine arrives while the window stays open.
+    await chooseMethod(user, 'Subscription');
+    expect(primary().disabled).toBe(true);
+    rerender({
+      vendor: 'openai',
+      writable: true,
+      apiKeyWritable: true,
+      engineWaiting: false,
+      downloadProgress: null,
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(body()).queryByText(/still downloading/)).toBeNull();
+    expect(primary().disabled).toBe(false);
+    expect((within(body()).getByRole('button', { name: 'Sign in with ChatGPT' }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Typed API key draft survived the live unlock untouched.
+    await chooseMethod(user, 'API Key');
+    expect((within(body()).getByLabelText('OpenAI API Key') as HTMLInputElement).value).toBe('sk-typed-draft-123');
   });
 });

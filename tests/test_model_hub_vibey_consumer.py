@@ -2049,3 +2049,93 @@ def test_vibey_hint_only_names_newly_listed_first_party_chat_models(tmp_path):
     agent.sources.order = [replacement.id]
     assert service.agent_model_candidates("vibey")["new_model_ids"] == ["gpt-new"]
     assert "new_model_ids" not in service.agent_model_candidates("codex")
+
+
+@pytest.mark.asyncio
+async def test_offline_unverified_key_stays_standby_on_transport_error_and_seeds_vibey_once_when_checked(tmp_path):
+    """An API key saved while offline has no models yet: transport failures on refresh keep
+    it standby/unverified (never error), and once discovery later succeeds Vibey is seeded once.
+    """
+    from core.handlers.model_hub.adapter import DiscoveredModel
+    from core.handlers.model_hub.config_store import ModelHubError
+
+    service, store, announced = _seed_service(tmp_path, ModelHubConfig().to_payload(), [])
+    service.models_dev_catalog = lambda: TOOL_CATALOG
+    offline_key = _seed_source("src_offline001", 1, vendor="custom", protocol="openai_chat")
+    offline_key.verification_pending = f"vp_{'a' * 32}"
+    offline_key.credential_ref = "cred_offline_1"
+    await service._commit_new_source_locked(offline_key)
+
+    # Saved with models=[]: vibey_supply_pending stays True so Vibey is not left unseeded forever.
+    assert store.load().vibey_supply_pending is True
+    assert announced == []
+
+    # Offline refresh fails with transport error (no upstream_status): key stays standby/unverified.
+    async def transport_fail(_source, **_kwargs):
+        raise ModelHubError("discovery_failed", status=502)
+
+    service._discover = transport_fail
+    with pytest.raises(ModelHubError) as exc_info:
+        await service.refresh_source("src_offline001")
+    assert exc_info.value.code == "discovery_failed"
+    stored = service._source(store.load(), "src_offline001")
+    assert stored.state.status == "standby"
+    assert stored.verification_pending == f"vp_{'a' * 32}"
+    assert store.load().vibey_supply_pending is True
+
+    # Online refresh succeeds: populates models and seeds Vibey once.
+    async def online_discover(_source, **_kwargs):
+        return [DiscoveredModel(id="chat-1"), DiscoveredModel(id="chat-2")]
+
+    service._discover = online_discover
+    await service.refresh_source("src_offline001")
+    config = store.load()
+    assert config.vibey_supply_pending is False
+    assert config.agents["vibey"].sources.order == ["src_offline001"]
+    assert [m.id for m in config.agents["vibey"].models] == ["chat-1"]
+    assert announced == ["vibey"]
+
+    # A second refresh does not re-seed Vibey.
+    await service.refresh_source("src_offline001")
+    assert [m.id for m in store.load().agents["vibey"].models] == ["chat-1"]
+    assert announced == ["vibey"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_source_still_marks_error_on_rejected_unverified_key_and_verified_key_transport_error(tmp_path):
+    """Preserving standby on offline transport error is scoped strictly to never-verified API keys:
+    a 401/403 rejection on an unverified key and any transport failure on a previously verified key
+    still mark the source error.
+    """
+    from core.handlers.model_hub.config_store import ModelHubError
+
+    unverified = _seed_source("src_unver401", 1, vendor="openai", protocol="openai_responses")
+    unverified.verification_pending = f"vp_{'b' * 32}"
+    unverified.credential_ref = "cred_unver_1"
+    verified = _seed_source("src_verifnet", 2, "gpt-5", vendor="openai", protocol="openai_responses")
+    verified.verification_pending = None
+    verified.credential_ref = "cred_verif_1"
+    service, _store, _announced = _seed_service(tmp_path, ModelHubConfig().to_payload(), [])
+    await service._commit_new_source_locked(unverified)
+    await service._commit_new_source_locked(verified)
+
+    async def auth_rejected(_source, **_kwargs):
+        raise ModelHubError(
+            "discovery_failed",
+            status=502,
+            detail="modelHub.errors.authentication_failed",
+            data={"upstream_status": 401},
+        )
+
+    service._discover = auth_rejected
+    with pytest.raises(ModelHubError):
+        await service.refresh_source("src_unver401")
+    assert service._source(service.store.load(), "src_unver401").state.status == "error"
+
+    async def transport_fail(_source, **_kwargs):
+        raise ModelHubError("discovery_failed", status=502)
+
+    service._discover = transport_fail
+    with pytest.raises(ModelHubError):
+        await service.refresh_source("src_verifnet")
+    assert service._source(service.store.load(), "src_verifnet").state.status == "error"

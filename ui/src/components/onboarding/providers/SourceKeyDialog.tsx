@@ -178,7 +178,7 @@ export const SourceKeyDialog: React.FC<{
             {check?.kind === 'changed' && (
               <p className="setup-add-note">{t('onboarding.providers.editListChanged')}</p>
             )}
-            {(check?.kind === 'failed' || check?.kind === 'changed') && (
+            {(check?.kind === 'failed' || check?.kind === 'unchecked' || check?.kind === 'changed') && (
               <Button
                 type="button"
                 variant="outline"
