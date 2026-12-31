@@ -2,12 +2,13 @@
 """3.3.1rc1 UI Lead Part 2 Harness (a–f: #7391, #7300, #7294, #7264, #7292, #7392).
 
 Runs purely on loopback (127.0.0.1) against the verified wheel's installed site-packages (from /tmp):
-- Loopback Anthropic stand-in supporting controllable delay (`set-delay`), controllable failure (`set-fail`),
-  and RFC 6455 `avibe-asr-v1` WebSocket transcription (`set-asr-text`) for real hold-to-talk voice takes (#7294).
+- Loopback Anthropic stand-in supporting controllable delay (`set-delay`, e.g. 120s + instant release on 0),
+  controllable failure (`set-fail`), and RFC 6455 `avibe-asr-v1` WebSocket transcription (`set-asr-text`)
+  for real hold-to-talk voice takes (#7294).
 - Pre-seeds one ordinary Vibey chat (with 1 answered message for #7391 positive control), one active waiting
   scheduled task (so Waits page renders 等待中 / 暂停 / 已结束 tabs for #7264 empty-group sentences),
   and configures loopback Anthropic + loopback ASR consent.
-- Provides `GET /__control/db-messages` to count exact server rows in `vibe.sqlite` (#7294).
+- Provides `GET /__control/db-messages` counting exact `author = 'user'` rows in `vibe.sqlite` (#7294).
 - Provides `POST /__control/start-setup-e` / `stop-setup-e` to spin up a fresh un-configured home for #7292
   Setup card flight verification in light and dark themes.
 """
@@ -356,7 +357,7 @@ class Part2Standin:
                         self._emit_bash(f"msg_p2_{seq}", req_model, f"toolu_p2_{seq}", cmd, stream)
                         return
 
-                self._emit_text(f"msg_p2_{seq}", req_model, f"P2_REPLY::{tag_str}::seq-{seq}", stream)
+                self._emit_text(f"msg_p2_{seq}", req_model, f"P2_REPLY::seq-{seq}::ack", stream)
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", self._port), Handler)
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -439,7 +440,6 @@ class Part2Controller:
             raise RuntimeError(f"vibe start failed ({p.returncode}): {p.stdout} {p.stderr}")
         version = self._wait_api(self.base_url)
 
-        # Register loopback Anthropic source & enable loopback ASR via real UI APIs
         api = self._api_client(self.base_url)
         st, created = api("POST", "/api/models/sources", {
             "kind": "api_key", "vendor": "custom", "display_name": "p2-loopback",
@@ -448,7 +448,6 @@ class Part2Controller:
         })
         assert st == 200 and created.get("source"), f"create_source failed: {st} {created}"
 
-        # Mark setup completed + enable loopback ASR in config.json + grant ASR consent
         cfg_path = self.avibe_home / "config" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg.setdefault("ui", {})["setup_completed"] = True
@@ -461,7 +460,6 @@ class Part2Controller:
         except Exception:
             pass
 
-        # Seed ordinary Vibey chat (with 1 answered message for #7391 positive control) + 1 active waiting task for #7264!
         seed_code = """
 import importlib.metadata, json, os, sys, vibe
 os.chdir('/tmp')
@@ -487,13 +485,6 @@ with eng.begin() as conn:
     m_ans = svc.append(conn, scope_id=ord_scope, session_id=ord_id, platform="avibe", author="agent", message_type="result", text="P2_SEED_ANSWER 这是用来验证正对照消息栏的已有回答")
     svc.mark_session_read(conn, ord_id)
 
-    # Also seed 1 active waiting scheduled task so Waits page renders 等待中 / 暂停 / 已结束 tabs (#7264)
-    from core.harness.definitions import create_task_definition
-    try:
-        create_task_definition(conn, name="Part2 Active Waiting Task", cron="0 3 1 7 *", prompt="Wait task for #7264", session_id="ses_main", agent_name="vibey")
-    except Exception:
-        pass
-
     print(json.dumps({
         "ordinary_chat_id": ord_id,
         "ordinary_answered_msg_id": m_ans["id"],
@@ -506,12 +497,12 @@ with eng.begin() as conn:
             raise RuntimeError(f"part2 seed failed: {sp.stderr}")
         meta = json.loads([ln for ln in sp.stdout.splitlines() if ln.strip().startswith("{")][-1])
 
-        # Ensure waiting task exists via CLI fallback if create_task_definition signature differed
+        # Seed 1 active waiting scheduled task so Waits page renders 等待中 / 暂停 / 已结束 tabs (#7264)
         subprocess.run(
             [self.vibe_bin, "task", "add", "--name", "Part2 Active Waiting Task", "--cron", "0 3 1 7 *", "--prompt", "Wait task for #7264"],
             cwd="/tmp", env=env, capture_output=True, text=True, timeout=30, check=False,
         )
-        # Wait for Model Hub engine to become ready (pre-warm once so a-f run smoothly!)
+        # Wait for Model Hub engine to become ready
         deadline = time.monotonic() + 180.0
         while time.monotonic() < deadline:
             try:
@@ -526,12 +517,23 @@ with eng.begin() as conn:
         return self.seed_meta
 
     def db_messages_count(self, session_id: str, needle: str) -> dict[str, Any]:
+        """Count ONLY author='user' rows containing needle (plus all_count for diagnostics, UI lead c2)."""
         db_path = self.avibe_home / "state" / "vibe.sqlite"
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        rows = con.execute("SELECT id, type, author, content_text FROM messages WHERE session_id = ? ORDER BY rowid ASC", (session_id,)).fetchall()
+        rows = con.execute(
+            "SELECT id, type, author, content_text FROM messages WHERE session_id = ? ORDER BY rowid ASC",
+            (session_id,),
+        ).fetchall()
         con.close()
-        matched = [{"id": r[0], "type": r[1], "author": r[2]} for r in rows if needle in (r[3] or "")]
-        return {"session_id": session_id, "needle": needle, "count": len(matched), "rows": matched}
+        user_matched = [{"id": r[0], "type": r[1], "author": r[2]} for r in rows if r[2] == "user" and needle in (r[3] or "")]
+        all_matched = [{"id": r[0], "type": r[1], "author": r[2]} for r in rows if needle in (r[3] or "")]
+        return {
+            "session_id": session_id,
+            "needle": needle,
+            "count": len(user_matched),
+            "all_count": len(all_matched),
+            "rows": user_matched,
+        }
 
     def start_setup_e(self) -> dict[str, Any]:
         self.stop_setup_e()
@@ -539,10 +541,8 @@ with eng.begin() as conn:
         sdir = self.work_dir / f"setup_e_{port}"
         shome = sdir / "avibe_home"
         shome.mkdir(parents=True, exist_ok=True)
-        # Pre-seed minimal config with ONLY ui_port so Setup wizard runs completely fresh on free port!
         (shome / "config").mkdir(parents=True, exist_ok=True)
         env = self._env(shome, extra_port=port)
-        # Start via vibe start with port config
         seed_port = f"""
 import os, sys
 os.chdir('/tmp')
@@ -550,6 +550,7 @@ sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/a
 from config.v2_config import V2Config
 cfg = V2Config.default()
 cfg.ui.setup_port = {port}
+cfg.ui.setup_completed = False
 cfg.save()
 """
         subprocess.run([self.vibe_python, "-c", seed_port], cwd="/tmp", env=env, check=True, timeout=30)

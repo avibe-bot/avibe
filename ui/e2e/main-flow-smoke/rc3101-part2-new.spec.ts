@@ -1,27 +1,37 @@
 /**
- * 3.3.1rc1 UI Lead Part 2 — New changes since 3.3.0 (a–f, sesj9ptdac2mk/59317 + 59318):
- *   a. #7391: Waiting message in chat offers NO 「撤回到输入框」 and NO arrow on tap or hover;
- *             positive controls: exact same finder finds the queue row's recall button (pressed -> words in input
- *             & row gone; pressed & leave chat at once -> words wait in that chat's draft on return), AND tapping
- *             an ordinary answered message DOES open its [data-message-bar].
- *   b. #7300: After `+`, letters typed immediately before new topic stands land in the NEW topic's input and
- *             NONE in old chat's; repeated with slow POST /api/sessions, and with Back while POST hangs.
- *             (Negative control: fails on 3.3.0 wheel.)
- *   c. #7294: Spoken message refused with 503 stands EXACTLY once (on its kept voice card, zero duplicate ghost
- *             bubble), and Send on its card sends it once — verified BOTH in UI and server SQLite row count == 1.
- *             (Negative control: fails on 3.3.0 wheel.)
- *   d. #7264: A partner taken out and made again keeps its old name and face; empty groups 「暂停」 and 「已结束」
- *             on the waits page say their exact sentences ("没有暂停的。" / "没有已结束的。").
- *   e. #7292: Setup cards fly to the next step and NEVER land in a black frame, light and dark — screenshots mid-flight
- *             and after flight + borderColor verification.
- *   f. #7392: In a topic with a partner, a failed Turn leaves NO line under his words; the reason stands in main chat.
+ * 3.3.1rc1 UI Lead Part 2 — Independent tests for a–f (incorporating ALL points of sesj9ptdac2mk/59960):
+ *   a. #7391: Exact finder ([data-bar-take-back], [data-beside-take-back], role=button 撤回到输入框|Recall to input);
+ *             GET /api/sessions/ses_main/queue proves bubble genuinely waits (state==='reserved'||next_turn===true)
+ *             BEFORE and AFTER hover/tap; 120s delay released with set-delay 0; SPA-only leave chat (phone uses
+ *             chat's own Back button), wait for DELETE response; negative control on 9c849dae8b fails at
+ *             [NEGCTRL_A_7391_RECALL_PRESENT].
+ *   b. #7300: Fast carry, 2.2s slow POST carry, and Back while POST hangs — checks old chat input on the page
+ *             BEFORE reload too, and b3 waits for POST /api/sessions response, extracts new topic id, and verifies
+ *             P2_B3 stands in THAT topic's draft on the server! Negative control on 3.3.0 fails at
+ *             [NEGCTRL_B_7300_TOPIC_CARRY] / [NEGCTRL_B_7300_B3_DRAFT_ON_SERVER].
+ *   c. #7294: Spoken message refused with 503 polled every 100ms from release through 10s after 503 (max <= 1),
+ *             then Send polled every 100ms until Turn ends (max user nodes <= 1), and server SQLite counts
+ *             author='user' ONLY == 1. Negative control on 3.3.0 fails at [NEGCTRL_C_7294_SINGLE_AFTER_503] /
+ *             [NEGCTRL_C_7294_SINGLE_DURING_SEND].
+ *   d. #7264: Required 🚀 emoji pick, create 老友阿木, verify name+face in partner strip, remove, re-add by picking
+ *             老友阿木 by name (not .first()), verify name+face in dialog AND in partner strip after adding;
+ *             Waits page empty 暂停 ("没有暂停的。") & 已结束 ("没有已结束的。").
+ *   e. #7292: Fresh Setup in light & dark: reads every .onboarding-handoff-surface's 4 border colors on EVERY
+ *             requestAnimationFrame from press until gone (cardsRead >= 1), proving every side without a border
+ *             on the resting [data-handoff-target="true"] row ends transparent (alpha < 0.2)! Negative control on
+ *             3.3.0 fails at [NEGCTRL_E_7292_TRANSPARENT_LANDING].
+ *   f. #7392: Failed partner topic Turn: wait until reason stands in main chat FIRST, THEN return to topic,
+ *             wait until his words stand there, assert NO 「这条没有得到回答，原因在主对话里」! Negative control on
+ *             9c849dae8b fails at [NEGCTRL_F_7392_UNANSWERED_LINE_PRESENT].
+ *
+ * Each case a–f is its own test() inside a non-serial describe (workers: 1) so a red in one NEVER hides the rest.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
 
 type Part2Ready = {
   base_url: string;
@@ -39,8 +49,34 @@ type Part2Ready = {
 const DESKTOP = { width: 1280, height: 800 };
 const PHONE = { width: 390, height: 844 };
 
-// Exact finder for #7391 (used identically for negative assertion on waiting bubble AND positive control on queue row!)
-const RECALL_FINDER = 'button[aria-label="撤回到输入框"], button[aria-label="Recall to input"], [data-bar-recall]';
+const ONLY_CASES = (process.env.P2_ONLY || 'a,b,b4,c,d,e,f')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+// Exact #7391 finder per UI lead (59960 a1): matches [data-bar-take-back], [data-beside-take-back],
+// AND any button whose accessible name is exact 撤回到输入框 or Recall to input (covers queue row too!).
+function recallButtons(root: Page | Locator): Locator {
+  return root
+    .locator('[data-bar-take-back], [data-beside-take-back]')
+    .or(root.getByRole('button', { name: /^(撤回到输入框|Recall to input)$/ }));
+}
+
+function parseCssAlpha(color: string): number {
+  const c = (color || '').trim().toLowerCase();
+  if (!c || c === 'transparent') return 0;
+  const rgba = c.match(/^rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)$/);
+  if (rgba) return Number.parseFloat(rgba[1]);
+  const slash = c.match(/\/\s*([\d.]+)(%?)\s*\)$/);
+  if (slash) {
+    const val = Number.parseFloat(slash[1]);
+    return slash[2] === '%' ? val / 100 : val;
+  }
+  if (c.startsWith('rgb(') || c.startsWith('color(') || c.startsWith('oklab(') || c.startsWith('oklch(')) {
+    return 1;
+  }
+  return 1;
+}
 
 async function startHarness(): Promise<{ ready: Part2Ready; stop: () => Promise<void> }> {
   const tmpDir = await fs.mkdtemp(path.join(tmpdir(), 'p2-ready-'));
@@ -104,7 +140,6 @@ async function makeContext(browser: Browser, device: 'desktop' | 'phone', opts: 
       ? { viewport: DESKTOP, locale: 'zh-CN', colorScheme: opts.theme ?? 'light' }
       : { viewport: PHONE, hasTouch: true, isMobile: true, locale: 'zh-CN', colorScheme: opts.theme ?? 'light' },
   );
-  // Stub native + fallback clipboard cleanly; set theme if requested; stub fake WebAudio mic stream for #7294
   await ctx.addInitScript(({ theme, fakeMic }) => {
     if (theme) {
       try {
@@ -155,6 +190,15 @@ async function readComposerText(page: Page): Promise<string> {
   return ((await ed.innerText()) || '').trim();
 }
 
+async function clearComposer(page: Page): Promise<void> {
+  const ed = page.locator('textarea, [contenteditable="true"]').first();
+  await expect(ed).toBeVisible({ timeout: 15_000 });
+  await ed.click();
+  await page.keyboard.press('ControlOrMeta+A');
+  await page.keyboard.press('Backspace');
+  await page.waitForTimeout(150);
+}
+
 async function typeAndSend(page: Page, text: string): Promise<void> {
   const ed = page.locator('textarea, [contenteditable="true"]').first();
   await expect(ed).toBeVisible({ timeout: 20_000 });
@@ -168,57 +212,111 @@ async function typeAndSend(page: Page, text: string): Promise<void> {
   }
 }
 
-test('Part 2 (a–f): #7391, #7300, #7294, #7264, #7292, #7392', async ({ browser }, testInfo) => {
-  test.setTimeout(900_000);
-  const engine = testInfo.project.name;
-  const device = (process.env.P2_DEVICE === 'phone' ? 'phone' : 'desktop') as 'desktop' | 'phone';
-  const onlyCases = (process.env.P2_ONLY || 'a,b,c,d,e,f').split(',').map((s) => s.trim()).filter(Boolean);
-  const label = process.env.P2_LABEL || `Part2-${engine}-${device}`;
-  const outDir = path.resolve(process.cwd(), 'e2e/.artifacts/part2-reports', label);
+async function leaveChatViaSpa(page: Page, device: 'desktop' | 'phone'): Promise<void> {
+  if (device === 'phone') {
+    const backBtn = page.getByRole('button', { name: /^(返回|Back)$/ }).locator('visible=true').first();
+    await expect(backBtn, 'Phone chat header Back button must be visible for SPA leave').toBeVisible({ timeout: 10_000 });
+    await backBtn.click();
+  } else {
+    const navLink = page.locator('a[href="/contacts"]').locator('visible=true').first();
+    await expect(navLink, 'Desktop sidebar /contacts link must be visible for SPA leave').toBeVisible({ timeout: 10_000 });
+    await navLink.click();
+  }
+}
+
+async function openOrdinaryChatViaSpa(page: Page, device: 'desktop' | 'phone', ordId: string): Promise<void> {
+  const directLink = page.locator(`a[href="/chat/${ordId}"]`).locator('visible=true').first();
+  if ((await directLink.count()) > 0 && (await directLink.isVisible())) {
+    await directLink.click();
+    await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).toBe(`/chat/${ordId}`);
+    return;
+  }
+  if (device === 'phone') {
+    // From chat, tap Back button to reach list, then tap Part2 Ordinary Chat!
+    const backBtn = page.getByRole('button', { name: /^(返回|Back)$/ }).locator('visible=true').first();
+    if ((await backBtn.count()) > 0 && (await backBtn.isVisible())) {
+      await backBtn.click();
+      await page.waitForTimeout(300);
+    }
+    const row = page.locator(`a[href="/chat/${ordId}"], button, [role="link"]`).filter({ hasText: 'Part2 Ordinary Chat' }).locator('visible=true').first();
+    await expect(row, 'Ordinary chat row must be reachable via SPA on phone').toBeVisible({ timeout: 15_000 });
+    await row.click();
+    await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).toBe(`/chat/${ordId}`);
+    return;
+  }
+  const byTitle = page.locator('aside a, nav a').filter({ hasText: 'Part2 Ordinary Chat' }).locator('visible=true').first();
+  await expect(byTitle, 'Ordinary chat link must be reachable via SPA on desktop').toBeVisible({ timeout: 15_000 });
+  await byTitle.click();
+  await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).toBe(`/chat/${ordId}`);
+}
+
+async function writeCaseReport(outDir: string, caseKey: string, data: Record<string, unknown>): Promise<void> {
   await fs.mkdir(outDir, { recursive: true });
+  await fs.writeFile(path.join(outDir, `report-case-${caseKey}.json`), JSON.stringify(data, null, 2), 'utf-8');
+}
 
-  const { ready, stop } = await startHarness();
-  const report: Record<string, unknown> = {
-    label,
-    engine,
-    device,
-    onlyCases,
-    runtime: { version: ready.seed.version, vibe_file: ready.seed.vibe_file },
-    cases: {},
-    pageErrors: [] as string[],
-  };
-  const cases = report.cases as Record<string, unknown>;
-  const pageErrors = report.pageErrors as string[];
+// Non-serial describe with workers:1 in config -> every case runs independently and a red in a NEVER hides b..f!
+test.describe('3.3.1rc1 Part 2 (a–f)', () => {
+  let ready: Part2Ready;
+  let stopHarness: (() => Promise<void>) | null = null;
+  let device: 'desktop' | 'phone' = 'desktop';
+  let outDir = '';
+  let engine = '';
 
-  const ctx = await makeContext(browser, device, { theme: 'light', fakeMic: true });
-  const page = await ctx.newPage();
-  page.on('pageerror', (e) => pageErrors.push(e.message));
-
-  try {
+  test.beforeAll(async ({}, testInfo) => {
+    testInfo.setTimeout(240_000);
+    engine = testInfo.project.name;
+    device = process.env.P2_DEVICE === 'phone' ? 'phone' : 'desktop';
+    const label = process.env.P2_LABEL || `Part2-${engine}-${device}`;
+    outDir = path.resolve(process.cwd(), 'e2e/.artifacts/part2-reports', label);
+    await fs.mkdir(outDir, { recursive: true });
+    const h = await startHarness();
+    ready = h.ready;
+    stopHarness = h.stop;
     if (process.env.TARGET_VERSION) {
       expect(ready.seed.version, 'Installed wheel version must match TARGET_VERSION').toBe(process.env.TARGET_VERSION);
     }
+    await fs.writeFile(
+      path.join(outDir, 'runtime.json'),
+      JSON.stringify({ label, engine, device, only: ONLY_CASES, version: ready.seed.version, vibe_file: ready.seed.vibe_file }, null, 2),
+      'utf-8',
+    );
+  });
 
-    // ========================================================================
-    // CASE a (#7391): No bubble recall on waiting user message; positive controls on queue row & answered bubble
-    // ========================================================================
-    if (onlyCases.includes('a')) {
+  test.afterAll(async () => {
+    if (stopHarness) await stopHarness();
+  });
+
+  // ==========================================================================
+  // CASE a (#7391): No bubble recall on waiting user message + exact queue proof + positive controls
+  // ==========================================================================
+  test('a (#7391): waiting bubble has no Recall; queue row & answered bar positive controls pass', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('a'), 'P2_ONLY excludes a');
+    test.setTimeout(240_000);
+    const rec: Record<string, unknown> = { case: 'a', ok: false, steps: {} as Record<string, unknown> };
+    const steps = rec.steps as Record<string, unknown>;
+    const pageErrors: string[] = [];
+    const ctx = await makeContext(browser, device, { theme: 'light' });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+
+    try {
       const ordUrl = `${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`;
       await page.goto(ordUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await expect(page.locator(`main [data-message-id="${ready.seed.ordinary_answered_msg_id}"]`).first()).toBeVisible({ timeout: 20_000 });
 
-      // Positive control #2 (UI lead 59318): tapping an ordinary answered message DOES open [data-message-bar]!
+      // Positive control #2: tapping an ordinary answered message DOES open [data-message-bar]
       const answeredBubble = page.locator(`main [data-message-id="${ready.seed.ordinary_answered_msg_id}"] [data-message-bubble]`).first();
       await answeredBubble.click();
-      await expect(page.locator('[data-message-bar][role="toolbar"]').first(), 'Positive control #2: tapping ordinary answered message must open [data-message-bar]').toBeVisible({ timeout: 8_000 });
+      await expect(page.locator('[data-message-bar][role="toolbar"]').first(), 'Positive control #2: answered bubble must open [data-message-bar]').toBeVisible({ timeout: 8_000 });
+      steps.posCtrlAnsweredBar = true;
       await shot(page, outDir, 'a1-posctrl-answered-bar-open');
       await page.keyboard.press('Escape');
       await expect(page.locator('[data-message-bar][role="toolbar"]')).toHaveCount(0, { timeout: 6_000 });
 
-      // Slow the stand-in so Turn 1 stays busy while we check waiting bubble & queue row!
-      await ctrlPost(ready.control_url, '/__control/set-delay', { delay_ms: 15_000 });
+      // a3: 120s delay (released in finally with set-delay 0)
+      await ctrlPost(ready.control_url, '/__control/set-delay', { delay_ms: 120_000 });
 
-      // Step a-i: In partner chat (`ses_main`), send message 1 (runs slowly), then message 2 (waits in chat as bubble!)
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await typeAndSend(page, 'P2_A_TURN1_BUSY 伙伴正在忙的第一句');
       await expect(page.locator('main [data-message-id]').filter({ hasText: 'P2_A_TURN1_BUSY' }).first()).toBeVisible({ timeout: 15_000 });
@@ -226,100 +324,143 @@ test('Part 2 (a–f): #7391, #7300, #7294, #7264, #7292, #7392', async ({ browse
       const waitingRow = page.locator('main [data-message-id]').filter({ hasText: 'P2_A_WAITING_BUBBLE' }).first();
       await expect(waitingRow, 'Waiting user message bubble must stand in partner chat').toBeVisible({ timeout: 15_000 });
 
-      // Tap AND (on desktop) hover the waiting bubble -> assert ZERO 「撤回到输入框」 and ZERO recall arrow!
+      // a2: Prove via GET /api/sessions/ses_main/queue BEFORE hover/tap that this exact row is waiting (reserved or next_turn)!
+      const checkWaitingInQueue = async () => {
+        const resp = await page.request.get(`${ready.base_url}/api/sessions/ses_main/queue`);
+        expect(resp.status()).toBe(200);
+        const body = (await resp.json()) as { queued?: Array<{ text?: string; content_text?: string; state?: string; next_turn?: boolean }> };
+        const match = (body.queued || []).find((r) => `${r.text || ''} ${r.content_text || ''}`.includes('P2_A_WAITING_BUBBLE'));
+        return { queuedCount: (body.queued || []).length, match: match ? { state: match.state, next_turn: match.next_turn } : null };
+      };
+      await expect.poll(async () => {
+        const q = await checkWaitingInQueue();
+        return Boolean(q.match && (q.match.state === 'reserved' || q.match.next_turn === true));
+      }, { timeout: 10_000, message: 'a2 BEFORE: GET /api/sessions/ses_main/queue must show P2_A_WAITING_BUBBLE with state=reserved or next_turn=true' }).toBe(true);
+      const qBefore = await checkWaitingInQueue();
+      steps.a2_queue_confirmed_waiting_before = qBefore;
+
+      // a1: Hover (desktop) & tap waiting bubble -> assert ZERO recall buttons using exact finder!
       const waitingBubble = waitingRow.locator('[data-own-bubble], [data-message-bubble]').first();
       if (device === 'desktop') {
         await waitingBubble.hover();
-        await page.waitForTimeout(300);
-        expect(await page.locator(RECALL_FINDER).count(), '#7391: hovering waiting message bubble must offer NO Recall to input button').toBe(0);
-        await shot(page, outDir, 'a2-waiting-bubble-hover-no-recall');
+        await page.waitForTimeout(350);
+        const hoverCount = await recallButtons(page).count();
+        await shot(page, outDir, 'a2-waiting-bubble-hover');
+        expect(hoverCount, '[NEGCTRL_A_7391_RECALL_PRESENT] hovering waiting bubble must offer NO Recall button ([data-beside-take-back]/[data-bar-take-back]/撤回到输入框)').toBe(0);
       }
       await waitingBubble.click();
-      await page.waitForTimeout(300);
-      expect(await page.locator(RECALL_FINDER).count(), '#7391: tapping waiting message bubble must offer NO Recall to input button').toBe(0);
-      await shot(page, outDir, 'a3-waiting-bubble-tap-no-recall');
+      await page.waitForTimeout(350);
+      const tapCount = await recallButtons(page).count();
+      await shot(page, outDir, 'a3-waiting-bubble-tap');
+      expect(tapCount, '[NEGCTRL_A_7391_RECALL_PRESENT] tapping waiting bubble must offer NO Recall button ([data-bar-take-back]/[data-beside-take-back]/撤回到输入框)').toBe(0);
 
-      // Step a-ii (Positive control #1): In ordinary chat with busy Turn 1, queue row above input STILL has Recall!
+      // a2: Prove via GET /api/sessions/ses_main/queue AFTER hover/tap that the row STILL waits!
+      const qAfter = await checkWaitingInQueue();
+      expect(Boolean(qAfter.match && (qAfter.match.state === 'reserved' || qAfter.match.next_turn === true)), `a2 AFTER: queue row must STILL be waiting (reserved or next_turn=true), got ${JSON.stringify(qAfter)}`).toBe(true);
+      steps.a2_queue_confirmed_waiting_after = qAfter;
+
+      // Positive control #1: ordinary chat queue row recall button found by EXACT same recallButtons() finder!
       await page.goto(ordUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await typeAndSend(page, 'P2_A_ORD_BUSY 普通对话占住第一轮');
       await expect(page.locator('main [data-message-id]').filter({ hasText: 'P2_A_ORD_BUSY' }).first()).toBeVisible({ timeout: 15_000 });
       await typeAndSend(page, 'P2_A_QUEUE_RECALL_1 排在队里的第一句');
       const qRow = page.locator('[data-queue-row="true"]').filter({ hasText: 'P2_A_QUEUE_RECALL_1' }).first();
-      await expect(qRow, 'Second message in busy ordinary chat must appear in [data-queue-row="true"]').toBeVisible({ timeout: 15_000 });
-      const recallBtn = qRow.locator(RECALL_FINDER).first();
-      await expect(recallBtn, 'Positive control #1: EXACT same recall finder MUST find queue row Recall button').toBeVisible({ timeout: 8_000 });
+      await expect(qRow).toBeVisible({ timeout: 15_000 });
+      const recallBtn = recallButtons(qRow).first();
+      await expect(recallBtn, 'Positive control #1: exact recallButtons finder MUST find queue row Recall button').toBeVisible({ timeout: 8_000 });
+      steps.posCtrlQueueRecall = true;
       await shot(page, outDir, 'a4-posctrl-queue-row-recall-visible');
 
-      // Press Recall -> words land in input and queue row disappears!
       await recallBtn.click();
-      await expect(qRow, 'Pressing Recall on queue row must remove the row').toHaveCount(0, { timeout: 10_000 });
+      await expect(qRow).toHaveCount(0, { timeout: 10_000 });
       await expect.poll(() => readComposerText(page), { timeout: 8_000 }).toContain('P2_A_QUEUE_RECALL_1');
       await shot(page, outDir, 'a5-recalled-into-input');
 
-      // Press Recall & leave chat AT ONCE -> words must wait in that chat's draft on coming back!
-      const ed = page.locator('textarea, [contenteditable="true"]').first();
-      await ed.click();
-      await page.keyboard.press('ControlOrMeta+A');
-      await page.keyboard.press('Backspace');
+      // a4: Press Recall & leave chat AT ONCE via SPA ONLY (no page.goto fallback!), wait for DELETE's response!
+      await clearComposer(page);
       await typeAndSend(page, 'P2_A_QUEUE_DRAFT_LEAVE 撤回立刻离开的草稿');
       const qRow2 = page.locator('[data-queue-row="true"]').filter({ hasText: 'P2_A_QUEUE_DRAFT_LEAVE' }).first();
       await expect(qRow2).toBeVisible({ timeout: 15_000 });
-      // Slow DELETE /queue/* slightly so navigating away lands mid-flight / right after recall
       await page.route('**/api/sessions/*/queue/*', async (route) => {
         if (route.request().method() === 'DELETE') {
-          await new Promise((r) => setTimeout(r, 400));
+          await new Promise((r) => setTimeout(r, 450));
         }
         await route.continue();
       });
-      await qRow2.locator(RECALL_FINDER).first().click();
-      // Leave chat immediately to /contacts (SPA click!) then come back to ordUrl!
-      await page.locator('a[href="/contacts"], button[aria-label*="通讯录"]').locator('visible=true').first().click().catch(async () => {
-        await page.goto(`${ready.base_url}/contacts`, { waitUntil: 'domcontentloaded' });
-      });
-      await page.waitForTimeout(900);
+      const delPromise = page.waitForResponse(
+        (r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname.startsWith(`/api/sessions/${ready.seed.ordinary_chat_id}/queue/`),
+        { timeout: 15_000 },
+      );
+      await recallButtons(qRow2).first().click();
+      await leaveChatViaSpa(page, device);
+      const delRes = await delPromise;
+      expect(delRes.status(), 'a4: DELETE /queue/* must succeed').toBe(200);
       await page.unrouteAll({ behavior: 'ignoreErrors' });
-      await page.goto(ordUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await expect.poll(() => readComposerText(page), { timeout: 12_000, message: 'Recalled words after leaving chat at once must stand in that chat draft on return' }).toContain('P2_A_QUEUE_DRAFT_LEAVE');
+      // Verify server draft stores P2_A_QUEUE_DRAFT_LEAVE, then return to chat via SPA and verify composer!
+      await expect.poll(async () => {
+        const dr = await page.request.get(`${ready.base_url}/api/sessions/${ready.seed.ordinary_chat_id}/draft`);
+        const dj = (await dr.json()) as { text?: string };
+        return dj.text || '';
+      }, { timeout: 12_000, message: 'a4: recalled words after immediate SPA leave must be saved in server draft' }).toContain('P2_A_QUEUE_DRAFT_LEAVE');
+      await openOrdinaryChatViaSpa(page, device, ready.seed.ordinary_chat_id);
+      await expect.poll(() => readComposerText(page), { timeout: 12_000, message: 'a4: recalled words must wait in chat composer on return' }).toContain('P2_A_QUEUE_DRAFT_LEAVE');
       await shot(page, outDir, 'a6-recalled-draft-kept-on-return');
+      steps.draftPreservedOnSpaLeave = true;
 
-      await ctrlPost(ready.control_url, '/__control/set-delay', { delay_ms: 0 });
-      cases['a_7391'] = { ok: true, posCtrlAnsweredBar: true, posCtrlQueueRecall: true, waitingBubbleRecallCount: 0, draftPreservedOnLeave: true };
+      expect(pageErrors, `pageErrors in a: ${pageErrors.join(' | ')}`).toEqual([]);
+      rec.ok = true;
+    } catch (err) {
+      rec.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      await ctrlPost(ready.control_url, '/__control/set-delay', { delay_ms: 0 }).catch(() => {});
+      await writeCaseReport(outDir, 'a', rec);
+      await ctx.close().catch(() => {});
     }
+  });
 
-    // ========================================================================
-    // CASE b (#7300): Fast typing after `+`, slow POST /api/sessions, and Back while hanging
-    // ========================================================================
-    if (onlyCases.includes('b')) {
+  // ==========================================================================
+  // CASE b (#7300): Fast carry, slow POST carry, Back while hanging (old chat checked BEFORE reload + b3 server draft)
+  // ==========================================================================
+  test('b (#7300): typing after + carries into new topic; old chat shielded before & after reload; Back keeps draft in new topic', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('b'), 'P2_ONLY excludes b');
+    test.setTimeout(180_000);
+    const rec: Record<string, unknown> = { case: 'b', ok: false, steps: {} as Record<string, unknown> };
+    const steps = rec.steps as Record<string, unknown>;
+    const pageErrors: string[] = [];
+    const ctx = await makeContext(browser, device, { theme: 'light' });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+
+    const openPlusPickPartner = async () => {
+      const plus = page.locator('[data-topics-plus], button[aria-label*="新建"]').locator('visible=true').first();
+      await expect(plus).toBeVisible({ timeout: 15_000 });
+      await plus.click();
+      const pop = page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last();
+      await pop.locator('button, [role="menuitem"]').filter({ hasText: /歪比|Vibey/i }).first().click();
+    };
+
+    try {
       const ordUrl = `${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`;
       await page.goto(ordUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      // Clear composer draft in old chat first
-      const edOld = page.locator('textarea, [contenteditable="true"]').first();
-      await expect(edOld).toBeVisible({ timeout: 15_000 });
-      await edOld.click();
-      await page.keyboard.press('ControlOrMeta+A');
-      await page.keyboard.press('Backspace');
-      await page.waitForTimeout(200);
+      await clearComposer(page);
 
-      // Helper to click `+` and pick partner `歪比`
-      const openPlusPickPartner = async () => {
-        const plus = page.locator('[data-topics-plus], button[aria-label*="新建"]').locator('visible=true').first();
-        await expect(plus).toBeVisible({ timeout: 15_000 });
-        await plus.click();
-        const pop = page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last();
-        await pop.locator('button, [role="menuitem"]').filter({ hasText: /歪比|Vibey/i }).first().click();
-      };
-
-      // b1: Normal speed — type immediately after picking partner -> lands in NEW topic's input, NONE in old chat!
+      // b1: Normal speed — type immediately after picking partner
       await openPlusPickPartner();
       await page.keyboard.type('P2_B1_FAST_CARRY');
       await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
-      await expect.poll(() => readComposerText(page), { timeout: 10_000, message: '#7300 b1: letters typed right after + must land in NEW topic input' }).toContain('P2_B1_FAST_CARRY');
+      await expect.poll(() => readComposerText(page), { timeout: 10_000, message: '[NEGCTRL_B_7300_TOPIC_CARRY] b1: letters typed right after + must land in NEW topic input' }).toContain('P2_B1_FAST_CARRY');
       await shot(page, outDir, 'b1-fast-carry-in-new-topic');
+      // b2 check: inspect old chat BEFORE reload via SPA, then AFTER reload!
+      await openOrdinaryChatViaSpa(page, device, ready.seed.ordinary_chat_id);
+      await page.waitForTimeout(300);
+      expect(await readComposerText(page), '[NEGCTRL_B_7300_TOPIC_CARRY] b1 BEFORE reload: old chat input must NOT receive P2_B1_FAST_CARRY').not.toContain('P2_B1_FAST_CARRY');
       await page.goto(ordUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await page.waitForTimeout(400);
-      expect(await readComposerText(page), '#7300 b1: old chat input must NOT receive P2_B1_FAST_CARRY').not.toContain('P2_B1_FAST_CARRY');
+      await page.waitForTimeout(300);
+      expect(await readComposerText(page), '[NEGCTRL_B_7300_TOPIC_CARRY] b1 AFTER reload: old chat input must NOT receive P2_B1_FAST_CARRY').not.toContain('P2_B1_FAST_CARRY');
+      steps.b1 = true;
 
-      // b2: Slow POST /api/sessions (2200ms) — type while POST is still in flight -> lands in NEW topic, NONE in old!
+      // b2: Slow POST /api/sessions (2200ms)
       await page.route('**/api/sessions', async (route) => {
         if (route.request().method() === 'POST' && new URL(route.request().url()).pathname === '/api/sessions') {
           await new Promise((r) => setTimeout(r, 2200));
@@ -330,60 +471,240 @@ test('Part 2 (a–f): #7391, #7300, #7294, #7264, #7292, #7392', async ({ browse
       await page.waitForTimeout(150);
       await page.keyboard.type('P2_B2_SLOW_POST_CARRY');
       await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 20_000 }).toBe(true);
-      await expect.poll(() => readComposerText(page), { timeout: 10_000, message: '#7300 b2: letters typed during slow POST /api/sessions must land in NEW topic input' }).toContain('P2_B2_SLOW_POST_CARRY');
+      await expect.poll(() => readComposerText(page), { timeout: 10_000, message: '[NEGCTRL_B_7300_TOPIC_CARRY] b2: letters typed during slow POST /api/sessions must land in NEW topic input' }).toContain('P2_B2_SLOW_POST_CARRY');
       await shot(page, outDir, 'b2-slow-post-carry-in-new-topic');
       await page.unrouteAll({ behavior: 'ignoreErrors' });
+      // Check old chat BEFORE reload via SPA, then AFTER reload!
+      await openOrdinaryChatViaSpa(page, device, ready.seed.ordinary_chat_id);
+      await page.waitForTimeout(300);
+      expect(await readComposerText(page), '[NEGCTRL_B_7300_TOPIC_CARRY] b2 BEFORE reload: old chat input must NOT receive P2_B2_SLOW_POST_CARRY').not.toContain('P2_B2_SLOW_POST_CARRY');
       await page.goto(ordUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await page.waitForTimeout(400);
-      expect(await readComposerText(page), '#7300 b2: old chat input must NOT receive P2_B2_SLOW_POST_CARRY').not.toContain('P2_B2_SLOW_POST_CARRY');
+      await page.waitForTimeout(300);
+      expect(await readComposerText(page), '[NEGCTRL_B_7300_TOPIC_CARRY] b2 AFTER reload: old chat input must NOT receive P2_B2_SLOW_POST_CARRY').not.toContain('P2_B2_SLOW_POST_CARRY');
+      steps.b2 = true;
 
-      // b3: Back while POST /api/sessions hangs -> old chat stays shielded & clean!
+      // b3: Back while POST /api/sessions hangs -> old chat clean BEFORE reload AND P2_B3 stands in NEW topic's server draft!
       let releaseHang: (() => void) | null = null;
       await page.route('**/api/sessions', async (route) => {
         if (route.request().method() === 'POST' && new URL(route.request().url()).pathname === '/api/sessions') {
           await new Promise<void>((resolve) => {
             releaseHang = resolve;
-            setTimeout(resolve, 6000);
+            setTimeout(resolve, 10_000);
           });
         }
         await route.continue();
       });
+      const postPromise = page.waitForResponse(
+        (r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/sessions',
+        { timeout: 20_000 },
+      );
       await openPlusPickPartner();
       await page.waitForTimeout(150);
       await page.keyboard.type('P2_B3_BACK_WHILE_HANG');
-      await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {});
-      await page.waitForTimeout(600);
+      // Leave via Back while POST is still hanging!
+      const backBtn = page.getByRole('button', { name: /^(返回|Back)$/ }).locator('visible=true').first();
+      if (device === 'phone' && (await backBtn.count()) > 0 && (await backBtn.isVisible())) {
+        await backBtn.click();
+      } else {
+        await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {});
+      }
+      await page.waitForTimeout(400);
+      // Release hanging POST and read the created topic's id from its real response!
       if (releaseHang) (releaseHang as () => void)();
+      const postRes = await postPromise;
+      expect(postRes.ok(), `b3 POST /api/sessions must succeed, got ${postRes.status()}`).toBe(true);
+      const postBody = (await postRes.json()) as { id?: string; session?: { id?: string } };
+      const newTopicId = postBody.session?.id || postBody.id || '';
+      expect(newTopicId, `b3 POST /api/sessions must return new topic id: ${JSON.stringify(postBody)}`).toMatch(/^top/);
       await page.unrouteAll({ behavior: 'ignoreErrors' });
-      await page.goto(ordUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await page.waitForTimeout(500);
-      expect(await readComposerText(page), '#7300 b3: old chat must NOT receive letters typed before Back while POST hung').not.toContain('P2_B3_BACK_WHILE_HANG');
-      await shot(page, outDir, 'b3-back-while-hang-old-chat-clean');
-      cases['b_7300'] = { ok: true, fastCarry: true, slowPostCarry: true, backWhileHangClean: true };
-    }
 
-    // ========================================================================
-    // CASE c (#7294): Spoken message refused with 503 stands ONCE, Send on card sends ONCE (UI + SQLite count == 1)
-    // ========================================================================
-    if (onlyCases.includes('c')) {
+      // Check old chat BEFORE any reload (navigate via SPA if Back landed on inbox)
+      if (new URL(page.url()).pathname !== `/chat/${ready.seed.ordinary_chat_id}`) {
+        await openOrdinaryChatViaSpa(page, device, ready.seed.ordinary_chat_id);
+      }
+      await page.waitForTimeout(300);
+      expect(await readComposerText(page), '[NEGCTRL_B_7300_B3_DRAFT_ON_SERVER] b3 BEFORE reload: old chat input must NOT hold P2_B3_BACK_WHILE_HANG').not.toContain('P2_B3_BACK_WHILE_HANG');
+      // b1: Verify P2_B3_BACK_WHILE_HANG is saved in THAT new topic's draft on the server!
+      await expect.poll(async () => {
+        const dr = await page.request.get(`${ready.base_url}/api/sessions/${newTopicId}/draft`);
+        if (dr.status() !== 200) return '';
+        const dj = (await dr.json()) as { text?: string };
+        return dj.text || '';
+      }, { timeout: 12_000, message: `[NEGCTRL_B_7300_B3_DRAFT_ON_SERVER] b3: P2_B3_BACK_WHILE_HANG must stand in new topic ${newTopicId}'s draft on the server` }).toContain('P2_B3_BACK_WHILE_HANG');
+      await shot(page, outDir, 'b3-back-while-hang-old-clean-new-draft-on-server');
+      steps.b3 = { newTopicId, draftOnServer: true };
+
+      expect(pageErrors, `pageErrors in b: ${pageErrors.join(' | ')}`).toEqual([]);
+      rec.ok = true;
+    } catch (err) {
+      rec.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {});
+      await writeCaseReport(outDir, 'b', rec);
+      await ctx.close().catch(() => {});
+    }
+  });
+
+  // ==========================================================================
+  // CASE b4 (UI lead 59990): Press partner face while another chat stands open -> click input immediately -> type at 60ms/char!
+  // Zero pause before typing; zero letters lost; zero letters left in the chat we left!
+  // ==========================================================================
+  test('b4 (partner-switch typing): pressing partner face then typing immediately at 60ms/letter loses zero letters and leaves old chat empty', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('b4'), 'P2_ONLY excludes b4');
+    test.setTimeout(120_000);
+    const rec: Record<string, unknown> = { case: 'b4', ok: false, engine, device, version: ready.seed.version, steps: {} as Record<string, unknown> };
+    const steps = rec.steps as Record<string, unknown>;
+    const pageErrors: string[] = [];
+    const ctx = await makeContext(browser, device, { theme: 'light' });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+
+    try {
+      let leftChatId = ready.seed.ordinary_chat_id;
+      let partnerFace: Locator;
+      if (device === 'desktop') {
+        // Desktop: ordinary chat open, main partner's face stands right in the sidebar strip!
+        await page.goto(`${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        await clearComposer(page);
+        partnerFace = page.locator('[data-bot-handle="main"] button, [data-bot-handle="main"] a, [data-bot-handle="main"]').locator('visible=true').first();
+        await expect(partnerFace, 'b4 desktop: partner face [data-bot-handle="main"] must be visible while ordinary chat stands open').toBeVisible({ timeout: 15_000 });
+      } else {
+        // Phone: open a partner topic so partner's face link stands in the chat header while the topic stands open!
+        await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        const plus = page.locator('[data-topics-plus], button[aria-label*="新建"]').locator('visible=true').first();
+        await expect(plus).toBeVisible({ timeout: 15_000 });
+        await plus.click();
+        const pop = page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last();
+        await pop.locator('button, [role="menuitem"]').filter({ hasText: /歪比|Vibey/i }).first().click();
+        await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
+        leftChatId = new URL(page.url()).pathname.replace('/chat/', '');
+        await clearComposer(page);
+        partnerFace = page.locator('header a[href="/chat/ses_main"], a[href="/chat/ses_main"]').locator('visible=true').first();
+        await expect(partnerFace, 'b4 phone: partner face link in header must be visible while topic stands open').toBeVisible({ timeout: 15_000 });
+      }
+
+      // Clear partner chat's draft on server beforehand so we start from a clean slate
+      await page.request.put(`${ready.base_url}/api/sessions/ses_main/draft`, {
+        data: { text: '' },
+        headers: { 'Content-Type': 'application/json', Origin: ready.base_url },
+      }).catch(() => {});
+
+      const token = 'FTM_MAIN_TYPING_B4_NO_DROP';
+      // Press partner face -> IMMEDIATELY press input as soon as one is there -> type with 60ms between letters (ZERO pause!)
+      await partnerFace.click();
+      const ed = page.locator('textarea, [contenteditable="true"]').locator('visible=true').first();
+      await ed.click();
+      await page.keyboard.type(token, { delay: 60 });
+
+      await expect.poll(() => new URL(page.url()).pathname, { timeout: 10_000 }).toBe('/chat/ses_main');
+      await page.waitForTimeout(300);
+      const gotInPartner = await readComposerText(page);
+      await shot(page, outDir, 'b4-partner-chat-after-immediate-type');
+
+      // Check the chat we left WITHOUT reload (SPA) + server draft!
+      if (device === 'desktop') {
+        await openOrdinaryChatViaSpa(page, device, leftChatId);
+      } else {
+        await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {});
+        await page.waitForTimeout(300);
+      }
+      const gotInLeftUi = await readComposerText(page);
+      const leftDraftRes = await page.request.get(`${ready.base_url}/api/sessions/${leftChatId}/draft`);
+      const leftDraftJson = leftDraftRes.ok() ? ((await leftDraftRes.json()) as { text?: string }) : {};
+      const gotInLeftServer = leftDraftJson.text || '';
+      await shot(page, outDir, 'b4-left-chat-clean');
+
+      steps.expected = token;
+      steps.gotInPartner = gotInPartner;
+      steps.gotInLeftUi = gotInLeftUi;
+      steps.gotInLeftServer = gotInLeftServer;
+
+      expect(gotInPartner, `[B4_PARTNER_SWITCH_LOST_LETTERS] Partner input must hold full "${token}", got "${gotInPartner}"`).toBe(token);
+      expect(gotInLeftUi, `[B4_PARTNER_SWITCH_LEAKED_OLD_CHAT] Left chat UI input must be empty, got "${gotInLeftUi}"`).toBe('');
+      expect(gotInLeftServer, `[B4_PARTNER_SWITCH_LEAKED_OLD_DRAFT] Left chat server draft must be empty, got "${gotInLeftServer}"`).toBe('');
+      expect(pageErrors, `pageErrors in b4: ${pageErrors.join(' | ')}`).toEqual([]);
+      rec.ok = true;
+    } catch (err) {
+      rec.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      await writeCaseReport(outDir, 'b4', rec);
+      await ctx.close().catch(() => {});
+    }
+  });
+
+  // ==========================================================================
+  // CASE c (#7294): Spoken message refused with 503 polled every 100ms for 10s & across Send until Turn ends; SQLite author='user' == 1
+  // ==========================================================================
+  test('c (#7294): spoken 503 stands once at every moment (100ms polling x 10s + Send->Turn end) and SQLite user row == 1', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('c'), 'P2_ONLY excludes c');
+    test.setTimeout(180_000);
+    const rec: Record<string, unknown> = { case: 'c', ok: false, steps: {} as Record<string, unknown> };
+    const steps = rec.steps as Record<string, unknown>;
+    const pageErrors: string[] = [];
+    const ctx = await makeContext(browser, device, { theme: 'light', fakeMic: true });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+
+    // Count distinct visible user-side occurrences of spokenToken (transcript user bubbles + kept voice cards + queue rows)
+    const countVisibleSpokenOccurrences = async (token: string): Promise<number> => {
+      return await page.evaluate((tok) => {
+        const isVis = (el: Element): boolean => {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          const cs = getComputedStyle(el);
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && Number.parseFloat(cs.opacity) > 0.05;
+        };
+        let count = 0;
+        // 1. Transcript message rows (excluding agent replies!)
+        const rows = Array.from(document.querySelectorAll('main [data-message-id]'));
+        for (const row of rows) {
+          if (!isVis(row)) continue;
+          const txt = row.textContent || '';
+          if (txt.includes(tok) && !txt.includes('P2_REPLY::')) count += 1;
+        }
+        // 2. Pending / kept voice cards & queue rows outside main [data-message-id]
+        const cards = Array.from(document.querySelectorAll('[data-voice-take-card], [data-pending-voice-take], [data-queue-row="true"], [role="region"], article, li, div'));
+        // Fallback generic leaf-block check for voice card containers outside main [data-message-id]
+        const countedEls: Element[] = [];
+        for (const el of cards) {
+          if (el.closest('main [data-message-id]')) continue;
+          if (!isVis(el)) continue;
+          const txt = el.textContent || '';
+          if (!txt.includes(tok)) continue;
+          // Count only innermost matching card/container (not ancestors wrapping the same text)
+          const hasMatchingChild = Array.from(el.children).some((ch) => isVis(ch) && (ch.textContent || '').includes(tok));
+          if (!hasMatchingChild && !countedEls.some((prev) => prev.contains(el) || el.contains(prev))) {
+            countedEls.push(el);
+          }
+        }
+        count += countedEls.length;
+        return count;
+      }, token);
+    };
+
+    try {
       const spokenToken = `P2_VOICE_503_${engine.toUpperCase()}_${device.toUpperCase()}`;
       await ctrlPost(ready.control_url, '/__control/set-asr-text', { text: `${spokenToken} 语音卡片五零三重发一次` });
       await page.goto(`${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 15_000 });
+      await clearComposer(page);
+      // Unfocus composer so empty-composer Hold-to-talk button is visible
+      await page.locator('main').first().click({ position: { x: 20, y: 20 } }).catch(() => {});
 
-      // Intercept POST /api/sessions/<ord>/messages ONCE with 503!
       let intercepted503 = 0;
+      let ts503 = 0;
       const targetPath = `/api/sessions/${ready.seed.ordinary_chat_id}/messages`;
       await page.route('**/api/sessions/*/messages', async (route) => {
         if (route.request().method() === 'POST' && new URL(route.request().url()).pathname === targetPath && intercepted503 === 0) {
           intercepted503 += 1;
+          ts503 = Date.now();
           await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'service_unavailable' }) });
           return;
         }
         await route.continue();
       });
 
-      // Trigger real hold-to-talk on the empty unfocused composer (hold 1600ms -> release -> sends transcribed text -> hits 503!)
       const holdBtn = page.locator('button[aria-label*="按住说话"], button[aria-label*="Hold to talk"], button[aria-label*="语音"], [data-hold-to-talk]').locator('visible=true').first();
       await expect(holdBtn, '#7294: Hold-to-talk voice button must be visible on empty composer').toBeVisible({ timeout: 15_000 });
       const box = await holdBtn.boundingBox();
@@ -393,160 +714,390 @@ test('Part 2 (a–f): #7391, #7300, #7294, #7264, #7292, #7392', async ({ browse
       await page.waitForTimeout(1600);
       await page.mouse.up();
 
-      // Wait for 503 refusal & verify the spoken message stands EXACTLY ONCE (on kept voice card, zero duplicate ghost bubble!)
-      await expect.poll(() => intercepted503, { timeout: 20_000, message: 'Voice send must hit our 503 route once' }).toBe(1);
-      await expect(page.getByText(spokenToken, { exact: false }).first(), '#7294: Refused 503 spoken text must stand on kept voice card').toBeVisible({ timeout: 15_000 });
-      await page.waitForTimeout(600);
-      const visibleMatchesAfter503 = await page.getByText(spokenToken, { exact: false }).locator('visible=true').count();
-      expect(visibleMatchesAfter503, '#7294: Spoken message refused with 503 must stand EXACTLY ONCE (no duplicate ghost bubble!)').toBe(1);
-      await shot(page, outDir, 'c1-voice-503-stands-once');
+      // c1 Window 1: poll every 100ms from release until 10,000ms AFTER the 503 lands!
+      let maxAfter503 = 0;
+      const spikesAfter503: Array<{ tOffsetMs: number; count: number }> = [];
+      const releaseTs = Date.now();
+      while (ts503 === 0 && Date.now() - releaseTs < 20_000) {
+        const c = await countVisibleSpokenOccurrences(spokenToken);
+        if (c > maxAfter503) maxAfter503 = c;
+        if (c > 1) spikesAfter503.push({ tOffsetMs: Date.now() - releaseTs, count: c });
+        await page.waitForTimeout(100);
+      }
+      expect(intercepted503, '#7294: Voice send must hit our one-shot 503 route').toBe(1);
+      steps.intercepted503 = true;
 
-      // Click Send on the kept voice card -> sends ONCE -> UI shows 1 user bubble & SQLite has EXACTLY 1 row!
+      const endWindow1 = ts503 + 10_000;
+      while (Date.now() < endWindow1) {
+        const c = await countVisibleSpokenOccurrences(spokenToken);
+        if (c > maxAfter503) maxAfter503 = c;
+        if (c > 1) spikesAfter503.push({ tOffsetMs: Date.now() - ts503, count: c });
+        await page.waitForTimeout(100);
+      }
+      const finalAfter503 = await countVisibleSpokenOccurrences(spokenToken);
+      await shot(page, outDir, 'c1-voice-503-after-10s');
+      steps.window1 = { maxAfter503, finalAfter503, spikesAfter503 };
+      expect(maxAfter503, `[NEGCTRL_C_7294_SINGLE_AFTER_503] Spoken message refused with 503 must stand AT MOST ONCE at every 100ms sample for 10s (got max=${maxAfter503}, spikes=${JSON.stringify(spikesAfter503)})`).toBeLessThanOrEqual(1);
+      expect(finalAfter503, '[NEGCTRL_C_7294_SINGLE_AFTER_503] Kept voice card must still show the spoken message once after 10s').toBe(1);
+
+      // c1 Window 2: click Send on kept voice card & poll every 100ms until the Turn is completely over!
+      const replyBefore = await page.locator('main [data-message-id]').filter({ hasText: 'P2_REPLY::' }).count();
       const cardSendBtn = page.locator('button').filter({ hasText: /^(发送|Send)$/i }).locator('visible=true').first();
       await expect(cardSendBtn, '#7294: Kept voice card must offer visible Send button').toBeVisible({ timeout: 10_000 });
+      const sendTs = Date.now();
       await cardSendBtn.click();
-      await expect.poll(async () => {
-        const res = await ctrlGet<{ count: number }>(ready.control_url, `/__control/db-messages?session_id=${encodeURIComponent(ready.seed.ordinary_chat_id)}&needle=${encodeURIComponent(spokenToken)}`);
-        return res.count;
-      }, { timeout: 20_000, message: '#7294: Server SQLite must store spoken message after clicking Send on card' }).toBe(1);
-      await page.waitForTimeout(800);
-      const dbFinal = await ctrlGet<{ count: number; rows: unknown[] }>(ready.control_url, `/__control/db-messages?session_id=${encodeURIComponent(ready.seed.ordinary_chat_id)}&needle=${encodeURIComponent(spokenToken)}`);
-      expect(dbFinal.count, '#7294: Server SQLite must hold EXACTLY 1 row for the spoken message').toBe(1);
-      const uiUserBubbles = await page.locator('main [data-message-id]').filter({ hasText: spokenToken }).filter({ hasNotText: 'P2_REPLY::' }).count();
-      expect(uiUserBubbles, '#7294: UI transcript must show EXACTLY 1 user bubble for the spoken message').toBe(1);
-      await shot(page, outDir, 'c2-voice-card-sent-once');
-      await page.unrouteAll({ behavior: 'ignoreErrors' });
-      cases['c_7294'] = { ok: true, intercepted503, visibleMatchesAfter503, uiUserBubbles, serverRowCount: dbFinal.count };
-    }
 
-    // ========================================================================
-    // CASE d (#7264): Retired partner keeps old name & face when made again; empty 「暂停」 & 「已结束」 say their sentence
-    // ========================================================================
-    if (onlyCases.includes('d')) {
-      // d1: Partner taken out and made again keeps old name & face
+      let maxDuringSend = 0;
+      const spikesDuringSend: Array<{ tOffsetMs: number; count: number }> = [];
+      let turnEnded = false;
+      while (Date.now() - sendTs < 25_000) {
+        const c = await countVisibleSpokenOccurrences(spokenToken);
+        if (c > maxDuringSend) maxDuringSend = c;
+        if (c > 1) spikesDuringSend.push({ tOffsetMs: Date.now() - sendTs, count: c });
+        const replyNow = await page.locator('main [data-message-id]').filter({ hasText: 'P2_REPLY::' }).count();
+        if (replyNow > replyBefore) {
+          turnEnded = true;
+          // Sample 500ms past Turn end to ensure no late ghost
+          for (let k = 0; k < 5; k++) {
+            await page.waitForTimeout(100);
+            const c2 = await countVisibleSpokenOccurrences(spokenToken);
+            if (c2 > maxDuringSend) maxDuringSend = c2;
+            if (c2 > 1) spikesDuringSend.push({ tOffsetMs: Date.now() - sendTs, count: c2 });
+          }
+          break;
+        }
+        await page.waitForTimeout(100);
+      }
+      await shot(page, outDir, 'c2-voice-card-sent-and-turn-ended');
+      expect(turnEnded, '#7294: Partner reply must complete the Turn after clicking Send on card').toBe(true);
+
+      // c2: Server SQLite counts author='user' ONLY == 1!
+      const dbFinal = await ctrlGet<{ count: number; all_count: number; rows: unknown[] }>(
+        ready.control_url,
+        `/__control/db-messages?session_id=${encodeURIComponent(ready.seed.ordinary_chat_id)}&needle=${encodeURIComponent(spokenToken)}`,
+      );
+      const uiUserBubbles = await page.locator('main [data-message-id]').filter({ hasText: spokenToken }).filter({ hasNotText: 'P2_REPLY::' }).count();
+      steps.window2 = { maxDuringSend, spikesDuringSend, uiUserBubbles, dbUserCount: dbFinal.count, dbAllCount: dbFinal.all_count };
+      expect(maxDuringSend, `[NEGCTRL_C_7294_SINGLE_DURING_SEND] Spoken message must stand AT MOST ONCE at every 100ms sample from Send until Turn end (got max=${maxDuringSend}, spikes=${JSON.stringify(spikesDuringSend)})`).toBeLessThanOrEqual(1);
+      expect(uiUserBubbles, '[NEGCTRL_C_7294_SINGLE_DURING_SEND] Final UI transcript must show EXACTLY 1 user bubble').toBe(1);
+      expect(dbFinal.count, '[NEGCTRL_C_7294_SINGLE_DURING_SEND] Server SQLite must hold EXACTLY 1 author=user row').toBe(1);
+
+      expect(pageErrors, `pageErrors in c: ${pageErrors.join(' | ')}`).toEqual([]);
+      rec.ok = true;
+    } catch (err) {
+      rec.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {});
+      await writeCaseReport(outDir, 'c', rec);
+      await ctx.close().catch(() => {});
+    }
+  });
+
+  // ==========================================================================
+  // CASE d (#7264): Retired partner keeps old name & REQUIRED 🚀 face (dialog + partner strip); Waits empty groups
+  // ==========================================================================
+  test('d (#7264): partner taken out and made again keeps 老友阿木 + 🚀 in dialog and partner strip; Waits empty groups say so', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('d'), 'P2_ONLY excludes d');
+    test.setTimeout(180_000);
+    const rec: Record<string, unknown> = { case: 'd', ok: false, steps: {} as Record<string, unknown> };
+    const steps = rec.steps as Record<string, unknown>;
+    const pageErrors: string[] = [];
+    const ctx = await makeContext(browser, device, { theme: 'light' });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+
+    const openPartnerStripPage = async () => {
       await page.goto(`${ready.base_url}/`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      const addBotBtn = page.locator('button[aria-label*="添加伙伴"], button[aria-label*="Add Bot"], aside button').filter({ hasText: /添加|Add/i }).locator('visible=true').first();
-      await expect(addBotBtn, '#7264: Add partner button must be visible').toBeVisible({ timeout: 15_000 });
+      await expect(page.locator('[data-bot-handle]').first()).toBeVisible({ timeout: 15_000 });
+    };
+
+    try {
+      await openPartnerStripPage();
+      const addBotBtn = page.locator('button[aria-label*="添加伙伴"], button[aria-label*="Add Bot"], button').filter({ hasText: /^(添加|添加伙伴|Add)$/ }).locator('visible=true').first();
+      await expect(addBotBtn, '#7264: Add partner button must be visible in partner strip').toBeVisible({ timeout: 15_000 });
       await addBotBtn.click();
       const dlg = page.locator('[role="dialog"]').last();
       await expect(dlg).toBeVisible({ timeout: 10_000 });
-      const nameInput = dlg.locator('input').first();
-      await nameInput.fill('老友阿木');
-      // Pick an explicit emoji face (🦊 or first emoji button in avatar picker)
-      const avatarTrigger = dlg.locator('button[aria-label*="头像"], button[aria-label*="avatar"], button[aria-label*="图标"]').first();
-      let pickedEmoji = '';
-      if ((await avatarTrigger.count()) > 0 && (await avatarTrigger.isVisible())) {
-        await avatarTrigger.click();
-        await page.waitForTimeout(300);
-        const emojiChoice = page.locator('[role="dialog"] button, [data-radix-popper-content-wrapper] button').filter({ hasText: /🦊|🐱|🦉|🚀|🌟/ }).first();
-        if ((await emojiChoice.count()) > 0 && (await emojiChoice.isVisible())) {
-          pickedEmoji = ((await emojiChoice.innerText()) || '').trim();
-          await emojiChoice.click();
-        }
-      }
-      await dlg.locator('button[type="submit"], button').filter({ hasText: /^(添加|创建|保存|Add|Create)$/i }).last().click();
-      await expect(dlg).toHaveCount(0, { timeout: 15_000 });
-      await expect(page.getByText('老友阿木', { exact: false }).first()).toBeVisible({ timeout: 15_000 });
-      await shot(page, outDir, 'd1a-partner-created');
+      await dlg.locator('input').first().fill('老友阿木');
 
-      // Remove/retire 「老友阿木」 via Contacts -> Partner card -> edit/remove
+      // d1: REQUIRED emoji pick — click 选择头像 and pick 🚀 (fail if not picked!)
+      const avatarTrigger = dlg.getByRole('button', { name: /^(选择头像|Choose avatar)$/i }).first();
+      await expect(avatarTrigger, '#7264 d1: Avatar trigger button must be visible').toBeVisible({ timeout: 10_000 });
+      await avatarTrigger.click();
+      const rocketBtn = page.locator('[data-radix-popper-content-wrapper] button, [role="dialog"] button').filter({ hasText: '🚀' }).locator('visible=true').first();
+      await expect(rocketBtn, '#7264 d1: Required 🚀 emoji button must be visible in BotAvatarPicker').toBeVisible({ timeout: 10_000 });
+      await rocketBtn.click();
+      await page.keyboard.press('Escape');
+      await page.waitForTimeout(250);
+      expect(await dlg.innerText(), '#7264 d1: Dialog avatar must show 🚀 after picking').toContain('🚀');
+
+      // Capture POST /api/bots response to know exact handle & agent_name!
+      const createBotPromise = page.waitForResponse(
+        (r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/bots',
+        { timeout: 15_000 },
+      );
+      await dlg.getByRole('button', { name: /^(添加伙伴|Create|Add)$/i }).last().click();
+      const createBotRes = await createBotPromise;
+      expect(createBotRes.ok(), `POST /api/bots must succeed, got ${createBotRes.status()}`).toBe(true);
+      const createBotJson = (await createBotRes.json()) as { bot?: { handle: string; agent_name: string }; handle?: string; agent_name?: string };
+      const botHandle = createBotJson.bot?.handle || createBotJson.handle || '';
+      const botAgentName = createBotJson.bot?.agent_name || createBotJson.agent_name || botHandle;
+      expect(botHandle).toBeTruthy();
+      await expect(dlg).toHaveCount(0, { timeout: 15_000 });
+
+      // Check name + 🚀 face in partner strip!
+      await openPartnerStripPage();
+      const stripSlot1 = page.locator(`[data-bot-handle="${botHandle}"]`).locator('visible=true').first();
+      await expect(stripSlot1, `#7264 d1: Partner strip must show slot [data-bot-handle="${botHandle}"]`).toBeVisible({ timeout: 15_000 });
+      const stripText1 = await stripSlot1.innerText();
+      expect(stripText1).toContain('老友阿木');
+      expect(stripText1).toContain('🚀');
+      await shot(page, outDir, 'd1a-partner-created-in-strip');
+      steps.createdInStrip = { botHandle, botAgentName, stripText1 };
+
+      // Remove 老友阿木 via Contacts -> Partner card -> Remove partner -> confirm
       await page.goto(`${ready.base_url}/contacts`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await page.getByText('老友阿木', { exact: false }).first().click();
-      await page.waitForTimeout(400);
+      await page.getByText('老友阿木', { exact: false }).locator('visible=true').first().click();
+      await page.waitForTimeout(350);
       const removePartnerBtn = page.locator('button').filter({ hasText: /移除伙伴|取消伙伴|不再是伙伴|Remove Bot|Remove partner/i }).locator('visible=true').first();
       await expect(removePartnerBtn, '#7264: Partner card must offer Remove partner button').toBeVisible({ timeout: 15_000 });
       await removePartnerBtn.click();
       const confirmRemove = page.locator('[role="dialog"] button, [role="alertdialog"] button').filter({ hasText: /移除|确认|Remove|Confirm/i }).last();
-      if ((await confirmRemove.count()) > 0 && (await confirmRemove.isVisible())) {
-        await confirmRemove.click();
-      }
-      await page.waitForTimeout(700);
+      await expect(confirmRemove).toBeVisible({ timeout: 8_000 });
+      await confirmRemove.click();
+      await expect(page.locator('[role="alertdialog"], [role="dialog"]')).toHaveCount(0, { timeout: 10_000 });
       await shot(page, outDir, 'd1b-partner-removed');
 
-      // Make it a partner again via Add partner -> Existing Agent tab -> pick former agent -> verify name & face prefilled!
-      await page.goto(`${ready.base_url}/`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      // Re-add by picking 老友阿木 / botAgentName BY NAME (not .first()!)
+      await openPartnerStripPage();
       await addBotBtn.click();
       const dlg2 = page.locator('[role="dialog"]').last();
       await expect(dlg2).toBeVisible({ timeout: 10_000 });
-      const existingTab = dlg2.locator('button, [role="tab"]').filter({ hasText: /已有|现有|Existing/i }).first();
-      await expect(existingTab, '#7264: Add partner dialog must offer Existing Agent tab').toBeVisible({ timeout: 10_000 });
+      const existingTab = dlg2.getByRole('radio', { name: /从已有 Agent 设为伙伴|Existing/i })
+        .or(dlg2.locator('button, [role="tab"]').filter({ hasText: /从已有 Agent 设为伙伴|Existing/i })).first();
+      await expect(existingTab, '#7264 d1: Existing Agent tab must be visible').toBeVisible({ timeout: 10_000 });
       await existingTab.click();
-      const agentRadio = dlg2.locator('[role="radio"]').first();
-      await expect(agentRadio).toBeVisible({ timeout: 10_000 });
-      await agentRadio.click();
-      await page.waitForTimeout(300);
-      const restoredName = await dlg2.locator('input').first().inputValue();
-      expect(restoredName, '#7264: Re-adding former partner must restore its old name 老友阿木').toBe('老友阿木');
-      if (pickedEmoji) {
-        expect(await dlg2.innerText(), '#7264: Re-adding former partner must restore its old emoji face').toContain(pickedEmoji);
-      }
-      await shot(page, outDir, 'd1c-partner-restored-name-and-face');
-      await dlg2.locator('button[type="submit"], button').filter({ hasText: /^(添加|创建|保存|Add|Create)$/i }).last().click();
-      await expect(dlg2).toHaveCount(0, { timeout: 15_000 });
 
-      // d2: Waits page empty 「暂停」 & 「已结束」 groups say their exact sentences!
+      const namedRadio = dlg2.locator('[role="radiogroup"] [role="radio"]').filter({
+        hasText: new RegExp(`${botAgentName}|老友阿木`),
+      }).first();
+      await expect(namedRadio, `#7264 d1: Must find former partner radio by name (${botAgentName} / 老友阿木)`).toBeVisible({ timeout: 10_000 });
+      await namedRadio.click();
+      await page.waitForTimeout(300);
+
+      // Verify restored name & 🚀 face in dialog
+      const restoredName = await dlg2.locator('input').first().inputValue();
+      expect(restoredName, '#7264 d1: Dialog must restore old name 老友阿木').toBe('老友阿木');
+      expect(await dlg2.innerText(), '#7264 d1: Dialog must restore old 🚀 face').toContain('🚀');
+      await shot(page, outDir, 'd1c-partner-restored-in-dialog');
+
+      // Submit 设为伙伴 and verify BOTH name AND 🚀 face in the partner strip!
+      await dlg2.getByRole('button', { name: /^(设为伙伴|Set as Bot|添加伙伴)$/i }).last().click();
+      await expect(dlg2).toHaveCount(0, { timeout: 15_000 });
+      await openPartnerStripPage();
+      const stripSlot2 = page.locator(`[data-bot-handle="${botHandle}"]`).locator('visible=true').first();
+      await expect(stripSlot2, `#7264 d1: Re-added partner [data-bot-handle="${botHandle}"] must stand in partner strip`).toBeVisible({ timeout: 15_000 });
+      const stripText2 = await stripSlot2.innerText();
+      expect(stripText2, '#7264 d1: Partner strip must show 老友阿木 after re-adding').toContain('老友阿木');
+      expect(stripText2, '#7264 d1: Partner strip must show 🚀 after re-adding').toContain('🚀');
+      await shot(page, outDir, 'd1d-partner-restored-in-strip');
+      steps.restoredInStrip = { restoredName, stripText2 };
+
+      // d2: Waits page empty 暂停 & 已结束 say their exact sentences
       await page.goto(`${ready.base_url}/contacts`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       const waitsLink = page.locator('a, button').filter({ hasText: /定时和等待|Waits/i }).locator('visible=true').first();
-      await expect(waitsLink, '#7264: Contacts page must offer 定时和等待 entry').toBeVisible({ timeout: 15_000 });
+      await expect(waitsLink).toBeVisible({ timeout: 15_000 });
       await waitsLink.click();
       const pausedTab = page.locator('button, [role="tab"]').filter({ hasText: /暂停|Paused/i }).locator('visible=true').first();
-      await expect(pausedTab, '#7264: Waits page must show 暂停 tab when an active task exists').toBeVisible({ timeout: 15_000 });
+      await expect(pausedTab).toBeVisible({ timeout: 15_000 });
       await pausedTab.click();
-      await expect(page.getByText(/没有暂停的。|Nothing is paused\./).first(), '#7264: Empty 暂停 group must say 没有暂停的。').toBeVisible({ timeout: 10_000 });
+      await expect(page.getByText(/没有暂停的。|Nothing is paused\./).first()).toBeVisible({ timeout: 10_000 });
       await shot(page, outDir, 'd2a-waits-empty-paused');
 
       const finishedTab = page.locator('button, [role="tab"]').filter({ hasText: /已结束|Finished|Ended/i }).locator('visible=true').first();
       await expect(finishedTab).toBeVisible({ timeout: 10_000 });
       await finishedTab.click();
-      await expect(page.getByText(/没有已结束的。|Nothing has ended yet\./).first(), '#7264: Empty 已结束 group must say 没有已结束的。').toBeVisible({ timeout: 10_000 });
+      await expect(page.getByText(/没有已结束的。|Nothing has ended yet\./).first()).toBeVisible({ timeout: 10_000 });
       await shot(page, outDir, 'd2b-waits-empty-finished');
-      cases['d_7264'] = { ok: true, restoredName, pickedEmoji, emptyPausedOk: true, emptyFinishedOk: true };
-    }
+      steps.waitsEmptyGroups = true;
 
-    // ========================================================================
-    // CASE e (#7292): Setup card flight — NO black frame mid-flight or after, light AND dark!
-    // ========================================================================
-    if (onlyCases.includes('e')) {
-      const setupInst = await ctrlPost<{ url: string; version: string }>(ready.control_url, '/__control/start-setup-e', {});
-      const flightResults: Record<string, unknown> = {};
-      try {
-        for (const theme of ['light', 'dark'] as const) {
-          const sCtx = await makeContext(browser, device, { theme });
-          const sPage = await sCtx.newPage();
-          sPage.on('pageerror', (e) => pageErrors.push(`setup-${theme}: ${e.message}`));
+      expect(pageErrors, `pageErrors in d: ${pageErrors.join(' | ')}`).toEqual([]);
+      rec.ok = true;
+    } catch (err) {
+      rec.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      await writeCaseReport(outDir, 'd', rec);
+      await ctx.close().catch(() => {});
+    }
+  });
+
+  // ==========================================================================
+  // CASE e (#7292): Setup card flight rAF border sampler in light & dark (3.3.0 negative control!)
+  // ==========================================================================
+  test('e (#7292): Setup cards fly without a dark/text-color frame on landing (rAF every frame, light & dark)', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('e'), 'P2_ONLY excludes e');
+    test.setTimeout(180_000);
+    const rec: Record<string, unknown> = { case: 'e', ok: false, themes: {} as Record<string, unknown> };
+    const themesRec = rec.themes as Record<string, unknown>;
+    const pageErrors: string[] = [];
+
+    const setupInst = await ctrlPost<{ url: string; version: string }>(ready.control_url, '/__control/start-setup-e', {});
+    try {
+      for (const theme of ['light', 'dark'] as const) {
+        const sCtx = await makeContext(browser, device, { theme });
+        const sPage = await sCtx.newPage();
+        sPage.on('pageerror', (e) => pageErrors.push(`setup-${theme}: ${e.message}`));
+        try {
           await sPage.goto(setupInst.url, { waitUntil: 'domcontentloaded', timeout: 25_000 });
           await expect(sPage.locator('.onboarding-shell').first()).toBeVisible({ timeout: 20_000 });
           const startBtn = sPage.getByRole('button', { name: /立即开始|Get started/i }).first();
           await expect(startBtn).toBeVisible({ timeout: 15_000 });
-          await startBtn.click();
-          // Capture mid-flight (~300ms into the 860ms cubic-bezier card flight!) and sample flying card borders!
-          await sPage.waitForTimeout(300);
-          const midBorders = await sPage.evaluate(() => {
-            const nodes = Array.from(document.querySelectorAll<HTMLElement>('[style*="position: fixed"], .setup-destination, .onboarding-collaboration-card'));
-            return nodes.map((n) => {
-              const cs = getComputedStyle(n);
-              return { cls: n.className.slice(0, 50), borderColor: cs.borderColor, borderTopWidth: cs.borderTopWidth, borderTopColor: cs.borderTopColor };
-            });
-          });
-          await shot(sPage, outDir, `e-${theme}-mid-flight`);
-          await sPage.waitForTimeout(900);
-          await shot(sPage, outDir, `e-${theme}-after-flight`);
-          // Assert no flying card has opaque rgb(0, 0, 0) border when border width > 0
-          const blackFrames = midBorders.filter((b) => parseFloat(b.borderTopWidth) > 0 && b.borderTopColor === 'rgb(0, 0, 0)');
-          expect(blackFrames, `#7292 (${theme}): Setup flying cards must never wear a black rgb(0,0,0) frame`).toEqual([]);
-          flightResults[theme] = { sampled: midBorders.length, blackFramesCount: blackFrames.length };
-          await sCtx.close();
-        }
-      } finally {
-        await ctrlPost(ready.control_url, '/__control/stop-setup-e', {}).catch(() => {});
-      }
-      cases['e_7292'] = { ok: true, ...flightResults };
-    }
 
-    // ========================================================================
-    // CASE f (#7392): Failed Turn in a partner topic leaves NO line under his words; reason stands in main chat!
-    // ========================================================================
-    if (onlyCases.includes('f')) {
+          // e1: Install per-frame requestAnimationFrame border sampler BEFORE clicking startBtn!
+          await sPage.evaluate(() => {
+            type SideBorders = { top: string; right: string; bottom: string; left: string };
+            type RowWidths = { top: number; right: number; bottom: number; left: number; textColor: string };
+            type FrameSample = { tMs: number; cards: Array<{ idx: number; borders: SideBorders }> };
+            const state = {
+              startedAt: 0,
+              seenLayer: false,
+              done: false,
+              restingRows: [] as RowWidths[],
+              frames: [] as FrameSample[],
+            };
+            (window as unknown as { __p2Flight: typeof state; __p2StartFlightWatch: () => void }).__p2Flight = state;
+            (window as unknown as { __p2StartFlightWatch: () => void }).__p2StartFlightWatch = () => {
+              state.startedAt = performance.now();
+              const tick = () => {
+                const now = performance.now() - state.startedAt;
+                const layer = document.querySelector('.onboarding-handoff-layer');
+                if (layer) {
+                  if (!state.seenLayer) {
+                    state.seenLayer = true;
+                    const targets = Array.from(document.querySelectorAll<HTMLElement>('[data-handoff-target="true"]'));
+                    state.restingRows = targets.map((t) => {
+                      const cs = getComputedStyle(t);
+                      return {
+                        top: Number.parseFloat(cs.borderTopWidth) || 0,
+                        right: Number.parseFloat(cs.borderRightWidth) || 0,
+                        bottom: Number.parseFloat(cs.borderBottomWidth) || 0,
+                        left: Number.parseFloat(cs.borderLeftWidth) || 0,
+                        textColor: cs.color,
+                      };
+                    });
+                  }
+                  const surfaces = Array.from(layer.querySelectorAll<HTMLElement>('.onboarding-handoff-surface'));
+                  if (surfaces.length > 0) {
+                    state.frames.push({
+                      tMs: Math.round(now),
+                      cards: surfaces.map((s, idx) => {
+                        const cs = getComputedStyle(s);
+                        return {
+                          idx,
+                          borders: {
+                            top: cs.borderTopColor,
+                            right: cs.borderRightColor,
+                            bottom: cs.borderBottomColor,
+                            left: cs.borderLeftColor,
+                          },
+                        };
+                      }),
+                    });
+                  }
+                  requestAnimationFrame(tick);
+                  return;
+                }
+                if (state.seenLayer || now > 2500) {
+                  state.done = true;
+                  return;
+                }
+                requestAnimationFrame(tick);
+              };
+              requestAnimationFrame(tick);
+            };
+          });
+
+          await sPage.evaluate(() => (window as unknown as { __p2StartFlightWatch: () => void }).__p2StartFlightWatch());
+          await startBtn.click();
+          await sPage.waitForTimeout(300);
+          await shot(sPage, outDir, `e-${theme}-mid-flight`);
+          await sPage.waitForTimeout(500);
+          await shot(sPage, outDir, `e-${theme}-landing`);
+          await expect.poll(() => sPage.evaluate(() => (window as unknown as { __p2Flight: { done: boolean } }).__p2Flight.done), { timeout: 6_000 }).toBe(true);
+          await shot(sPage, outDir, `e-${theme}-after-flight`);
+
+          const flight = await sPage.evaluate(() => (window as unknown as {
+            __p2Flight: {
+              seenLayer: boolean;
+              restingRows: Array<{ top: number; right: number; bottom: number; left: number; textColor: string }>;
+              frames: Array<{ tMs: number; cards: Array<{ idx: number; borders: { top: string; right: string; bottom: string; left: string } }> }>;
+            };
+          }).__p2Flight);
+
+          expect(flight.seenLayer, `#7292 (${theme}): .onboarding-handoff-layer must have been observed`).toBe(true);
+          expect(flight.frames.length, `#7292 (${theme}): At least 3 animation frames of flying cards must be sampled`).toBeGreaterThanOrEqual(3);
+          const lastFrame = flight.frames[flight.frames.length - 1];
+          expect(lastFrame.cards.length, `#7292 (${theme}): At least 1 flying card must be read`).toBeGreaterThanOrEqual(1);
+
+          // For every flying card that matches a resting row, every side with resting borderWidth === 0 MUST end transparent!
+          const violations: Array<{ cardIdx: number; side: string; color: string; alpha: number; tMs: number }> = [];
+          const sideKeys = ['top', 'right', 'bottom', 'left'] as const;
+          let zeroBorderSidesChecked = 0;
+          for (let i = 0; i < Math.min(lastFrame.cards.length, flight.restingRows.length); i++) {
+            const resting = flight.restingRows[i];
+            const landed = lastFrame.cards[i];
+            for (const side of sideKeys) {
+              if (resting[side] === 0) {
+                zeroBorderSidesChecked += 1;
+                const col = landed.borders[side];
+                const alpha = parseCssAlpha(col);
+                if (alpha >= 0.2) {
+                  violations.push({ cardIdx: i, side, color: col, alpha, tMs: lastFrame.tMs });
+                }
+              }
+            }
+          }
+          themesRec[theme] = {
+            framesSampled: flight.frames.length,
+            cardsRead: lastFrame.cards.length,
+            restingRows: flight.restingRows,
+            lastFrame,
+            zeroBorderSidesChecked,
+            violations,
+          };
+          expect(zeroBorderSidesChecked, `#7292 (${theme}): At least one zero-border side on a resting row must be checked`).toBeGreaterThan(0);
+          expect(violations, `[NEGCTRL_E_7292_TRANSPARENT_LANDING] #7292 (${theme}): Zero-border sides on resting row must end transparent (alpha < 0.2), got ${JSON.stringify(violations)}`).toEqual([]);
+        } finally {
+          await sCtx.close().catch(() => {});
+        }
+      }
+      expect(pageErrors, `pageErrors in e: ${pageErrors.join(' | ')}`).toEqual([]);
+      rec.ok = true;
+    } catch (err) {
+      rec.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      await ctrlPost(ready.control_url, '/__control/stop-setup-e', {}).catch(() => {});
+      await writeCaseReport(outDir, 'e', rec);
+    }
+  });
+
+  // ==========================================================================
+  // CASE f (#7392): Wait for reason in main chat FIRST -> return to topic -> wait for words -> NO unanswered line!
+  // ==========================================================================
+  test('f (#7392): failed partner topic Turn puts reason in main chat first and leaves NO unanswered line in topic', async ({ browser }) => {
+    test.skip(!ONLY_CASES.includes('f'), 'P2_ONLY excludes f');
+    test.setTimeout(180_000);
+    const rec: Record<string, unknown> = { case: 'f', ok: false, steps: {} as Record<string, unknown> };
+    const steps = rec.steps as Record<string, unknown>;
+    const pageErrors: string[] = [];
+    const ctx = await makeContext(browser, device, { theme: 'light' });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+
+    try {
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       const plus = page.locator('[data-topics-plus], button[aria-label*="新建"]').locator('visible=true').first();
       await expect(plus).toBeVisible({ timeout: 15_000 });
@@ -554,30 +1105,40 @@ test('Part 2 (a–f): #7391, #7300, #7294, #7264, #7292, #7392', async ({ browse
       const pop = page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last();
       await pop.locator('button, [role="menuitem"]').filter({ hasText: /歪比|Vibey/i }).first().click();
       await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
+      const topicUrl = page.url();
 
-      // Arm stand-in to return 400 invalid_request_error on this Turn!
       await ctrlPost(ready.control_url, '/__control/set-fail', { fail_next: 1 });
       await typeAndSend(page, 'P2_F_TOPIC_FAIL_7392 话题里这一轮会失败');
-      const userRow = page.locator('main [data-message-id]').filter({ hasText: 'P2_F_TOPIC_FAIL_7392' }).first();
-      await expect(userRow).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator('main [data-message-id]').filter({ hasText: 'P2_F_TOPIC_FAIL_7392' }).first()).toBeVisible({ timeout: 15_000 });
 
-      // Wait until the failure settles (main chat receives the unread failure notice)
-      await page.waitForTimeout(3500);
-      const topicBodyText = await page.locator('main').first().innerText();
-      expect(topicBodyText, '#7392: Failed Turn in partner topic must leave NO "没有回答" / "未收到回答" / "no answer" line under his words').not.toMatch(/没有回答|未收到回答|没有得到回答|got no answer|no answer/i);
-      await shot(page, outDir, 'f1-topic-no-unanswered-line');
-
-      // Open main chat (`ses_main`) -> verify the failure reason stands in main chat!
+      // f1: Go to main chat FIRST and wait until the failure reason stands there!
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await expect(page.locator('main').getByText(/中断了|拒绝|Interrupted|intentional_part2_turn_failure_7392/i).first(), '#7392: Failure reason must stand in main chat').toBeVisible({ timeout: 15_000 });
-      await shot(page, outDir, 'f2-main-chat-holds-reason');
-      cases['f_7392'] = { ok: true, topicHasNoUnansweredLine: true, mainChatShowsReason: true };
-    }
+      await expect(
+        page.locator('main').getByText(/intentional_part2_turn_failure_7392|中断了|拒绝|Interrupted/i).first(),
+        'f1: Failure reason must stand in main chat before checking the topic',
+      ).toBeVisible({ timeout: 30_000 });
+      steps.f1_main_chat_reason_confirmed = true;
+      await shot(page, outDir, 'f1-main-chat-holds-reason');
 
-    expect(pageErrors, `Zero uncaught pageErrors allowed: ${pageErrors.join(' | ')}`).toEqual([]);
-  } finally {
-    await fs.writeFile(path.join(outDir, 'report-part2.json'), JSON.stringify(report, null, 2), 'utf-8');
-    await ctx.close().catch(() => {});
-    await stop();
-  }
+      // f1: THEN return to the topic, wait until his words stand there, and assert NO 「这条没有得到回答，原因在主对话里」!
+      await page.goto(topicUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await expect(page.locator('main [data-message-id]').filter({ hasText: 'P2_F_TOPIC_FAIL_7392' }).first()).toBeVisible({ timeout: 15_000 });
+      await page.waitForTimeout(800);
+      await shot(page, outDir, 'f2-topic-after-main-reason');
+      const topicBodyText = await page.locator('main').first().innerText();
+      const oldLineCount = await page.getByText(/这条没有得到回答，原因在主对话里|This got no answer\. See why in the main chat\./i).count();
+      steps.topicOldLineCount = oldLineCount;
+      expect(oldLineCount, '[NEGCTRL_F_7392_UNANSWERED_LINE_PRESENT] Failed Turn in topic must leave NO "这条没有得到回答，原因在主对话里" line under his words').toBe(0);
+      expect(topicBodyText, '[NEGCTRL_F_7392_UNANSWERED_LINE_PRESENT] Topic body must contain NO unanswered line').not.toMatch(/这条没有得到回答|原因在主对话里|This got no answer/i);
+
+      expect(pageErrors, `pageErrors in f: ${pageErrors.join(' | ')}`).toEqual([]);
+      rec.ok = true;
+    } catch (err) {
+      rec.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      await writeCaseReport(outDir, 'f', rec);
+      await ctx.close().catch(() => {});
+    }
+  });
 });
