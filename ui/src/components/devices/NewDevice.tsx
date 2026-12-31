@@ -217,7 +217,7 @@ export function KnockPlace({ children }: { children: ReactNode }) {
     return () => at?.removeEventListener('pointerdown', mine);
   }, []);
   return (
-    <div ref={place} className="pointer-events-none fixed inset-x-3 top-[calc(var(--shell-titlebar-inset,0px)+max(0.75rem,env(safe-area-inset-top)))] z-[70] flex justify-center">
+    <div ref={place} data-settings-interaction-owner="true" className="pointer-events-none fixed inset-x-3 top-[calc(var(--shell-titlebar-inset,0px)+max(0.75rem,env(safe-area-inset-top)))] z-[70] flex justify-center">
       <div className="w-full max-w-[420px] motion-pop-in">{children}</div>
     </div>
   );
@@ -282,13 +282,15 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
       : { id: 'host', icon: Laptop, name: t('devices.guard.wait.host'), how: t('devices.guard.wait.hostHow') },
   ];
   const either = ways.filter((way) => !way.off).length > 1;
+  // With a device of his own that may answer, he needs nobody.
+  const byOwner = invited && !known;
   return (
     <main data-wait-page="waiting" className="flex min-h-screen items-center justify-center bg-background px-5 py-8 text-foreground">
       <div className="w-full max-w-md md:max-w-2xl">
         {offline && <p role="alert" className="mb-5 rounded-lg border border-gold/40 bg-gold/10 px-3.5 py-2 text-[12px] leading-relaxed text-foreground">{t('devices.guard.wait.offline')}</p>}
         <div className="mb-5 grid size-12 place-items-center rounded-2xl border border-edge bg-field"><Icon className="size-5 text-muted" /></div>
         <h1 className="text-xl font-semibold text-foreground">{t('devices.guard.wait.title')}</h1>
-        <p className="mt-2 text-[14px] leading-relaxed text-muted">{t(invited ? 'devices.guard.wait.leadInvited' : 'devices.guard.wait.lead')}</p>
+        <p className="mt-2 text-[14px] leading-relaxed text-muted">{t(byOwner ? 'devices.guard.wait.leadInvited' : 'devices.guard.wait.lead')}</p>
         <p className="mt-4 text-[13px] text-foreground">
           <span className="text-muted">{t('devices.guard.wait.thisDevice')}</span>
           <span className="ml-2 font-medium">{[device.name, device.record.country && regionName(device.record.country, i18n.language)].filter(Boolean).join(t('devices.partSeparator'))}</span>
@@ -300,7 +302,7 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
               <span className="absolute inline-flex size-full rounded-full bg-mint opacity-60 motion-safe:animate-ping" />
               <span className="relative inline-flex size-2 rounded-full bg-mint" />
             </span>
-            {t(invited ? 'devices.guard.wait.listeningOwner' : 'devices.guard.wait.listening')}
+            {t(byOwner ? 'devices.guard.wait.listeningOwner' : 'devices.guard.wait.listening')}
           </span>}
         </div>
         {/* One beside the other where there is room, one under the other on a phone; one surface, hairlines between. */}

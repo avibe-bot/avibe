@@ -1,6 +1,6 @@
 // What a new device shows after its sign-in while nobody has confirmed it (`WaitingPage`). It holds no session: all it can
 // ask is how its own request stands, by the private cookie of this browser. Confirmed, it signs in once more by itself.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
@@ -21,6 +21,8 @@ export function NewDeviceWaitPage() {
   const [offline, setOffline] = useState(false);
   const [left, setLeft] = useState(false);
   const [failed, setFailed] = useState(false);
+  // He pressed 「退出登录」: from then on nothing here signs in by itself, whatever the next answer is.
+  const leaving = useRef(false);
   // Too many wait already: nothing was written down about this one, so there is nothing to ask after.
   const [full] = useState(() => new URLSearchParams(window.location.search).has('full'));
   const unnamed = t('devices.kindName.other');
@@ -48,7 +50,8 @@ export function NewDeviceWaitPage() {
         // Confirmed: through the ordinary door. Nothing asked for here: that door says who may come in.
         if (body.state === 'in' || body.state === 'none') {
           over = true;
-          signIn();
+          if (leaving.current) setLeft(true);
+          else signIn();
           return;
         }
         const record = recordFromWire(body.device);
@@ -78,6 +81,7 @@ export function NewDeviceWaitPage() {
 
   const leave = async () => {
     setFailed(false);
+    leaving.current = true;
     try {
       await withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
         const response = await apiFetch('/auth/new-device/leave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal });

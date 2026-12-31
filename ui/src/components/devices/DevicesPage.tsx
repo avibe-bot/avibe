@@ -132,6 +132,7 @@ export function DevicesPage() {
   const [unrecognizedChange, setUnrecognizedChange] = useState<{ hostname: string } | undefined>();
   const [detail, setDetail] = useState<string | undefined>();
   const [answering, setAnswering] = useState<WaitingAnswer | null>(null);
+  const detailRef = useLatestRef(detail);
   const [confirm, setConfirm] = useState<DevicesConfirm | undefined>();
   const [add, setAdd] = useState<AddKind | undefined>();
   const [busy, setBusy] = useState(false);
@@ -990,9 +991,10 @@ export function DevicesPage() {
     void api.answerWaiting(id, yes).then(
       (state) => {
         // Refused, it stays open: what he should do next stands there.
-        if (state === 'no') return setAnswering({ device, answer: 'no' });
+        if (state === 'no' && detailRef.current === id) return setAnswering({ device, answer: 'no' });
         setAnswering(null);
-        setDetail(undefined);
+        if (state === 'no') return showToast(t('devices.guard.card.keptOut'), 'success');
+        setDetail((current) => (current === id ? undefined : current));
         const letIn = device.group === 'others' ? 'devices.guard.card.letInOther' : 'devices.guard.card.letIn';
         return showToast(t(state === 'yes' ? letIn : 'devices.guard.card.expired'), state === 'yes' ? 'success' : 'warning');
       },
@@ -1001,7 +1003,7 @@ export function DevicesPage() {
         showToast(t('devices.guard.card.failed'), 'error');
       },
     ).finally(() => void load());
-  }, [devicesRef, load, showToast, t]);
+  }, [detailRef, devicesRef, load, showToast, t]);
   // Between the press and its answer the switch stands where he put it; otherwise it shows what this Avibe last said.
   const guard = useMemo<GuardState | undefined>(() => {
     if (!snapshot.guard?.canChange) return undefined;

@@ -84,7 +84,8 @@ describe('a new device that waits', () => {
     for (const words of ['运行 Avibe 的电脑', '常用的设备', 'vibe remote allow', '下面任何一种方式都可以']) expect(screen.queryByText(words)).toBeNull();
     stand = { ...stand, known: true };
     await later();
-    for (const words of ['常用的设备', '下面任何一种方式都可以']) expect(screen.getByText(words)).toBeTruthy();
+    // With a device of his own he needs nobody, and the page says one thing only.
+    for (const words of ['常用的设备', '下面任何一种方式都可以', '需要你确认，它才能打开这个 Avibe。', '在等你确认', '这个 Avibe 的所有者']) expect(screen.getByText(words)).toBeTruthy();
   });
 
   it('says why it cannot come in when too many wait, and asks for nothing', async () => {
@@ -118,6 +119,19 @@ describe('a new device that waits', () => {
     stand = { ...stand, state: 'refused' };
     await later();
     expect(document.activeElement).toBe(screen.getByRole('heading'));
+  });
+
+  it('never signs in again by itself once he has pressed, when home did it and the answer was lost', async () => {
+    render(<NewDeviceWaitPage />);
+    await screen.findByText('这是一台新设备');
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path.endsWith('/leave')) { stand = { state: 'none' }; throw new Error('lost'); }
+      return { ok: true, status: 200, json: async () => stand };
+    });
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+    await later();
+    expect(await screen.findByText('这台设备已退出登录。')).toBeTruthy();
+    expect(replaced).toEqual([]);
   });
 
   it('does not say that it is signed out when that did not go through', async () => {

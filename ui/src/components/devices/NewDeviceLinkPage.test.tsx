@@ -67,6 +67,20 @@ describe('the page behind the link in the mail about a new device', () => {
     expect(await screen.findByText('已退出。')).toBeTruthy();
   });
 
+  it('says that a waiting device is refused when that answer was lost', async () => {
+    let ended = false;
+    apiFetch.mockImplementation((path: string) => {
+      if (!path.endsWith('/end') || ended) return says(ended ? { state: 'used', device } : { state: 'ask', waiting: true, device });
+      ended = true;
+      return Promise.reject(new Error('lost'));
+    });
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: '拒绝它' }));
+    await screen.findByRole('alert');
+    fireEvent.click(screen.getByRole('button', { name: '拒绝它' }));
+    expect(await screen.findByText('已拒绝。')).toBeTruthy();
+  });
+
   it('shows that it is loading, and can be asked again when no answer comes at all', async () => {
     vi.useFakeTimers();
     try {

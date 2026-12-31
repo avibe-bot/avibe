@@ -99,3 +99,17 @@ it.each([['mine', '是我', '已确认。'], ['others', '允许', '已允许。'
   await waitFor(() => expect(toasts.show).toHaveBeenCalledWith(words, 'success'));
   expect(screen.queryByRole('dialog')).toBeNull();
 });
+
+it('says so in passing when he has closed the refused device before the answer came', async () => {
+  home = { on: true, devices: [...mine, waiting()] };
+  let done!: (state: 'no') => void;
+  vi.spyOn(devicesApi, 'answerWaiting').mockImplementation(() => new Promise((resolve) => { done = resolve; }));
+  await mount();
+  fireEvent.click(document.querySelector('[data-device-waiting]')!.closest('button')!);
+  fireEvent.click(within(screen.getByRole('dialog')).getByText('不是我'));
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  done('no');
+  await waitFor(() => expect(toasts.show).toHaveBeenCalledWith('已拒绝。', 'success'));
+  expect(screen.queryByRole('dialog')).toBeNull();
+});

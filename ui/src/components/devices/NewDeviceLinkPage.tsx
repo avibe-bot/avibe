@@ -11,7 +11,7 @@ import { StrikePage, type NewDevice, type StrikeState } from './NewDevice';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
 type Answer = { state: StrikeState; waiting: boolean; device: NewDevice | null; other?: boolean };
-type Kept = { newDevice?: string; pressed?: boolean };
+type Kept = { newDevice?: string; pressed?: boolean; waiting?: boolean };
 /** Then the page says that nobody answered, and can be asked again. */
 const DEADLINE_MS = 20_000;
 const STATES: readonly StrikeState[] = ['ask', 'done', 'used', 'expired', 'gone'];
@@ -80,7 +80,7 @@ function LinkPage() {
 
   const strike = async () => {
     setPressed('busy');
-    keep({ pressed: true });
+    keep({ pressed: true, waiting: answer?.waiting });
     try {
       setAnswer(await ask('/auth/new-device/end', token, unnamed));
       setPressed(null);
@@ -107,6 +107,7 @@ function LinkPage() {
     );
   }
   // Pressed here before, and the answer was lost on its way: it is out, and he reads that.
-  const state = answer.state === 'used' && kept().pressed ? 'done' : answer.state;
-  return <StrikePage device={answer.device} other={answer.other} host={window.location.host} waiting={answer.waiting} state={pressed ?? state} onStrike={() => void strike()} />;
+  const lost = answer.state === 'used' && kept().pressed === true;
+  const state = lost ? 'done' : answer.state;
+  return <StrikePage device={answer.device} other={answer.other} host={window.location.host} waiting={lost ? kept().waiting : answer.waiting} state={pressed ?? state} onStrike={() => void strike()} />;
 }

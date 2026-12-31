@@ -71,12 +71,14 @@ export function NewDeviceAsk() {
       const state = await devicesApi.answerWaiting(device.id, yes);
       // Gone: answered elsewhere meanwhile, and the list says so.
       setAnswered(state === 'gone' ? null : { device, answer: state });
-      await load();
     } catch {
       setAnswered({ device, answer: 'failed' });
+      return;
     } finally {
       setBusy(false);
     }
+    // The next one is not kept waiting by this read.
+    await load();
   };
 
   // The card takes no focus, so this line, there before it, is what a screen reader hears of it and of its answer.
