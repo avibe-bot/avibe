@@ -45,7 +45,7 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run 3.3.0rc10 Row A3 BOUND-HOME REAL Desktop button gate (rc9 -> rc10 -> rc9 -> rc10 + OpenCode)
+      - name: Run 3.3.0rc11 BOUND-HOME REAL Desktop button gate (rc9 -> rc11 -> rc9 -> rc11 + OpenCode)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -53,10 +53,10 @@ jobs:
           ROW3_V1_TAG: gh-v3.3.0rc9
           ROW3_V1_DMG: Avibe_3.3.0-rc.9_aarch64-apple-darwin.dmg
           ROW3_V1_SHA256: 85e8caca0f40b7f81bd03530ae83fae7d24034d9b54f21a4ef2b4315e011daab
-          ROW3_V2_LABEL: 3.3.0rc10
-          ROW3_V2_TAG: gh-v3.3.0rc10
-          ROW3_V2_DMG: Avibe_3.3.0-rc.10_aarch64-apple-darwin.dmg
-          ROW3_V2_SHA256: ""
+          ROW3_V2_LABEL: 3.3.0rc11
+          ROW3_V2_TAG: gh-v3.3.0rc11
+          ROW3_V2_DMG: Avibe_3.3.0-rc.11_aarch64-apple-darwin.dmg
+          ROW3_V2_SHA256: 3a3f1ffee85020b0a07bbd22ee0d8693afbed111af2b1ed086696aa9c394bf4c
           ROW3_V2_RUN_ID: ""
           ROW3_V2_ARTIFACT_NAME: ""
           ROW3_ARTIFACT_ONLY: "0"
