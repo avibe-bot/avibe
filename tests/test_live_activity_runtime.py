@@ -1596,11 +1596,13 @@ async def test_partner_who_sees_it_and_ends_on_viewer_demotion_or_removal(state,
 
 
 @pytest.mark.asyncio
-async def test_partner_writer_transaction_bounds_query_plans_and_push_outside_db_lock(state, monkeypatch):
+async def test_partner_writer_transaction_bounds_query_plans_and_push_outside_db_lock(state, monkeypatch, caplog):
     """Gate deputy item 4: exact production queries use bounded indexes (cold & warm, no SCAN/TEMP B-TREE),
-    excluded held rows are capped at PARTNER_DELIVERY_SCAN_LIMIT (50), remote PUT runs config-backed
+    keyset pagination steps past 60 excluded held rows to find runnable work (with NO active Turn),
+    stops at PARTNER_DELIVERY_SCAN_LIMIT (1,000) with one warning log line, remote PUT runs config-backed
     authority OUTSIDE BEGIN IMMEDIATE, and push HTTP never holds SQLite's writer lock."""
     import json
+    import logging
     import time
     from core import web_push_notifications as notifications
     from storage import live_activity_service as tracking_store
@@ -1608,7 +1610,6 @@ async def test_partner_writer_transaction_bounds_query_plans_and_push_outside_db
     from vibe.authorization import AuthorizationContext
 
     _ensure_main_partner()
-    # Seed 200 excluded explicit-Retry held rows in front of a runnable delivery!
     held_history = json.dumps({
         "version": 1,
         "events": [{
@@ -1622,28 +1623,37 @@ async def test_partner_writer_transaction_bounds_query_plans_and_push_outside_db
             },
         }],
     })
+    # 1. Seed 60 excluded explicit-Retry held rows in front of 1 runnable delivery (NO active Turn!).
     with state.begin() as conn:
-        for i in range(200):
+        for i in range(60):
             ts = f"2026-12-31T00:{i // 60:02d}:{i % 60:02d}Z"
             conn.execute(md_table.insert().values(
-                id=f"held-{i:03d}", session_id="ses_main", message_id=None,
+                id=f"held-{i:04d}", session_id="ses_main", message_id=None,
                 priority="p1", state="queued", snapshot_sha256="s", dispatch_sha256="d",
                 submitted_at=ts, updated_at=ts, materialized_at=None, delivery_history_json=held_history,
             ))
         conn.execute(md_table.insert().values(
-            id="runnable-after-200", session_id="ses_main", message_id=None,
+            id="runnable-after-held", session_id="ses_main", message_id=None,
             priority="p1", state="queued", snapshot_sha256="s", dispatch_sha256="d",
-            submitted_at="2026-12-31T01:00:00Z", updated_at="2026-12-31T01:00:00Z",
+            submitted_at="2026-12-31T02:00:00Z", updated_at="2026-12-31T02:00:00Z",
             materialized_at=None,
         ))
 
-    # EXPLAIN QUERY PLAN on the EXACT production statements (fresh connection = cold, second = warm).
+    # EXPLAIN QUERY PLAN on ALL exact production statements including keyset page 2+ (fresh conn = cold, 2nd = warm).
     active_sql = str(
         tracking_store._partner_active_turn_stmt("ses_main").compile(compile_kwargs={"literal_binds": True})
     )
-    delivery_sql = str(
+    delivery_p1_sql = str(
         tracking_store._PARTNER_DELIVERY_SQL.bindparams(
-            session_id="ses_main", scan_limit=tracking_store.PARTNER_DELIVERY_SCAN_LIMIT
+            session_id="ses_main", page_size=tracking_store.PARTNER_DELIVERY_PAGE_SIZE
+        ).compile(compile_kwargs={"literal_binds": True})
+    )
+    delivery_p2_sql = str(
+        tracking_store._PARTNER_DELIVERY_PAGE_SQL.bindparams(
+            session_id="ses_main",
+            after_at="2026-12-31T00:00:49Z",
+            after_id="held-0049",
+            page_size=tracking_store.PARTNER_DELIVERY_PAGE_SIZE,
         ).compile(compile_kwargs={"literal_binds": True})
     )
     latest_sql = str(
@@ -1655,34 +1665,57 @@ async def test_partner_writer_transaction_bounds_query_plans_and_push_outside_db
             assert any("uq_session_turns_live_session" in line for line in active_plan), active_plan
             assert not any("SCAN session_turns" in line or "TEMP B-TREE" in line for line in active_plan), active_plan
 
-            delivery_plan = [r[3] for r in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {delivery_sql}").fetchall()]
-            assert any("ix_message_deliveries_session_order" in line for line in delivery_plan), delivery_plan
-            assert not any("SCAN message_deliveries" in line or "TEMP B-TREE" in line for line in delivery_plan), delivery_plan
+            for d_sql in (delivery_p1_sql, delivery_p2_sql):
+                delivery_plan = [r[3] for r in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {d_sql}").fetchall()]
+                assert any("ix_message_deliveries_session_order" in line for line in delivery_plan), delivery_plan
+                assert not any("SCAN message_deliveries" in line or "TEMP B-TREE" in line for line in delivery_plan), delivery_plan
 
             latest_plan = [r[3] for r in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {latest_sql}").fetchall()]
             assert any("ix_session_turns_session_created" in line for line in latest_plan), latest_plan
             assert not any("SCAN session_turns" in line or "TEMP B-TREE" in line for line in latest_plan), latest_plan
 
-    # Call the exact production helpers cold (fresh connection) and warm with 200 held rows in front:
-    # cap of 50 stops without walking all 200 holds (returns None).
-    for _ in range(2):
-        with state.connect() as conn:
-            t0_q = time.monotonic()
-            assert tracking_store._partner_active_turn(conn, "ses_main") is None
-            assert tracking_store._next_runnable_delivery(conn, "ses_main") is None
-            _ = tracking_store._latest_partner_turn(conn, "ses_main")
-            assert (time.monotonic() - t0_q) < 0.5
-
-    # When fewer than PARTNER_DELIVERY_SCAN_LIMIT (49) held rows precede a runnable delivery, it IS found.
-    with state.begin() as conn:
-        conn.execute(md_table.delete().where(md_table.c.id.in_([f"held-{i:03d}" for i in range(49, 200)])))
+    # With 60 held rows ahead and NO active Turn, keyset paging finds the runnable delivery cleanly!
+    service, now, sent = service_for(state)
     with state.connect() as conn:
+        assert tracking_store._partner_active_turn(conn, "ses_main") is None
         found = tracking_store._next_runnable_delivery(conn, "ses_main")
-        assert found is not None and found["id"] == "runnable-after-200"
+        assert found is not None and found["id"] == "runnable-after-held"
+    offer_60 = await service.handle("turn", "local", "", {"session_id": "ses_main", "scope": "partner"})
+    assert offer_60["status_code"] == 200
+    assert offer_60["body"]["turn"]["turn_id"] == "partner:ses_main"
+
+    # 2. Seed up to 1,005 excluded held rows in front of the runnable delivery (still NO active Turn):
+    # scan stops at PARTNER_DELIVERY_SCAN_LIMIT (1,000), logs one warning, and returns None ("busy unknown").
+    with state.begin() as conn:
+        rows_extra = [
+            {
+                "id": f"held-{i:04d}", "session_id": "ses_main", "message_id": None,
+                "priority": "p1", "state": "queued", "snapshot_sha256": "s", "dispatch_sha256": "d",
+                "submitted_at": f"2026-12-31T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}Z",
+                "updated_at": f"2026-12-31T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}Z",
+                "materialized_at": None, "delivery_history_json": held_history,
+            }
+            for i in range(60, 1005)
+        ]
+        conn.execute(md_table.insert(), rows_extra)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="storage.live_activity_service"):
+        for _ in range(2):
+            with state.connect() as conn:
+                t0_q = time.monotonic()
+                assert tracking_store._partner_active_turn(conn, "ses_main") is None
+                assert tracking_store._next_runnable_delivery(conn, "ses_main") is None
+                _ = tracking_store._latest_partner_turn(conn, "ses_main")
+                assert (time.monotonic() - t0_q) < 0.5
+    cap_warnings = [r for r in caplog.records if "reached 1000 excluded rows" in r.getMessage()]
+    assert len(cap_warnings) == 2
+
+    # Clean up the 1,005 synthetic held rows before testing PUT lock separation below.
+    with state.begin() as conn:
+        conn.execute(md_table.delete().where(md_table.c.session_id == "ses_main"))
 
     # Prove remote partner PUT runs config-backed authority resolution AND authorize_session
     # OUTSIDE SQLite's BEGIN IMMEDIATE writer lock (concurrent BEGIN IMMEDIATE succeeds during both!).
-    service, now, sent = service_for(state)
     t0 = now[0]
     iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     owner_key = "remote:user:lockcheck"

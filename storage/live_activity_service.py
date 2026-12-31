@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import logging
 import re
 
 from sqlalchemy import case, func, or_, select, text
+
+logger = logging.getLogger(__name__)
 
 from core.web_push import NATIVE_PUSH_RELAY_ORIGIN
 from storage import message_deliveries, project_access_service, rooms, web_push_service
@@ -25,7 +28,8 @@ from storage.models import (
 PHASE_MAP = {"completed": "done", "failed": "failed", "not_written": "failed", "canceled": "stopped"}
 SCOPES = {"turn", "partner"}
 PARTNER_QUIET_SECONDS = 20
-PARTNER_DELIVERY_SCAN_LIMIT = 50
+PARTNER_DELIVERY_PAGE_SIZE = 50
+PARTNER_DELIVERY_SCAN_LIMIT = 1000
 PARTNER_TURN_PREFIX = "partner:"
 EXPIRY_END_LEAD_SECONDS = 60
 STOP_REASONS = {
@@ -40,7 +44,16 @@ _PARTNER_DELIVERY_SQL = text(
     "FROM message_deliveries "
     f"WHERE session_id = :session_id AND ({DELIVERY_SESSION_ORDER_PREDICATE}) "
     "ORDER BY submitted_at, id "
-    "LIMIT :scan_limit"
+    "LIMIT :page_size"
+)
+
+_PARTNER_DELIVERY_PAGE_SQL = text(
+    "SELECT id, session_id, state, turn_id, submitted_at, delivery_history_json "
+    "FROM message_deliveries "
+    f"WHERE session_id = :session_id AND ({DELIVERY_SESSION_ORDER_PREDICATE}) "
+    "AND (submitted_at, id) > (:after_at, :after_id) "
+    "ORDER BY submitted_at, id "
+    "LIMIT :page_size"
 )
 
 _PARTNER_ACTIVE_TURN_COLUMNS = (
@@ -202,18 +215,37 @@ def _partner_active_turn(conn, person: str) -> dict | None:
 
 
 def _next_runnable_delivery(conn, person: str) -> dict | None:
-    """First live or runnable queued delivery owned by ``person``, bounded to ``PARTNER_DELIVERY_SCAN_LIMIT`` rows.
+    """First live or runnable queued delivery owned by ``person``, paged on ``ix_message_deliveries_session_order``.
 
-    Reads at most ``PARTNER_DELIVERY_SCAN_LIMIT`` (50) rows on ``ix_message_deliveries_session_order``.
-    If more than 50 excluded held rows sit ahead of a runnable delivery, this stops at 50 and reports
-    not busy rather than walking unbounded holds.
+    Steps past excluded held rows (explicit-Retry holds and non-outage parked carries) in keyset-paged
+    batches of ``PARTNER_DELIVERY_PAGE_SIZE`` (50) up to ``PARTNER_DELIVERY_SCAN_LIMIT`` (1,000) rows.
+    Beyond 1,000 excluded rows without finding runnable work, logs one warning and returns ``None``
+    (busy unknown = no card).
     """
-    result = conn.execute(
-        _PARTNER_DELIVERY_SQL,
-        {"session_id": person, "scan_limit": PARTNER_DELIVERY_SCAN_LIMIT},
-    )
-    try:
-        for mapping in result.mappings():
+    scanned = 0
+    after_at: str | None = None
+    after_id: str | None = None
+    while scanned < PARTNER_DELIVERY_SCAN_LIMIT:
+        batch_size = min(PARTNER_DELIVERY_PAGE_SIZE, PARTNER_DELIVERY_SCAN_LIMIT - scanned)
+        if after_at is None:
+            rows = conn.execute(
+                _PARTNER_DELIVERY_SQL,
+                {"session_id": person, "page_size": batch_size},
+            ).mappings().all()
+        else:
+            rows = conn.execute(
+                _PARTNER_DELIVERY_PAGE_SQL,
+                {
+                    "session_id": person,
+                    "after_at": after_at,
+                    "after_id": after_id,
+                    "page_size": batch_size,
+                },
+            ).mappings().all()
+        if not rows:
+            return None
+        for mapping in rows:
+            scanned += 1
             state = mapping["state"]
             if state == "claimed":
                 if mapping["turn_id"] is None:
@@ -229,9 +261,17 @@ def _next_runnable_delivery(conn, person: str) -> dict | None:
                     if message_deliveries.outage_route(conn, row) is None:
                         continue
                 return row
-        return None
-    finally:
-        result.close()
+        if len(rows) < batch_size:
+            return None
+        last = rows[-1]
+        after_at = last["submitted_at"]
+        after_id = last["id"]
+    logger.warning(
+        "Partner %s live-activity delivery scan reached %d excluded rows without runnable work; treating busy as unknown",
+        person,
+        scanned,
+    )
+    return None
 
 
 def _latest_partner_turn_stmt(person: str):
