@@ -844,7 +844,7 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
 #: (a line that ends in a comma or a sign goes on below).
 _SAYS = re.compile(r"""vibe\ send\ (?P<to>[^\n|;&<>]*?)(?:<<'(?P<end>\w+)'[ \t]*\r?\n(?P<words>.*?)\n(?P=end)(?=\s|$) | @'[ \t]*\r?\n(?P<behind>.*?)\r?\n'@)
     | (?:@'[ \t]*\r?\n(?P<piped>.*?)\r?\n'@
-        | (?:^|[;&]|(?<![\s,+|(=&`-])[ \t]*\r?\n)\s*(?:(?:echo|Write-Output)[ \t]+)?(?:'(?P<single>(?:[^']|'')*)'|"(?P<double>[^"$`\\]*)"))
+        | (?:^|;|&&|(?<![\s,+|(=&`-])[ \t]*\r?\n)\s*(?:(?:echo|Write-Output)[ \t]+)?(?:'(?P<single>(?:[^']|'')*)'|"(?P<double>[^"$`\\]*)"))
       [ \t]*\|[ \t]*vibe\ send\ (?P<heard>[^\n|;&<>]*)""", re.DOTALL | re.VERBOSE)
 
 

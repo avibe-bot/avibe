@@ -140,6 +140,7 @@ UNIX = "vibe send --todo 'pick one' main/{n} <<'MSG_END'\nIt is $42.\nMSG_END"
     ("'One.',\n'Two.' | vibe send main/1", None), ("'One.', \r\n'Two.' | vibe send main/1", None), ("$x +\n\n'b' | vibe send main/1", None), ("Out-File `\n'b' | vibe send main/1", None),
     ("('a' + 'b') | vibe send main/1", None), ("'a'.ToUpper() | vibe send main/1", None), ("'a' | Out-String | vibe send main/1", None), ("vibe send main/1 'Six.'", None),
     ("vibe send main/1 --todo 'a or b'", None),
+    ("& 'C:/shop/report.exe' | vibe send main/1", None), ("cd C:/shop; & 'C:/x y/report.exe' | vibe send main/1", None),
 ])
 def test_only_words_that_no_shell_changes_are_read_out_of_a_command(command, words):
     assert closing_slip._says(command) == ([(command.rpartition('vibe send ')[2], words)] if words else [])
