@@ -168,7 +168,7 @@ class PeerMailStore:
             # Ordinary mail has neither of the two, and its pairing beside it.
             from core.mail_sending import of_another
 
-            mail.outbox_end(conn, (c.state == "waiting") & c.row_id.in_(of_another(self.binding)), "pairing_reset")
+            mail.outbox_end(conn, c.state.in_(("waiting", "files")) & c.row_id.in_(of_another(self.binding)), "pairing_reset")
             legacy = (c.receipt.is_(None) | c.request.is_(None)) & c.row_id.not_in(select(sending.c.row_id))
             mail.outbox_end(conn, c.state.in_(mail.NOT_GONE) & legacy, "failed")
             mail_asks.orphans(conn, asdict(self.binding), epoch)

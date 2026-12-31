@@ -379,7 +379,7 @@ def seal_letter(
 
 
 def seal_piece(
-    expected: MailKeySnapshot, *, recipient: custody.MailRecipient, piece, data: bytes, config: V2Config | None = None,
+    expected: MailKeySnapshot, *, recipient: custody.MailRecipient | None, piece, data: bytes, config: V2Config | None = None,
 ) -> bytes:
     """One piece of a file (``vibe.mail_pieces``), by the same rule as a letter: the active key, before and after."""
     from vibe import mail_pieces

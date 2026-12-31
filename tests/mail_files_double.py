@@ -5,9 +5,10 @@ from datetime import timedelta
 from hashlib import sha256
 from uuid import uuid4
 
-from core import mail_goes_up, mail_store
+from core import mail_enclosed, mail_goes_up, mail_store
 from core.mail_store import Answer, Said
 from vibe import mail_custody as custody, mail_identity as identity
+from vibe import mail_pieces
 from vibe.mail_pieces import PIECE
 
 FULL = 16_842_800
@@ -44,9 +45,10 @@ class Files:
     # avault
 
     def _seal(self, snapshot, *, recipient, piece, data, config):
-        assert snapshot.current and len(data) == piece.length and recipient.instance_id != snapshot.current.instance_id
-        self.sealed.append((piece.letter_id, piece.sha256, piece.place, recipient.key_id))
-        head = f"{recipient.key_id} {piece.sha256} {piece.place} {sha256(data).hexdigest()} ".encode()
+        assert snapshot.current and len(data) == piece.length and (recipient is None or recipient.instance_id != snapshot.current.instance_id)
+        key_id = recipient.key_id if recipient else mail_pieces.GATEWAY[1]
+        self.sealed.append((piece.letter_id, piece.sha256, piece.place, key_id))
+        head = f"{key_id} {piece.sha256} {piece.place} {sha256(data).hexdigest()} ".encode()
         self.held[sha256(data).hexdigest().encode()] = data
         return head + b"\0" * (piece.sealed - len(head))
 
@@ -101,13 +103,17 @@ class Files:
         return name in self.can
 
     def begin(self, name, to, letter_id, files):
-        assert to.keys() == {"instance_id", "key_id"} and 0 < len(files) <= 100 and all(pieces(each) for each in files)
-        peer = to["instance_id"]
-        if not self.relay.live(peer):
+        assert to.keys() in ({"instance_id", "key_id"}, {"gateway"}) and 0 < len(files) <= 100 and all(pieces(each) for each in files)
+        peer = to.get("instance_id")
+        if not peer:  # An ordinary mail. Only its sender is ours.
+            if not self.relay.lays or to["gateway"] != mail_pieces.GATEWAY[1]:
+                return 409, {"error": "takes_no_files"}
+            to = dict(key_id=to["gateway"])
+        elif not self.relay.live(peer):
             return 404, {"error": "no_mailbox"}
-        if not self.takes(peer):
+        if peer and not self.takes(peer):
             return 409, {"error": "takes_no_files"}
-        if self.relay.keys[peer].key_id != to["key_id"]:
+        if peer and self.relay.keys[peer].key_id != to["key_id"]:
             return 409, {"error": "key_changed"}
         row = self.rows.get((name, letter_id))
         if row and row["sent"]:
@@ -152,6 +158,21 @@ class Files:
                 for key in [key for key in self.lies if key.startswith(place)]:
                     del self.lies[key]
         return 200, {"dropped": True}
+
+    def opened(self, name, letter_id, files):
+        """What our mail server finds for a mail whose files it is told by their sums: each whole, from the pair that sends. None: not all of it lies there."""
+        row = self.rows.get((name, letter_id))
+        if not row or not row["whole"] or row["to"] or len(files) != len(row["files"]):
+            return None
+        found = []
+        for file, (place, length) in zip(files, row["files"]):
+            heads = [self.lies[f"{place}/{n}"].split(b" ", 4) for n in range(len(pieces(length)))]
+            assert [head[:3] for head in heads] == [[mail_pieces.GATEWAY[1].encode(), file["sha256"].encode(), str(n).encode()] for n in range(len(heads))]
+            data = b"".join(self.held[bytes(head[3])] for head in heads)
+            assert len(data) == file["size"] and mail_enclosed.sum43(sha256(data).digest()) == file["sha256"]
+            found.append(data)
+        self.drop(name, letter_id)
+        return found
 
     def _got(self, name, sender, letter_id, file):
         row = self.rows.get((sender, letter_id))

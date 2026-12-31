@@ -181,6 +181,7 @@ class RelayDouble:
         self.receipts = {}
         self.strangers = {}
         self.reports = {}  # What somebody showed to avibe.bot, by its place. None: nothing can be reported.
+        self.lays = False  # Whether the files of an ordinary mail may go up to the store first.
         self.files = self.word = None  # `tests/mail_files_double.py`, and what the caller says that it can do.
         self.pieces = {}  # Of large files, by their place: (whose, place, letter_id).
         self.taking = set()
@@ -189,6 +190,7 @@ class RelayDouble:
         self.outside = None  # Or what it says of ordinary mail: open, closed, taken.
         self.outgoing = None  # Ordinary mail that went out: {letter_id: [whose, call, state, reason, number, change]}. None: not for them.
         self.amazon = []  # What was handed over. Each once.
+        self.unsealed, self.scale = {}, 1  # The files of a mail that went up first: {letter_id: [bytes]}. Scale: for a test with small pieces.
         self.said = []  # Its next answers instead of taking it: (status, body), or a state.
         self.early = []  # Its next answers before it looks whether it knows the mail.
         self.changes = 0
@@ -320,12 +322,20 @@ class RelayDouble:
             assert body.keys() == {"after"}
             rows = sorted((row for row in self.outgoing.values() if row[0] == name and row[5] > body["after"]), key=lambda row: row[5])[:100]
             return 200, dict(outcomes=[dict(letter_id=row[1]["letter_id"], state=row[2], reason=row[3], message_id=row[4], change=row[5]) for row in rows],
-                             last=self.changes, more=len(rows) == 100, stopped=None, ask_until=self.ask_until)
+                             last=self.changes, more=len(rows) == 100, stopped=None, ask_until=self.ask_until, **(dict(lays=True) if self.lays and self.word == "files" else {}))
         assert body.keys() - {"html"} == {"letter_id", "key_id", "name", "label", "display", "to", "subject", "text", "files", "in_reply_to", "references"}
-        if "html" in body and (not self.takes_html or not mail_html.check(body["html"], [mail_html.Shown(file["name"], mail_html.picture(base64.b64decode(file["data"])[:12]) is not None) for file in body["files"]])):
-            return 400, {"error": "invalid_request"}  # The whole call, before a row is written. An avibe.bot from before 12-30 takes none.
         if self.early:
             return self.early.pop(0)
+        laid = bool(body["files"]) and "sha256" in body["files"][0]
+        assert all(file.keys() == ({"name", "type", "size", "sha256"} if laid else {"name", "type", "data"}) for file in body["files"])
+        assert not laid or self.lays and 3_000_000 < sum(file["size"] for file in body["files"]) * self.scale <= 25_000_000
+        if laid and body["letter_id"] not in self.outgoing:
+            if (found := self.files.opened(name, body["letter_id"], body["files"])) is None:
+                return 409, {"error": "files_missing"}
+            self.unsealed[body["letter_id"]] = found
+        shown = self.unsealed.get(body["letter_id"]) if laid else [base64.b64decode(file["data"]) for file in body["files"]]
+        if "html" in body and (not self.takes_html or not mail_html.check(body["html"], [mail_html.Shown(file["name"], mail_html.picture(data[:12]) is not None) for file, data in zip(body["files"], shown)])):
+            return 400, {"error": "invalid_request"}  # The whole call, before a row is written. An avibe.bot from before 12-30 takes none.
         if body["key_id"] != self.keys[name].key_id or not self.live(name):
             return 409, {"error": "state_changed"}
         if row := self.outgoing.get(body["letter_id"]):

@@ -552,9 +552,11 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         for n, uid, body, enclosed in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
             if body := mail_enclosed.beginning(body, enclosed):
                 shown[n]["text"] = next((line.strip()[:80] for line in body.splitlines() if line.strip()), "")
+            if not incoming:
+                shown[n].update(mail_comes_down.way(conn, uid))
             if enclosed and not incoming:  # How far its files are and what they wait for, or which of them nobody fetched.
                 facts = json.loads(enclosed)
-                shown[n].update(mail_comes_down.way(conn, uid), **(dict(unfetched=[facts["files"][at]["name"] for at in facts["unfetched"]]) if "unfetched" in facts else {}))
+                shown[n].update(**(dict(unfetched=[facts["files"][at]["name"] for at in facts["unfetched"]]) if "unfetched" in facts else {}))
     return _ordered(result)
 
 

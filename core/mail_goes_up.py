@@ -21,7 +21,7 @@ from core.mail import MailError
 from core.mail_sources import Source
 from core.private_fs import ensure_private_directory
 from core.ulid import ulid
-from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox as outbox, state_meta
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox as outbox, mail_sending as sending, state_meta
 
 KIND, STATE = "goes_up", "files"
 OPEN = True  # `letters.files` = false in the settings stops it on one computer.
@@ -48,6 +48,7 @@ class Row:
     letter_id: str | None
     target_id: str | None
     stranger: bool
+    ordinary: bool = False  # A mail: its files are for our mail server, which puts them into it.
 
     @property
     def left(self) -> int:
@@ -214,28 +215,40 @@ def next_state(conn, scope: dict, uid: str, now: datetime) -> str:
     return STATE
 
 
+def _of(scope: dict, uid):
+    """The receipt of a letter. That of an ordinary mail names no pairing, but the mail itself does."""
+    c, theirs = outbox.c, select(sending.c.row_id).where(sending.c.row_id == uid, *(sending.c[key] == value for key, value in scope.items()))
+    return (c.row_id == uid) & (and_(*(c[key] == value for key, value in scope.items())) | c.backend_origin.is_(None) & theirs.exists())
+
+
 def all_there(conn, scope: dict, uid: str, now: datetime) -> bool:
     """avibe.bot has said that all of it lies there. From here on it is a letter like every other, and its day begins."""
     said, stamp = payload(conn, scope, uid), now.isoformat()
-    if said is None or conn.execute(outbox.update().filter_by(**scope, row_id=uid, state=STATE).values(state="waiting", queued_at=stamp, waiting_since=stamp)).rowcount != 1:
+    if said is None or conn.execute(outbox.update().where(_of(scope, uid), outbox.c.state == STATE).values(state="waiting", queued_at=stamp, waiting_since=stamp)).rowcount != 1:
         return False
+    from core.mail_sending import TRIED_FOR as a_day
+
+    conn.execute(sending.update().filter_by(**scope, row_id=uid).values(due_at=stamp, tries=0, until=(now + a_day).isoformat()))
     save(conn, scope, uid, dict(said, gone=sum(each["size"] for each in said["files"]), tries=0, why=None), now)
     return True
 
 
 def rows(conn, scope: dict) -> list[Row]:
     o, w = outbox.c, work.c
-    found = conn.execute(select(w.slot, w.created_at, w.due_at, w.payload_json, o.state, o.letter_id, o.target_id, o.stranger).select_from(
+    mails = select(sending.c.row_id).where(sending.c.row_id == w.slot).exists()
+    found = conn.execute(select(w.slot, w.created_at, w.due_at, w.payload_json, o.state, o.letter_id, o.target_id, o.stranger, mails.label("ordinary")).select_from(
         work.outerjoin(outbox, o.row_id == w.slot)).where(
         w.kind == KIND, w.due_at.is_not(None), *(w[key] == value for key, value in scope.items()))).all()
-    return [Row(row.slot, row.created_at, row.due_at, json.loads(row.payload_json), row.state, row.letter_id, row.target_id, bool(row.stranger)) for row in found]
+    return [Row(row.slot, row.created_at, row.due_at, json.loads(row.payload_json), row.state, row.letter_id, row.target_id, bool(row.stranger), row.ordinary) for row in found]
 
 
 def orphans(scope: dict):
     """Its files are not known here any more: an older version has cleared them away. Or it was unpaired under one that does not know this state, and left it
     standing without a pairing."""
     known = select(work.c.id).where(work.c.kind == KIND, work.c.slot == outbox.c.row_id, work.c.due_at.is_not(None), *(work.c[key] == value for key, value in scope.items()))
-    return select(outbox.c.row_id).where(outbox.c.state == STATE, outbox.c.backend_origin.is_(None) | and_(*(outbox.c[key] == value for key, value in scope.items()), ~known.exists()))
+    mails = select(sending.c.row_id).where(sending.c.row_id == outbox.c.row_id)
+    here = and_(*(outbox.c[key] == value for key, value in scope.items())) | mails.where(*(sending.c[key] == value for key, value in scope.items())).exists()
+    return select(outbox.c.row_id).where(outbox.c.state == STATE, outbox.c.backend_origin.is_(None) & ~mails.exists() | here & ~known.exists())
 
 
 #: Why a letter with files did not go, where it was for the files.

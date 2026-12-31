@@ -60,7 +60,7 @@ _HELP_ORDINARY = _HELP_MAILBOX.replace(
     "  --file PATH       a file for another Avibe, up to 100 and 2 GB together; give it once for each. The letter goes only when all of them are at avibe.bot\n",
     "  --subject TEXT    what an ordinary mail is about; an answer has one already\n"
     "  --file PATH       a file that goes along; give it once for each: to another Avibe up to 100 and 2 GB\n"
-    "                    together, and the letter goes only when all of them are at avibe.bot; by ordinary mail\n                    up to 10 and 3 MB.\n"
+    "                    together, and the letter goes only when all of them are at avibe.bot; by ordinary mail\n                    up to 25 MB together.\n"
     "                    ![words](PATH) in the text of a mail shows that picture there\n",
 )
 
@@ -655,7 +655,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "too_many_waiting": f"{payload.get('limit')} letters and mails of yours already wait for your user to press Send. Let them look at those first.",
         "unproven_answer": f"nothing proves that {shown} wrote that mail, so it cannot be answered. To write to them anew: `vibe send {shown} --subject 'What it is about'`.",
         "too_many_files": f"at most {payload.get('limit')} files go with one mail.",
-        "files_too_large": "the files are larger than 3 MB together.",
+        "files_too_large": f"the files are larger than {(payload.get('limit') or 0) // 1_000_000} MB together.",
         "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",
         "file_is_ours": f"{_quote_subject(str(payload.get('name')))} is among Avibe's own data, which goes to nobody.",
         "no_room_here": "there is no room on this computer to keep the files beside the letter. Once there is, send it again.",
