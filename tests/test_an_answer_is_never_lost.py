@@ -136,21 +136,26 @@ UNIX = "vibe send main/{n} --todo 'pick one' <<'MSG_END'\nIt is $42.\nMSG_END"
     # One ran and was refused: Avibe has said why, and the end is what it chose. Whether one that nobody can read did so, neither.
     ([HELLO, None, AGAIN], [2], []), ([HELLO, None, QUOTED], [2], []), ([HELLO, None, LOOKS], [2], ['你好！我是 Vibey。']),
     ([LOOKS, None], [], []),
+    # One of them did tell him: ``True`` is a word that got there.
+    ([HELLO, True], [], []), ([HELLO, None, True], [], []), ([True, HELLO], [], []),
 ])
 async def test_where_no_command_starts_he_is_shown_what_the_last_one_was_to_say(engine, slip, tmp_path, commands, ran, seen):  # noqa: F811
     """``None``: it ends on its slip, and the line comes. Behind that it ends so again."""
-    from core.agent_core.tools.args import error_result
+    from core.agent_core.tools.args import error_result, text_result
     from core.agent_core.tools.bash import NEVER_RAN
 
     async def shell(arguments, _ctx):
         at = int(arguments['description'])
+        if commands[at] is True:
+            _sent(engine, _turn(request.context), room=True)
+            return text_result('Sent as main/2.')
         return error_result('Not sent: there is no such address.' if at in ran else 'The command did not start.', details=None if at in ran else NEVER_RAN)
 
     harness = _Harness(engine, tmp_path, 'avibe', [], tools=[FakeTool('powershell', execute=shell)], session_id=SID)
-    number = 1
+    request = harness.request('你好', **ASKED)
     harness.provider.scripts.extend([Done(assistant('{"doing": {"你好": "还没发出去"}}'))] if command is None else [Done(assistant('', calls=(
-        ToolCallBlock(f'c{at}', 'powershell', {'command': command.format(n=number), 'description': str(at)}),)))] for at, command in enumerate([*commands, None]))
-    await asyncio.wait_for(harness.agent.handle_message(harness.request('你好', **ASKED)), 20)
+        ToolCallBlock(f'c{at}', 'powershell', {'command': (HELLO if command is True else command).format(n=1), 'description': str(at)}),)))] for at, command in enumerate([*commands, None]))
+    await asyncio.wait_for(harness.agent.handle_message(request), 20)
     assert _shown(harness) == seen and len(harness.provider.requests) == len(commands) + 1
     assert not harness.controller.terminals[-1]['is_error'] and not harness.rows('notify')
 
