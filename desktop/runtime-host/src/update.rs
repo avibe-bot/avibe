@@ -256,6 +256,13 @@ impl Manifest {
         verify_signature(bytes, signature, public_key)?;
         serde_json::from_slice(bytes).map_err(|_| "invalid update manifest".into())
     }
+    /// Whether this release supersedes `other`. One whose tag cannot be read supersedes nothing.
+    pub fn is_newer_than(&self, other: &Self) -> bool {
+        match (self.channel.version(&self.tag), other.channel.version(&other.tag)) {
+            (Ok(version), Ok(offered)) => version > offered,
+            _ => false,
+        }
+    }
     pub fn validate(&self, channel: Channel, tag: &str, source: &str, target: &str) -> Result<&Artifact, String> {
         let version = channel.version(tag)?;
         let (key, _) = target_spec(target)?;
