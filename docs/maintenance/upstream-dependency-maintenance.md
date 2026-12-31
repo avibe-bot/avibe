@@ -324,6 +324,40 @@ and runtime-consumer tests, and perform one relevant local Incus check. If an
 upstream asset changes format, platform coverage, signing, or binary path,
 report that contract exception instead of silently broadening the installer.
 
+### Avibe connector
+
+Avibe builds a smaller connector of our own, built from the same
+`cloudflare/cloudflared` source, independently of the stock
+`vibe/cloudflared_runtime_manifest.json` pin; see
+`docs/plans/connector-build.md` for the pinned commit, tree, patch blob IDs,
+and release contract.
+
+- source pins and patch set: `packaging/connector/source.json`,
+  `packaging/connector/web.patch`, and `packaging/connector/build.py`;
+- build and native qualification: `.github/workflows/connector-build.yml`;
+- release preparation, isolated signing, and publication:
+  `.github/workflows/connector-release.yml` and `scripts/connector_release.py`
+  (emits `connector_runtime_manifest.proposal.json`, never edits
+  `vibe/cloudflared_runtime_manifest.json`).
+
+On the weekly cadence and on-demand for upstream `cloudflare/cloudflared`
+releases or security advisories:
+
+1. resolve the new upstream release tag to its exact immutable commit
+   (`upstream_ref`) and Git tree (`upstream_tree`), and verify whether the
+   pinned Go version requires an update;
+2. rebase `packaging/connector/web.patch`, update every pre-image and
+   post-image blob ID so `git apply --index --whitespace=error` passes cleanly,
+   and update `packaging/connector/source.json` (`version`
+   `<upstream_version>-avibe.<N>`);
+3. refresh native positive-control, dependency-allowlist, unit, and
+   five-target build evidence through `.github/workflows/connector-build.yml`
+   and focused `tests/test_connector_release.py` checks;
+4. keep `vibe/cloudflared_runtime_manifest.json` independent of the connector
+   proposal, and leave signing, immutable tag publication
+   (`connector-runtime-v<upstream_version>-<N>`), mirroring, and consumer pin
+   adoption owner-held.
+
 ### Desktop toolchains
 
 The active desktop inputs are explicit source manifests:

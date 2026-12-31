@@ -46,6 +46,8 @@ jobs:
     outputs:
       version: ${{ steps.prepare.outputs.version }}
       upstream_version: ${{ steps.prepare.outputs.upstream_version }}
+      upstream_ref: ${{ steps.prepare.outputs.upstream_ref }}
+      upstream_tree: ${{ steps.prepare.outputs.upstream_tree }}
       darwin_arm64_artifact_id: ${{ steps.prepare.outputs.darwin_arm64_artifact_id }}
       darwin_arm64_sha256: ${{ steps.prepare.outputs.darwin_arm64_sha256 }}
       darwin_x64_artifact_id: ${{ steps.prepare.outputs.darwin_x64_artifact_id }}
@@ -126,6 +128,8 @@ jobs:
           SOURCE: ${{ inputs.source_sha }}
           RUN_ID: ${{ inputs.build_run_id }}
           ATTEMPT: ${{ inputs.build_attempt }}
+          UPSTREAM_REF: ${{ needs.prepare.outputs.upstream_ref }}
+          UPSTREAM_TREE: ${{ needs.prepare.outputs.upstream_tree }}
           ARM64_ARTIFACT_ID: ${{ needs.prepare.outputs.darwin_arm64_artifact_id }}
           ARM64_SHA256: ${{ needs.prepare.outputs.darwin_arm64_sha256 }}
           X64_ARTIFACT_ID: ${{ needs.prepare.outputs.darwin_x64_artifact_id }}
@@ -135,10 +139,12 @@ jobs:
           python -I scripts/connector_release.py fetch-unsigned \
             --source "$SOURCE" --run-id "$RUN_ID" --attempt "$ATTEMPT" --artifact-id "$ARM64_ARTIFACT_ID" \
             --target darwin-arm64 --expected-sha256 "$ARM64_SHA256" \
+            --expected-upstream-ref "$UPSTREAM_REF" --expected-upstream-tree "$UPSTREAM_TREE" \
             --output "$RUNNER_TEMP/unsigned-macos/cloudflared-darwin-arm64"
           python -I scripts/connector_release.py fetch-unsigned \
             --source "$SOURCE" --run-id "$RUN_ID" --attempt "$ATTEMPT" --artifact-id "$X64_ARTIFACT_ID" \
             --target darwin-x64 --expected-sha256 "$X64_SHA256" \
+            --expected-upstream-ref "$UPSTREAM_REF" --expected-upstream-tree "$UPSTREAM_TREE" \
             --output "$RUNNER_TEMP/unsigned-macos/cloudflared-darwin-x64"
 
       - name: Import Developer ID signing and notarization credentials
@@ -223,6 +229,8 @@ jobs:
           SOURCE: ${{ inputs.source_sha }}
           RUN_ID: ${{ inputs.build_run_id }}
           ATTEMPT: ${{ inputs.build_attempt }}
+          UPSTREAM_REF: ${{ needs.prepare.outputs.upstream_ref }}
+          UPSTREAM_TREE: ${{ needs.prepare.outputs.upstream_tree }}
           ARTIFACT_ID: ${{ needs.prepare.outputs.win32_x64_artifact_id }}
           EXPECTED_SHA256: ${{ needs.prepare.outputs.win32_x64_sha256 }}
         run: |
@@ -234,6 +242,8 @@ jobs:
             --artifact-id "$env:ARTIFACT_ID" `
             --target win32-x64 `
             --expected-sha256 "$env:EXPECTED_SHA256" `
+            --expected-upstream-ref "$env:UPSTREAM_REF" `
+            --expected-upstream-tree "$env:UPSTREAM_TREE" `
             --output "$env:RUNNER_TEMP/unsigned-windows/cloudflared-win32-x64.exe"
           if ($LASTEXITCODE -ne 0) { throw 'Unsigned Windows binary fetch or verification failed' }
 
@@ -477,6 +487,6 @@ jobs:
           name: connector-public-readback-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/published/public-readback.json
-            ${{ runner.temp }}/published/cloudflared_runtime_manifest.proposal.json
+            ${{ runner.temp }}/published/connector_runtime_manifest.proposal.json
           if-no-files-found: error
           retention-days: 90

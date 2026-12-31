@@ -94,6 +94,7 @@ def write_artifact_dir(
     notices: bytes | None = None,
     binary_bytes: bytes | None = None,
     metadata_overrides: dict | None = None,
+    omit_keys: tuple[str, ...] = (),
 ) -> dict:
     directory.mkdir(parents=True, exist_ok=True)
     name = release.BINARY_NAMES[target]
@@ -107,6 +108,8 @@ def write_artifact_dir(
         "schema_version": 1,
         "version": VERSION,
         "upstream_version": UPSTREAM_VERSION,
+        "upstream_ref": SOURCE_CFG["upstream_ref"],
+        "upstream_tree": SOURCE_CFG["upstream_tree"],
         "target": target,
         "binary": name,
         "binary_sha256": sha,
@@ -121,6 +124,8 @@ def write_artifact_dir(
     }
     if metadata_overrides:
         meta.update(metadata_overrides)
+    for key in omit_keys:
+        meta.pop(key, None)
     (directory / "metadata.json").write_text(json.dumps(meta, sort_keys=True) + "\n", encoding="utf-8")
     return meta
 
@@ -160,6 +165,8 @@ def test_verify_artifact_dir_accepts_valid_and_rejects_mismatched_arch(tmp_path,
     ("field", "value"),
     [
         ("source_sha", "c" * 40),
+        ("upstream_ref", "c" * 40),
+        ("upstream_tree", "d" * 40),
         ("workflow_run_id", "12345"),
         ("workflow_run_attempt", 2),
         ("tests_passed", False),
@@ -172,6 +179,14 @@ def test_verify_artifact_dir_rejects_tampered_metadata(tmp_path, field, value):
     directory = tmp_path / "artifact"
     write_artifact_dir(directory, "linux-x64", metadata_overrides={field: value})
     with pytest.raises(ValueError):
+        release.verify_artifact_dir(directory, "linux-x64", SOURCE_CFG, SOURCE, RUN, 1)
+
+
+@pytest.mark.parametrize("missing_key", ["upstream_ref", "upstream_tree"])
+def test_verify_artifact_dir_requires_upstream_ref_and_tree(tmp_path, missing_key):
+    directory = tmp_path / f"missing-{missing_key}"
+    write_artifact_dir(directory, "linux-x64", omit_keys=(missing_key,))
+    with pytest.raises(ValueError, match="metadata.json keys mismatch"):
         release.verify_artifact_dir(directory, "linux-x64", SOURCE_CFG, SOURCE, RUN, 1)
 
 
@@ -286,6 +301,9 @@ def test_prepare_emits_pinned_outputs_and_enforces_tag_and_confirmation_guards(m
     assert (out / release.NOTICES_NAME).read_bytes() == fake_notices()
     lines = dict(line.split("=", 1) for line in gh_out.read_text().splitlines())
     assert lines["version"] == VERSION
+    assert lines["upstream_version"] == UPSTREAM_VERSION
+    assert lines["upstream_ref"] == SOURCE_CFG["upstream_ref"]
+    assert lines["upstream_tree"] == SOURCE_CFG["upstream_tree"]
     assert lines["darwin_arm64_artifact_id"] == str(100 + release.TARGETS.index("darwin-arm64"))
     assert lines["win32_x64_sha256"] == hashlib.sha256(fake_binary_bytes("win32-x64")).hexdigest()
 
@@ -321,6 +339,8 @@ def test_fetch_unsigned_verifies_attempt_job_window_artifact_identity_and_digest
         artifact_id=win_id,
         target="win32-x64",
         expected_sha256=expected_sha,
+        expected_upstream_ref=SOURCE_CFG["upstream_ref"],
+        expected_upstream_tree=SOURCE_CFG["upstream_tree"],
         output_path=dest,
     )
     assert dest.read_bytes() == (staged[win_id] / "cloudflared-win32-x64.exe").read_bytes()
@@ -333,6 +353,8 @@ def test_fetch_unsigned_verifies_attempt_job_window_artifact_identity_and_digest
             artifact_id=win_id + 1,
             target="win32-x64",
             expected_sha256=expected_sha,
+            expected_upstream_ref=SOURCE_CFG["upstream_ref"],
+            expected_upstream_tree=SOURCE_CFG["upstream_tree"],
             output_path=tmp_path / "unsigned-id" / "cloudflared-win32-x64.exe",
         )
 
@@ -344,8 +366,70 @@ def test_fetch_unsigned_verifies_attempt_job_window_artifact_identity_and_digest
             artifact_id=win_id,
             target="win32-x64",
             expected_sha256="0" * 64,
+            expected_upstream_ref=SOURCE_CFG["upstream_ref"],
+            expected_upstream_tree=SOURCE_CFG["upstream_tree"],
             output_path=tmp_path / "unsigned2" / "cloudflared-win32-x64.exe",
         )
+
+    # Mismatched prepared upstream_ref / upstream_tree fails closed.
+    for field, bad_ref, bad_tree in (
+        ("upstream_ref", "0" * 40, SOURCE_CFG["upstream_tree"]),
+        ("upstream_tree", SOURCE_CFG["upstream_ref"], "0" * 40),
+    ):
+        with pytest.raises(ValueError, match="metadata mismatch"):
+            release.fetch_unsigned(
+                source=SOURCE,
+                run_id=RUN,
+                attempt=1,
+                artifact_id=win_id,
+                target="win32-x64",
+                expected_sha256=expected_sha,
+                expected_upstream_ref=bad_ref,
+                expected_upstream_tree=bad_tree,
+                output_path=tmp_path / f"unsigned-bad-{field}" / "cloudflared-win32-x64.exe",
+            )
+
+    # Invalid hex format for expected upstream_ref / upstream_tree fails before any network read.
+    with pytest.raises(ValueError, match="invalid expected upstream_ref"):
+        release.fetch_unsigned(
+            source=SOURCE,
+            run_id=RUN,
+            attempt=1,
+            artifact_id=win_id,
+            target="win32-x64",
+            expected_sha256=expected_sha,
+            expected_upstream_ref="not-a-sha",
+            expected_upstream_tree=SOURCE_CFG["upstream_tree"],
+            output_path=tmp_path / "unsigned-fmt-ref" / "cloudflared-win32-x64.exe",
+        )
+    with pytest.raises(ValueError, match="invalid expected upstream_tree"):
+        release.fetch_unsigned(
+            source=SOURCE,
+            run_id=RUN,
+            attempt=1,
+            artifact_id=win_id,
+            target="win32-x64",
+            expected_sha256=expected_sha,
+            expected_upstream_ref=SOURCE_CFG["upstream_ref"],
+            expected_upstream_tree="not-a-sha",
+            output_path=tmp_path / "unsigned-fmt-tree" / "cloudflared-win32-x64.exe",
+        )
+
+    # Missing upstream_ref or upstream_tree inside the artifact metadata fails closed.
+    for missing in ("upstream_ref", "upstream_tree"):
+        write_artifact_dir(staged[win_id], "win32-x64", attempt=1, omit_keys=(missing,))
+        with pytest.raises(ValueError, match="metadata mismatch"):
+            release.fetch_unsigned(
+                source=SOURCE,
+                run_id=RUN,
+                attempt=1,
+                artifact_id=win_id,
+                target="win32-x64",
+                expected_sha256=expected_sha,
+                expected_upstream_ref=SOURCE_CFG["upstream_ref"],
+                expected_upstream_tree=SOURCE_CFG["upstream_tree"],
+                output_path=tmp_path / f"unsigned-omit-{missing}" / "cloudflared-win32-x64.exe",
+            )
 
     # Stale/wrong attempt metadata inside the artifact fails closed even if outer API mocks pass.
     write_artifact_dir(staged[win_id], "win32-x64", attempt=2)
@@ -357,6 +441,8 @@ def test_fetch_unsigned_verifies_attempt_job_window_artifact_identity_and_digest
             artifact_id=win_id,
             target="win32-x64",
             expected_sha256=expected_sha,
+            expected_upstream_ref=SOURCE_CFG["upstream_ref"],
+            expected_upstream_tree=SOURCE_CFG["upstream_tree"],
             output_path=tmp_path / "unsigned3" / "cloudflared-win32-x64.exe",
         )
 
@@ -498,6 +584,8 @@ def test_producer_provenance_handles_two_wave_max_parallel_reruns_and_rejects_in
         artifact_id=win_id,
         target="win32-x64",
         expected_sha256=record["artifacts"]["win32-x64"]["metadata"]["binary_sha256"],
+        expected_upstream_ref=SOURCE_CFG["upstream_ref"],
+        expected_upstream_tree=SOURCE_CFG["upstream_tree"],
         output_path=tmp_path / "fetch-a2" / "cloudflared-win32-x64.exe",
     )
 
@@ -513,6 +601,8 @@ def test_producer_provenance_handles_two_wave_max_parallel_reruns_and_rejects_in
             artifact_id=200,
             target="linux-arm64",
             expected_sha256=record["artifacts"]["linux-arm64"]["metadata"]["binary_sha256"],
+            expected_upstream_ref=SOURCE_CFG["upstream_ref"],
+            expected_upstream_tree=SOURCE_CFG["upstream_tree"],
             output_path=tmp_path / "fetch-inherited" / "cloudflared-linux-arm64",
         )
 
@@ -705,6 +795,8 @@ def test_publish_binds_signed_and_smoked_digests_verifies_payload_and_reads_back
     assert receipt["manifest_proposal"]["release_state"] == "published"
     assert receipt["manifest_proposal"]["release_tag"] == TAG
     assert receipt["manifest_proposal"]["cloudflared_version"] == VERSION
+    assert receipt["manifest_proposal"]["provenance"]["upstream_ref"] == SOURCE_CFG["upstream_ref"]
+    assert receipt["manifest_proposal"]["provenance"]["upstream_tree"] == SOURCE_CFG["upstream_tree"]
     assert set(receipt["assets"]) == {
         "cloudflared-linux-arm64",
         "cloudflared-linux-arm64.sha256",
@@ -998,6 +1090,11 @@ def test_connector_release_workflow_enforces_release_security_boundaries():
         assert _secret_refs(jobs[unprivileged]) == set(), unprivileged
         assert jobs[unprivileged]["permissions"] == {"contents": "read", "actions": "read"}, unprivileged
 
+    # Prepare exposes upstream_ref and upstream_tree for downstream signer binding.
+    prep = jobs["prepare"]
+    assert prep["outputs"]["upstream_ref"] == "${{ steps.prepare.outputs.upstream_ref }}"
+    assert prep["outputs"]["upstream_tree"] == "${{ steps.prepare.outputs.upstream_tree }}"
+
     # Mac signer: existing desktop-updater, ONLY the 7 Apple secrets, no Tauri/profile secrets, never executes binary.
     mac = jobs["sign-macos"]
     assert mac["environment"] == "desktop-updater"
@@ -1008,7 +1105,11 @@ def test_connector_release_workflow_enforces_release_security_boundaries():
     assert "verify-smoke" not in json.dumps(mac) and "--version" not in json.dumps(mac)
     mac_fetch = next(s for s in mac["steps"] if "fetch-unsigned" in s.get("run", ""))
     assert mac_fetch["env"]["ATTEMPT"] == "${{ inputs.build_attempt }}"
+    assert mac_fetch["env"]["UPSTREAM_REF"] == "${{ needs.prepare.outputs.upstream_ref }}"
+    assert mac_fetch["env"]["UPSTREAM_TREE"] == "${{ needs.prepare.outputs.upstream_tree }}"
     assert '--attempt "$ATTEMPT"' in mac_fetch["run"]
+    assert '--expected-upstream-ref "$UPSTREAM_REF"' in mac_fetch["run"]
+    assert '--expected-upstream-tree "$UPSTREAM_TREE"' in mac_fetch["run"]
 
     # Windows signer: existing windows-signing, calls shared ./.github/actions/certum-sign, never executes binary.
     win = jobs["sign-windows"]
@@ -1020,7 +1121,11 @@ def test_connector_release_workflow_enforces_release_security_boundaries():
     assert "verify-smoke" not in json.dumps(win) and "--version" not in json.dumps(win)
     win_fetch = next(s for s in win["steps"] if "fetch-unsigned" in s.get("run", ""))
     assert win_fetch["env"]["ATTEMPT"] == "${{ inputs.build_attempt }}"
+    assert win_fetch["env"]["UPSTREAM_REF"] == "${{ needs.prepare.outputs.upstream_ref }}"
+    assert win_fetch["env"]["UPSTREAM_TREE"] == "${{ needs.prepare.outputs.upstream_tree }}"
     assert '--attempt "$env:ATTEMPT"' in win_fetch["run"]
+    assert '--expected-upstream-ref "$env:UPSTREAM_REF"' in win_fetch["run"]
+    assert '--expected-upstream-tree "$env:UPSTREAM_TREE"' in win_fetch["run"]
 
     # publish uses connector-release, needs BOTH signing jobs and EVERY smoke job, and has no always()/cancelled()/failure() bypass.
     pub = jobs["publish"]
@@ -1050,6 +1155,9 @@ def test_connector_release_workflow_enforces_release_security_boundaries():
     assert pub_step["env"]["DARWIN_ARM64_SMOKED_SHA256"] == "${{ needs.smoke-signed-darwin-arm64.outputs.smoked_sha256 }}"
     assert pub_step["env"]["DARWIN_X64_SMOKED_SHA256"] == "${{ needs.smoke-signed-darwin-x64.outputs.smoked_sha256 }}"
     assert pub_step["env"]["WIN32_X64_SMOKED_SHA256"] == "${{ needs.smoke-signed-win32-x64.outputs.smoked_sha256 }}"
+    upload_step = next(s for s in pub["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert "connector_runtime_manifest.proposal.json" in upload_step["with"]["path"]
+    assert "cloudflared_runtime_manifest.proposal.json" not in raw
 
 
 def test_shared_certum_action_has_no_shell_interpolated_inputs_and_is_restricted_to_connector_release():
@@ -1258,3 +1366,78 @@ def test_pr_only_connector_build_workflow_and_source_contract(tmp_path):
         timeout=15,
     )
     assert check_res.returncode == 0, check_res.stderr
+
+
+def test_publish_cli_writes_connector_manifest_proposal_and_keeps_stock_manifest_separate(monkeypatch, tmp_path):
+    """Verify CLI publish writes connector_runtime_manifest.proposal.json (never
+    cloudflared_runtime_manifest.proposal.json) and leaves the packaged stock
+    cloudflared manifest and its upstream mirror pin completely separate."""
+    stock_path = ROOT / "vibe" / "cloudflared_runtime_manifest.json"
+    stock = json.loads(stock_path.read_text(encoding="utf-8"))
+    assert stock["source"] == "cloudflare/cloudflared"
+    assert stock["release_tag"] == stock["cloudflared_version"] == UPSTREAM_VERSION
+    for archive in stock["archives"].values():
+        assert archive["url"].startswith(f"https://github.com/cloudflare/cloudflared/releases/download/{UPSTREAM_VERSION}/")
+    assert mirror.PINNED_BY_MANIFEST["cloudflare/cloudflared"] == stock_path
+
+    script_text = (ROOT / "scripts" / "connector_release.py").read_text(encoding="utf-8")
+    assert "cloudflared_runtime_manifest" not in script_text
+    assert release.MANIFEST_PROPOSAL_NAME == "connector_runtime_manifest.proposal.json"
+
+    fake_receipt = {
+        "release_id": 777,
+        "manifest_proposal": {
+            "schema_version": 1,
+            "cloudflared_version": VERSION,
+            "upstream_version": UPSTREAM_VERSION,
+            "release_state": "published",
+            "source": release.REPO,
+            "release_tag": TAG,
+        },
+    }
+    monkeypatch.setattr(release, "publish", lambda **_kw: fake_receipt)
+    out_dir = tmp_path / "published" / "assets"
+    out_dir.mkdir(parents=True)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "connector_release.py",
+            "publish",
+            "--tag",
+            TAG,
+            "--source",
+            SOURCE,
+            "--run-id",
+            RUN,
+            "--attempt",
+            "1",
+            "--confirmation",
+            f"publish {TAG} {SOURCE} {RUN}/1",
+            "--output",
+            str(out_dir),
+            "--macos-signed-dir",
+            str(tmp_path / "m"),
+            "--windows-signed-dir",
+            str(tmp_path / "w"),
+            "--darwin-arm64-signed-sha256",
+            "1" * 64,
+            "--darwin-x64-signed-sha256",
+            "2" * 64,
+            "--win32-x64-signed-sha256",
+            "3" * 64,
+            "--darwin-arm64-smoked-sha256",
+            "1" * 64,
+            "--darwin-x64-smoked-sha256",
+            "2" * 64,
+            "--win32-x64-smoked-sha256",
+            "3" * 64,
+        ],
+    )
+    assert release.main() == 0
+    assert (out_dir.parent / "public-readback.json").is_file()
+    proposal_path = out_dir.parent / "connector_runtime_manifest.proposal.json"
+    assert proposal_path.is_file()
+    assert json.loads(proposal_path.read_text(encoding="utf-8")) == fake_receipt["manifest_proposal"]
+    assert not (out_dir.parent / "cloudflared_runtime_manifest.proposal.json").exists()
+

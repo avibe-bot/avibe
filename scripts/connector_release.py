@@ -50,6 +50,7 @@ SOURCE_CONFIG_RELPATH = "packaging/connector/source.json"
 NOTICES_NAME = "connector-notices.txt"
 RECORD_NAME = "connector-release.json"
 PREPARE_RECORD_NAME = "connector-prepare.json"
+MANIFEST_PROPOSAL_NAME = "connector_runtime_manifest.proposal.json"
 MACOS_RECEIPT_NAME = "macos-signing-receipt.json"
 MACOS_IDENTIFIER = "bot.avibe.connector"
 
@@ -255,11 +256,13 @@ def verify_artifact_dir(
 
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     require(isinstance(metadata, dict), f"metadata.json must be an object for {target}")
-    require(set(metadata) <= _KNOWN_METADATA_KEYS, f"unexpected metadata.json keys for {target}")
+    require(set(metadata) == _KNOWN_METADATA_KEYS, f"metadata.json keys mismatch for {target}")
     require(
         metadata.get("schema_version") == 1
         and metadata.get("version") == source_cfg["version"]
         and metadata.get("upstream_version") == source_cfg["upstream_version"]
+        and metadata.get("upstream_ref") == source_cfg["upstream_ref"]
+        and metadata.get("upstream_tree") == source_cfg["upstream_tree"]
         and metadata.get("target") == target
         and metadata.get("binary") == binary_name
         and metadata.get("binary_sha256") == actual_sha
@@ -273,9 +276,6 @@ def verify_artifact_dir(
         and metadata.get("tests_passed") is True,
         f"metadata contract mismatch for {target}",
     )
-    for optional_key in ("upstream_ref", "upstream_tree"):
-        if optional_key in metadata:
-            require(metadata[optional_key] == source_cfg[optional_key], f"metadata {optional_key} mismatch for {target}")
     return metadata
 
 
@@ -435,7 +435,12 @@ def prepare(
         "build_attempt": attempt,
         "artifacts": {},
     }
-    outputs: dict[str, str] = {"version": version, "upstream_version": upstream_version}
+    outputs: dict[str, str] = {
+        "version": version,
+        "upstream_version": upstream_version,
+        "upstream_ref": source_cfg["upstream_ref"],
+        "upstream_tree": source_cfg["upstream_tree"],
+    }
     canonical_notices: bytes | None = None
 
     with tempfile.TemporaryDirectory(prefix="connector-qualified-") as temp:
@@ -487,6 +492,8 @@ def fetch_unsigned(
     artifact_id: int,
     target: str,
     expected_sha256: str,
+    expected_upstream_ref: str,
+    expected_upstream_tree: str,
     output_path: Path,
 ) -> None:
     """Download one exact unsigned binary by immutable artifact ID and attempt before signing."""
@@ -497,6 +504,8 @@ def fetch_unsigned(
     require(isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0, "invalid build attempt")
     require(isinstance(artifact_id, int) and not isinstance(artifact_id, bool) and artifact_id > 0, "invalid artifact ID")
     require(bool(_SHA64_RE.fullmatch(expected_sha256)), "invalid expected SHA-256")
+    require(bool(_SHA40_RE.fullmatch(expected_upstream_ref)), "invalid expected upstream_ref")
+    require(bool(_SHA40_RE.fullmatch(expected_upstream_tree)), "invalid expected upstream_tree")
     require(output_path.name == BINARY_NAMES[target], f"output filename must be {BINARY_NAMES[target]}")
     require(not output_path.exists(), "unsigned output destination already exists")
 
@@ -522,9 +531,13 @@ def fetch_unsigned(
         )
         metadata = json.loads((unpacked / "metadata.json").read_text(encoding="utf-8"))
         require(
-            metadata.get("target") == target
+            isinstance(metadata, dict)
+            and set(metadata) == _KNOWN_METADATA_KEYS
+            and metadata.get("target") == target
             and metadata.get("binary") == binary_name
             and metadata.get("binary_sha256") == actual_sha
+            and metadata.get("upstream_ref") == expected_upstream_ref
+            and metadata.get("upstream_tree") == expected_upstream_tree
             and metadata.get("source_sha") == source
             and metadata.get("workflow_run_id") == str(run_id)
             and metadata.get("workflow_run_attempt") == attempt
@@ -731,6 +744,8 @@ def verify_public(
     pin["release_state"] = "published"
     pin["provenance"] = {
         "source_sha": source,
+        "upstream_ref": record["upstream_ref"],
+        "upstream_tree": record["upstream_tree"],
         "build_run_id": record["build_run_id"],
         "build_attempt": record["build_attempt"],
         "release_record_sha256": file_hash(directory / RECORD_NAME),
@@ -950,6 +965,8 @@ def main() -> int:
     fetch.add_argument("--artifact-id", required=True)
     fetch.add_argument("--target", choices=TARGETS, required=True)
     fetch.add_argument("--expected-sha256", required=True)
+    fetch.add_argument("--expected-upstream-ref", required=True)
+    fetch.add_argument("--expected-upstream-tree", required=True)
     fetch.add_argument("--output", type=Path, required=True)
 
     smoke = sub.add_parser("verify-smoke")
@@ -1007,6 +1024,8 @@ def main() -> int:
                 artifact_id=artifact_id,
                 target=args.target,
                 expected_sha256=args.expected_sha256,
+                expected_upstream_ref=args.expected_upstream_ref,
+                expected_upstream_tree=args.expected_upstream_tree,
                 output_path=args.output,
             )
         elif args.command == "verify-smoke":
@@ -1038,7 +1057,7 @@ def main() -> int:
             )
             write_json(args.output.parent / "public-readback.json", receipt)
             write_json(
-                args.output.parent / "cloudflared_runtime_manifest.proposal.json",
+                args.output.parent / MANIFEST_PROPOSAL_NAME,
                 receipt["manifest_proposal"],
             )
     except Exception as exc:
