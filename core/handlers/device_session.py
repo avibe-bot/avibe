@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import threading
 import time
+import unicodedata
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -855,6 +856,18 @@ class DeviceSessions:
         # before taking its snapshot, so a racing commit or wake cannot lose it.
         return conversation.signal.is_set() or self._badge_delay(conversation) <= 0
 
+    @staticmethod
+    def _fits_daytime_notification(part: str) -> bool:
+        if len(part) <= 12:
+            return True
+        # Keep mixed and other scripts in the short tier. Punctuation and spaces
+        # count toward the length without determining the script.
+        return len(part) <= 55 and all(
+            char.isascii() or not char.isalnum()
+            or unicodedata.name(char, "").startswith(("LATIN ", "FULLWIDTH LATIN "))
+            for char in part
+        )
+
     async def idle_status(self, peer, cid, *, allow_offer=True):
         conversation = self._conversation(cid)
         if not conversation.online or (allow_offer and not conversation.idle) or conversation.envelope is not None:
@@ -881,7 +894,8 @@ class DeviceSessions:
         if selected is None:
             return {"count": len(results)}
         rid = str(uuid4())
-        if selected_recent and not selected.over_budget and len(selected.parts) == 1:
+        if (selected_recent and not selected.over_budget and len(selected.parts) == 1
+                and (day is None or self._fits_daytime_notification(selected.parts[0]))):
             envelope = Envelope(rid, selected.request_id, selected.outputs, selected.parts, result=selected,
                                 notify=True, requires_recent=True)
         else:
