@@ -449,10 +449,15 @@ def service_credential_migration_ready() -> bool:
     final runtime claim. Neither the update notification nor a timer is proof.
     A normal start has no outstanding restart to confirm.
     """
-    from vibe.restart_state import RestartState
-
     if not current_process_owns_service_instance() or not service_instance_started(os.getpid()):
         return False
+    return service_restart_confirmed(os.getpid())
+
+
+def service_restart_confirmed(pid: int) -> bool:
+    """Restart verdict for a service generation whose ownership the caller checked."""
+    from vibe.restart_state import RestartState
+
     try:
         with open_snapshot(get_restart_status_path()) as source:
             modified = os.fstat(source.fileno()).st_mtime
@@ -468,7 +473,7 @@ def service_credential_migration_ready() -> bool:
         # A terminal failure from *before* this process was born is not a
         # rollback window on a later ordinary start. Never expire an in-flight
         # job on a clock, or excuse a failure from this boot.
-        started = process_create_time(os.getpid())
+        started = process_create_time(pid)
         return started is not None and modified < started
     return False
 
