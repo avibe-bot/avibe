@@ -82,6 +82,8 @@ class ProgramSwitch:
             if self._forward:
                 from storage import daily_backup
 
+                if not daily_backup.has_room():
+                    return "program refused: the disk is nearly full"
                 if not daily_backup.has_copy_of(date.today()):
                     daily_backup.make_copy()
         except LayerError as exc:
@@ -213,14 +215,15 @@ class ProgramSwitch:
         from config.v2_config import V2Config
         from vibe import remote_access
 
-        config = V2Config.load()
-        cloud = config.remote_access.vibe_cloud
-        address = remote_access._public_health_url(config) if cloud.enabled else None
         deadline = time.monotonic() + _OUTSIDE_LIMIT_SECONDS
         missing = "the program did not say what it can read"
         while True:
             try:
-                missing = self._inside() or (self._outside(remote_access, address) if address else "") or ""
+                missing = self._inside() or ""
+                config = V2Config.load()
+                if not missing and config.remote_access.vibe_cloud.enabled:
+                    address = remote_access._public_health_url(config)
+                    missing = (self._outside(remote_access, address) if address else "there is no public address") or ""
             except Exception as exc:  # noqa: BLE001 - asked again until the time is up
                 missing = type(exc).__name__
             if not missing:

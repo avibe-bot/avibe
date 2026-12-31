@@ -99,6 +99,12 @@ class ProgramLayerService:
         if not self._wanted() or time.monotonic() < self._retry_at:
             return
         try:
+            self.layers.index()
+        except LayerError as exc:
+            # As after a change of keys, until the next index: nothing is offered, and nothing has failed.
+            logger.debug("No program layer is offered: %s", exc)
+            return
+        try:
             if name := self.layers.install_offered():
                 logger.info("Program layer %s is installed and ready", name)
         except (LayerError, DependencyNetworkError, OSError) as exc:
@@ -120,6 +126,7 @@ class ProgramLayerService:
         from storage import daily_backup
 
         if daily_backup.has_copy_of(date.today()):
+            daily_backup.keep_room()
             return
         try:
             daily_backup.make_copy()

@@ -14,9 +14,14 @@ only when it was installed:
 - the root key sealed in the signed app names the keys layers may be signed
   with (`keys.json`), and one of those signed this layer's list of files;
 - every Python file is compared with that list as it is imported;
-- a start of the service, the Web UI or the restart supervisor first compares
-  the whole directory, so a page, a migration or a script that Python does not
-  import is covered too, and a file the list does not name refuses the layer.
+- a start of the service, the Web UI or the restart supervisor, and of any
+  script of the layer, first compares the whole directory, so a page, a
+  migration or a script that Python does not import is covered too, and a file
+  the list does not name refuses the layer.
+
+An interpreter started with `-S` does not load this module. The wrappers of an
+Agent's commands and of a Watch are started so, by the service, from files it
+compared when it started.
 
 Anything unsigned, altered, unreadable or unknown selects the sealed program.
 This module never raises, because an exception here would be printed by every
@@ -322,49 +327,88 @@ def _command():
 _SERVICE = os.path.join("vibe", "service_main.py")
 
 
+def _script_index(command):
+    """Where the script stands that this interpreter was given; 0 for `-c`, `-m`, standard input or none."""
+    index = 1
+    while index < len(command):
+        part = command[index]
+        if not part.startswith("-"):
+            return index
+        if part == "-":
+            return 0
+        if part == "--check-hash-based-pycs":
+            index += 1
+        elif not part.startswith("--"):
+            for place, letter in enumerate(part[1:], 2):
+                if letter in "cm":
+                    return 0
+                if letter in "WX":
+                    index += place == len(part)  # Its value is the next argument.
+                    break
+        index += 1
+    return 0
+
+
+def _same(left, right):
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
 def _script(command, home):
     """The script this interpreter was given, when it belongs to one of the programs: `(program, index)`.
 
     The service is started as `python <program>/vibe/service_main.py`, by a
     process of that program. Its imports must be that program's too, whatever
     the pointer says by now: a script of one over the packages of another is
-    neither.
+    neither. The directories are compared, not their names: a link, a relative
+    path or, on a Mac, other capitals lead to the same file. Both the way as it
+    was given and where it leads count, so a link out of a layer is that layer's.
     """
-    layers = os.path.join(home, "layers") + os.sep
-    for index, part in enumerate(command[1:], 1):
-        if not part.endswith(".py"):
-            continue
-        path = os.path.realpath(part)
-        if path.startswith(layers):
-            return path[len(layers) :].split(os.sep)[0], index
-        if path == os.path.realpath(os.path.join(_SITE, _SERVICE)):
-            return SEALED, index
-    return None, 0
+    index = _script_index(command)
+    if not index:
+        return None, 0
+    given = command[index]
+    layers = os.path.join(home, "layers")
+    for below in (os.path.abspath(given), os.path.realpath(given)):
+        above = os.path.dirname(below)
+        while above != below:
+            if _same(above, layers):
+                return os.path.basename(below), index
+            below, above = above, os.path.dirname(above)
+    return (SEALED, index) if _same(given, os.path.join(_SITE, _SERVICE)) else (None, 0)
 
 
-def _run_sealed_service(command, index):
-    """Replace this interpreter: it was given the script of a layer that must not run."""
-    command[index] = os.path.join(_SITE, _SERVICE)
-    os.environ[TRY_ENV] = SEALED
-    if os.name == "posix":
+def _leave_the_script(command, index, name):
+    """End this interpreter: it was given a script of a layer that must not run.
+
+    The service is replaced by the sealed one, so a computer keeps its Avibe.
+    Nothing else has a sealed counterpart, and Windows cannot replace a process:
+    those end, and the next start is sealed throughout.
+    """
+    service = os.path.join(_SITE, _SERVICE)
+    if os.name == "posix" and _same(command[index], os.path.join(program_home, "layers", name, _SERVICE)):
+        command[index] = service
+        os.environ[TRY_ENV] = SEALED
         os.execv(sys.executable, command)
-    os._exit(78)  # Windows cannot replace a process. This start fails, and the next one is sealed throughout.
+    os._exit(78)
 
 
 def _is_start(command):
     return any(command[index : index + 3] == ["-m", "vibe", "start"] for index in range(1, len(command)))
 
 
-def _is_long_lived(command, layer):
-    """The service, the Web UI, the restart supervisor and what starts them.
+def _is_long_lived(command):
+    """The Web UI, the restart supervisor and what starts them and the service.
 
     The Web UI runs `-c "from vibe.ui_server import run_ui_server; ..."`. The
-    service is the one script run from inside the layer.
+    service is a script, and every script of a layer is compared like these.
     """
     return (
         _is_start(command)
         or "__restart-supervisor" in command
-        or any("run_ui_server" in part or part.startswith(layer.root + os.sep) for part in command[1:])
+        or any("run_ui_server" in part for part in command[1:])
     )
 
 
@@ -395,12 +439,13 @@ def _given_up(home, name, starting):
     return count > MAX_FAILED_STARTS
 
 
-def _use(name, command, *, counted):
+def _use(name, command, *, counted, script=False):
     global active
     layer = Layer(program_home, name)
     if counted and _given_up(program_home, name, _is_start(command)):
         raise Refused("the layer did not become ready in %d starts" % MAX_FAILED_STARTS)
-    if _is_long_lived(command, layer):
+    # A script is read by the interpreter itself, by whatever way it was named: no import would compare it.
+    if script or _is_long_lived(command):
         layer.check_all()
     _import_only_what_was_signed(layer)
     active = name
@@ -416,9 +461,9 @@ def _select():
     program, index = _script(command, program_home)
     if program is not None and program != SEALED:
         try:
-            _use(program, command, counted=tried is None)
+            _use(program, command, counted=tried is None, script=True)
         except Exception:  # noqa: BLE001 - whatever is wrong with it, its script must not run
-            _run_sealed_service(command, index)
+            _leave_the_script(command, index, program)
         return
     if SEALED in (program, tried):
         return

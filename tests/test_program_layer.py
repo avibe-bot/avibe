@@ -153,6 +153,22 @@ def test_an_older_or_different_document_never_replaces_a_newer_one(channel):
         channel.layers.refresh()
 
 
+def test_a_number_signed_by_a_key_that_was_thrown_out_holds_nothing_back(channel):
+    channel.publish(7301, sequence=2**60)  # By whoever got hold of the key.
+    channel.layers.refresh()
+    replacement = Key("layer-2")
+    channel.say_keys(channel.key, replacement, version=2)
+    channel.publish(7302, sequence=30, signer=replacement)
+    with pytest.raises(LayerError, match="index_replayed"):
+        channel.layers.refresh()  # The old key still counts.
+    channel.say_keys(replacement, version=3)
+    channel.layers.refresh()
+    assert channel.layers.index()[0].name.startswith("7302-")
+    channel.publish(7303, sequence=29, signer=replacement)
+    with pytest.raises(LayerError, match="index_replayed"):
+        channel.layers.refresh()
+
+
 @pytest.mark.parametrize("missing", ["keys.json", "index.json"])
 def test_when_the_list_cannot_be_read_nothing_new_comes_and_what_is_here_stays(channel, missing):
     name = channel.publish(7301)
@@ -395,6 +411,7 @@ def copies(monkeypatch):
     made = []
     monkeypatch.setattr(daily_backup, "has_copy_of", lambda day: bool(made))
     monkeypatch.setattr(daily_backup, "make_copy", lambda **kwargs: made.append(kwargs))
+    monkeypatch.setattr(daily_backup, "keep_room", lambda: None)
     return made
 
 
@@ -404,6 +421,18 @@ def test_a_round_installs_what_is_offered_and_changes_nothing(channel, copies):
     layers.look()
     layers.look()
     assert channel.layers.ready() and changes == [] and len(copies) == 1
+
+
+def test_a_change_of_keys_does_not_make_the_next_layer_wait(channel, copies):
+    channel.publish(7301)
+    layers, _ = service(channel)
+    layers.look()
+    replacement = Key("layer-2")
+    channel.say_keys(replacement, version=2)
+    layers.look()  # The index here is still by the key that was thrown out.
+    name = channel.publish(7302, sequence=1, signer=replacement)
+    layers.look()
+    assert channel.layers.ready()["name"] == name
 
 
 def test_leaving_is_asked_for_again_after_a_refusal_but_not_while_it_is_under_way(channel, copies, monkeypatch):

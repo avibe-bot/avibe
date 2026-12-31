@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import py_compile
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -178,6 +179,62 @@ def test_the_script_of_a_refused_layer_never_runs_and_the_sealed_service_starts_
     else:
         with pytest.raises(AssertionError, match="78"):
             app.service()
+
+
+def ways(app, tmp_path, *parts):
+    """Other names of one file of the layer."""
+    link = tmp_path / "way"
+    link.symlink_to(app.data, target_is_directory=True)
+    yield str(link.joinpath("program", "layers", LAYER, *parts))
+    yield os.path.join("program", "layers", LAYER, *parts)
+    capitals = app.home / "LAYERS" / LAYER
+    if capitals.exists():  # As on a Mac's disk.
+        yield str(capitals.joinpath(*parts))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows ends such a start")
+def test_no_other_way_to_the_script_gets_past_the_comparison(app, tmp_path):
+    app.point()
+    named = list(ways(app, tmp_path, "vibe", "service_main.py"))
+    assert [app.run(way) for way in named] == ["layer"] * len(named)
+    (app.layer / "vibe/service_main.py").write_text("print('altered')\n", encoding="utf-8")
+    assert [app.run(way) for way in named] == ["sealed"] * len(named)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows ends such a start")
+@pytest.mark.parametrize("what", ["the script", "its directory", "the layer"])
+def test_a_link_out_of_the_layer_is_still_the_layers_script(app, tmp_path, what):
+    app.point()
+    outside = tmp_path / "outside" / LAYER
+    write_program(outside, "outside")
+    (outside / "vibe/service_main.py").write_text("print('outside')\n", encoding="utf-8")
+    inner = {"the script": "vibe/service_main.py", "its directory": "vibe", "the layer": "."}[what]
+    place = app.layer / inner
+    place.unlink() if place.is_file() else shutil.rmtree(place)
+    place.symlink_to(outside / inner)
+    assert app.service() == "sealed"
+
+
+@pytest.mark.parametrize("name", ["other.py", "other.txt", "__main__.py"])
+def test_a_refused_layers_other_scripts_end_instead_of_starting_a_service(app, name):
+    app.point()
+    script = app.layer / "vibe" / name
+    script.write_text(SAY, encoding="utf-8")
+    app.install()
+    assert app.run(str(script)) == "layer"
+    script.write_text("print('altered')", encoding="utf-8")
+    with pytest.raises(AssertionError, match="78"):
+        app.run(str(script))
+
+
+def test_only_the_script_decides_not_a_path_among_the_arguments(app):
+    other = app.install(NEXT, "next") / "vibe/service_main.py"
+    app.point()
+    assert app.run("-X", "utf8", "-W", "ignore", "-c", SAY, str(other)) == "layer"
+    assert app.run("-Wignore", "-X", "utf8", str(other), str(app.layer / "vibe/service_main.py")) == "next"
+    own = app.data / "own.py"
+    own.write_text(SAY, encoding="utf-8")
+    assert app.run(str(own), str(other)) == "layer"
 
 
 def test_the_layer_never_comes_before_the_standard_library(app):
