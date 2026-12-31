@@ -989,6 +989,49 @@ def test_readonly_cwd_lookup_does_not_create_session(tmp_path):
     assert count == 1
 
 
+@pytest.mark.parametrize('source', ['channel', 'default', 'no_scope'])
+async def test_controller_first_im_lookup_defers_the_directory_even_when_creating_a_session(tmp_path, monkeypatch, source):
+    """A new thread must not mkdir on the loop or resolve its scope under the SQLite writer."""
+    from core.controller import Controller
+
+    controller = _controller(tmp_path)
+    workdir = tmp_path / 'not-yet-opened'
+    controller.config.claude.cwd = str(workdir if source != 'channel' else tmp_path / 'other')
+    if source != 'no_scope':
+        with controller.sqlite_engine.begin() as conn:
+            scope_id = upsert_scope(
+                conn, platform='slack', scope_type='channel', native_id='C123', now='2026-06-04T05:00:00Z',
+            )
+            if source == 'channel':
+                _seed_scope_settings(conn, scope_id, workdir=str(workdir))
+
+    resolved = []
+    resolve = Path.resolve
+
+    def observe(path, *args, **kwargs):
+        if path == workdir:
+            resolved.append(path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', observe)
+    ctx = MessageContext(user_id='U1', channel_id='C123', platform='slack', thread_id='171717.123')
+    for create in (False, True):
+        target = Controller.resolve_agent_run_target(
+            controller, ctx, base_session_id='slack_171717.123', create_session=create,
+        )
+        assert target.workdir == str(workdir)
+        assert bool(target.agent_session_id) == (create and source != 'no_scope')
+        assert target.project_base == (str(workdir) if source == 'channel' else None)
+    if source == 'channel':
+        with controller.sqlite_engine.connect() as conn:
+            stored = conn.execute(
+                select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == target.agent_session_id)
+            ).scalar_one()
+        assert json.loads(stored)['project_base'] == str(workdir)
+    assert not resolved
+    assert not workdir.exists()
+
+
 def test_scope_workdir_is_created_before_return(tmp_path):
     missing = tmp_path / "new-project"
     controller = _controller(tmp_path)

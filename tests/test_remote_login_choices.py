@@ -166,8 +166,10 @@ def test_a_bound_computer_is_not_replaced_after_a_lost_key(claim_peer, terminal,
     sent.lost = 1
     assert not remote_access.pair("vrp_second", "https://avibe.bot")["ok"]
 
-    assert remote_login.state() == "pairing_recovery_required" and not personal_claims.login_may_replace()
-    assert cli.cmd_remote_login(SimpleNamespace()) == 1 and _bound() == "inst_A" and not claim_peer.calls
+    # Not taken for an unbound one: only its owner at a terminal goes on (test_remote_login_bound).
+    assert remote_login.state() == "held_unanswered" and not personal_claims.login_may_replace()
+    # avibe.bot does not say here which Avibe it gives: nothing is accepted.
+    assert cli.cmd_remote_login(SimpleNamespace()) == 1 and _bound() == "inst_A" and claim_peer.decisions == ["decline"]
 
 
 def test_the_record_of_an_ordinary_key_holds_no_request(claim_peer, sent):

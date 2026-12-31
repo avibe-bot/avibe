@@ -3,10 +3,13 @@ import importlib.util
 import os
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from modules.im import MessageContext
 
@@ -161,6 +164,50 @@ class _StubController:
 
     def resolve_agent_for_context(self, context: MessageContext) -> str:
         return "codex"
+
+
+@pytest.mark.asyncio
+async def test_cwd_commands_keep_project_io_off_the_im_loop(tmp_path, guard_loop_folders):
+    controller = _StubController({})
+    handler = CommandHandlers(controller)
+    context = MessageContext(user_id='wx-user', channel_id='wx-chat', platform='wechat')
+    project = tmp_path / 'project'
+    guard_loop_folders(project)
+    await handler.handle_set_cwd(context, str(project))
+    assert project.is_dir()
+    assert controller.settings_manager.custom_cwd_calls == [('wx-chat', str(project))]
+    controller.get_cwd = lambda context: str(project)
+    await handler.handle_cwd(context)
+    assert '✅' in controller.im_client.sent_messages[-1][1]
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_setcwd_probe_cannot_create_or_switch_late(tmp_path, monkeypatch):
+    project = tmp_path / 'not-yet-created'
+    release = threading.Event()
+    parked = []
+    exists = os.path.exists
+
+    def park(path):
+        if path == str(project):
+            parked.append(threading.current_thread())
+            release.wait(8)
+        return exists(path)
+
+    controller = _StubController({})
+    handler = CommandHandlers(controller)
+    context = MessageContext(user_id='wx-user', channel_id='wx-chat', platform='wechat')
+    monkeypatch.setattr(os.path, 'exists', park)
+    try:
+        await asyncio.wait_for(handler.handle_set_cwd(context, str(project)), 5)
+        assert len(parked) == 1 and parked[0] is not threading.current_thread()
+        assert len(controller.im_client.sent_messages) == 1
+    finally:
+        release.set()
+        for worker in parked:
+            if worker is not threading.current_thread():
+                await asyncio.to_thread(worker.join, 2)
+    assert not project.exists() and not controller.settings_manager.custom_cwd_calls
 
 
 class CommandHandlerUserNameTests(unittest.IsolatedAsyncioTestCase):

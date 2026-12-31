@@ -22,10 +22,10 @@ from tests.test_vibey_agent import published  # noqa: F401
 
 
 @pytest.fixture(params=turn_speech.OTHER_BACKENDS)
-def chat(request, talk, tmp_path, monkeypatch):  # noqa: F811
+def chat(request, talk, tmp_project_folder, monkeypatch):  # noqa: F811
     engine, owner, wakes = talk
     with engine.begin() as conn:
-        project = projects_service.create_project(conn, str(tmp_path), 'Work')
+        project = projects_service.create_project(conn, str(tmp_project_folder), 'Work')
         turn_speech.set_every_session(conn, True)
         turn_speech.set_backend(conn, request.param, True)
     made = owner('POST', '/api/sessions', payload={'agent_backend': request.param, 'project_id': project['id']})
