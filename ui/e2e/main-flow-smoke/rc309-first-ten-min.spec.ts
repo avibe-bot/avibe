@@ -29,6 +29,7 @@ function isDocumentedExpected4xx(status: number, url: string): string | null {
   if (status === 403 && /\/api\/devices\/requests\/pending$/.test(url)) return 'unpaired_devices_pending_403';
   if (status === 404 && /\/api\/show-pages\/[^/]+\/access$/.test(url)) return 'no_show_page_access_probe_404';
   if (status === 404 && /\/api\/sessions\/[^/]+\/browser-handovers$/.test(url)) return 'no_browser_handover_404';
+  if (status === 409 && /\/api\/models\/turns\/[^/]+\/provenance$/.test(url)) return 'unrouted_turn_provenance_409';
   return null;
 }
 
@@ -51,8 +52,10 @@ function auditErrors(log: ErrorLog) {
       continue;
     }
     const reason = isDocumentedExpected4xx(e.status, e.url);
-    if (reason) expected4xxCounts[reason] = (expected4xxCounts[reason] || 0) + 1;
-    else unexpected4xx.push(e);
+    if (reason) {
+      expected4xxCounts[reason] = (expected4xxCounts[reason] || 0) + 1;
+      if (e.status === 409) hasDraftConflict = true;
+    } else unexpected4xx.push(e);
   }
   const unexpectedConsole: string[] = [];
   for (const c of log.consoleErrors) {
