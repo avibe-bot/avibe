@@ -18,7 +18,11 @@ import os
 import re
 import sys
 from textwrap import indent
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from vibe.personal_claims import SameAvibeSource
 
 COMMAND = "  vibe remote rebind"
 #: The link step leaves an unbound computer: its way on is the command that binds one.
@@ -99,6 +103,15 @@ TEXT = {
         "The Avibe this computer had is not under {email}. Nothing changed. Sign in with the\n"
         "account that owns it:\n"
         "  vibe remote login"
+    ),
+    "held_unchanged": "Nothing changed. This computer stays bound as it was.",
+    "held_stopped_after_accept": (
+        "Stopped after you accepted. avibe.bot may have ended the old binding of this computer\n"
+        "already. To see where it stands, and to go on:\n" + LOGIN
+    ),
+    "held_reply_lost": (
+        "The reply from avibe.bot was lost after you accepted, and it cannot be asked for again.\n"
+        "The old binding of this computer may have ended with it. Run this and approve once more:\n" + LOGIN
     ),
     "again_health": (
         "On your iPhone, connect Health once more. The Health data already on this computer stays."
@@ -1159,13 +1172,14 @@ def _offer_keep_binding(view: dict) -> dict | None:
 
 
 def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, deleted: bool = False,
-          finish: Callable[[str, str], int] | None = None, damaged: bool = False) -> int:
-    """``damaged``: signing in again for the Avibe this computer had; what is asked is said by the caller."""
+          finish: Callable[[str, str], int] | None = None, own: type[SameAvibeSource] | None = None) -> int:
+    """``own``: signing in again for the Avibe this computer has or had; what is asked is said by the caller."""
     import socket
 
     from vibe import personal_claims
 
     accepted = False
+    held = own is not None and not own.damaged  # Whatever goes wrong: it is bound now.
 
     def show(url: str) -> None:
         print()
@@ -1195,15 +1209,17 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     if after_reset:
         _say("name_back_deleted" if deleted else "name_back", old=ctx.host or TEXT["old_name"])
         print()
-    if not damaged:
+    if own is None:
         _say("link_intro")
     try:
-        view = personal_claims.run_link(show_link=show, confirm=confirm, locale="en", **({"damaged": True} if damaged else {}))
+        view = personal_claims.run_link(show_link=show, confirm=confirm, locale="en", **({"own": own} if own else {}))
     except KeyboardInterrupt:
         print()
         state = read_state()[0]
         if state == "pairing_recovery_required":
             _say("recovery_required")
+        elif held:
+            _say("held_stopped_after_accept" if accepted else "held_unchanged")
         elif state in ("bound", "binding_rejected"):
             _say("continue_finished", url=_context().url)
             if finish is None:
@@ -1229,7 +1245,7 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
             _say("name_back_pointer")
         return 0
     if state == "declined":
-        _say("again_other" if code == "other_avibe" else "link_declined")
+        _say("again_other" if code == "other_avibe" else "held_unchanged" if held else "link_declined")
         return 1
     if code == "already_bound":
         _say("already_bound")
@@ -1238,10 +1254,13 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         from vibe.personal_claim_client import confirming_email
 
         email = confirming_email(view.get("confirming_account_email"))
-        if damaged and email:
+        if own and email:
             _say("again_other_account", email=email)
             return 1
         _say("refused_other_account", email=email, port=ctx.port) if email else _say("refused_unexplained")
+        return 1
+    if held and code == "fresh_claim_required":
+        _say("held_reply_lost")
         return 1
     if code in LINK_REFUSALS:
         seconds = view.get("retry_after_seconds")

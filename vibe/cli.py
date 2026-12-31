@@ -14948,7 +14948,7 @@ def cmd_remote_login(args):
         return remote_login_agent.wait()
     if getattr(args, "cancel", False):
         return remote_login_agent.cancel()
-    return remote_login.run()
+    return remote_login.run(again=getattr(args, "remote_command", None) == "login")
 
 
 def cmd_remote_setup(args):

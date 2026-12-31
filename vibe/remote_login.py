@@ -51,6 +51,12 @@ TEXT = {
         "be bound as a new one:\n"
         "  vibe remote rebind"
     ),
+    "held": (
+        "You can sign in again here: this computer then gets new keys for the same Avibe, for\n"
+        "example when somebody may have a copy of its files. The address, who can open it, the\n"
+        "workspace and the chats stay. Phones and browsers have to sign in once more."
+    ),
+    "held_question": "Sign in again? [y/N] ",
     "again_by_hand": (
         "The person who owns this Avibe can sign in again and keep everything. He runs this\n"
         "by hand in a terminal on this computer; an SSH session works:\n" + COMMAND
@@ -123,25 +129,32 @@ def standing() -> int | None:
     return 1
 
 
-def run() -> int:
+def run(*, again: bool = False) -> int:
+    """``again``: he typed ``login`` itself, so a computer that is bound already offers him to sign in once more."""
     from vibe import cli, remote_login_agent
     from vibe.authorization import InstanceAuthorizationError, require_instance_role
 
-    if remote_rebind.read_state()[0] == "bound":
-        # Nothing is asked and nothing changes, so whoever may run `vibe remote` may hear this.
-        return standing() or 0
+    held = remote_rebind.read_state()[0] == "bound"
+    if held:
+        standing()  # Nothing changes by it, so whoever may run `vibe remote` may hear this.
+        if not again or not remote_rebind._interactive():
+            return 0
     try:
         require_instance_role(None, "owner")  # Bare `vibe remote` is admitted below the Owner.
     except InstanceAuthorizationError as exc:
+        if held:
+            return 0
         cli._print_task_error(cli.TaskCliError(
             str(exc), code=exc.code, details={"command": "vibe remote login", "minimum_role": exc.minimum_role}))
         return 1
+    if held and not _wants_again():
+        return 0
     if not remote_rebind._interactive():
         inside = remote_login_agent._inside_avibe()
         print(remote_login_agent.TEXT["inside"] if inside else TEXT["not_interactive"], file=sys.stderr)
         return 1
-    refused, again = (state() == each for each in ("binding_rejected", "needs_reentry"))
-    if not refused and not again and (code := standing()) is not None:
+    refused, damaged = (state() == each for each in ("binding_rejected", "needs_reentry"))
+    if not refused and not damaged and not held and (code := standing()) is not None:
         return code
     if (ended := remote_login_agent.end_waiting()) is False:
         print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
@@ -153,9 +166,31 @@ def run() -> int:
         return 1
     if state() == "unanswered":
         print(TEXT["unanswered"])
-    if again:
+    if damaged:
         print(TEXT["again"])
-    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish, **({"damaged": True} if again else {}))
+    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish, own=_own())
+
+
+def _wants_again() -> bool:
+    print()
+    print(TEXT["held"])
+    try:
+        return input(TEXT["held_question"]).strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def _own():
+    """What a sign-in here may give: the Avibe that this computer has, or lost the credentials of. None: any."""
+    from vibe import desktop_local_instance, personal_claims
+    from vibe.system_secrets import resolve_remote_access
+
+    config = desktop_local_instance._config()
+    if not config.remote_access.vibe_cloud.instance_id:
+        return None
+    damaged = resolve_remote_access(config)[1].state == "needs_reentry"
+    return personal_claims.DamagedSource if damaged else personal_claims.SameAvibeSource
 
 
 def _runs() -> bool:
