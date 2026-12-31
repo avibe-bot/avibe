@@ -4,8 +4,8 @@ permissions: { contents: read }
 jobs:
   row3:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy: { fail-fast: false, matrix: { load: [0, 12], round: [1, 2, 3] } }
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { load: [0, 40, 90], round: [1, 2, 3, 4] } }
     name: row3 rc13 load ${{ matrix.load }} round ${{ matrix.round }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
