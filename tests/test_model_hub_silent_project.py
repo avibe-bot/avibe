@@ -10,7 +10,9 @@ import pytest
 
 from core.handlers.model_hub import migration_journal, migration_persisted
 from core.handlers.model_hub.service import ModelHubError
-from tests.scenarios.model_hub.test_model_hub_migration_scenarios import _isolate_native_home, _service, _write
+from tests.scenarios.model_hub.test_model_hub_migration_scenarios import (
+    _isolate_native_home, _service, _write, _write_claude_oauth,
+)
 
 
 def _claude(key):
@@ -692,6 +694,80 @@ def test_an_old_key_beside_his_new_one_is_offered_again(two_projects, monkeypatc
     assert config.read_text() == text("fixture-his-new-key") and _owed(service) == []
     offered = [item for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
     assert sorted(item["vendor"] for item in offered) == ["anthropic", "openai"]
+
+
+@pytest.mark.parametrize("home_is_a_project", [False, True])
+def test_a_login_in_a_silent_folder_is_never_in_two_places(
+    silent, two_projects, monkeypatch, tmp_path, home_is_a_project,
+):
+    """A login has one owner. Left out like a project, the file would be a second one as soon as the folder answers."""
+    from core.handlers.model_hub import migration, service_usage_probe
+
+    service, adapter, good, gone = two_projects
+    monkeypatch.setattr(service_usage_probe, "_TAKEOVER_RETRY_S", 0.05)
+    home = tmp_path / "native"
+    login = home / ".claude/.credentials.json"
+    _write_claude_oauth(home)
+    if home_is_a_project:
+        service.migration_project_roots = lambda: (good, gone, home)
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+
+    def ends(*_args, **_kwargs):
+        raise OSError("the process ends here")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migration, "_revert_takeover", AsyncMock())
+        patch.setattr(migration, "_compare_files", ends)
+        with pytest.raises(ModelHubError):
+            asyncio.run(service.migration_apply(ids, clean_api_keys=True))
+    assert login.exists()
+    use, used = adapter.activate_oauth_credential, []
+
+    async def seen(credential_ref):
+        used.append(login.exists())
+        return await use(credential_ref)
+
+    monkeypatch.setattr(adapter, "activate_oauth_credential", seen)
+    silent.root = login.parent
+
+    def answers():
+        silent.root = None
+        silent.answer()
+
+    async def scene():
+        _new_process(service)
+        asyncio.get_running_loop().call_later(4, answers)  # Longer than a folder is waited for.
+        await service.recover_runtime_intent()
+        if service._takeover_task is not None:  # The start has not waited for the folder.
+            await asyncio.wait_for(asyncio.shield(service._takeover_task), 15)
+
+    asyncio.run(scene())
+    # No file had been written yet, so all of it goes back.
+    assert not used and login.exists() and "cred_oauth_migration_1" in adapter.revoked
+    assert service.migration_journal.load() is None and not service.store.load().sources
+
+
+def test_a_file_that_cannot_be_read_when_the_project_is_back_is_looked_at_again(two_projects, monkeypatch, tmp_path):
+    from core.handlers.model_hub import service_usage_probe
+
+    _, _, _, gone = two_projects
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+    monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
+    mine, drawer = gone / ".claude/settings.json", tmp_path / "in the drawer"
+    gone.rename(drawer)
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        (drawer / ".claude/settings.json").write_text(_claude("fixture-gone-key")[:-1])  # He is just writing it.
+        drawer.rename(gone)
+        await asyncio.sleep(0.5)
+        assert _owed(service) == [[str(gone)]] and b"fixture-" in mine.read_bytes()
+        mine.write_text(_claude("fixture-gone-key"))
+        await asyncio.wait_for(asyncio.shield(service._absent_task), 15)
+
+    asyncio.run(scene())
+    assert b"fixture-" not in mine.read_bytes() and _owed(service) == []
 
 
 def test_a_way_back_that_was_nearly_done_is_done_and_never_turned_round(two_projects, monkeypatch, tmp_path):

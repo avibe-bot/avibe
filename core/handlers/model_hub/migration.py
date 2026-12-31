@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field, replace
@@ -38,6 +39,7 @@ from core.handlers.model_hub.migration_files import (
     codex_config_paths,
     env_reference,
     env_references,
+    is_project_config,
     native_store_items,
     opencode_auth_path,
     opencode_config_paths,
@@ -71,6 +73,8 @@ from vibe.model_hub_runtime.api_key_vendors import (
 from vibe.opencode_config import (
     get_opencode_custom_provider_adapter,
 )
+
+logger = logging.getLogger(__name__)
 
 MigrationAction = Literal["import", "controlled_import", "keep_native", "reauth"]
 MigrationKind = Literal["api_key", "oauth_native", "opencode_provider"]
@@ -2250,26 +2254,28 @@ def _folder_is_there(folder: Path, edits: Iterable[NativeFileEdit] = ()) -> bool
         return True  # It is there; the step itself says what is wrong with a file.
 
 
-def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path]) -> bool:
+def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path], home: Path | None) -> bool:
     """A project that is away with its drive, or gone, keeps nobody waiting: the rest of the takeover goes on without it.
 
     Its key is in the Hub already, and the receipt keeps the place to be cleaned (``settle_absent``). Two marks in the
     record say which way is safe: before ``writing`` every file still has its key, so both are; from then on the Hub's
     copy may be the only one, so only forward; and ``restored``, where the copies begin to go, is not asked here any
-    more. Returns whether the record changed.
+    more. Only a project's own files can be left out: a login keeps a single owner, so its withdrawal is waited for.
+    Returns whether the record changed.
     """
     edits = [NativeFileEdit.from_payload(raw) for raw in record["files"]]
+    in_projects = [edit for edit in edits if is_project_config(edit.path, home)]
     folders: dict[Path, list[NativeFileEdit]] = {}
-    for edit in edits:
+    for edit in in_projects:
         folders.setdefault(edit.path.parent, []).append(edit)
-    had_files = {edit.path.parent for edit in edits if edit.before is not None}
+    had_files = {edit.path.parent for edit in in_projects if edit.before is not None}
     away = {
         folder for folder, there in zip(folders, side_by_side(lambda folder: _folder_is_there(folder, folders[folder]), folders))
         if there is None or not there and folder in had_files
     }
     if not away:
         return False
-    left = [edit for edit in edits if edit.path.parent in away]
+    left = [edit for edit in in_projects if edit.path.parent in away]
     # "exposed" never goes back and has nothing left to write. Every other phase can still end in the way back.
     if record["phase"] in {"prepared", "withdrawn", "reverting"} and any(edit.before != edit.after for edit in left):
         if "copies" not in record:
@@ -2338,7 +2344,7 @@ async def _go_on_without_the_absent(host: MigrationHost, record: dict[str, Any])
         return
     roots = await asyncio.to_thread(host.migration_project_roots)
     listed = {(each["source_id"], each["credential_ref"]) for each in record["credentials"]}
-    if await run_owned_in_thread(_leave_absent_out, record, roots):
+    if await run_owned_in_thread(_leave_absent_out, record, roots, host.migration_home):
         for source_id, credential_ref in listed - {(each["source_id"], each["credential_ref"]) for each in record["credentials"]}:
             # Its reservation goes first: once the journal no longer names the copy, the next request would withdraw it.
             host.revocations.remove(source_id, credential_ref)
@@ -2380,7 +2386,10 @@ async def settle_absent(
                     now = {source.id: source.credential_ref for source in host.store.load().sources}
                 if not all(_retained_copy_live(copy, now) for copy in wanted):
                     for edit in edits:
-                        await run_owned_in_thread(edit.apply, reverse=True)
+                        try:
+                            await run_owned_in_thread(edit.apply, reverse=True)
+                        except (TakeoverStateError, OSError):  # He changed it in this moment. The others still get theirs.
+                            logger.warning("Model Hub could not put a key back into %s", edit.path, exc_info=True)
                     continue  # The next look knows what is gone and cleans the others.
                 offered |= {(backend, fingerprint) for fingerprint in left}
             changed = True
@@ -2401,7 +2410,7 @@ def _clean_project(
     mask_credential: Callable[[str], str], validate_base_url: Callable[[object], Optional[str]],
 ) -> tuple[list[NativeFileEdit], set[str]] | None:
     """What was cleaned there and which of ``keys`` are left for him to decide about, by what stands in the files now,
-    not by what stood there. ``None``: the project is still away."""
+    not by what stood there. ``None``: the project is still away, or a file cannot be read, as while he writes it."""
     if not _folder_is_there(project):
         return None
     # No ``secret_backends``: he only plugged in a drive, and a look into the keychain can ask him on his screen.
@@ -2409,7 +2418,7 @@ def _clean_project(
         config, mask_credential=mask_credential, home=host.migration_home, validate_base_url=validate_base_url,
         project_roots=(project,),
     )
-    if any(item.notes_key == _SILENT_NOTE for item in found):
+    if any(item.notes_key == _SILENT_NOTE or item.backend == backend and item.config_blocker for item in found):
         return None
     here = [item for item in found if item.backend == backend and item.secret and any(
         Path(path).is_relative_to(project) for path in item.source_paths
