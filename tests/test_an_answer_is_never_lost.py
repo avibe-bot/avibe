@@ -393,6 +393,20 @@ async def test_the_other_programs_too(world, first, again, seen):  # noqa: F811
         assert word.answers == his['number']
 
 
+async def test_there_the_line_comes_without_the_news_of_the_slip(world):  # noqa: F811
+    """An old chat of Claude Code answered as ever, and read in one input that its last message is a slip and that he saw nothing:
+    it wrote its answer into the slip (test machine, 2026-12-31). The news waits for the input behind the line."""
+    def news():
+        with world.chat.engine.connect() as conn:
+            return [json.loads(told or '[]') for told, in conn.exec_driver_sql(
+                "SELECT json_extract(terminal_evidence_json,'$.closing.told') FROM session_turns WHERE session_id=? ORDER BY created_at, id", (world.chat.sid,))]
+
+    await world.ending(world.turn(told=False), 'It is 42.')
+    assert len(world.lines()) == 1 and news() == [[]]
+    await _next_turn(world, 'It is 42.')
+    assert _on_the_page(world) == ['It is 42.'] and news() == [[], [closing_slip.NEWS]]
+
+
 @pytest.mark.parametrize('scene', ['told in the second', 'he spoke in the second', 'a task'])
 async def test_there_too_nothing_twice_and_nothing_nobody_asked_for(world, scene):  # noqa: F811
     context = world.turn(told=False)

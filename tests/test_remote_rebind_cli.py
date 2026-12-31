@@ -650,7 +650,7 @@ def test_a_completed_binding_on_a_computer_disabled_in_settings_does_not_point_a
     remote_rebind._say_bound_now()
 
     out = capsys.readouterr().out
-    assert "Finished. This computer is bound:" in out and "The tunnel is not running yet" not in out
+    assert "Finished. This computer is bound:" in out and "tunnel is not running" not in out
     assert "is disabled in this computer's settings and stays disabled." in out
     assert "vibe remote start does not turn it on." in out and out.rstrip().endswith("vibe remote start")
 
