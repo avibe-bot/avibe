@@ -448,6 +448,22 @@ async def test_a_command_starts_where_avibe_stands_in_a_virtual_environment(tmp_
     assert "42" in Path(next((tmp_path / "jobs").glob("job_*/output.log"))).read_text()
 
 
+def test_without_the_real_python_it_starts_as_it_did(tmp_path, monkeypatch, caplog):
+    """An environment whose record names none, or one that is gone, is no reason to refuse the command here."""
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "Scripts" / "python.exe"))
+    for record in (None, "home = \n", f"home = {tmp_path / 'gone'}\n"):
+        if record is not None:
+            (tmp_path / "pyvenv.cfg").write_text(record, encoding="utf-8")
+        caplog.clear()
+        assert jobs_module._real_python() is None and "The Python behind" in caplog.text
+    (tmp_path / "python.exe").touch()
+    (tmp_path / "pyvenv.cfg").write_text(f"home = {tmp_path}\n", encoding="utf-8")
+    assert jobs_module._real_python() == str(tmp_path / "python.exe")
+    monkeypatch.setattr(sys, "base_prefix", sys.prefix)
+    assert jobs_module._real_python() is None
+
+
 async def test_a_reader_holding_the_logs_open_never_stops_the_command(tmp_path, monkeypatch):
     """J4: the wrapper replaces tail.log a few times a second; a host reading it must not make that fail."""
     monkeypatch.setattr(jobs_module, "OUTPUT_HEAD_BYTES", 1000)
