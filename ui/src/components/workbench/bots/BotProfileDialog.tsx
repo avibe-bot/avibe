@@ -78,7 +78,7 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
   const [agentName, setAgentName] = useState<string | null>(request.kind === 'create' ? request.agentName ?? null : null);
   const [name, setName] = useState(editing?.display_name ?? '');
   const [role, setRole] = useState(editing?.role ?? '');
-  const [avatar, setAvatar] = useState<BotAvatarChoice>(editing ? { kind: 'keep' } : { kind: 'default' });
+  const [avatar, setAvatar] = useState<BotAvatarChoice>({ kind: 'keep' });
   const [pickerOpen, setPickerOpen] = useState(false);
   const [handle, setHandle] = useState<HandleState>({ status: 'idle' });
   const [handleDraft, setHandleDraft] = useState<string | null>(null);
@@ -137,9 +137,11 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
   }, [api, createRefreshSignal]);
 
   // The existing-Agent tab's display name starts as the Agent's name until the user types one.
+  // One that was a Bot before comes back as that Bot, under the name it had.
+  const formerBot = tab === 'agent' ? pickedAgent?.former_bot ?? null : null;
   const nameTouchedRef = useRef(Boolean(editing));
   useEffect(() => {
-    if (tab === 'agent' && pickedAgent && !nameTouchedRef.current) setName(pickedAgent.name);
+    if (tab === 'agent' && pickedAgent && !nameTouchedRef.current) setName(pickedAgent.former_bot?.display_name || pickedAgent.name);
   }, [tab, pickedAgent]);
 
   // An unsaved upload's preview URL is released when it is replaced or the form closes.
@@ -262,7 +264,10 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
           setError(t('bots.dialog.pickAgent'));
           return;
         }
-        let bot = await api.setBot({ agent_name: pickedAgent.name, display_name: trimmedName, avatar: emojiInput });
+        // Left out, the face it had comes back; null is the default.
+        let bot = await api.setBot({
+          agent_name: pickedAgent.name, display_name: trimmedName, ...(avatar.kind === 'emoji' || avatar.kind === 'default' ? { avatar: emojiInput } : {}),
+        });
         bot = await uploadAvatar(bot);
         await afterWrite();
         onClose();
@@ -319,16 +324,15 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
   };
 
   // The avatar shown: the main Bot's mascot, the pick, else what the Bot has, else the name's default.
+  const ownAvatar = (editing ?? formerBot)?.avatar ?? null;
   const shownAvatar = editing?.builtin
     ? { kind: 'mascot' as const }
     : avatar.kind === 'emoji'
       ? { kind: 'emoji' as const, emoji: avatar.emoji, hue: avatar.hue }
-      : avatar.kind === 'keep'
-        ? editing?.avatar ?? null
-        : null;
+      : avatar.kind === 'keep' ? ownAvatar : null;
   const avatarName = name.trim() || (editing ? displayName(editing) : '') || (tab === 'agent' ? pickedAgent?.name ?? '' : '');
   const hasNonDefaultAvatar = avatar.kind === 'emoji' || avatar.kind === 'image'
-    || (avatar.kind === 'keep' && Boolean(editing?.avatar) && editing?.avatar?.kind !== 'mascot');
+    || (avatar.kind === 'keep' && ownAvatar !== null && ownAvatar.kind !== 'mascot');
 
   const title = request.kind === 'edit' ? t('bots.dialog.editTitle') : t('bots.dialog.addTitle');
   const primary = request.kind === 'edit'
@@ -481,7 +485,13 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
                     role="radio"
                     aria-checked={picked}
                     disabled={unavailable}
-                    onClick={() => setAgentName(agent.name)}
+                    onClick={() => {
+                      if (picked) return;
+                      // What was typed and picked was for the other one.
+                      nameTouchedRef.current = false;
+                      setAvatar({ kind: 'keep' });
+                      setAgentName(agent.name);
+                    }}
                     className={clsx(
                       'flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition',
                       unavailable
@@ -514,7 +524,7 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
               {request.kind === 'edit' && editing ? (
                 <HandleLine handle={editing.handle} note={t('bots.dialog.handleFrozen')} locked />
               ) : tab === 'agent' && pickedAgent ? (
-                <HandleLine handle={agentNameHandle(pickedAgent.name)} note={t('bots.dialog.handleLocked')} locked />
+                <HandleLine handle={formerBot?.handle ?? agentNameHandle(pickedAgent.name)} note={t('bots.dialog.handleLocked')} locked />
               ) : handleEdited || handleDraft !== null ? (
                 <div className="flex flex-col gap-1">
                   <div className="flex items-center gap-1.5">

@@ -20,16 +20,16 @@ const feed = vi.hoisted(() => ({
   unreadBySession: {} as Record<string, number>,
   loading: true,
   feedStatus: 'pending' as InboxFeedStatus,
+  nextCursor: null as string | null,
   refresh: vi.fn(),
+  loadMore: vi.fn(),
 }));
 vi.mock('../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({
     ...feed,
     totalUnread: Object.values(feed.unreadBySession).reduce((sum, n) => sum + n, 0),
     unreadSessions: Object.keys(feed.unreadBySession).length,
-    nextCursor: null,
     loadingMore: false,
-    loadMore: vi.fn(),
     markRead: vi.fn(),
     markAllRead: vi.fn(),
     commitMarkAllRead: vi.fn(),
@@ -64,7 +64,9 @@ beforeEach(() => {
   feed.unreadBySession = {};
   feed.loading = true;
   feed.feedStatus = 'pending';
+  feed.nextCursor = null;
   feed.refresh = vi.fn();
+  feed.loadMore = vi.fn();
 });
 afterEach(cleanup);
 
@@ -140,5 +142,19 @@ describe('the Inbox first load', () => {
     for (const token of ['min-h-[3.375rem]', 'px-3', 'py-2', 'gap-2.5']) {
       expect(realRow.className).toContain(token);
     }
+  });
+
+  it('keeps offline Load more reachable on the Unread tab when unread rows lie beyond a failed offline first page', () => {
+    feed.loading = false;
+    feed.feedStatus = 'failed';
+    feed.inboxSessions = [{ ...row('ses_read_1'), unread_count: 0, unread: false }];
+    feed.unreadBySession = { ses_unread_beyond: 2 };
+    feed.nextCursor = '__avibe_local_store_offline__';
+    feed.loadMore = vi.fn(() => Promise.resolve());
+    render(app());
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('workbench.inbox.moreUnreadBeyond')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.inbox.loadMore' }));
+    expect(feed.loadMore).toHaveBeenCalledWith('unread');
   });
 });

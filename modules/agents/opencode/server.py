@@ -659,9 +659,9 @@ async def _launch_environment(
     stamp_process_home(env)
     hub = spec.overlay_inline_content is not None
     env["AVIBE_OPENCODE_MODEL_HUB"] = "1" if hub else "0"
+    if generation_id:
+        env["AVIBE_OPENCODE_GENERATION_ID"] = generation_id
     if spec.protocol == PROTOCOL_V2:
-        if generation_id:
-            env["AVIBE_OPENCODE_GENERATION_ID"] = generation_id
         if auth_secret:
             env["OPENCODE_PASSWORD"] = auth_secret
             env["OPENCODE_SERVER_PASSWORD"] = auth_secret

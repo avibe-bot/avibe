@@ -11,16 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 from contextlib import asynccontextmanager, nullcontext
 import io
 import logging
 import os
+from pathlib import Path
 import re
 import secrets
 import time
 from dataclasses import dataclass, field
 from functools import cached_property
-from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional, Sequence
 from weakref import WeakSet
 
@@ -86,7 +87,8 @@ from core.system_prompt_injection import (
     native_prompt_folder,
     get_enabled_agents_for_prompt,
 )
-from modules.agents.base import AgentRequest, BaseAgent, message_with_files
+from modules.agents.base import AgentRequest, BaseAgent, NativeHistoryLost, message_with_files
+from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
 from modules.im.base import FileAttachment
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
 from modules.agents.model_hub import (
@@ -105,11 +107,12 @@ from modules.agents.catalog import display_name_for_backend
 from vibe.i18n import t as i18n_t
 
 from .caller_context import (
+    add_allowed_message_id as add_caller_context_allowed_message_id,
     bind_session as bind_caller_context_session,
     refresh_session as refresh_caller_context_session,
     unbind_session as unbind_caller_context_session,
 )
-from .client import OpenCodeImageAttachment
+from .client import OpenCodeImageAttachment, writes_stable_v1_message_id
 from .client_manager import OpenCodeRuntime
 from .message_processor import OpenCodeMessageProcessorMixin
 from .poll_loop import (
@@ -161,6 +164,13 @@ from .utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Carries the FSM-owned Model Hub Turn id from handle_message() into the child
+# _process_message() task without changing _process_message's 1-arg signature.
+_DISPATCH_MODEL_HUB_TURN_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "avibe_opencode_dispatch_model_hub_turn_id",
+    default=None,
+)
 _STEERING_SNAPSHOT_KEY = "opencode_native_steering"
 _MODEL_HUB_DISPLAY_MODEL_KEY = "model_hub_display_model"
 _CALLER_CONTEXT_ENV_SNAPSHOT_KEY = "opencode_caller_context_env"
@@ -361,6 +371,9 @@ class _OpenCodeSteerState:
     steered: list[tuple[set[str], str, tuple[str, ...]]] = field(default_factory=list)
     # The generation whose process runs this native turn.
     generation: Any = None
+    binding_token: str | None = None
+    binding_path: str | None = None
+    hub_turn_binding: dict[str, Any] | None = None
 
     @property
     def native_turn_id(self) -> str:
@@ -1251,6 +1264,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         extra_env: dict[str, str],
         initially_bound: bool,
         generation_id: str | None = None,
+        hub_turn: dict[str, Any] | None = None,
         message: Any = None,
         fallback_platform: str | None = None,
     ) -> None:
@@ -1295,6 +1309,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         extra_env=extra_env,
                         binding_token=binding_token,
                         generation_id=generation_id,
+                        hub_turn=hub_turn,
                         replace_existing=False,
                         **_binding_path_kwargs(binding_path),
                         message=message,
@@ -1765,9 +1780,19 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         # the exact task, even after Stop returns, without retaining old polls.
         return WeakSet()
 
+    def native_store(self) -> Path:
+        # The path alone. Whether its disk answers is asked off the loop (``remember_native_store``).
+        return OpenCodeNativeSessionProvider.default_db_path().parent
+
     async def handle_message(self, request: AgentRequest) -> None:
         lock = self._session_manager.get_session_lock(request.base_session_id)
         task: Optional[asyncio.Task] = None
+        # Resolve the FSM-owned Turn id inside the dispatch task; _process_message
+        # runs in a child task that session_turns.model_hub_turn_id_for_task()
+        # does not attribute.
+        session_turns = getattr(self.controller, "session_turns", None)
+        turn_lookup = getattr(session_turns, "model_hub_turn_id_for_task", None)
+        model_hub_turn_id = turn_lookup() if callable(turn_lookup) else None
 
         async with lock:
             existing_task = self._active_requests.get(request.base_session_id)
@@ -1797,7 +1822,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     request.base_session_id,
                 )
 
-            task = asyncio.create_task(self._process_message(request))
+            ctx_token = _DISPATCH_MODEL_HUB_TURN_ID.set(model_hub_turn_id)
+            try:
+                task = asyncio.create_task(self._process_message(request))
+            finally:
+                _DISPATCH_MODEL_HUB_TURN_ID.reset(ctx_token)
             self._active_requests[request.base_session_id] = task
 
         if not task:
@@ -1823,7 +1852,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # result emit during the poll. Defensive: tolerate controllers
                 # without streaming completion support.
                 _mark = getattr(self.controller, "mark_turn_complete", None)
-                if callable(_mark):
+                goes_on = task.done() and not task.cancelled() and isinstance(task.exception(), NativeHistoryLost)
+                if callable(_mark) and not goes_on:
                     # The first release wins, even if Stop's silent result is still pending.
                     if task.cancelled() and task in self._stopped_request_tasks:
                         _mark(request.context, settled_by=SETTLED_BY_STOPPED)
@@ -1850,6 +1880,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._release_binding(turn.binding)
 
     async def _run_turn(self, request: AgentRequest, turn: _TurnGeneration) -> None:
+        model_hub_turn_id = _DISPATCH_MODEL_HUB_TURN_ID.get()
         run_registered = False
         steer_state: _OpenCodeSteerState | None = None
         poll_server: _SteeringAwareOpenCodeServer | None = None
@@ -1934,6 +1965,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._finish_prestart_cancellation(request)
             raise
         except OpenCodeResumeUnavailableError as e:
+            try:
+                # An older OpenCode does not see what a newer one has written, and answers as if it were gone.
+                await asyncio.to_thread(
+                    verify_session_not_downgraded, self.sessions, _target_agent_session_id(request), e.session_id, server,
+                    backend=self.name,
+                )
+                gone = True
+            except OpenCodeHistoryContinuityError:
+                gone = False
+            if gone and await self.leave_lost_native(request, e.session_id):
+                raise NativeHistoryLost from e
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             # The previous session is gone server-side — surface it as a terminal
             # ERROR result (outbound chokepoint turns the dot red), don't silently
@@ -2047,6 +2089,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     model_hub_overlay,
                     context=request.context,
                     config=model_hub_config,
+                    turn_id=model_hub_turn_id,
                 )
                 bind_launch(request.context, model_hub_launch)
             model_str = opencode_model_for_overlay(
@@ -2180,6 +2223,45 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             binding_extra_env = {**caller_context_env, **managed_skills_env}
             binding_token = secrets.token_hex(16)
             binding_payload = request.context.platform_specific or {}
+            start_attempt_id = str(
+                binding_payload.get("delivery_start_attempt_id") or ""
+            ).strip()
+            hub_turn_binding: dict[str, Any] | None = None
+            if (
+                model_hub_launch is not None
+                and model_hub_launch.channel == "hub"
+                and isinstance(model_hub_launch.gateway_request_metadata, dict)
+                and model_dict
+            ):
+                route_id = str(model_hub_launch.gateway_request_metadata.get("avibe_route_id") or "").strip()
+                bound_turn_id = str(model_hub_launch.gateway_request_metadata.get("avibe_turn_id") or "").strip()
+                provider_id = str(model_dict.get("providerID") or "").strip()
+                model_id = str(model_dict.get("modelID") or "").strip()
+                if route_id and bound_turn_id and provider_id and model_id:
+                    hub_turn_binding = {
+                        "route_id": route_id,
+                        "turn_id": bound_turn_id,
+                        "provider_id": provider_id,
+                        "model_id": model_id,
+                        **({"agent": agent_to_use} if agent_to_use else {}),
+                    }
+                    if not is_v2_server:
+                        allowed_mid: str | None = None
+                        if start_attempt_id and writes_stable_v1_message_id(server):
+                            try:
+                                allowed_mid = native_message_id_for_attempt(start_attempt_id)
+                            except ValueError:
+                                allowed_mid = None
+                        if allowed_mid:
+                            hub_turn_binding["allowed_message_ids"] = [allowed_mid]
+                        elif baseline_messages is not None:
+                            hub_turn_binding["baseline_user_message_ids"] = [
+                                str(info["id"])
+                                for message in baseline_messages
+                                if isinstance((info := message.get("info")), dict)
+                                and info.get("role") == "user"
+                                and info.get("id")
+                            ]
             binding_bound = False
             try:
                 binding_bound = await _bind_caller_context(
@@ -2190,6 +2272,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     extra_env=binding_extra_env,
                     binding_token=binding_token,
                     generation_id=getattr(server, "generation_id", None),
+                    hub_turn=hub_turn_binding,
                     **_binding_path_kwargs(caller_context_binding_path),
                     # The creation origin travels with the identity: an OpenCode shell
                     # command running ``vibe task add`` sources this binding, and it is
@@ -2218,6 +2301,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     extra_env=binding_extra_env,
                     initially_bound=bool(binding_bound),
                     generation_id=getattr(server, "generation_id", None),
+                    hub_turn=hub_turn_binding,
                     message=request.context,
                     fallback_platform=platform,
                 )
@@ -2239,9 +2323,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             raw_settings_key = _raw_settings_key_from_session_key(request.session_key)
             platform_payload = request.context.platform_specific or {}
             logical_turn_id = str(platform_payload.get("turn_token") or "").strip()
-            start_attempt_id = str(
-                platform_payload.get("delivery_start_attempt_id") or ""
-            ).strip()
             processing_indicator = self.controller.processing_indicator.snapshot_request(
                 request
             )
@@ -2392,6 +2473,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 baseline_message_ids=set(baseline_message_ids),
                 supports_images=model_supports_images,
                 generation=server,
+                binding_token=caller_context_binding_token,
+                binding_path=caller_context_binding_path,
+                hub_turn_binding=hub_turn_binding,
                 catalog_accepted=lambda: accept_catalog(
                     self.controller, request.context, skill_catalog_sink[0] if skill_catalog_sink else None,
                     backend="opencode",
@@ -2797,6 +2881,32 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             prompt_kwargs["is_steer"] = True
                         if request.attempt_id:
                             prompt_kwargs["attempt_id"] = request.attempt_id
+                            if state.binding_token and writes_stable_v1_message_id(server):
+                                try:
+                                    steered_mid = native_message_id_for_attempt(request.attempt_id)
+                                except ValueError:
+                                    steered_mid = None
+                                if steered_mid:
+                                    if (
+                                        isinstance(state.hub_turn_binding, dict)
+                                        and isinstance(state.hub_turn_binding.get("allowed_message_ids"), list)
+                                        and steered_mid not in state.hub_turn_binding["allowed_message_ids"]
+                                    ):
+                                        state.hub_turn_binding["allowed_message_ids"].append(steered_mid)
+                                    try:
+                                        await asyncio.to_thread(
+                                            add_caller_context_allowed_message_id,
+                                            native_session_id,
+                                            steered_mid,
+                                            binding_token=state.binding_token,
+                                            **_binding_path_kwargs(state.binding_path),
+                                        )
+                                    except Exception:
+                                        logger.debug(
+                                            "Failed to record steered OpenCode message id for %s",
+                                            native_session_id,
+                                            exc_info=True,
+                                        )
                         await server.prompt_async(
                             **prompt_kwargs,
                         )

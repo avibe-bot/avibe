@@ -14,7 +14,12 @@ import type { ParseKeys } from 'i18next';
 import type { TranslationKey } from '@/i18n/types';
 import type { AgentBackend, MigrationScan, RuntimeDependency } from '../settings/models/types';
 import { foldRegionRead, type RegionRead } from '../settings/models/regionRead';
-import { runtimeCanAttemptInstall, runtimeIsRunning, runtimePendingFirstInstall } from '../settings/models/runtimeLifecycle';
+import {
+  runtimeAdmitsApiKeyDuringFirstInstall,
+  runtimeCanAttemptInstall,
+  runtimeIsRunning,
+  runtimePendingFirstInstall,
+} from '../settings/models/runtimeLifecycle';
 
 /** The flow's order. A screen id, not an index: `Wizard.tsx` used to hold `'welcome' |
  *  'agents'`, and an index-based step cannot survive a screen being added or skipped. */
@@ -195,6 +200,17 @@ export const setupHubPendingInstall = (runtimeRead: RegionRead<RuntimeDependency
     unread: () => false,
     degraded: () => false,
     ready: (runtime) => runtimePendingFirstInstall(runtime),
+  });
+
+/** Whether adding or editing an API key is admitted while the first engine is not
+ *  running yet (includes a disk-full failure so `+` and `Add more` still open the
+ *  dialog, while `setupHubPendingInstall` keeps Continue and entry stopped). */
+export const setupHubAdmitsApiKey = (runtimeRead: RegionRead<RuntimeDependency>): boolean =>
+  foldRegionRead(runtimeRead, {
+    loading: () => false,
+    unread: () => false,
+    degraded: () => false,
+    ready: (runtime) => runtimeAdmitsApiKeyDuringFirstInstall(runtime),
   });
 
 /** A necessary mode/runtime gate, NOT a complete readiness verdict. C4 additionally

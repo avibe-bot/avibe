@@ -167,8 +167,10 @@ def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = Fal
     rows = select(c.row_id).where(where, changed)
     end = case(ends, value=mail_numbers.c.row_id, else_=stamp) if ends else stamp
     conn.execute(mail_numbers.update().where(mail_numbers.c.row_id.in_(rows)).values(ended_at=end))
-    conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, sealed=None,
-                                                         sealed_for=None, sealed_at=None, **values))
+    updated = conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, sealed=None,
+                                                                    sealed_for=None, sealed_at=None, **values))
+    if updated.rowcount:
+        conn.execution_options(mail_friends_changed=True)
 
 
 @dataclass(frozen=True)

@@ -160,6 +160,10 @@ class CodexEventHandler:
     async def _on_thread_started(self, params: dict[str, Any], request: AgentRequest) -> None:
         thread_obj = params.get("thread", {})
         thread_id = thread_obj.get("id", "") if isinstance(thread_obj, dict) else ""
+        if (getattr(getattr(request, "context", None), "platform_specific", None) or {}).get("native_restart"):
+            # Reopen only reads the binding. A notification must not undo a
+            # concurrent Session move before the last ownership check.
+            return
         is_fork_correction_pending = getattr(self._agent, "is_fork_correction_pending", None)
         if callable(is_fork_correction_pending) and is_fork_correction_pending(request.base_session_id):
             logger.debug(

@@ -35,6 +35,7 @@ from config.v2_settings import _split_scoped_key
 from storage import assistant_history, loop_writers, matters, message_revisions, opencode_owner
 from storage import message_deliveries as delivery_store
 from storage.agent_session_rows import (
+    not_left_behind,
     SUPERSEDED_ANCHOR_INFIX,
     UNOWNED_SESSION_BACKENDS,
     create_agent_session_row,
@@ -1206,6 +1207,7 @@ class SQLiteSessionsService:
                     .where(agent_sessions.c.id == row_id)
                     .where(agent_sessions.c.status != "archived")
                     .where(func.coalesce(agent_sessions.c.native_session_id, "") == "")
+                    .where(not_left_behind(encoded_session_id))
                     .where(opencode_owner.reusable(encoded_session_id))
                     .values(**values, native_session_id=encoded_session_id)
                 )
@@ -1612,6 +1614,7 @@ class SQLiteSessionsService:
                     .where(agent_sessions.c.id == str(session_id))
                     .where(agent_sessions.c.status != "archived")
                     .where(func.coalesce(agent_sessions.c.native_session_id, "") == "")
+                    .where(not_left_behind(encoded_session_id))
                     .where(opencode_owner.reusable(encoded_session_id))
                     .values(**values, native_session_id=encoded_session_id)
                 )

@@ -6,8 +6,11 @@ from contextlib import closing
 from importlib import import_module
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import MappingProxyType
@@ -79,6 +82,19 @@ _SCOPE_ID_DRIFT_TABLES = ("messages", "agent_events", "media_objects")
 _MIGRATION_FK_NAMING_CONVENTION = {
     "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s"
 }
+
+
+def test_the_first_command_of_a_new_home_prints_nothing_about_its_database(tmp_path: Path) -> None:
+    program = (
+        "import sys; from pathlib import Path; from storage import importer; state = Path(sys.argv[1]);"
+        "importer.ensure_sqlite_state(db_path=state / 'vibe.sqlite', state_dir=state, primary_platform='avibe')"
+    )
+    environment = {**os.environ, "AVIBE_HOME": str(tmp_path / "home")}
+
+    done = subprocess.run([sys.executable, "-c", program, str(tmp_path)], cwd=Path(__file__).resolve().parents[1],
+                          env=environment, capture_output=True, text=True, timeout=120)
+
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
 
 
 def test_device_link_kind_extension_preserves_released_iphone_rows(tmp_path: Path) -> None:
