@@ -18,7 +18,8 @@ from storage.models import session_turns
 from tests.agent_core.fakes import assistant
 from tests.test_device_host_compatibility import _capture, _drain, _durable_rows, _host_observer, _pair, _pending_window, _wake
 from tests.test_device_idle_link_e2e import (
-    clocked, expect_badge, expect_notification, idle_hello, no_wire, playback, ready, wake,
+    SHORT, await_commit, clocked, expect_badge, expect_notification, idle_hello, no_wire, playback, ready,
+    use_result, wake,
 )
 from tests.test_device_session_e2e import (  # noqa: F401
     _until, device_codec, device_home, device_runtime, published, voice_codec,
@@ -77,7 +78,7 @@ def assert_spoken_guidance(body, utterance, *, speaks):
     assert guidance.endswith("If the user only says goodbye or thanks and asks for nothing, " + silence)
 
 
-@pytest.mark.parametrize(("utterance", "idle"), [(" 先 这样吧！ ", True), ("Good— bye!", False), ("拜拜～", True)])
+@pytest.mark.parametrize(("utterance", "idle"), [(" 先 这样吧！ ", True), ("Good— bye!", False), ("拜拜", True), ("拜拜～", True)])
 async def test_exact_farewell_ends_without_chat_or_speech(device_runtime, monkeypatch, utterance, idle):
     runtime = device_runtime
     transcribe_as(monkeypatch, utterance)
@@ -85,18 +86,120 @@ async def test_exact_farewell_ends_without_chat_or_speech(device_runtime, monkey
         board, base, pin = await _pair(client, voicebox_settings.state_dir())
         async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
             if idle:
-                await wake(ws, await idle_hello(ws))
+                sid = await idle_hello(ws)
+                conversations = runtime.controller.device_sessions.conversations
+                [owner] = conversations.values()
+                await wake(ws, sid)
             else:
                 await _wake(ws)
             await _capture(ws)
-            assert (await ws.receive(timeout=8)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
-        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
-            await idle_hello(ws)
-            await no_wire(ws)
+            if idle:
+                end = {"type": "conversation", "state": "end", "session_id": sid}
+                assert await ws.receive_json(timeout=8) == end
+                assert not owner.idle
+                await ws.send_json(end)
+                await _until(lambda: owner.idle, "farewell returns this owner to idle")
+                await no_wire(ws)
+                await wake(ws, sid)
+                await _capture(ws, silent=True)
+                assert await ws.receive_json(timeout=8) == end
+                await ws.send_json(end)
+                await _until(lambda: owner.idle, "next wake returns the same owner to idle")
+                assert conversations == {owner.id: owner} and owner.epoch == sid and owner.online and not owner.closed
+                await no_wire(ws)
+            else:
+                assert (await ws.receive(timeout=8)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+        if not idle:
+            async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+                await idle_hello(ws)
+                await no_wire(ws)
     assert not runtime.harness.provider.requests
     assert runtime.calls == ["transcribe"]
     assert _durable_rows(runtime) == ([], [])
     assert not _pending_window(runtime).get("requests")
+
+
+@pytest.mark.parametrize("wrong_ack", [False, True], ids=["missing-ack", "wrong-epoch-ack"])
+async def test_farewell_keeps_the_existing_end_ack_fence(device_runtime, monkeypatch, wrong_ack):
+    runtime = device_runtime
+    transcribe_as(monkeypatch, "拜拜")
+    observed = _host_observer(monkeypatch)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            await wake(ws, sid)
+            await _capture(ws)
+            end = {"type": "conversation", "state": "end", "session_id": sid}
+            assert await ws.receive_json(timeout=8) == end
+            if wrong_ack:
+                await ws.send_json({**end, "session_id": "different-epoch"})
+            assert (await ws.receive(timeout=8)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+    await _until(lambda: not runtime.controller.device_sessions.conversations, "invalid end ACK closes its owner")
+    assert "idle_end" not in [args["action"] for _, args, _, _ in observed["calls"]]
+    assert runtime.calls == ["transcribe"] and _durable_rows(runtime) == ([], [])
+
+
+@pytest.mark.parametrize("complete_before_farewell", [True, False], ids=["before-farewell", "after-idle"])
+async def test_farewell_keeps_prior_work_and_its_result_on_the_same_epoch(
+        device_runtime, monkeypatch, complete_before_farewell):
+    runtime = device_runtime
+    question = "Check the build."
+    transcribe_as(monkeypatch, question, "拜拜")
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-30T12:00:00", seconds=15)
+    use_result(runtime, SHORT)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            conversations = runtime.controller.device_sessions.conversations
+            [owner] = conversations.values()
+            await wake(ws, sid)
+            rid = await _capture(ws)
+            following = await _drain(ws)
+            await asyncio.wait_for(runtime.entered.wait(), 8)
+            if complete_before_farewell:
+                original, turn = await await_commit(runtime, clock, completed)
+            farewell = await _capture(ws, start=following)
+            end = {"type": "conversation", "state": "end", "session_id": sid}
+            assert await ws.receive_json(timeout=8) == end
+            assert not owner.idle and runtime.speech_texts == [HANDOFF]
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
+            await no_wire(ws)  # The badge and notification cannot precede the end ACK.
+            await ws.send_json(end)
+            await _until(lambda: owner.idle, "farewell returns the original epoch to idle")
+            if not complete_before_farewell:
+                await no_wire(ws)
+                original, turn = await await_commit(runtime, clock, completed)
+            await expect_badge(ws, sid, 1)
+            offer = await expect_notification(ws, sid)
+            await ready(ws, offer)
+            receipt = await playback(ws, notify_id=offer["notify_id"], drain=False)
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
+            await ws.send_json(receipt)
+            await expect_badge(ws, sid, 0)
+            assert conversations == {owner.id: owner} and owner.epoch == sid and not owner.closed
+            await no_wire(ws)
+            await wake(ws, sid)
+            await _capture(ws, silent=True)
+            assert await ws.receive_json(timeout=8) == end
+            await ws.send_json(end)
+            await no_wire(ws)
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            await idle_hello(ws)
+            await no_wire(ws)
+
+    rows, saved = _durable_rows(runtime)
+    assert [row["content_text"] for row in rows if row["type"] == "user"] == [question]
+    [answer] = [row for row in rows if row["type"] == "result"]
+    assert answer["content_text"] == SHORT
+    assert [(row["id"], row["turn_id"]) for row in saved] == [(original["id"], turn["id"])]
+    requests = _pending_window(runtime)["requests"]
+    assert farewell != rid and set(requests) == {rid}
+    assert requests[rid]["settled"] == {answer["id"]: hashlib.sha256(SHORT.encode()).hexdigest()}
+    assert runtime.calls == ["transcribe", "speech", "transcribe", "speech"]
+    assert runtime.speech_texts == [HANDOFF, SHORT]
+    assert len(runtime.tool.calls) == len(runtime.speech_receipts) == 1
 
 
 @pytest.mark.parametrize(("utterance", "speaks", "slip", "handoff"), [

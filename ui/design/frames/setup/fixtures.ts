@@ -3,7 +3,7 @@
 // The journey reads the config, each assistant's CLI and connection, the Model Hub (sources, agent
 // supply, routes, the gateway engine), and each card's built-in Agent.
 import type { AntigravityAuthState, BackendConnectionState, BackendRuntimeInfo, ClaudeAuthState, CliStatus, CodexAuthState, OpencodeProvider, VibeAgentFull } from '@/context/ApiContext';
-import type { MigrationItem, RuntimeHealth, Source, SuppliedModel } from '@/components/settings/models/types';
+import type { MigrationItem, RuntimeDownloadProgress, RuntimeHealth, Source, SuppliedModel } from '@/components/settings/models/types';
 
 import { agentBrief } from '../agents/fixtures';
 import { at, hubApi, ok, runtime, source, type AgentSpec } from '../models/fixtures';
@@ -182,6 +182,12 @@ export type SetupSpec = {
   sources?: Source[];
   /** How the gateway engine reads. */
   health?: RuntimeHealth;
+  /** Override whether the engine binary is verified on disk (real un-downloaded states are false). */
+  verified?: boolean;
+  /** Optional live archive download progress reported on `status.download_progress`. */
+  downloadProgress?: RuntimeDownloadProgress | null;
+  /** Optional machine failure reason reported on `status.error_reason`. */
+  errorReason?: string | null;
   /** Per-assistant differences from every assistant ready on the gateway. */
   assistants?: Partial<Record<Assistant, AssistantSpec>>;
   /** OpenCode still needs its tool-call permission. */
@@ -198,6 +204,9 @@ export function setupFixtures({
   hubDisabled = false,
   sources = [openaiKey, anthropicKey],
   health = 'ok',
+  verified,
+  downloadProgress = null,
+  errorReason = null,
   assistants = {},
   permissionRequired = false,
   migration = [],
@@ -234,13 +243,24 @@ export function setupFixtures({
     return { backend, mode: spec.mode ?? 'hub', cliPresent: backend === 'vibey' || spec.cli !== 'missing', order: sources, routes, namedAgents: named };
   });
   const agents = (Object.keys(specs) as Assistant[]).map((backend) => builtinAgent(backend, specs[backend].model ?? null));
+  const baseRuntime = runtime(health, !gatewayOff);
+  const setupRuntime = {
+    ...baseRuntime,
+    status: {
+      ...baseRuntime.status,
+      ...(verified !== undefined ? { verified, installed_version: verified ? baseRuntime.status.installed_version : null } : {}),
+      ...(downloadProgress !== null ? { download_progress: downloadProgress } : {}),
+      ...(errorReason !== null ? { error_reason: errorReason } : {}),
+    },
+  };
   const reads: Record<string, unknown> = {
-    ...hubApi({ sources, agents: agentSpecs, runtime: runtime(health, !gatewayOff), migration }),
+    ...hubApi({ sources, agents: agentSpecs, runtime: setupRuntime, migration }),
     '/api/config': config,
     '/api/settings/assistants': { ok: true, assistants: [] },
     '/api/agents': { ok: true, agents, default_agent_name: 'vibey' },
     // The providers screen starts an engine that is not running; the start answers with the engine as it is.
-    '/api/models/runtime/start': ok({ runtime: runtime(health, !gatewayOff) }),
+    '/api/models/runtime/install': ok({ runtime: setupRuntime }),
+    '/api/models/runtime/start': ok({ runtime: setupRuntime }),
     '/api/opencode/permission-status': { ok: true, permission_allowed: !permissionRequired, config_path: '/Users/demo/.config/opencode/opencode.json' },
   };
   for (const agent of agents) reads[`/api/agents/${agent.name}`] = { ok: true, agent, default_agent_name: 'vibey' };
