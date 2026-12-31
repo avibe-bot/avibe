@@ -37,8 +37,8 @@ def test_read_only_query_pages_select_results(tmp_path: Path) -> None:
     assert result.pagination.next_page == 2
 
 
-@pytest.mark.parametrize("table", ["message_todos", "message_keeps", "sync_changes", "sync_state"])
-def test_message_and_journal_internals_are_private(tmp_path: Path, table: str) -> None:
+@pytest.mark.parametrize("table", ["message_todos", "message_keeps"])
+def test_newer_message_marks_are_private_after_rollback(tmp_path: Path, table: str) -> None:
     path = tmp_path / "state.sqlite"
     with sqlite3.connect(path) as conn:
         conn.execute(f"CREATE TABLE {table} (message_id TEXT)")

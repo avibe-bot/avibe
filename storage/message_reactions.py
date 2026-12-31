@@ -90,8 +90,6 @@ def write(conn: Connection, chat: str, message_id: str, who: str, entry: dict, a
            updated_at=excluded.updated_at""",
         (_KEY + message_id, "reaction_owed" if owes else "reaction",
          f"{chat}/{message_id}", json.dumps({**everyone, _COUNT: count + 1}, ensure_ascii=False), at, at))  # The key is unique within its type.
-    from storage.room_journal import touch_message
-    touch_message(conn, message_id)
 
 
 def owed(conn: Connection, chat: str | None = None) -> Iterator[tuple[str, str, str, dict]]:

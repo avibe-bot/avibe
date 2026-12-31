@@ -6,7 +6,6 @@ capability:
   canonical_tests:
     - ui/src/lib/localStore/localStore.test.ts
     - ui/src/context/ApiContext.localStore.test.tsx
-    - tests/test_room_journal.py
 status_legend:
   covered: automated scenario or contract coverage exists
   partial: focused coverage exists but a real-device dependency remains
@@ -33,30 +32,6 @@ scenarios:
     test:
       - ui/src/lib/localStore/localStore.test.ts::LSYNC-008 shows a different reader on the same device nothing of the previous one
       - ui/src/lib/chatSnapshots.test.ts::LSYNC-019 is emptied at once when the store is cleared, and LSYNC-008 when another reader is named
-  - id: LSYNC-010
-    name: An expired cursor resets below the retained floor; the retained boundary is usable
-    status: partial
-    kind: correctness
-    layer: integration
-    test: tests/test_room_journal.py::test_LSYNC_010_expired_prefix_preserves_the_floor_and_never_reuses_a_cursor
-  - id: LSYNC-011
-    name: A room learns of message changes even without a live event or updated timestamp
-    status: covered
-    kind: correctness
-    layer: integration
-    test:
-      - tests/test_room_journal.py::test_LSYNC_011_writers_and_moves_in_each_room
-      - tests/test_backend_failure_retry.py::test_LSYNC_011_retry_state_wakes_the_original_notice_only_after_a_successful_write
-      - tests/test_agent_transcript.py::test_promoting_a_silent_assistant_starts_a_fresh_final_read_state
-      - tests/test_model_hub_turn_mode_stamp.py::test_the_stamp_lands_on_every_row_of_its_turn_and_on_no_other
-  - id: LSYNC-015
-    name: Recreating or restoring the database invalidates old cursors even after the new head catches up
-    status: covered
-    kind: correctness
-    layer: integration
-    test:
-      - tests/test_room_journal.py::test_LSYNC_015_upgrade_old_writer_downgrade_and_recreate
-      - tests/test_room_journal.py::test_LSYNC_015_staged_restore_invalidates_even_a_cursor_below_the_new_head
   - id: LSYNC-018
     name: A sign-out in another tab, including an older build that does not know the store, wipes it and stops this tab storing for that reader
     status: covered
