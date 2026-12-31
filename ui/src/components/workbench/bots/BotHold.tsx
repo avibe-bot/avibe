@@ -15,8 +15,7 @@ import { getLoadedVoiceRuntime, loadVoiceRuntime } from '@/lib/voiceRuntimeLoade
 import { ErrorBoundary } from '../../ui/error-boundary';
 import type { HoldPointer } from '../../voice/ComposerHold';
 import { MainBotVoiceToast, type HoldView } from '../../voice/MainBotVoice';
-import { ApiError } from '../../../lib/apiClient/transport';
-import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../../lib/voiceSendIdentity';
+import { sendVoiceTakeMessage } from '../../../lib/voiceSendIdentity';
 import { MOUSE_HOLD_GESTURE, useHoldToTalk } from '../../voice/useHoldToTalk';
 import { BotHoldContext, type BotAvatarHold, type BotHoldValue, type HeldBot } from './BotHoldContext';
 
@@ -116,21 +115,9 @@ function ActiveBotHold({
   const prefetchedContextRef = useRef<{ sessionId: string; promise: Promise<VoiceContext> } | null>(null);
   const pendingPressRef = useRef<{ target: Target; onTap: () => void; prevTarget: Target | null } | null>(null);
   const previousTargetRef = useRef<Target | null>(null);
-  const sendToBot = async (sessionId: string, text: string, metadata: Record<string, unknown>) => {
-    try {
-      await api.sendSessionMessage(sessionId, { text, metadata });
-      return true;
-    } catch (err) {
-      const clientId = typeof metadata.client_message_id === 'string' ? metadata.client_message_id : undefined;
-      if (clientId && err instanceof ApiError) {
-        if (isRetiredDuplicateReplay(err.status, err.body)) return true;
-        if (isCertainSendRefusal(err.status, err.body)) {
-          noteCertainSendRefusal(clientId);
-        }
-      }
-      return false;
-    }
-  };
+  const sendToBot = (sessionId: string, text: string, metadata: Record<string, unknown>) => (
+    sendVoiceTakeMessage(() => api.sendSessionMessage(sessionId, { text, metadata }), metadata)
+  );
   const hold = useHoldToTalk({
     send: async (text, metadata) => {
       const bot = botForHandle(targetRef.current?.handle);
