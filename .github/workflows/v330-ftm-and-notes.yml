@@ -1,0 +1,207 @@
+name: 3.3.0 Row 3 FTM (install.sh + #7239 held engine) + Account-Free Notes
+
+on:
+  push:
+    branches:
+      - scratch/v330-ftm-and-notes
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  WHEEL_ARTIFACT_ID: "18312183093"
+  WHEEL_FILENAME: "avibe_os-3.3.0-py3-none-any.whl"
+  WHEEL_BYTES: "25553395"
+  WHEEL_SHA256: "1508988ce53020c9ec7089f688f533e0e6361d107786cff5ff63b522c6a3f1db"
+  TARGET_VERSION: "3.3.0"
+
+jobs:
+  walk-v330:
+    name: "3.3.0 ${{ matrix.label }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: FTM-Cr-Desktop-zh-InstallSh-Hold7239
+            browser: chromium
+            device: desktop
+            lang: zh
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+            use_install_sh: "1"
+            hold_engine: "1"
+          - label: FTM-WK-Desktop-en
+            browser: webkit
+            device: desktop
+            lang: en
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+            use_install_sh: "0"
+            hold_engine: "0"
+          - label: FTM-Cr-Phone-en
+            browser: chromium
+            device: phone
+            lang: en
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+            use_install_sh: "0"
+            hold_engine: "0"
+          - label: FTM-WK-Phone-zh
+            browser: webkit
+            device: phone
+            lang: zh
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+            use_install_sh: "0"
+            hold_engine: "0"
+          - label: NotesFree-Chromium
+            browser: chromium
+            device: desktop
+            lang: zh
+            spec: rc3010-notes-free.spec.ts
+            grep: "RC10 Notes Account-Free"
+            use_install_sh: "0"
+            hold_engine: "0"
+          - label: NotesFree-WebKit
+            browser: webkit
+            device: desktop
+            lang: zh
+            spec: rc3010-notes-free.spec.ts
+            grep: "RC10 Notes Account-Free"
+            use_install_sh: "0"
+            hold_engine: "0"
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+
+      - uses: actions/setup-node@53b83947a5a98c8d11313055653772cb9424300a
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+
+      - name: Download & verify exact 3.3.0 early wheel (1508988c, artifact 18312183093)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/v330-wheel
+          python3 - <<'PY'
+          import os, urllib.request, zipfile
+          class DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None:
+                      new_req.remove_header("Authorization")
+                  return new_req
+          opener = urllib.request.build_opener(DropAuthOnRedirect())
+          url = f"https://api.github.com/repos/avibe-bot/avibe/actions/artifacts/{os.environ['WHEEL_ARTIFACT_ID']}/zip"
+          req = urllib.request.Request(url, headers={
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          })
+          zp = "/tmp/v330-wheel/artifact.zip"
+          with opener.open(req, timeout=180) as r, open(zp, "wb") as f:
+              while True:
+                  chunk = r.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  f.write(chunk)
+          with zipfile.ZipFile(zp) as zf:
+              zf.extractall("/tmp/v330-wheel")
+          PY
+          WHL=$(find /tmp/v330-wheel -name "$WHEEL_FILENAME" | head -n 1)
+          if [ -z "$WHL" ]; then
+            echo "Expected wheel $WHEEL_FILENAME not found" >&2
+            exit 1
+          fi
+          ACTUAL_BYTES=$(stat -c%s "$WHL")
+          ACTUAL_SHA=$(sha256sum "$WHL" | awk '{print $1}')
+          echo "3.3.0 early wheel: $WHL bytes=$ACTUAL_BYTES sha256=$ACTUAL_SHA"
+          if [ "$ACTUAL_BYTES" != "$WHEEL_BYTES" ] || [ "$ACTUAL_SHA" != "$WHEEL_SHA256" ]; then
+            echo "Wheel mismatch: expected ($WHEEL_BYTES, $WHEEL_SHA256) got ($ACTUAL_BYTES, $ACTUAL_SHA)" >&2
+            exit 1
+          fi
+          echo "VERIFIED_WHL=$WHL" >> "$GITHUB_ENV"
+
+          # Standard clean venv for Path 2 / other cells / manifest lookup
+          uv venv --python 3.12 .venv-v330
+          uv pip install --python .venv-v330/bin/python "$WHL"
+          PY_330="$PWD/.venv-v330/bin/python"
+          (cd /tmp && "$PY_330" -c "import vibe, importlib.metadata; print('WHEEL_VIBE:', vibe.__file__, 'VER:', importlib.metadata.version('avibe-os'))")
+          echo "AVIBE_RC9_PYTHON=$PY_330" >> "$GITHUB_ENV"
+          echo "AVIBE_CHILD_PYTHON=$PY_330" >> "$GITHUB_ENV"
+          echo "AVIBE_SMOKE_PYTHON=$PY_330" >> "$GITHUB_ENV"
+          echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+
+      - name: Row 3 REAL install.sh fresh install into isolated HOME/AVIBE_HOME (no uv pip!)
+        if: matrix.use_install_sh == '1'
+        run: |
+          set -euo pipefail
+          ISO_ROOT="/tmp/v330-installsh-home"
+          rm -rf "$ISO_ROOT"
+          mkdir -p -m 0700 "$ISO_ROOT/profile/.local/bin" "$ISO_ROOT/avibe_home" "$ISO_ROOT/tmp"
+          INSTALL_SH_SHA=$(sha256sum install.sh | awk '{print $1}')
+          echo "Running real 1b6f1477 install.sh (sha256=$INSTALL_SH_SHA) with AVIBE_INSTALL_PACKAGE_SPEC=$VERIFIED_WHL"
+          env -i \
+            PATH="$ISO_ROOT/profile/.local/bin:$(dirname "$(which uv)"):$(dirname "$(which node)"):$(dirname "$(which python3)"):/usr/local/bin:/usr/bin:/bin" \
+            HOME="$ISO_ROOT/profile" \
+            AVIBE_HOME="$ISO_ROOT/avibe_home" \
+            TMPDIR="$ISO_ROOT/tmp" \
+            LANG=C.UTF-8 \
+            AVIBE_INSTALL_PACKAGE_SPEC="$VERIFIED_WHL" \
+            VIBE_INSTALL_SKIP_ASKILL=1 \
+            VIBE_INSTALL_SKIP_SHOW_RUNTIME=1 \
+            VIBE_INSTALL_SKIP_NODE=1 \
+            bash ./install.sh
+          VIBE_LAUNCHER="$ISO_ROOT/profile/.local/bin/vibe"
+          ls -la "$VIBE_LAUNCHER" "$ISO_ROOT/profile/.local/bin/.vibe.avibe-generation"
+          GEN_DIR="$(cat "$ISO_ROOT/profile/.local/bin/.vibe.avibe-generation")"
+          echo "INSTALL_SH_GENERATION=$GEN_DIR"
+          test -d "$GEN_DIR"
+          test ! -e "$GEN_DIR/.avibe-installing"
+          VIBE_VER="$(env -u PYTHONPATH -u PYTHONHOME HOME="$ISO_ROOT/profile" AVIBE_HOME="$ISO_ROOT/avibe_home" "$VIBE_LAUNCHER" version)"
+          echo "INSTALL_SH_VIBE_VERSION=$VIBE_VER"
+          test "$VIBE_VER" = "avibe-os 3.3.0"
+          echo "AVIBE_INSTALL_SH_BIN=$VIBE_LAUNCHER" >> "$GITHUB_ENV"
+          echo "AVIBE_INSTALL_SH_HOME=$ISO_ROOT/avibe_home" >> "$GITHUB_ENV"
+          echo "AVIBE_INSTALL_SH_USER_HOME=$ISO_ROOT/profile" >> "$GITHUB_ENV"
+
+      - name: Install UI & Playwright browser (${{ matrix.browser }})
+        working-directory: ui
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps ${{ matrix.browser }}
+
+      - name: Run 3.3.0 ${{ matrix.label }}
+        working-directory: ui
+        env:
+          FTM_DEVICE: ${{ matrix.device }}
+          FTM_LANG: ${{ matrix.lang }}
+          FTM_LABEL: ${{ matrix.label }}
+          FTM_USE_INSTALL_SH_HOME: ${{ matrix.use_install_sh }}
+          FTM_HOLD_ENGINE: ${{ matrix.hold_engine }}
+          FTM_ENGINE_CACHE_DIR: /tmp/v330-engine-cache
+        run: |
+          npx playwright test --config=playwright.rc37-row5.config.ts \
+            --project=${{ matrix.browser }} \
+            e2e/main-flow-smoke/${{ matrix.spec }} \
+            --grep "${{ matrix.grep }}"
+
+      - name: Upload 3.3.0 ${{ matrix.label }} artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d196a052
+        with:
+          name: v330-${{ matrix.label }}
+          path: |
+            ui/e2e/.artifacts/ftm-reports
+            ui/e2e/.artifacts/rc3011-pw
+          retention-days: 3
