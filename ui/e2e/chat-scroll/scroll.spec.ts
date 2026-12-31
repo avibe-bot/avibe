@@ -615,6 +615,13 @@ async function pullUp(page: Page, distance: number, browserName: string) {
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await cdp.detach();
 }
+/** The movement his finger gave the page is over. */
+const untilStill = (page: Page) => expect.poll(async () => {
+  const top = () => transcript(page).evaluate((el) => el.scrollTop);
+  const last = await top();
+  await page.waitForTimeout(400);
+  return (await top()) === last;
+}).toBe(true);
 async function openFromCard(page: Page, browserName: string, query = '') {
   await open(page, `reader=local&images=0&inbox=1&unread=1&longReply=1&activity=1&bootHold=1${query}`);
   expect(await rowsDrawn(page)).toBe(1);
@@ -625,14 +632,8 @@ async function openFromCard(page: Page, browserName: string, query = '') {
 for (const [name, query] of [['', ''], [' that turns out to show what it answers', '&quote=1'], [' in the size this instance shows it in', '&fontSize=20']]) {
   test(`the message a chat opened on${name} stays under the reader's eyes when the history lands above it`, async ({ page, browserName }) => {
     await openFromCard(page, browserName, query);
-    // At rest: where they read has stood for a moment.
-    let before = (await reading(page))!;
-    await expect.poll(async () => {
-      const last = before;
-      await page.waitForTimeout(400);
-      before = (await reading(page))!;
-      return before.words === last.words && before.top === last.top;
-    }).toBe(true);
+    await untilStill(page);
+    const before = (await reading(page))!;
     await page.evaluate(() => window.__scrollLab.releaseBoot());
     await expect.poll(() => rowsDrawn(page)).toBeGreaterThan(20);
     await page.waitForTimeout(900);
@@ -733,6 +734,7 @@ test('a notification tapped for a chat already open and scrolled up brings its n
   await open(page, 'delay=0&images=0');
   await pullUp(page, 420, browserName);
   await expect.poll(() => fromBottom(page)).toBeGreaterThan(300);
+  await untilStill(page);
   await page.evaluate(() => window.__scrollLab.navigate('/chat/sesscrolllab01?msg=msg_00400&from=notification'));
   await expect.poll(() => fromBottom(page)).toBeLessThan(1);
 });
