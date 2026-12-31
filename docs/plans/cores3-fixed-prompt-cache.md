@@ -29,10 +29,14 @@ The host stores a bounded set of private files under
 prompt, language, rendered name (only when spoken), exact text and requested
 voice. The server's opaque validator binds the effective voice and
 configuration. No credentials or user input go to disk. Verify the key,
-record integrity and WAV before sending a validator. Treat broken records or unavailable storage as misses. Binding and
-pairing changes make prior entries ineligible; old files age out under the same
-limits. The directory is owner-only (0700), with 0600 records. Serialize updates
-under the directory lock and atomically replace a single file containing the
+record integrity and WAV before sending a validator. Treat broken records or
+unavailable storage as misses. The key uses the resolved pairing identity and
+the sealed credential generation, when present. Re-pairing with a new
+credential on the same instance makes prior entries ineligible and withholds
+any fixed audio prepared under the previous pairing. Neither the credential
+nor the pairing fingerprint is stored as a separate field. Old files age out
+under the same limits. The directory is owner-only (0700), with 0600 records.
+Serialize updates under the directory lock and atomically replace a single file containing the
 validator, WAV and a key-bound checksum. Reject links, cap storage at 32 files
 and 8 MiB including temporary writes, and evict the oldest writes first. The
 only ignored foreign entry is Finder's regular, single-link, user-owned
@@ -63,6 +67,12 @@ cold and warm requests, change the effective cloud voice and local identity,
 reject malformed or unauthorized hits, and verify that only matched drains
 settle results. Exercise old clients, damaged storage, concurrent writers and
 cancellation. Report simulated timing separately from production latency.
+
+Keep the instance, board binding and voice unchanged when replacing a plaintext
+pairing credential. The next POST must omit the old validator, and a clip
+already prepared before the change must be withheld before `tts/start`.
+Separately, return a matching 204 with no bytes but invalid body framing to
+exercise the host's own framing checks.
 
 Run `pytest -q -s tests/test_device_prompt_cache.py` with the isolated managed
 listener fixture and a local Opus library. The timing case measures from the

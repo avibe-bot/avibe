@@ -17,6 +17,7 @@ from sqlalchemy import select
 
 from config import paths
 from config.v2_config import V2Config
+from core.audio_asr import AudioAsrService
 from core.bots import BotService
 from core.control_requests import new_request
 from core.handlers import device_prompt_cache as cache
@@ -38,21 +39,25 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="P
 HEADER = "X-Avibe-Speech-Config"
 FIRST = "v1:" + "a" * 64
 SECOND = "v1:" + "b" * 64
+_RESOLVE_RUNTIME = AudioAsrService._runtime_config
 
 
 @pytest.fixture
 async def cloud(device_runtime, monkeypatch):
     runtime = device_runtime
-    fake = SimpleNamespace(requests=[], digest=FIRST, text="", delay=0, override=None, syntheses=0,
-                           instance_id="fixture-instance", device_secret="fixture-secret")
+    pairing = runtime.controller.config.remote_access.vibe_cloud
+    pairing.enabled = True
+    pairing.instance_id = "fixture-instance"
+    pairing.instance_secret = "fixture-secret"
+    fake = SimpleNamespace(requests=[], digest=FIRST, text="", delay=0, override=None, syntheses=0, pairing=pairing)
 
     async def transcribe(request):
         assert await request.read()
         return web.json_response({"text": fake.text})
 
     async def speech(request):
-        assert request.headers["X-Vibe-Instance-Id"] == fake.instance_id
-        assert request.headers["X-Vibe-Device-Secret"] == fake.device_secret
+        assert request.headers["X-Vibe-Instance-Id"] == pairing.instance_id
+        assert request.headers["X-Vibe-Device-Secret"] == pairing.instance_secret
         assert "Authorization" not in request.headers
         assert "X-Avibe-Speech-Use" not in request.headers
         assert request.headers.get("Accept") != "audio/mpeg"
@@ -72,9 +77,10 @@ async def cloud(device_runtime, monkeypatch):
     app.router.add_post("/v1/audio/transcriptions", transcribe)
     app.router.add_post("/v1/audio/speech", speech)
     runner, port = await site(app)
-    fake.base_url = f"http://127.0.0.1:{port}"
+    pairing.backend_url = f"http://127.0.0.1:{port}"
     monkeypatch.setattr("core.handlers.device_voice.cloud_audio", cloud_audio)
-    monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: fake)
+    # Replace the inherited fixed runtime stub with the real plaintext resolver.
+    monkeypatch.setattr(AudioAsrService, "_runtime_config", _RESOLVE_RUNTIME)
     runtime.controller.config.audio_asr.enabled = True
     fake.observed = _host_observer(monkeypatch)
     fake.cache = paths.get_state_dir() / "device-prompt-cache/v1"
@@ -127,10 +133,26 @@ async def test_fixed_prompt_one_post_per_turn_and_current_voice(cloud, device_ru
     runtime.controller.config.language = "zh"
     await speak(cloud, runtime)
     assert cloud.requests[-1][1] == []
-    cloud.instance_id = "different-instance"
+    cloud.pairing.instance_id = "different-instance"
     await speak(cloud, runtime)
     assert cloud.requests[-1][1] == []
     assert all(b"fixture-secret" not in path.read_bytes() for path in cloud.cache.iterdir())
+
+
+async def test_same_instance_repair_has_its_own_cache(cloud, device_runtime):
+    assert cloud.pairing.instance_secret_generation is None
+    await speak(cloud, device_runtime)
+    await speak(cloud, device_runtime)
+    cloud.pairing.instance_secret = "replacement-fixture-secret"
+    await speak(cloud, device_runtime)
+    await speak(cloud, device_runtime)
+    assert [sent for _, sent in cloud.requests] == [[], [FIRST], [], [FIRST]]
+    assert cloud.syntheses == 2
+    assert len(list(cloud.cache.iterdir())) == 2
+    assert [args["phase"] for _, args, _, _ in cloud.observed["calls"] if args["action"] == "playback"] == [
+        "started", "drained",
+    ] * 4
+    assert not _durable_rows(device_runtime)[1]
 
 
 @pytest.mark.parametrize("body", [MULTI, NOTICE])
@@ -532,7 +554,8 @@ async def test_revoked_or_mismatched_hit_never_reaches_the_board(cloud, device_r
     assert not _durable_rows(runtime)[1]
 
 
-async def test_voice_change_after_cloud_confirmation_refuses_prepared_audio(cloud, device_runtime, monkeypatch):
+@pytest.mark.parametrize("change", ["voice", "same_instance_repair"])
+async def test_change_after_cloud_confirmation_refuses_prepared_audio(cloud, device_runtime, monkeypatch, change):
     runtime = device_runtime
     await speak(cloud, runtime)
     owner = runtime.controller.device_sessions
@@ -540,8 +563,11 @@ async def test_voice_change_after_cloud_confirmation_refuses_prepared_audio(clou
 
     async def change_before_playback(*args, **kwargs):
         if kwargs.get("phase") == "started":
-            with BotService() as bots:
-                bots.update_bot("main", voice="xunanchuan_v3.1")
+            if change == "voice":
+                with BotService() as bots:
+                    bots.update_bot("main", voice="xunanchuan_v3.1")
+            else:
+                cloud.pairing.instance_secret = "replacement-fixture-secret"
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(owner, "playback", change_before_playback)
@@ -549,6 +575,7 @@ async def test_voice_change_after_cloud_confirmation_refuses_prepared_audio(clou
     assert cloud.requests[-1][1] == [FIRST]
     assert [payload.get("reason") for _, args, _, payload in cloud.observed["calls"]
             if args["action"] == "playback"] == [None, None, "speech_withheld"]
+    assert not _durable_rows(runtime)[1]
 
 
 async def test_old_listener_synthesizes_even_when_the_host_has_a_fixed_prompt(receipt_owner, monkeypatch):
@@ -569,12 +596,18 @@ async def test_old_listener_synthesizes_even_when_the_host_has_a_fixed_prompt(re
         assert sent == [None, None]
 
 
-async def test_malformed_204_with_a_body_is_not_a_hit():
+@pytest.mark.parametrize("framing", ["Content-Length: 3", "Transfer-Encoding: chunked"])
+async def test_bodyless_204_with_invalid_framing_is_not_a_hit(framing):
+    requests = []
+
     async def reply(reader, writer):
-        await reader.readuntil(b"\r\n\r\n")
-        writer.write(f"HTTP/1.1 204 No Content\r\n{HEADER}: {FIRST}\r\nContent-Length: 3\r\n\r\nbad".encode())
-        await writer.drain()
-        writer.close()
+        try:
+            requests.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(f"HTTP/1.1 204 No Content\r\n{HEADER}: {FIRST}\r\n{framing}\r\nConnection: close\r\n\r\n".encode())
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
     paths.get_state_dir().mkdir(parents=True, exist_ok=True)
     await cache.save("a" * 64, FIRST, audio())
@@ -582,8 +615,11 @@ async def test_malformed_204_with_a_body_is_not_a_hit():
     async with server:
         port = server.sockets[0].getsockname()[1]
         runtime = SimpleNamespace(base_url=f"http://127.0.0.1:{port}", instance_id="test", device_secret="test")
-        with pytest.raises(VoiceUpstreamFailure):
+        with pytest.raises(VoiceUpstreamFailure, match="voice_upstream_unavailable") as failure:
             await synth(runtime)
+    assert failure.value.detail == 204
+    assert len(requests) == 1
+    assert f"{HEADER}: {FIRST}\r\n".encode() in requests[0]
 
 
 async def test_unpair_during_validation_cannot_release_or_reuse_the_previous_binding(receipt_owner, monkeypatch):

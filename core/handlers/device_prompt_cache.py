@@ -12,6 +12,7 @@ import stat
 import time
 
 from config import paths
+from vibe.account_session_revoke import pairing_epoch_for_identity
 
 HEADER = "X-Avibe-Speech-Config"
 VALIDATOR = re.compile(r"v1:[0-9a-f]{64}")
@@ -37,7 +38,8 @@ class Prompt:
 
 def scope(config, runtime):
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
-    return runtime.base_url, runtime.instance_id, getattr(cloud, "instance_secret_generation", None)
+    pairing = pairing_epoch_for_identity(runtime.base_url, runtime.instance_id, runtime.device_secret)
+    return runtime.base_url, runtime.instance_id, getattr(cloud, "instance_secret_generation", None), pairing
 
 
 def key_for(binding, prompt, text, voice, current_scope):
