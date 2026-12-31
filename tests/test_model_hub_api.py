@@ -2356,6 +2356,8 @@ def test_runtime_status_reports_observed_not_installed_state(tmp_path):
         "health": "not_installed",
         "last_check": None,
         "error_key": None,
+        "error_reason": None,
+        "download_progress": None,
     }
 
 
@@ -2403,8 +2405,58 @@ def test_runtime_install_enters_one_idempotent_server_owned_job(tmp_path):
         "health": "installing",
         "last_check": None,
         "error_key": None,
+        "error_reason": None,
+        "download_progress": None,
     }
     _assert_valid("runtime-dependency.schema.json", first)
+
+
+@pytest.mark.asyncio
+async def test_runtime_status_carries_download_progress_and_stopped_download_reason(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._FETCH_WAITS_S", (30,))
+    adapter = FakeAdapter()
+    adapter.health = EngineHealth.NOT_INSTALLED
+    progress = {"downloaded_bytes": 23_000_000, "total_bytes": 54_000_000}
+
+    async def status_with_progress():
+        return EngineStatus(
+            health=adapter.health,
+            installed_version=None,
+            verified=False,
+            listen_host="127.0.0.1",
+            listen_port=None,
+            last_check_iso=None,
+            download_progress=progress,
+        )
+
+    adapter.status = status_with_progress
+    service = ModelHubService(
+        store=MemoryStore(),
+        adapter=adapter,
+        events=BoundedEventLog(tmp_path / "events.json"),
+        oauth_flows=OAuthFlowRegistry(tmp_path / "oauth_flows.json"),
+        revocations=CredentialRevocationJournal(tmp_path / "revocations.json"),
+    )
+
+    fetching = await service.runtime_status()
+    assert fetching["status"]["health"] == "not_installed"
+    assert fetching["status"]["download_progress"] == progress
+    assert fetching["status"]["error_reason"] is None
+    _assert_valid("runtime-dependency.schema.json", fetching)
+
+    # When offline download fails during startup resume, status carries the exact reason token.
+    progress = None
+    _crossed_starts(adapter, 1, "model_hub_engine_archive_download_failed")
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(service._runtime_resume_task, 2)
+    try:
+        stopped = await service.runtime_status()
+        assert stopped["status"]["health"] == "down"
+        assert stopped["status"]["download_progress"] is None
+        assert stopped["status"]["error_reason"] == "model_hub_engine_archive_download_failed"
+        _assert_valid("runtime-dependency.schema.json", stopped)
+    finally:
+        await service.stop()
 
 
 @pytest.mark.parametrize(

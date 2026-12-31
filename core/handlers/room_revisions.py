@@ -83,7 +83,7 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
             return _refused('invalid_request')
         if not address.answers:
             return _refused('invalid_request')
-        if not (sid := spoken_in(bot_sid, as_called(conn, bot_sid, address.name))):
+        if not (sid := spoken_in(bot_sid, as_called(conn, bot_sid, address.name), conn=conn)):
             return _refused('not_yours', ref=ref)
         if sid != bot_sid and person_of(conn, sid) == bot_sid and put_away(conn, [sid]):
             facts = put_away_for(conn, default_authorization_context(), [sid])

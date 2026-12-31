@@ -150,4 +150,24 @@ describe('usePartnerRoute live updates on Home', () => {
     rerender(<Probe of={null} />);
     expect(screen.getByTestId('home-route').getAttribute('data-model')).toBe('');
   });
+
+  it('follows onBotsChanged for a promoted partner with a kept ses… Session id', async () => {
+    const { notePartnerSessions } = await import('../../../lib/bots');
+    notePartnerSessions([
+      { handle: 'designer', display_name: 'Designer', session_id: 'seskept1234567', builtin: false, avatar: null, role: '', agent_name: 'designer' },
+    ]);
+    try {
+      let currentModel = 'model-v1';
+      mocks.api.getSession.mockImplementation(async (id: string) =>
+        makeMainSession({ id, agent_name: 'designer', model: currentModel }),
+      );
+      render(<Probe of="seskept1234567" />);
+      await waitFor(() => expect(screen.getByTestId('home-route').getAttribute('data-model')).toBe('model-v1'));
+      currentModel = 'model-v2';
+      act(() => mocks.handlers?.onBotsChanged?.({ handle: 'designer' }));
+      await waitFor(() => expect(screen.getByTestId('home-route').getAttribute('data-model')).toBe('model-v2'));
+    } finally {
+      notePartnerSessions([]);
+    }
+  });
 });

@@ -285,6 +285,23 @@ def bots_set():
     return jsonify({"ok": True, "bot": bot.to_payload()})
 
 
+def bots_from_chat():
+    from core.bots import BotService
+
+    payload = request.json or {}
+    try:
+        context = _ui_server()._bot_manager_context()
+        with BotService() as service:
+            bot, _transition = service.promote_chat(
+                str(payload.get("session_id") or ""),
+                display_name=payload.get("display_name"),
+                authorization_context=context,
+            )
+    except Exception as exc:
+        return _bot_error_response(exc)
+    return jsonify({"ok": True, "bot": bot.to_payload()}), 201
+
+
 async def bots_handle_suggestion():
     """A free handle for a new Bot and where it came from: ``model`` or ``transliteration`` (D2)."""
 
@@ -361,8 +378,16 @@ def bots_remove(handle):
             bot = service.remove_bot(handle, authorization_context=context)
     except Exception as exc:
         return _bot_error_response(exc)
-    return jsonify({"ok": True, "removed": bot.handle, "agent_name": bot.agent.name,
-                    "session_id": bot.session_id, "counts": bot.removal_counts})
+    response = {
+        "ok": True,
+        "removed": bot.handle,
+        "agent_name": bot.agent.name,
+        "session_id": bot.session_id,
+        "counts": bot.removal_counts,
+    }
+    if bot.returned_chat:
+        response["returned_chat"] = bot.returned_chat
+    return jsonify(response)
 
 
 async def bots_avatar_upload(handle: str, starlette_request: FastAPIRequest):
@@ -425,6 +450,7 @@ def register_agents_bots_routes(app) -> None:
     app.route("/api/bots/<handle>/card", methods=["GET"])(bot_card)
     app.route("/api/bots", methods=["POST"])(bots_create)
     app.route("/api/bots/set", methods=["POST"])(bots_set)
+    app.route("/api/bots/from-chat", methods=["POST"])(bots_from_chat)
     app.route("/api/bots/handle-suggestion", methods=["POST"])(bots_handle_suggestion)
     app.route("/api/bots/<handle>", methods=["PATCH"])(bots_update)
     app.route("/api/bots/<handle>/remove-preview", methods=["GET"])(bots_removal_preview)

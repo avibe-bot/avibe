@@ -68,6 +68,16 @@ def test_seals_and_opens_with_its_own_key_file(sealed):
     assert restart_supervisor.remote_restart_refusal() is None
 
 
+def test_a_key_file_cut_short_is_replaced_once_everything_is_sealed_anew(sealed):
+    key = system.remote_key_home() / 'machine.key'
+    key.write_bytes(key.read_bytes()[:7])
+    assert reopen(sealed)[1].state == 'needs_reentry'
+    system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
+        {item.key: 'again-' + item.field for item in system.REMOTE_FIELDS})
+    cloud, status = reopen(V2Config.load())
+    assert not status.error and cloud.tunnel_token == 'again-tunnel_token' and key.stat().st_size == 32
+
+
 def test_a_copied_home_opens_again(sealed):
     """A plain copy: open modes on POSIX, the entries of the new place on Windows."""
     home = system.remote_key_home()

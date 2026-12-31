@@ -634,7 +634,6 @@ def asr_telemetry():
         "stopToInsertionMs",
         "firstPreviewMs",
         "stopToFinalMs",
-        "tokenMs",
         "wsOpenMs",
         "readyMs",
         "voicedReadings",
@@ -672,6 +671,17 @@ def asr_telemetry():
         if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 10**12:
             return jsonify({"error": "invalid_field", "field": key}), 400
         sanitized[key] = value
+
+    # Accept legacy `tokenMs` from clients without changing their wire contract,
+    # but persist it under `mintMs` so the log redactor never treats the key as
+    # a credential and truncates the JSON line.
+    for key in ("tokenMs", "mintMs"):
+        if key not in payload:
+            continue
+        value = payload[key]
+        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 10**12:
+            return jsonify({"error": "invalid_field", "field": key}), 400
+        sanitized["mintMs"] = value
 
     if "peakDbfs" in payload:
         peak_dbfs = payload["peakDbfs"]
