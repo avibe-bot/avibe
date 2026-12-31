@@ -27,7 +27,7 @@ PAGE, NAME = "https://confirm.avibe.bot", "confirm.avibe.bot"
 MOST, MOST_WRONG = 5, 5
 ASK_SECONDS = 120
 MAKE, PROVE = "make", "prove"
-_ADDRESS = re.compile(r"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.avibe\.bot)")
+_ADDRESS = re.compile(r"https://([a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?-app\.avibe\.bot)")  # As the page has it, too.
 
 
 class Ask(NamedTuple):

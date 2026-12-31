@@ -1,6 +1,7 @@
 """The owner's passkey as third way in. Every signature is a real one; what a page of somebody else could try is tried."""
 import json
 from pathlib import Path
+import re
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
@@ -23,7 +24,13 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture
-def db(install, his):  # noqa: F811
+def short_name(monkeypatch):
+    """The Avibe of the shared fixtures is called alex.avibe.bot; which names there are is asked on its own below."""
+    monkeypatch.setattr(passkeys, "_ADDRESS", re.compile(r"https://(alex\.avibe\.bot)"))
+
+
+@pytest.fixture
+def db(install, his, short_name):  # noqa: F811
     """One write at a time, as home does it."""
     class Home:
         binding = remote_access.device_binding(install)
@@ -217,9 +224,10 @@ def test_they_go_with_the_pairing(install, monkeypatch, db):  # noqa: F811
         assert not conn.execute(select(asks)).all() and not passkeys.listed(conn, db.binding)
 
 
-@pytest.mark.parametrize("url,name", [("https://alex.avibe.bot", "alex.avibe.bot"), ("https://Alex.avibe.bot/", "alex.avibe.bot"), ("https://ai.firm.example", None),
-                                      ("https://a.b.avibe.bot", None), ("http://alex.avibe.bot", None), ("https://alex.avibe.bot.evil.example", None),
-                                      ("https://alex.avibe.bot:444", None), ("https://avibe.bot", None), ("", None), (None, None), ("https://x@alex.avibe.bot", None)])
+@pytest.mark.parametrize("url,name", [("https://alex-app.avibe.bot", "alex-app.avibe.bot"), ("https://Alex-app.avibe.bot/", "alex-app.avibe.bot"), ("https://ai.firm.example", None),
+                                      ("https://a.b-app.avibe.bot", None), ("http://alex-app.avibe.bot", None), ("https://alex-app.avibe.bot.evil.example", None),
+                                      ("https://alex-app.avibe.bot:444", None), ("https://avibe.bot", None), ("", None), (None, None), ("https://x@alex-app.avibe.bot", None),
+                                      ("https://sandbox.avibe.bot", None), ("https://dl.avibe.bot", None), ("https://app.avibe.bot", None), ("https://-app.avibe.bot", None)])
 def test_only_an_avibes_own_name_is_signed(url, name):
     assert passkeys.address(url) == name
 
@@ -266,7 +274,7 @@ def handed(url):
 
 
 @pytest.fixture
-def here(install, monkeypatch):  # noqa: F811
+def here(install, monkeypatch, short_name):  # noqa: F811
     """The person at the computer, and an Agent there."""
     from vibe.local_caller import Caller
 
@@ -282,6 +290,16 @@ def make_here(person, key):
     assert (given["do"], given["at"], given["port"]) == ("make", NAME, "5123")
     answer = key.made(passkeys.signs("make", NAME, raw(given["n"])), raw(given["user"]))
     return post(person, "/api/devices/passkeys", {"answer": answer}, base=HERE).get_json(), given
+
+
+def test_who_opened_it_as_localhost_comes_back_to_the_same_computer(install, monkeypatch, his, here):  # noqa: F811
+    """The page leads back to 127.0.0.1, another origin than the one he pressed at: nothing of the browser is asked of him there."""
+    key, local = Passkey(), "http://localhost:5123"
+    given = handed(post(here(), "/api/devices/passkeys/ask", base=local).get_json()["go"])
+    assert given["port"] == "5123"
+    answer = key.made(passkeys.signs("make", NAME, raw(given["n"])), raw(given["user"]))
+    assert post(here(), "/api/devices/passkeys", {"answer": answer}, base=HERE).get_json() == {"state": "made"}
+    assert len(here().get("/api/devices/passkeys", base_url=local).get_json()["keys"]) == 1
 
 
 def test_from_the_waiting_page_to_the_inbox(install, monkeypatch, his, here):  # noqa: F811
@@ -355,6 +373,7 @@ def test_not_for_an_organization_nor_under_a_domain_of_its_own(install, monkeypa
     install.remote_access.vibe_cloud.public_url = "https://ai.firm.example"
     install.save()
     assert post(person, "/api/devices/passkeys/ask", base=HERE).status_code == 409
+    assert person.get("/api/devices/passkeys", base_url=HERE).get_json()["offered"] is False
 
 
 def test_without_the_switch_and_without_a_key_nothing_is_offered(install, monkeypatch, here):  # noqa: F811
