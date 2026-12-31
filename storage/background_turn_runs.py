@@ -102,6 +102,11 @@ def _publish_run_rows_updated(rows: list[Any]) -> None:
                     )
                 )
             )
+            source_session_id = None
+            if row.get("source_kind") == "agent":
+                source_session_id = row.get("source_actor")
+            elif row.get("source_kind") == "callback" and isinstance(metadata, dict):
+                source_session_id = metadata.get("source_session_id")
             payload = RunUpdateHint(
                 run_updated_payload(
                     run_id=run_id,
@@ -121,7 +126,7 @@ def _publish_run_rows_updated(rows: list[Any]) -> None:
                 ),
                 has_pending_callback=has_pending_callback,
                 has_owed_failure_notice=has_owed_failure_notice,
-                source_session_id=row.get("source_actor") if row.get("source_kind") == "agent" else None,
+                source_session_id=source_session_id if isinstance(source_session_id, str) else None,
             )
             bus.publish(RUNS_UPDATED_EVENT, payload)
             if not is_controller_process():

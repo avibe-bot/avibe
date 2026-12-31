@@ -766,7 +766,12 @@ class RuntimeWorkSupervisor:
             return
         try:
             if RuntimeWorkLane.DELEGATION_SAFETY_NET in lanes:
-                session_id = str(_payload.get("session_id") or "") if isinstance(_payload, dict) else None
+                # The JSON bridge drops the local source hint. A cancel at C
+                # may release B's outgoing letter, so C alone cannot rule it out.
+                if event_type == RUNS_UPDATED_EVENT and not isinstance(_payload, RunUpdateHint):
+                    session_id = None
+                else:
+                    session_id = str(_payload.get("session_id") or "")
                 source = _payload.source_session_id if isinstance(_payload, RunUpdateHint) else None
                 loop.call_soon_threadsafe(self._notify_session_on_loop, lanes, session_id, source)
             elif RuntimeWorkLane.MAIL_NOTICES in lanes:

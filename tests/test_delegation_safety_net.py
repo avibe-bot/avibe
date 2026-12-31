@@ -1708,11 +1708,12 @@ def test_notice_header_is_single_sanitized_harness_line(harness, recipient):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["startup", "orphan", "turn_last", "lost_wake"])
+@pytest.mark.parametrize("recovery", ["startup", "orphan", "turn_last", "lost_wake", "callback", "outgoing", "bridge"])
 async def test_supervisor_recovers_idle_pair(harness, monkeypatch, recovery):
     """HFR-152/155: a dead worker wakes its sender now; a dropped hint takes one normal tick."""
     from core import inbox_events
     from core.session_turns import SessionTurnManager
+    from storage.background_turn_runs import _publish_run_rows_updated
 
     h = harness
     monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", True)
@@ -1752,6 +1753,9 @@ async def test_supervisor_recovers_idle_pair(harness, monkeypatch, recovery):
     try:
         await asyncio.wait_for(drained(), 2)
         if recovery != "startup":
+            if recovery == "bridge":
+                inbox_events.publish_run_updated(run_id="previous", session_id="sesD", status="canceled")
+                await asyncio.wait_for(drained(), 2)
             assert scans == [[]]
             turn = _accept(h, run, finish=False)
             await SessionTurnManager(h.service.controller)._publish_materialized_delivery_async("msg_" + run.id)
@@ -1759,9 +1763,10 @@ async def test_supervisor_recovers_idle_pair(harness, monkeypatch, recovery):
             assert scans == [[], [run.id]] and not _notices(h)
 
             # Neither an unrelated terminal Run nor queue or Watch traffic is a wake.
-            inbox_events.bus.publish("runs.updated", {
-                "run_id": "other", "session_id": "sesD", "run_type": "agent_run", "status": "succeeded",
-            })
+            _publish_run_rows_updated([{
+                "id": "other", "session_id": "sesD", "run_type": "agent_run", "status": "succeeded",
+                "source_kind": "agent", "source_actor": "sesC",
+            }])
             inbox_events.bus.publish("session.status", {"session_id": "sesD", "agent_status": "idle"})
             inbox_events.bus.publish("queue.updated", {"session_id": "sesB"})
             inbox_events.publish_definitions_updated(definition_type="watch")
@@ -1787,6 +1792,26 @@ async def test_supervisor_recovers_idle_pair(harness, monkeypatch, recovery):
                     deliveries.terminalize_turn(conn, turn, outcome="completed", settled_by="terminal_result",
                                                 evidence_kind="terminal_result")
                 inbox_events.bus.publish("session.status", {"session_id": "sesB", "agent_status": "idle"})
+            elif recovery in ("outgoing", "bridge", "callback"):
+                # A pending return or outbound letter blocks the notice even
+                # though its Run belongs to another Session. Cancel before acceptance.
+                if recovery == "callback":
+                    pending = h.requests.enqueue_agent_run(
+                        message="Callback", session_id="sesA", session_policy="existing", agent_backend="vibey",
+                        source_kind="callback", parent_run_id=run.id, source_actor=run.id,
+                        metadata={"source_session_id": "sesB"},
+                    )
+                else:
+                    pending = _send(h, sender="sesB", recipient="sesC")
+                _finish(h, turn, [run])
+                inbox_events.bus.publish("session.status", {"session_id": "sesB", "agent_status": "idle"})
+                await asyncio.wait_for(drained(), 2)
+                assert scans[-1] == [run.id] and len(scans) == 3 and not _notices(h)
+                if recovery == "bridge":
+                    # The JSON bridge keeps the public payload, not the local subclass.
+                    publish = inbox_events.bus.publish
+                    monkeypatch.setattr(inbox_events.bus, "publish", lambda event, data: publish(event, dict(data)))
+                h.requests.cancel_run(pending.id)
             else:
                 _finish(h, turn, [run])  # A durable commit with no event at all.
                 await asyncio.wait_for(drained(), 2)

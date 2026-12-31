@@ -41,10 +41,11 @@ class DelegationSafetyNet:
         recipients = self._recipients
         # Another Run in the same Session, or a letter it sent which never
         # reached its destination, can be the last thing holding a notice back.
-        return (
-            recipients is None or not session_id or session_id in recipients
-            or source_session_id in recipients
-        )
+        if recipients is None:
+            return True
+        if not session_id:
+            return bool(recipients)
+        return session_id in recipients or source_session_id in recipients
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         store = self.service.request_store.sqlite_backend
