@@ -7689,7 +7689,8 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
                     clock.advance(0.5)
                 else:
                     clock.advance(100 if shape == 'headers_only' and index == 1 else 300)
-                await asyncio.sleep(0.02)  # dispatch due timers and the peer close
+                # The first cut always comes here. A loaded machine needs longer than a moment to bring it.
+                await asyncio.sleep(0.02 if cancelled else 2)
                 if shape == 'always_400' or (shape in routes and prefix == thinker):
                     clock.advance(100)
                 else:

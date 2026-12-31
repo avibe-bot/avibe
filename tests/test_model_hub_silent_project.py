@@ -191,16 +191,21 @@ def test_an_import_takes_what_it_can_see_and_names_the_silent_project(silent, tw
 
 
 @pytest.mark.parametrize("clean", [True, False])
-def test_a_line_of_the_shell_stays_for_a_silent_project_and_is_listed_again_with_it(silent, two_projects, monkeypatch, tmp_path, clean):
+@pytest.mark.parametrize("name", ["OPENAI_API_KEY", "DEEPSEEK_API_KEY"])  # The second is a key only because a file refers to it.
+def test_a_line_of_the_shell_stays_for_a_silent_project_and_is_listed_again_with_it(
+    silent, two_projects, monkeypatch, tmp_path, clean, name,
+):
     from core.handlers.model_hub import service_usage_probe
 
     service, _, good, gone = two_projects
     monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
     shell, config = tmp_path / "native/.zshrc", good / "opencode.json"
-    line = 'export OPENAI_API_KEY="fixture-shell-key"\n'
+    line = f'export {name}="fixture-shell-key"\n'
     _write(shell, line)
-    _write(config, json.dumps({"provider": {"openai": {"options": {"apiKey": "{env:OPENAI_API_KEY}"}}}}))
-    _write(gone / "opencode.json", config.read_text())
+    _write(gone / "opencode.json", json.dumps({"provider": {"openai": {"options": {"apiKey": f"{{env:{name}}}"}}}}))
+    _write(config, json.dumps({"provider": {
+        "openai": {"options": {"apiKey": f"{{env:{name}}}"}}, "anthropic": {"options": {"apiKey": "fixture-plain-key"}},
+    }}))
 
     def importable():
         return [item for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
@@ -211,7 +216,8 @@ def test_a_line_of_the_shell_stays_for_a_silent_project_and_is_listed_again_with
         for _ in range(2):  # The second press is for an answer that was lost on its way.
             done = await service.migration_apply(ids, clean_api_keys=clean)
             assert (done["silent_projects"], done["shell_kept"]) == (["gone"], clean) and not importable()
-        assert shell.read_text() == line and ("OPENAI_API_KEY" in config.read_text()) is not clean
+        assert shell.read_text() == line and name in config.read_text()
+        assert ("fixture-plain-key" in config.read_text()) is not clean
         await asyncio.sleep(0.3)
         assert not importable() and service._absent_task.done() is not clean
         silent.root = None
@@ -223,14 +229,85 @@ def test_a_line_of_the_shell_stays_for_a_silent_project_and_is_listed_again_with
         if not clean:  # He left them all where they are, on purpose.
             assert listed == [far]
             return
-        assert far in listed and str(shell) in listed
+        assert {far, str(shell), str(config)} <= {*listed}
         done = await service.migration_apply([item["id"] for item in importable()], clean_api_keys=True)
         assert (done["silent_projects"], done["shell_kept"]) == ([], False)
 
     asyncio.run(scene())
     if clean:
-        assert "OPENAI_API_KEY" not in shell.read_text() + config.read_text() + (gone / "opencode.json").read_text()
-        assert not importable() and len(service.store.load().sources) == 3  # The shell's key serves Codex and OpenCode.
+        assert name not in shell.read_text() + config.read_text() + (gone / "opencode.json").read_text()
+        assert not importable() and len(service.store.load().sources) == 4  # One of them serves whoever names the shell's key.
+
+
+def test_projects_that_are_owed_something_are_asked_together_and_each_for_itself(silent, two_projects, monkeypatch, tmp_path):
+    """Three on one drive that is silent, later a file nobody may read in one of them."""
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+
+    service, adapter, good, gone = two_projects
+    drive, drawer = tmp_path / "drive", tmp_path / "in the drawer"
+    places = [drive / name for name in ("a", "b", "c")]
+    for place in places:
+        _write(place / ".claude/settings.json", _claude(f"fixture-{place.name}"))
+    service.migration_project_roots = lambda: (good, *places)
+    _cut_off(two_projects, monkeypatch, "prepared")
+    drive.rename(drawer)
+    real = migration_journal._read_regular
+
+    def refused(path):
+        if path.is_relative_to(places[0]):
+            raise PermissionError(13, "not yours")
+        return real(path)
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        assert len(_owed(service)) == 3
+        drawer.rename(drive)
+        silent.root = drive
+        began = time.monotonic()
+        await dispatch_model_hub_rpc(service, "migration_scan", {})
+        assert time.monotonic() - began < 6 and len(_owed(service)) == 3
+        silent.root = None
+        silent.answer()
+        with monkeypatch.context() as patch:
+            patch.setattr(migration_journal, "_read_regular", refused)
+            patch.setattr(migration_persisted, "_read_regular", refused)
+            await service.look_after_the_absent()
+        assert _owed(service) == [[str(places[0])]]
+        await service.look_after_the_absent()
+        assert _owed(service) == []
+        service.adapter.stop = AsyncMock()
+        await service.stop()
+
+    asyncio.run(scene())
+    assert not any(b"fixture-" in (place / ".claude/settings.json").read_bytes() for place in places)
+
+
+@pytest.mark.asyncio
+async def test_whoever_opens_the_window_when_the_project_is_back_sees_all_of_it_at_once(silent, two_projects, tmp_path):
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+
+    service, _, good, gone = two_projects
+    shell = tmp_path / "native/.zshrc"
+    _write(shell, 'export OPENAI_API_KEY="fixture-shell-key"\n')
+
+    async def opened():
+        began = time.monotonic()
+        rows = (await dispatch_model_hub_rpc(service, "migration_scan", {}))["items"]
+        assert time.monotonic() - began < 6
+        return [item["id"] for item in rows if item["proposed_action"] == "import"], {path for item in rows for path in item["source_paths"]}
+
+    silent.root = gone
+    ids, _ = await opened()
+    assert (await service.migration_apply(ids, clean_api_keys=True))["shell_kept"]
+    ids, paths = await opened()
+    assert not ids and str(shell) not in paths
+    silent.root = None
+    silent.answer()
+    ids, paths = await opened()  # The regular look comes once a minute.
+    assert len(ids) == 2 and {str(shell), str(gone / ".claude/settings.json")} <= paths
+    service.adapter.stop = AsyncMock()
+    await service.stop()
 
 
 def test_an_import_that_is_finished_by_a_second_press_still_names_whom_it_left_out(silent, two_projects, monkeypatch):
@@ -1234,6 +1311,45 @@ def test_a_variable_the_absent_project_may_name_stays_in_the_shell_start_file(tw
     asyncio.run(back())
     [found] = [item for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
     assert found["source_paths"] == [str(shell)] and _owed(service) == []
+
+
+def test_a_line_waits_for_every_project_that_was_away_at_one_start_or_another(two_projects, monkeypatch, tmp_path):
+    from core.handlers.model_hub import service_usage_probe
+
+    _, _, good, gone = two_projects
+    shell, drawer = tmp_path / "native/.zshrc", tmp_path / "in the drawer"
+    _write(shell, 'export OPENAI_API_KEY="fixture-shell-key"\n')
+    for project in (good, gone):
+        _write(project / "opencode.json", json.dumps({"provider": {"openai": {"options": {"apiKey": "{env:OPENAI_API_KEY}"}}}}))
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+
+    def waits():
+        kept = (service.migration_journal.load() or service.migration_journal.completed())["retained_native_ids"].values()
+        return [copy["listed_with"] for copy in kept if "listed_with" in copy]
+
+    async def start():
+        _new_process(service)
+        await service.recover_runtime_intent()
+
+    good.rename(drawer)
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_ensure_runtime_dependency", AsyncMock(side_effect=OSError("no engine")))
+        with pytest.raises(ModelHubError):
+            asyncio.run(start())
+    assert waits() == [[str(good)]] * 2  # For Codex and for OpenCode.
+    drawer.rename(good)
+    gone.rename(drawer)
+    monkeypatch.setattr(service_usage_probe, "_ABSENT_LOOK_S", 0.05)
+
+    async def scene():
+        await start()
+        assert service.migration_journal.load() is None and len(waits()) == 2 and all(str(gone) in each for each in waits())
+        drawer.rename(gone)
+        await asyncio.wait_for(asyncio.shield(service._absent_task), 15)
+
+    asyncio.run(scene())
+    found = [item for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
+    assert waits() == [] and str(shell) in {path for item in found for path in item["source_paths"]}
 
 
 def test_a_project_that_is_there_is_cleaned_also_where_it_names_a_shell_variable(two_projects, monkeypatch, tmp_path):

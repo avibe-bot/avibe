@@ -445,6 +445,19 @@ class _ModelHubUsageAndProbeMixin:
         if not self._takeover_stopped.is_set() and (self._absent_task is None or self._absent_task.done()):
             self._absent_task = asyncio.create_task(self._settle_absent(), name="model-hub-takeover-absent")
 
+    async def look_after_the_absent(self) -> None:
+        """He wants to see what there is to import. What comes back with a project is listed together with it."""
+        if self._absent_task is not None and not self._absent_task.done():
+            try:
+                await self._look_after_the_absent()
+            except Exception:
+                logger.debug("Model Hub could not look after an absent project before a scan", exc_info=True)
+
+    async def _look_after_the_absent(self) -> bool:
+        return await _service().settle_absent(
+            self, mask_credential=_service()._mask_credential, validate_base_url=_service()._validated_base_url,
+        )
+
     async def _settle_absent(self) -> None:
         """A project that was away during an import gets its own part once it is back. Nobody waits for it."""
 
@@ -452,9 +465,7 @@ class _ModelHubUsageAndProbeMixin:
         while not self._takeover_stopped.is_set():
             self._absent_wake.clear()
             try:
-                if not await _service().settle_absent(
-                    self, mask_credential=_service()._mask_credential, validate_base_url=_service()._validated_base_url,
-                ):
+                if not await self._look_after_the_absent():
                     return
             except Exception as exc:
                 # He saves a file in this very moment, or the drive goes away again: the next look settles it.
