@@ -62,14 +62,18 @@ def reaches():
     link = push_links.alias()
     return or_(
         ~exists().where(state_meta.c.key == _KEY), ~push.c.user_key.startswith("remote:"),
-        exists().where(link.c.subscription_id == push.c.id, known.c.binding == link.c.binding, known.c.subject == link.c.subject,
-                       known.c.device_id == link.c.device_id, known.c.standing == KNOWN).correlate(push))
+        exists().where(link.c.subscription_id == push.c.id, push.c.user_key == literal("remote:") + link.c.subject,
+                       push.c.device_id.is_not_distinct_from(link.c.push_id), known.c.binding == link.c.binding,
+                       known.c.subject == link.c.subject, known.c.device_id == link.c.device_id, known.c.standing == KNOWN).correlate(push))
 
 
-def pin(conn, binding: str, named: Mapping[str, Any] | None, now: int) -> None:
-    """At the computer, while the switch is on and nobody is pinned: who this Avibe last heard is its owner."""
-    if named and is_on(conn) and owner_of(conn) is None and (owner := named["owner_subject"] or account_of(conn, binding, named["owner"], now)):
-        conn.execute(state_meta.update().where(state_meta.c.key == _KEY).values(value_json=json.dumps({"owner": owner}), updated_at=str(now)))
+def is_named(row, named: Mapping[str, Any] | None) -> bool:
+    """Whether this account is the one avibe.bot last named as this Avibe's owner."""
+    if not named:
+        return False
+    if named["owner_subject"]:
+        return row["subject"] == named["owner_subject"]
+    return bool(named["owner"]) and (row["email"] or "").casefold() == named["owner"].casefold()
 
 
 def unpin(conn) -> None:
@@ -124,6 +128,12 @@ def _rung(subject: str) -> str:
     return _RUNG + hashlib.sha256(subject.encode()).hexdigest()[:32]
 
 
+def rings_at(conn, subject: str, now: int) -> int:
+    """When the next notice about a waiting device of this account may go out."""
+    last = int(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _rung(subject))) or 0)
+    return last + RING_SECONDS if last <= now else now  # The clock was set back: that one says nothing.
+
+
 def rang(conn, subject: str, now: int) -> None:
     """A notice about a waiting device of this account goes out now: whoever comes again and again rings once in a while only."""
     conn.execute(insert(state_meta).values(key=_rung(subject), value_json=str(now), updated_at=str(now))
@@ -150,8 +160,7 @@ def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, devi
         kind=device["kind"], display_name=device["display_name"], standing=WAITING, recorded=1, first_at=now, last_seen=now,
         **origin._asdict(), link_hash=known_devices.link_hash(token), link_until=now + known_devices.LINK_SECONDS, waits_until=now + WAIT_SECONDS))
     if epoch:
-        last = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _rung(subject)))
-        known_devices.owe(conn, device_key=key, epoch=epoch, kind="asks", token=token, now=now, wait=min(RING_SECONDS, max(0, int(last or 0) + RING_SECONDS - now)))
+        known_devices.owe(conn, device_key=key, epoch=epoch, kind="asks", token=token, now=now)
     device_activity.record(conn, kind="asked", binding=binding, subject=subject, device=listed, now=now,
                            name=device["display_name"], origin=origin)
 
@@ -168,11 +177,15 @@ def by_key(conn, binding: str, key: str):
     return conn.execute(select(known).where(known.c.key == key, known.c.binding == binding)).mappings().first()
 
 
-def answer(conn, *, binding: str, key: str, yes: bool, by: str, device: str | None, actor: str, actor_subject: str | None, now: int) -> str:
+def answer(conn, *, binding: str, key: str, yes: bool, by: str, device: str | None, actor: str, actor_subject: str | None, now: int,
+           named: Mapping[str, Any] | None = None) -> str:
     """One waiting device, one decision, taken under the write lock.
 
     A no wins: it stands against a later yes, and against an earlier one it answers ``end``, for the caller to sign the
     device out. Returns ``yes``, ``no``, ``end``, ``expired`` or ``gone``.
+
+    ``named``: at the computer only, whom avibe.bot last named as the owner. While nobody is pinned, a yes there pins the
+    account it was given to, if that is the one. No other account, and never by a no.
     """
     row = by_key(conn, binding, key)
     if row is None or row["standing"] in (GONE, SEEN):
@@ -191,6 +204,8 @@ def answer(conn, *, binding: str, key: str, yes: bool, by: str, device: str | No
     conn.execute(mails.delete().where(mails.c.device_key == key))
     device_activity.record(conn, kind="letIn" if yes else "keptOut", binding=binding, subject=row["subject"], device=row["device_id"], now=now,
                            actor=actor, actor_subject=actor_subject, name=row["display_name"])
+    if yes and is_named(row, named) and owner_of(conn) is None:
+        conn.execute(state_meta.update().where(state_meta.c.key == _KEY).values(value_json=json.dumps({"owner": row["subject"]}), updated_at=str(now)))
     return "yes" if yes else "no"
 
 
@@ -212,11 +227,9 @@ def state_of(row, now: int) -> str:
 
 
 def account_of(conn, binding: str, email: str, now: int) -> str | None:
-    """The account that is signed in here with this address, or waits, where it is one."""
-    found = {*conn.scalars(select(sessions.c.subject).where(
-        sessions.c.binding == binding, func.lower(sessions.c.email) == email, sessions.c.cookie_exp > now, sessions.c.expires_at > now)),
-        *conn.scalars(select(known.c.subject).where(
-            known.c.binding == binding, known.c.standing == WAITING, known.c.waits_until > now, func.lower(known.c.email) == email))}
+    """The account that is signed in here with this address, where it is one."""
+    found = set(conn.scalars(select(sessions.c.subject).where(
+        sessions.c.binding == binding, func.lower(sessions.c.email) == email, sessions.c.cookie_exp > now, sessions.c.expires_at > now)))
     return found.pop() if email and len(found) == 1 else None
 
 
@@ -234,7 +247,7 @@ def somebody_answers(conn, binding: str, subject: str, now: int) -> bool:
 
 
 def leave(conn, binding: str, browser: str) -> None:
-    """The waiting device gives up."""
+    """The waiting device gives up, also where somebody has just said yes to it and it has not come in."""
     row = of_browser(conn, binding, browser)
-    if row and row["standing"] in (WAITING, REFUSED):
+    if row and (row["standing"] in (WAITING, REFUSED) or row["standing"] == KNOWN and row["waits_until"] is not None):
         known_devices.drop(conn, row["key"])

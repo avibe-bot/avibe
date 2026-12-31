@@ -455,12 +455,56 @@ def test_the_owner_goes_with_the_pairing(install, monkeypatch, his):  # noqa: F8
     assert stands(knock(install, monkeypatch, "owner"))["invited"] is True, "the former owner is somebody else now"
 
 
+@pytest.mark.parametrize("way", ["page", "terminal"])
+def test_only_the_account_that_got_the_yes_becomes_the_owner(install, monkeypatch, capsys, way):  # noqa: F811
+    """Nobody is pinned, and avibe.bot lets an invited account sign in under the owner's address: neither its request, nor
+    looking at it, nor a no makes it the owner, and a yes for somebody else does not either."""
+    from core.handlers import mobile_health
+    from vibe.local_caller import Caller
+
+    monkeypatch.setattr("vibe.local_caller.local_caller", lambda *_a, **_k: Caller("Safari"))
+    monkeypatch.setattr("vibe.remote_rebind._interactive", lambda: True)
+    monkeypatch.setattr("vibe.local_caller.agent_at_terminal", lambda: False)
+    monkeypatch.setattr("config.v2_config.V2Config.load", lambda *_a, **_k: install)
+    here, mallory = new_browser(), new_browser()
+    sign_in(monkeypatch, install, mallory, "mallory", role="member", source="email")
+    monkeypatch.setattr(mobile_health, "remembered_owner", lambda _config: ({"owner_subject": None, "owner": "owner@test.invalid"}, 0))
+    assert put_guard(here, True, HERE).status_code == 200
+
+    def says(*said):
+        if way == "page":
+            for row, yes in zip(waiting(here, HERE), said):
+                answer(here, row["id"], yes == "yes", HERE)
+        else:
+            left = list(said)
+            monkeypatch.setattr("builtins.input", lambda _asked: left.pop(0))
+            assert remote_allow.run() == 0
+
+    def pinned():
+        with get_cached_sqlite_engine().connect() as conn:
+            return device_guard.owner_of(conn)
+
+    second = knock(install, monkeypatch, "mallory")
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_known_devices.update().where(remote_known_devices.c.standing == "waiting").values(email="owner@test.invalid"))
+    waiting(here, HERE)
+    says("no")
+    assert stands(second)["state"] == "refused" and pinned() is None
+    knock(install, monkeypatch, "member", role="member", source="email")
+    says("yes")
+    assert pinned() is None
+    knock(install, monkeypatch, "owner")
+    says("yes")
+    assert pinned() == "owner"
+    sign_in(monkeypatch, install, mallory, "mallory")
+    assert put_guard(mallory, False).status_code == 403
+
+
 def test_an_organization_is_not_offered_the_switch(install, monkeypatch):  # noqa: F811
     phone = new_browser()
     sign_in(monkeypatch, install, phone)
     install.remote_access.vibe_cloud.instance_kind = "organization"
     install.save()
-    monkeypatch.setattr(ui_server, "_device_viewer", lambda real=ui_server._device_viewer: real())
     with get_cached_sqlite_engine().begin() as conn:
         assert not device_guard.is_on(conn)
     here = new_browser()
@@ -470,10 +514,46 @@ def test_an_organization_is_not_offered_the_switch(install, monkeypatch):  # noq
     assert here.get("/api/devices/waiting", base_url=HERE).get_json()["guard"] == {"on": False, "can_change": False}
 
 
+def gives_up(browser):
+    assert browser.post("/auth/new-device/leave", base_url=ORIGIN, headers=csrf_headers(browser, ORIGIN), json={}).status_code == 200
+
+
+def test_who_gives_up_leaves_no_yes_behind(install, monkeypatch, his):  # noqa: F811
+    """The yes and "Sign out" cross: signed out he is a new device again. One that came in keeps its yes."""
+    stranger = knock(install, monkeypatch)
+    assert answer(his, waiting(his)[0]["id"], True).status_code == 200
+    gives_up(stranger)
+    assert sign_in(monkeypatch, install, stranger).headers["Location"].startswith("/new-device/wait")
+    answer(his, waiting(his)[0]["id"], True)
+    assert sign_in(monkeypatch, install, stranger).headers["Location"] == "/inbox"
+    gives_up(stranger)
+    assert is_in(stranger) and sign_in(monkeypatch, install, stranger).headers["Location"] == "/inbox"
+
+
+def test_several_at_once_ring_once_in_ten_minutes(install, monkeypatch, his):  # noqa: F811
+    """They knock before the first notice is out. Another account's device rings beside them."""
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_new_device_mails.delete())
+    _, rung = run_notices(monkeypatch, *[(204, None)] * 9)
+    for subject in ("owner", "owner", "owner", "member"):
+        knock(install, monkeypatch, subject, role="owner" if subject == "owner" else "member", source="owner" if subject == "owner" else "email")
+    clock = [int(time.time()) + 1]
+    monkeypatch.setattr(new_device_notices.time, "time", lambda: clock[0])
+    told = []
+    for minute in range(0, 31):
+        for _ in range(6):
+            new_device_notices.run_once(lambda: install)
+        told.append(len(rung))
+        clock[0] += 60
+    assert (told[0], told[9], told[10], told[19], told[20], told[30]) == (2, 2, 3, 3, 4, 4)
+    clock[0] -= 31 * 60
+    assert not rows(remote_new_device_mails) and len(waiting(his)) == 4
+
+
 def test_who_holds_the_account_cannot_keep_the_phone_ringing(install, monkeypatch, his):  # noqa: F811
     stranger = knock(install, monkeypatch)
     for _ in range(3):
-        assert stranger.post("/auth/new-device/leave", base_url=ORIGIN, headers=csrf_headers(stranger, ORIGIN), json={}).status_code == 200
+        gives_up(stranger)
         lapse(stranger)
         sign_in(monkeypatch, install, stranger)
         assert len(waiting(his)) == 1, "the card and the list have it at once"
@@ -485,14 +565,14 @@ def test_who_holds_the_account_cannot_keep_the_phone_ringing(install, monkeypatc
     while rows(remote_new_device_mails):
         new_device_notices.run_once(lambda: install)
     told = len(rung)
-    stranger.post("/auth/new-device/leave", base_url=ORIGIN, headers=csrf_headers(stranger, ORIGIN), json={})
+    gives_up(stranger)
     lapse(stranger)
     sign_in(monkeypatch, install, stranger)
-    wait, = due()
-    assert 590 <= wait <= 600 and len(waiting(his)) == 1
     new_device_notices.run_once(lambda: install)
-    assert len(rung) == told
-    due_now()
+    wait, = due()
+    assert 590 <= wait <= 600 and len(waiting(his)) == 1 and len(rung) == told
+    later = time.time() + 601
+    monkeypatch.setattr(new_device_notices.time, "time", lambda: later)
     new_device_notices.run_once(lambda: install)
     assert len(rung) == told + 1, "later, and not left out"
 

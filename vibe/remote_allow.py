@@ -76,12 +76,11 @@ def run() -> int:
     ensure_sqlite_state()
     binding, engine = device_binding(config), get_cached_sqlite_engine()
     named = remembered(config)
-    with engine.begin() as conn:
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
-        device_guard.pin(conn, binding, named, int(time.time()))
+    with engine.connect() as conn:
         rows = device_guard.waiting(conn, binding, None, int(time.time()))
         on = device_guard.is_on(conn)
-        others = {row["key"] for row in rows if device_guard.of_another(conn, row["subject"])}
+        nobody = device_guard.owner_of(conn) is None
+        others = {row["key"] for row in rows if (named and not device_guard.is_named(row, named) if nobody else device_guard.of_another(conn, row["subject"]))}
     if not rows:
         print(TEXT["none" if on else "off"])
         return 0
@@ -98,7 +97,7 @@ def run() -> int:
         with engine.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             state = device_guard.answer(conn, binding=binding, key=row["key"], yes=said == "yes", by="host", device=None, actor="host",
-                                        actor_subject=None, now=int(time.time()))
+                                        actor_subject=None, now=int(time.time()), named=named)
         if state == "end":  # Somebody let it in while the question stood here: the no wins.
             end_confirmed_device(config, binding, row["key"], actor="host")
             state = "no"

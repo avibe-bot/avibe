@@ -54,7 +54,7 @@ def _claim(epoch, now):
             logger.warning("a mail about a new device could not be sent within two days and is let go")
         if epoch:
             conn.execute(mails.delete().where(mails.c.epoch != epoch))
-        row = conn.execute(select(mails).where(mails.c.next_at <= now).order_by(mails.c.next_at).limit(1)).mappings().first()
+        row = conn.execute(select(mails).where(mails.c.next_at <= now).order_by(mails.c.next_at, mails.c.created_at).limit(1)).mappings().first()
         if row is None:
             return None
         device = conn.execute(select(known).where(known.c.key == row["device_key"])).mappings().first()
@@ -64,6 +64,9 @@ def _claim(epoch, now):
             conn.execute(mails.delete().where(mails.c.id == row["id"]))
             return None
         if row["kind"] == "asks" and not row["rung"]:
+            if (later := device_guard.rings_at(conn, device["subject"], now)) > now:
+                conn.execute(mails.update().where(mails.c.id == row["id"]).values(next_at=later))
+                return None
             device_guard.rang(conn, device["subject"], now)
         # Marked before it rings: cut in between it has not rung, which is better than twice.
         conn.execute(mails.update().where(mails.c.id == row["id"]).values(attempts=row["attempts"] + 1, next_at=now + LEASE, rung=1))
