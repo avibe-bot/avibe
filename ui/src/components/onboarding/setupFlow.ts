@@ -14,7 +14,7 @@ import type { ParseKeys } from 'i18next';
 import type { TranslationKey } from '@/i18n/types';
 import type { AgentBackend, MigrationScan, RuntimeDependency } from '../settings/models/types';
 import { foldRegionRead, type RegionRead } from '../settings/models/regionRead';
-import { runtimeCanAttemptInstall, runtimeIsRunning } from '../settings/models/runtimeLifecycle';
+import { runtimeCanAttemptInstall, runtimeIsRunning, runtimePendingFirstInstall } from '../settings/models/runtimeLifecycle';
 
 /** The flow's order. A screen id, not an index: `Wizard.tsx` used to hold `'welcome' |
  *  'agents'`, and an index-based step cannot survive a screen being added or skipped. */
@@ -188,15 +188,28 @@ export const setupHubRunning = (runtimeRead: RegionRead<RuntimeDependency>): boo
     ready: (runtime) => runtime.enabled !== false && runtimeIsRunning(runtime),
   });
 
+/** Whether the engine is still on its way on a fresh, supported, enabled machine. */
+export const setupHubPendingInstall = (runtimeRead: RegionRead<RuntimeDependency>): boolean =>
+  foldRegionRead(runtimeRead, {
+    loading: () => false,
+    unread: () => false,
+    degraded: () => false,
+    ready: (runtime) => runtimePendingFirstInstall(runtime),
+  });
+
 /** A necessary mode/runtime gate, NOT a complete readiness verdict. C4 additionally
  *  requires the same candidate's route, credentials, application and permissions.
- *  Setup always requires Hub; post-setup Direct choices belong to Settings. */
+ *  Setup always requires Hub; post-setup Direct choices belong to Settings.
+ *  A fresh machine whose engine is on its way admits a staged API key so the
+ *  person can finish setup while the first message waits for the engine. */
 export const setupCandidateAllowed = (
   capability: SetupCapability,
   gatewayEnabled: boolean | null,
   runtimeRead: RegionRead<RuntimeDependency>,
   mode: 'direct' | 'hub' | undefined,
-): boolean => setupNavigationReady(capability, gatewayEnabled) && mode === 'hub' && setupHubRunning(runtimeRead);
+): boolean => setupNavigationReady(capability, gatewayEnabled)
+  && mode === 'hub'
+  && (setupHubRunning(runtimeRead) || setupHubPendingInstall(runtimeRead));
 
 /** The screen a Back action leaves to, or `null` on the first one. */
 export const setupBackTarget = (
