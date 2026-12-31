@@ -23,9 +23,10 @@ from uuid import uuid4
 from sqlalchemy import and_, false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html, mail_names, mail_paths, mail_sources, mail_threads
+from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_goes_up, mail_html, mail_names, mail_paths, mail_sources, mail_threads
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
+from core.mail_enclosed import sum43
 from core.mail_outside import _TYPE, REFERENCE, File, contact, person
 from core.mail_people import SOUND
 from core.mail_people import ordinary
@@ -39,7 +40,10 @@ from vibe.account_session_revoke import pairing_epoch
 from vibe.i18n import t
 
 logger = logging.getLogger(__name__)
-FILES, FILES_BYTES = 10, 3_000_000
+FILES, FILES_BYTES = 10, 3_000_000  # In the one call that hands the mail over.
+#: Above so many bytes the files go up first, sealed for our mail server, by the way of the files between Avibes (`mail_goes_up`); once avibe.bot says that it takes them so.
+MOST, MOST_BYTES = 100, 25_000_000
+ANEW = 3  # So often the files of one mail go up once more.
 CALL_BYTES = 4_340_000  # Of one call. avibe.bot takes ten thousand more (`requestBytes`).
 TRIED_FOR = timedelta(hours=24)  # As a letter to a friend: whatever has not gone by then does not go by itself.
 SETTLED_IN = timedelta(days=14)
@@ -89,7 +93,7 @@ def bound(config) -> tuple[Binding, str]:
 
 def word(conn) -> dict:
     """What avibe.bot said last: `open`, whether it sends for this Avibe at all, said to the pairing `of`; `ask_until`, since somebody has complained his user decides
-    about each mail until then; `after`, the number up to which its outcomes are read."""
+    about each mail until then; `after`, the number up to which its outcomes are read; `lays`, whether larger files may go up to the store first."""
     raw = conn.scalar(select(state_meta.c.value_json).filter_by(key=mail_names.SENDING_WORD))
     return json.loads(raw) if raw else {}
 
@@ -119,9 +123,21 @@ def _epoch() -> str:
     return pairing_epoch(V2Config.load())
 
 
-def remember(conn, until: str | None, after: int, *, open_: bool = True, of: str | None = None) -> None:
-    values = dict(value_json=json.dumps(dict(open=open_, of=of or _epoch(), ask_until=until, after=after)), updated_at=mail._now().isoformat())
+def remember(conn, until: str | None, after: int, *, open_: bool = True, of: str | None = None, lays: bool = False) -> None:
+    values = dict(value_json=json.dumps(dict(open=open_, of=of or _epoch(), ask_until=until, after=after, **(dict(lays=True) if lays else {}))), updated_at=mail._now().isoformat())
     conn.execute(insert(state_meta).values(key=mail_names.SENDING_WORD, **values).on_conflict_do_update(index_elements=["key"], set_=values))
+
+
+def room(conn) -> tuple[int, int]:
+    """How many files go with a mail that is written now, and how many bytes of them together."""
+    from vibe.mail_pieces import GATEWAY
+
+    return (MOST, MOST_BYTES) if word(conn).get("lays") is True and GATEWAY and mail_goes_up.OPEN and not mail_goes_up.switched_off(conn) else (FILES, FILES_BYTES)
+
+
+def _large(files) -> bool:
+    """Whether the files of this mail go up first. Asked of the mail as it was written, so every version that knows it answers alike."""
+    return sum(len(file.data) for file in files) > FILES_BYTES
 
 
 def forbidden(conn, scope: dict, bot: str, name: str, to: str) -> str | None:
@@ -246,7 +262,7 @@ def _plain(path, limit: int) -> bytes:
         os.close(opened)
 
 
-def _called(conn, paths, most: int = FILES) -> dict[str, str]:
+def _called(conn, paths, most: int = MOST) -> dict[str, str]:
     """What his files were called when he put them into the chat. There they lie under names of our own, which nobody outside should read."""
     c = media_objects.c
     there = [at for at in map(os.path.abspath, paths[:most]) if at.encode(errors="replace").decode() == at]  # A name that is no UTF-8 is none of his.
@@ -270,11 +286,11 @@ def _apart(name: str, used: set[str]) -> str:
     return name
 
 
-def read_files(paths, called=None) -> list[File]:
+def read_files(paths, called=None, most: tuple[int, int] = (FILES, FILES_BYTES)) -> list[File]:
     """Copied now: whatever becomes of the file later, this is what goes out."""
-    if len(paths) > FILES:
-        raise MailError("too_many_files", limit=FILES)
-    found, room, used = [], FILES_BYTES, set()
+    if len(paths) > most[0]:
+        raise MailError("too_many_files", limit=most[0])
+    found, room, used = [], most[1], set()
     for path in map(Path, paths):
         name = _apart(_own_name(str(path), called), used)
         if name.rpartition(".")[2].lower() in KINDS and "." in name:
@@ -288,7 +304,7 @@ def read_files(paths, called=None) -> list[File]:
             raise MailError("no_such_file", name=path.name) from None
         room -= len(data)
         if room < 0:
-            raise MailError("files_too_large", limit=FILES_BYTES)
+            raise MailError("files_too_large", limit=most[1])
         kind = mail_html.picture(data[:12]) or (mimetypes.guess_type(name)[0] or "").lower()
         found.append(File(name, kind if _TYPE.match(kind) else "application/octet-stream", data))
     return found
@@ -345,27 +361,28 @@ def _format(text: str, files: list[File]) -> str:
     page, line = mail_html.render(text, [mail_html.Shown(file.name, _shown(file)) for file in files])
     if page is None:
         raise MailError("mentions", places=[dict(why="bare", what=str(line or ""))])
-    if sum(len(json.dumps(said)) for said in (page, text)) + sum(4 * len(file.data) // 3 + 1000 for file in files) + 30_000 > CALL_BYTES:
+    if sum(len(json.dumps(said)) for said in (page, text)) + sum(1000 if _large(files) else 4 * len(file.data) // 3 + 1000 for file in files) + 30_000 > CALL_BYTES:
         raise MailError("mentions", places=[dict(why="room", what="")])
     return page
 
 
 def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None, sends_as: str | None = None, folder: str = "", told: dict | None = None) -> str:
     """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again. ``folder``: where the command was given.
-    ``told`` gets what the partner has to hear beside: `code`, lines that go with a path in them; `no_pictures`, files that a mail cannot show."""
+    ``told`` gets what the partner has to hear beside: `code`, lines that go with a path in them; `no_pictures`, files that a mail cannot show; `files` and
+    `size` of those that go up first."""
     binding, label = bound(config)
     body = mail_html.clean(body)  # Before anything of it is kept or looked at: what cannot be seen on his card does not go out.
     rest = subject, answers, getattr(config, "language", None) or "en", pairing_epoch(config), sends_as
     with store._connection(history=True) as conn:
         first = draft(conn, binding, label, session_id, address, body, *rest)  # Whatever is refused anyway is refused before a file is read.
-        called = _called(conn, files)
-    found, now = read_files(files, called), mail._now()
+        called, most = _called(conn, files), room(conn)
+    found, now = read_files(files, called, most), mail._now()
     enclosed = [mail_paths.Enclosed(file.name, _own_name(path, called), os.path.abspath(path)) for file, path in zip(found, files)]
     settled = mail_paths.settle(body, first.subject if subject else "", enclosed, folder)  # As it goes out. One that he took over from their mail is their own words.
     args = binding, label, session_id, address, settled.text, *rest
     page, shown = _format(settled.text, found), {file.name for file in found if _shown(file)}
     if told is not None:
-        told.update({key: value for key, value in dict(code_lines=list(settled.code), no_pictures=sorted(settled.drawn - shown)).items() if value})
+        told.update({key: value for key, value in dict(code_lines=list(settled.code), no_pictures=sorted(settled.drawn - shown), **(dict(files=len(found), size=sum(len(file.data) for file in found)) if _large(found) else {})).items() if value})
     uid, letter_id = ulid(now), str(uuid4())
     try:
         with mail_files.copying():
@@ -373,10 +390,26 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
         with store._connection(write=True, history=True, durable=True) as conn:
             one = draft(conn, *args)
             _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now, topic, page)
+            if _large(found):
+                mail_goes_up.keep(conn, asdict(binding), _parcel(uid, kept, found), now)
+                if not one.asks:  # Else with his yes, and before it nothing leaves.
+                    conn.execute(outbox.update().filter_by(row_id=uid).values(state=mail_goes_up.STATE))
     except BaseException:
         shutil.rmtree(mail_files.root() / uid, ignore_errors=True)
         raise
     return uid
+
+
+def _parcel(uid: str, kept: list[dict], files: list[File]) -> mail_goes_up.Parcel:
+    """The copies beside the mail, as the lane that brings them up wants to have them."""
+    from vibe.mail_pieces import PIECE
+
+    def of(data: bytes) -> str:
+        return sum43(hashlib.sha256(data).digest())
+
+    return mail_goes_up.Parcel(uid, tuple(file.name for file in files), tuple(
+        mail_sources.Source(str(mail_files.place(uid, place)), len(file.data), of(file.data), tuple(of(file.data[at:at + PIECE]) for at in range(0, len(file.data), PIECE) or [0]))
+        for place, file in zip(kept, files)))
 
 
 def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Draft, files: list[dict], whole: str, now: datetime, topic: str | None, page: str) -> None:
@@ -411,7 +444,7 @@ def _written(row, uid: str) -> tuple[Draft, list[File] | None]:
     """The whole mail as it lies here. None instead of the files: one of them is not there any more."""
     one = Draft(row.from_bot, row.name, row.label, row.display, row.to_addr, row.subject, row.body, None, tuple(json.loads(row.refs_json)))
     try:
-        return one, [File(file["name"], file["type"], _plain(mail_files.place(uid, file), FILES_BYTES + 1)) for file in json.loads(row.files_json)]
+        return one, [File(file["name"], file["type"], _plain(mail_files.place(uid, file), MOST_BYTES + 1)) for file in json.loads(row.files_json)]
     except OSError:
         return one, None
 
@@ -455,7 +488,7 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, s
     if sends_as:
         conn.execute(letters.update().filter_by(id=uid).values(from_addr=str(Address(name, row.label))))
     conn.execute(sending.update().filter_by(row_id=uid).values(name=name, digest=whole, state="ready", reason=None, approved_at=stamp, tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
-    conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(reason=None))
+    conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(reason=None, state=mail_goes_up.next_state(conn, scope, uid, now)))
     conn.execution_options(mail_friends_changed=True)
     return "sending"
 
@@ -479,7 +512,7 @@ def undecided(store: mail.MailStore, uid: str) -> None:
 
 def end(conn, uid: str, reason: str) -> None:
     """It does not go. Where an earlier try may have arrived, the receipt says that and not this."""
-    mail.outbox_end(conn, (outbox.c.row_id == uid) & (outbox.c.state == "waiting"), reason)
+    mail.outbox_end(conn, (outbox.c.row_id == uid) & outbox.c.state.in_(("waiting", mail_goes_up.STATE)), reason)
     conn.execution_options(mail_friends_changed=True)  # The page and the card in the chat say so at once.
 
 
@@ -615,7 +648,8 @@ def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid
             end(conn, uid, "failed")  # Something here is not what was written any more.
         return None
     return dict(letter_id=row.letter_id, name=one.name, label=one.label, display=one.display, to=one.to, subject=one.subject, text=one.body,
-                files=[dict(name=f.name, type=f.type, data=base64.b64encode(f.data).decode()) for f in files],
+                files=[dict(name=f.name, type=f.type, size=len(f.data), sha256=sum43(hashlib.sha256(f.data).digest())) if _large(files)
+                       else dict(name=f.name, type=f.type, data=base64.b64encode(f.data).decode()) for f in files],
                 in_reply_to=one.refs[-1] if one.refs else None, references=list(one.refs), **(dict(html=html) if html else {})), tries, bool(row.attempted_at)
 
 
@@ -631,6 +665,22 @@ def parted(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid:
         if refused:
             end(conn, uid, refused)
     raise NoLonger
+
+
+def up_again(store: mail.MailStore, binding: Binding, uid: str) -> None:
+    """avibe.bot has not all of its files any more: it rested too long. They go up once more, from the copies here. Not for ever: a store that keeps nothing would
+    have all of it brought again and again."""
+    with store._connection(write=True, history=True) as conn:
+        scope, now = asdict(binding), mail._now()
+        conn.execute(sending.update().filter_by(row_id=uid, state="sending").values(state="ready"))
+        said = mail_goes_up.payload(conn, scope, uid)
+        times = (said or {}).get("times", 0) + 1
+        if said is None or times > ANEW:
+            conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(attempted_at=None))
+            end(conn, uid, "files_missing")
+            return
+        mail_goes_up.save(conn, scope, uid, dict(said, times=times), now)
+        conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(attempted_at=None, state=mail_goes_up.next_state(conn, scope, uid, now)))
 
 
 def after_no(store: mail.MailStore, uid: str, *, never: bool, reason: str | None = None, why: str | None = None, wait: float = 0) -> None:

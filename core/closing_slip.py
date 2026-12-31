@@ -271,10 +271,10 @@ def for_people(engine: Engine, session_id: str, said: str, *, final: bool, silen
 def _writes_slips(conn: Connection, session_id: str) -> bool:
     """Whether this Session is asked for slips, or has one in its memory, its own or from before it was forked."""
     from storage.agent_transcript import _ancestry
-    from storage.turn_speech import slip_enabled
+    from storage.turn_speech import slip_enabled, speaks
 
     # Before 3.2.15rc47 the mark stood on the text. ``+``: by the Turn, not through all the Session ever wrote.
-    return slip_enabled(conn) or any(conn.execute(sql(
+    return slip_enabled(conn) and speaks(conn, session_id) or any(conn.execute(sql(
         f"SELECT 1 FROM session_turns t WHERE t.session_id = :sid AND json_type(t.terminal_evidence_json, '$.{TAKEN}') IS NOT NULL AND (:until IS NULL OR "
         f" (SELECT max(m.context_seq) FROM messages m WHERE +m.session_id = :sid AND {MESSAGE_TURN_ID_SQL.replace('metadata_json', 'm.metadata_json')} = t.id) <= :until) UNION ALL "
         f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL "

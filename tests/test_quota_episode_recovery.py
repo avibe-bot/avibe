@@ -44,6 +44,7 @@ def test_spent_receipt_and_compaction_are_bounded_seeks(episode):
         assert any("ix_agent_events_turn_sequence_id (turn_id=?)" in row[-1] for row in edges)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 async def test_person_steering_into_quota_trial_keeps_both_input_and_answer(episode):
     engine, _ = episode

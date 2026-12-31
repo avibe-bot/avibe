@@ -611,6 +611,31 @@ describe('DevicesPage · devices', () => {
     expect(document.body.textContent).not.toContain('只有第一次');
   });
 
+  it.each([
+    [{ replaces: 'MacBook Air', shared: true }, ['这个地址原来在 MacBook Air 上。', '能打开这个地址的其他人，现在能打开这台电脑'], ['如果那是另一台电脑', '现在只有你能打开', '属于组织']],
+    [{ replaces: 'MacBook Pro', replacesPerhaps: true }, ['这个地址原来在 MacBook Pro 上。如果那是另一台电脑，它现在不能远程打开了', '现在只有你能打开这个地址。'], ['那台电脑现在不能']],
+    [{ organization: 'Example Studio' }, ['这个 Avibe 属于组织 Example Studio。', '现在只有你能打开这个地址。'], ['原来在', '其他人']],
+  ])('back from avibe.bot with more than a new address of one\'s own, says once what came of it: %o', async (more, says, not) => {
+    writeClaimMarker({ kind: 'claim', id: 'claim-1', at: Date.now() });
+    vi.spyOn(devicesApi, 'claim').mockResolvedValue({ state: 'bound', hostname: host, email: 'max@example.test', ...more } as never);
+    mount();
+    const dialog = await screen.findByRole('dialog', { name: '已绑定' });
+    for (const text of [host, 'max@example.test', ...says]) expect(dialog.textContent).toContain(text);
+    for (const text of not) expect(dialog.textContent).not.toContain(text);
+    fireEvent.click(within(dialog).getByRole('button', { name: '完成' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('says nothing of it for a new address of one\'s own', async () => {
+    writeClaimMarker({ kind: 'claim', id: 'claim-1', at: Date.now() });
+    const read = vi.spyOn(devicesApi, 'claim').mockResolvedValue({ state: 'bound', hostname: host, email: 'max@example.test' } as never);
+    const status = vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
+    mount();
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
   it('shows starting, not turned off, between switching it on and the first read that sees it running', async () => {
     const stopped = { ...paired, running: false };
     const status = vi.spyOn(devicesApi, 'status').mockResolvedValue(stopped as never);
@@ -998,7 +1023,7 @@ describe('DevicesPage · an instance without binding again', () => {
     mount();
     await waitFor(() => expect(devicesApi.rebindOffered).toHaveBeenCalled());
     fireEvent.click(await screen.findByRole('button', { name: '开启远程访问' }));
-    expect(await screen.findByText(said('服务器上没有浏览器的话，在它的终端运行 vibe remote rebind。'))).toBeTruthy();
+    expect(await screen.findByText(said('服务器上没有浏览器的话，在它的终端运行 vibe remote login。'))).toBeTruthy();
   });
 
   it('lists no signed-out devices, even with sign-out receipts at hand: they are in 最近活动 only', async () => {
@@ -1624,10 +1649,78 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
     view.unmount();
   });
 
-  it('offers only Another computer in Add a device while device storage is waiting, unusable, or reset_pending', async () => {
+  it.each(['zh', 'en'] as const)('shows iPhone and Android tabs with the waiting line in Add a device while device storage waits (%s)', async (lang) => {
+    await i18n.changeLanguage(lang);
+    vi.spyOn(devicesApi, 'status').mockResolvedValue(paired);
+    const waitingLine = lang === 'zh'
+      ? '现在就能打开和聊天。闹钟、提醒和健康数据要等设备连接好了才能用。'
+      : 'You can open Avibe and chat right away. Alarms, reminders and Health data work once the device link is ready.';
+    const iphoneLabel = lang === 'zh' ? 'iPhone' : 'iPhone';
+    const androidLabel = lang === 'zh' ? '安卓手机' : 'Android phone';
+    const computerLabel = lang === 'zh' ? '另一台电脑' : 'Another computer';
+    const addButtonLabel = lang === 'zh' ? '添加设备' : 'Add a device';
+
+    // Inline Add a device (host only): both fixture waiting (with top notice) and bare waiting (without next).
+    for (const snap of [
+      devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]),
+      { ...devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]), deviceStorage: { state: 'waiting' as const } },
+    ]) {
+      vi.spyOn(devicesApi, 'devices').mockResolvedValue(snap);
+      const view = mount();
+      const iphoneTab = await screen.findByRole('radio', { name: iphoneLabel });
+      const androidTab = screen.getByRole('radio', { name: androidLabel });
+      const computerTab = screen.getByRole('radio', { name: computerLabel });
+      expect(iphoneTab.getAttribute('aria-checked')).toBe('true');
+      expect(screen.getByTestId('add-device-code').getAttribute('data-code')).toBe('https://testflight.apple.com/join/HXqwMqeX');
+      expect(screen.getByText(said(waitingLine))).toBeTruthy();
+
+      fireEvent.click(androidTab);
+      expect(androidTab.getAttribute('aria-checked')).toBe('true');
+      expect(screen.getByTestId('add-device-code').getAttribute('data-code')).toBe('https://max-app.avibe.bot');
+      expect(screen.getByText(said(waitingLine))).toBeTruthy();
+
+      fireEvent.click(computerTab);
+      expect(computerTab.getAttribute('aria-checked')).toBe('true');
+      expect(screen.queryByTestId('add-device-code')).toBeNull();
+      expect(screen.queryByText(said(waitingLine))).toBeNull();
+      view.unmount();
+    }
+
+    // Dialog Add a device (with another device already listed): opens on iPhone with the waiting line on both phone tabs.
+    const waitingWithPhone = {
+      ...devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]),
+      devices: [macbook, iphone],
+    };
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(waitingWithPhone);
+    const dialogView = mount();
+    fireEvent.click(await screen.findByRole('button', { name: addButtonLabel }));
+    expect((await screen.findByRole('radio', { name: iphoneLabel })).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByTestId('add-device-code').getAttribute('data-code')).toBe('https://testflight.apple.com/join/HXqwMqeX');
+    expect(screen.getByText(said(waitingLine))).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('radio', { name: androidLabel }));
+    expect(screen.getByTestId('add-device-code').getAttribute('data-code')).toBe('https://max-app.avibe.bot');
+    expect(screen.getByText(said(waitingLine))).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('radio', { name: computerLabel }));
+    expect(screen.queryByText(said(waitingLine))).toBeNull();
+    dialogView.unmount();
+
+    // Ready state: phone tabs stay visible without the waiting line.
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(devicesFromWire(deviceStorageAnswers.ready.devices_page[lang]));
+    const readyView = mount();
+    expect(await screen.findByRole('radio', { name: iphoneLabel })).toBeTruthy();
+    expect(screen.queryByText(said(waitingLine))).toBeNull();
+    fireEvent.click(screen.getByRole('radio', { name: androidLabel }));
+    expect(screen.queryByText(said(waitingLine))).toBeNull();
+    readyView.unmount();
+  });
+
+  it('offers only Another computer in Add a device while device storage is unusable or reset_pending', async () => {
     await i18n.changeLanguage('en');
     vi.spyOn(devicesApi, 'status').mockResolvedValue(paired);
-    for (const key of ['waiting', 'unusable', 'reset_pending'] as const) {
+    const waitingLine = 'You can open Avibe and chat right away. Alarms, reminders and Health data work once the device link is ready.';
+    for (const key of ['unusable', 'reset_pending'] as const) {
       const snap = devicesFromWire(deviceStorageAnswers[key].devices_page.en);
       vi.spyOn(devicesApi, 'devices').mockResolvedValue(snap);
       const view = mount();
@@ -1635,6 +1728,7 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
       expect(screen.queryByTestId('add-device-code')).toBeNull();
       expect(screen.queryByRole('radio', { name: 'iPhone' })).toBeNull();
       expect(screen.queryByRole('radio', { name: 'Android phone' })).toBeNull();
+      expect(screen.queryByText(said(waitingLine))).toBeNull();
       view.unmount();
     }
 
@@ -1650,6 +1744,7 @@ describe('DevicesPage · device_storage states from backend fixture', () => {
     expect(screen.queryByTestId('add-device-code')).toBeNull();
     expect(screen.queryByRole('radio', { name: 'iPhone' })).toBeNull();
     expect(screen.queryByRole('radio', { name: 'Android phone' })).toBeNull();
+    expect(screen.queryByText(said(waitingLine))).toBeNull();
     view.unmount();
   });
 

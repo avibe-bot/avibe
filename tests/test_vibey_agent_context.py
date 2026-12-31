@@ -68,6 +68,7 @@ async def test_a_turn_runs_with_context_management_on_the_model_hub_limits(engin
     assert response.payload["request"]["tokens"] > 0  # context management is on: the anchor's facts are stored
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     "window,maximum,asked", [(262_144, 262_144, 65_536), (8_000, None, 2_000)], ids=["maximum fills", "small window"]
 )
@@ -87,6 +88,7 @@ async def test_a_route_whose_output_maximum_fills_the_window_still_answers(
 # --- a checkpoint ---------------------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_threshold_checkpoint_carries_the_lookup_and_the_state_and_shows_nothing(
     engine, session, tmp_path, published
 ):
@@ -126,6 +128,7 @@ async def test_checkpoint_state_carries_instructions_notice_only_when_pending(en
     assert pending_state[1] == f"<instructions_notice>\n{INSTRUCTIONS_RELOAD_HINT}\n</instructions_notice>"
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_an_8k_route_compacts_instead_of_exhausting(engine, session, tmp_path):
     # T stays positive on every window (the margin is at most W / 8): on an 8,000-token route with no output maximum,
     # O = 2,000 and M = 1,000, so T = 5,000. Three small Turns cross it once, and a checkpoint makes room. The whole
@@ -144,6 +147,7 @@ async def test_an_8k_route_compacts_instead_of_exhausting(engine, session, tmp_p
     assert _texts(harness, "result") == ["one", "two", "three"] and not harness.rows("notify")
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_three_parallel_15k_reads_on_a_16k_route_complete(engine, session, tmp_path):
     # The E2E Phase 1 repro, on a fresh Session: the Avibe system prompt and three 15.6 KB reads in one step cannot
     # fit a 16,000-token route. The reads are cut to fit, each saying so, and the Turn answers instead of stopping.
@@ -162,6 +166,7 @@ async def test_three_parallel_15k_reads_on_a_16k_route_complete(engine, session,
     assert all(result.content[0].text.endswith(TOOL_TRUNCATED) for result in results)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_the_environment_survives_a_checkpoint_that_splits_the_turn(engine, session, tmp_path):
     # The Turn's input carries its environment block; a checkpoint that splits the Turn keeps that input as it was,
     # right before the checkpoint, so the rest of the Turn still has it.
@@ -200,6 +205,7 @@ async def test_the_first_input_after_a_checkpoint_carries_every_field_the_contex
     assert block.startswith("<environment>") and "\ncwd: " in block and "\nos: " in block
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_each_resolved_hop_gets_its_own_output_budget(engine, session, tmp_path):
     harness = None
 
@@ -215,6 +221,7 @@ async def test_each_resolved_hop_gets_its_own_output_budget(engine, session, tmp
     assert _texts(harness, "result") == ["ok"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_compaction_refreshes_the_session_token_snapshot(engine, session, tmp_path):
     scripts = [[Done(assistant("noted"))], [Done(assistant(CHECKPOINT))], [Done(assistant("done"))]]
     harness = _Harness(engine, tmp_path, "avibe", scripts)
@@ -343,6 +350,7 @@ async def test_model_hub_hears_only_of_failures_the_served_source_produced(engin
 # --- what the user is told -------------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_refused_checkpoints_are_silent_and_a_context_that_then_cannot_fit_is_dropped_and_the_turn_answers(
     engine, session, tmp_path
 ):
@@ -431,6 +439,7 @@ async def test_the_earlier_record_hint_names_the_session_its_bound_and_its_fork_
     assert "forked" not in host.earlier_record(SESSION, 7)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_the_earlier_record_example_runs_through_the_real_read_only_guard(engine, session, tmp_path):
     import shlex
 
@@ -493,6 +502,7 @@ async def test_a_3000_byte_cwd_is_kept_whole_on_every_input_and_in_the_state(eng
     assert f"\ncwd: {shown}\n" in environment and "…" not in environment
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_two_values_that_look_alike_once_cut_are_still_two_environments(engine, session, tmp_path):
     # Identity is the raw value, and only the block the model reads is cut (display): a cut display never proves a
     # field unchanged, so two shells alike in their head and tail still tell the model the shell changed. A value
@@ -574,6 +584,7 @@ def _sse(text_value: str) -> str:
     )
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop_and_wire(
     engine, session, tmp_path, published
 ):
@@ -711,6 +722,7 @@ async def test_a_carried_skill_is_what_its_load_prints_in_the_session_s_working_
     assert host.skill_contents(SESSION, ["carry-me"]) == {}
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_the_mind_is_revised_in_the_session_s_scratch_and_a_cut_one_points_to_its_read_only_copy(
     engine, session, tmp_path
 ):

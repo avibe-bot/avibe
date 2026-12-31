@@ -60,7 +60,7 @@ _HELP_ORDINARY = _HELP_MAILBOX.replace(
     "  --file PATH       a file for another Avibe, up to 100 and 2 GB together; give it once for each. The letter goes only when all of them are at avibe.bot\n",
     "  --subject TEXT    what an ordinary mail is about; an answer has one already\n"
     "  --file PATH       a file that goes along; give it once for each: to another Avibe up to 100 and 2 GB\n"
-    "                    together, and the letter goes only when all of them are at avibe.bot; by ordinary mail\n                    up to 10 and 3 MB.\n"
+    "                    together, and the letter goes only when all of them are at avibe.bot; by ordinary mail\n                    up to 25 MB together.\n"
     "                    ![words](PATH) in the text of a mail shows that picture there\n",
 )
 
@@ -655,7 +655,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "too_many_waiting": f"{payload.get('limit')} letters and mails of yours already wait for your user to press Send. Let them look at those first.",
         "unproven_answer": f"nothing proves that {shown} wrote that mail, so it cannot be answered. To write to them anew: `vibe send {shown} --subject 'What it is about'`.",
         "too_many_files": f"at most {payload.get('limit')} files go with one mail.",
-        "files_too_large": "the files are larger than 3 MB together.",
+        "files_too_large": f"the files are larger than {(payload.get('limit') or 0) // 1_000_000} MB together.",
         "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",
         "file_is_ours": f"{_quote_subject(str(payload.get('name')))} is among Avibe's own data, which goes to nobody.",
         "no_room_here": "there is no room on this computer to keep the files beside the letter. Once there is, send it again.",
@@ -1156,7 +1156,8 @@ def add_retired_room_parser(subparsers: Any) -> None:
 
 _NO_LINE = "say in one line what the user has to do, as in --todo 'choose A or B'."
 _LONG_LINE = "the line of --todo has {count} characters, and {limit} is the most. The rest belongs in the message."
-_NO_TODO = "{ref} is no to-do. `vibe topic` shows the open ones."
+_NO_TODO = "{ref} is no to-do."
+_SHOWS_TODOS = " `vibe topic` shows {what}."  # Only a partner has it.
 
 
 def _todo_of(args: argparse.Namespace) -> dict[str, str | None] | int | None:
@@ -1185,6 +1186,7 @@ def _change_todo(args: argparse.Namespace) -> int:
     from vibe import internal_client
 
     ref, strikes = args.address.strip(), args.done
+    lists = not ref.startswith("ses")
     refused = "Not struck" if strikes else "Not changed"
     if args.extra or args.no_reply or args.when != "now" or args.reopen or args.urgent or args.no_rush or args.subject or args.files or args.sends_as is not None or (
             args.todo is not None) == strikes:
@@ -1207,7 +1209,8 @@ def _change_todo(args: argparse.Namespace) -> int:
     payload = response["payload"]
     code = str(payload.get("code") or "")
     if response["execution"] == "execution_unknown" or code == "execution_unknown":
-        return _error("Not certain: no clear answer came from the service. `vibe topic` shows how it stands.", code="execution_unknown")
+        return _error("Not certain: no clear answer came from the service." + (
+            _SHOWS_TODOS.format(what="how it stands") if lists else " The same command can be given again."), code="execution_unknown")
     if payload.get("ok"):
         line = f'"{_safe(str(payload.get("line") or ""))}"'
         said = (f"Struck: {_safe(ref)}, {line}." if payload.get("changed") else f"{_safe(ref)} is struck already.") if strikes else (
@@ -1215,7 +1218,7 @@ def _change_todo(args: argparse.Namespace) -> int:
         name, _, number = ref.partition("/")
         _success(name, int(number.partition("-")[0]), run_id=None, human=said)
         return 0
-    sentence = {"no_todo": _NO_TODO, "no_line": _NO_LINE, "line_too_long": _LONG_LINE,
+    sentence = {"no_todo": _NO_TODO + (_SHOWS_TODOS.format(what="the open ones") if lists else ""), "no_line": _NO_LINE, "line_too_long": _LONG_LINE,
                 "no_reason": "say in one sentence why, on standard input. The user can read it.",
                 "invalid_request": "say which to-do, as in product/50414 or product/50414-1."}.get(code) or _UNCHANGED.get(code)
     if sentence is None:

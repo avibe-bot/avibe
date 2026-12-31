@@ -455,3 +455,9 @@ export type ThisDeviceMeasure = {
 };
 
 export type { DeviceDirectPath, DeviceUsing };
+
+/** What came of turning remote access on, when it was more than a new address of one's own. `replaces`: the computer the
+ *  address was on; `shared`: others could open it already; `organization`: it belongs there. */
+export type ClaimDone = { host: string; email: string; organization?: string; shared?: boolean; replaces?: string;
+  /** That computer calls itself what this one does: it may be this one. */
+  replacesPerhaps?: boolean };

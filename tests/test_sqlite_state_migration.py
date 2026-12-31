@@ -668,6 +668,7 @@ def test_message_index_migration_matches_catalog() -> None:
     )
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_accepted_steer_receipt_migration_preserves_upgrade_and_downgrade_invariants(
     tmp_path: Path,
 ) -> None:
@@ -3708,6 +3709,7 @@ def _inbound_foreign_key_tables(target: str) -> set[str]:
     }
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.usefixtures('historical_parent_graph')
 def test_scope_id_nullability_repair_preserves_rows_and_references(
     tmp_path: Path,
