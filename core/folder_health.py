@@ -486,8 +486,8 @@ async def read_folder(root: str | Path | None, operation: Callable[[], _T], *, t
 
 
 def side_by_side(look: Callable[[_K], _T], roots: Iterable[_K]) -> list[_T]:
-    """Bounded looks at many folders, eight at a time: once four of a drive hang, the rest there are refused unasked
-    (``_silent_area``), so the wait is two time limits at most and not one for each. For synchronous callers."""
+    """Bounded looks at many folders, eight at a time. Four that hang below one parent spare the others there the
+    wait (``_silent_area``). For synchronous callers."""
     roots = list(roots)
     if not roots:
         return []

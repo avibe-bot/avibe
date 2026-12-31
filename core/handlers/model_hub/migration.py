@@ -28,6 +28,7 @@ from core.handlers.model_hub.adapter import (
     DiscoveredModel,
     OAuthCredentialRejectedError,
 )
+from core.folder_health import FolderTimeout, read_folder_sync, side_by_side
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.handlers.model_hub.events import contains_credential_material
 from core.handlers.model_hub.identifiers import canonical_model_id
@@ -2198,9 +2199,23 @@ def _check_applied_files(record: Mapping[str, Any]) -> None:
     _check_files(map(NativeFileEdit.from_payload, record["files"]), applied=True)
 
 
+def _compare_files(record: Mapping[str, Any]) -> None:
+    """Most files of a record are only compared, one for each project and name. That comes before the first key is taken
+    out, the keychain's too, and with a limit: a project that falls silent now refuses the takeover, also at the next start."""
+    folders: dict[Path, list[NativeFileEdit]] = {}
+    for edit in map(NativeFileEdit.from_payload, record["files"]):
+        if edit.before == edit.after:
+            folders.setdefault(edit.path.parent, []).append(edit)
+    try:
+        side_by_side(lambda folder: read_folder_sync(folder, lambda: _check_files(folders[folder])), folders)
+    except FolderTimeout:
+        raise MigrationConflictError from None
+
+
 def _apply_files(record: Mapping[str, Any]) -> None:
-    for raw in record["files"]:
-        NativeFileEdit.from_payload(raw).apply()
+    for edit in map(NativeFileEdit.from_payload, record["files"]):
+        if edit.before != edit.after:
+            edit.apply()
 
 
 def _restore_files(record: Mapping[str, Any]) -> None:
@@ -2318,6 +2333,7 @@ async def _resume_takeover(
             await host._ensure_runtime_dependency()
             await verify_idle()
             await _verify_clean_native_stores(host, record)
+            await run_owned_in_thread(_compare_files, record)
             for edit in record.get("keychain", []):
                 await asyncio.to_thread(apply_keychain_edit, edit)
             await run_owned_in_thread(_apply_files, record)

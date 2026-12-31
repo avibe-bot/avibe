@@ -203,7 +203,7 @@ def test_a_silent_project_keeps_its_name(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("step", ["_check_files", "_apply_files", "_check_applied_files", "_restore_files"])
+@pytest.mark.parametrize("step", ["_check_files", "_compare_files", "_apply_files", "_check_applied_files", "_restore_files"])
 async def test_a_takeover_step_that_hangs_leaves_the_loop_free_and_then_ends_whole(two_projects, monkeypatch, step):
     """Every step on the files, the way back too: it waits as long as it must, off the loop, and no file is left half done."""
     from core.handlers.model_hub import migration
@@ -246,3 +246,106 @@ async def test_a_takeover_step_that_hangs_leaves_the_loop_free_and_then_ends_who
     else:
         assert result["applied"] == 2 and all(b"fixture-" not in path.read_bytes() for path in files)
     assert not service._migration_lock.locked() and service.migration_journal.load() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["_check_files", "_compare_files", "_apply_files", "_check_applied_files", "_restore_files"])
+async def test_a_cancelled_takeover_keeps_its_lock_until_the_step_has_ended(two_projects, monkeypatch, step):
+    """The takeover's own task is cancelled, as a shutdown does it, while a step on the files hangs."""
+    from core.handlers.model_hub import migration
+
+    service, _, good, gone = two_projects
+    files = [project / ".claude/settings.json" for project in (good, gone)]
+    before = [path.read_bytes() for path in files]
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+    entered, release = threading.Event(), threading.Event()
+    real, apply = getattr(migration, step), migration._apply_files
+
+    def hang(*args, **kwargs):
+        entered.set()
+        release.wait(20)
+        return real(*args, **kwargs)
+
+    def fail(record):
+        raise OSError("drive went away")
+
+    monkeypatch.setattr(migration, step, hang)
+    if step == "_restore_files":
+        monkeypatch.setattr(migration, "_apply_files", fail)
+    job = asyncio.create_task(service.migration_apply(ids, clean_api_keys=True))
+    try:
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        service._migration_task.cancel()  # Not the page: that one the takeover outlives anyway.
+        await asyncio.sleep(0.1)
+        assert service._migration_lock.locked()
+    finally:
+        release.set()
+        await asyncio.gather(job, service._migration_task, return_exceptions=True)
+    monkeypatch.setattr(migration, step, real)
+    monkeypatch.setattr(migration, "_apply_files", apply)
+    try:
+        await migration.recover_native_migration(service)  # The next start.
+    except migration.MigrationConflictError:
+        assert step == "_restore_files"  # Says so once it has brought everything back.
+    now = [path.read_bytes() for path in files]
+    assert now == before or all(b"fixture-" not in data for data in now)
+    assert service.migration_journal.load() is None
+
+
+@pytest.mark.parametrize("seen", ["at once", "at the next start"])
+def test_a_project_without_a_key_that_falls_silent_stops_an_import_before_the_first_key_is_out(
+    silent, two_projects, tmp_path, monkeypatch, seen,
+):
+    """Its files are only compared. It must not hold up an import that has begun, nor the start behind it."""
+    from core.handlers.model_hub import migration
+
+    service, _, good, gone = two_projects
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    service.migration_project_roots = lambda: (good, gone, bare)
+    files = [project / ".claude/settings.json" for project in (good, gone)]
+    before = [path.read_bytes() for path in files]
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+    real, order = migration._compare_files, []
+
+    def compare(record):
+        order.append("compare")
+        if seen == "at the next start" and len(order) == 1:
+            raise OSError("the process ends here")  # Its journal stays, nothing is brought back.
+        silent.root = bare
+        try:
+            real(record)
+        finally:
+            silent.root = None
+
+    def key_out(*args, **kwargs):
+        order.append("key")
+        raise AssertionError("a key was taken out")
+
+    monkeypatch.setattr(migration, "_compare_files", compare)
+    monkeypatch.setattr(migration, "_apply_files", key_out)
+    began = time.monotonic()
+    if seen == "at once":
+        with pytest.raises(ModelHubError) as refused:
+            asyncio.run(service.migration_apply(ids, clean_api_keys=True))
+        assert refused.value.status == 409
+    else:
+        monkeypatch.setattr(migration, "_revert_takeover", _ended(migration._revert_takeover, order))
+        with pytest.raises(ModelHubError):
+            asyncio.run(service.migration_apply(ids, clean_api_keys=True))
+        assert service.migration_journal.load()["phase"] == "prepared"
+        with pytest.raises(migration.MigrationConflictError):  # Said once to the start, which goes on.
+            asyncio.run(service.recover_runtime_intent())
+        assert order == ["compare", "compare"]
+        asyncio.run(service.recover_runtime_intent())
+    assert time.monotonic() - began < 9
+    assert "key" not in order and [path.read_bytes() for path in files] == before
+    assert service.migration_journal.load() is None and not service.migration_blocked_backends
+
+
+def _ended(revert, order):
+    async def after(host, record):
+        if len(order) > 1:  # The first process is gone and brings nothing back.
+            await revert(host, record)
+    return after
