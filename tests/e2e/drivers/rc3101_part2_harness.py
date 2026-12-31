@@ -359,7 +359,9 @@ class Part2Standin:
                         time.sleep(0.05)
 
                 tags = list(dict.fromkeys(_TAG_RE.findall(last_user)))
-                tag_str = "+".join(tags[:4]) if tags else f"turn-{seq}"
+                # Do NOT echo P2_VOICE_503_* tokens in bash tool commands/replies so activity indicators never pollute #7294 DOM occurrence counts!
+                non_voice_tags = [t for t in tags if not t.startswith("P2_VOICE_503_")]
+                tag_str = "+".join(non_voice_tags[:4]) if non_voice_tags else f"turn-{seq}"
                 if speaks_by_send:
                     addr: str | None = None
                     for txt in reversed(user_texts):
@@ -583,6 +585,26 @@ with eng.begin() as conn:
         self.seed_meta = {**meta, "version": version, "asr_status": asr_st}
         return self.seed_meta
 
+    def seed_reserved_waiting(self, session_id: str, text: str) -> dict[str, Any]:
+        """Insert a genuine state='reserved' user delivery via Avibe's own message_deliveries.insert_delivery (#7391)."""
+        code = f"""
+import json, os, sys
+os.chdir('/tmp')
+sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/avibe')]
+from storage.db import get_cached_sqlite_engine
+from storage import message_deliveries as store
+eng = get_cached_sqlite_engine()
+with eng.begin() as conn:
+    did = store.new_delivery_id()
+    snap = store.message_snapshot(scope_id=None, session_id={session_id!r}, platform='avibe', author='user', source='user', text={text!r})
+    store.insert_delivery(conn, delivery_id=did, session_id={session_id!r}, priority='p1', state='reserved', dispatch_text={text!r}, snapshot=snap)
+    print(json.dumps({{'delivery_id': did}}))
+"""
+        sp = subprocess.run([self.vibe_python, "-c", code], cwd="/tmp", env=self._env(self.avibe_home), capture_output=True, text=True, timeout=30)
+        if sp.returncode != 0:
+            raise RuntimeError(f"seed_reserved_waiting failed: {sp.stderr}")
+        return json.loads([ln for ln in sp.stdout.splitlines() if ln.strip().startswith("{")][-1])
+
     def db_messages_count(self, session_id: str, needle: str) -> dict[str, Any]:
         """Count ONLY author='user' rows containing needle (plus all_count for diagnostics, UI lead c2)."""
         db_path = self.avibe_home / "state" / "vibe.sqlite"
@@ -705,6 +727,10 @@ def main() -> int:
             if parsed.path == "/__control/set-asr-text":
                 ctrl.standin.asr_text = str(body.get("text") or "")
                 self._send(200, {"ok": True, "asr_text": ctrl.standin.asr_text})
+                return
+            if parsed.path == "/__control/seed-reserved-waiting":
+                res = ctrl.seed_reserved_waiting(str(body.get("session_id") or "ses_main"), str(body.get("text") or ""))
+                self._send(200, {"ok": True, **res})
                 return
             if parsed.path == "/__control/start-setup-e":
                 self._send(200, {"ok": True, **ctrl.start_setup_e()})

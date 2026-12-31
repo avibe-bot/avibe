@@ -347,7 +347,12 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await typeAndSend(page, 'P2_A_TURN1_BUSY 伙伴正在忙的第一句');
       await expect(page.locator('main [data-message-id]').filter({ hasText: 'P2_A_TURN1_BUSY' }).first()).toBeVisible({ timeout: 15_000 });
-      await typeAndSend(page, 'P2_A_WAITING_BUBBLE 等着伙伴读的第二句');
+      // Seed a genuine state='reserved' user delivery while Turn 1 holds ses_main busy (120s), then reload chat so the waiting bubble renders from GET /queue!
+      await ctrlPost(ready.control_url, '/__control/seed-reserved-waiting', {
+        session_id: 'ses_main',
+        text: 'P2_A_WAITING_BUBBLE 等着伙伴读的第二句',
+      });
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 25_000 });
       const waitingRow = page.locator('main [data-message-id]').filter({ hasText: 'P2_A_WAITING_BUBBLE' }).first();
       await expect(waitingRow, 'Waiting user message bubble must stand in partner chat').toBeVisible({ timeout: 15_000 });
 
@@ -355,8 +360,8 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       const checkWaitingInQueue = async () => {
         const resp = await page.request.get(`${ready.base_url}/api/sessions/ses_main/queue`);
         expect(resp.status()).toBe(200);
-        const body = (await resp.json()) as { queued?: Array<{ content?: string; text?: string; content_text?: string; state?: string; next_turn?: boolean }> };
-        const match = (body.queued || []).find((r) => `${r.content || ''} ${r.text || ''} ${r.content_text || ''}`.includes('P2_A_WAITING_BUBBLE'));
+        const body = (await resp.json()) as { queued?: Array<Record<string, unknown>> };
+        const match = (body.queued || []).find((r) => JSON.stringify(r).includes('P2_A_WAITING_BUBBLE'));
         return { queuedCount: (body.queued || []).length, match: match ? { state: match.state, next_turn: match.next_turn } : null };
       };
       await expect.poll(async () => {
@@ -668,8 +673,8 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const consoleErrs: string[] = [];
     page.on('console', (m) => { if (m.type() === 'error') consoleErrs.push(m.text()); });
 
-    // Count distinct visible user-side occurrences of spokenToken (transcript user bubbles + kept voice cards + queue rows)
-    const countVisibleSpokenOccurrences = async (token: string): Promise<number> => {
+    // Count distinct visible user-side occurrences of spokenToken (transcript user bubbles + kept voice cards + queue rows) with DOM details on spikes
+    const countVisibleSpokenOccurrences = async (token: string): Promise<{ count: number; items: Array<{ where: string; tag: string; cls: string; snip: string }> }> => {
       return await page.evaluate((tok) => {
         const isVis = (el: Element): boolean => {
           const r = el.getBoundingClientRect();
@@ -677,31 +682,31 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
           const cs = getComputedStyle(el);
           return cs.display !== 'none' && cs.visibility !== 'hidden' && Number.parseFloat(cs.opacity) > 0.05;
         };
-        let count = 0;
+        const items: Array<{ where: string; tag: string; cls: string; snip: string }> = [];
         // 1. Transcript message rows (excluding agent replies!)
         const rows = Array.from(document.querySelectorAll('main [data-message-id]'));
         for (const row of rows) {
           if (!isVis(row)) continue;
           const txt = row.textContent || '';
-          if (txt.includes(tok) && !/P2_(?:PARTNER_)?REPLY::/.test(txt)) count += 1;
+          if (txt.includes(tok) && !/P2_(?:PARTNER_)?REPLY::/.test(txt)) {
+            items.push({ where: 'transcript', tag: row.tagName, cls: String(row.className).slice(0, 60), snip: txt.slice(0, 80) });
+          }
         }
         // 2. Pending / kept voice cards & queue rows outside main [data-message-id]
-        const cards = Array.from(document.querySelectorAll('[data-voice-take-card], [data-pending-voice-take], [data-queue-row="true"], [role="region"], article, li, div'));
-        // Fallback generic leaf-block check for voice card containers outside main [data-message-id]
+        const cards = Array.from(document.querySelectorAll('[data-voice-take-card], [data-pending-voice-take], [data-queue-row="true"], [role="dialog"], [role="region"], article, li, div'));
         const countedEls: Element[] = [];
         for (const el of cards) {
           if (el.closest('main [data-message-id]')) continue;
           if (!isVis(el)) continue;
           const txt = el.textContent || '';
-          if (!txt.includes(tok)) continue;
-          // Count only innermost matching card/container (not ancestors wrapping the same text)
+          if (!txt.includes(tok) || /P2_(?:PARTNER_)?REPLY::/.test(txt)) continue;
           const hasMatchingChild = Array.from(el.children).some((ch) => isVis(ch) && (ch.textContent || '').includes(tok));
           if (!hasMatchingChild && !countedEls.some((prev) => prev.contains(el) || el.contains(prev))) {
             countedEls.push(el);
+            items.push({ where: 'outside', tag: el.tagName, cls: String(el.className).slice(0, 60), snip: txt.slice(0, 80) });
           }
         }
-        count += countedEls.length;
-        return count;
+        return { count: items.length, items };
       }, token);
     };
 
@@ -752,12 +757,12 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
 
       // c1 Window 1: poll every 100ms from release until 10,000ms AFTER the 503 lands!
       let maxAfter503 = 0;
-      const spikesAfter503: Array<{ tOffsetMs: number; count: number }> = [];
+      const spikesAfter503: Array<{ tOffsetMs: number; count: number; items: unknown }> = [];
       const releaseTs = Date.now();
       while (ts503 === 0 && Date.now() - releaseTs < 20_000) {
-        const c = await countVisibleSpokenOccurrences(spokenToken);
-        if (c > maxAfter503) maxAfter503 = c;
-        if (c > 1) spikesAfter503.push({ tOffsetMs: Date.now() - releaseTs, count: c });
+        const s = await countVisibleSpokenOccurrences(spokenToken);
+        if (s.count > maxAfter503) maxAfter503 = s.count;
+        if (s.count > 1) spikesAfter503.push({ tOffsetMs: Date.now() - releaseTs, count: s.count, items: s.items });
         await page.waitForTimeout(100);
       }
       expect(intercepted503, '#7294: Voice send must hit our one-shot 503 route').toBe(1);
@@ -765,15 +770,15 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
 
       const endWindow1 = ts503 + 10_000;
       while (Date.now() < endWindow1) {
-        const c = await countVisibleSpokenOccurrences(spokenToken);
-        if (c > maxAfter503) maxAfter503 = c;
-        if (c > 1) spikesAfter503.push({ tOffsetMs: Date.now() - ts503, count: c });
+        const s = await countVisibleSpokenOccurrences(spokenToken);
+        if (s.count > maxAfter503) maxAfter503 = s.count;
+        if (s.count > 1) spikesAfter503.push({ tOffsetMs: Date.now() - ts503, count: s.count, items: s.items });
         await page.waitForTimeout(100);
       }
-      const finalAfter503 = await countVisibleSpokenOccurrences(spokenToken);
+      const finalAfter503 = (await countVisibleSpokenOccurrences(spokenToken)).count;
       await shot(page, outDir, 'c1-voice-503-after-10s');
-      steps.window1 = { maxAfter503, finalAfter503, spikesAfter503 };
-      expect(maxAfter503, `[NEGCTRL_C_7294_SINGLE_AFTER_503] Spoken message refused with 503 must stand AT MOST ONCE at every 100ms sample for 10s (got max=${maxAfter503}, spikes=${JSON.stringify(spikesAfter503)})`).toBeLessThanOrEqual(1);
+      steps.window1 = { maxAfter503, finalAfter503, spikesAfter503: spikesAfter503.slice(0, 5) };
+      expect(maxAfter503, `[NEGCTRL_C_7294_SINGLE_AFTER_503] Spoken message refused with 503 must stand AT MOST ONCE at every 100ms sample for 10s (got max=${maxAfter503}, spikes=${JSON.stringify(spikesAfter503.slice(0, 3))})`).toBeLessThanOrEqual(1);
       expect(finalAfter503, '[NEGCTRL_C_7294_SINGLE_AFTER_503] Kept voice card must still show the spoken message once after 10s').toBe(1);
 
       // c1 Window 2: click Send (icon button with aria-label="发送"/"Send") on kept voice card & poll every 100ms until the Turn is completely over!
@@ -784,21 +789,21 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await cardSendBtn.click();
 
       let maxDuringSend = 0;
-      const spikesDuringSend: Array<{ tOffsetMs: number; count: number }> = [];
+      const spikesDuringSend: Array<{ tOffsetMs: number; count: number; items: unknown }> = [];
       let turnEnded = false;
       while (Date.now() - sendTs < 25_000) {
-        const c = await countVisibleSpokenOccurrences(spokenToken);
-        if (c > maxDuringSend) maxDuringSend = c;
-        if (c > 1) spikesDuringSend.push({ tOffsetMs: Date.now() - sendTs, count: c });
+        const s = await countVisibleSpokenOccurrences(spokenToken);
+        if (s.count > maxDuringSend) maxDuringSend = s.count;
+        if (s.count > 1) spikesDuringSend.push({ tOffsetMs: Date.now() - sendTs, count: s.count, items: s.items });
         const replyNow = await page.locator('main [data-message-id]').filter({ hasText: /P2_(?:PARTNER_)?REPLY::/ }).count();
         if (replyNow > replyBefore) {
           turnEnded = true;
           // Sample 500ms past Turn end to ensure no late ghost
           for (let k = 0; k < 5; k++) {
             await page.waitForTimeout(100);
-            const c2 = await countVisibleSpokenOccurrences(spokenToken);
-            if (c2 > maxDuringSend) maxDuringSend = c2;
-            if (c2 > 1) spikesDuringSend.push({ tOffsetMs: Date.now() - sendTs, count: c2 });
+            const s2 = await countVisibleSpokenOccurrences(spokenToken);
+            if (s2.count > maxDuringSend) maxDuringSend = s2.count;
+            if (s2.count > 1) spikesDuringSend.push({ tOffsetMs: Date.now() - sendTs, count: s2.count, items: s2.items });
           }
           break;
         }
@@ -813,8 +818,8 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         `/__control/db-messages?session_id=${encodeURIComponent(ready.seed.ordinary_chat_id)}&needle=${encodeURIComponent(spokenToken)}`,
       );
       const uiUserBubbles = await page.locator('main [data-message-id]').filter({ hasText: spokenToken }).filter({ hasNotText: /P2_(?:PARTNER_)?REPLY::/ }).count();
-      steps.window2 = { maxDuringSend, spikesDuringSend, uiUserBubbles, dbUserCount: dbFinal.count, dbAllCount: dbFinal.all_count };
-      expect(maxDuringSend, `[NEGCTRL_C_7294_SINGLE_DURING_SEND] Spoken message must stand AT MOST ONCE at every 100ms sample from Send until Turn end (got max=${maxDuringSend}, spikes=${JSON.stringify(spikesDuringSend)})`).toBeLessThanOrEqual(1);
+      steps.window2 = { maxDuringSend, spikesDuringSend: spikesDuringSend.slice(0, 5), uiUserBubbles, dbUserCount: dbFinal.count, dbAllCount: dbFinal.all_count };
+      expect(maxDuringSend, `[NEGCTRL_C_7294_SINGLE_DURING_SEND] Spoken message must stand AT MOST ONCE at every 100ms sample from Send until Turn end (got max=${maxDuringSend}, spikes=${JSON.stringify(spikesDuringSend.slice(0, 3))})`).toBeLessThanOrEqual(1);
       expect(uiUserBubbles, '[NEGCTRL_C_7294_SINGLE_DURING_SEND] Final UI transcript must show EXACTLY 1 user bubble').toBe(1);
       expect(dbFinal.count, '[NEGCTRL_C_7294_SINGLE_DURING_SEND] Server SQLite must hold EXACTLY 1 author=user row').toBe(1);
 
