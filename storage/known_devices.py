@@ -11,7 +11,7 @@ import hashlib
 import secrets
 from typing import Any, Mapping, NamedTuple
 
-from sqlalchemy import and_, exists, func, literal, or_, select
+from sqlalchemy import and_, exists, literal, or_, select
 
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_known_devices as known
@@ -163,37 +163,39 @@ def renamed(conn, session_id: str, **values) -> None:
     conn.execute(known.update().where(known.c.session_id == session_id).values(**values))
 
 
-def continues(conn, session_id: str, now: int) -> bool:
+def continues(conn, session_id: str, now: int) -> list[Mapping[str, Any]] | None:
     """The Desktop app up to 3.3.0 kept no cookie between its runs, so every run came as a new device.
 
     Right after the sign-in it says by its installation which device it is. Only that app and this instance know the
     installation; the list shows a hash of it. What was written down about the device then goes on here, once: nobody is told again.
+    Returns the sessions of its earlier runs, which nobody holds any more, for the caller to end; None: it is a new device.
     """
     row = conn.execute(select(known).where(known.c.session_id == session_id)).mappings().first()
     if row is None or row["kind"] != "desktop_app" or not row["recorded"]:
-        return False
+        return None
+    runs = conn.execute(select(sessions).where(
+        sessions.c.binding == row["binding"], sessions.c.subject == row["subject"], sessions.c.device_id == row["device_id"],
+        sessions.c.kind == "desktop_app", sessions.c.session_id != session_id, sessions.c.expires_at > now)).mappings().all()
     earlier = conn.execute(select(known).where(
         known.c.binding == row["binding"], known.c.subject == row["subject"], known.c.device_id == row["device_id"],
         known.c.kind == "desktop_app", known.c.key != row["key"]).order_by(known.c.last_seen.desc())).mappings().all()
     earlier = [each for each in earlier if still_known(conn, each, now)]
     if not earlier:
-        # A run from before devices were remembered: its session is still in the list.
-        since = conn.scalar(select(func.min(sessions.c.signed_in_at)).where(
-            sessions.c.binding == row["binding"], sessions.c.subject == row["subject"], sessions.c.device_id == row["device_id"],
-            sessions.c.session_id != session_id, sessions.c.expires_at > now))
-        if since is None:
-            return False
+        # A run from before devices were remembered: its session is still in the list, and nobody ever wrote down whose it is.
+        since = [run["signed_in_at"] for run in runs if not conn.scalar(select(exists().where(known.c.session_id == run["session_id"])))]
+        if not since:
+            return None
         _owed(conn, row["key"])
-        conn.execute(known.update().where(known.c.key == row["key"]).values(recorded=0, first_at=since, ip=None, country=None, via=None,
+        conn.execute(known.update().where(known.c.key == row["key"]).values(recorded=0, first_at=min(since), ip=None, country=None, via=None,
                                                                             link_hash=None, link_until=None))
-        return True
+        return runs
     _owed(conn, row["key"])
     conn.execute(mails.update().where(mails.c.device_key == earlier[0]["key"]).values(device_key=row["key"]))
     for each in earlier:
         drop(conn, each["key"])
     conn.execute(known.update().where(known.c.key == row["key"]).values(
         {name: earlier[0][name] for name in ("recorded", "first_at", "ip", "country", "via", "link_hash", "link_until", "link_used_at")}))
-    return True
+    return runs
 
 
 def signed_out_itself(conn, session_id: str) -> None:

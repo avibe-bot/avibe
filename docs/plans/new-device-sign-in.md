@@ -34,6 +34,8 @@ a new device each time. Nothing avibe.bot says, no name, address or user agent, 
   about that one goes on (`known_devices.continues`), and the mail about a Desktop app waits 90 seconds for this word.
 - One browser holds one session here. A sign-in of a known browser takes over the session it had, also when it no longer
   shows that cookie, so nothing stays signed in beside the device that the list and the link name.
+- No session is without its device: a session of this version carries `device_known` and never makes another browser known;
+  the sessions of a Desktop app's earlier runs end when it names itself.
 - The origin is what this Avibe itself was told: the address and country Cloudflare reports, or `direct`, which names
   no address. An unknown country is left out. No outside service is asked.
 - `vibe/new_device_notices.py` sends one notice to the owner's devices and one mail through avibe.bot
