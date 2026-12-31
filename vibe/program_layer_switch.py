@@ -23,7 +23,7 @@ import time
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from core.process_isolation import isolated_subprocess_kwargs
 from core.program_layer import SEALED, LayerError, ProgramLayers, layer_sequence
@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 #: Fetching the engine of a new program before the old one stops; see `_ENGINE_FETCH_LIMIT_SECONDS`.
 _ENGINE_LIMIT_SECONDS = 180.0
-#: How long a layer that touches sign-in has to answer from outside before the old program returns.
+#: How long a new program has to answer from outside before the old one returns.
 _OUTSIDE_LIMIT_SECONDS = 120.0
 _OUTSIDE_PAUSE_SECONDS = 3.0
 _PROBE_LIMIT_SECONDS = 60.0
@@ -61,6 +61,8 @@ class ProgramSwitch:
         self.touches: tuple[str, ...] = ()
         self._secret = secrets.token_hex(32)
         self._stopping = False
+        #: Whether the public address led to the sign-in page right before the change.
+        self._reachable = False
         self._failure: str | None = None
 
     # ----- asked by the restart job -----------------------------------------
@@ -91,6 +93,8 @@ class ProgramSwitch:
         except Exception as exc:  # noqa: BLE001 - nothing has stopped; whatever is wrong, nothing changes
             return f"program refused: {type(exc).__name__}: {exc}"
         log.write(f"Model Hub engine of program {self.program}: {self._fetch_engine(log)}\n")
+        self._reachable = self._forward and self._reachable_now()
+        log.write(f"The public address {'opens, and has to after the change' if self._reachable else 'does not open, or need not be asked'}\n")
         log.flush()
         return None
 
@@ -140,7 +144,9 @@ class ProgramSwitch:
         runs = identity.get("program")
         if runs != self.program:
             return self._fail(f"the service runs {runs or 'an unknown program'}, not {self.program}")
-        if "sign-in" in self.touches and (missing := self._look_from_outside()):
+        # Somebody who pressed this on his phone, far from the computer, could not press "back"
+        # if the new program shut him out. Any layer can do that, whatever its list says it touches.
+        if ("sign-in" in self.touches or self._reachable) and (missing := self._look_from_outside()):
             return self._fail(f"not reachable from outside: {missing}")
         self.layers.commit(self.program, came_from=self.came_from, why=self.why)
         return None
@@ -216,8 +222,9 @@ class ProgramSwitch:
         """What is still missing after two minutes; None once this person can get in from outside.
 
         No session is used or kept: the public address must lead to the sign-in
-        page and answer a challenge only the Web UI started now can answer, and
-        the new program must be able to read the sign-in registry and the Vault.
+        page and answer a challenge only the Web UI started now can answer. After
+        a layer that touches sign-in, the new program must also be able to read
+        the sign-in registry and the Vault.
         """
 
         from config.v2_config import V2Config
@@ -227,7 +234,7 @@ class ProgramSwitch:
         missing = "the program did not say what it can read"
         while True:
             try:
-                missing = self._inside() or ""
+                missing = ("sign-in" in self.touches and self._inside()) or ""
                 config = V2Config.load()
                 if not missing and config.remote_access.vibe_cloud.enabled:
                     address = remote_access._public_health_url(config)
@@ -246,17 +253,38 @@ class ProgramSwitch:
         answer = json.loads(lines[-1]) if lines else {}
         return next((f"{name} ({answer.get(name)})" for name in ("sign_in", "vault") if answer.get(name) != "ok"), None)
 
-    def _outside(self, remote_access: object, address: str) -> str | None:
+    def _reachable_now(self) -> bool:
+        """Whether the old program can be reached from outside. An address that is down already judges no layer."""
+
+        from config.v2_config import V2Config
+        from vibe import remote_access
+
+        try:
+            config = V2Config.load()
+            address = config.remote_access.vibe_cloud.enabled and remote_access._public_health_url(config)
+            if not address:
+                return False
+            with remote_access._public_probe_session() as client:
+                return self._sign_in_page_opens(client, address)
+        except Exception as exc:  # noqa: BLE001 - whatever keeps it from answering, it does not answer
+            logger.info("The public address does not answer before the change: %s", type(exc).__name__)
+            return False
+
+    @staticmethod
+    def _sign_in_page_opens(client: Any, address: str) -> bool:
         from urllib.parse import urlsplit
 
+        page = client.get(address.removesuffix("/health") + "/auth/login?next=%2F", timeout=5, allow_redirects=False)
+        target = urlsplit(page.headers.get("Location", ""))
+        return page.status_code in (302, 303, 307) and target.scheme == "https" and bool(target.hostname)
+
+    def _outside(self, remote_access: object, address: str) -> str | None:
         challenge = secrets.token_hex(32)
         with remote_access._public_probe_session() as client:
             reply = client.get(address, timeout=5, allow_redirects=False, headers={switch_proof.CHALLENGE: challenge, "Cache-Control": "no-cache"})
             proof = reply.headers.get(switch_proof.PROOF, "")
             if not secrets.compare_digest(proof, switch_proof.digest(self._secret, challenge)):
                 return "the public address is not answered by the new program"
-            page = client.get(address.removesuffix("/health") + "/auth/login?next=%2F", timeout=5, allow_redirects=False)
-            target = urlsplit(page.headers.get("Location", ""))
-            if page.status_code not in (302, 303, 307) or target.scheme != "https" or not target.hostname:
+            if not self._sign_in_page_opens(client, address):
                 return "the sign-in page does not open"
         return None
