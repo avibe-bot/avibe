@@ -254,6 +254,17 @@ jobs:
             else (cd new && curl -fsSLO "$NEW_URL"); fi
             walk after new/*.whl "$NEW_SUM" goes-on
           fi
+          if [ -n "${PATCHED:-}" ]; then  # The one file of #7311 laid into the old wheel, before the new one is built.
+            unzip -q old/*.whl -d patched; cp row17/rpc-7311.py patched/core/handlers/model_hub/rpc.py; mkdir -p again
+            (cd patched && python3 - <<'P'
+          import base64, hashlib, pathlib
+          name = "core/handlers/model_hub/rpc.py"; data = pathlib.Path(name).read_bytes(); rec = next(pathlib.Path().glob("*.dist-info/RECORD"))
+          want = f"{name},sha256={base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode()},{len(data)}"
+          rec.write_text("".join((want if l.startswith(name + ",") else l) + "\n" for l in rec.read_text().splitlines()))
+          P
+            zip -qr "../again/$(basename ../old/*.whl)" .)
+            walk patched again/*.whl "$(sha256sum again/*.whl | cut -d' ' -f1)" goes-on
+          fi
           exit $code
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
