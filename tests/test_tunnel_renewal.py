@@ -103,8 +103,6 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
             assert len(base64.urlsafe_b64decode(body['operation_id'] + '=')) == 32
             peer.requests.append(body)
             name = peer.responses.pop(0)
-            if name == 'by_step':
-                name = {'renew': 'token', 'done': 'finished'}[body['step']]
             if peer.callback:
                 peer.callback()
             if name == 'lost':
@@ -288,17 +286,32 @@ def test_monitor_off_does_not_enter_the_worker_or_touch_the_journal(home, monkey
     assert not (paths.get_runtime_dir() / 'remote-access-renewal.lock').exists()
 
 
-def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
-    # A real monitor tick can win the lifecycle try-lock. Replay the same
-    # fixture on an idempotent retry instead of consuming the next step's reply.
-    live.responses.extend(['by_step'] * 5)
-    quality = remote._quality_state_path()
-    end = time.monotonic() + 24
+def observe_worker_pause(monitor, monkeypatch):
+    paused = threading.Event()
+    wait = monitor.wake.wait
 
-    def path():
-        if time.monotonic() >= end or status() == 'renewed':
-            return quality.with_suffix('.ended')
-        return quality
+    def between_attempts(delay):
+        if delay:
+            paused.set()
+        return wait(delay)
+
+    monkeypatch.setattr(monitor.wake, 'wait', between_attempts)
+    return paused
+
+
+def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
+    live.responses.extend(['token', 'finished'])
+    quality = remote._quality_state_path()
+    tick = live.monitor.tick
+    paused = observe_worker_pause(live.monitor, monkeypatch)
+
+    def renew_before_sampling_continues(*args):
+        # The rest of this same tick writes the snapshot under the lifecycle
+        # lock. Let the real worker finish before that competing try-lock.
+        tick(*args)
+        assert paused.wait(24)
+
+    monkeypatch.setattr(live.monitor, 'tick', renew_before_sampling_continues)
 
     # Only disable the unrelated background probes. The metric scrape, tick,
     # renewal worker, public proof through Probe, and shutdown are real.
@@ -306,7 +319,7 @@ def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
     monkeypatch.setattr(remote, '_QUALITY_EVALUATOR', remote.tunnel_quality.QualityEvaluator())
     monkeypatch.setattr(remote, '_QUALITY_CONTEXT', None)
     monkeypatch.setattr(remote, '_QUALITY_MONITOR_STARTED', True)
-    monkeypatch.setattr(remote, '_quality_state_path', path)
+    monkeypatch.setattr(remote, '_quality_state_path', lambda: quality.with_suffix('.ended') if paused.is_set() else quality)
     monkeypatch.setattr(renew, 'Monitor', lambda: live.monitor)
     assert status() == 'none'
     try:
@@ -411,15 +424,7 @@ def test_monitor_owns_attempts_and_a_lost_reply_never_changes_the_id(live, monke
     sample = SimpleNamespace(ready=True, registered_connections=4)
     live.responses.extend(['lost', 'token', 'finished'])
     monitor = live.monitor
-    paused = threading.Event()
-    wait = monitor.wake.wait
-
-    def between_attempts(delay):
-        if delay:
-            paused.set()
-        return wait(delay)
-
-    monkeypatch.setattr(monitor.wake, 'wait', between_attempts)
+    paused = observe_worker_pause(monitor, monkeypatch)
     try:
         monkeypatch.setenv('AVIBE_REMOTE_RENEWAL', 'off')
         monitor.tick(V2Config.load(), live.active, sample)
@@ -1359,7 +1364,7 @@ def test_interrupted_candidate_is_reconciled_before_solo_start(live):
     assert status() == 'renewed' and live.probes == 0
 
 
-def test_restore_only_waits_for_the_monitors_replay_then_uses_what_is_stored(live, monkeypatch):
+def test_restore_without_a_monitor_uses_what_is_stored(live, monkeypatch):
     with pytest.raises(renew._Retry):
         advance(live, 'lost')
     assert remote.stop_connector()['ok']
@@ -1368,16 +1373,107 @@ def test_restore_only_waits_for_the_monitors_replay_then_uses_what_is_stored(liv
     assert remote.restore_connector()['ok']
     assert time.monotonic() - start >= .2 and len(live.requests) == 1
     assert get('active', '/digest').text == digest(live.old)
+
+
+@pytest.mark.parametrize('collision', ['none', 'dispatch', 'commit'])
+def test_restore_only_waits_for_the_monitors_replay_then_uses_what_is_stored(live, monkeypatch, collision):
+    with pytest.raises(renew._Retry):
+        advance(live, 'lost')
     assert remote.stop_connector()['ok']
-    monkeypatch.setattr(renew, '_RESTORE_SECONDS', 5)
     live.responses.append('token')
     monitor = renew.Monitor()
-    monitor.tick(V2Config.load(), {}, None)
+    config = V2Config.load()
+    lifecycle, wait = remote._connector_lifecycle, renew.wait_before_restore
+    busy, release = threading.Event(), threading.Event()
+
+    @contextmanager
+    def ordered(**kwargs):
+        try:
+            with lifecycle(**kwargs):
+                if not kwargs and not busy.is_set() and collision != 'none':
+                    # Restore owns L for its first look at saved intent.
+                    if collision == 'dispatch':
+                        monitor.tick(config, {}, None)
+                    else:
+                        release.set()  # The peer can now return the token.
+                    assert busy.wait(5)
+                yield
+        except remote._ConnectorLifecycleBusy:
+            busy.set()
+            raise
+
+    def after_intent():
+        if collision == 'none':
+            monitor.tick(config, {}, None)
+        wait()
+
+    monkeypatch.setattr(remote, '_connector_lifecycle', ordered)
+    monkeypatch.setattr(renew, 'wait_before_restore', after_intent)
+    # A normal backoff must not rescue a missed replay at the grace boundary.
+    monkeypatch.setattr(monitor.wake, 'wait', lambda delay: monitor.stop.wait(15))
     try:
+        if collision == 'commit':
+            live.callback = lambda: release.wait(5)
+            monitor.tick(config, {}, None)
+            wait_for(lambda: len(live.requests) == 2)
         assert remote.restore_connector()['ok']
         assert get('active', '/digest').text == digest(live.new)
-        assert live.requests[0] == live.requests[1]
+        assert len(live.requests) == 2 and live.requests[0] == live.requests[1]
     finally:
+        release.set()
+        monitor.close()
+        if monitor.worker:
+            monitor.worker.join(5)
+
+
+@pytest.mark.parametrize('outcome', ['deadline', 'stop'])
+def test_busy_replay_yields_to_pairing_and_cannot_outlast_restore(live, monkeypatch, outcome):
+    with pytest.raises(renew._Retry):
+        advance(live, 'lost')
+    assert remote.stop_connector()['ok']
+    monitor = renew.Monitor()
+    start = now = time.monotonic()
+    gap, resume = threading.Event(), threading.Event()
+    attempts, pauses = [], []
+    admitted = binding_admission.admitted
+
+    def observe(kind):
+        if kind == 'credential_migration':
+            attempts.append(now)
+        return admitted(kind)
+
+    def pause(delay):
+        pauses.append(delay)
+        if len(pauses) == 2:
+            gap.set()
+            resume.wait(5)
+        return monitor.stop.is_set()
+
+    def restore_sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(binding_admission, 'admitted', observe)
+    monkeypatch.setattr(monitor.stop, 'wait', pause)
+    monkeypatch.setattr(renew, 'time', SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=restore_sleep))
+    try:
+        with remote._connector_lifecycle():
+            monitor.tick(V2Config.load(), {}, None)
+            assert gap.wait(5)
+            with binding_admission.admitted('pairing'):
+                assert len(attempts) == 2
+            if outcome == 'deadline':
+                # Only restore advances the clock; the replay wakes at its original deadline.
+                assert remote.restore_connector()['ok'] and now == start + 5
+                assert get('active', '/digest').text == digest(live.old)
+            else:
+                monitor.close()
+            resume.set()
+            wait_for(lambda: monitor.attempt == 1)
+            assert attempts == [start, start] and pauses == [.1, .1]
+            assert len(live.requests) == 1 and status() == 'open_before_token'
+    finally:
+        resume.set()
         monitor.close()
         monitor.worker.join(5)
 

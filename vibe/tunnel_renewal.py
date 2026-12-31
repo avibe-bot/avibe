@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from functools import lru_cache
 import hashlib
@@ -273,10 +273,22 @@ def _eligible(config):
 
 
 @contextmanager
-def _admit(config, epoch, doc, request):
+def _admit(config, epoch, doc, request, *, window=None):
     """Admission precedes L. Neither is retained across a wait for the peer."""
     from vibe import remote_access as remote
-    with binding_admission.admitted('credential_migration'), remote._connector_lifecycle(timeout=0, required=True):
+    end, stop = window or (0, None)
+    with ExitStack() as locks:
+        while True:
+            if window and (stop.is_set() or time.monotonic() >= end):
+                raise _Retry
+            locks.enter_context(binding_admission.admitted('credential_migration'))
+            try:
+                locks.enter_context(remote._connector_lifecycle(timeout=0, required=True))
+                break
+            except remote._ConnectorLifecycleBusy:
+                locks.close()  # Let pairing in while restore reads intent under L.
+                if not window or stop.wait(min(.1, end - time.monotonic())):
+                    raise
         live = V2Config.load()
         if (live.remote_access.vibe_cloud != config.remote_access.vibe_cloud or not _eligible(live)
                 or pairing_epoch(live) != epoch or _request() != request or _read(epoch) != doc):
@@ -316,7 +328,7 @@ def _begin(config, epoch, request):
     return {'epoch': epoch, 'operation': sealed, 'step': {'name': _BEFORE}}
 
 
-def _commit(config, doc, request, token):
+def _commit(config, doc, request, token, *, window=None):
     from vibe import remote_access as remote
     store = system.SystemSecretStore(allow_remote_access_sealing=True)
     prepared = store.prepare({_TOKEN: token})
@@ -324,7 +336,7 @@ def _commit(config, doc, request, token):
     if not value:
         raise _Retry
     prepared[_TOKEN] = value = replace(value, masked='****')
-    with _admit(config, doc['epoch'], doc, request), remote._RECOVERY_LOCK:
+    with _admit(config, doc['epoch'], doc, request, window=window), remote._RECOVERY_LOCK:
         from vibe.connection_settings import journal
         if remote._connector_lane_reserved_locked() or journal.owns_connector_lane():
             raise _Retry
@@ -813,10 +825,12 @@ class Monitor:
         operation = _id(doc)
         replay = self.first and not new and _courtesy(doc, config)
         self.first = False
+        window = None
 
         def check(end):
-            nonlocal doc
-            with _admit(config, epoch, None if new else doc, request):
+            nonlocal doc, window
+            window = (end, self.stop) if replay else None
+            with _admit(config, epoch, None if new else doc, request, window=window):
                 if self.stop.is_set() or (after and (remote._state_connector('active') != active or _ready(active) != survivor)):
                     raise _Retry
                 if new:
@@ -858,7 +872,7 @@ class Monitor:
         if answer == 'retry':
             raise _Retry
         if answer == 'token':
-            _commit(config, doc, request, token)
+            _commit(config, doc, request, token, window=window)
             return 0
         if answer == 'slow':
             return 600
