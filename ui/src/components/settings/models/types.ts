@@ -929,6 +929,8 @@ export type RuntimeDependency = {
   enabled?: boolean;
   /** Server host platform, never the browser platform. */
   host_platform?: string;
+  /** Shared engine lifecycle owner snapshot, when lifecycle is enabled. */
+  engine_lifecycle?: Record<string, unknown> | null;
   manifest: RuntimeManifest;
   status: {
     installed_version?: string | null;

@@ -67,8 +67,10 @@ export interface TodoStoreHooks {
 export interface AddTodoInput {
   sessionId: string;
   messageId: string;
-  partner: string;
+  partner: string | null;
   topic: string | null;
+  title: string | null;
+  agentBackend?: string | null;
   /** Optimistic line shown until the server returns its authoritative `line`. */
   line: string;
   words?: Passage | null;
@@ -571,6 +573,8 @@ export class TodoStore {
       session_id: input.sessionId,
       partner: input.partner,
       topic: input.topic,
+      title: input.title,
+      agent_backend: input.agentBackend ?? null,
       kind: 'message',
       line: input.line,
       words: input.words ? { text: input.words.text, nth: input.words.nth } : null,
