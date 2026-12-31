@@ -5,6 +5,7 @@ On it: the default folder and one project. Beside it: a project that answers, an
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -93,15 +94,20 @@ said = [0]
 def look(where, name, seconds):
     """Opens the page as a person does and says what stands there after a while."""
     page = play.new_page(viewport={"width": 1280, "height": 900}, locale="zh-CN")
-    text = ""
+    text, began, first = "", time.monotonic(), None
     try:
         page.goto(kit.BASE + where, wait_until="domcontentloaded", timeout=seconds * 1000)
         end = time.monotonic() + seconds
         while time.monotonic() < end:
-            start = page.get_by_role("button", name="Get started")
+            start = page.get_by_role("button", name=re.compile("Get started|立即开始"))
             if where == "/setup" and start.count() and start.first.is_enabled():
                 start.first.click()
+                began = time.monotonic()
             page.wait_for_timeout(1000)
+            now = page.evaluate("document.querySelector('main')?.innerText ?? document.body.innerText")
+            if first is None and re.search("Add model providers|添加模型供应商|Migrate configuration|Add API key", now) and not re.search("Loading|加载中|正在读取", now):
+                first = round(time.monotonic() - began, 1)
+        print(f"    {name}: the page stands complete after {first} s", flush=True)
         text = " ".join(page.evaluate("document.querySelector('main')?.innerText ?? document.body.innerText").split())
         page.screenshot(path=str(shots / f"{name}.png"), timeout=10_000)
     except Exception as error:  # noqa: BLE001
@@ -168,7 +174,8 @@ def round_of(where, name):
         must(not now, f"{name}: the main loop never stood for two seconds: {now}")
         must(max(r[0] for r in results) < SILENT_S - 5, f"{name}: a look at a silent folder comes back by itself, after at most {max(r[0] for r in results)} s of {SILENT_S}")
         must(stuck - calm <= 4, f"{name}: ten looks and the page hold {stuck - calm} threads")
-        must(len(text) > 80 and "could not be read" not in text, f"{name}: the page stands")
+        must(len(text) > 80 and not re.search("could not be read|Loading|加载中", text), f"{name}: the page stands")
+        must(all(isinstance(r[1], str) and "409" in r[1] for r in results), f"{name}: a look that failed is an error, never an empty list")
     took, after = scan()
     must(after == before, f"{name}: the disk answers again, the same is found under the same names after {took} s" + ("" if after == before else f": {after}"))
     return healthy
