@@ -152,10 +152,10 @@ GET /api/direct/confirm?n=<64 lowercase hex>&p=<64 lowercase hex>
 | `200 {"current": false}` | It publishes another one. **The only no:** the client forgets what it remembers and closes the remembered connection. |
 | `503` | It publishes nothing at this moment (starting, a permission being renewed, direct off, the key past its limit). Not now; never a no. |
 | `404` | Asked on the direct ingress, or under a name that is not this instance's public one. An instance must never confirm itself to the connection that was dialled from memory. |
-| `429` | Over the limit: each address has the small budget of the unauthenticated routes, and the process answers 600 a minute. |
+| `429` | Over the limit: each address has the small budget of the unauthenticated routes; the process gives 600 answers a minute that are not a yes. **A yes is never counted and never refused for it**: the answer is computed first, so whoever does not know the endpoint ID cannot use the budget up and keep a yes from the one who does. |
 | `400` | Not two fields of 64 lowercase hex characters. |
 
-Everything but the two `200` answers is no answer to the client, and so is whatever stands in the instance's place: Cloudflare's own error page with the tunnel down, a portal's page, a redirect, a timeout. Nothing is moved and nothing is forgotten on those; what is remembered runs out by the client's own limit.
+**A client reads three kinds, not two.** (1) The two `200` answers, exactly: yes and no. (2) Any other answer under the public name's own certificate (`503`, `404`, `429`, `400`, a redirect, an edge page that is not its "cannot reach"): the public road is **alive** and has said neither; nothing is moved or forgotten, and a client must not treat it as silence. (3) No answer of the instance at all: nothing within the client's wait, no route or address, a certificate that is not the name's, or the edge's own word that it cannot reach the instance (`530` and its like, by status and `Server` header, with a body that is not this route's JSON): the public origin **cannot be reached**. What a client does with each is its own contract (the iOS App: `docs/plans/remote-direct-ios-transport.md`, section 4). What is remembered runs out by the client's own limit.
 
 **What a stranger gets.** Nothing without the endpoint ID. With it, one bit that a dial already tells him. The question names no key, address or user.
 

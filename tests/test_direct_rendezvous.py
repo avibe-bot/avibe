@@ -1218,12 +1218,12 @@ def test_with_remote_access_turned_off_the_answer_is_not_now(instance):
     assert answer.status_code == 503 and "current" not in answer.get_json()
 
 
-def test_a_flood_costs_a_counter_and_reads_no_configuration(instance, monkeypatch):
+def test_an_address_over_its_budget_costs_a_counter_and_reads_no_configuration(instance, monkeypatch):
     from vibe import ui_server
 
     config, rendezvous = instance
     rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
-    monkeypatch.setattr(ui_server, "_direct_confirm_limited", lambda: True)
+    monkeypatch.setattr(ui_server, "_auth_rate_limited", lambda: True)
     real = ui_server._load_remote_access_config
     loads = []
 
@@ -1254,8 +1254,24 @@ def test_over_the_limit_the_question_is_refused_and_that_is_no_answer(instance, 
     monkeypatch.setattr(ui_server, "_direct_confirm_window", [0.0, 0])
     monkeypatch.setattr(ui_server, "_DIRECT_CONFIRM_MAX_PER_WINDOW", 3)
     monkeypatch.setattr(ui_server, "_auth_rate_limited", lambda: False)
-    statuses = [_confirm(app.test_client()).status_code for _ in range(5)]
+    # The budget of the whole process is for answers that are not a yes: a no, a malformed
+    # question, another name, nothing published. Whoever does not know the endpoint can use
+    # it up, and then gets no answer at all.
+    wrong = "ab" * 32
+    statuses = [_confirm(app.test_client(), wrong).status_code for _ in range(5)]
     assert statuses == [200, 200, 200, 429, 429]
+    malformed = app.test_client().get("/api/direct/confirm?n=xyz", base_url=ORIGIN, environ_base=REMOTE_PEER)
+    assert malformed.status_code == 429
+    # A yes is never counted and never refused for it: the flood does not keep it from the one
+    # who knows the endpoint published now, however often he asks.
+    for _ in range(5):
+        answer = _confirm(app.test_client())
+        assert answer.status_code == 200 and answer.get_json() == {"current": True}
+    assert _confirm(app.test_client(), wrong).status_code == 429
+    # A new minute: the yeses of the last one have used nothing of it.
+    monkeypatch.setattr(ui_server, "_direct_confirm_window", [0.0, 0])
+    assert [_confirm(app.test_client()).status_code for _ in range(5)] == [200] * 5
+    assert [_confirm(app.test_client(), wrong).status_code for _ in range(4)] == [200, 200, 200, 429]
     # And each address has the small budget of the other unauthenticated routes.
     monkeypatch.setattr(ui_server, "_direct_confirm_window", [0.0, 0])
     monkeypatch.setattr(ui_server, "_auth_rate_limited", lambda: True)

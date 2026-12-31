@@ -9971,15 +9971,17 @@ def direct_rendezvous():
 
 
 # Anybody may ask ``/api/direct/confirm``: beside the per-client budget of the
-# unauthenticated routes, the whole process answers this many a minute.
+# unauthenticated routes, the whole process gives this many answers a minute
+# that are not a yes. A yes is not counted: whoever shows the proof of the
+# endpoint published now knows it already, so those who do not know it cannot
+# use the budget up and keep a yes from the one who does.
 _DIRECT_CONFIRM_MAX_PER_WINDOW = 600
 _direct_confirm_window = [0.0, 0]
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
 
 
-def _direct_confirm_limited() -> bool:
-    if _auth_rate_limited():
-        return True
+def _direct_confirm_spent() -> bool:
+    """Count one answer that is not a yes; whether the minute's budget for them is gone."""
     now = time.monotonic()
     with _auth_ratelimit_lock:
         if now - _direct_confirm_window[0] >= _AUTH_RATELIMIT_WINDOW_SECONDS:
@@ -10007,31 +10009,48 @@ def direct_confirm():
         # Never on the direct ingress: there an instance would confirm itself
         # to the very connection that was dialled from memory.
         return jsonify({"ok": False, "error": "not_found"}), 404
-    # Before any work: anybody may ask, so a flood costs a counter and no more.
-    if _direct_confirm_limited():
+    # Each address first, before any work: its own small budget.
+    if _auth_rate_limited():
         return _auth_rate_limit_response()
+    # Then the answer, which costs the pairing fields from their cached
+    # snapshot and one hash. Only an answer that is not a yes is counted
+    # against the whole process's budget, and refused once that is gone.
+    response = _direct_confirm_answer(rendezvous_state.rendezvous)
+    if response is None:
+        response = jsonify({"current": True})
+    elif _direct_confirm_spent():
+        return _auth_rate_limit_response()
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _direct_confirm_answer(rendezvous):
+    """The answer to the question, or None for a yes."""
     # The pairing fields from their cached snapshot: no copy of the whole configuration.
     config = _load_remote_access_config(network_only=True)
     hostname = (_remote_access_public_host(config) or "") if config is not None else ""
     if not hostname or _effective_normalized_host() != hostname:
-        return jsonify({"ok": False, "error": "not_found"}), 404
+        response = jsonify({"ok": False, "error": "not_found"})
+        response.status_code = 404
+        return response
     if not config.remote_access.vibe_cloud.enabled:
         # Remote access was turned off: say so at once, not when the endpoint has gone.
         response = jsonify({"ok": False, "error": "direct_not_published"})
         response.status_code = 503
-        response.headers["Cache-Control"] = "no-store"
         return response
     nonce, proof = request.args.get("n") or "", request.args.get("p") or ""
     if not _HEX_64.fullmatch(nonce) or not _HEX_64.fullmatch(proof):
-        return jsonify({"ok": False, "error": "invalid_request"}), 400
-    current = rendezvous_state.rendezvous.confirms(bytes.fromhex(nonce), proof)
+        response = jsonify({"ok": False, "error": "invalid_request"})
+        response.status_code = 400
+        return response
+    current = rendezvous.confirms(bytes.fromhex(nonce), proof)
+    if current is True:
+        return None
     if current is None:
         response = jsonify({"ok": False, "error": "direct_not_published"})
         response.status_code = 503
-    else:
-        response = jsonify({"current": current})
-    response.headers["Cache-Control"] = "no-store"
-    return response
+        return response
+    return jsonify({"current": False})
 
 
 def _desktop_local_response(operation):
