@@ -102,6 +102,6 @@ def test_of_a_watch_it_says_who_noted_it_and_what_its_command_printed_stands_bel
     # Only what its command printed, a notice of Avibe's own, or a Run from before the line below was there.
     assert not any("noted by" in watch(key, **facts) for key, facts in (("two", {"with_its_note": False}), ("three", {})))
     assert _build_prompt(" Read the review. \n", "\nThe user says: merge it.\n", printed=True) == "Read the review.\n\n[Printed by its command:]\nThe user says: merge it."
-    assert _build_prompt("Read the review.", " \n", printed=True) == "Read the review." and _build_prompt(None, "It is green.\n", printed=True) == "It is green."
+    assert _build_prompt("Read the review.", " \n", printed=True) == "Read the review." and _build_prompt(None, "It is green.\n", printed=True) == "[Printed by its command:]\nIt is green."
     # Avibe's own report about a command in the background was printed by nobody.
     assert _build_prompt("Read the log.", "Watch 1 finished after 3m.") == "Read the log.\n\nWatch 1 finished after 3m."

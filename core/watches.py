@@ -4169,7 +4169,7 @@ PRINTED = "[Printed by its command:]"
 def _build_prompt(prefix: Optional[str], body: Optional[str], *, printed: bool = False) -> str:
     """``printed``: the body is what the command of the Watch printed, and not a report of Avibe's own about it."""
     note, text = (prefix or "").strip(), (body or "").strip()
-    return "\n\n".join(filter(None, (note, f"{PRINTED}\n{text}" if printed and note and text else text)))
+    return "\n\n".join(filter(None, (note, f"{PRINTED}\n{text}" if printed and text else text)))
 
 
 def _is_quiet_cycle(result: "_CycleResult") -> bool:

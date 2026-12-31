@@ -6181,7 +6181,8 @@ def test_a_pending_retrying_notice_never_fences_the_next_report(tmp_path: Path) 
     finally:
         inbox_events.bus.unsubscribe(subscription)
     assert events and type(events[-1]) is dict  # real outbox work, not local bookkeeping
-    assert request_store.get_run("wrn_stable_1") is not None
+    # Avibe's own words: its note did not go along, so the line above them names no writer.
+    assert request_store.get_run("wrn_stable_1")["metadata"][WITH_ITS_NOTE] is False
     assert request_store.get_unsettled_watch_run(watch.id) is None
     assert request_store.unsettled_watch_run_id(watch.id) is None
     assert request_store.watch_fence_run("missing") is None
@@ -6415,7 +6416,6 @@ async def test_forever_watch_third_failure_reports_only_the_latest_safe_reason(t
               'diagnostic': 'exit code 64: failed'}[problem]
     assert reason in notice.prompt
     assert len(notice.prompt) < 480 and len(notice.prompt.splitlines()) == 1
-    assert notice.metadata[WITH_ITS_NOTE] is False  # Avibe's own words: nobody noted them.
     assert not any(s in notice.prompt for s in ('previous error', 'usage:', 'never-show-this', 'sensitive path'))
 
 
@@ -7437,6 +7437,6 @@ def test_a_real_watch_event_brings_its_message_and_below_it_what_the_command_pri
 
     pending = request_store.list_pending()
     assert len(pending) == 1
-    assert pending[0].prompt == (f"{message}\n\n[Printed by its command:]\n{cycle.stdout}" if message else cycle.stdout)
-    # Without a note all of it is what anybody can have written, and the line above names no writer.
+    assert pending[0].prompt == (f"{message}\n\n[Printed by its command:]\n{cycle.stdout}" if message else f"[Printed by its command:]\n{cycle.stdout}")
+    # Without a note there is no writer to name, and what anybody can have written still says so.
     assert pending[0].metadata[WITH_ITS_NOTE] is bool(message)
