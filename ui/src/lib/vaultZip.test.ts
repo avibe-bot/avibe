@@ -200,6 +200,9 @@ describe('extractZipTextEntry', () => {
         data: payload,
         method: 8,
         spoofedUncompressedSize: 128,
+        // The cap stops the stream before any checksum is compared, so none is computed here: this
+        // helper's bit-by-bit CRC over 50 MiB took most of the test's time and, on a busy runner, all of it.
+        spoofedCrc32: 0,
       },
     ]);
 
