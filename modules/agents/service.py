@@ -616,9 +616,10 @@ class AgentService:
             except NativeHistoryLost:
                 await self._go_on_from_record(agent, request)
             await self._flush_pending_session_bind(request.context)
-            kept = asyncio.create_task(agent.remember_native_store(request))  # Nobody waits for it.
-            self._background_tasks.add(kept)
-            kept.add_done_callback(self._background_tasks.discard)
+            if inspect.iscoroutinefunction(remember := getattr(agent, "remember_native_store", None)):
+                kept = asyncio.create_task(remember(request))  # Nobody waits for it.
+                self._background_tasks.add(kept)
+                kept.add_done_callback(self._background_tasks.discard)
         except asyncio.CancelledError:
             # Shutdown / SIGTERM / supersede cancels the turn mid-flight. Without a
             # terminal emit the concise status bubble stays stuck on its last
