@@ -315,9 +315,16 @@ export function VaultPasskeySettingsView({
       && passkey
       && passkey.configured
       && passkey.is_owner
-      && passkey.protected_count > 0
       && keyCount < maxKeys
       && onStartAdd,
+  );
+  const zeroProtectedResetBlockedNote = Boolean(
+    passkey
+      && passkey.configured
+      && passkey.is_owner
+      && passkey.protected_count === 0
+      && (passkey.reset_blocked_reason === 'conversion_in_flight'
+        || passkey.reset_blocked_reason === 'passkey_change_in_flight'),
   );
 
   const keyRowBadgeText =
@@ -611,6 +618,7 @@ export function VaultPasskeySettingsView({
                       variant="outline"
                       size="sm"
                       className="shrink-0 max-md:h-10"
+                      disabled={anyActionBusy}
                       onClick={onStartReset}
                     >
                       {t('vaults.settings.passkey.reset')}
@@ -679,7 +687,8 @@ export function VaultPasskeySettingsView({
                   {showStandaloneAdd
                     && passkey.can_add === false
                     && Boolean(passkey.add_blocked_reason)
-                    && !(legacyChangeDisabled && passkey.add_blocked_reason === passkey.change_blocked_reason) && (
+                    && !(legacyChangeDisabled && passkey.add_blocked_reason === passkey.change_blocked_reason)
+                    && !(zeroProtectedResetBlockedNote && passkey.add_blocked_reason === passkey.reset_blocked_reason) && (
                     <span className="text-muted">
                       {passkeyChangeBlockedMessage(t, passkey.add_blocked_reason, twoPasskeysEnabled)}
                     </span>

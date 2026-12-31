@@ -126,9 +126,11 @@ function isUnlockCancelledError(err: unknown): boolean {
 /**
  * Vault session settings (protocol v2 §8; ui/design: vault/passkey/*, vault/two-passkeys/settings-*):
  *
- * - Stage 1 (`isTwoPasskeysManagementEnabled() === false`): preserves the legacy 1-for-1 passkey
- *   change dialog (`change-intro` -> `change-verify` -> `change-confirming`) with truthful legacy copy.
- * - Stage 2 (`isTwoPasskeysManagementEnabled() === true`): `[添加第二把]` and `[更换]` open the
+ * - Default add-only (`isTwoPasskeysAddEnabled() === true`, `isTwoPasskeysManagementEnabled() === false`):
+ *   keeps 1-key legacy `[更换]` unchanged (browser-routed on Desktop App) and 2-key Settings read-only
+ *   (no replace/revoke), while exposing `[添加第二把]` with the `3.2.14` rollback warning directly above it.
+ * - Stage 1 kill switch (`VITE_VAULT_TWO_PASSKEYS_MANAGE=false`): hides `[添加第二把]` as well.
+ * - Stage 2 (`isTwoPasskeysManagementEnabled() === true`): `[添加第二把]` and per-key `[更换]` open the
  *   single top-level `sandbox.avibe.bot` security window directly (carrying Steps 1 -> 2 -> reload
  *   -> 3 and halfway revoke in 4 clicks total, zero redundant Avibe dialogs; only `change-confirming`
  *   remains for uncertain network outcomes).

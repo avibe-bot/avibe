@@ -913,8 +913,68 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     }
 
     cleanup();
+    // Default 1-key Owner with 0 Protected items (can_add true, can_reset true): shows rollback warning
+    // + [添加第二把], disables [重置] while add is running, and deduplicates conversion_in_flight notes.
+    api.getVaultSettings.mockResolvedValue(
+      settingsResponse({
+        configured: true,
+        protected_count: 0,
+        key_count: 1,
+        max_keys: 2,
+        keys: [KEY_LEGACY],
+        can_add: true,
+        can_change: false,
+        can_reset: true,
+        is_owner: true,
+        legacy: false,
+      }),
+    );
+    let resolvePendingAdd: ((value: { ok: false; stage: 'before-create'; reason: 'cancelled' }) => void) | undefined;
+    runTwoPasskeysSingleWindowFlow.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePendingAdd = resolve;
+        }),
+    );
+    await renderDialog('zh');
+    await screen.findByText('已设置 · 没有保护档条目');
+    expect(screen.getByText(zh.vaults.settings.passkey.addSecondRollbackNote)).toBeTruthy();
+    const zeroResetBtn = screen.getByRole('button', { name: '重置' }) as HTMLButtonElement;
+    const zeroAddBtn = screen.getByRole('button', { name: '添加第二把' }) as HTMLButtonElement;
+    expect(zeroResetBtn.disabled).toBe(false);
+    expect(zeroAddBtn.disabled).toBe(false);
+    fireEvent.click(zeroAddBtn);
+    await waitFor(() => expect(zeroResetBtn.disabled).toBe(true));
+    resolvePendingAdd?.({ ok: false, stage: 'before-create', reason: 'cancelled' });
+    await waitFor(() => expect(zeroResetBtn.disabled).toBe(false));
+
+    cleanup();
+    api.getVaultSettings.mockResolvedValue(
+      settingsResponse({
+        configured: true,
+        protected_count: 0,
+        key_count: 1,
+        max_keys: 2,
+        keys: [KEY_LEGACY],
+        can_add: false,
+        add_blocked_reason: 'conversion_in_flight',
+        can_change: false,
+        change_blocked_reason: 'conversion_in_flight',
+        can_reset: false,
+        reset_blocked_reason: 'conversion_in_flight',
+        is_owner: true,
+        legacy: false,
+      }),
+    );
+    await renderDialog('zh');
+    await screen.findByText(zh.vaults.settings.passkey.noteConversionInFlight);
+    expect(screen.queryByText(zh.vaults.settings.passkey.changeBlocked.conversionInFlight)).toBeNull();
+    expect((screen.getByRole('button', { name: '添加第二把' }) as HTMLButtonElement).disabled).toBe(true);
+
+    cleanup();
     // Explicit kill switches (VITE_VAULT_TWO_PASSKEYS_MANAGE=false or VITE_VAULT_TWO_PASSKEYS_ADD=false)
     // hide [添加第二把] and rollback note completely.
+    api.getVaultSettings.mockResolvedValue(oneKeyResp);
     for (const [key, value] of [
       ['VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false'],
       ['VITE_VAULT_TWO_PASSKEYS_ADD', 'false'],
