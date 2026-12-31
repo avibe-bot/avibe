@@ -284,3 +284,27 @@ def test_the_restart_command_carries_the_program(monkeypatch, tmp_path):
     restart_supervisor.schedule_restart(trigger="update", program=NEW)
     assert seen["command"][0] == "/app/bin/vibe" and seen["command"][-2:] == ["--program", NEW]
     assert json.dumps(seen["command"])
+
+
+@pytest.mark.parametrize(
+    ("record", "says"),
+    [
+        ({"program": NEW, "state": "running"}, "changing"),
+        ({"program": NEW, "state": "failed"}, "failed"),
+        ({"program": NEW, "state": "succeeded"}, None),
+        ({"state": "running"}, None),  # An ordinary restart, and the one that brings the old program back.
+        ({}, None),
+    ],
+)
+def test_a_page_is_told_whether_a_change_is_under_way_or_failed(monkeypatch, tmp_path, record, says):
+    import os
+
+    from vibe import api, runtime
+
+    path = tmp_path / "restart_status.json"
+    path.write_text(json.dumps({"supervisor_pid": os.getpid(), "supervisor_start_token": runtime.process_start_token(os.getpid()), **record}))
+    monkeypatch.setattr(runtime, "get_restart_status_path", lambda: path)
+    monkeypatch.setattr(api, "_program_layer_status", (api.time.monotonic(), {"active": NEW}))
+    assert api.program_layer_status() == {"active": NEW, "change": says}
+    monkeypatch.setattr(api, "_program_layer_status", (api.time.monotonic(), None))
+    assert api.program_layer_status() is None
