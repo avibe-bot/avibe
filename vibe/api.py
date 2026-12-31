@@ -9570,10 +9570,15 @@ def program_layer_status() -> dict | None:
     from core.program_layer import ProgramLayers
 
     global _program_layer_status
-    if _program_layer_status is None or time.monotonic() - _program_layer_status[0] > _PROGRAM_LAYER_STATUS_SECONDS:
-        _program_layer_status = time.monotonic(), ProgramLayers().status()
-    status = _program_layer_status[1]
-    return status and {**status, "change": _program_change()}
+    try:
+        if _program_layer_status is None or time.monotonic() - _program_layer_status[0] > _PROGRAM_LAYER_STATUS_SECONDS:
+            _program_layer_status = time.monotonic(), ProgramLayers().status()
+        status = _program_layer_status[1]
+        return status and {**status, "change": _program_change()}
+    except Exception:  # noqa: BLE001 - every page asks for the version, and the rest of the answer is still true
+        logger.warning("The program layers could not be read", exc_info=True)
+        _program_layer_status = time.monotonic(), None
+        return None
 
 
 def _program_change() -> str | None:

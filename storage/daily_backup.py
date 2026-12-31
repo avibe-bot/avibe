@@ -111,6 +111,8 @@ def make_copy(*, before: str | None = None, now: datetime | None = None, source:
         raise DailyBackupError("this file system cannot clone")
     # The service's daily copy and a change of program can want the same one at the same moment.
     with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
+        for left in directory.glob(".*.partial*"):
+            left.unlink(missing_ok=True)  # Of a copy that was cut off: it holds the blocks of a whole database.
         if not target.exists():
             prune()
             if not has_room():

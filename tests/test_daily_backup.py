@@ -131,6 +131,15 @@ def test_no_copy_leaves_nothing_behind_and_says_why(home, monkeypatch):
     assert list(daily_backup.daily_backup_dir().iterdir()) == []
 
 
+def test_what_a_copy_that_was_cut_off_left_is_removed_by_the_next(home):
+    directory = daily_backup.daily_backup_dir()
+    directory.mkdir(parents=True)
+    for name in (".2026-12-30.sqlite.partial", ".2026-12-30-180000-before-7301-a.sqlite.partial-wal"):
+        (directory / name).write_bytes(b"half")
+    made = daily_backup.make_copy(now=NOW, source=home)
+    assert list(directory.iterdir()) == [made]
+
+
 def test_two_that_want_the_same_copy_at_once_get_one_whole_copy(home, monkeypatch):
     clone, inside, most = daily_backup.clone_live_database, [0], [0]
 

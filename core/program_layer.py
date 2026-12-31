@@ -41,6 +41,9 @@ from storage.lock import MigrationFileLock
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://dl.avibe.bot/program"
+#: Another place to read the channel from, for a check that has to answer in its stead. What is
+#: accepted is decided by signatures alone, so a wrong place can only withhold.
+BASE_URL_ENV = "AVIBE_PROGRAM_LAYER_URL"
 #: What a layer can touch that a person has to agree to: it never installs itself.
 TOUCHES = ("database", "vault", "sign-in")
 SEALED = "sealed"
@@ -112,6 +115,10 @@ def takes_prereleases() -> bool:
 
     status = read_desktop_update_status()
     return bool(status and status["prereleases"])
+
+
+def _base_url() -> str:
+    return os.environ.get(BASE_URL_ENV) or BASE_URL
 
 
 def _fetch(url: str, limit: int) -> bytes:
@@ -215,11 +222,17 @@ class ProgramLayers:
         return self.loader.active if self.loader else None
 
     def _state(self) -> dict[str, Any]:
+        """Nothing yet, or damaged, is empty. One that cannot be read just now raises.
+
+        Written over, it would forget how new the last index was and which
+        layers failed here.
+        """
+
         try:
             state = json.loads((self.home / "state.json").read_bytes())
-            return state if isinstance(state, dict) and state.get("schema_version") == 1 else {}
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return {}
+        return state if isinstance(state, dict) and state.get("schema_version") == 1 else {}
 
     def _update(self, **changes: Any) -> None:
         with MigrationFileLock(self.home / ".state.lock"):
@@ -252,9 +265,9 @@ class ProgramLayers:
 
         roots = self.loader._key_map(json.loads(Path(self.loader.ROOTS_PATH).read_bytes())["roots"])
         self.home.mkdir(parents=True, exist_ok=True)
-        keys = self._fetch(f"{BASE_URL}/keys.json", _MAX_DOCUMENT_BYTES)
+        keys = self._fetch(f"{_base_url()}/keys.json", _MAX_DOCUMENT_BYTES)
         self._keep_newer("keys.json", keys, "keys", "version", roots)
-        index = self._fetch(f"{BASE_URL}/index.json", _MAX_DOCUMENT_BYTES)
+        index = self._fetch(f"{_base_url()}/index.json", _MAX_DOCUMENT_BYTES)
         self._keep_newer("index.json", index, "index", "sequence", None)
 
     def _keep_newer(self, name: str, raw: bytes, kind: str, order: str, keys: dict[str, str] | None) -> None:
@@ -332,11 +345,16 @@ class ProgramLayers:
                 return "withdrawn"
         except LayerError:
             pass  # An index that cannot be read withdraws nothing.
+        return None if self._key_stands(self.active) else "signed by a key this Avibe does not accept any more"
+
+    def _key_stands(self, name: str) -> bool:
+        """Whether the root still names the key of this layer. What cannot be read right now has said nothing."""
+
         try:
-            self.installed(self.active)
-        except LayerError as exc:
-            return str(exc)
-        return None
+            keys = self.loader.signing_keys(str(self.home))
+            return json.loads((self.home / "layers" / f"{name}.json").read_bytes())["key_id"] in keys
+        except (self.loader.Refused, OSError, ValueError, KeyError, TypeError):
+            return True
 
     def previous(self) -> str:
         """Where going back leads: the layer that ran before this one, unless it was left for a reason, else the sealed program."""
@@ -381,7 +399,7 @@ class ProgramLayers:
         shutil.rmtree(incoming, ignore_errors=True)
         incoming.mkdir(parents=True)
         try:
-            listing = self._fetch(f"{BASE_URL}/layers/{offer.name}.json", _MAX_LIST_BYTES)
+            listing = self._fetch(f"{_base_url()}/layers/{offer.name}.json", _MAX_LIST_BYTES)
             if hashlib.sha256(listing).hexdigest() != offer.list_sha256:
                 raise LayerError("list_mismatch")
             about = self._opened("layer", listing)
@@ -390,7 +408,7 @@ class ProgramLayers:
                 raise LayerError("list_invalid")
             archive = incoming / "layer.zip"
             self._download(
-                f"{BASE_URL}/layers/{offer.name}.zip", archive, timeout=_FETCH_TIMEOUT_SECONDS, size=offer.archive_size
+                f"{_base_url()}/layers/{offer.name}.zip", archive, timeout=_FETCH_TIMEOUT_SECONDS, size=offer.archive_size
             )
             unpacked = incoming / offer.name
             self._unpack(archive, offer, files, unpacked)
@@ -576,6 +594,9 @@ class ProgramLayers:
                 self.installed(pointed).check_all()
                 return  # A change is under way, and the pointer still names the program it leaves.
         except (LayerError, self.loader.Refused, OSError) as exc:
+            if _could_not_look(exc):
+                logger.warning("Program layer %s was not used, and could not be read now either: %s", pointed, exc)
+                return
             why = str(exc)
         logger.warning("Program layer %s was not used: %s", pointed, why)
         (self.home / "current.json").unlink(missing_ok=True)
@@ -617,6 +638,16 @@ class ProgramLayers:
             "back": None if previous == (self.active or SEALED) else {"name": previous, "version": self._version_of(previous)},
             "left": {"version": left["version"], "why": left["why"]} if left and left["app"] == self.loader.sealed_version() else None,
         }
+
+
+def _could_not_look(exc: BaseException | None) -> bool:
+    """Whether a file was there and could not be read, as with too many open files: that says nothing about the layer."""
+
+    while exc is not None:
+        if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def _commands_running() -> list[str] | None:

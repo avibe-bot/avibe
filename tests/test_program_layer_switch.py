@@ -424,6 +424,31 @@ def test_the_restart_command_carries_the_program(monkeypatch, tmp_path):
     assert json.dumps(seen["command"])
 
 
+def test_only_the_web_ui_is_given_the_secret_it_answers_with(switch, monkeypatch, tmp_path):
+    import os
+
+    from vibe import runtime
+
+    change, _ = switch()
+    with change.starting():
+        assert os.environ[switch_proof.SECRET_ENV] == change._secret
+        service = runtime.service_environment(os.environ)
+    # The service never takes it out, and hands its environment on to every command of an Agent.
+    assert switch_proof.SECRET_ENV not in service and service["AVIBE_PROGRAM_LAYER"] == NEW
+
+
+def test_the_version_is_still_answered_when_the_layers_cannot_be_read(monkeypatch):
+    from core import program_layer
+    from vibe import api
+
+    def broken(self):
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(api, "_program_layer_status", None)
+    monkeypatch.setattr(program_layer.ProgramLayers, "status", broken)
+    assert api.program_layer_status() is None
+
+
 @pytest.mark.parametrize(
     ("record", "says"),
     [
