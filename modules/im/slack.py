@@ -1211,6 +1211,9 @@ class SlackBot(BaseIMClient):
             file_id = result.get("files", [{}])[0].get("id")
         return file_id or ""
 
+    def shows_title(self, title: str, file_path: str, *, is_image: bool) -> bool:
+        return True
+
     async def upload_file_from_path(
         self,
         context: MessageContext,

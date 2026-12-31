@@ -591,3 +591,150 @@ test('settled-turn chips that arrive while the reader is still moving wait for r
   // A flick in the first moments never takes the page back to the bottom.
   expect(await fromBottom(page)).toBeGreaterThan(150);
 });
+
+// A chat opened from the Inbox draws the one message its card carries, then the history above it. He pulls up
+// at once to read that message from its beginning, and was left days back, at the top of the history that landed.
+/** The first paragraph that starts on screen, or the one named, and where it stands. */
+const reading = (page: Page, named?: string) => transcript(page).evaluate((el, words) => {
+  const edge = el.getBoundingClientRect().top;
+  const block = [...el.querySelectorAll('p')].find((p) => (words ? p.textContent?.startsWith(words) : p.getBoundingClientRect().top >= edge));
+  return block ? { words: block.textContent!.slice(0, 14), top: block.getBoundingClientRect().top - edge } : null;
+}, named);
+const rowsDrawn = (page: Page) => transcript(page).locator('[data-message-id]').count();
+/** He pulls the page down with a finger, a step a frame, and lifts it; the wheel in WebKit. */
+async function pullUp(page: Page, distance: number, browserName: string) {
+  if (browserName !== 'chromium') return flingUp(page, distance, browserName);
+  const box = (await transcript(page).boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  const at = (step: number) => [{ x: Math.round(box.x + box.width / 2), y: Math.round(box.y + 40 + (distance * step) / 12) }];
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: at(0) });
+  for (let step = 1; step <= 12; step += 1) {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: at(step) });
+    await page.waitForTimeout(16);
+  }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await cdp.detach();
+}
+/** The movement his finger gave the page is over. */
+const untilStill = (page: Page) => expect.poll(async () => {
+  const top = () => transcript(page).evaluate((el) => el.scrollTop);
+  const last = await top();
+  await page.waitForTimeout(400);
+  return (await top()) === last;
+}).toBe(true);
+async function openFromCard(page: Page, browserName: string, query = '') {
+  await open(page, `reader=local&images=0&inbox=1&unread=1&longReply=1&activity=1&bootHold=1${query}`);
+  expect(await rowsDrawn(page)).toBe(1);
+  await pullUp(page, 420, browserName);
+  await expect.poll(() => fromBottom(page)).toBeGreaterThan(300);
+}
+
+for (const [name, query] of [['', ''], [' that turns out to show what it answers', '&quote=1'], [' in the size this instance shows it in', '&fontSize=20']]) {
+  test(`the message a chat opened on${name} stays under the reader's eyes when the history lands above it`, async ({ page, browserName }) => {
+    await openFromCard(page, browserName, query);
+    await untilStill(page);
+    const before = (await reading(page))!;
+    await page.evaluate(() => window.__scrollLab.releaseBoot());
+    await expect.poll(() => rowsDrawn(page)).toBeGreaterThan(20);
+    await page.waitForTimeout(900);
+    expect(Math.abs((await reading(page, before.words))!.top - before.top), before.words).toBeLessThanOrEqual(1);
+  });
+}
+
+// By its card, and by a push: that one names the message too, and opens the chat at its end.
+for (const [road, query] of [['', ''], [' from a notification', '&from=notification&msg=msg_00400']]) test(`the history of a chat just opened${road} waits while the reader is still moving, and lands without moving what they read`, async ({ page, browserName }) => {
+  await openFromCard(page, browserName, `&quote=1&fontSize=20${query}`);
+  // The transcript keeps moving, a pixel a frame, as momentum does. iOS takes back a write made meanwhile.
+  await transcript(page).evaluate((el) => {
+    const fling = { stop: false };
+    (window as unknown as { fling: typeof fling }).fling = fling;
+    const step = () => {
+      if (fling.stop) return;
+      window.__scrollLab.reader();
+      el.scrollTop -= 1;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  await page.evaluate(() => window.__scrollLab.start());
+  await page.evaluate(() => window.__scrollLab.releaseBoot());
+  await page.waitForTimeout(700);
+  expect(await rowsDrawn(page)).toBe(1);
+  const during = await page.evaluate(() => window.__scrollLab.resolveSites());
+  expect(restoreWrites(during.filter((write) => Math.abs(write.to - write.from) > 2))).toEqual([]);
+  await page.evaluate(() => { (window as unknown as { fling: { stop: boolean } }).fling.stop = true; });
+  await nextFrames(page);
+  const before = (await reading(page))!;
+  await expect.poll(() => rowsDrawn(page)).toBeGreaterThan(20);
+  await page.waitForTimeout(900);
+  await stop(page);
+  expect(Math.abs((await reading(page, before.words))!.top - before.top), before.words).toBeLessThanOrEqual(1);
+});
+
+test('the history of a chat just opened waits while a finger is on it, also at the end', async ({ page, browserName }) => {
+  test.skip(browserName !== 'chromium', 'Playwright sends no touches in WebKit');
+  await open(page, 'reader=local&images=0&inbox=1&unread=1&activity=1&bootHold=1');
+  const box = (await transcript(page).boundingBox())!;
+  const at = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] });
+  await page.evaluate(() => window.__scrollLab.releaseBoot());
+  await page.waitForTimeout(600);
+  expect(await rowsDrawn(page)).toBe(1);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await expect.poll(() => rowsDrawn(page)).toBeGreaterThan(20);
+  await expect.poll(() => fromBottom(page)).toBeLessThan(1);
+});
+
+test('the history of a chat just opened comes although the finger lay on something that left the page', async ({ page, browserName }) => {
+  test.skip(browserName !== 'chromium', 'Playwright sends no touches in WebKit');
+  await open(page, 'reader=local&images=0&inbox=1&short=1&bootHold=1&running=1');
+  await page.evaluate(() => window.__scrollLab.turn('start'));
+  // The dots, once they have come in.
+  await page.waitForTimeout(600);
+  const dots = transcript(page).locator('.vr-typing-dot');
+  const box = (await dots.first().boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + 2, y: box.y + 2 }] });
+  const told = await page.evaluate(() => {
+    const ends = { document: 0 };
+    document.addEventListener('touchend', () => { ends.document += 1; }, true);
+    (window as unknown as { ends: typeof ends }).ends = ends;
+    window.__scrollLab.turn('end');
+    return ends.document;
+  });
+  expect(told).toBe(0);
+  await expect(dots).toHaveCount(0);
+  await page.waitForTimeout(500);
+  await page.evaluate(() => window.__scrollLab.releaseBoot());
+  await page.waitForTimeout(300);
+  expect(await rowsDrawn(page)).toBe(1);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await expect.poll(() => rowsDrawn(page), { timeout: 3000 }).toBeGreaterThan(20);
+  // The page was not told of it, or this proves nothing.
+  expect(await page.evaluate(() => (window as unknown as { ends: { document: number } }).ends.document)).toBe(0);
+});
+
+test('a chat opened by a link shows its message although a finger rests on the page', async ({ page, browserName }) => {
+  test.skip(browserName !== 'chromium', 'Playwright sends no touches in WebKit');
+  await open(page, 'reader=local&images=0&inbox=1&longReply=1&bootHold=1&aroundDelay=300&msg=msg_00120');
+  const box = (await transcript(page).boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + 100, y: box.y + 200 }] });
+  await page.evaluate(() => window.__scrollLab.releaseBoot());
+  const target = transcript(page).locator('[data-message-id="msg_00120"]');
+  await expect(target).toBeInViewport();
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await page.waitForTimeout(1200);
+  await expect(target).toBeInViewport();
+  expect(await rowsDrawn(page)).toBeGreaterThan(20);
+});
+
+test('a notification tapped for a chat already open and scrolled up brings its newest message', async ({ page, browserName }) => {
+  await open(page, 'delay=0&images=0');
+  await pullUp(page, 420, browserName);
+  await expect.poll(() => fromBottom(page)).toBeGreaterThan(300);
+  await untilStill(page);
+  await page.evaluate(() => window.__scrollLab.navigate('/chat/sesscrolllab01?msg=msg_00400&from=notification'));
+  await expect.poll(() => fromBottom(page)).toBeLessThan(1);
+});

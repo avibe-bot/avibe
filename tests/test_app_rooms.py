@@ -287,7 +287,7 @@ async def send(bot, engine, tmp_path, published, monkeypatch):
     """A foreground command in a Turn whose final message is the answer on the page: the least a partner needs."""
     sid = bot[0].session_id
     h = _Harness(engine, tmp_path, "avibe", [], session_id=sid)
-    client = SimpleNamespace(send_message=AsyncMock(return_value="out"), format_markdown=lambda value: value)
+    client = SimpleNamespace(send_message=AsyncMock(return_value="out"), format_markdown=lambda value: value, shows_title=lambda *_, **__: False)
     h.controller.im_clients = {"avibe": h.controller.im_client}
     h.controller.im_clients.update({name: client for name in ("slack", "telegram", "lark", "wechat", "discord")})
     h.controller.is_im_transport_ready = lambda _: True
