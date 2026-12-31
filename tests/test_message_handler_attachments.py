@@ -1,5 +1,6 @@
 import importlib.util
 import sys
+import threading
 import tempfile
 import types
 import unittest
@@ -125,10 +126,27 @@ class MessageHandlerAttachmentTests(unittest.IsolatedAsyncioTestCase):
             size=150 * 1024 * 1024,
         )
         context = MessageContext(user_id="U1", channel_id="C1", thread_id="T1", files=[attachment])
+        from core.handlers import inbound_attachments as inbound
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch("config.paths.get_attachments_dir", return_value=Path(tmpdir).resolve()):
-                processed, errors = await handler._process_file_attachments(context, "/tmp/work")
+        callers = {}
+
+        def record(name, operation):
+            def observed(*args, **kwargs):
+                callers[name] = threading.get_ident()
+                return operation(*args, **kwargs)
+            return observed
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(inbound.paths, "physical_home", record("anchor", inbound.paths.physical_home)),
+            patch.object(inbound, "_sha256_fd", record("hash", inbound._sha256_fd)),
+            patch.object(inbound.InboundAttachmentLease, "release", record("release", inbound.InboundAttachmentLease.release)),
+            patch("config.paths.get_attachments_dir", return_value=Path(tmpdir).resolve()),
+        ):
+            processed, errors = await handler._process_file_attachments(context, "/tmp/work")
+
+        self.assertEqual(set(callers), {"anchor", "hash", "release"})
+        self.assertNotIn(threading.get_ident(), callers.values())
 
         self.assertIsNotNone(processed)
         assert processed is not None
