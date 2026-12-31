@@ -60,7 +60,7 @@ Everything it reads is in `<app data>/program/`:
 | --- | --- |
 | `current.json` | the pointer: which layer runs |
 | `keys.json` | the layer keys, signed by the root key |
-| `layers/<name>.json` | the layer's list of files with their SHA-256, the sealed versions it may lie over and what it touches, signed by a layer key |
+| `layers/<name>.json` | the layer's list of files with their SHA-256, the sealed versions it may lie over, and the last merge that touched each of the three kinds, signed by a layer key |
 | `layers/<name>/` | its files |
 | `starts.json` | starts in a row that did not become ready |
 

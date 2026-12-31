@@ -117,7 +117,7 @@ def app(request, tmp_path):
             path.relative_to(directory).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in directory.rglob("*") if path.is_file()
         }
-        about = {"name": name, "protocol": 1, "over": [SEALED], "files": files, **(about or {})}
+        about = {"name": name, "protocol": 1, "over": {SEALED: 7250}, "files": files, **(about or {})}
         directory.with_name(f"{name}.json").write_bytes(key.seal("layer", about))
         return directory
 
@@ -272,7 +272,7 @@ def test_one_kind_of_signed_document_never_passes_as_another(app):
 
 @pytest.mark.parametrize(
     "about",
-    [{"over": ["3.3.0rc12"]}, {"over": SEALED[:-1]}, {"over": None}, {"protocol": 2}, {"name": NEXT}, {"files": None}, {"files": {}}],
+    [{"over": {"3.3.0rc12": 7290}}, {"over": {}}, {"over": SEALED[:-1]}, {"over": None}, {"protocol": 2}, {"name": NEXT}, {"files": None}, {"files": {}}],
 )
 def test_a_signed_layer_that_does_not_fit_this_runtime_starts_nothing(app, about):
     app.point()
