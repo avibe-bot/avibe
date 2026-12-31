@@ -14,12 +14,16 @@ import {
   forgetLocalStoreSession,
   applyLocalStoreBotsChanged,
   applyLocalStoreSessionActivity,
+  knownLocalStoreChat,
+  listLocalStoreSessions,
   noteLocalStoreStreamGap,
   noteLocalStoreStreamState,
   readLocalStoreMediaMeta,
   readLocalStoreAround,
   readLocalStoreChat,
   readLocalStoreOlder,
+  readLocalStoreWarmIndex,
+  readLocalStoreWarmState,
   readLocalStoreWindow,
   recordLocalStoreMediaMeta,
   recordLocalStorePage,
@@ -869,5 +873,136 @@ describe('revision fence in local store', () => {
     await recordLocalStoreSession(beginLocalStoreRead('ses_a', start + 10), session()); // A session read says nothing of it.
     await page(beginLocalStoreRead('ses_a', start + 7), reports, false, 'msg_051');
     expect(await painted()).toEqual(numbers(1, 40));
+  });
+
+  it('lists active user sessions for offline fallbacks, respects visibility/bots/details_hidden/reader, and checks warm state without touching the hot set', async () => {
+    const storeChat = async (
+      id: string,
+      overrides: Partial<WorkbenchSession>,
+      messages: WorkbenchMessage[],
+      detailsHidden = false,
+    ) => {
+      await recordLocalStorePage(
+        beginLocalStoreRead(id),
+        { kind: 'tail' },
+        { messages, next_before_id: null, details_hidden: detailsHidden },
+        { ...session(id), ...overrides },
+        chrome(detailsHidden),
+      );
+    };
+
+    await storeChat('sesroot1', { project_id: null, visibility: 'foreground', last_active_at: at(10) }, [
+      row(9, { session_id: 'sesroot1', text: 'root reply' }),
+      row(10, { session_id: 'sesroot1', type: 'user', author: 'user', author_id: 'remote:alice', text: 'my follow-up' }),
+    ]);
+    await storeChat('sesproj1', { project_id: 'proj_a', visibility: 'foreground', last_active_at: at(20) }, [row(20, { session_id: 'sesproj1', text: 'project reply' })]);
+    await storeChat('ses_main', { project_id: null, visibility: 'foreground', last_active_at: at(30) }, [
+      row(28, { session_id: 'ses_main', text: 'visible words' }),
+      row(30, { session_id: 'ses_main', author: 'harness', source: 'harness', type: 'harness', text: 'raw harness wake' }),
+    ], false);
+    await storeChat('toppartner1', { project_id: 'proj_a', visibility: 'topic', partner: 'main', last_active_at: at(25) }, [row(25, { session_id: 'toppartner1', text: 'topic reply' })]);
+    await storeChat('sesbg1', { project_id: null, visibility: 'background', last_active_at: at(40) }, [row(40, { session_id: 'sesbg1', text: 'bg work' })]);
+    await storeChat('sessys1', { project_id: null, visibility: 'system', last_active_at: at(41) }, [row(41, { session_id: 'sessys1', text: 'sys work' })]);
+    await storeChat('sesforgotten1', { project_id: null, visibility: 'foreground', last_active_at: at(35) }, [row(35, { session_id: 'sesforgotten1', text: 'gone' })]);
+    await forgetLocalStoreSession('sesforgotten1');
+
+    // Full user list excludes background, system, and forgotten sessions; newest first.
+    const all = await listLocalStoreSessions();
+    expect(all.map((entry) => entry.session.id)).toEqual(['ses_main', 'toppartner1', 'sesproj1', 'sesroot1']);
+    // Never leaks raw harness triggers into summary or preview even when details_hidden is false.
+    expect(all.find((entry) => entry.session.id === 'ses_main')?.latestPreviewMessage?.text).toBe('visible words');
+    expect(all.find((entry) => entry.session.id === 'ses_main')?.summary).toEqual({ text: 'visible words' });
+    // Distinguishes Agent preview_text from human-visible summary with speaker ("you").
+    const rootEntry = all.find((entry) => entry.session.id === 'sesroot1');
+    expect(rootEntry?.latestPreviewMessage?.text).toBe('root reply');
+    expect(rootEntry?.summary).toEqual({ text: 'my follow-up', speaker: { kind: 'you' } });
+
+    // Topic list filters out Bot main chats (`ses_*`) while keeping partner topics and project filtering.
+    const topicsInProj = await listLocalStoreSessions({ projectId: 'proj_a', excludeBots: true });
+    expect(topicsInProj.map((entry) => entry.session.id)).toEqual(['toppartner1', 'sesproj1']);
+    const topicsAtRoot = await listLocalStoreSessions({ projectId: null, excludeBots: true });
+    expect(topicsAtRoot.map((entry) => entry.session.id)).toEqual(['sesroot1']);
+
+    // Warm index & warm state reflect active paintable chats, and mark tail-gapped chats unpaintable.
+    const warmIndex = await readLocalStoreWarmIndex();
+    expect(warmIndex?.get('sesproj1')?.paintable).toBe(true);
+    expect(warmIndex?.has('sesforgotten1')).toBe(false);
+    expect((await readLocalStoreWarmState('sesproj1'))?.paintable).toBe(true);
+    expect(await readLocalStoreWarmState('sesforgotten1')).toBeNull();
+
+    // Stream gap followed by a newer streamed row leaves a tail gap: both warm index
+    // and warm state honor tailGap (even for a details_hidden chat receiving a hidden harness row).
+    noteLocalStoreStreamGap();
+    await recordLocalStoreStreamRow(row(99, { session_id: 'sesproj1', text: 'after gap' }));
+    expect((await readLocalStoreWarmIndex())?.get('sesproj1')?.paintable).toBe(false);
+    expect(await readLocalStoreWarmState('sesproj1')).toBeNull();
+
+    await storeChat('seshidden1', { project_id: null, visibility: 'foreground', last_active_at: at(50) }, [
+      row(50, { session_id: 'seshidden1', text: 'visible reply' }),
+    ], true);
+    expect((await readLocalStoreWarmState('seshidden1'))?.paintable).toBe(true);
+    noteLocalStoreStreamGap();
+    await recordLocalStoreStreamRow(row(55, { session_id: 'seshidden1', author: 'harness', source: 'harness', type: 'harness', text: 'hidden wake after gap' }));
+    expect((await readLocalStoreWarmIndex())?.get('seshidden1')?.paintable).toBe(false);
+    expect(await readLocalStoreWarmState('seshidden1')).toBeNull();
+
+    // Codex P2 #1: an older tail response that started before a stream gap and commits
+    // after a newer streamed row landed cannot cover that newer row -> must preserve tailGap.
+    await storeChat('sesoldtail1', { project_id: null, visibility: 'foreground', last_active_at: at(60) }, [
+      row(60, { session_id: 'sesoldtail1', text: 'initial tail' }),
+    ]);
+    const staleTailTicket = beginLocalStoreRead('sesoldtail1', Date.now() - 500);
+    noteLocalStoreStreamGap();
+    await recordLocalStoreStreamRow(row(70, { session_id: 'sesoldtail1', text: 'newer after gap' }));
+    await recordLocalStorePage(
+      staleTailTicket,
+      { kind: 'tail' },
+      { messages: [row(60, { session_id: 'sesoldtail1', text: 'initial tail' })], next_before_id: null },
+      { ...session('sesoldtail1'), last_active_at: at(60) },
+      chrome(false),
+    );
+    expect((await readLocalStoreWarmIndex())?.get('sesoldtail1')?.paintable).toBe(false);
+    expect(await readLocalStoreWarmState('sesoldtail1')).toBeNull();
+
+    // Codex P2 #2: session-only metadata reads (`recordLocalStoreSession`) must NOT advance
+    // transcript freshness reported by readLocalStoreWarmIndex / readLocalStoreWarmState.
+    await storeChat('sesmetaonly1', { project_id: null, visibility: 'foreground', last_active_at: at(60) }, [
+      row(60, { session_id: 'sesmetaonly1', text: 't60 reply' }),
+    ]);
+    await recordLocalStoreSession(
+      beginLocalStoreRead('sesmetaonly1'),
+      { ...session('sesmetaonly1'), last_active_at: at(90), updated_at: at(90) },
+    );
+    expect((await readLocalStoreWarmIndex())?.get('sesmetaonly1')?.lastActiveAt).toBe(at(60));
+    expect((await readLocalStoreWarmState('sesmetaonly1'))?.lastActiveAt).toBe(at(60));
+
+    // Codex P2 #3: >50 hidden harness rows after the latest visible reply must NOT exhaust
+    // the preview scan budget when details_hidden is true.
+    const manyHidden = [
+      row(10, { session_id: 'sesmanyhidden1', text: 'real visible reply' }),
+      ...Array.from({ length: 60 }, (_, idx) => row(11 + idx, {
+        session_id: 'sesmanyhidden1',
+        author: 'harness',
+        source: 'harness',
+        type: 'harness',
+        text: `hidden report ${idx}`,
+      })),
+    ];
+    await storeChat('sesmanyhidden1', { project_id: null, visibility: 'foreground', last_active_at: at(70) }, manyHidden, true);
+    const listedWithHidden = await listLocalStoreSessions();
+    const hiddenEntry = listedWithHidden.find((entry) => entry.session.id === 'sesmanyhidden1');
+    expect(hiddenEntry?.latestPreviewMessage?.text).toBe('real visible reply');
+    expect(hiddenEntry?.summary).toEqual({ text: 'real visible reply' });
+
+    // Reader switch isolates every new read helper immediately.
+    setLocalSnapshotPrincipal('remote:bob');
+    expect(await listLocalStoreSessions()).toEqual([]);
+    expect((await readLocalStoreWarmIndex())?.size).toBe(0);
+    expect(await readLocalStoreWarmState('sesproj1')).toBeNull();
+    expect(knownLocalStoreChat('sesproj1')).toBeNull();
+
+    // When no reader is named, warm index returns null (not empty Map) so warming does not run.
+    setLocalSnapshotPrincipal(null);
+    expect(await readLocalStoreWarmIndex()).toBeNull();
   });
 });

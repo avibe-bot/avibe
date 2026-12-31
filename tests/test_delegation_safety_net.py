@@ -1670,6 +1670,28 @@ def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, mon
     assert payload["result_withheld_reason"] == "person_input"
 
 
+def test_runs_show_takes_what_vibe_send_printed(harness, monkeypatch, capsys):
+    from vibe import cli
+
+    h = harness
+    run = _send(h)
+    number = h.requests.get_run(run.id)["metadata"]["message_number"]
+    monkeypatch.setattr(cli, "_task_request_store", lambda **_: h.requests)
+    monkeypatch.setattr(cli, "_live_session_runtime_for_run", lambda _: None)
+    monkeypatch.setattr("core.send_address.sender_address", lambda _conn, sid: {"sesB": "worker"}.get(sid, sid))
+    for printed in (f"worker/{number}", f"sesB/{number}"):
+        assert cli.cmd_runs_show(SimpleNamespace(run_id=printed)) == 0
+        shown = json.loads(capsys.readouterr().out)["run"]
+        assert (shown["id"], shown["number"]) == (run.id, number) and shown["result_withheld_reason"] is None
+    # The number of somebody else, one that was never given, one without a Run, and what is no address.
+    with h.engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at) VALUES (900, 'sesA', 'sesB', 'later', 1, ?)", (NOW,))
+    for printed in (f"other/{number}", "worker/901", "worker/900", "worker/x", f"wang@harbor/{number}"):
+        assert cli.cmd_runs_show(SimpleNamespace(run_id=printed)) == 1
+        said = capsys.readouterr()
+        assert json.loads(said.err or said.out)["error"] == f"run '{printed}' not found"
+
+
 def test_notice_marker_and_outbox_roll_back_together(harness, monkeypatch):
     import core.handlers.delegation_safety_net as implementation
     h = harness

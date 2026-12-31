@@ -3242,6 +3242,7 @@
           "dynamic_shell": "The key comes from a command and can't be read.",
           "ambiguous_shell": "The key differs between files.",
           "unreadable": "No permission to read this file.",
+          "silent": "Avibe can't read this project's folder right now.",
           "reference": "The referenced variable has no value.",
           "helper": "The key comes from a script and can't be read.",
           "token": "This login token isn't supported.",
@@ -7044,6 +7045,8 @@
     },
     "runsRow": "Run history",
     "emptyWaiting": "Nothing is waiting right now.",
+    "emptyPaused": "Nothing is paused.",
+    "emptyFinished": "Nothing has ended yet.",
     "ownerFilter": {
       "chip": "Only: {{name}}",
       "clear": "Clear filter"
@@ -7339,6 +7342,7 @@
     "forkedEmptyBody": "This topic has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source topic",
+    "unanswered": "This got no answer. See why in the main chat.",
     "seen": "Delivered",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
@@ -7366,6 +7370,7 @@
     "thinking": "Thinking…",
     "modelRecovery": {
       "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engineMissingLong": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
       "waiting": "Waiting to retry…",
@@ -7878,6 +7883,7 @@
       "sendDeferred": "Couldn't send into the current turn. Your message is still queued.",
       "attachmentsUnavailable": "An attachment is no longer available. Your message is still queued; upload the attachment again to resend it.",
       "recall": "Recall to input",
+      "alreadySeen": "{{name}} has already seen it. It can't be taken back.",
       "remove": "Remove from queue",
       "unconfirmed": {
         "status": "Delivery not confirmed",
@@ -9409,6 +9415,8 @@
       "gatewayStarting": "Starting Model Hub…",
       "gatewayNotReady": "Model Hub is not ready. Try again.",
       "gatewayDownloadStopped": "The download did not finish. It continues by itself once you are online.",
+      "gatewayDownloadDiskFull": "There is not enough disk space for the download. It continues by itself once there is room.",
+      "gatewayDownloadFailedOther": "The download did not finish. It is tried again by itself.",
       "cardKeyDetected": "API key detected {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "In Model Hub",
@@ -11312,6 +11320,8 @@
         "dealingLettersWithTime_other": "{{count}} letters · {{time}}",
         "dealingLetters_one": "{{count}} letter",
         "dealingLetters_other": "{{count}} letters",
+        "dealingNotArrived_one": "{{count}} letter has not arrived yet",
+        "dealingNotArrived_other": "{{count}} letters have not arrived yet",
         "addressLabel": "Address",
         "keyLabel": "Mail key",
         "keySince": "Unchanged since {{date}}",

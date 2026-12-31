@@ -165,6 +165,7 @@ const BLOCKED_NOTE_KEYS = new Set<string>([
   'settings.models.migration.blocked.dynamic_shell',
   'settings.models.migration.blocked.ambiguous_shell',
   'settings.models.migration.blocked.unreadable',
+  'settings.models.migration.blocked.silent',
   'settings.models.migration.blocked.reference',
   'settings.models.migration.blocked.helper',
   'settings.models.migration.blocked.token',

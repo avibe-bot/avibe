@@ -36,15 +36,23 @@ import {
   installAndStartStep,
   pollRuntimeStatus,
   resumeInstallAndStartRuntime,
-  runtimeDownloadStopped,
+  runtimeDownloadFailureCause,
   runtimeIsRunning,
   runtimeNeedsDownload,
 } from '@/components/settings/models/runtimeLifecycle';
-import type { AgentBackend, AgentSupply, RuntimeDependency, RuntimeDownloadProgress, Source } from '@/components/settings/models/types';
+import type {
+  AgentBackend,
+  AgentSupply,
+  RuntimeDependency,
+  RuntimeDownloadFailureCause,
+  RuntimeDownloadProgress,
+  Source,
+} from '@/components/settings/models/types';
 
 import { useOnboardingMotion } from '../motion';
 import {
   setupCanAttemptInstall,
+  setupHubAdmitsApiKey,
   setupHubPendingInstall,
   setupNavigationReady,
   type SetupScreenHandle,
@@ -113,7 +121,7 @@ type GatewayRun =
    *  did, and is `null` where none did — every step reported success and the machine
    *  the shell then read still asks to be resumed. There is nothing to name there,
    *  and naming one would be a report of a failure that did not happen. */
-  | { kind: 'failed'; step: GatewayAdoptionFailure['step'] | null; downloadStopped: boolean };
+  | { kind: 'failed'; step: GatewayAdoptionFailure['step'] | null; downloadFailureCause: RuntimeDownloadFailureCause | null };
 
 /** Everything the shell hands down that decides whether an attempt is authorized at
  *  all: the runtime read and the two configuration facts beside it. A retry holds the
@@ -481,7 +489,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             setGatewayRun({
               kind: 'failed',
               step: started.failedStep,
-              downloadStopped: runtimeDownloadStopped(started.runtime, started.error),
+              downloadFailureCause: runtimeDownloadFailureCause(started.runtime, started.error),
             });
             // A failed install or start changed supervisor health; the shell's read
             // still describes the health it had before the attempt.
@@ -502,7 +510,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             // ends the attempt: the refresh below is this screen asking a question,
             // and the read it is asking about is by definition the next one.
             ? { kind: 'settled', against: evidenceRef.current }
-            : { kind: 'failed', step: outcome.failure.step, downloadStopped: false });
+            : { kind: 'failed', step: outcome.failure.step, downloadFailureCause: null });
           // The engine moved; the shell's read still describes where it was. Asking
           // for that read again is what turns the card from 「正在启动」 to 「运行中」
           // and unblocks Continue — without it the attempt succeeds and the screen
@@ -511,7 +519,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           // And an engine that just came up can answer reads that failed before it did.
           if (outcome.ok) setSupplyToken((token) => token + 1);
         } catch {
-          if (!superseded()) setGatewayRun({ kind: 'failed', step: 'read', downloadStopped: false });
+          if (!superseded()) setGatewayRun({ kind: 'failed', step: 'read', downloadFailureCause: null });
         }
       })();
     }, [active, resumeStep, gatewayToken, agentReads]);
@@ -567,7 +575,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       if (!gatewayReadAnswered(gatewayRun.against, { runtimeRead, gatewayEnabled, capability })) return;
       setGatewayRun(resumeStep === null
         ? { kind: 'idle' }
-        : { kind: 'failed', step: null, downloadStopped: runtimeDownloadStopped(currentRuntimeRef.current) });
+        : { kind: 'failed', step: null, downloadFailureCause: runtimeDownloadFailureCause(currentRuntimeRef.current) });
     }, [gatewayRun, runtimeRead, gatewayEnabled, capability, resumeStep]);
 
     // Supply recovers on its own, because its failures are reads: a source list or a
@@ -601,10 +609,11 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
               : intent.kind === 'unreadable'
                 ? 'failed'
                 : 'idle';
-    const gatewayDownloadStopped = gatewayPhase === 'failed' && (
-      (gatewayRun.kind === 'failed' && gatewayRun.downloadStopped)
-      || runtimeDownloadStopped(currentRuntime)
-    );
+    const gatewayDownloadFailureCause: RuntimeDownloadFailureCause | null = gatewayPhase === 'failed'
+      ? ((gatewayRun.kind === 'failed' ? gatewayRun.downloadFailureCause : null)
+        ?? runtimeDownloadFailureCause(currentRuntime))
+      : null;
+    const gatewayDownloadStopped = gatewayDownloadFailureCause !== null;
 
     // Passive recovery polling: when the card is waiting or red (for example after an
     // offline download stopped while the server keeps retrying in the background),
@@ -638,7 +647,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             || (
               nextRuntime.status.health === 'down'
               && gatewayRunRef.current.kind === 'failed'
-              && gatewayRunRef.current.downloadStopped
+              && gatewayRunRef.current.downloadFailureCause !== null
             )
           )
           && !autoStartAttemptedRef.current
@@ -646,10 +655,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           autoStartAttemptedRef.current = true;
           setGatewayRun((previous) => (previous.kind === 'failed' ? { kind: 'idle' } : previous));
           setGatewayToken((token) => token + 1);
-        } else if (nextRuntime.status.download_progress == null && runtimeDownloadStopped(nextRuntime)) {
-          setGatewayRun((previous) => (previous.kind === 'failed' && !previous.downloadStopped
-            ? { ...previous, downloadStopped: true }
-            : previous));
+        } else if (nextRuntime.status.download_progress == null) {
+          const nextCause = runtimeDownloadFailureCause(nextRuntime);
+          if (nextCause !== null) {
+            setGatewayRun((previous) => (previous.kind === 'failed' && previous.downloadFailureCause !== nextCause
+              ? { ...previous, downloadFailureCause: nextCause }
+              : previous));
+          }
         }
       }, pollIntervalMs, { pauseWhenHidden: true });
     }, [shouldPollRuntime, pollIntervalMs]);
@@ -678,11 +690,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // boundary is about installing, not about writing.
     const hubAdmitted = ready && intent.kind === 'running';
     const enginePendingInstall = ready && !hubAdmitted && setupHubPendingInstall(effectiveRuntimeRead);
+    const apiKeyPendingInstall = ready && !hubAdmitted && setupHubAdmitsApiKey(effectiveRuntimeRead);
     const writeAdmitted = active && hubAdmitted && !gatewayBusy && !verifying;
     // API keys do not need the engine to save, edit, remove, or list models:
     // `+` and `Add more` always open while a supported engine is downloading or
-    // waiting to retry an offline download.
-    const apiKeyAdmitted = active && ready && (hubAdmitted || enginePendingInstall) && !verifying;
+    // waiting to retry a stopped download (including disk full, while Continue
+    // stays gated on `enginePendingInstall`).
+    const apiKeyAdmitted = active && ready && (hubAdmitted || apiKeyPendingInstall) && !verifying;
 
     // The one write on this screen that installs. `apply_native_migration` ensures the
     // runtime dependency before it touches a credential, and it does so unconditionally
@@ -743,7 +757,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     dialogOpenRef.current = addDialog !== null || importOpen || editing !== null;
     const activeRef = React.useRef(active);
     activeRef.current = active;
-    const offlineSuspected = gatewayDownloadStopped
+    const offlineSuspected = gatewayDownloadFailureCause === 'offline'
       || (enginePendingInstall && liveDownloadProgress === null)
       || (typeof navigator !== 'undefined' && navigator.onLine === false);
     const offlineSuspectedRef = React.useRef(offlineSuspected);
@@ -804,8 +818,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     }, [readBack]);
 
     const sourceCanCheck = React.useCallback((source: Source): boolean => (
-      source.kind === 'api_key' ? (hubAdmitted || enginePendingInstall) : hubAdmitted
-    ), [hubAdmitted, enginePendingInstall]);
+      source.kind === 'api_key' ? (hubAdmitted || apiKeyPendingInstall) : hubAdmitted
+    ), [hubAdmitted, apiKeyPendingInstall]);
 
     const checkable = active && sourceRead === 'read' && !verifying;
     React.useEffect(() => {
@@ -927,6 +941,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       gatewayBusy,
       gatewayDownloading: gatewayPhase === 'installing',
       enginePendingInstall,
+      apiKeyAdmitted: hubAdmitted || apiKeyPendingInstall,
       // The same admission the dialogs are opened and submitted against, so the footer
       // cannot reach a write the rest of the screen refuses. `gatewayBusy` and
       // `verifying` are answered earlier in that ordering and stay separate facts.
@@ -1033,7 +1048,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // Said beside Continue rather than discovered on the next screen: every key on the
     // stage has been asked, and none of them can supply a model.
     // A picture the screen could not read keeps its own error and Retry instead.
-    const warnNothingPassed = summary.kind !== 'error' && sourceRead === 'read' && (hubAdmitted || enginePendingInstall)
+    const warnNothingPassed = summary.kind !== 'error' && sourceRead === 'read' && (hubAdmitted || apiKeyPendingInstall)
       && nothingPassed(sources, checks);
     const summaryTone = summary.kind === 'error' || warnNothingPassed ? 'error' : null;
     // 「稍后再配」 stays open whenever the person cannot yet continue (no provider,
@@ -1120,6 +1135,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
               failedStep={gatewayRun.kind === 'failed' ? gatewayRun.step : null}
               downloadProgress={liveDownloadProgress}
               downloadStopped={gatewayDownloadStopped}
+              downloadFailureCause={gatewayDownloadFailureCause}
               onRetry={gatewayPhase === 'failed' || gatewayPhase === 'unsupported' ? retryGateway : null}
             />
 
@@ -1177,6 +1193,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             writable={writeAdmitted}
             apiKeyWritable={apiKeyAdmitted}
             engineWaiting={dialogEngineWaiting}
+            downloadFailureCause={gatewayDownloadFailureCause}
             downloadProgress={liveDownloadProgress}
             isSelected={(slot) => slotSelected(slot, selection.selectedBackends)}
             onToggleDetected={toggleSlot}

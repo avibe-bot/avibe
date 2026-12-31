@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 KEYS = ("doing", "did", "next")
 #: ``author_name`` of the line that comes back. Its row stands in the memory of the Session, not in a chat.
 NET = "closing_net"
+#: Of the line for an answer that its provider broke off (``broken_off``). The work was not done by then, so it is not ``NET``.
+BROKEN_OFF = "broken_off"
 #: Something in brackets that may be JSON. It is a slip if it is an object that opens with one of the keys, or a line that is
 #: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
 _OPENS = re.compile(r'\{(?=\s*["\[{}])|\[(?=\s*(?:["\[\]{}\d-]|true\b|false\b|null\b))')
@@ -463,8 +465,6 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
 
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
-    from storage import messages_service
-
     gone, heard = lost(conn, turn_id, length) if length is not None else (False, None)
     if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
         return None
@@ -475,10 +475,33 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
             conn.execute(sql("UPDATE messages SET content_text = :line WHERE id = :id AND context_seq IS NULL"),
                          {"line": line, "id": left[0]})
         return left[0], line
+    return _keep_line(conn, session_id, turn_id, NET, line)
+
+
+def _keep_line(conn: Connection, session_id: str, turn_id: str, name: str, line: str) -> tuple[str, str]:
+    from storage import messages_service
+
     row = messages_service.append(
-        conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
+        conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=name, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
     return row["id"], line
+
+
+def broken_off(conn: Connection, session_id: str, turn_id: str, *, shows_texts: bool = False) -> tuple[str, str] | None:
+    """The line for an answer the provider of the model broke off for safety, kept as ``bring_back`` keeps its own. Once in a Turn,
+    whatever became of it, also across a restart. None where a person wrote: he is told, and decides. None too where the Turn has
+    said something, with ``shows_texts`` also in a text: then it is not true that nobody has seen anything."""
+    from core.speaking_texts import BROKEN_OFF_LINE
+    from core.speech import spoken
+    from storage.message_revisions import a_person_wrote
+
+    asked = conn.execute(sql(f"SELECT 1 FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :name LIMIT 1"),
+                         {"turn": turn_id, "name": BROKEN_OFF}).first()
+    text = shows_texts and conn.execute(sql(f"SELECT 1 FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author = 'agent' AND trim(content_text) <> '' LIMIT 1"),
+                                        {"turn": turn_id}).first()
+    if asked or text or spoken(conn, turn_id) or a_person_wrote(conn, turn_id) or _open_question(conn, turn_id)[0]:
+        return None
+    return _keep_line(conn, session_id, turn_id, BROKEN_OFF, BROKEN_OFF_LINE)
 
 
 def waits_of(conn: Connection, session_id: str, turn_id: str, said: str) -> tuple[dict[str, Any], bool]:

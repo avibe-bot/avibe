@@ -74,6 +74,24 @@ def test_a_first_engine_that_is_still_fetched_is_told_in_its_own_words():
     assert "still downloading" in recovery_status_text(controller, "turn-exact", "en", now=NOW)
     assert "还在下载" in recovery_status_text(controller, "turn-exact", "zh", now=NOW)
 
+    # Just before ten minutes it keeps the initial waiting wording.
+    at_9m59s = NOW - timedelta(seconds=5) + timedelta(seconds=599)
+    assert recovery_status_text(controller, "turn-exact", "en", now=at_9m59s) == (
+        "What the models need is still downloading. This message is answered by itself afterwards."
+    )
+    assert recovery_status_text(controller, "turn-exact", "zh", now=at_9m59s) == (
+        "模型要用的组件还在下载，下载好以后会自动回复这条消息。"
+    )
+
+    # At ten minutes it switches to the longer-than-usual wording while still waiting.
+    at_10m = NOW - timedelta(seconds=5) + timedelta(minutes=10)
+    assert recovery_status_text(controller, "turn-exact", "en", now=at_10m) == (
+        "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message."
+    )
+    assert recovery_status_text(controller, "turn-exact", "zh", now=at_10m) == (
+        "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。"
+    )
+
 
 def test_attempting_and_cleared_progress():
     controller = controller_for([snapshot(phase="attempting", next_eligible_at=None)])

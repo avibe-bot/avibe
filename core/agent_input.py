@@ -128,6 +128,11 @@ def mail_failure_notice_text(count: int, unfetched: int = 0) -> str:
     return " ".join([*said, "`vibe outbox` shows which."])
 
 
+def counts_letters(text: str) -> bool:
+    """Whether one of the two above wrote this, now or in any version before. No line about a mailbox or a contact begins like it."""
+    return bool(re.match(r"(Mailbox: )?[0-9]+ (unread )?letters? |avibe\.bot has not heard ", text))
+
+
 @dataclass(frozen=True)
 class OwnerReply:
     """Verified snapshot references, never inferred from current Session history."""

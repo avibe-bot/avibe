@@ -196,12 +196,17 @@ def parse_metrics(
     )
 
 
+def local_get(url: str, *, timeout: float) -> requests.Response:
+    """Ask a listener on this computer, never through a proxy that is set for the network."""
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.get(url, timeout=timeout)
+
+
 def scrape_metrics(metrics_url: str, *, timeout: float = 0.5, now: float | None = None) -> MetricsSample:
     base_url = metrics_url.rstrip("/")
-    with requests.Session() as session:
-        session.trust_env = False  # The connector on this computer, never through a proxy that is set for the network.
-        ready_response = session.get(f"{base_url}/ready", timeout=timeout)
-        metrics_response = session.get(f"{base_url}/metrics", timeout=timeout)
+    ready_response = local_get(f"{base_url}/ready", timeout=timeout)
+    metrics_response = local_get(f"{base_url}/metrics", timeout=timeout)
     metrics_response.raise_for_status()
     return parse_metrics(
         metrics_response.text,
