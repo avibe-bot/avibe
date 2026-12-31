@@ -7045,6 +7045,8 @@
     },
     "runsRow": "Run history",
     "emptyWaiting": "Nothing is waiting right now.",
+    "emptyPaused": "Nothing is paused.",
+    "emptyFinished": "Nothing has ended yet.",
     "ownerFilter": {
       "chip": "Only: {{name}}",
       "clear": "Clear filter"
