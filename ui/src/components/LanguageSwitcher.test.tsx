@@ -130,8 +130,9 @@ describe('LanguageSwitcher role-aware persistence', () => {
   });
 
   // Saved, it would be the owner's language on the next load.
-  it('keeps the pick of somebody who manages an Avibe that is not theirs in their browser', async () => {
-    authorization.ownsInstance = false;
+  // Nor while it is not known yet: a session kept by an earlier version does not say.
+  it.each([false, undefined])('keeps the pick of somebody who manages an Avibe that is not theirs in their browser (own: %s)', async (own) => {
+    authorization.ownsInstance = own;
     const user = userEvent.setup();
     renderSwitcher();
 

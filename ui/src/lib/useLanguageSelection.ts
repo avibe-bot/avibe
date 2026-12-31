@@ -262,8 +262,9 @@ export const useLanguageSelection = (): LanguageSelection => {
     i18n,
     mutateConfig,
     showToast,
-    // A visitor's pick is for their own browser: saved, it would be the owner's language on the next load.
-    canManage: capabilities.can_manage_instance && ownsInstance !== false,
+    // A visitor's pick is for their own browser: saved, it would be the owner's language on the next load. While it
+    // is not known whose the Avibe is, a pick counts as a visitor's.
+    canManage: capabilities.can_manage_instance && ownsInstance === true,
   });
   useEffect(() => serveLanguageOperation(i18n, {
     canPersist: () => latest.current.canManage,
