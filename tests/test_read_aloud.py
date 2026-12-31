@@ -64,6 +64,16 @@ def test_pieces_fit_the_road_and_lose_nothing(text):
     assert all(read_aloud._width(piece) >= 7 for piece in pieces[:-1])
 
 
+def test_the_first_piece_is_short_even_where_the_first_sentence_is_long_but_not_over_before_the_next_is_there():
+    pieces = read_aloud.pieces("可以，不过先说清楚：我对你的了解还很有限，下面只是基于我们互动的印象，不是人格定论。而且还有一句，它也有逗号，而且还相当长，所以不在逗号处断开。")
+    assert pieces[0] == "可以，不过先说清楚：我对你的了解还很有限，"
+    assert pieces[1:] == ["下面只是基于我们互动的印象，不是人格定论。", "而且还有一句，它也有逗号，而且还相当长，所以不在逗号处断开。"]
+    # Two seconds of sound would be over before the next piece is made.
+    assert read_aloud.pieces("好的。" + "接下来的这一句要长得多而且里面没有逗号可以断开。" * 2)[0] == "好的。接下来的这一句要长得多而且里面没有逗号可以断开。"
+    assert read_aloud.pieces("Yes, 3,000 people came at 1:30 pm, and all of them stayed until the very end, which nobody had expected.") == [
+        "Yes, 3,000 people came at 1:30 pm, and all of them stayed until the very end,", "which nobody had expected."]
+
+
 @pytest.mark.parametrize("text", ["", "| a |\n|---|\n| 1 |", "```\ncode\n```", "……\n\n——\n\n✅"])
 def test_where_nothing_can_be_said_there_is_no_piece(text):
     assert read_aloud.pieces(text) == []
@@ -76,7 +86,7 @@ def test_nothing_of_a_message_is_lost_but_the_address_itself():
     assert said("写给alice@example.com就好，或者看docs.example.com/start。") == "写给就好，或者看。"
     assert said("See(https://example.com) for details.") == "See() for details."
     assert said("Visit https://example.com/a,then go on. Look at github.com/avibe-bot/avibe/pull/7186.") == "Visit ,then go on. Look at ."
-    assert said("Node.js/Deno, and/or core/read_aloud.py, @types/node: http://127.0.0.1:5123/x?y=1&z=2!") == "Node.js/Deno, and/or core/read_aloud.py, @types/node: !"
+    assert said("Node.js/Deno, and/or core/read_aloud.py, @types/node: http://127.0.0.1:5123/x?y=1&z=2!") == "Node.js/Deno, and/or core/read_aloud.py, @types/node:"
     # A bare name is the subject of its sentence, not a place to go to.
     assert said("avibe.bot 不保存录音，改在 main.py 里。") == "avibe.bot 不保存录音，改在 main.py 里。"
     assert said("It returns List<String> now.\n\nAnd this goes on.") == "It returns List now. And this goes on."

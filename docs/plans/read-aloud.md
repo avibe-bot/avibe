@@ -18,8 +18,9 @@ itself. Decided by the owner on 2026-12-30; the form is `ui/design`: chat/read-a
 
 ## Pieces
 
-`pieces()` cuts the message at the ends of sentences: a short first piece, a longer second, later ones up to about 50
-Chinese characters. The page asks for one while the one before it plays, never for more, so a stop costs at most one
+`pieces()` cuts the message at the ends of sentences: a short first piece, which may end at a comma, a longer second, later
+ones up to about 50 Chinese characters. Through avibe.bot a piece takes about 0.8 s and 0.28 s for each second of sound to make
+(test-app, 2026-12-31), so none is so short that the next could not be there in time. The page asks for one while the one before it plays, never for more, so a stop costs at most one
 piece nobody heard. Tables, blocks of code, pictures and addresses are left out; the words of a link and a short name set
 as code are said.
 

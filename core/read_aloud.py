@@ -24,12 +24,12 @@ logger = logging.getLogger(__name__)
 #: What the cloud is told the speech is for: reading has a share of the month's limit, the voice box keeps the rest.
 SPEECH_USE = "read-aloud"
 
-#: How much goes into the first piece, the second, and every later one, in Chinese characters. A piece takes about 0.6 s
-#: and 0.04 s a character to make, and 0.18 s a character to say (measured 2026-12-30): so the first is short, for it is
-#: waited for, and each is ready before the one before it has ended.
-_ROOM = (12, 30, 50)
-#: Said before the next one could be there: such a piece takes the sentence after it along.
-_SHORT = 7
+#: How much goes into the first piece, the second, and every later one, in Chinese characters. Through avibe.bot a piece
+#: takes 0.8 s to make and 0.05 s a character, and 0.18 s a character to say (measured on test-app, 2026-12-31): so the
+#: first is short, for it is waited for, and each is ready before the one before it has ended.
+_ROOM = (22, 30, 50)
+#: Said before the next one could be there: such a piece, the first or a later one, takes what comes after it along.
+_SHORT = (14, 18)
 #: A letter of an alphabet takes about a third of the time a Chinese character does.
 _LETTER = 0.35
 
@@ -78,20 +78,29 @@ def _sentences(block: str) -> Iterator[str]:
                 yield sentence
 
 
+def _clauses(sentence: str) -> list[str]:
+    """A sentence, taken apart at its commas."""
+    ends = [0, *(match.end() for match in _PAUSE.finditer(sentence)), len(sentence)]
+    parts = (sentence[start:end].strip() for start, end in zip(ends, ends[1:]))
+    return [part for part in parts if any(char.isalnum() for char in part)]
+
+
 def pieces(text: str) -> list[str]:
-    """What is said, in the pieces it is asked for: whole sentences, together as many as the piece has room for."""
+    """What is said, in the pieces it is asked for: whole sentences, together as many as the piece has room for. Only the
+    first may end at a comma, since a long first sentence would be waited for."""
     out: list[str] = []
     held = ""
     for block in prose_blocks(text, whole=True):
         for sentence in _sentences(_sayable(block)) if any(char.isalnum() for char in block) else ():
-            room = _ROOM[min(len(out), len(_ROOM) - 1)]
-            joined = f"{held} {sentence}".strip() if held and not (ord(held[-1]) >= 0x2E80) else held + sentence
-            full = _width(joined) > (room if _width(held) >= _SHORT else _ROOM[-1]) or len(joined) > MAX_SPEECH_CHARS
-            if held and full:
-                out.append(held)
-                held = sentence
-            else:
-                held = joined
+            for part in _clauses(sentence) if not out else (sentence,):
+                room, short = _ROOM[min(len(out), len(_ROOM) - 1)], _SHORT[min(len(out), 1)]
+                joined = f"{held} {part}".strip() if held and not (ord(held[-1]) >= 0x2E80) else held + part
+                full = _width(joined) > (room if _width(held) >= short else _ROOM[-1]) or len(joined) > MAX_SPEECH_CHARS
+                if held and full:
+                    out.append(held)
+                    held = part
+                else:
+                    held = joined
     return [*out, held] if held else out
 
 
