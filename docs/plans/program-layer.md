@@ -14,7 +14,7 @@ changed only the program or its pages, and 17 touched `desktop/`.
 ## Decision
 
 The signed app stays what it is and keeps verifying its own files. A **program
-layer** is one Avibe wheel with its bytecode, built from one commit of
+layer** is one Avibe wheel with its bytecode, of one commit of
 `master`, that lies over the sealed one: its packages are imported first.
 Installing, using and leaving it never writes to the verified tree. It is what
 the pre-release channel brings between two release candidates; it is not a
@@ -26,10 +26,10 @@ for the next release candidate.
 
 ## Who may publish
 
-Only the publishing workflow signs. It asks GitHub, for the exact commit:
-`master` contains it, every merge since the last release candidate came through
-a pull request with both required checks green, and the full master run of that
-commit is green. No person, Agent or Session signs or uploads a layer by hand.
+Only the publishing workflow signs (below). It asks GitHub, for the exact
+commit: `master` contains it, every merge since the last release candidate or
+layer came through a pull request, and the full master run of that commit is
+green. No person, Agent or Session signs or uploads a layer by hand.
 
 - **Database migrations, the Vault, and remote access, sign-in and unlocking.**
   Every later layer carries such a merge too, so it cannot simply be left out.
@@ -48,6 +48,70 @@ commit is green. No person, Agent or Session signs or uploads a layer by hand.
 - The loader, the root keys and the publishing workflow are CODEOWNERS files.
 - With no root key the channel is uncommissioned: nothing is fetched, and the
   loader accepts nothing.
+
+## How a commit becomes a layer
+
+`.github/workflows/program-layer.yml` starts when a full run of `master` ends
+green. `scripts/program_layer.py` holds its steps:
+
+| Job | What it does | Secret |
+| --- | --- | --- |
+| `admit` | decides whether this commit becomes a layer and over which released apps; fetches the two wheels | none |
+| `check` | lays the layer over the released app on Linux: old, new, a page, an Agent's answer, old again | none |
+| `sign` | admits again, compares again, packs and signs | the layer key |
+| `publish` | writes to the mirror and reads the index back as a Mac does | the mirror's |
+
+**Nothing is built.** A layer is the wheel that this very full run built and
+tested. The signer compares every file of it with Git at that commit and makes
+the bytecode itself; compiling reads a source and runs nothing. Only the web
+pages have no place in Git: they are the ones that run tested. The version is
+`<newest released version>.post<place on master>`, and three stamps come from
+that release, whose packages and Show Runtime the layer runs with. Native code,
+a file outside Avibe's packages, or one that Git does not hold ends the run.
+
+**Which apps can carry it.** A released app is named in the signed list only if
+it knows the root key and has the same `uv.lock`, dependencies, Runtime sources
+and Show Runtime; if no migration since then is other than additive; and if no
+merge since then changed the native shell and the program together. When no
+released app is left, layers pause until the next release candidate.
+
+**What needs a person's yes.** `KINDS` in the script names, by path, what counts
+as database, Vault and sign-in; the settings file is asked about too. For each
+such merge the signer looks for one comment on its pull request, written before
+the merge and never edited:
+
+    program-layer consent <full head SHA> deputy <letter> steward <letter>
+
+Without it layers pause until the next release candidate brings that merge.
+`python3 scripts/program_layer.py touches` tells the merging script which
+merges these are.
+
+**Stop, withdraw, resume** are the workflow's three buttons. Each signs a new
+index: `stop` offers nothing more, `withdraw` also takes one layer back from
+every computer, and both hold publishing until `resume`. A person's word
+overtakes a layer that is being published; a layer never overtakes a person.
+Each index names the one it was made from, and no index that forgets a
+withdrawal is written. The first layer ever also waits for `resume`.
+
+**Commissioning.** With an empty `roots.json` every run ends at `admit`.
+
+1. The root key is made in the steward's Vault and never leaves it. Its public
+   half goes into `roots.json`, and an app with it is released.
+2. `scripts/model_hub_engine_signing_key.py --for program-layer` makes the layer
+   key into the `program-layer-signer` environment, which only `master` may use.
+3. `scripts/program_layer.py keys` prints a digest, the root key signs it, and
+   the same command with that signature writes `desktop/program-layer/keys.json`.
+4. After its merge, a person presses `resume`.
+
+To throw a layer key out, step 3 without it and a merge: every computer that
+reads the new statement refuses what the old key signed and leaves a layer it
+runs from it.
+
+**Limits, stated.** Whoever can merge a change to this workflow can use the
+layer key; what stops them is the reading of CODEOWNERS files, the steward's
+comparison of every signature with its pull request, and the root key. The
+consent comments can be written by anyone who can merge. A file on the mirror
+can be deleted by whoever holds the mirror's key; then nothing new comes.
 
 ## The loader
 

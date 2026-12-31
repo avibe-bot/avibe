@@ -39,6 +39,9 @@
 /scripts/model_hub_hosted_wire_gate.py @cyhhao
 /scripts/model_hub_minimum_diagnostic.json @cyhhao
 /scripts/prepare_legacy_pypi_shim.py @cyhhao
+/scripts/program_layer.py @cyhhao
+/scripts/program_layer_check.py @cyhhao
+/scripts/ipc_row/agent.py @cyhhao
 /scripts/prepare_local_show_runtime_manifest.py @cyhhao
 /scripts/release_asset_download.py @cyhhao
 /scripts/release_dependency_constraints.py @cyhhao
