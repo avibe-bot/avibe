@@ -153,7 +153,7 @@ def round_of(where, name):
     back = threading.Timer(SILENT_S, lambda: root("dmsetup resume silent"))
     back.start()
     with ThreadPoolExecutor(10) as pool:
-        asked = [pool.submit(scan) for _ in range(10)]
+        asked = [pool.submit(lambda: (time.sleep(4), scan())[1]) for _ in range(10)]  # The page asks first, as with a person.
         text = look(where, f"{name}-2-silent", 20)
         stuck = waiting_threads()
         print(f"    threads that wait in the kernel: {calm} before the page, {stuck} after it and ten looks", flush=True)
