@@ -1092,6 +1092,12 @@ scenarios:
     kind: recovery
     layer: e2e
     test: tests/e2e/test_model_hub_google_quota.py::test_a_person_who_writes_in_the_waiting_chat_asks_google_once
+  - id: MH-PERSON-ASKS-009
+    name: An engine that goes away under a person's question leaves the waiting line and a free trial slot
+    status: covered
+    kind: recovery
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_an_engine_that_goes_away_leaves_the_wait_and_a_free_slot
   - id: MH-RETRY-EVIDENCE-001
     name: Unknown buffered success passes through without proving recovery
     status: covered

@@ -240,6 +240,8 @@ class RecoveryRequest:
     # request ends as one that found the route at rest: the wait itself names its cut.
     asking: PersonQuestion | None = None
     asked: bool = False
+    # The question met a fault that says nothing about the provider's quota: the wait stands, and it is not repeated.
+    question_lost: bool = False
     # The trial slot of an attempt this request has not handed on or settled: an exit in between frees it.
     claim: tuple[str, str, int] | None = None
 

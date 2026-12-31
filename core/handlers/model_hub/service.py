@@ -10617,6 +10617,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         raise _pin_unavailable()
                 except ModelHubError as exc:
                     asking, pending.asking = pending.asking, None
+                    if asking is not None and exc.code in {"engine_down", "upstream_protocol_error"}:
+                        # Without the question this request would have met only the wait. So it still does.
+                        if pending.claim is not None:
+                            self.recovery.release(*pending.claim)
+                            pending.claim = None
+                        pending.question_lost = True
+                        continue
                     projection = exc.turn_outcome
                     if (
                         projection is None or projection.outcome not in {"no_candidate", "exhausted"}
@@ -10674,7 +10681,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         # Another admitted owner can still wake this request early.
                         if not any(hop.recovery == "in_flight" for hop in waitable):
                             # Asked in the walk that just ended: that was the one question.
-                            if asking is None and (question := await self._person_may_ask(request, waitable)):
+                            if asking is None and not pending.question_lost and (question := await self._person_may_ask(request, waitable)):
                                 pending.asking, pending.asked = question, True
                                 if (stream_wait := getattr(request, "vibey_stream", None)) is not None:
                                     stream_wait.patient = True  # One question, never cut short and sent again.

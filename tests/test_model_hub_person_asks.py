@@ -20,6 +20,7 @@ from tests.test_model_hub_l3 import _source
 from tests.test_model_hub_retry_lifecycle import configured_service, gateway_client, loopback_engine
 from tests.test_model_hub_retry_policy import WIRE, Clock
 from tests.test_model_hub_vibey_consumer import _vibey_service
+from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 
 DAYS = 5 * 86400
 SERVED = {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "ok"}]}
@@ -292,11 +293,21 @@ async def test_a_failure_behind_the_answer_gives_the_slot_back(hub, monkeypatch)
     assert (await hub.say("person-2"))[0] == 200
 
 
-async def test_an_engine_that_goes_away_under_the_question_gives_the_slot_back(hub):
+@pytest.mark.parametrize("when", ["before", "under"])
+async def test_an_engine_that_goes_away_leaves_the_wait_and_a_free_slot(hub, monkeypatch, when):
+    """MH-PERSON-ASKS-009: a fault of our own must not turn his waiting line into an error."""
     reset = await hub.use_up()
-    hub.script.append((None, {}))
-    status, cut = await hub.say("person-1")
-    assert status != 200 and cut.reset_at == reset and len(hub.asked) == 1
+
+    def gone():
+        raise EngineUnavailableError("fixture: no running engine client")
+
+    with monkeypatch.context() as patched:
+        if when == "before":
+            patched.setattr(hub.service.adapter.supervisor, "client", gone)
+        else:
+            hub.script.append((None, {}))
+        status, cut = await asyncio.wait_for(hub.say("person-1"), 10)
+    assert status != 200 and cut.reset_at == reset and len(hub.asked) == (when == "under")
     assert all(state.owner is None for state in hub.service.recovery._sources.values())
     assert (await hub.say("person-2"))[0] == 200
 
