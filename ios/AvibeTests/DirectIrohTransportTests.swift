@@ -3359,6 +3359,34 @@ final class DirectIrohTransportTests: XCTestCase {
         try await eventually("the answer's path is usable") { harness.reports == [.usable(generation: "boot:1")] }
     }
 
+    func testAnAnswerThatIsNeitherBeforeTheDialConnectsOutweighsAYesOfTheLastQuarterHour() async throws {
+        // Codex on 58f413f8: the public origin has answered in this stay and has not said yes.
+        // The yes kept from before does not let the path carry when the dial then connects.
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        memory.recently = true
+        let harness = memoryHarness(memory)
+        let endpoint = harness.engine.prepare()
+        harness.select()
+        try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
+        try await eventually("the public name is asked") { memory.asked.count == 1 }
+        memory.asked[0].resolve(.alive)
+        try await eventually("its word is taken") { harness.scheduler.pending.contains(30) }
+
+        let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
+        endpoint.connection.resolve(connection)
+        try await eventually("the path is closed unused") { harness.log.count(of: "connection.close") == 1 }
+        try await probeIsOver(harness)
+        XCTAssertEqual(harness.reports, [])
+        XCTAssertEqual(connection.streams.count, 1)
+        // Nothing carried: nothing is marked, forgotten or loaded again, and the request that
+        // went beside the dial goes on.
+        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot"])
+        XCTAssertNotNil(memory.offer)
+        XCTAssertEqual(harness.rendezvous.requests.count, 1)
+        XCTAssertFalse(harness.scheduler.pending.contains(30))
+    }
+
     func testThePublicNamesNoWhileThePathIsHeldClosesItUnusedAndTheInstanceIsAskedAfresh() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered

@@ -1390,7 +1390,11 @@ final class DirectIrohTransport {
                 }
                 return
             }
-            if aboutThePath, publicWord == nil {
+            if aboutThePath, !confirmedThisStay, session == nil {
+                // Also over a yes of the last quarter of an hour: the word
+                // of this stay counts, and it is not a yes. A dial from
+                // memory that is still under way is closed unused when it
+                // connects (`holdOrInstall`).
                 publicWord = .alive
                 if held != nil {
                     dropHeld()
