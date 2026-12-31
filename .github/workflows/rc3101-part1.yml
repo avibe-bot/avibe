@@ -1,0 +1,146 @@
+name: 3.3.1rc1 Part 1 (FTM Cr+WK Desk+Phone + NotesFree Cr+WK + Todo7260 Cr+WK)
+
+on:
+  push:
+    branches:
+      - scratch/rc3101-part1
+
+permissions:
+  contents: read
+
+env:
+  WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc1/avibe_os-3.3.1rc1-py3-none-any.whl"
+  WHEEL_BYTES: "25657973"
+  WHEEL_SHA256: "2292905cf755a7397b8f0bf336479b99d657f855247470e97a34008e5e09ab7e"
+  TARGET_VERSION: "3.3.1rc1"
+
+jobs:
+  part1-rc3101:
+    name: "3.3.1rc1 P1 ${{ matrix.label }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: FTM-Cr-Desktop-zh-Hold7239
+            browser: chromium
+            device: desktop
+            lang: zh
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+            hold_engine: "1"
+          - label: FTM-WK-Desktop-en
+            browser: webkit
+            device: desktop
+            lang: en
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+            hold_engine: "0"
+          - label: FTM-Cr-Phone-en
+            browser: chromium
+            device: phone
+            lang: en
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+            hold_engine: "0"
+          - label: FTM-WK-Phone-zh
+            browser: webkit
+            device: phone
+            lang: zh
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+            hold_engine: "0"
+          - label: NotesFree-Chromium
+            browser: chromium
+            device: desktop
+            lang: zh
+            spec: rc3010-notes-free.spec.ts
+            grep: "RC10 Notes Account-Free"
+            hold_engine: "0"
+          - label: NotesFree-WebKit
+            browser: webkit
+            device: desktop
+            lang: zh
+            spec: rc3010-notes-free.spec.ts
+            grep: "RC10 Notes Account-Free"
+            hold_engine: "0"
+          - label: Todo7260-Chromium
+            browser: chromium
+            device: desktop
+            lang: zh
+            spec: rc3011-todo-ordinary.spec.ts
+            grep: "RC11 #7260"
+            hold_engine: "0"
+          - label: Todo7260-WebKit
+            browser: webkit
+            device: desktop
+            lang: zh
+            spec: rc3011-todo-ordinary.spec.ts
+            grep: "RC11 #7260"
+            hold_engine: "0"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Download & verify exact published 3.3.1rc1 wheel (2292905c) into clean venv
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rc3101-wheel
+          WHL="/tmp/rc3101-wheel/avibe_os-3.3.1rc1-py3-none-any.whl"
+          curl -fsSL "$WHEEL_URL" -o "$WHL"
+          ACTUAL_BYTES=$(stat -c%s "$WHL")
+          ACTUAL_SHA=$(sha256sum "$WHL" | awk '{print $1}')
+          echo "Published 3.3.1rc1 wheel: $WHL bytes=$ACTUAL_BYTES sha256=$ACTUAL_SHA"
+          test "$ACTUAL_BYTES" = "$WHEEL_BYTES"
+          test "$ACTUAL_SHA" = "$WHEEL_SHA256"
+          uv venv --python 3.12 .venv-rc3101
+          uv pip install --python .venv-rc3101/bin/python "$WHL"
+          PY_W="$PWD/.venv-rc3101/bin/python"
+          (cd /tmp && "$PY_W" -c "import vibe, importlib.metadata; print('WHEEL_VIBE:', vibe.__file__, 'VER:', importlib.metadata.version('avibe-os'))")
+          echo "AVIBE_RC9_PYTHON=$PY_W" >> "$GITHUB_ENV"
+          echo "AVIBE_CHILD_PYTHON=$PY_W" >> "$GITHUB_ENV"
+          echo "AVIBE_SMOKE_PYTHON=$PY_W" >> "$GITHUB_ENV"
+          echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+
+      - name: Install UI & Playwright browser (${{ matrix.browser }})
+        working-directory: ui
+        run: |
+          if [ ! -d node_modules ]; then
+            npm ci --no-audit --no-fund
+          fi
+          npx playwright install --with-deps ${{ matrix.browser }}
+
+      - name: Run 3.3.1rc1 Part 1 ${{ matrix.label }}
+        working-directory: ui
+        env:
+          FTM_DEVICE: ${{ matrix.device }}
+          FTM_LANG: ${{ matrix.lang }}
+          FTM_LABEL: ${{ matrix.label }}
+          FTM_HOLD_ENGINE: ${{ matrix.hold_engine }}
+        run: |
+          npx playwright test --config=playwright.rc37-row5.config.ts \
+            --project=${{ matrix.browser }} \
+            e2e/main-flow-smoke/${{ matrix.spec }} \
+            --grep "${{ matrix.grep }}"
+
+      - name: Upload sanitized 3.3.1rc1 Part 1 ${{ matrix.label }} reports & screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: rc3101-p1-${{ matrix.label }}
+          path: |
+            ui/e2e/.artifacts/ftm-reports
+            ui/e2e/.artifacts/rc3011-pw
+          retention-days: 3
