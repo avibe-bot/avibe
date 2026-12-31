@@ -13,19 +13,25 @@ import { Input } from '@/components/ui/input';
 
 /** A label wherever it only shows: quiet, the size of a row's small words. */
 const SHOWN = 'inline-flex max-w-full items-center rounded-full bg-field px-2 text-[11px] leading-5 text-muted';
-/** A label one can press: in the row above the people, and in the sheet. Lit in mint while it is on. */
-const pressed = (on: boolean) =>
+/** A label one can press: in the row above the people, and in the sheet. Lit in mint while it is on. `onSheet`:
+ *  it stands on a white sheet, where a white label would have no shape. */
+const pressed = (on: boolean, onSheet = false) =>
   clsx(
     'press inline-flex shrink-0 items-center gap-1 rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-    on ? 'border-mint/40 bg-mint/10 text-mint-ink' : 'border-edge bg-surface text-muted hover:text-foreground',
+    on
+      ? 'border-mint/40 bg-mint/10 text-mint-ink'
+      : onSheet
+        ? 'border-transparent bg-field text-foreground hover:bg-wash'
+        : 'border-edge bg-surface text-muted hover:text-foreground',
   );
 
 /** On a list row, at the end of the name's line: as many of his labels for this one as fit in that line.
- *  The card has them all. */
+ *  The card has them all. They are the first to give way: a name and what stands beside it are never cut
+ *  short for a label, and a row without labels is the row it was. */
 export function RowLabels({ labels }: { labels: readonly string[] }) {
   if (labels.length === 0) return null;
   return (
-    <span data-row-labels="" className="ml-auto flex h-5 max-w-[42%] shrink-0 flex-wrap justify-end gap-1 overflow-hidden">
+    <span data-row-labels="" className="ml-auto flex h-5 min-w-0 max-w-[42%] shrink-[1000] flex-wrap justify-end gap-1 overflow-hidden">
       {labels.map((label) => (
         <span key={label} className={SHOWN}>
           <span className="truncate">{label}</span>
@@ -121,7 +127,7 @@ export function LabelsDialog({ open, onOpenChange, name, all, given, note, onTog
               {all.map((label) => {
                 const on = given.includes(label);
                 return (
-                  <button key={label} type="button" aria-pressed={on} data-sheet-label={label} onClick={() => onToggle?.(label, !on)} className={clsx(pressed(on), 'h-8 px-3 text-sm', !on && 'text-foreground')}>
+                  <button key={label} type="button" aria-pressed={on} data-sheet-label={label} onClick={() => onToggle?.(label, !on)} className={clsx(pressed(on, true), 'h-8 px-3 text-sm')}>
                     {on ? <Check aria-hidden="true" className="size-3.5" /> : null}
                     {label}
                   </button>
