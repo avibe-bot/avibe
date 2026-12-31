@@ -148,12 +148,8 @@ import { clientMessageIdOf, clientMessageMetadata, newClientMessageId, STEERING_
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
 import { claimUnacknowledgedSends, forgetUnacknowledgedSend, rememberSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
-import {
-  getPendingVoiceTakeClientIds,
-  primeVoiceTakeClientIdIndex,
-  retireLandedVoiceTakes,
-  subscribeVoiceTakes,
-} from '../../lib/voiceTakeStore';
+import { deleteVoiceTake, type VoiceTake } from '../../lib/voiceTakeStore';
+import { useKeptVoiceTakes } from '../voice/useKeptVoiceTakes';
 import { AttachmentDownloadAnchor } from '../ui/attachment-downloads';
 import { ImageViewerProvider } from '../ui/image-viewer';
 import { FileViewerProvider } from '../ui/file-viewer';
@@ -396,6 +392,46 @@ const isQueueDeliveryFenced = (item: WorkbenchMessage) =>
 // is a plain fire-and-forget POST; the reply arrives over the same stream.
 const scheduledEmptyTopicDiscards = new Map<string, number>();
 const emptyTopicDiscardGeneration = new Map<string, number>();
+
+// Retires any kept voice take for this chat whose uncertain `clientMessageId` is already present
+// in `messages` or active `queue` rows, reusing `useKeptVoiceTakes` (one readonly read per target,
+// refreshed only when the voice take store changes). Mounted beside the chat so `messages` updates
+// never touch memoized Composer props, and opens nothing when no take carries a `clientMessageId`.
+function KeptVoiceTakeReconciler({
+  target,
+  messages,
+  queue,
+}: {
+  target: string | null;
+  messages: WorkbenchMessage[];
+  queue: WorkbenchMessage[];
+}) {
+  const takes = useKeptVoiceTakes(target);
+  const deletingRef = useRef(new Set<string>());
+  const indexed = useMemo(
+    () => takes.filter((take): take is VoiceTake & { clientMessageId: string } => Boolean(take.clientMessageId)),
+    [takes],
+  );
+  useEffect(() => {
+    if (indexed.length === 0) return;
+    const confirmed = new Set<string>();
+    for (const row of messages) {
+      const cid = clientMessageIdOf(row);
+      if (cid) confirmed.add(cid);
+    }
+    for (const row of queue) {
+      if (row.state === 'retired' && !isUnconfirmedRow(row)) continue;
+      const cid = clientMessageIdOf(row);
+      if (cid) confirmed.add(cid);
+    }
+    for (const take of indexed) {
+      if (!confirmed.has(take.clientMessageId) || deletingRef.current.has(take.id)) continue;
+      deletingRef.current.add(take.id);
+      void deleteVoiceTake(take.id).finally(() => deletingRef.current.delete(take.id));
+    }
+  }, [indexed, messages, queue]);
+  return null;
+}
 
 export const ChatPage: React.FC = () => {
   const { sessionId } = useParams<{ sessionId: string }>();
@@ -1797,35 +1833,7 @@ export const ChatPage: React.FC = () => {
   // What the server settled as not delivered: those words said again are a new message.
   const queueRowsRef = useRef(queue);
   useEffect(() => { queueRowsRef.current = queue; }, [queue]);
-  // If an uncertain spoken send (5xx / lost connection) turned out to have landed on the home,
-  // retire its kept voice take as soon as the server row appears in messages or the queue so the
-  // words never stand twice as both a chat row and a pending voice card. Kept takes carrying a
-  // `clientMessageId` are indexed in memory (read once readonly per reader), so ordinary chats
-  // and streamed messages open zero IndexedDB transactions when nothing matches.
   const voiceTakeTarget = sessionId && !isPendingTopicId(sessionId) ? sessionId : null;
-  const pendingVoiceClientIds = useSyncExternalStore(
-    subscribeVoiceTakes,
-    () => getPendingVoiceTakeClientIds(voiceTakeTarget),
-  );
-  useEffect(() => {
-    if (!voiceTakeTarget || !readerPrincipal) return;
-    void primeVoiceTakeClientIdIndex();
-  }, [voiceTakeTarget, readerPrincipal]);
-  useEffect(() => {
-    if (!voiceTakeTarget || pendingVoiceClientIds.size === 0) return;
-    let matched: Set<string> | null = null;
-    for (const row of messages) {
-      const cid = clientMessageIdOf(row);
-      if (cid && pendingVoiceClientIds.has(cid)) (matched ??= new Set()).add(cid);
-    }
-    for (const row of queue) {
-      if (row.state === 'retired' && !isUnconfirmedRow(row)) continue;
-      const cid = clientMessageIdOf(row);
-      if (cid && pendingVoiceClientIds.has(cid)) (matched ??= new Set()).add(cid);
-    }
-    if (!matched) return;
-    void retireLandedVoiceTakes(voiceTakeTarget, matched);
-  }, [voiceTakeTarget, messages, queue, pendingVoiceClientIds]);
   const bootstrapRequestGenerationRef = useRef(0);
   // Bootstrap, recovery, and jump-to-latest all return authoritative live-tail
   // snapshots. Order their successful commits through one generation so an
@@ -6817,6 +6825,7 @@ export const ChatPage: React.FC = () => {
           inBotConversation={botConversation}
         />
         {canSend && <BrowserHandovers key={sessionId} sessionId={sessionId} active={pageActive && routeSurfaceActive} />}
+        {canSend && <KeptVoiceTakeReconciler target={voiceTakeTarget} messages={messages} queue={queue} />}
         {/* Archive reclaims all unsent input (queued rows, pending rows, draft),
             so an archived chat loads with an empty queue. A stale tab can still be
             holding pre-archive rows, and every button here writes: Send now POSTs

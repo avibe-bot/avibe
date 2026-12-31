@@ -1,21 +1,14 @@
 import { desktopVoiceLock } from '@/lib/desktopVoiceLock';
-import { useEffect, useReducer, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AudioLines, FileHeadphone, FileX, Loader2, PenLine, RotateCcw, Send, Trash2 } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 
 import {
   deleteVoiceTake,
-  heldVoiceTakes,
-  isVoiceTakeDeleted,
-  isVoiceTakeLanding,
-  isVoiceTakeLive,
   landVoiceTake,
-  readVoiceTakes,
   setVoiceTakeClientMessageId,
-  subscribeVoiceTakes,
   voiceTakeDurationMs,
-  voiceTakeFreed,
   type VoiceTake,
 } from '@/lib/voiceTakeStore';
 import { consumeCertainSendRefusal } from '@/lib/voiceSendIdentity';
@@ -28,6 +21,7 @@ import {
 } from '@/lib/voiceTakeRetry';
 import { Button } from '../ui/button';
 import { askVoiceConsent, knownVoiceConsent, useVoiceConsent } from '@/lib/voiceConsent';
+import { useKeptVoiceTakes } from './useKeptVoiceTakes';
 
 // The takes kept on this device whose words have not landed yet (lib/voiceTakeStore), as small
 // items above the composer of the conversation they were spoken into (ui/design:
@@ -133,59 +127,6 @@ export function PendingVoiceItem({ take, retrying = false, failed = false, onRet
   );
 }
 
-/** The kept takes for `target` that no live surface of this page holds, kept current. */
-function useKeptVoiceTakes(target: string | null): VoiceTake[] {
-  const [read, setRead] = useState<{ target: string; takes: VoiceTake[] } | null>(null);
-  const [, refresh] = useReducer((count: number) => count + 1, 0);
-  useEffect(() => {
-    if (!target) return;
-    let alive = true;
-    const stop = new AbortController();
-    const waiting = new Set<string>();
-    const read = () => {
-      // A take another document holds (still recording or finalizing it, or recovering it) is
-      // that document's; one this document is recovering stays, with its progress.
-      void Promise.all([readVoiceTakes(target), heldVoiceTakes()]).then(([found, held]) => {
-        if (!alive) return;
-        setRead({ target, takes: found.filter((take) => !held.has(take.id) || isRetryingVoiceTake(take.id)) });
-        // It comes back here once that document lets go of it, or goes away without a word
-        // (closed, crashed): wait on its lock rather than on a message it may never send.
-        for (const take of found) {
-          if (!held.has(take.id) || waiting.has(take.id) || isVoiceTakeLive(take.id) || isRetryingVoiceTake(take.id)) continue;
-          waiting.add(take.id);
-          void voiceTakeFreed(take.id, stop.signal).then(() => {
-            waiting.delete(take.id);
-            if (alive) read();
-          });
-        }
-      });
-    };
-    const onTakeChange = () => {
-      refresh();
-      read();
-    };
-    read();
-    const offTakes = subscribeVoiceTakes(onTakeChange);
-    const offRetries = subscribeVoiceTakeRetries(refresh);
-    // Back to the page: another document (the pet, another tab) may have kept a take meanwhile.
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') read();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('online', read);
-    return () => {
-      alive = false;
-      stop.abort();
-      offTakes();
-      offRetries();
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('online', read);
-    };
-  }, [target]);
-  const takes = read && read.target === target ? read.takes : [];
-  return takes.filter((take) => !isVoiceTakeLive(take.id) && !isVoiceTakeLanding(take.id) && !isVoiceTakeDeleted(take.id));
-}
-
 // Takes this document has already tried on its own once since it loaded.
 const triedOnLoad = new Set<string>();
 
@@ -248,7 +189,10 @@ export function PendingVoiceTakes({
   /** Extra metadata captured synchronously inside the Send click, before the async take claim. */
   readSendMetadata?: () => Record<string, unknown> | null | undefined;
 }) {
-  const takes = useKeptVoiceTakes(target);
+  const takes = useKeptVoiceTakes(target, {
+    includeRetrying: isRetryingVoiceTake,
+    subscribeRetries: subscribeVoiceTakeRetries,
+  });
   const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
   const markFailed = (id: string) => setFailed((current) => new Set(current).add(id));
   useAutoRetry(takes, markFailed);

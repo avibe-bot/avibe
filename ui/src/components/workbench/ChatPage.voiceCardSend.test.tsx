@@ -955,6 +955,11 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
     const matchRwCalls = callsForTakes().filter(([, mode]) => mode === 'readwrite');
     expect(matchRwCalls).toHaveLength(1);
 
+    // Wait for the post-delete store notification's readonly refresh to settle, then verify
+    // subsequent messages again open zero transactions.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
     txSpy.mockClear();
     const afterMatch = makeMsg('m-after-match', 'afterwards', {
       author: 'user',

@@ -166,14 +166,7 @@ const channel = (() => {
     return null;
   }
 })();
-if (channel) {
-  channel.onmessage = () => {
-    const wasPrimed = clientIdIndex !== null;
-    invalidateClientIdIndex();
-    notifyHere();
-    if (wasPrimed) void primeVoiceTakeClientIdIndex();
-  };
-}
+if (channel) channel.onmessage = () => notifyHere();
 
 const notify = () => {
   notifyHere();
@@ -222,14 +215,12 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
   const owner = writer(fence === undefined ? voiceTakeFence() : fence);
   if (!owner) return false;
   const generation = readGeneration();
-  const evictedIds: string[] = [];
   const saved = await withStores('readwrite', async (takes, segments) => {
     const all = (await settle(takes.getAll() as IDBRequest<StoredTake[]>)).filter((record) => owned(record, owner));
     if (!all.some((record) => record.id === take.id)) {
       const others = all.sort((left, right) => left.createdAt - right.createdAt);
       for (const old of others.slice(0, Math.max(0, others.length - (VOICE_TAKE_LIMIT - 1)))) {
         deleteTakeIn(takes, segments, old.id);
-        evictedIds.push(old.id);
       }
     }
     const existing = all.find((record) => record.id === take.id);
@@ -237,11 +228,7 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
     return true;
   });
   if (saved) {
-    clientIdIndexVersion += 1;
-    for (const oldId of evictedIds) removeFromClientIdIndex(oldId);
-    setInClientIdIndex(owner, generation, take.id, take.target, take.clientMessageId);
     deletedTakes.delete(take.id);
-    invalidateClientIdSnapshots();
     notify();
   }
   return saved === true;
@@ -254,21 +241,16 @@ export async function saveVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | nu
 export async function updateVoiceTake(take: VoiceTake, fence?: VoiceTakeFence | null, ifRevision?: number): Promise<boolean> {
   const owner = writer(fence === undefined ? voiceTakeFence() : fence);
   if (!owner) return false;
-  const updatedGeneration = await withStores('readwrite', async (takes) => {
+  const updated = await withStores('readwrite', async (takes) => {
     const record = await settle(takes.get(take.id) as IDBRequest<StoredTake | undefined>);
-    if (!owned(record, owner)) return null;
+    if (!owned(record, owner)) return false;
     const revision = record.revision ?? 0;
-    if (ifRevision !== undefined && revision !== ifRevision) return null;
+    if (ifRevision !== undefined && revision !== ifRevision) return false;
     takes.put({ ...take, principal: owner, generation: record.generation, revision: revision + 1 } satisfies StoredTake);
-    return record.generation;
+    return true;
   });
-  if (updatedGeneration !== null) {
-    clientIdIndexVersion += 1;
-    setInClientIdIndex(owner, updatedGeneration, take.id, take.target, take.clientMessageId);
-    invalidateClientIdSnapshots();
-    notify();
-  }
-  return updatedGeneration !== null;
+  if (updated) notify();
+  return updated === true;
 }
 
 /** Stores one segment's audio (the WAV bytes, or null for a finalize-only marker). */
@@ -346,7 +328,7 @@ export async function setVoiceTakeClientMessageId(
   if (!owner) return false;
   const updated = await withStores('readwrite', async (takes) => {
     const record = await settle(takes.get(id) as IDBRequest<StoredTake | undefined>);
-    if (!owned(record, owner)) return null;
+    if (!owned(record, owner)) return false;
     const next: StoredTake = {
       ...record,
       updatedAt: Date.now(),
@@ -355,205 +337,10 @@ export async function setVoiceTakeClientMessageId(
     if (clientMessageId) next.clientMessageId = clientMessageId;
     else delete next.clientMessageId;
     takes.put(next);
-    return { target: record.target, generation: record.generation };
+    return true;
   });
-  if (updated) {
-    clientIdIndexVersion += 1;
-    setInClientIdIndex(owner, updated.generation, id, updated.target, clientMessageId);
-    invalidateClientIdSnapshots();
-    notify();
-  }
-  return updated !== null;
-}
-
-// In-memory index of kept takes that carry a `clientMessageId`, read once readonly per
-// `(owner, generation)` and maintained across writes so ordinary chats and streamed messages
-// never open IndexedDB unless a row actually matches a kept take's `clientMessageId`.
-const EMPTY_CLIENT_IDS: ReadonlySet<string> = new Set();
-let clientIdIndex: {
-  owner: string;
-  generation: number;
-  byTarget: Map<string, Map<string, string>>;
-} | null = null;
-let clientIdIndexVersion = 0;
-let clientIdIndexLoad: {
-  owner: string;
-  generation: number;
-  version: number;
-  promise: Promise<Map<string, Map<string, string>> | null>;
-} | null = null;
-let clientIdSnapshots = new Map<string, ReadonlySet<string>>();
-
-function invalidateClientIdSnapshots(): void {
-  if (clientIdSnapshots.size > 0) clientIdSnapshots = new Map();
-}
-
-function invalidateClientIdIndex(): void {
-  clientIdIndexVersion += 1;
-  clientIdIndex = null;
-  invalidateClientIdSnapshots();
-}
-
-function removeFromClientIdIndex(takeId: string): void {
-  if (!clientIdIndex) return;
-  for (const [target, map] of clientIdIndex.byTarget) {
-    if (map.delete(takeId) && map.size === 0) {
-      clientIdIndex.byTarget.delete(target);
-    }
-  }
-}
-
-function setInClientIdIndex(
-  owner: string,
-  generation: number,
-  takeId: string,
-  target: string,
-  clientMessageId: string | undefined,
-): void {
-  if (!clientIdIndex || clientIdIndex.owner !== owner || clientIdIndex.generation !== generation) return;
-  removeFromClientIdIndex(takeId);
-  if (!clientMessageId) return;
-  let map = clientIdIndex.byTarget.get(target);
-  if (!map) {
-    map = new Map();
-    clientIdIndex.byTarget.set(target, map);
-  }
-  map.set(takeId, clientMessageId);
-}
-
-async function loadClientIdIndex(
-  owner: string,
-  generation: number,
-): Promise<Map<string, Map<string, string>> | null> {
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    if (clientIdIndex && clientIdIndex.owner === owner && clientIdIndex.generation === generation) {
-      return clientIdIndex.byTarget;
-    }
-    const version = clientIdIndexVersion;
-    if (
-      clientIdIndexLoad
-      && clientIdIndexLoad.owner === owner
-      && clientIdIndexLoad.generation === generation
-      && clientIdIndexLoad.version === version
-    ) {
-      return clientIdIndexLoad.promise;
-    }
-    let raced = false;
-    const load = (async () => {
-      const records = await withStores('readonly', (takes) => settle(takes.getAll() as IDBRequest<StoredTake[]>));
-      if (records === null || !stillReading(owner, generation)) return null;
-      if (clientIdIndexVersion !== version) {
-        raced = true;
-        return null;
-      }
-      const byTarget = new Map<string, Map<string, string>>();
-      for (const record of records) {
-        if (!owned(record, owner) || !record.clientMessageId) continue;
-        let map = byTarget.get(record.target);
-        if (!map) {
-          map = new Map();
-          byTarget.set(record.target, map);
-        }
-        map.set(record.id, record.clientMessageId);
-      }
-      clientIdIndex = { owner, generation, byTarget };
-      invalidateClientIdSnapshots();
-      if (byTarget.size > 0) notifyHere();
-      return byTarget;
-    })();
-    const entry = { owner, generation, version, promise: load };
-    clientIdIndexLoad = entry;
-    let result: Map<string, Map<string, string>> | null;
-    try {
-      result = await load;
-    } finally {
-      if (clientIdIndexLoad === entry) clientIdIndexLoad = null;
-    }
-    if (!raced) return result;
-  }
-  return null;
-}
-
-/** Ensures the in-memory `clientMessageId` index for the current reader is loaded (at most one
- *  readonly IndexedDB read per reader; no-op once populated). */
-export async function primeVoiceTakeClientIdIndex(): Promise<void> {
-  const owner = getLocalSnapshotPrincipal();
-  if (!owner) return;
-  const generation = readGeneration();
-  await loadClientIdIndex(owner, generation);
-}
-
-/** The `clientMessageId`s of non-live, non-landing kept takes for `target`, read synchronously
- *  from memory (stable reference for `useSyncExternalStore`; empty when none exist). */
-export function getPendingVoiceTakeClientIds(target: string | null): ReadonlySet<string> {
-  if (!target) return EMPTY_CLIENT_IDS;
-  const owner = getLocalSnapshotPrincipal();
-  const generation = readGeneration();
-  if (!owner || !clientIdIndex || clientIdIndex.owner !== owner || clientIdIndex.generation !== generation) {
-    return EMPTY_CLIENT_IDS;
-  }
-  const cached = clientIdSnapshots.get(target);
-  if (cached) return cached;
-  const entries = clientIdIndex.byTarget.get(target);
-  if (!entries || entries.size === 0) {
-    clientIdSnapshots.set(target, EMPTY_CLIENT_IDS);
-    return EMPTY_CLIENT_IDS;
-  }
-  let ids: Set<string> | null = null;
-  for (const [takeId, clientId] of entries) {
-    if (live.has(takeId) || inFlightLandings.has(takeId) || deletedTakes.has(takeId)) continue;
-    (ids ??= new Set()).add(clientId);
-  }
-  const result: ReadonlySet<string> = ids ?? EMPTY_CLIENT_IDS;
-  clientIdSnapshots.set(target, result);
-  return result;
-}
-
-/** Retires any kept take for `target` whose uncertain `clientMessageId` is already present on
- *  the server, opening a readwrite transaction only when an in-memory indexed take matches. */
-export async function retireLandedVoiceTakes(
-  target: string,
-  confirmedClientIds: ReadonlySet<string>,
-): Promise<number> {
-  if (!target || confirmedClientIds.size === 0) return 0;
-  const owner = getLocalSnapshotPrincipal();
-  if (!owner) return 0;
-  const generation = readGeneration();
-  const byTarget = await loadClientIdIndex(owner, generation);
-  if (!byTarget || !stillReading(owner, generation)) return 0;
-  const entries = byTarget.get(target);
-  if (!entries || entries.size === 0) return 0;
-  const matchingIds: string[] = [];
-  for (const [takeId, clientId] of entries) {
-    if (!confirmedClientIds.has(clientId)) continue;
-    if (live.has(takeId) || inFlightLandings.has(takeId) || deletedTakes.has(takeId)) continue;
-    matchingIds.push(takeId);
-  }
-  if (matchingIds.length === 0) return 0;
-  const removedIds = await withStores('readwrite', async (takes, segments) => {
-    if (!stillReading(owner, generation)) return [] as string[];
-    const deleted: string[] = [];
-    for (const takeId of matchingIds) {
-      if (live.has(takeId) || inFlightLandings.has(takeId)) continue;
-      const record = await settle(takes.get(takeId) as IDBRequest<StoredTake | undefined>);
-      if (!owned(record, owner) || record.target !== target) continue;
-      if (!record.clientMessageId || !confirmedClientIds.has(record.clientMessageId)) continue;
-      deleteTakeIn(takes, segments, takeId);
-      deleted.push(takeId);
-    }
-    return deleted;
-  });
-  if (removedIds && removedIds.length > 0) {
-    clientIdIndexVersion += 1;
-    for (const takeId of removedIds) {
-      markDeleted(takeId);
-      removeFromClientIdIndex(takeId);
-    }
-    invalidateClientIdSnapshots();
-    notify();
-    return removedIds.length;
-  }
-  return 0;
+  if (updated) notify();
+  return updated === true;
 }
 
 /**
@@ -568,7 +355,6 @@ export async function landVoiceTake(
 ): Promise<boolean> {
   if (inFlightClaims.has(id) || inFlightLandings.has(id)) return false;
   inFlightLandings.add(id);
-  invalidateClientIdSnapshots();
   notifyHere();
   try {
     const claimed = await claimVoiceTake(id, async () => {
@@ -589,7 +375,6 @@ export async function landVoiceTake(
     return claimed?.value ?? false;
   } finally {
     inFlightLandings.delete(id);
-    invalidateClientIdSnapshots();
     notifyHere();
   }
 }
@@ -601,10 +386,7 @@ export async function deleteVoiceTake(id: string): Promise<void> {
     return true;
   });
   if (removed) {
-    clientIdIndexVersion += 1;
     markDeleted(id);
-    removeFromClientIdIndex(id);
-    invalidateClientIdSnapshots();
     notify();
   }
 }
@@ -680,13 +462,11 @@ export function setVoiceTakeLive(id: string, held: boolean): void {
   if (held === live.has(id)) return;
   if (held) {
     live.add(id);
-    invalidateClientIdSnapshots();
     hold(id);
     notify();
     return;
   }
   live.delete(id);
-  invalidateClientIdSnapshots();
   // Readers here and elsewhere read again once the lock is gone, so they find the take free.
   void letGoOf(id).then(notify);
 }
@@ -784,12 +564,7 @@ async function deleteWhere(keep: (record: StoredTake) => boolean): Promise<void>
     return deleted;
   });
   if (removedIds && removedIds.length > 0) {
-    clientIdIndexVersion += 1;
-    for (const id of removedIds) {
-      markDeleted(id);
-      removeFromClientIdIndex(id);
-    }
-    invalidateClientIdSnapshots();
+    for (const id of removedIds) markDeleted(id);
     notify();
   }
 }
@@ -805,7 +580,6 @@ function noteSignOut(): Promise<void> {
   if (generation !== wipedGeneration) {
     wipedGeneration = generation;
     deletedTakes.clear();
-    invalidateClientIdIndex();
     wipe = deleteWhere((record) => record.generation === generation);
   }
   return wipe;
@@ -819,8 +593,6 @@ function watchReader(): void {
   // quota clears the snapshots without moving the generation, and leaves the takes.
   registerLocalSnapshotClearHook(noteSignOut);
   subscribeLocalSnapshotPrincipal((next) => {
-    const shouldPrime = clientIdIndex !== null || clientIdIndexLoad !== null;
-    invalidateClientIdIndex();
     const signedOut = readGeneration() !== wipedGeneration ? noteSignOut() : Promise.resolve();
     if (!next) {
       void signedOut.then(notify);
@@ -831,10 +603,7 @@ function watchReader(): void {
     // Readers that read while the reader was unknown found nothing: they read again.
     void signedOut
       .then(() => deleteWhere((record) => record.principal === next))
-      .finally(() => {
-        if (shouldPrime) void primeVoiceTakeClientIdIndex();
-        notify();
-      });
+      .finally(notify);
   });
   window.addEventListener('storage', (event) => {
     if (event.key === SIGN_OUT_GENERATION_KEY) void noteSignOut();
