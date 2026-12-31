@@ -11821,8 +11821,9 @@ def _somebody_waits() -> bool:
         return False
 
 
-def _waiting_row(row, viewer, owner_email):
-    mine = row['subject'] == viewer[1] if viewer[3] else (row['email'] or '').casefold() == owner_email
+def _waiting_row(row, viewer, owner, owner_email):
+    # At the computer itself nobody is signed in: there it is the owner who is asked 「是我」 about his own.
+    mine = row['subject'] == (viewer[1] if viewer[3] else owner) or not viewer[3] and (row['email'] or '').casefold() == owner_email
     return {'id': row['key'], 'kind': row['kind'], 'display_name': row['display_name'], 'group': 'mine' if mine else 'others',
             'account': {'email': row['email']}, 'until': row['waits_until'],
             'first_seen': {'at': row['first_at'], 'ip': row['ip'], 'country': row['country'], 'via': row['via']}}
@@ -11845,7 +11846,7 @@ def _devices_waiting(conn, viewer, owner_email):
     owner = _guard_owner(conn, viewer)
     rows = device_guard.waiting(conn, viewer[0], None if owner else viewer[1], int(time.time())) if viewer[0] else []
     return {'guard': {'on': device_guard.is_on(conn), 'can_change': owner and bool(viewer[0])},
-            'waiting': [_waiting_row(row, viewer, owner_email) for row in rows]}
+            'waiting': [_waiting_row(row, viewer, device_guard.owner_of(conn), owner_email) for row in rows]}
 
 
 def _his_own_answer(viewer):

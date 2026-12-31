@@ -175,7 +175,9 @@ def test_the_computer_answers_without_a_sign_in_and_nothing_from_the_tunnel_is_t
     monkeypatch.setattr("vibe.local_caller.local_caller", lambda *_a, **_k: __import__("vibe.local_caller", fromlist=["Caller"]).Caller("Safari"))
     knock(install, monkeypatch)
     here = new_browser()
-    key = waiting(here, HERE)[0]["id"]
+    row, = waiting(here, HERE)
+    key = row["id"]
+    assert row["group"] == "mine", "the owner's own: here he is asked whether it is him, as the waiting page says"
     for headers in ({"CF-Ray": "1"}, {"CF-Connecting-IP": "203.0.113.9"}, {"X-Forwarded-For": "203.0.113.9"}):
         through = here.post(f"/api/devices/waiting/{key}", base_url=HERE, headers={**csrf_headers(here, HERE), **headers}, json={"yes": True})
         assert through.status_code in (401, 403, 503), headers
@@ -340,6 +342,22 @@ def test_a_pass_brings_back_nobody_who_was_signed_out(install, monkeypatch, his)
     pass_here = ui_server._device_pass_now(ui_server._device_of_session(sid))
     assert sign_out(his, target + "/sign-out").status_code == 200
     assert sign_in(monkeypatch, install, new_browser(), carry="&carry=" + pass_here).headers["Location"].startswith("/new-device/wait")
+
+
+@pytest.mark.parametrize("years", [2, -2])
+def test_a_clock_that_was_wrong_locks_nobody_out(install, monkeypatch, his, years):  # noqa: F811
+    """The clock of the computer jumps, and is set right later: each time the computer itself can still let a device in."""
+    clock, right = [time.time() + years * 365 * DAY], time.time
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    for _ in range(2):
+        phone = knock(install, monkeypatch)
+        with get_cached_sqlite_engine().begin() as conn:
+            binding = remote_access.device_binding(install)
+            asked = [row["key"] for row in device_guard.waiting(conn, binding, None, int(clock[0]))]
+            assert asked and device_guard.answer(conn, binding=binding, key=asked[-1], yes=True, by="host", device=None, actor="host",
+                                                 actor_subject=None, now=int(clock[0])) == "yes"
+        assert sign_in(monkeypatch, install, phone).headers["Location"] == "/inbox" and is_in(phone)
+        clock[0] = right()
 
 
 def test_the_session_check_stays_bounded(install):  # noqa: F811

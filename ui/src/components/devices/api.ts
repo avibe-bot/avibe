@@ -211,7 +211,7 @@ export const devicesApi = {
   },
   /** Answers how many devices count as confirmed from now. */
   setGuard: async (on: boolean): Promise<number> => {
-    const body = await call('/api/devices/guard', { method: 'PUT', body: { on } }) as Record<string, unknown>;
+    const { body } = await call('/api/devices/guard', { method: 'PUT', body: { on } });
     return typeof body.known === 'number' ? body.known : 0;
   },
   signOut: async (id: string) => signOutAnswer(await post(`/api/devices/${encodeURIComponent(id)}/sign-out`)),
