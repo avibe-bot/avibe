@@ -3112,8 +3112,24 @@ final class DirectIrohTransportTests: XCTestCase {
         try await eventually("the public name is asked", file: file, line: line) { memory.asked.count == 1 }
         let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
         endpoint.connection.resolve(connection)
-        try await eventually("the path is held", file: file, line: line) { harness.transport.holdsPathForPublicWord }
+        try await probeIsOver(harness, file: file, line: line)
         return (endpoint, connection)
+    }
+
+    /// The dial connected, its probe was answered and the probe's stream abandoned, and the
+    /// dial's task has handed its link over: nothing more comes of this dial by itself. What the
+    /// transport did with the link shows in its reports and in what streams it opens. `dials`
+    /// counts the dials of `harness` that have got this far.
+    private func probeIsOver(
+        _ harness: Harness,
+        dials: Int = 1,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        try await eventually("the probe is over", file: file, line: line) {
+            harness.log.count(of: "reset") == dials && harness.log.count(of: "stop") == dials
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
     }
 
     func testAnEndpointThePublicNameConfirmedInTheLastQuarterHourCarriesAtOnceBesideTheRequest() async throws {
@@ -3147,7 +3163,6 @@ final class DirectIrohTransportTests: XCTestCase {
         try await eventually("the path is usable without an answer") {
             harness.reports == [.usable(generation: "boot:1")]
         }
-        XCTAssertFalse(harness.transport.holdsPathForPublicWord)
         // It carries without the yes of this stay: that is marked where it outlives the path,
         // before the path is reported and so before its first stream.
         XCTAssertEqual(eventsWhenUsable, ["ask alice-app.avibe.bot", "mark"])
@@ -3194,7 +3209,6 @@ final class DirectIrohTransportTests: XCTestCase {
         // With the yes of this stay there is nothing to mark.
         XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "confirmed"])
         XCTAssertFalse(harness.transport.awaitsPublicWord)
-        XCTAssertFalse(harness.transport.holdsPathForPublicWord)
         XCTAssertFalse(harness.scheduler.pending.contains(3.5))
         XCTAssertEqual(endpoint.dials.count, 1)
         let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
@@ -3275,15 +3289,15 @@ final class DirectIrohTransportTests: XCTestCase {
         harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
         try await eventually("dialled again on the return") { second.dials.count == 1 }
         second.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("and held again") { harness.transport.holdsPathForPublicWord }
+        try await probeIsOver(harness, dials: 2)
         XCTAssertEqual(harness.reports.filter { $0 == .usable(generation: "boot:1") }.count, 1)
+        XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
         // Still neither yes nor no: the held path is closed unused and the page is left alone.
         // No second load, no going round.
         try await eventually("the public name is asked on the return") { memory.asked.count == 3 }
         memory.asked[2].resolve(.alive)
         try await eventually("the held path is closed") { harness.log.count(of: "connection.close") == 2 }
         XCTAssertEqual(memory.events.filter { $0 == "reload" }.count, 1)
-        XCTAssertFalse(harness.transport.holdsPathForPublicWord)
     }
 
     func testTheThreeSecondsCountFromWhenTheQuestionWentOutAndThenTheHeldPathCarries() async throws {
@@ -3299,7 +3313,7 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertTrue(harness.scheduler.pending.contains(3.5))
         XCTAssertTrue(harness.transport.awaitsPublicWord)
         endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
-        try await eventually("the path is held") { harness.transport.holdsPathForPublicWord }
+        try await probeIsOver(harness)
         XCTAssertEqual(harness.reports, [])
 
         // No answer of any kind comes back: the net under the question's own three seconds.
@@ -3360,7 +3374,6 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.reports, [])
         XCTAssertEqual(connection.streams.count, 1)
         XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
-        XCTAssertFalse(harness.transport.holdsPathForPublicWord)
         XCTAssertFalse(harness.transport.awaitsPublicWord)
 
         // Codex on e89787b3: the request that was under way is not waited for, and its answer,
@@ -3448,7 +3461,6 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "remember boot:1"])
         // Codex on ec5619f4: the link has passed to the live path and is held no more. The
         // public name's yes installs nothing a second time: the stream opened before it lives on.
-        XCTAssertFalse(harness.transport.holdsPathForPublicWord)
         let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
         memory.asked[0].resolve(.current)
         try await eventually("its yes is kept") { memory.events.last == "confirmed" }
@@ -3512,7 +3524,7 @@ final class DirectIrohTransportTests: XCTestCase {
             try await eventually("the public name is asked") { memory.asked.count == 1 }
             endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
             if !recently {
-                try await eventually("the path is held") { harness.transport.holdsPathForPublicWord }
+                try await probeIsOver(harness)
             }
             memory.asked[0].resolve(.silence)
             try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
@@ -3743,13 +3755,14 @@ final class DirectIrohTransportTests: XCTestCase {
             try await eventually("the public name is asked") { memory.asked.count == 1 }
             let connection = harness.makeConnection(answers: [DirectIrohFakeConnection.established])
             endpoint.connection.resolve(connection)
-            try await eventually("the path is held") { harness.transport.holdsPathForPublicWord }
+            try await probeIsOver(harness)
             if word == .silence {
                 memory.asked[0].resolve(.silence)
                 try await eventually("it was tried again") {
                     memory.events.filter { $0 == "mark refused" }.count == 1
                 }
-                XCTAssertTrue(harness.transport.holdsPathForPublicWord)
+                // Still waiting: neither used nor closed.
+                XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
                 XCTAssertEqual(harness.reports, [])
                 XCTAssertEqual(connection.streams.count, 1)
             } else {
@@ -3806,7 +3819,6 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(connection.streams.count, 1)
         XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
         XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "fault key_changed memory", "remember boot2:1"])
-        XCTAssertFalse(harness.transport.holdsPathForPublicWord)
         XCTAssertFalse(harness.scheduler.pending.contains(3.5))
     }
 
@@ -3849,7 +3861,6 @@ final class DirectIrohTransportTests: XCTestCase {
         endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
         try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
         XCTAssertEqual(harness.engine.bound.count, 1)
-        XCTAssertFalse(harness.transport.holdsPathForPublicWord)
         // Codex on 4bd6965f: an answer says nothing of where the public name leads. Its no
         // closes the path all the same.
         memory.asked[0].resolve(.another)

@@ -1733,11 +1733,15 @@ final class WebViewController: UIViewController {
             return
         }
         liveDocumentHeaders = nil
+        let epoch = pageCache.epoch()
         Task { @MainActor [weak self, weak webView] in
             guard let webView, let self else { return }
             let result = try? await self.fetchOwnResponse(in: webView)
             guard
                 !self.isInvalidatedForAccountTransition,
+                // The stored pages were removed while this capture was
+                // under way: what it fetched is of before, and is not kept.
+                pageCache.epoch() == epoch,
                 let result,
                 let page = RuntimePageCapture.capture(
                     url: self.instanceOrigin.url,

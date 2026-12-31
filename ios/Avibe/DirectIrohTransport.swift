@@ -1263,12 +1263,6 @@ final class DirectIrohTransport {
         startFetch()
     }
 
-    /// A path from memory is connected and carries nothing: it waits for the
-    /// public name's word. For diagnostics and tests.
-    var holdsPathForPublicWord: Bool {
-        held != nil
-    }
-
     /// Whether what this App sends by itself should wait a moment rather
     /// than go by the public origin: a path that was dialled from memory is
     /// connected or on its way and carries nothing yet, because the public

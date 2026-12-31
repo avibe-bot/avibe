@@ -3318,6 +3318,10 @@ final class AppModel: ObservableObject {
     /// The cache as the runtime controller for `runtime` uses it: its page
     /// for this account and origin, and storing a new one while `runtime`
     /// is still the account's selected instance.
+    /// How often stored pages were removed for what they may hold
+    /// (`RuntimePageCacheAccess.epoch`).
+    private var pageCleanings = 0
+
     func runtimePageCacheAccess(for runtime: MobileRuntimeContext) -> RuntimePageCacheAccess? {
         guard let origin = WebOrigin(url: runtime.instance.url)?.serialized else {
             return nil
@@ -3351,7 +3355,8 @@ final class AppModel: ObservableObject {
             },
             remove: {
                 cache.removePage(accountID: accountID, origin: origin)
-            }
+            },
+            epoch: { [weak self] in self?.pageCleanings ?? 0 }
         )
     }
 
@@ -4667,7 +4672,9 @@ final class AppModel: ObservableObject {
             return
         }
         // The App's own copy of the page, which a cold start would show
-        // before any load.
+        // before any load. A capture that is under way is fenced first, so
+        // that it cannot bring back what is removed here.
+        pageCleanings += 1
         runtimePageCacheAccess(for: target.runtime)?.remove()
         let store = websiteDataStore.dataStore
         Task { @MainActor [weak self] in

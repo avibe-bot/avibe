@@ -5678,28 +5678,37 @@ extension NavigationPolicyTests {
     /// header equals the live navigation response's: a changed CSP, a
     /// missing Permissions-Policy or a failed fetch keeps nothing. What is
     /// kept is the served bytes and the instance's own headers, minus the
-    /// transfer ones.
+    /// transfer ones. Nothing is kept either when the stored pages were
+    /// removed while the capture was under way (`RuntimePageCacheAccess.epoch`):
+    /// what it fetched is of before the removal.
     @MainActor
     func testALiveLoadKeepsItsPageOnlyWhenItsSecurityHeadersMatch() async throws {
         let marked = Self.cachedShell.replacingOccurrences(
             of: "<head>",
             with: #"<head><meta name="avibe-cached-shell" content="1" />"#
         )
-        let rows: [(name: String, second: [(String, String)], status: Int, keeps: Bool, document: String, keepsShell: Bool)] = [
-            ("same headers", [("Content-Security-Policy", Self.shellCSP), ("Permissions-Policy", "camera=()")], 200, true, Self.cachedShell, false),
-            ("same headers, the shell marked", [("Content-Security-Policy", Self.shellCSP), ("Permissions-Policy", "camera=()")], 200, true, marked, true),
-            ("CSP changed", [("Content-Security-Policy", "default-src *"), ("Permissions-Policy", "camera=()")], 200, false, Self.cachedShell, false),
-            ("Permissions-Policy dropped", [("Content-Security-Policy", Self.shellCSP)], 200, false, Self.cachedShell, false),
-            ("not 200", [("Content-Security-Policy", Self.shellCSP), ("Permissions-Policy", "camera=()")], 503, false, Self.cachedShell, false),
+        let rows: [(name: String, second: [(String, String)], status: Int, keeps: Bool, document: String, keepsShell: Bool, removedMeanwhile: Bool)] = [
+            ("same headers", [("Content-Security-Policy", Self.shellCSP), ("Permissions-Policy", "camera=()")], 200, true, Self.cachedShell, false, false),
+            ("same headers, the shell marked", [("Content-Security-Policy", Self.shellCSP), ("Permissions-Policy", "camera=()")], 200, true, marked, true, false),
+            ("CSP changed", [("Content-Security-Policy", "default-src *"), ("Permissions-Policy", "camera=()")], 200, false, Self.cachedShell, false, false),
+            ("Permissions-Policy dropped", [("Content-Security-Policy", Self.shellCSP)], 200, false, Self.cachedShell, false, false),
+            ("not 200", [("Content-Security-Policy", Self.shellCSP), ("Permissions-Policy", "camera=()")], 503, false, Self.cachedShell, false, false),
+            ("same headers, the stored pages removed while it was fetched", [("Content-Security-Policy", Self.shellCSP), ("Permissions-Policy", "camera=()")], 200, false, Self.cachedShell, false, true),
         ]
         for row in rows {
             let documents = LockedCounter()
             let second = row.second
             let status = row.status
             let document = row.document
+            let removedMeanwhile = row.removedMeanwhile
+            let epoch = LockedCounter()
             let server = try LocalHTTPServer { request in
                 guard request.path == "/" else { return .status(404) }
                 let first = documents.next() == 1
+                if !first, removedMeanwhile {
+                    // The capture's own fetch is under way.
+                    _ = epoch.next()
+                }
                 return LocalHTTPResponse(
                     status: first ? 200 : status,
                     headers: [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store, private")]
@@ -5718,7 +5727,7 @@ extension NavigationPolicyTests {
                 instanceOrigin: origin,
                 websiteDataStore: .nonPersistent(),
                 runtimeNavigationChanged: { if $0.stage == .finished { finished.append($0) } },
-                pageCache: RuntimePageCacheAccess(load: { nil }, store: { stored.append($0) }),
+                pageCache: RuntimePageCacheAccess(load: { nil }, store: { stored.append($0) }, epoch: { epoch.count }),
                 didStartLoading: {},
                 didFinishLoading: {},
                 didFailLoading: {}
