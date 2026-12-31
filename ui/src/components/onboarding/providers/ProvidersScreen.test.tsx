@@ -2673,4 +2673,131 @@ describe('ProvidersScreen — the engine', () => {
     expect(within(dialog).getByText('The download did not finish. It continues by itself once you are online.')).toBeTruthy();
     expect(dialog.querySelector('.setup-add-wait-icon')).toBeNull();
   });
+
+  it('keeps retrying an unchecked key every 30s across multiple failing intervals until a later check passes', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const unchecked = savedKey('src_repeat_check', 'openai');
+      const checked: Source = { ...unchecked, verification_pending: null, models: [modelOf('gpt-5')] };
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      serve({ runtime: stopped, sources: [unchecked] });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockImplementationOnce(async () => {
+          vi.mocked(modelsApi.listSources).mockResolvedValue([checked]);
+          return { source: checked, removed_hops: [], interrupted: [] };
+        });
+
+      renderScreen({ runtimeRead: readyRegion(stopped), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('openai').dataset.check).toBe('unchecked');
+      expect(vi.mocked(modelsApi.refreshSource)).toHaveBeenCalledTimes(1);
+
+      // Three consecutive 30s intervals each fire one more check while remaining calm unchecked.
+      for (const expectedCalls of [2, 3, 4]) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30_000);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(vi.mocked(modelsApi.refreshSource)).toHaveBeenCalledTimes(expectedCalls);
+        expect(cardFor('openai').dataset.check).toBe('unchecked');
+        expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+      }
+
+      // Fourth 30s interval passes -> unlocks Continue by itself.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.refreshSource)).toHaveBeenCalledTimes(5);
+      expect(cardFor('openai').dataset.check).toBe('connected');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('treats an early key before download bytes arrive as unchecked, then flips to failed once bytes prove the machine is online', async () => {
+    vi.useFakeTimers();
+    try {
+      const freshNotInstalled = runtimeOf('not_installed', {
+        status: {
+          verified: false,
+          health: 'not_installed',
+          download_progress: null,
+        },
+      });
+      const installingNoBytes = runtimeOf('installing', {
+        status: {
+          verified: false,
+          health: 'installing',
+          download_progress: null,
+        },
+      });
+      const downloading = runtimeOf('installing', {
+        status: {
+          verified: false,
+          health: 'installing',
+          download_progress: { downloaded_bytes: 5_000_000, total_bytes: 54_000_000 },
+        },
+      });
+      const key = savedKey('src_early_key', 'openai');
+      serve({ runtime: freshNotInstalled, sources: [key] });
+      vi.mocked(modelsApi.installRuntime).mockResolvedValueOnce(installingNoBytes);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(downloading);
+      vi.mocked(modelsApi.refreshSource)
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502))
+        .mockRejectedValueOnce(new ApiCallError('discovery_failed', undefined, true, [], [], [], 502));
+
+      renderScreen({ runtimeRead: readyRegion(freshNotInstalled), onLater: vi.fn() });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('openai').dataset.check).toBe('unchecked');
+
+      // Download progress arrives at 2s (proving internet is up), rendering live MB progress.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+        await Promise.resolve();
+      });
+      expect(gatewayCard().textContent).toContain('5 of 54 MB');
+
+      // Next 30s check fails while bytes are arriving -> transitions from unchecked to failed.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(28_000);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(cardFor('openai').dataset.check).toBe('failed');
+      expect(within(cardFor('openai')).getByText('Could not check the key · try again')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

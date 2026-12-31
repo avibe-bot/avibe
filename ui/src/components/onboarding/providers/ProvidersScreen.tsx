@@ -744,6 +744,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     const activeRef = React.useRef(active);
     activeRef.current = active;
     const offlineSuspected = gatewayDownloadStopped
+      || (enginePendingInstall && liveDownloadProgress === null)
       || (typeof navigator !== 'undefined' && navigator.onLine === false);
     const offlineSuspectedRef = React.useRef(offlineSuspected);
     offlineSuspectedRef.current = offlineSuspected;
@@ -867,17 +868,20 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
         timer = globalThis.setTimeout(() => {
           timer = undefined;
           triggerCheck();
+          schedule();
         }, CHECK_INTERVAL_MS);
       };
       const onOnline = () => {
         clearTimer();
         triggerCheck();
+        schedule();
       };
       const onVisibilityChange = () => {
         if (isHidden()) {
           clearTimer();
         } else if (pendingVisibleCheck) {
           triggerCheck();
+          schedule();
         } else {
           schedule();
         }
