@@ -311,13 +311,16 @@ jobs:
           retention-days: 3
   way-back:
     if: contains(github.event.head_commit.message, '[wayback]')
-    name: An engine is taken back, Avibe ${{ matrix.avibe }}
+    name: An engine is taken back, Avibe ${{ matrix.avibe }}, an answer of ${{ matrix.long }} s
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        avibe: ["3.3.0", "3.2.14", "3.2.10"]
+        include:
+          - {avibe: "3.3.0", long: "60"}
+          - {avibe: "3.3.0", long: "420"}
+          - {avibe: "3.2.14", long: "60"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -336,11 +339,11 @@ jobs:
           set -euo pipefail
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "avibe-os==${{ matrix.avibe }}" playwright cryptography
           "$RUNNER_TEMP/v/bin/playwright" install --with-deps chromium > /dev/null
-          PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v/bin/python" row17/way_back.py "$RUNNER_TEMP/work" src
+          LONG=${{ matrix.long }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v/bin/python" row17/way_back.py "$RUNNER_TEMP/work" src
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: way-back-${{ matrix.avibe }}
+          name: way-back-${{ matrix.avibe }}-${{ matrix.long }}
           path: ${{ runner.temp }}/work/out
           if-no-files-found: ignore
           retention-days: 3

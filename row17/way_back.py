@@ -1,9 +1,12 @@
 """A bad engine is taken back: the list names the older one from the start. way_back.py WORK SOURCE, with the Python of the installed Avibe.
 
 1 the first list, both engines in it: every Avibe runs the newer one, a chat is answered
+LONG seconds: how long the answer takes that is being written when the engine is withdrawn. It ends whole, or says that it was cut.
 2 the second list withdraws the newer one: the older one runs by itself, the same chat is answered, also after a restart
 """
 import json
+import os
+import secrets
 import sys
 import threading
 import time
@@ -19,6 +22,9 @@ import engine_channel_e2e as e  # noqa: E402
 import scene  # noqa: E402
 
 old_tag, new_tag = (json.loads(each)["asset_release_tag"] for each in (OLD, NEW))
+LONG = int(os.environ.get("LONG", "60"))
+WHOLE = "".join(f"Line {n} of a long answer. " for n in range(1, LONG * 13)) + "THE END."
+scene.tape.SCRIPT["M-LONG"] = [("text", WHOLE)]  # Nine characters every 0.03 seconds.
 signer, server = e.Signer(), ThreadingHTTPServer(("127.0.0.1", 0), e.Index)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -43,14 +49,27 @@ try:
     chat = scene.prepare(service, WORK)
     e.say("the first list", runs="the newer engine", chat_answered_after=scene.answered(service, chat, 1, 90), **a.facts())
 
+    other = service.call("sessions", {"project_id": None, "agent_name": "vibey", "model": scene.tape.MODEL, "title": "Long"})["id"]
+    service.call(f"sessions/{other}/messages", {"text": "CASE-M-LONG", "metadata": {"client_message_id": secrets.token_hex(8)}})
+    e.until(lambda: service.call(f"sessions/{other}/turn-state")["foreground"] == "running" and any(x["case"] == "M-LONG" for x in scene.tape.SEEN), "the long answer is being written", 60)
+    time.sleep(10)
     e.served, began = listed(2, [OLD], [e.tombstone(new_tag, old_tag)]), time.monotonic()
     a.api("/api/dependencies/model-hub-engine/check", {})
-    e.until(lambda: a.engine() == e.binary(OLD), "the older engine runs", 480)
+    e.until(lambda: a.engine() == e.binary(OLD), "the older engine runs", 900)
     moved = round(time.monotonic() - began)
     first = scene.answered(service, chat, 2, 90)
     e.until(lambda: a.row().get("active_release") == old_tag, "the page names it", 60)
     e.say("withdrawn", runs="the older engine", seconds=moved, chat_answered_after=first, **a.facts())
     a.shot("way-back.png")
+    e.until(lambda: service.call(f"sessions/{other}/turn-state")["foreground"] == "idle", "the long answer has ended", 900)
+    time.sleep(3)
+    rows = [(x.get("type"), x["author"], x.get("text") or "") for x in service.rows(other) if x["author"] != "user"]
+    asked = sum(x["case"] == "M-LONG" for x in scene.tape.SEEN)
+    e.say("the answer that was being written", would_take=LONG, length=len(WHOLE), asked_the_provider=asked,
+          rows=[(kind, who, len(text), text[:60], text[-160:]) for kind, who, text in rows])
+    if not any(text.rstrip().endswith("THE END.") for _, _, text in rows):
+        said = [text for _, _, text in rows if not text.startswith("Line 1 ")]
+        bad.append(f"the long answer is not whole; what he reads instead: {said}") if not said else e.say("it was cut, and says so", words=said)
     a.stop()
     a.start()
     a.run_engine()
