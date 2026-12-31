@@ -126,7 +126,16 @@ product logic.
    attempt without displaying that old failure a second time.
 6. After navigation, probes the same exact origin every two seconds. Three
    consecutive failures return the WebView to the bundled bootstrap and rerun
-   adoption/startup; a transient miss does not replace the Workbench.
+   adoption/startup; a transient miss does not replace the Workbench. If that
+   recovery still times out or fails while the service is temporarily
+   unresponsive, the shell keeps polling `/ready` every 30 seconds in the
+   background and reattaches automatically (restoring notifications, updater
+   control, tray state, and the Workbench without spawning a second service or
+   bringing any window forward) as soon as Avibe answers again. An explicit
+   user Stop never auto-reconnects. While detached and reconnecting, the shell
+   records a live `shell-connection.json` marker beside `update-status.json`
+   and refuses detached Workbench IPC with `desktop_shell_reconnecting` so
+   pages show a one-line reconnecting notice instead of silent inaction.
 
 The Runtime outlives the shell. Closing the window never stops a Runtime,
 whether the shell adopted it or started it.

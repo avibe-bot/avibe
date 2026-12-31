@@ -28,7 +28,7 @@ export type UpdateSubject = 'this-desktop' | 'host-desktop' | 'runtime';
 
 export type UpdateFailure =
   | 'failed' | 'install' | 'requires-host' | 'declined' | 'expired' | 'timeout'
-  | 'unreachable' | 'busy' | 'gone' | 'not-managed' | 'rejected' | 'setting' | 'disk-full';
+  | 'reconnecting' | 'unreachable' | 'busy' | 'gone' | 'not-managed' | 'rejected' | 'setting' | 'disk-full';
 
 export type UpdatePanelStatus =
   | { kind: 'checking' }
@@ -44,8 +44,8 @@ export type UpdatePanelStatus =
   /** A desktop-managed host whose desktop app has published no result: the only time the neutral line is true. */
   | { kind: 'unknown' }
   | { kind: 'disabled' }
-  /** `unreachable`: the host's desktop app did not answer the request at all. */
-  | { kind: 'check-failed'; reason?: 'unreachable' }
+  /** `unreachable`: the host's desktop app did not answer; `reconnecting`: detached and reconnecting. */
+  | { kind: 'check-failed'; reason?: 'unreachable' | 'reconnecting' }
   | { kind: 'requesting' }
   /** An older desktop app that still asks someone at the host before installing. */
   | { kind: 'awaiting-host' }
@@ -171,6 +171,7 @@ export type RemoteRequestView = {
 };
 
 const REQUEST_ERRORS: Record<string, UpdateFailure> = {
+  desktop_shell_reconnecting: 'reconnecting',
   desktop_shell_unavailable: 'unreachable',
   no_update_available: 'gone',
   not_desktop_managed: 'not-managed',
@@ -179,9 +180,9 @@ const REQUEST_ERRORS: Record<string, UpdateFailure> = {
 
 function remoteStatus(info: VersionInfo, view: RemoteRequestView): UpdatePanelStatus | null {
   if (view.requesting) return { kind: 'requesting' };
-  if (view.error) {
+    if (view.error) {
     const reason = REQUEST_ERRORS[view.error] ?? 'rejected';
-    return { kind: 'update-failed', reason, retry: reason === 'unreachable' || reason === 'rejected' };
+    return { kind: 'update-failed', reason, retry: reason === 'reconnecting' || reason === 'unreachable' || reason === 'rejected' };
   }
   const request = info.remote_request;
   if (!request) return null;
@@ -240,8 +241,14 @@ export function modelFromDesktopRelay(
     : controlSettled && (control.phase === 'failed' || control.phase === 'expired')
       ? control.error_code === 'update_in_progress' ? { kind: 'update-failed', reason: 'busy' }
         : control.action === 'check'
-          ? control.error_code === 'desktop_shell_unavailable' ? { kind: 'check-failed', reason: 'unreachable' } : { kind: 'check-failed' }
-          : { kind: 'update-failed', reason: control.error_code === 'desktop_shell_unavailable' ? 'unreachable' : 'setting' }
+          ? control.error_code === 'desktop_shell_reconnecting' ? { kind: 'check-failed', reason: 'reconnecting' }
+            : control.error_code === 'desktop_shell_unavailable' ? { kind: 'check-failed', reason: 'unreachable' }
+              : { kind: 'check-failed' }
+          : {
+            kind: 'update-failed',
+            reason: control.error_code === 'desktop_shell_reconnecting' ? 'reconnecting'
+              : control.error_code === 'desktop_shell_unavailable' ? 'unreachable' : 'setting',
+          }
       : null;
   // A host-started install (`install`) beats an old offer, terminal receipt, control error, or prior remote timeout.
   const liveInstall = info.install ?? null;

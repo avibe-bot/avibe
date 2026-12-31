@@ -122,6 +122,15 @@ const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
 /// returned while the `ExternalServiceUnavailable` card is shown.
 const EXTERNAL_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How often the shell passively checks whether Avibe answers `/ready` again
+/// after a failed bootstrap/recovery so it reattaches by itself without
+/// starting a second service.
+const RECOVERY_RECONNECT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Error code returned to a detached local Workbench that asks the shell for a
+/// native action while the shell is not attached and is reconnecting.
+pub(crate) const DESKTOP_SHELL_RECONNECTING_ERROR: &str = "desktop_shell_reconnecting";
+
 /// A single missed probe may be a reload or a short scheduler pause. Requiring
 /// three misses avoids replacing a healthy Workbench on transient failure.
 const READINESS_FAILURE_THRESHOLD: u8 = 3;
@@ -454,6 +463,8 @@ struct Shell {
     active_origin: Arc<Mutex<Option<LoopbackOrigin>>>,
     window_generation: Arc<AtomicU64>,
     monitor_generation: Arc<AtomicU64>,
+    reconnecting: Arc<AtomicBool>,
+    connection_store: Mutex<Option<avibe_runtime_host::update_status::ShellConnectionStore>>,
     dialog_pending: AtomicBool,
     exit_authorized: AtomicBool,
     exit_cleanup_started: AtomicBool,
@@ -470,6 +481,8 @@ impl Shell {
             active_origin: Arc::new(Mutex::new(None)),
             window_generation: Arc::new(AtomicU64::new(0)),
             monitor_generation: Arc::new(AtomicU64::new(0)),
+            reconnecting: Arc::new(AtomicBool::new(false)),
+            connection_store: Mutex::new(None),
             dialog_pending: AtomicBool::new(false),
             exit_authorized: AtomicBool::new(false),
             exit_cleanup_started: AtomicBool::new(false),
@@ -920,9 +933,7 @@ fn deliver_desktop_update_request(window: &Webview, legacy_fallback: bool) -> bo
 /// are usable. It grants no navigation, installation, or window-focus authority.
 #[tauri::command]
 fn desktop_update_panel_ready(window: Webview) -> Result<(), String> {
-    if !pet::is_workbench(&window) {
-        return Err("This command is only available to the Avibe Workbench.".to_owned());
-    }
+    pet::ensure_workbench(&window)?;
     let _ = deliver_desktop_update_request(&window, false);
     Ok(())
 }
@@ -1154,12 +1165,65 @@ pub(crate) fn is_exiting(app: &AppHandle) -> bool {
         .is_some_and(|s| s.exit_authorized.load(Ordering::SeqCst) || s.exit_cleanup_started.load(Ordering::SeqCst))
 }
 
+fn desktop_state_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        computer_use::state_dir(app).ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(override_dir) = std::env::var_os("AVIBE_COMPUTER_USE_STATE_DIR").filter(|value| !value.is_empty()) {
+            return Some(std::path::PathBuf::from(override_dir));
+        }
+        app.path().app_data_dir().ok()
+    }
+}
+
+fn init_shell_connection_store(app: &AppHandle) {
+    let Some(dir) = desktop_state_dir(app) else {
+        return;
+    };
+    let store = avibe_runtime_host::update_status::ShellConnectionStore::new(
+        dir.join(avibe_runtime_host::update_status::SHELL_CONNECTION_FILE),
+    );
+    let _ = store.clear();
+    if let Ok(mut guard) = app.state::<Shell>().connection_store.lock() {
+        *guard = Some(store);
+    }
+}
+
+fn set_shell_reconnecting(app: &AppHandle, reconnecting: bool) {
+    let Some(shell) = app.try_state::<Shell>() else {
+        return;
+    };
+    let previous = shell.reconnecting.swap(reconnecting, Ordering::SeqCst);
+    if previous == reconnecting && reconnecting {
+        return;
+    }
+    if let Ok(guard) = shell.connection_store.lock() {
+        if let Some(store) = guard.as_ref() {
+            let result = if reconnecting {
+                store.set_reconnecting()
+            } else {
+                store.clear()
+            };
+            if let Err(error) = result {
+                eprintln!("desktop shell connection state: {error}");
+            }
+        }
+    };
+}
+
 /// Everything the shell does before it ends, however the end is carried out.
 fn authorize_exit(app: &AppHandle) {
     instance_client::retire_claim_presentation(app);
     notifications::stop(app);
     app_windows::close_all(app);
-    app.state::<Shell>().exit_authorized.store(true, Ordering::SeqCst);
+    if let Some(shell) = app.try_state::<Shell>() {
+        shell.monitor_generation.fetch_add(1, Ordering::SeqCst);
+        shell.exit_authorized.store(true, Ordering::SeqCst);
+    }
+    set_shell_reconnecting(app, false);
 }
 
 #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
@@ -1512,6 +1576,10 @@ fn stop_runtime(app: AppHandle, quit: bool) {
         show_lifecycle_busy(&app);
         return;
     }
+    // Invalidate any passive reconnect watcher immediately so a user-initiated
+    // Stop never gets undone by an earlier failed recovery's watcher.
+    app.state::<Shell>().monitor_generation.fetch_add(1, Ordering::SeqCst);
+    set_shell_reconnecting(&app, false);
     refresh_runtime_tray(&app, TrayRuntimeState::Stopping);
     notifications::stop(&app);
     #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
@@ -1816,9 +1884,7 @@ type OpenAppWindowRequest = app_windows::Request;
 
 #[tauri::command]
 async fn open_app_window(window: Webview, request: OpenAppWindowRequest) -> Result<(), String> {
-    if !pet::is_workbench(&window) {
-        return Err("This command is only available to the Avibe Workbench.".to_owned());
-    }
+    pet::ensure_workbench(&window)?;
     app_windows::open_legacy(&window, request).await
 }
 
@@ -2010,6 +2076,9 @@ const COMPUTER_USE_UNSUPPORTED: &str = "This Computer Use action is unavailable 
 #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
 fn computer_use_guide_controller(window: &Webview) -> Result<tauri::State<'_, computer_use::Controller>, String> {
     if !pet::is_workbench(window) {
+        if pet::is_detached_reconnecting_workbench(window) {
+            return Err(DESKTOP_SHELL_RECONNECTING_ERROR.to_owned());
+        }
         return Err("This command is only available to the Avibe Workbench.".to_owned());
     }
     window
@@ -2037,10 +2106,40 @@ fn spawn_bootstrap(app: AppHandle, trigger: BootstrapTrigger) -> bool {
 }
 
 /// Reveals the hidden main window on a terminal bootstrap failure ONLY when
-/// Desktop started hidden at login and has not yet been revealed. Manual
-/// sessions that were closed to the tray stay in the tray on recovery failure.
-fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate, phase: BootstrapPhase) -> bool {
-    phase == BootstrapPhase::Failed && gate.is_background_startup()
+/// Desktop started hidden at login and has not yet been revealed. Recovery
+/// failures and manual sessions that were closed to the tray stay quiet.
+fn should_reveal_on_bootstrap_failure(
+    gate: &native_frame::InitialMainWindowGate,
+    phase: BootstrapPhase,
+    trigger: BootstrapTrigger,
+) -> bool {
+    phase == BootstrapPhase::Failed && trigger != BootstrapTrigger::Recovery && gate.is_background_startup()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconnectWatcherKind {
+    External,
+    Recovery,
+}
+
+/// Which passive reconnect watcher, if any, should keep polling `/ready` after
+/// a terminal bootstrap failure so the shell reattaches by itself once Avibe
+/// answers again. User stops, ownership conflicts, and hard configuration/disk
+/// refusals return `None`.
+fn reconnect_watcher_kind(status: &BootstrapStatus) -> Option<ReconnectWatcherKind> {
+    if status.phase != BootstrapPhase::Failed {
+        return None;
+    }
+    match status.notice.code {
+        BootstrapNoticeCode::ExternalServiceUnavailable => Some(ReconnectWatcherKind::External),
+        BootstrapNoticeCode::ReadyTimeout
+        | BootstrapNoticeCode::DatabaseMigrationTimeout
+        | BootstrapNoticeCode::LauncherExited
+        | BootstrapNoticeCode::RuntimeSpawnFailed
+        | BootstrapNoticeCode::RuntimeDiscoveryFailed
+        | BootstrapNoticeCode::RuntimeStopFailed => Some(ReconnectWatcherKind::Recovery),
+        _ => None,
+    }
 }
 
 /// Yields bootstrap ownership to `ACTIVITY_ROLLBACK_WAIT` between rollback
@@ -2215,21 +2314,38 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
             open_workbench(&app, &status, activity);
         } else {
             updater::on_bootstrap_failed(&app);
-            let watcher_origin = (status.notice.code == BootstrapNoticeCode::ExternalServiceUnavailable)
-                .then(|| LoopbackOrigin::parse(&status.origin).ok())
-                .flatten();
-            let observed_generation = watcher_origin
-                .as_ref()
+            let watcher_kind = reconnect_watcher_kind(&status);
+            let watcher_origin = match watcher_kind {
+                Some(ReconnectWatcherKind::External) => LoopbackOrigin::parse(&status.origin).ok(),
+                Some(ReconnectWatcherKind::Recovery) => LoopbackOrigin::parse(&status.origin)
+                    .ok()
+                    .or_else(|| host.last_known_origin()),
+                None => None,
+            };
+            let observed_generation = watcher_kind
+                .zip(watcher_origin.as_ref())
                 .map(|_| monitor_generation.fetch_add(1, Ordering::SeqCst) + 1);
             let released = activity
                 .compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok();
-            if let (true, Some(origin), Some(observed_generation)) = (released, watcher_origin, observed_generation) {
-                start_external_reconnect_watcher(app.clone(), origin, activity, observed_generation);
+            if let (true, Some(kind), Some(origin), Some(observed_generation)) =
+                (released, watcher_kind, watcher_origin, observed_generation)
+            {
+                set_shell_reconnecting(&app, true);
+                match kind {
+                    ReconnectWatcherKind::External => {
+                        start_external_reconnect_watcher(app.clone(), origin, activity, observed_generation);
+                    }
+                    ReconnectWatcherKind::Recovery => {
+                        start_recovery_reconnect_watcher(app.clone(), origin, activity, observed_generation);
+                    }
+                }
+            } else {
+                set_shell_reconnecting(&app, false);
             }
             if app
                 .try_state::<native_frame::InitialMainWindowGate>()
-                .is_some_and(|gate| should_reveal_on_bootstrap_failure(&gate, status.phase))
+                .is_some_and(|gate| should_reveal_on_bootstrap_failure(&gate, status.phase, trigger))
             {
                 focus_or_restore_main_window(&app);
             }
@@ -2251,6 +2367,70 @@ async fn finish_forward_update_handoff(app: &AppHandle, ready: bool) {
         })
         .await;
     }
+}
+
+/// Passively polls `origin` at a slow cadence after a failed bootstrap/recovery
+/// so the shell reattaches automatically as soon as Avibe answers `/ready`,
+/// without launching a second service or bringing any window to the front.
+fn start_recovery_reconnect_watcher(
+    app: AppHandle,
+    origin: LoopbackOrigin,
+    activity: Arc<AtomicU8>,
+    observed_generation: u64,
+) {
+    let (host, latest, generation) = {
+        let shell = app.state::<Shell>();
+        (
+            shell.host.clone(),
+            shell.latest.clone(),
+            shell.monitor_generation.clone(),
+        )
+    };
+
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(RECOVERY_RECONNECT_INTERVAL).await;
+            if is_exiting(&app)
+                || activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
+                || generation.load(Ordering::SeqCst) != observed_generation
+            {
+                break;
+            }
+            if !host.is_recovery_origin_ready(&origin).await {
+                continue;
+            }
+            if is_exiting(&app) || generation.load(Ordering::SeqCst) != observed_generation {
+                break;
+            }
+            if !app.state::<Shell>().is_bootstrap_ready() {
+                continue;
+            }
+            if activity
+                .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                break;
+            }
+            if is_exiting(&app) || generation.load(Ordering::SeqCst) != observed_generation {
+                let _ =
+                    activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+                break;
+            }
+            let sink = WindowSink {
+                app: app.clone(),
+                latest: latest.clone(),
+            };
+            if let Some(status) = host.reattach_ready(&sink, &origin).await {
+                app.state::<Shell>()
+                    .diagnostics
+                    .record("runtime.reconnect", &[("outcome", "Ready".to_owned())]);
+                open_workbench(&app, &status, activity);
+                refresh_latest_tray(&app);
+                break;
+            }
+            let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    });
 }
 
 /// Passively polls an adopted externally managed Runtime origin at a slow
@@ -2275,18 +2455,22 @@ fn start_external_reconnect_watcher(
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(EXTERNAL_RECONNECT_INTERVAL).await;
-            if activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
+            if is_exiting(&app)
+                || activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
                 || generation.load(Ordering::SeqCst) != observed_generation
             {
                 break;
             }
             if !host.is_external_origin_ready(&origin).await {
                 if !host.has_external_adoption() {
+                    if generation.load(Ordering::SeqCst) == observed_generation {
+                        set_shell_reconnecting(&app, false);
+                    }
                     break;
                 }
                 continue;
             }
-            if generation.load(Ordering::SeqCst) != observed_generation {
+            if is_exiting(&app) || generation.load(Ordering::SeqCst) != observed_generation {
                 break;
             }
             if !app.state::<Shell>().is_bootstrap_ready() {
@@ -2298,7 +2482,7 @@ fn start_external_reconnect_watcher(
             {
                 break;
             }
-            if generation.load(Ordering::SeqCst) != observed_generation {
+            if is_exiting(&app) || generation.load(Ordering::SeqCst) != observed_generation {
                 let _ =
                     activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
                 break;
@@ -2308,6 +2492,9 @@ fn start_external_reconnect_watcher(
                 latest: latest.clone(),
             };
             if let Some(status) = host.reattach_external(&sink, &origin).await {
+                app.state::<Shell>()
+                    .diagnostics
+                    .record("runtime.reconnect", &[("outcome", "Ready".to_owned())]);
                 open_workbench(&app, &status, activity);
                 refresh_latest_tray(&app);
                 break;
@@ -2361,15 +2548,23 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
         if let Ok(origin) = LoopbackOrigin::parse(&ready.origin) {
             if set_active_origin(app, Some(origin.clone())) {
                 activity.store(ACTIVITY_MONITOR, Ordering::SeqCst);
+                #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
+                if let Some(controller) = app.try_state::<computer_use::Controller>() {
+                    controller.runtime_ready(origin.clone(), true);
+                }
                 start_runtime_monitor(app.clone(), origin, activity);
+                return;
             }
         }
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        set_shell_reconnecting(app, false);
         return;
     }
     // Validated once more at the point of use: navigation is the one irreversible
     // step, and it must never be reachable with an unvalidated string.
     let Ok(origin) = LoopbackOrigin::parse(&ready.origin) else {
         let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        set_shell_reconnecting(app, false);
         return;
     };
     let window_generation = app.state::<Shell>().window_generation.clone();
@@ -2377,6 +2572,7 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
         let observed_generation = window_generation.load(Ordering::SeqCst);
         let Some(window) = instance_client::active_webview(app) else {
             let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+            set_shell_reconnecting(app, false);
             if instance_client::active_webview(app).is_some() {
                 let _ = spawn_bootstrap(app.clone(), BootstrapTrigger::Recovery);
             }
@@ -2391,6 +2587,7 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
             })
         else {
             let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+            set_shell_reconnecting(app, false);
             return;
         };
         // A recreated window clears the previous navigation grant. Restore the
@@ -2398,6 +2595,7 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
         // that generation's window.
         if !set_active_origin(app, Some(origin.clone())) {
             let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+            set_shell_reconnecting(app, false);
             return;
         }
         if window.navigate(navigation.url().clone()).is_err() {
@@ -2406,6 +2604,7 @@ fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<Atomic
             }
             let _ = set_active_origin(app, None);
             let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+            set_shell_reconnecting(app, false);
             WindowSink {
                 app: app.clone(),
                 latest: app.state::<Shell>().latest.clone(),
@@ -2452,6 +2651,7 @@ fn workbench_navigation_failure_status(ready: &BootstrapStatus, origin: &Loopbac
 /// anywhere earlier — before a navigation is known to have succeeded — leaves a
 /// live connection behind on every path that then fails.
 fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<AtomicU8>) {
+    set_shell_reconnecting(&app, false);
     migration::note_managed_runtime_active(&app);
     notifications::start(&app, origin.clone());
     let host = app.state::<Shell>().host.clone();
@@ -2494,7 +2694,10 @@ fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<A
                 if recover_after_readiness_loss(
                     || restore_bootstrap_view(&app),
                     || notifications::stop(&app),
-                    || spawn_owned_bootstrap(app.clone(), BootstrapTrigger::Recovery),
+                    || {
+                        set_shell_reconnecting(&app, true);
+                        spawn_owned_bootstrap(app.clone(), BootstrapTrigger::Recovery);
+                    },
                     || {
                         activity
                             .compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_MONITOR, Ordering::SeqCst, Ordering::SeqCst)
@@ -3631,6 +3834,11 @@ fn request_private_runtime_removal(app: AppHandle) {
                     .show(|_| {});
                 return;
             }
+            confirmation_app
+                .state::<Shell>()
+                .monitor_generation
+                .fetch_add(1, Ordering::SeqCst);
+            set_shell_reconnecting(&confirmation_app, false);
 
             let removal_catalog = catalog.clone();
             let login_app = confirmation_app.clone();
@@ -4028,6 +4236,7 @@ pub fn run() {
             #[cfg(not(feature = "bundled-runtime"))]
             let bootstrap_log = BootstrapLog::disabled();
             app.manage(Shell::new(host, bootstrap_log.clone()));
+            init_shell_connection_store(app.handle());
             app.manage(migration::MigrationController::new(
                 app.path().app_local_data_dir()?.join("desktop-migration.json"),
             ));
@@ -5256,18 +5465,48 @@ mod tests {
 
     #[test]
     fn terminal_failure_reveals_only_hidden_login_startup_once() {
-        // Manual launch (closed to tray): a failed recovery opens NOTHING.
+        // Manual launch (closed to tray): a failed launch or recovery opens NOTHING.
         let manual = native_frame::InitialMainWindowGate::new(false);
-        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Failed));
-        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Ready));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &manual,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Launch
+        ));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &manual,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Recovery
+        ));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &manual,
+            BootstrapPhase::Ready,
+            BootstrapTrigger::Launch
+        ));
 
-        // Hidden login launch: reveals on terminal failure once, then stays quiet if closed again.
+        // Hidden login launch: reveals on initial launch failure once, NEVER on later recovery.
         let login = native_frame::InitialMainWindowGate::new(true);
         assert!(!login.should_show_on_ready());
-        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Ready));
-        assert!(should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Ready,
+            BootstrapTrigger::Launch
+        ));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Recovery
+        ));
+        assert!(should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Launch
+        ));
         login.mark_revealed();
-        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+        assert!(!should_reveal_on_bootstrap_failure(
+            &login,
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Launch
+        ));
 
         // Hidden login launch already opened by the user and later closed to tray: opens NOTHING.
         let opened_then_closed = native_frame::InitialMainWindowGate::new(true);
@@ -5275,8 +5514,63 @@ mod tests {
         opened_then_closed.mark_revealed();
         assert!(!should_reveal_on_bootstrap_failure(
             &opened_then_closed,
-            BootstrapPhase::Failed
+            BootstrapPhase::Failed,
+            BootstrapTrigger::Launch
         ));
+    }
+
+    #[test]
+    fn reconnect_watcher_kind_watches_recoverable_failures_and_never_user_stops() {
+        let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+        assert_eq!(
+            reconnect_watcher_kind(&BootstrapStatus::ready(&origin, 1, BootstrapNoticeCode::Ready)),
+            None
+        );
+        assert_eq!(
+            reconnect_watcher_kind(&BootstrapStatus::failed(
+                &origin,
+                1,
+                BootstrapNotice::new(BootstrapNoticeCode::ExternalServiceUnavailable),
+                true,
+            )),
+            Some(ReconnectWatcherKind::External)
+        );
+        for recoverable in [
+            BootstrapNoticeCode::ReadyTimeout,
+            BootstrapNoticeCode::DatabaseMigrationTimeout,
+            BootstrapNoticeCode::LauncherExited,
+            BootstrapNoticeCode::RuntimeSpawnFailed,
+            BootstrapNoticeCode::RuntimeDiscoveryFailed,
+            BootstrapNoticeCode::RuntimeStopFailed,
+        ] {
+            assert_eq!(
+                reconnect_watcher_kind(&BootstrapStatus::failed(
+                    &origin,
+                    1,
+                    BootstrapNotice::new(recoverable),
+                    true,
+                )),
+                Some(ReconnectWatcherKind::Recovery),
+                "{recoverable:?} must start passive recovery watcher"
+            );
+        }
+        // User Stop, ownership conflicts, and hard refusals must NOT auto-reconnect.
+        for terminal in [
+            BootstrapNoticeCode::RuntimeStopped,
+            BootstrapNoticeCode::RuntimeOwnershipLost,
+            BootstrapNoticeCode::InvalidOrigin,
+            BootstrapNoticeCode::RuntimeNotFound,
+            BootstrapNoticeCode::RuntimeInstallFailed,
+            BootstrapNoticeCode::InsufficientDiskSpace,
+            BootstrapNoticeCode::DatabaseDiskFull,
+            BootstrapNoticeCode::TakeoverUnrecoveredCli,
+        ] {
+            assert_eq!(
+                reconnect_watcher_kind(&BootstrapStatus::rejected(terminal, true)),
+                None,
+                "{terminal:?} must never start passive reconnect watcher"
+            );
+        }
     }
 
     #[derive(Debug, PartialEq, Eq)]

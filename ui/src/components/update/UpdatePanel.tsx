@@ -170,9 +170,11 @@ function useStatusCopy(
     case 'disabled':
       return { tone: 'neutral', title: t('update.status.disabled'), detail: t('update.status.disabledDetail') };
     case 'check-failed':
-      return status.reason === 'unreachable'
-        ? { tone: 'danger', title: t('update.failure.unreachable.title'), detail: t('update.failure.unreachable.detail') }
-        : { tone: 'danger', title: t('update.status.checkFailed'), detail: t('update.status.checkFailedDetail') };
+      return status.reason === 'reconnecting'
+        ? { tone: 'neutral', title: t('common.desktopShellReconnecting'), plain: true }
+        : status.reason === 'unreachable'
+          ? { tone: 'danger', title: t('update.failure.unreachable.title'), detail: t('update.failure.unreachable.detail') }
+          : { tone: 'danger', title: t('update.status.checkFailed'), detail: t('update.status.checkFailedDetail') };
     case 'requesting':
       return { tone: 'info', spin: true, title: t('update.status.requesting') };
     case 'awaiting-host':
@@ -240,6 +242,9 @@ function useStatusCopy(
     }
     case 'update-failed': {
       const reason = status.reason ?? 'failed';
+      if (reason === 'reconnecting') {
+        return { tone: 'neutral', title: t('common.desktopShellReconnecting'), plain: true };
+      }
       return {
         tone: reason === 'busy' ? 'neutral' : 'danger',
         title: t(`update.failure.${reason}.title`),

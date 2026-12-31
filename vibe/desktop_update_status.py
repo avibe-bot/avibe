@@ -28,13 +28,16 @@ from uuid import UUID
 
 import psutil
 
-from config.atomic_io import read_snapshot
+from config.atomic_io import open_snapshot, read_snapshot
 from core.computer_use import desktop_computer_use_dir
 
 logger = logging.getLogger(__name__)
 
 UPDATE_STATUS_SCHEMA_VERSION = 1
 UPDATE_STATUS_FILE = "update-status.json"
+SHELL_CONNECTION_SCHEMA_VERSION = 1
+SHELL_CONNECTION_FILE = "shell-connection.json"
+_SHELL_CONNECTION_MAX_BYTES = 4096
 # The shell replaces the file by renaming a new one onto it and never deletes
 # it. On Windows that rename is not atomic for a concurrent opener: for a moment
 # the name can be missing or refuse access. So once this process has read the
@@ -144,6 +147,54 @@ def desktop_update_status_path(**kwargs: Any) -> Path:
     """``update-status.json`` in the desktop app-data directory, independent of ``AVIBE_HOME``."""
 
     return desktop_computer_use_dir(**kwargs) / UPDATE_STATUS_FILE
+
+
+def desktop_shell_connection_path(**kwargs: Any) -> Path:
+    """``shell-connection.json`` beside ``update-status.json`` while Desktop is detached and reconnecting."""
+
+    return desktop_computer_use_dir(**kwargs) / SHELL_CONNECTION_FILE
+
+
+def is_desktop_shell_reconnecting(path: Path | None = None) -> bool:
+    """True only when a live desktop shell process currently records that it is reconnecting."""
+
+    target = path or desktop_shell_connection_path()
+    try:
+        with open_snapshot(target) as stream:
+            raw = stream.read(_SHELL_CONNECTION_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if len(raw) > _SHELL_CONNECTION_MAX_BYTES:
+        return False
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != SHELL_CONNECTION_SCHEMA_VERSION:
+        return False
+    if payload.get("state") != "reconnecting":
+        return False
+    pid = payload.get("shell_pid")
+    if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+        return False
+    started_raw = _parse_timestamp(payload.get("started_at"))
+    if not started_raw:
+        return False
+    started = datetime.fromisoformat(started_raw.replace("Z", "+00:00"))
+    now = datetime.now(timezone.utc)
+    if started > now + timedelta(seconds=5):
+        return False
+    try:
+        process = psutil.Process(pid)
+        if process.create_time() > started.timestamp() + 1.0 or process.status() == psutil.STATUS_ZOMBIE:
+            return False
+    except (psutil.Error, OSError, OverflowError, ValueError):
+        return False
+    return True
 
 
 def parse_desktop_update_status(payload: object) -> DesktopUpdateStatus | None:

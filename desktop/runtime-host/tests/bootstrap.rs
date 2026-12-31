@@ -4899,3 +4899,106 @@ async fn handover_code2_retries_once_without_failed_starts_and_checks_after_paus
         assert_eq!(retry_launcher.handover_requests(), vec![false]);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn passive_recovery_reattach_adopts_ready_service_without_second_launch() {
+    struct SwitchableProbe(Mutex<Served>);
+    #[async_trait]
+    impl HealthProbe for SwitchableProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, expected: Option<&str>) -> Presence {
+            match self.0.lock().unwrap().clone() {
+                Served::Nothing => Presence::Absent,
+                Served::Starting => Presence::Unknown,
+                Served::Migrating => Presence::Migrating,
+                Served::Ready(Some(id)) if Some(id.as_str()) == expected => Presence::Mine { ready: true },
+                Served::Ready(Some(id)) => Presence::Foreign {
+                    runtime_id: id,
+                    ready: true,
+                },
+                Served::Ready(None) => Presence::Unmanaged,
+                Served::UiMismatch(id) if Some(id.as_str()) == expected => Presence::Mine { ready: false },
+                Served::UiMismatch(id) => Presence::Foreign {
+                    runtime_id: id,
+                    ready: false,
+                },
+            }
+        }
+    }
+
+    let orig = origin();
+    // Bundled host: recovery bootstrap times out while service is frozen/down,
+    // and the helper exits without starting a second service.
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+    let probe = Arc::new(SwitchableProbe(Mutex::new(Served::Starting)));
+    let host = RuntimeHost::new(probe.clone(), launcher.clone(), fast_settings());
+    let sink = Recorder::default();
+
+    let failed = host.bootstrap(&sink, BootstrapTrigger::Recovery).await;
+    assert_eq!(failed.phase, BootstrapPhase::Failed);
+    assert_eq!(failed.notice.code, BootstrapNoticeCode::ReadyTimeout);
+    assert_eq!(host.last_known_origin(), Some(orig.clone()));
+    let launches_after_failure = launcher.calls();
+    assert_eq!(launches_after_failure, 1);
+
+    // While service stays unavailable, migrating, mismatched, or foreign,
+    // passive probe stays false and reattach_ready publishes nothing with 0 new launches.
+    for non_adoptable in [
+        Served::Nothing,
+        Served::Starting,
+        Served::Migrating,
+        Served::UiMismatch(bundle_id()),
+        Served::Ready(Some(predecessor())),
+    ] {
+        *probe.0.lock().unwrap() = non_adoptable;
+        assert!(!host.is_recovery_origin_ready(&orig).await);
+        let silent = Recorder::default();
+        assert!(host.reattach_ready(&silent, &orig).await.is_none());
+        assert!(silent.statuses().is_empty());
+        assert_eq!(launcher.calls(), launches_after_failure);
+    }
+
+    // Once our own Runtime answers /ready, passive probe sees it and reattach_ready adopts
+    // with ZERO additional launches.
+    *probe.0.lock().unwrap() = Served::Ready(Some(bundle_id()));
+    assert!(host.is_recovery_origin_ready(&orig).await);
+    let reattach_sink = Recorder::default();
+    let reattached = host
+        .reattach_ready(&reattach_sink, &orig)
+        .await
+        .expect("ready own Runtime must reattach passively");
+    assert_eq!(reattached.phase, BootstrapPhase::Ready);
+    assert_eq!(reattached.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(host.has_owned_runtime());
+    assert!(!host.has_uncollected_launch());
+    assert_eq!(
+        launcher.calls(),
+        launches_after_failure,
+        "passive reattach must never spawn a second vibe start"
+    );
+
+    // Explicit Stop clears last_known_origin so a stopped Runtime is forgotten.
+    let stop_outcome = host.stop_owned_runtime().await;
+    assert_eq!(stop_outcome, CliOutcome::Completed);
+    assert_eq!(host.last_known_origin(), None);
+}
+
+#[tokio::test]
+async fn passive_recovery_reattach_adopts_unbundled_origin_override_without_launch() {
+    let orig = origin();
+    let launcher = FakeLauncher::working();
+    let probe = FakeProbe::serving([Served::Nothing, Served::Ready(None), Served::Ready(None)]);
+    let mut settings = fast_settings();
+    settings.origin_override = Some(orig.as_str().to_owned());
+    let host = runtime_host(probe, launcher.clone(), settings);
+
+    assert!(!host.is_recovery_origin_ready(&orig).await);
+    assert!(host.is_recovery_origin_ready(&orig).await);
+    let sink = Recorder::default();
+    let reattached = host
+        .reattach_ready(&sink, &orig)
+        .await
+        .expect("origin override must reattach when ready");
+    assert_eq!(reattached.phase, BootstrapPhase::Ready);
+    assert_eq!(reattached.notice.code, BootstrapNoticeCode::Adopted);
+    assert_eq!(launcher.calls(), 0);
+}

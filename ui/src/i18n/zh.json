@@ -630,6 +630,7 @@
     }
   },
   "common": {
+    "desktopShellReconnecting": "桌面 App 暂时没连上 Avibe，正在重新连接。",
     "back": "返回",
     "continue": "继续",
     "save": "保存",

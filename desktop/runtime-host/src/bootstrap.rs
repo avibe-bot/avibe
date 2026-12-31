@@ -374,6 +374,15 @@ struct LaunchState {
     /// this app session. Survives `begin_run()` and `forget()`; cleared only
     /// when `adopt()` adopts `Presence::Mine`.
     adopted_external: Option<ExternalAdoption>,
+    /// Last validated loopback origin observed or adopted by this host. Used by
+    /// the passive recovery reconnect watcher when a failed recovery could not
+    /// re-resolve the endpoint (for example during a disk stall). Cleared on
+    /// explicit stop/removal (`forget()`).
+    last_origin: Option<LoopbackOrigin>,
+    /// Last resolved launcher's expected desktop runtime identity so passive
+    /// recovery probes can verify identity without resolving private files on
+    /// every tick.
+    last_expected_runtime_id: Option<String>,
     /// The shell has evidence that a Runtime may still be alive, whether or not
     /// it is this shell's.
     runtime_may_be_running: bool,
@@ -433,6 +442,7 @@ impl LaunchState {
         self.retire_claim();
         *self = LaunchState {
             adopted_external: self.adopted_external.clone(),
+            last_expected_runtime_id: self.last_expected_runtime_id.clone(),
             stopping: self.stopping,
             epoch: self.epoch,
             ..LaunchState::default()
@@ -1036,6 +1046,131 @@ impl RuntimeHost {
         .unwrap_or(crate::migration::DatabaseRevisionCheck::Unavailable)
     }
 
+    /// Last validated loopback origin this host resolved or adopted, if any.
+    pub fn last_known_origin(&self) -> Option<LoopbackOrigin> {
+        self.launched_runtime().last_origin.clone()
+    }
+
+    /// Passively checks whether `origin` now serves a ready Runtime that this
+    /// host may adopt without launching or replacing anything (no subprocess
+    /// spawns, no launch preparation, no state mutation).
+    pub async fn is_recovery_origin_ready(&self, origin: &LoopbackOrigin) -> bool {
+        let (stopping, cached_id) = {
+            let state = self.launched_runtime();
+            (state.stopping, state.last_expected_runtime_id.clone())
+        };
+        if stopping {
+            return false;
+        }
+        let (expected_id, identified) = if self.settings.origin_override.is_some() {
+            (None, false)
+        } else if let Some(id) = cached_id {
+            (Some(id), true)
+        } else if self.has_bundled_runtime() {
+            let Some(id) = self.expected_bundled_runtime_id().await else {
+                return false;
+            };
+            self.launched_runtime().last_expected_runtime_id = Some(id.clone());
+            (Some(id), true)
+        } else {
+            (None, false)
+        };
+        let presence = match tokio::time::timeout(
+            self.settings.probe_timeout,
+            self.probe.presence(origin, expected_id.as_deref()),
+        )
+        .await
+        {
+            Ok(presence) => presence,
+            Err(_) => return false,
+        };
+        if self.launched_runtime().stopping {
+            return false;
+        }
+        match presence {
+            Presence::Mine { ready: true } | Presence::Unmanaged => true,
+            Presence::Foreign { ready: true, .. } => !identified,
+            _ => false,
+        }
+    }
+
+    /// Passively reattaches to a ready Runtime at `origin` without preparing or
+    /// spawning any launch helper and without handing over from a foreign
+    /// predecessor. Returns `Some(status)` only when adoption reaches
+    /// `BootstrapPhase::Ready`; otherwise publishes nothing and returns `None`.
+    pub async fn reattach_ready(&self, sink: &dyn StatusSink, origin: &LoopbackOrigin) -> Option<BootstrapStatus> {
+        let run = {
+            let mut state = self.launched_runtime();
+            if state.stopping {
+                return None;
+            }
+            state.begin_run()
+        };
+        let (resolved, home) = if self.settings.origin_override.is_some() {
+            (None, None)
+        } else {
+            let launcher_factory = self.launcher.clone();
+            let resolved = tokio::task::spawn_blocking(move || launcher_factory.resolve().ok())
+                .await
+                .ok()
+                .flatten();
+            if self.has_bundled_runtime() && resolved.is_none() {
+                return None;
+            }
+            let home = resolved.as_ref().and_then(|r| r.runtime_home());
+            if let Some(id) = resolved
+                .as_ref()
+                .and_then(|r| r.expected_runtime_id())
+                .map(str::to_owned)
+            {
+                self.launched_runtime().last_expected_runtime_id = Some(id);
+            }
+            (resolved, home)
+        };
+        let identified =
+            self.has_bundled_runtime() || resolved.as_ref().is_some_and(|r| r.expected_runtime_id().is_some());
+        let presence = tokio::time::timeout(
+            self.settings.probe_timeout,
+            self.observe_presence(run, origin, resolved.as_ref()),
+        )
+        .await
+        .ok()?;
+        if !self.receipt_run_current(run) {
+            return None;
+        }
+        let adoptable = match presence {
+            Presence::Mine { ready: true } | Presence::Unmanaged => true,
+            Presence::Foreign { ready: true, .. } => !identified,
+            _ => false,
+        };
+        if !adoptable {
+            return None;
+        }
+        let status = self
+            .adopt(
+                sink,
+                origin,
+                (run, 1),
+                presence,
+                resolved.as_ref(),
+                home.as_deref(),
+                BootstrapNoticeCode::Adopted,
+            )
+            .await;
+        if status.phase == BootstrapPhase::Ready {
+            // Reattach may succeed after a previous timed-out helper already
+            // exited; drop a finished helper slot while preserving liveness.
+            let mut state = self.launched_runtime();
+            if state.attempt.as_ref().is_some_and(|attempt| !attempt.watch.pending()) {
+                state.retain_completed_attempt_liveness();
+                state.attempt = None;
+            }
+            Some(status)
+        } else {
+            None
+        }
+    }
+
     /// Passively probes whether an externally managed Runtime
     /// (`Presence::Unmanaged`) is serving `origin` again while this host holds
     /// an external-adoption fence, without starting a bootstrap run, mutating
@@ -1488,6 +1623,19 @@ impl RuntimeHost {
         let same_external_origin = external_fence
             .as_ref()
             .is_some_and(|external| external.origin == origin);
+        {
+            let mut state = self.launched_runtime();
+            if !state.stopping && state.epoch == run {
+                state.last_origin = Some(origin.clone());
+                if let Some(id) = resolved_launcher
+                    .as_ref()
+                    .and_then(|launcher| launcher.expected_runtime_id())
+                    .map(str::to_owned)
+                {
+                    state.last_expected_runtime_id = Some(id);
+                }
+            }
+        }
         if let Some(expected_origin) = checked_absent_origin {
             if &origin != expected_origin || same_external_origin || forbid_launch_external_home {
                 return None;
@@ -2253,6 +2401,13 @@ impl RuntimeHost {
                 presence,
                 launcher: launcher.cloned(),
             });
+            state.last_origin = Some(origin.clone());
+            if let Some(id) = launcher
+                .and_then(|launcher| launcher.expected_runtime_id())
+                .map(str::to_owned)
+            {
+                state.last_expected_runtime_id = Some(id);
+            }
         }
         let status = publish(sink, BootstrapStatus::ready(origin, attempt, notice));
         // Only this app's own Runtime proves which bundle is current. Run
