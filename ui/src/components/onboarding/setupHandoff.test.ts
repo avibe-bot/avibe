@@ -54,6 +54,21 @@ it('matches flying cards by data-backend across screens with different lineups',
   stop();
   expect(target.querySelector('[data-handoff-target]')).toBeNull();
 });
+it('lands without a frame on a row that has no border', () => {
+  vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} })));
+  const animate = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);
+  HTMLElement.prototype.animate = animate;
+  const [source, target] = [screen('onboarding-collaboration-card'), screen('onboarding-assistant')];
+  source.querySelector<HTMLElement>('.onboarding-collaboration-card')!.style.border = '1px solid rgb(1, 2, 3)';
+  const row = target.querySelector<HTMLElement>('.onboarding-assistant')!;
+  for (const [border, lands] of [['0 none rgb(8, 8, 18)', 'transparent'], ['1px solid rgb(4, 5, 6)', 'rgb(4, 5, 6)']]) {
+    row.style.border = border;
+    animate.mockClear();
+    playSetupHandoff(document.body, captureSetupCards(source, 'intro'), target, 'assistants', vi.fn())();
+    const flight = (animate.mock.calls as unknown as [Keyframe[]][]).find(([frames]) => 'borderColor' in frames[0])![0];
+    expect(flight.map((frame) => frame.borderColor)).toEqual(['rgb(1, 2, 3)', lands]);
+  }
+});
 it('bails out for explicit pause, hidden documents, and reduced motion', () => {
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
   expect(setupHandoffAllowed()).toBe(false);
