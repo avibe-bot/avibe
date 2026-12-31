@@ -329,6 +329,26 @@ def _is_disk_full_error(error: Exception) -> bool:
     return isinstance(code, int) and code in DISK_FULL_ERRNOS
 
 
+def _engine_down(exc: Exception, reason: Any) -> ModelHubError:
+    """``engine_down`` with the given reason and the closed-list download failure cause; never the exception's text."""
+    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
+
+    failure_cause = getattr(exc, "download_failure_cause", None)
+    if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+        failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
+    data: dict[str, Any] = {}
+    if isinstance(reason, str) and reason:
+        data["reason"] = reason
+    if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
+        data["download_failure_cause"] = failure_cause
+    return ModelHubError(
+        "engine_down",
+        status=503,
+        data=data or None,
+        local_error_detail=local_error_detail(exc),
+    )
+
+
 async def ensure_runtime_dependency(
     adapter: EngineAdapter,
     *,
@@ -336,8 +356,6 @@ async def ensure_runtime_dependency(
     offline: bool = False,
 ) -> EngineEnsureResult:
     """Converge the pinned engine through a controller-owned adapter."""
-
-    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
 
     ensure = getattr(adapter, "ensure_installed", None)
     if not callable(ensure):
@@ -347,44 +365,13 @@ async def ensure_runtime_dependency(
     except RuntimePlatformUnsupportedError:
         raise ModelHubError("runtime_platform_unsupported", status=422) from None
     except EngineUnavailableError as exc:
-        reason = getattr(exc, "reason", None)
-        failure_cause = getattr(exc, "download_failure_cause", None)
-        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
-            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
-        data: dict[str, Any] = {}
-        if isinstance(reason, str) and reason:
-            data["reason"] = reason
-        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
-            data["download_failure_cause"] = failure_cause
-        raise ModelHubError(
-            "engine_down",
-            status=503,
-            data=data or None,
-            local_error_detail=local_error_detail(exc),
-        ) from None
+        raise _engine_down(exc, getattr(exc, "reason", None)) from None
     except ModelHubError:
         raise
     except Exception as exc:
+        # Any other error names only an engine reason of ours.
         reason = getattr(exc, "reason", None)
-        safe_reason = (
-            reason
-            if isinstance(reason, str) and reason.startswith("model_hub_engine_")
-            else None
-        )
-        failure_cause = getattr(exc, "download_failure_cause", None)
-        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
-            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
-        data = {}
-        if safe_reason:
-            data["reason"] = safe_reason
-        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
-            data["download_failure_cause"] = failure_cause
-        raise ModelHubError(
-            "engine_down",
-            status=503,
-            data=data or None,
-            local_error_detail=local_error_detail(exc),
-        ) from None
+        raise _engine_down(exc, reason if isinstance(reason, str) and reason.startswith("model_hub_engine_") else None) from None
 
 
 def runtime_dependency_payload(
