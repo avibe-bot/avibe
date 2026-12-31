@@ -93,12 +93,22 @@ def every_session(conn: Connection) -> bool:
     return _EVERY_SESSION in enabled_switches(conn, {_EVERY_SESSION})
 
 
+def _a_partners(conn: Connection, session_id: str) -> bool:
+    return is_partner_topic(session_id) or is_bot_session(conn, session_id)
+
+
+def keeps_topics(conn: Connection, session_id: str, backend: str) -> bool:
+    """Whether what was cut in a partner's topic may go on here. A partner that has become an ordinary chat again is shared like
+    any other, and it can speak by ``vibe send`` all the same."""
+    return _a_partners(conn, session_id) and speaks_in_snapshot(snapshot(conn, session_id, backend))
+
+
 def held_back(conn: Connection, session_id: str) -> bool:
     """The one question about speaking that still tells a partner from any other Session. It goes out with its key.
 
     The name alone does not tell: ``ses_vibey`` can be an ordinary chat of the Agent vibey. Only such names ask the catalog.
     """
-    return (not (is_partner_topic(session_id) or is_bot_session(conn, session_id))
+    return (not _a_partners(conn, session_id)
             and _EVERY_SESSION not in enabled_switches(conn, {_EVERY_SESSION}))
 
 
@@ -267,6 +277,8 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
             or not (all_reachable(conn, list(delivery_ids)) or from_topic)):
         return json.dumps({'partner_private': True}, separators=(',', ':')) if from_topic else '{}'
     facts = {'speaks_by_send': True}
+    if from_topic and not _a_partners(conn, session_id):
+        facts['partner_private'] = True
     if way := _learnt_the_old_way(conn, session_id):
         facts['pending'] = way
     if slip_enabled(conn):
@@ -436,7 +448,7 @@ def private_retry(conn: Connection, turn_id: str) -> bool:
     """Only server-owned Delivery history can carry private authority into a retry."""
     from storage import message_deliveries as store
 
-    if not marked(conn, turn_id):
+    if not facts(conn, turn_id).keys() & {'speaks_by_send', 'partner_private'}:
         return False
     turn = store.get_turn(conn, turn_id)
     rows = store.deliveries_for_turn(conn, turn_id)
