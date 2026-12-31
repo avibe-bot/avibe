@@ -49,7 +49,7 @@ from vibe.model_hub_runtime.config import (
 from vibe.model_hub_runtime.environment import engine_subprocess_environment
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
 from config.paths import get_state_dir
-from vibe.model_hub_runtime.native_responses_projection import NativeRoute, eligible_source, instance_opted_in
+from vibe.model_hub_runtime.native_responses_projection import NativeRoute, eligible_source
 from vibe.model_hub_runtime.state import (
     EngineCredentialHelperUnavailableError,
     EngineStateError,
@@ -213,9 +213,6 @@ class EngineSupervisor:
         # Monotonic time of the last full health check the running engine passed.
         self._verified_at: float | None = None
         self._record_os_errno: int | None = None
-        # Keep each instance's policy fixed across its render, route checks and outstanding turns.
-        # The next service start samples the owner marker again; ordinary requests never stat files for it.
-        self._native_opt_in = instance_opted_in()
         self._config_generation = 0
         self._registry_bindings: RegistryBindings | None = None
         self._native_launch = ""
@@ -549,14 +546,13 @@ class EngineSupervisor:
         )
 
     @property
-    def native_responses_opted_in(self) -> bool:
-        return self._native_opt_in
-
-    @property
     def native_responses_enabled(self) -> bool:
         # Require the actual managed engine generation. No version or manifest grants support.
+        # The engine of the Avibe before this one may serve for a while; what this road asks of an engine is this one's.
         generation = self._generation
-        return self._native_opt_in and generation is not None and bool(generation.manifest_sha256)
+        if generation is None or not generation.manifest_sha256:
+            return False
+        return self.lifecycle is None or self.lifecycle.predecessor is None or generation.document() != self.lifecycle.predecessor
 
     def native_route_current(self, route: NativeRoute) -> bool:
         """Non-waiting generation fence for the event-loop handoff after an off-thread snapshot.

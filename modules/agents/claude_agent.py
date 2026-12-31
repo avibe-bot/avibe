@@ -46,6 +46,7 @@ from core.resource_governance import pids_failure_labels
 from core.run_settlement import SETTLED_BY_TURN_ONLY_RESULT
 from core.runtime_activation import RuntimeActivationIdentity, RuntimeActivationRegistry
 from core.runtime_work import RuntimeWorkLane
+from core.seen import taken_into_the_turn
 from core.services.agent_steering import (
     ActiveSteerTarget,
     SteerOutcome,
@@ -95,6 +96,7 @@ class _ClaudeInputReceipt:
     text: str
     kind: Literal["primary", "steer"]
     state: Literal["writing", "accepted", "unknown"] = "writing"
+    input_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1791,8 +1793,9 @@ class ClaudeAgent(BaseAgent):
         text: str,
         *,
         kind: Literal["primary", "steer"],
+        input_ids: tuple[str, ...] = (),
     ) -> _ClaudeInputReceipt:
-        receipt = _ClaudeInputReceipt(text=text, kind=kind)
+        receipt = _ClaudeInputReceipt(text=text, kind=kind, input_ids=input_ids)
         self._native_input_receipt_map().setdefault(composite_key, []).append(receipt)
         return receipt
 
@@ -2023,6 +2026,7 @@ class ClaudeAgent(BaseAgent):
                 composite_key,
                 message,
                 kind="steer",
+                input_ids=request.input_ids,
             )
             try:
                 try:
@@ -2536,6 +2540,7 @@ class ClaudeAgent(BaseAgent):
                                 composite_key,
                                 message,
                             )
+                            taken_into_the_turn([each for receipt in receipts for each in receipt.input_ids])
                             if any(receipt.kind == "steer" for receipt in receipts):
                                 await self._retire_primary_phase_on_steer_receipt(
                                     context,
