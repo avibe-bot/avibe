@@ -7340,7 +7340,6 @@
     "forkedEmptyBody": "This topic has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source topic",
-    "unanswered": "This got no answer. See why in the main chat.",
     "seen": "Delivered",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {

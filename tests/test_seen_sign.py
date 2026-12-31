@@ -751,7 +751,7 @@ async def test_reading_and_moving_the_pointer_use_keys(chats):
     event.listen(engine, "before_cursor_execute", note)
     try:
         with engine.begin() as conn:
-            seen_messages.said(conn, ["msg_a", "msg_b~carry"])
+            seen_messages.said(conn, ["msg_a", "msg_b~carry", "msg_c", "msg_d"])
             # A message that is gone by now gets no sign, and leaves none behind.
             seen_messages._hold(conn, ANA, ANA, {"message_id": "msg_c", "at": now, "over": True}, now)
             assert not seen_messages.went_out(conn, ANA, "msg_a", now)
@@ -768,7 +768,8 @@ async def test_reading_and_moving_the_pointer_use_keys(chats):
     with engine.connect() as conn:
         for statement, parameters in reads:
             plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters))
-            assert "SEARCH" in plan and "SCAN" not in plan, (statement, plan)
+            # From three ids on SQLite went by who wrote them: through all a person ever wrote (2026-12-31).
+            assert "SEARCH" in plan and "SCAN" not in plan and "(platform=?" not in plan, (statement, plan)
             # After every Turn the chats of its Agent alone are looked at.
             assert ("ix_runtime_records_scope_anchor" in plan) is ("session_anchor = ?" in statement), (statement, plan)
     assert any("session_anchor = ?" in statement for statement, _ in reads)
