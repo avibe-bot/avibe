@@ -11,7 +11,7 @@ import hashlib
 import secrets
 from typing import Any, Mapping, NamedTuple
 
-from sqlalchemy import exists, literal, or_, select
+from sqlalchemy import and_, exists, literal, or_, select
 
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_known_devices as known
@@ -171,9 +171,20 @@ def address_changed(conn, session_ids) -> None:
     conn.execute(known.update().where(known.c.session_id.in_(session_ids)).values(session_id=None))
 
 
-def forget(conn, session_ids) -> None:
-    """Signed out by somebody else, or by the mail's link: it comes back as a new device. Its link can still say that it is gone."""
-    ended = list(conn.scalars(select(known.c.key).where(known.c.session_id.in_(session_ids))))
+def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: str | None, keep: str | None) -> None:
+    """Signed out by somebody else, or by the mail's link: it comes back as a new device. Its link can still say that it is gone.
+
+    What was signed out is the entry in the list, not only a session: a device whose sign-in ran out and which still
+    gets notifications is forgotten as well. ``subject`` and ``device_id``: None is every one; ``keep``: the caller's session.
+    """
+    chosen = [known.c.binding == binding]
+    if subject is not None:
+        chosen.append(known.c.subject == subject)
+    if device_id is not None:
+        chosen.append(known.c.device_id == device_id)
+    if keep:
+        chosen.append(known.c.session_id.is_distinct_from(keep))
+    ended = list(conn.scalars(select(known.c.key).where(known.c.standing != GONE, or_(known.c.session_id.in_(session_ids), and_(*chosen)))))
     conn.execute(mails.delete().where(mails.c.device_key.in_(ended)))
     conn.execute(known.update().where(known.c.key.in_(ended)).values(standing=GONE, session_id=None))
 
