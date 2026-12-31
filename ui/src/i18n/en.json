@@ -7883,6 +7883,7 @@
       "sendDeferred": "Couldn't send into the current turn. Your message is still queued.",
       "attachmentsUnavailable": "An attachment is no longer available. Your message is still queued; upload the attachment again to resend it.",
       "recall": "Recall to input",
+      "alreadySeen": "{{name}} has already seen it. It can't be taken back.",
       "remove": "Remove from queue",
       "unconfirmed": {
         "status": "Delivery not confirmed",

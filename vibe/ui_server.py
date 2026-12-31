@@ -17316,7 +17316,7 @@ def sessions_queue_list(session_id: str):
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>", methods=["DELETE"])
 def sessions_queue_remove(session_id: str, message_id: str):
-    """Drop a queued message or dismiss an unconfirmed input."""
+    """Drop a queued message or dismiss an unconfirmed input. ``recall=1``: only one that nobody has got, its words are used again."""
     from storage import message_deliveries, seen_messages
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
@@ -17331,7 +17331,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         if not _queue_item_for_context(conn, session_id, row, context):
             return jsonify({"removed": False})
         if row["state"] == "retired":
-            removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
+            removed = request.args.get("recall") != "1" and message_deliveries.dismiss_unconfirmed_steer(conn, row)
         elif row["state"] == "reserved" and message_deliveries.is_web_composer_input(row):
             removed = message_deliveries.retire_reserved(conn, row["session_id"], message_id, reason="queue_remove")
         else:
@@ -17344,7 +17344,10 @@ def sessions_queue_remove(session_id: str, message_id: str):
         # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
         _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
-    return jsonify({"removed": bool(removed)})
+    # ``taken``: it is on its way to the Agent or there already. Of a steer without a receipt nobody knows.
+    taken = not removed and (row["state"] in ("claimed", "pending_steer", "steering", "interrupt_waiting", "accepted")
+                             or row["state"] == "reserved" and bool(row.get("current_attempt_id")))
+    return jsonify({"removed": bool(removed), **({"taken": True} if taken else {})})
 
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
