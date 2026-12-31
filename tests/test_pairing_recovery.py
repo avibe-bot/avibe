@@ -69,6 +69,8 @@ def pairing_host(monkeypatch, tmp_path):
         remote_access, "status",
         lambda config=None, **kwargs: {"ok": True, "paired": True, "running": True},
     )
+    monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: True)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_how: "running")
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
     return tmp_path, calls
 
@@ -758,7 +760,7 @@ def test_definitive_failure_retirement_can_be_retried_through_cli(
     assert cli.cmd_remote_pair(args) == 1
     output = capsys.readouterr().err
     assert "was cleared" in output
-    assert "vibe remote pair" in output
+    assert "vibe remote login" in output
     assert not journal.exists()
     assert calls == ["key_bad"]
     assert not V2Config.load().remote_access.vibe_cloud.is_runtime_paired()
@@ -1787,14 +1789,10 @@ def test_guided_remote_setup_retries_pending_retirement_without_prompt(
     assert not remote_access.pair("key_A", "https://backend.test")["ok"]
 
     monkeypatch.setattr(
-        cli,
-        "_print_remote_setup_intro",
-        lambda: pytest.fail("pending recovery must skip the setup intro"),
+        cli, "cmd_remote_login", lambda _: pytest.fail("a saved pairing must be finished, not started beside"),
     )
     monkeypatch.setattr(
-        cli,
-        "_wait_for_pairing_key_ready",
-        lambda: pytest.fail("pending recovery must not prompt for a key"),
+        cli.getpass, "getpass", lambda _: pytest.fail("pending recovery must not prompt for a key"),
     )
     assert cli.cmd_remote_setup(SimpleNamespace(remote_command=None)) == 0
 

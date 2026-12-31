@@ -6,8 +6,11 @@ from contextlib import closing
 from importlib import import_module
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import MappingProxyType
@@ -79,6 +82,19 @@ _SCOPE_ID_DRIFT_TABLES = ("messages", "agent_events", "media_objects")
 _MIGRATION_FK_NAMING_CONVENTION = {
     "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s"
 }
+
+
+def test_the_first_command_of_a_new_home_prints_nothing_about_its_database(tmp_path: Path) -> None:
+    program = (
+        "import sys; from pathlib import Path; from storage import importer; state = Path(sys.argv[1]);"
+        "importer.ensure_sqlite_state(db_path=state / 'vibe.sqlite', state_dir=state, primary_platform='avibe')"
+    )
+    environment = {**os.environ, "AVIBE_HOME": str(tmp_path / "home")}
+
+    done = subprocess.run([sys.executable, "-c", program, str(tmp_path)], cwd=Path(__file__).resolve().parents[1],
+                          env=environment, capture_output=True, text=True, timeout=120)
+
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
 
 
 def test_device_link_kind_extension_preserves_released_iphone_rows(tmp_path: Path) -> None:
@@ -668,6 +684,7 @@ def test_message_index_migration_matches_catalog() -> None:
     )
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_accepted_steer_receipt_migration_preserves_upgrade_and_downgrade_invariants(
     tmp_path: Path,
 ) -> None:
@@ -1724,6 +1741,7 @@ def test_scoped_native_message_identity_upgrade_and_safe_downgrade(
         downgrade_legacy_schema(migrations.alembic_config(db_path), "20260801_0044")
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_scoped_native_message_identity_upgrade_preserves_accepted_delivery(
     tmp_path: Path,
 ) -> None:
@@ -3708,6 +3726,7 @@ def _inbound_foreign_key_tables(target: str) -> set[str]:
     }
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.usefixtures('historical_parent_graph')
 def test_scope_id_nullability_repair_preserves_rows_and_references(
     tmp_path: Path,

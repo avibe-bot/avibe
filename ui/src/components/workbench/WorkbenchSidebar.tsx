@@ -80,7 +80,7 @@ const SidebarInboxControl: React.FC<{
     feed: surfaceActive,
   });
   // Warm the conversations the reader is most likely to open next.
-  useChatPrefetch(inboxSessions, surfaceActive && !inboxLoading);
+  useChatPrefetch(inboxSessions, surfaceActive && !inboxLoading, unreadBySession);
   const [popoverOpen, setPopoverOpen] = useState(false);
   const closeTimer = useRef<number | null>(null);
 

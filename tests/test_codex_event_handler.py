@@ -153,6 +153,13 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.context.platform_specific["agent_session_id"], "sesk8m4q2p7x")
         agent.controller.emit_agent_message.assert_not_awaited()
 
+        # A delayed notification during automatic reopen must not reset a
+        # concurrently changed Session binding before the write fence reads it.
+        request.context.platform_specific["native_restart"] = {"thread_id": "thread-1"}
+        await handler._on_thread_started({"thread": {"id": "thread-1"}}, request)
+        agent._session_mgr.set_thread_id.assert_called_once()
+        agent.bind_agent_session_id.assert_called_once()
+
     async def test_thread_started_does_not_bind_while_fork_correction_is_pending(self):
         agent = _StubAgent()
         agent.is_fork_correction_pending = Mock(return_value=True)

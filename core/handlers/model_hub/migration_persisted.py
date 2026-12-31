@@ -6,6 +6,7 @@ import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from core.folder_health import FolderTimeout, read_folder_sync, side_by_side
 from vibe.native_oauth_store import native_credentials_paths
 
 from .migration_files import (
@@ -26,6 +27,37 @@ BUILTIN_NAMES = frozenset({
     "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
     "OPENAI_BASE_URL", "OPENROUTER_API_KEY",
 })
+
+
+def _attempt(path: Path) -> bytes | None | Exception:
+    try:
+        return _read_regular(path)
+    except (OSError, TakeoverStateError) as exc:
+        return exc
+
+
+def _read_projects(projects: tuple[Path, ...], paths: set[Path]) -> dict[Path, bytes | None | Exception]:
+    """A project may lie on a drive that does not answer. Each is asked for 3 s at most, and the others are still read."""
+    layers: dict[Path, list[Path]] = {}
+    roots = frozenset(projects)
+    for path in paths:
+        root = next((parent for parent in path.parents if parent in roots), None)
+        if root is not None:
+            layers.setdefault(root, []).append(path)
+
+    def read(root: Path) -> dict[Path, bytes | None | Exception]:
+        def look() -> dict[Path, bytes | None | Exception]:
+            if root.resolve() != root:
+                # It was silent when asked where it lies, and answers now. Consent is bound to the real path.
+                raise FolderTimeout(str(root), started=False)
+            return {path: _attempt(path) for path in layers[root]}
+
+        try:
+            return read_folder_sync(root, look)
+        except FolderTimeout as exc:
+            return dict.fromkeys(layers[root], exc)
+
+    return {path: found for answers in side_by_side(read, layers) for path, found in answers.items()}
 
 
 @dataclass(frozen=True, repr=False)
@@ -58,14 +90,23 @@ class PersistedInventory:
         problems: dict[Path, str] = {}
         guards: dict[Path, NativeFileEdit] = {}
         references: dict[str, set[str]] = {backend: set() for backend in backend_paths}
+        in_projects = _read_projects(projects, {path for paths in backend_paths.values() for path in paths})
+        silent: set[tuple[str, Exception]] = set()
         for backend, paths in backend_paths.items():
             for path in paths:
-                try:
-                    before = _read_regular(path)
-                    guards[path] = NativeFileEdit(path, before, before)
-                except (OSError, TakeoverStateError):
+                before = in_projects[path] if path in in_projects else _attempt(path)
+                if isinstance(before, FolderTimeout):
+                    # Nobody knows which of its files there are: one problem for each backend, not one for each name.
+                    if (backend, before) in silent:
+                        documents[path] = None
+                    else:
+                        silent.add((backend, before))
+                        problems[path] = "silent"
+                    continue
+                if isinstance(before, Exception):
                     problems[path] = "unreadable"
                     continue
+                guards[path] = NativeFileEdit(path, before, before)
                 try:
                     payload = (
                         None if before is None else

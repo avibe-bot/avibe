@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../ui/dialog';
 import { SettingsPanel, ToggleSwitch } from '../settings/SettingsPrimitives';
+import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
@@ -29,12 +30,14 @@ import {
 //
 // Where a partner's messages can be read aloud, their text goes the same way under the same answer: the question and the
 // switch then say both (`both`). Elsewhere nothing here says a word of it.
+//
+// An organization enters the provider of its Avibes itself, so there the small print names none (`organization`).
 
 const VOICE_PRIVACY_URL = 'https://avibe.bot/privacy#voice';
 
 /** "Learn more" and the small print it opens: where speech goes by name, retention, where to
  *  change it, and the privacy policy. */
-function VoiceConsentDetails({ both, defaultExpanded }: { both: boolean; defaultExpanded: boolean }) {
+function VoiceConsentDetails({ both, organization, defaultExpanded }: { both: boolean; organization: boolean; defaultExpanded: boolean }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const detailsId = useId();
@@ -53,7 +56,7 @@ function VoiceConsentDetails({ both, defaultExpanded }: { both: boolean; default
       </button>
       {expanded && (
         <p id={detailsId} className="text-xs leading-relaxed text-muted">
-          {t(both ? 'voice.consent.both.details' : 'voice.consent.details')}
+          {t(organization ? 'voice.consent.detailsOrganization' : both ? 'voice.consent.both.details' : 'voice.consent.details')}
           <a href={VOICE_PRIVACY_URL} target="_blank" rel="noopener noreferrer" className="ml-1 text-accent-ink underline-offset-2 hover:underline">
             {t('voice.consent.privacyPolicy')}
           </a>
@@ -67,6 +70,7 @@ function VoiceConsentDetails({ both, defaultExpanded }: { both: boolean; default
 export function VoiceConsentDialog({
   open,
   both = false,
+  organization = false,
   busy = false,
   defaultExpanded = false,
   onAllow,
@@ -76,6 +80,8 @@ export function VoiceConsentDialog({
   open: boolean;
   /** Messages can be read aloud here, so it says both. */
   both?: boolean;
+  /** An organization's Avibe. */
+  organization?: boolean;
   busy?: boolean;
   /** Show the small print from the start (a design frame of it opened). */
   defaultExpanded?: boolean;
@@ -93,7 +99,7 @@ export function VoiceConsentDialog({
           <DialogDescription className="text-sm leading-relaxed">{t(both ? 'voice.consent.both.body' : 'voice.consent.body')}</DialogDescription>
         </DialogHeader>
         {/* Mounted with the dialog, so each opening starts with the small print closed. */}
-        <VoiceConsentDetails both={both} defaultExpanded={defaultExpanded} />
+        <VoiceConsentDetails both={both} organization={organization} defaultExpanded={defaultExpanded} />
         <DialogFooter>
           <Button variant="ghost" disabled={busy} onClick={onDeny}>{t('voice.consent.deny')}</Button>
           <Button variant="brand" disabled={busy} onClick={onAllow}>{t('voice.consent.allow')}</Button>
@@ -108,6 +114,7 @@ export function VoiceConsentDialog({
 export function VoiceConsentHost() {
   const asking = useVoiceConsentAsking();
   const both = useReadAloudOffered();
+  const { instanceKind } = useInstanceAuthorization();
   const consent = useVoiceConsent();
   const { showToast } = useToast();
   const { t } = useTranslation();
@@ -147,6 +154,7 @@ export function VoiceConsentHost() {
     <VoiceConsentDialog
       open={asking && consent !== 'granted' && (consent !== undefined || readFailed)}
       both={both}
+      organization={instanceKind === 'organization'}
       busy={busy}
       onAllow={() => answer('granted')}
       onDeny={() => answer('declined')}

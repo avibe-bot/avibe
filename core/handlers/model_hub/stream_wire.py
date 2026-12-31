@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from functools import cache
 from typing import AbstractSet, BinaryIO, Callable, Final, Iterable, Literal, Mapping
 
 from .async_owner import run_owned_in_thread
@@ -530,6 +533,9 @@ class ProtocolObservation:
     recovery_verified: bool = False
     # Raw upstream text, for bounded redacted display only; never in reprs.
     error_message: str | None = field(default=None, repr=False)
+    # A used-up Google quota's own reset, in Retry-After syntax, and when a stream named it.
+    quota_reset_advice: str | None = None
+    quota_observed_at: datetime | None = None
     # Search tools whose own completed hosted item this response carried (§3.2).
     hosted_tools: frozenset[str] = frozenset()
     hosted_activity: bool = False
@@ -1141,6 +1147,35 @@ GOOGLE_ERROR_STATUS_MACHINE_CODES: Final[Mapping[int, str]] = {
     502: "server_error", 503: "server_error", 504: "server_error",
 }
 
+# Google's ``ErrorInfo.reason`` for a quota that is used up until its reset. Every other
+# reason (``MODEL_CAPACITY_EXHAUSTED``, ``RATE_LIMIT_EXCEEDED``) stays an ordinary 429.
+_GOOGLE_QUOTA_REASONS: Final = frozenset({
+    "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED",
+})
+_GOOGLE_ERROR_INFO: Final = "type.googleapis.com/google.rpc.ErrorInfo"
+_GOOGLE_RETRY_INFO: Final = "type.googleapis.com/google.rpc.RetryInfo"
+_GOOGLE_DETAIL_LEAVES: Final[tuple[JSONPath, ...]] = (
+    ("@type",), ("reason",), ("retryDelay",), ("metadata", "quotaResetDelay"),
+)
+# Fields kept from one error's ``details``, and characters kept of each; an answer carries a few short ones.
+_MAX_GOOGLE_DETAIL_FIELDS: Final = 64
+_MAX_GOOGLE_DETAIL_CHARS: Final = 128
+# The longest wait any provider's own reset may set (``provider_quota_reset``).
+MAX_QUOTA_RESET_SECONDS: Final = (7 * 24 + 1) * 3600
+_GOOGLE_DELAY: Final = re.compile(r"(?:([0-9]{1,9})h)?(?:([0-9]{1,9})m)?(?:([0-9]{1,12})(\.[0-9]{1,9})?s)?")
+
+
+def _google_delay_seconds(value: str | None) -> str | None:
+    """A ``8765.5s`` or ``2h26m5s`` delay as whole Retry-After seconds, rounded up; None if it is no usable wait."""
+
+    match = _GOOGLE_DELAY.fullmatch(value or "")
+    if match is None:
+        return None
+    hours, minutes, seconds, fraction = match.groups()
+    total = int(hours or 0) * 3600 + int(minutes or 0) * 60 + int(seconds or 0) + bool((fraction or "").strip(".0"))
+    return str(total) if 0 < total <= MAX_QUOTA_RESET_SECONDS else None
+
+
 # Container markers for a hosted item's fields; scalars keep their value.
 _ARRAY: Final = object()
 _MAP: Final = object()
@@ -1183,6 +1218,7 @@ def _protocol_projection_paths(protocol: str) -> frozenset[JSONPath]:
         paths.update(
             (error_path, (*error_path, "type"), (*error_path, "code"), (*error_path, "message"))
         )
+    paths.update(_google_detail_leaves(protocol))
     if protocol == "openai_responses":
         paths.add(("response", "output"))
         paths.add(("delta",))
@@ -1239,6 +1275,16 @@ def _protocol_error_paths(taxonomy: ProtocolStreamTaxonomy) -> frozenset[JSONPat
     )
 
 
+@cache  # Read for every streamed event.
+def _google_detail_leaves(protocol: str) -> Mapping[JSONPath, tuple[ErrorEnvelopePath, JSONPath]]:
+    """Each Google ``details`` field a protocol's error envelopes may carry, as its envelope and leaf."""
+
+    return {
+        (*path, "details", "*", *leaf): (path, leaf)
+        for path in _protocol_error_paths(PROTOCOL_STREAM_TAXONOMY[protocol]) for leaf in _GOOGLE_DETAIL_LEAVES
+    }
+
+
 class ProtocolFactProjector:
     """Own the finite protocol facts independently of response storage size."""
 
@@ -1267,6 +1313,9 @@ class ProtocolFactProjector:
         self._member_path: JSONPath | None = (*items.buffered_items, "*") if items is not None else None
         self._member_values: dict[JSONScope, dict[JSONPath, object]] = {}
         self._members: list[dict[JSONPath, object]] = []
+        self._google_detail_leaves = _google_detail_leaves(protocol)
+        self._google_details: dict[tuple[JSONPath, JSONScope], str] = {}
+        self._google_details_cut = False
         self._parser = SelectiveJSONParser(
             _protocol_projection_paths(protocol),
             self._visit,
@@ -1336,6 +1385,7 @@ class ProtocolFactProjector:
                 hosted_tools=frozenset() if matched_paths else hosted_tools,
                 error_envelope_paths=matched_paths,
                 error_message=self._error_message(matched_paths),
+                quota_reset_advice=self._google_quota(matched_paths)[1],
                 usage=usage,
                 error_type_candidates=(type_candidates if matched_paths else ()),
                 error_code_candidates=(code_candidates if matched_paths else ()),
@@ -1390,6 +1440,7 @@ class ProtocolFactProjector:
                 usage=usage,
                 responses_transport_failure=transport_failure,
                 error_message=self._error_message(error_paths),
+                quota_reset_advice=self._google_quota(error_paths)[1],
                 error_type_candidates=(
                     type_candidates
                     if envelope.terminal_outcome == "failed_terminal"
@@ -1464,6 +1515,12 @@ class ProtocolFactProjector:
         if event == "scope_end" and path == self._member_path:
             if (member := self._member_values.pop(scope, None)) is not None and len(self._members) < _MAX_HOSTED_MEMBERS:
                 self._members.append(member)
+        # An empty scope is a map with a literal "*" key, not a list of details.
+        if event == "scalar" and scope and path in self._google_detail_leaves and isinstance(value, str):
+            if len(self._google_details) < _MAX_GOOGLE_DETAIL_FIELDS:
+                self._google_details[path, scope] = value[:_MAX_GOOGLE_DETAIL_CHARS]
+            else:
+                self._google_details_cut = True  # A reason that was not kept could disagree.
         if event == "replace":
             self._clear_path(path, scope)
         elif event == "start_map" and not scope:
@@ -1522,6 +1579,9 @@ class ProtocolFactProjector:
             for candidate in self._scoped_nonempty
             if not inside_scope(candidate)
         }
+        self._google_details = {
+            candidate: value for candidate, value in self._google_details.items() if not inside_scope(candidate)
+        }
         if scope:
             return
 
@@ -1540,9 +1600,12 @@ class ProtocolFactProjector:
         error_paths: tuple[ErrorEnvelopePath, ...],
     ) -> tuple[str, ...]:
         candidates: list[str] = []
+        google_quota = field == "code" and self._google_quota(error_paths)[0]
         for error_path in error_paths:
             value = self._scalars.get((*error_path, field))
-            if self.protocol == "google" and field == "code" and type(value) is int:
+            if google_quota and type(value) is int:
+                value = "quota_exhausted"
+            elif self.protocol == "google" and field == "code" and type(value) is int:
                 # Gemini error.code carries an HTTP status even inside SSE.
                 # Normalize only shaped native errors; classification retains
                 # sole ownership of retry/health policy.
@@ -1554,6 +1617,36 @@ class ProtocolFactProjector:
             if value not in candidates and len(candidates) < 8:
                 candidates.append(value)
         return tuple(candidates)
+
+    def _google_quota(self, error_paths: tuple[ErrorEnvelopePath, ...]) -> tuple[bool, str | None]:
+        """Whether Google's 429 says a quota is used up, and the reset it names.
+
+        The envelope is Google's own under every protocol but Anthropic's: the engine hands an upstream
+        error on as it came. Only the machine fields of ``details`` count, never the message.
+        """
+
+        details: dict[ErrorEnvelopePath, dict[JSONScope, dict[JSONPath, str]]] = {path: {} for path in error_paths}
+        for (path, scope), value in self._google_details.items():
+            owner, leaf = self._google_detail_leaves[path]
+            if owner in details:
+                details[owner].setdefault(scope, {})[leaf] = value
+        infos = {
+            path: [detail for detail in found.values() if detail.get(("@type",)) == _GOOGLE_ERROR_INFO]
+            for path, found in details.items()
+        }
+        reasons = {info.get(("reason",)) for found in infos.values() for info in found}
+        if self._google_details_cut or not reasons <= _GOOGLE_QUOTA_REASONS:
+            return False, None
+        for path in error_paths:  # The 429, its reason and its reset stand in one envelope.
+            code = self._scalars.get((*path, "code"))
+            if type(code) is not int or code != 429 or not infos[path]:
+                continue
+            delays = [
+                detail.get(("retryDelay",)) for detail in details[path].values()
+                if detail.get(("@type",)) == _GOOGLE_RETRY_INFO
+            ] + [info.get(("metadata", "quotaResetDelay")) for info in infos[path]]
+            return True, next((advice for delay in delays if (advice := _google_delay_seconds(delay))), None)
+        return False, None
 
     def _responses_delivery_started(self, event: str | None) -> bool:
         # Reasoning counts for engine health but is still private to recovery.
@@ -1766,6 +1859,8 @@ class ProtocolSSEState:
     error_type_candidates: tuple[str, ...] = ()
     error_code_candidates: tuple[str, ...] = ()
     error_message: str | None = field(default=None, repr=False)
+    quota_reset_advice: str | None = None
+    quota_observed_at: datetime | None = None
     hosted_tools: frozenset[str] = frozenset()
     hosted_activity: bool = False
     responses_transport_failure: bool = False
@@ -1854,6 +1949,10 @@ class ProtocolSSEState:
             self.error_code_candidates = observation.error_code_candidates
         if observation.error_message is not None:
             self.error_message = observation.error_message
+        if observation.quota_reset_advice is not None:
+            self.quota_reset_advice = observation.quota_reset_advice
+            # The delay counts from this frame, however long the stream stays open behind it.
+            self.quota_observed_at = datetime.now(timezone.utc)
         if observation.sequence_number is not None:
             self.last_sequence_number = max(
                 self.last_sequence_number,
@@ -1880,6 +1979,8 @@ class ProtocolSSEState:
                 error_code_candidates=self.error_code_candidates,
                 recovery_verified=self.reached_model,
                 error_message=self.error_message,
+                quota_reset_advice=self.quota_reset_advice,
+                quota_observed_at=self.quota_observed_at,
                 hosted_tools=self.hosted_tools if self.terminal_outcome == "served" else frozenset(),
                 served_tier=self.served_tier,
             )

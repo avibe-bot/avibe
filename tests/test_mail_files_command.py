@@ -71,7 +71,7 @@ def test_large_files_stay_where_they_are_and_he_is_told_to_leave_them(send, smal
 
 @pytest.mark.parametrize("make, says", [
     (dict(files=["missing.pdf"]), 'the file "missing.pdf" cannot be read.'),
-    (dict(files=["a.txt"], can=False), "two cannot take files yet, it has to be updated. You can send the letter without them."),
+    (dict(files=["a.txt"], can=False), "files cannot go to two now: it may not be updated yet, or files are switched off there or at avibe.bot. You can send the letter without them."),
     (dict(files=["a.txt"], ready=False), "this Avibe's Vault has to be updated before files can go. You can send the letter without them."),
     (dict(files=["a.txt"], ready=None), "this Avibe's Vault does not answer just now. Try again in a minute."),
     (dict(files=["a.txt"], text="See [it](/etc/hosts)."), None),
@@ -84,6 +84,13 @@ def test_what_does_not_go_is_said_and_nothing_is_kept(send, small, make, says):
     code, said = send(*make["files"], a_txt=b"x", **(dict(text=make["text"]) if "text" in make else {}))
     assert code == 1 and "Not sent" in said and (says is None or says in said), said
     assert _letters(send.up) == [] and not (send.copies.exists() and list(send.copies.iterdir())) and not send.up.asked
+
+
+def test_switched_off_here_it_does_not_blame_the_other_one(send, small):
+    with send.up.homes.services["One"].engine.begin() as conn:
+        conn.execute(models.state_meta.insert().values(key="letters.files", value_json="false", updated_at="now"))
+    code, said = send("a.txt", a_txt=b"x")
+    assert code == 1 and "sending files to other Avibes is switched off on this one. You can send the letter without them." in said and _letters(send.up) == []
 
 
 def test_the_names_and_the_text_have_to_fit_together(send, small):
@@ -207,10 +214,11 @@ def test_whatever_the_command_claims_the_service_looks_itself(send, small, monke
     assert code == 1 and '"a.txt" is among Avibe\'s own data, which goes to nobody.' in said
 
 
-def test_asleep_it_says_what_it_said_before(send, small, monkeypatch):
+def test_put_to_sleep_again_nothing_is_written(send, small, monkeypatch):
+    """Should a version ever have to close it."""
     monkeypatch.setattr(mail_goes_up, "OPEN", False)
     code, said = send("a.txt", a_txt=b"x")
-    assert code == 1 and "--subject and --file are for ordinary mail; a letter to another Avibe has only its text." in said
+    assert code == 1 and said.startswith("Not sent: ") and _letters(send.up) == []
 
 
 assert json and os

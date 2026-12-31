@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -16,6 +17,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage.importer import repair_sqlite_state
 from tests.process_helpers import process_exited
+from vibe import device_cutover_handoff as handoff, runtime
 
 
 _START = '''
@@ -89,6 +91,33 @@ def _read_mark(path: Path) -> tuple[int, float] | None:
     if pid <= 0 or not math.isfinite(deadline):
         return None
     return pid, deadline
+
+
+@pytest.mark.no_sqlite_template
+def test_storage_worker_bypasses_windows_venv_redirector(tmp_path, monkeypatch):
+    launcher = tmp_path / 'venv' / 'Scripts' / 'python.exe'
+    base = tmp_path / 'python.exe'
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
+    base.touch()
+    (launcher.parent.parent / 'pyvenv.cfg').write_text(f'home = {base.parent}\n', encoding='utf-8')
+    selected = SimpleNamespace(platform='win32', executable=str(launcher), _base_executable=str(base))
+    monkeypatch.setattr(handoff, 'sys', selected)
+    monkeypatch.setattr(runtime, 'sys', selected)
+    monkeypatch.setattr(runtime, 'current_process_owns_service_instance', lambda: True)
+    requests = []
+
+    def capture(argv, **options):
+        requests.append((argv, options))
+        raise OSError('no process created')
+
+    monkeypatch.setattr(handoff.subprocess, 'Popen', capture)
+    state, reason = handoff._bounded_prepare((), False, time.monotonic() + 3)
+    assert state.state == 'waiting' and reason.code == 'transient_io'
+    (argv, options), = requests
+    assert argv[:3] == [str(launcher), '-IB', '-c']
+    assert options.get('executable') == str(base)
+    assert options['env']['__PYVENV_LAUNCHER__'] == str(launcher)
 
 
 @pytest.mark.no_sqlite_template

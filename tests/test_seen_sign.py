@@ -219,6 +219,83 @@ async def test_a_backend_that_does_not_tell_when_it_reads(chats, ends, monkeypat
     assert _eyes(engine, topic) == ("second", "over") and topic not in _standing(engine)
 
 
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+@pytest.mark.parametrize("quicker", [False, True])
+async def test_what_joins_a_running_turn_is_read_when_the_program_says_that_it_took_it_in(chats, ends, monkeypatch, backend, quicker):
+    """MESSAGE-DELIVERY-347: Before, its eyes only waited until that Turn was over, though the answer was already on its way.
+    ``quicker``: the program was, than the record that it has accepted the message."""
+    engine, topic = chats  # noqa: F811
+    monkeypatch.setattr(topics, "start", lambda engine, rows, tid: _claim(engine, rows, tid, backend))
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda *_, **__: engine)
+    turn, _ = await _heard(engine, [(topic, "first")])
+    with engine.begin() as conn:
+        second = wait_here(conn, topic, "second")
+    looked = asyncio.Event()
+    monkeypatch.setattr(seen.seen_messages, "joined", lambda conn, ids, real=seen.seen_messages.joined: (real(conn, ids), looked.set())[0])
+    if quicker:
+        seen.taken_into_the_turn([second["id"]])
+        await asyncio.wait_for(looked.wait(), 5)
+    await hear(engine, turn, second)
+    if not quicker:
+        _says(engine, topic, "Still about the first")
+        assert _eyes(engine, topic) == ("second", "waits")
+        seen.taken_into_the_turn([second["id"]])
+    await _until(lambda: _eyes(engine, topic) == ("second", "read"))
+    assert topic in _standing(engine)
+    _says(engine, topic, "About the second")
+    assert topic not in _standing(engine)
+    assert end(engine, turn)
+    ends(turn=turn)
+    assert _eyes(engine, topic) == ("second", "over")
+
+
+async def test_a_receipt_noted_after_the_turn_is_over_opens_no_eyes(chats, ends, monkeypatch):
+    """MESSAGE-DELIVERY-347: Nothing would ever take them away again."""
+    engine, topic = chats  # noqa: F811
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda *_, **__: engine)
+    turn, _ = await _heard(engine, [(topic, "first")])
+    with engine.begin() as conn:
+        second = wait_here(conn, topic, "second")
+    await hear(engine, turn, second)
+    # The Turn ends between the look and the write.
+    real = seen.seen_messages.said
+
+    def said(conn, ids):
+        monkeypatch.setattr(seen.seen_messages, "said", real)
+        found = real(conn, ids)
+        assert end(engine, turn)
+        ends(turn=turn)
+        return found
+    monkeypatch.setattr(seen.seen_messages, "said", said)
+    await seen._taken_in((second["id"],), _now())
+    assert _eyes(engine, topic) == ("second", "over") and topic not in _standing(engine)
+    await seen._taken_in((second["id"],), _now())  # Nor one that comes later still.
+    assert _eyes(engine, topic) == ("second", "over")
+
+
+async def test_of_two_taken_in_together_the_later_one_is_waited_for(chats, monkeypatch):
+    """MESSAGE-DELIVERY-347: Claude Code echoes both at once, and the record of the second may still be on its way."""
+    engine, topic = chats  # noqa: F811
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda *_, **__: engine)
+    monkeypatch.setattr(seen, "_NOT_YET", (0, 0.05, 0.05, 0.05))
+    turn, _ = await _heard(engine, [(topic, "first")])
+    with engine.begin() as conn:
+        second, third = wait_here(conn, topic, "second"), wait_here(conn, topic, "third")
+    await hear(engine, turn, second)
+    looks, real = [], seen.seen_messages.joined
+
+    def joined(conn, ids):
+        looks.append(list(ids))
+        return real(conn, ids)
+    monkeypatch.setattr(seen.seen_messages, "joined", joined)
+    task = asyncio.create_task(seen._taken_in((second["id"], third["id"]), _now()))
+    await _until(lambda: [third["id"]] in looks)
+    assert _eyes(engine, topic) == ("third", "waits")
+    await hear(engine, turn, third)
+    await asyncio.wait_for(task, 5)
+    assert _eyes(engine, topic) == ("third", "read")
+
+
 async def test_a_program_may_have_said_its_first_word_before_it_is_noted_that_it_has_the_message(chats):
     """MESSAGE-DELIVERY-347: Codex answers the start of its Turn late, and Claude Code reads while it is still written to."""
     engine, topic = chats  # noqa: F811
@@ -538,6 +615,24 @@ async def test_a_reset_leaves_the_eyes_only_on_what_still_waits(chats, ends):
         wait_here(conn, waits, "waits")
     seen.turn_over(engine, ANA)
     assert [_eyes(engine, chat) for chat in (ANA, topic, waits)] == [("main", "over"), ("one", "over"), ("waits", "waits")]
+
+
+async def test_what_the_partner_has_is_said_to_be_taken_and_what_he_took_back_is_not(chats, management_http):  # noqa: F811
+    """He presses 'take back' in the second the partner takes it, or on a second device after the first."""
+    engine, topic = chats
+    owner = management_http()
+    with engine.begin() as conn:
+        one, two = wait_here(conn, topic, "one"), wait_here(conn, topic, "two")
+
+    def take_back(row):
+        return owner("DELETE", f"/api/sessions/{topic}/queue/{shown_id(row['id'])}").get_json()
+
+    assert (take_back(two), take_back(two)) == ({"removed": True}, {"removed": False})
+    turn = topics.start(engine, [one])
+    assert take_back(one) == {"removed": False, "taken": True}
+    with run_update_event_transaction(engine) as conn:
+        assert topics.accept(conn, turn)
+    assert take_back(one) == {"removed": False, "taken": True}
 
 
 @pytest.mark.parametrize("record", ["broken", "null", "[]", "{}"])

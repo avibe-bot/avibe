@@ -61,6 +61,7 @@ def _say(chat, *words):
     return [chat.threads[thread] for thread in chat.turns_on]
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_after_one_refusal_the_chat_goes_on_through_the_hub_and_stays(returning_chat):
     """MH-CODEX-MOVE-003."""
     chat, agent = returning_chat()
@@ -70,6 +71,7 @@ def test_after_one_refusal_the_chat_goes_on_through_the_hub_and_stays(returning_
     assert agent._hub_only_threads == {"thread-1", "thread-2"}
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("refusal", [_refusal("invalid_value"), {"message": "invalid_encrypted_content"}, {}])
 def test_another_error_never_moves_a_chat_off_the_own_sign_in(returning_chat, refusal):
     if not refusal:
@@ -80,6 +82,7 @@ def test_another_error_never_moves_a_chat_off_the_own_sign_in(returning_chat, re
     assert not agent._hub_only_threads
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_a_person_who_chose_the_own_sign_in_is_not_overruled(returning_chat):
     chat, agent = returning_chat(mode="direct")
     assert _say(chat, "one", "two") == [OWN, OWN]

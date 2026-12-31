@@ -332,6 +332,9 @@ class FakeJobHost:
         self.states[job_id] = JobStatus("gone")
         self.changed.set()
 
+    def never_began(self, job_id):
+        return False
+
     def stop_reason(self, job_id):
         return self.stop_reasons.get(job_id)
 

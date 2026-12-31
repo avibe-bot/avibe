@@ -600,12 +600,19 @@ def test_nonshrinking_merge_fails_before_another_paid_request():
         notes.merge(Provider(), ["\x01" * 2500] * 2, "avibe-bot/avibe", "v3.2.12..v3.2.13", "")
 
 
+def test_planning_covers_1400_commits_in_order():
+    commits = [(f"{i:040x}", f"Change number {i}") for i in range(1400)]
+    parts = notes.plan_parts(commits, {}, len(commits))
+    assert len(parts) == 44
+    assert [json.loads(record)["sha"] for part in parts for record in part] == [sha for sha, _ in commits]
+
+
 def test_planning_handles_700_commits_and_refuses_oversized_ranges_before_spending(fake_api):
-    commits = [(f"{i:040x}", f"Change number {i}") for i in range(2000)]
+    commits = [(f"{i:040x}", f"Change number {i}") for i in range(3000)]
     calls = fake_api(fake_notes(commits[:700]))
     generate(commits[:700])
     assert len(calls) == 23
-    with pytest.raises(notes.NotesError, match="exceeds the 48-attempt budget before generation"):
+    with pytest.raises(notes.NotesError, match="exceeds the 96-attempt budget before generation"):
         generate(commits)
     assert len(calls) == 23
 
