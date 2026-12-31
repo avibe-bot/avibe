@@ -21,6 +21,7 @@ from storage.models import state_meta
 REMEMBERED_SECONDS = 400 * 86400  # As long as a browser keeps a cookie at most.
 LINK_SECONDS = 7 * 86400
 SEEN, GONE = "seen", "gone"  # And, for the switch: storage/device_guard.py.
+EXTENSION = "browser_extension"
 _CAME_IN = (SEEN, "known")
 _TOUCH_SECONDS = 3600
 _SAYS_WHO_SECONDS = 25  # Measured 2026-12-31: 29 of 30 Desktop sign-ins named themselves within 11 seconds, the slowest in 23.
@@ -114,17 +115,26 @@ def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, dev
     return True
 
 
-def arrive_link(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device_id: str, device: Mapping[str, Any], epoch: str, now: int) -> None:
+def arrive_link(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], epoch: str, now: int) -> None:
     """The first coming of a device that has a link of its own instead of a session. Where it came from is not known here."""
     from storage import device_activity
 
     key, token = secrets.token_hex(16), secrets.token_urlsafe(32)
     conn.execute(known.insert().values(
-        key=key, binding=binding, subject=identity["sub"], email=identity["email"], browser=browser, session_id=None, device_id=device_id,
+        key=key, binding=binding, subject=identity["sub"], email=identity["email"], browser=browser, session_id=None, device_id=device["device_id"],
         kind=device["kind"], display_name=device["display_name"], standing=SEEN, recorded=1, first_at=now, last_seen=now,
         link_hash=link_hash(token), link_until=now + LINK_SECONDS))
     owe(conn, device_key=key, epoch=epoch, kind="signed_in", token=token, now=now)
-    device_activity.record(conn, kind="firstSignedIn", binding=binding, subject=identity["sub"], device=device_id, now=now, name=device["display_name"])
+    device_activity.record(conn, kind="firstSignedIn", binding=binding, subject=identity["sub"], device=device["device_id"], now=now, name=device["display_name"])
+
+
+def end_link(conn, row: Mapping[str, Any], now: int) -> None:
+    """An extension asks again by itself for as long as its link lives, so the link ends in the write that ends its device."""
+    if row["kind"] == EXTENSION:
+        from storage import device_channel_registry as channel
+
+        links = channel.links
+        channel.revoke(conn, and_(links.c.binding == row["binding"], links.c.subject == row["subject"], links.c.device_id == row["device_id"]), now)
 
 
 def recorded(conn, session_id: str) -> bool:
@@ -314,5 +324,6 @@ def use_link(conn, binding: str, token: str, now: int):
     if state == "ask":
         conn.execute(known.update().where(known.c.key == row["key"]).values(
             link_used_at=now, standing="refused" if row["standing"] == "waiting" else GONE))
+        end_link(conn, row, now)
         _owed(conn, row["key"])
     return state, row

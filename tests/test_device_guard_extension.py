@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import secrets
 import time
 from dataclasses import replace
 from uuid import uuid4
@@ -81,6 +82,10 @@ def world(link_assertion, monkeypatch):  # noqa: F811
         def answer(self, yes, at=-1):
             return self.do(device_guard.answer, key=rows(known)[at]["key"], yes=yes, by="host", device=None)
 
+        def usable(self):
+            with get_cached_sqlite_engine().connect() as conn:
+                return sum(row["link_state"] == "usable" for row in registry.read_links(conn, registry.links.c.credential_hash.is_not(None), int(time.time())))
+
         def listed(self):
             from storage import device_registry
 
@@ -135,7 +140,9 @@ def test_refused_or_never_answered_it_is_over_and_does_not_ask_by_itself(world, 
     else:
         with get_cached_sqlite_engine().begin() as conn:
             conn.execute(known.update().values(waits_until=int(time.time()) - 1))
-    assert world.comes(chrome) == "invalid_link" and world.comes(chrome) == "credential_retired"
+    if how != "a no":
+        assert world.comes(chrome) == "invalid_link"
+    assert world.comes(chrome) == "credential_retired"
     assert kinds().count("asked") == 1 and not world.listed()
     assert world.comes(world.link()) == "new_device_waits", "linked again by a person it may ask again"
 
@@ -150,26 +157,52 @@ def test_a_no_after_the_yes_ends_what_is_running(world):
     assert world.answer(False) == "no"
     with pytest.raises(channel.BrowserLinkRevoked):
         world.live(came)
-    assert not world.listed() and world.comes(chrome) == "invalid_link"
+    assert not world.listed() and world.comes(chrome) == "credential_retired"
 
 
-@pytest.mark.parametrize("been_here", [True, False])
-def test_turning_it_on_confirms_who_is_linked_now(world, been_here):
-    chrome = world.link()
+def test_turning_it_on_confirms_who_has_been_in_and_nobody_else(world):
+    chrome, never_came = world.link(), world.link()
     came = world.comes(chrome)
-    if not been_here:  # Linked by a version that wrote nothing down.
-        with get_cached_sqlite_engine().begin() as conn:
-            conn.execute(known.delete())
     assert world.turn() == 1
     row, = rows(known)
     assert (row["standing"], row["yes_by"]) == ("known", "guardOn") and world.listed() == [row["device_id"]]
     world.live(came)
-    assert world.comes(chrome) == came and world.comes(world.link()) == "new_device_waits"
-    # Off again: nobody is let in by it, but whoever comes now is asked nothing.
-    waits = world.link()
-    assert world.comes(waits) == "new_device_waits"
+    assert world.comes(chrome) == came and world.comes(never_came) == world.comes(world.link()) == "new_device_waits"
+
+
+@pytest.mark.parametrize("how", ["it still waits", "its day is over", "a no", "a late no", "the mail's link", "the mail's link after a yes"])
+def test_the_switch_going_off_and_on_lets_nobody_in(world, how):
+    """What ends a request ends the link in the same write, not when the extension happens to come again."""
+    world.turn()
+    chrome = world.link()
+    world.comes(chrome)
+    if how == "its day is over":
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(known.update().values(waits_until=int(time.time()) - 1))
+    elif how != "it still waits":
+        if how in ("a late no", "the mail's link after a yes"):
+            world.answer(True)
+        if how == "a late no":
+            world.comes(chrome)
+        if "no" in how.split():
+            assert world.answer(False) == "no"
+        else:
+            token = secrets.token_urlsafe(32)
+            with get_cached_sqlite_engine().begin() as conn:
+                conn.execute(known.update().values(link_hash=known_devices.link_hash(token)))
+                assert known_devices.use_link(conn, world.binding, token, int(time.time()))[0] == "ask"
+        assert world.usable() == 0, "at once"
     world.turn(False)
-    assert world.comes(waits).admission.link and world.comes(chrome) == came
+    assert world.usable() == 0 and world.comes(chrome) == "credential_retired"
+    assert world.turn() == 0 and world.comes(chrome) == "credential_retired" and not world.listed()
+
+
+def test_where_too_many_wait_the_next_link_ends_too(world, monkeypatch):
+    monkeypatch.setattr(device_guard, "MAX_WAITING", 1)
+    world.turn()
+    first, second = world.link(), world.link()
+    assert world.comes(first) == "new_device_waits" and world.comes(second) == "invalid_link"
+    assert world.comes(first) == "new_device_waits" and world.usable() == 1
 
 
 def test_its_links_name_is_no_browsers_cookie(world):

@@ -91,9 +91,10 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
 - **The Chrome extension** has no session here: avibe.bot vouches for its account and it holds a link of its own. The link is
   the device, known by a hash of its epoch under a prefix of its own, so nobody's cookie can stand for it. It is asked where it
   becomes ready (`authenticate_browser_link`) and again with every operation. Its first coming is told like any other;
-  waiting, it reads `new_device_waits`, keeps its link and tries again by itself. A no, or a day without an answer, retires the
-  link, for it would knock anew each day; linked again by a person, it may ask again. Turning the switch on confirms the links
-  that are usable then and writes each into the list. Where it came from is not known here, so nothing is said of it.
+  waiting, it reads `new_device_waits`, keeps its link and tries again by itself. For that reason its link never outlives
+  the answer: a no, the mail's link, the switch going off or a full waiting room retire it in the same write, a day without an
+  answer when it comes next. Linked again by a person, it may ask again. Turning the switch on confirms the extensions that
+  have been in and still can come. Where it came from is not known here, so nothing is said of it.
 
 | `standing` | Meaning |
 | --- | --- |
