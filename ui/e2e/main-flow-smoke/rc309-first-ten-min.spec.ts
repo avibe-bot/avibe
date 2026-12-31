@@ -235,6 +235,7 @@ async function fillCustomApiKeyInDialog(
   standinKey: string,
   outDir: string,
   prefix: string,
+  dialogsBefore = 0,
 ): Promise<void> {
   const dlg = page.locator('[role="dialog"]').last();
   await expect(dlg, 'Add provider dialog must be visible').toBeVisible({ timeout: 12_000 });
@@ -293,15 +294,16 @@ async function fillCustomApiKeyInDialog(
   // while in Settings -> Models it closes and immediately opens the new Provider Detail dialog!
   await expect(urlInput, 'Add API Key form must close after saving valid standin key').toHaveCount(0, { timeout: 90_000 });
   await page.waitForTimeout(400);
-  if ((await page.locator('[role="dialog"]').count()) > 0) {
+  if ((await page.locator('[role="dialog"]').count()) > dialogsBefore) {
     await captureScreen(page, outDir, `${prefix}-post-save-detail-dialog`);
-    const closeDetailBtn = page.locator('[role="dialog"] button[aria-label*="关闭"], [role="dialog"] button[aria-label*="Close"]').last();
+    const topDlg = page.locator('[role="dialog"]').last();
+    const closeDetailBtn = topDlg.locator('button[aria-label*="关闭"], button[aria-label*="Close"]').last();
     if ((await closeDetailBtn.count()) > 0 && (await closeDetailBtn.isVisible())) {
       await closeDetailBtn.click();
     } else {
       await page.keyboard.press('Escape');
     }
-    await expect(page.locator('[role="dialog"]'), 'Post-save Provider Detail dialog must close cleanly').toHaveCount(0, { timeout: 10_000 });
+    await expect(page.locator('[role="dialog"]'), 'Post-save Provider Detail dialog must close cleanly').toHaveCount(dialogsBefore, { timeout: 10_000 });
   }
 }
 
@@ -635,8 +637,9 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       notes['laterButtonDestination'] = { url: sL05.url };
 
       // Add loopback Anthropic API-key provider RIGHT THERE by clicks only!
+      const settingsDialogsBase = await page.locator('[role="dialog"]').count();
       await addKeyInSettingsBtn.click();
-      await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outSetUpLater, 'L06-settings');
+      await fillCustomApiKeyInDialog(page, ready.standin_url, ready.standin_key, outSetUpLater, 'L06-settings', settingsDialogsBase);
       await expect(page.getByText(/127\.0\.0\.1|claude-sonnet-4-5|Claude Sonnet 4\.5|已接入|可用|Connected|In Model Hub|Ready/i).first()).toBeVisible({ timeout: 30_000 });
       await captureScreen(page, outSetUpLater, 'L07a-later-provider-added');
 
@@ -646,6 +649,7 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       notes['vibeyNeededExplicitModelAddInSettings'] = vibeyNeededExplicitModelAdd;
       if (vibeyNeededExplicitModelAdd) {
         await addModelToVibeyBtn.click();
+        await expect(page.locator('[role="dialog"]')).toHaveCount(settingsDialogsBase + 1, { timeout: 12_000 });
         const modelDlg = page.locator('[role="dialog"]').last();
         await expect(modelDlg, 'Add model dialog must open for Vibey').toBeVisible({ timeout: 12_000 });
         await captureScreen(page, outSetUpLater, 'L07b-add-model-dialog');
@@ -655,7 +659,7 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         const saveModelBtn = modelDlg.locator('button').filter({ hasText: /^(添加|保存|确认|完成|Add|Save|Confirm|Done)/i }).last();
         await expect(saveModelBtn).toBeEnabled({ timeout: 10_000 });
         await saveModelBtn.click();
-        await expect(modelDlg, 'Add model dialog must close after assigning claude-sonnet-4-5 to Vibey').toHaveCount(0, { timeout: 20_000 });
+        await expect(page.locator('[role="dialog"]'), 'Add model dialog must close after assigning claude-sonnet-4-5 to Vibey').toHaveCount(settingsDialogsBase, { timeout: 20_000 });
         await captureScreen(page, outSetUpLater, 'L07c-vibey-model-assigned');
       }
 
