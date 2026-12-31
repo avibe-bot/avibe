@@ -516,7 +516,7 @@ export function PasskeysDialog({ open, onOpenChange, keys, canCreate, asking = n
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        ref={sheet} className="sm:max-w-md" closeLabel={t('common.close')}
+        ref={sheet} className="outline-none sm:max-w-md" closeLabel={t('common.close')}
         // Not on the first 「删除」; and a key that is held down presses once.
         onOpenAutoFocus={(event) => { event.preventDefault(); sheet.current?.focus(); }}
         onKeyDown={(event) => { if (event.repeat && event.key === 'Enter') event.preventDefault(); }}

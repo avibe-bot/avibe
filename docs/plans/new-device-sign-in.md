@@ -113,8 +113,12 @@ For when none of his devices is with him and he is not at the computer. Approved
   Everything stands behind the `#`, out of every log, and leaves the address bar first. A yes is the same as any other:
   the device signs in once more through the ordinary door.
 - **An answer in a browser that did not ask** is the sign that somebody else is at the door. That request ends before
-  anything is said; then, once, he reads which device it was, for which account, when and from which country.
+  anything is said; then, once, he reads which device it was, for which account, when and from which country. It errs
+  towards the warning: a link of a stranger's making shows it too, and so does a second tab of the same browser that
+  brings its answer after the first one has gone in.
 - **For whom**: the owner's own account only, and only once a key was made. The waiting page tells nobody how many there are.
+  Limit: whoever knows the address can learn whether there is one, for an answer of his own making is met with a warning
+  only where a key exists.
   Five wrong answers end this way for that request; the others stay.
 - **Making one** is for the person at the computer that runs Avibe, through its own pages at `127.0.0.1`: never an Agent,
   never through the tunnel. At most five. Notice and mail tell him of each (kind `passkey`); this mail is kept for 30 days,

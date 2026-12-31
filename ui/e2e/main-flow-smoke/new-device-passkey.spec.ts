@@ -159,6 +159,8 @@ test.describe.serial('his passkey lets in the new device that asked, and no othe
 
   test('with nothing else at hand a new device gets in by it', async () => {
     const phone = await knock();
+    // It is never the only way: the two there were stand beside it.
+    await expect(phone.locator('[data-wait-way]')).toHaveCount(3);
     await phone.locator('[data-wait-passkey]').click();
     await touch(phone);
     await phone.waitForURL((url) => url.host === NAME && !url.pathname.startsWith('/new-device') && !url.pathname.startsWith('/auth/'), { timeout: 30_000 });

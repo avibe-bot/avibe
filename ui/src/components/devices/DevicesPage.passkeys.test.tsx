@@ -157,6 +157,15 @@ it('says what became of it where the word was lost: taken away, and made', async
   expect(sheet.getByText('刚刚创建')).toBeTruthy();
 });
 
+it('does not send him to the computer he sits at while the list is still on its way', async () => {
+  vi.spyOn(devicesApi, 'keepPasskey').mockResolvedValue('new');
+  vi.spyOn(devicesApi, 'passkeys').mockImplementation(() => new Promise(() => {}));
+  await mount(`/settings/devices/passkey#${btoa(JSON.stringify(answer)).replaceAll('=', '')}`);
+  const sheet = within(await screen.findByRole('dialog'));
+  expect(sheet.queryByText('只能在运行 Avibe 的电脑上创建。')).toBeNull();
+  expect(sheet.queryByRole('button', { name: '创建通行密钥' })).toBeNull();
+});
+
 it('says it where he is, if he has closed the sheet before the answer', async () => {
   let refuse!: () => void;
   vi.spyOn(devicesApi, 'keepPasskey').mockImplementation(() => new Promise((resolve) => { refuse = () => resolve(null); }));
