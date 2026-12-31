@@ -881,17 +881,19 @@ async def _refused(store, handler):
     return sent
 
 
-async def _opened_without_a_model(store, handler):
+async def _opened_without_a_model(store, handler, *more):
     """A mailbox opened first and its line refused; then the update to this version, whose lane begins anew."""
     with store.engine.begin() as conn:
         mail_lines.mailbox(conn, "bob", mail_lines.OPENED, "bob@home")
+        for line in more:
+            mail_lines.enqueue(conn, "bob", line)
     return await _refused(store, handler), MailNoticeHandler(handler.manager)
 
 
-@pytest.mark.parametrize("beside", ["nothing", "letters", "a later line"])
+@pytest.mark.parametrize("beside", ["nothing", "letters", "a line that waited behind it", "a later line"])
 async def test_a_line_refused_before_there_was_a_model_is_taken_back_once(mailbox, beside):
     store, handler = mailbox
-    first, handler = await _opened_without_a_model(store, handler)
+    first, handler = await _opened_without_a_model(store, handler, *(["Told next."] if beside == "a line that waited behind it" else []))
     if beside == "letters":
         _send(store), _send(store)
     elif beside == "a later line":
@@ -916,6 +918,30 @@ async def test_a_refused_count_is_taken_back_and_says_what_is_unread_by_then(mai
     assert {row["state"] for row in _rows(store.engine) if row["id"] == old["id"]} == {"retired"}
     await _stop_notice(handler, turn)
     assert not _items(handler)
+
+
+async def test_a_refused_count_whose_letters_are_read_by_then_says_nothing_more(mailbox):
+    store, handler = mailbox
+    _send(store)
+    old = await _refused(store, handler)
+    assert _read_letters(store, "bob")
+    handler = MailNoticeHandler(handler.manager)
+    item, = _items(handler)  # It still stands in front.
+    await handler.process(item)
+    assert {row["id"]: row["state"] for row in _rows(store.engine)} == {old["id"]: "retired"} and not _items(handler)
+    _send(store)
+    await _accept_notice(store, handler, expected=mail_notice_text(1))
+
+
+@pytest.mark.parametrize("count, unfetched", [(1, 0), (12, 0), (0, 1), (3, 2)])
+def test_a_count_is_told_from_a_line(count, unfetched):
+    from core.agent_input import counts_letters
+    from core.mail_own import NOT_HIS
+
+    assert counts_letters(mail_failure_notice_text(count, unfetched))
+    assert not count or counts_letters(mail_notice_text(count)) and counts_letters(mail_notice_text(count, outside=count, unproven=1))
+    assert not any(counts_letters(line.format(address="3@7", note='"9 letters "', to="5@1", avibe="7")) for line in (
+        mail_lines.OPENED, mail_lines.ADDED, mail_lines.ADDED_NOTE, mail_lines.CLOSED, mail_lines.REMOVED, mail_lines.FRIEND, mail_lines.DECLINED, NOT_HIS))
 
 
 async def test_what_is_taken_back_never_goes_into_a_turn_that_has_just_begun(mailbox):

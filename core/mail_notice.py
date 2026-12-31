@@ -13,7 +13,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from config.v2_config import hub_supply_block
 from core import mail_failures, mail_lines, mail_names
-from core.agent_input import mail_failure_notice_text, mail_notice_text
+from core.agent_input import counts_letters, mail_failure_notice_text, mail_notice_text
 from core.bots import BOT_BACKEND
 from storage.agent_session_rows import bot_session_id_for_handle, reserve_write_lock
 from core.inbox_events import bus
@@ -229,16 +229,14 @@ def _stuck(head: dict | None) -> bool:
 
 
 def _take_back(manager: SessionTurnManager, conn: Connection, bot: str) -> None:
-    """It is owed again, and goes out like any other: to an idle partner, and with what is unread by then. A count has its marker, which
-    says how often it may be repeated. A line has only itself."""
+    """It is owed again, and goes out like any other, to an idle partner. A line has only itself. A count is gone with this: what is unread
+    by now, and how often it may be repeated, its marker knows, or there is none any more because all of it was read."""
     sid = bot_session_id_for_handle(conn, bot)
     head = deliveries.ordering_head(conn, sid)
     if not _stuck(head) or not manager._retire_delivery_not_written(conn, sid, head["id"], reason="mail_notice_taken_back"):
         return
-    markers = conn.scalars(select(records.c.payload_json).where(records.c.id.in_((_notice_id(bot), mail_failures.marker_id(bot)))))
-    if head["id"] not in {_marker_payload(raw).get("delivery_id") for raw in markers}:
-        at = datetime.fromisoformat(head["submitted_at"].replace("Z", "+00:00")).isoformat()  # As the lines write it: they are put in order as text.
-        mail_lines.give_back(conn, bot, head["dispatch_text"], at)
+    if not counts_letters(head["dispatch_text"]):
+        mail_lines.give_back(conn, bot, head["dispatch_text"])
 
 
 class MailNoticeHandler:

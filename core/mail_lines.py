@@ -16,7 +16,7 @@ CLOSED = "Your mailbox was closed. `vibe inbox --all` and `vibe outbox --all` st
 REMOVED = "Your address {address} was removed."
 FRIEND = "New in your user's contacts: {to}."
 DECLINED = "Your user did not add {to}."
-_AGAIN = "again:"
+_AGAIN, _FIRST = "again:", "1970-01-01T00:00:00+00:00"
 
 
 def _queue(bot: str):
@@ -48,19 +48,20 @@ def mailbox(conn: Connection, bot: str, template: str, address="", note=None, *,
     enqueue(conn, bot, template.format(address=address, note=note), slot=slot)
 
 
-def enqueue(conn: Connection, bot: str, line: str, *, slot=None, at: str | None = None) -> None:
+def enqueue(conn: Connection, bot: str, line: str, *, slot=None, due: str | None = None) -> None:
     from core.mail import _now
 
     # An empty origin cannot be a pairing. Group by Bot for the indexed
     # notice scan; equal timestamps are FIFO by SQLite's index rowid suffix.
-    now, uid = at or _now().isoformat(), str(uuid4())
+    now, uid = _now().isoformat(), str(uuid4())
     conn.execute(work.insert().values(**_queue(bot), slot=slot or uid,
-                                      id=uid, created_at=now, due_at=now, payload_json=json.dumps(line)))
+                                      id=uid, created_at=now, due_at=due or now, payload_json=json.dumps(line)))
 
 
-def give_back(conn: Connection, bot: str, line: str, at: str) -> None:
-    """One that was refused before it was read. It goes in the place it had, and once more only: `given_back` says of the next one that it is such a line."""
-    enqueue(conn, bot, line, slot=_AGAIN + str(uuid4()), at=at)
+def give_back(conn: Connection, bot: str, line: str) -> None:
+    """One that was refused before it was read. It was the first to go, so it stands before all that wait, and goes once more only:
+    `given_back` says of the next one that it is such a line."""
+    enqueue(conn, bot, line, slot=_AGAIN + str(uuid4()), due=_FIRST)
 
 
 def pending(bot: str):
