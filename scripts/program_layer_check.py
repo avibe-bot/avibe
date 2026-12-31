@@ -192,7 +192,8 @@ class App:
             rows = self.ask("GET", "/api/dependencies?id=avault&id=model-hub-engine")["deps"]
             return {"avault", "model-hub-engine"} <= {row["id"] for row in rows if row.get("installed") and row.get("status") == "ready"}
 
-        self.until("the Model Hub is ready", helpers, 240)
+        self.until("the Model Hub is installed", helpers, 240)
+        self.until("the Model Hub answers", lambda: "sources" in self.ask("GET", "/api/models/sources"), 180)
         source = Source(self.root)
         source.done.set()  # No tool call: the first request is answered with the final text.
         source.configure(self.ask)
