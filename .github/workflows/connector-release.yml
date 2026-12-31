@@ -1,0 +1,479 @@
+name: connector-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Full lowercase SHA of the dispatch master commit or a proven ancestor"
+        required: true
+        type: string
+      build_run_id:
+        description: "Successful five-platform master avibe-connector run ID"
+        required: true
+        type: string
+      build_attempt:
+        description: "Exact complete producer attempt (no inherited jobs)"
+        required: true
+        type: string
+      release_tag:
+        description: "connector-runtime-v<upstream-version>-<positive-revision>"
+        required: true
+        type: string
+      publish:
+        description: "Publish only after owner approval; false prepares unsigned candidate only"
+        type: boolean
+        default: false
+      confirmation:
+        description: "For publication: publish <tag> <source_sha> <run_id>/<attempt>"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: connector-release-${{ inputs.release_tag || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.repository == 'avibe-bot/avibe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+      upstream_version: ${{ steps.prepare.outputs.upstream_version }}
+      darwin_arm64_artifact_id: ${{ steps.prepare.outputs.darwin_arm64_artifact_id }}
+      darwin_arm64_sha256: ${{ steps.prepare.outputs.darwin_arm64_sha256 }}
+      darwin_x64_artifact_id: ${{ steps.prepare.outputs.darwin_x64_artifact_id }}
+      darwin_x64_sha256: ${{ steps.prepare.outputs.darwin_x64_sha256 }}
+      win32_x64_artifact_id: ${{ steps.prepare.outputs.win32_x64_artifact_id }}
+      win32_x64_sha256: ${{ steps.prepare.outputs.win32_x64_sha256 }}
+      linux_arm64_sha256: ${{ steps.prepare.outputs.linux_arm64_sha256 }}
+      linux_x64_sha256: ${{ steps.prepare.outputs.linux_x64_sha256 }}
+      notices_sha256: ${{ steps.prepare.outputs.notices_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      # Trusted code runs at github.sha; the helper restores only source.json from source_sha.
+      - name: Prove immutable source, full backstop, tag absence, and all five unsigned artifacts
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source_sha }}
+          TAG: ${{ inputs.release_tag }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          ATTEMPT: ${{ inputs.build_attempt }}
+          PUBLISH: ${{ inputs.publish }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          set -euo pipefail
+          python -I scripts/connector_release.py prepare \
+            --source "$SOURCE" --tag "$TAG" --run-id "$RUN_ID" --attempt "$ATTEMPT" \
+            --publish "$PUBLISH" --confirmation "$CONFIRMATION" \
+            --output "$RUNNER_TEMP/prepared/assets" --github-output "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: connector-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prepared/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  sign-macos:
+    needs: [prepare]
+    if: inputs.publish == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.repository == 'avibe-bot/avibe'
+    environment: desktop-updater
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      darwin_arm64_sha256: ${{ steps.sign.outputs.darwin_arm64_sha256 }}
+      darwin_x64_sha256: ${{ steps.sign.outputs.darwin_x64_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts
+            desktop/scripts
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Fetch and verify unsigned macOS binaries before importing signing identity
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source_sha }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          ARM64_ARTIFACT_ID: ${{ needs.prepare.outputs.darwin_arm64_artifact_id }}
+          ARM64_SHA256: ${{ needs.prepare.outputs.darwin_arm64_sha256 }}
+          X64_ARTIFACT_ID: ${{ needs.prepare.outputs.darwin_x64_artifact_id }}
+          X64_SHA256: ${{ needs.prepare.outputs.darwin_x64_sha256 }}
+        run: |
+          set -euo pipefail
+          python -I scripts/connector_release.py fetch-unsigned \
+            --source "$SOURCE" --run-id "$RUN_ID" --artifact-id "$ARM64_ARTIFACT_ID" \
+            --target darwin-arm64 --expected-sha256 "$ARM64_SHA256" \
+            --output "$RUNNER_TEMP/unsigned-macos/cloudflared-darwin-arm64"
+          python -I scripts/connector_release.py fetch-unsigned \
+            --source "$SOURCE" --run-id "$RUN_ID" --artifact-id "$X64_ARTIFACT_ID" \
+            --target darwin-x64 --expected-sha256 "$X64_SHA256" \
+            --output "$RUNNER_TEMP/unsigned-macos/cloudflared-darwin-x64"
+
+      - name: Import Developer ID signing and notarization credentials
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          python -I scripts/connector_macos_signing.py import-identity \
+            --env-file "$GITHUB_ENV" --work-dir "$RUNNER_TEMP/apple-signing"
+
+      # Never execute either artifact inside this privileged signer job.
+      - name: Sign and notarize both macOS binaries without executing them
+        id: sign
+        shell: bash
+        env:
+          ARM64_SHA256: ${{ needs.prepare.outputs.darwin_arm64_sha256 }}
+          X64_SHA256: ${{ needs.prepare.outputs.darwin_x64_sha256 }}
+        run: |
+          set -euo pipefail
+          python -I scripts/connector_macos_signing.py sign-pair \
+            --arm64-input "$RUNNER_TEMP/unsigned-macos/cloudflared-darwin-arm64" \
+            --arm64-expected-sha256 "$ARM64_SHA256" \
+            --x64-input "$RUNNER_TEMP/unsigned-macos/cloudflared-darwin-x64" \
+            --x64-expected-sha256 "$X64_SHA256" \
+            --output-dir "$RUNNER_TEMP/signed-macos" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload signed macOS binaries and notarization receipt
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: connector-signed-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed-macos/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Remove temporary Apple signing material and staged binaries
+        if: always()
+        shell: bash
+        run: |
+          python -I scripts/connector_macos_signing.py cleanup --work-dir "$RUNNER_TEMP/apple-signing"
+          rm -rf -- "$RUNNER_TEMP/unsigned-macos" "$RUNNER_TEMP/signed-macos"
+
+  sign-windows:
+    needs: [prepare]
+    if: inputs.publish == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.repository == 'avibe-bot/avibe'
+    environment: windows-signing
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      win32_x64_sha256: ${{ steps.sign.outputs.signed-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts
+            .github/actions/certum-sign
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Fetch and verify unsigned Windows binary before Certum signing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source_sha }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          ARTIFACT_ID: ${{ needs.prepare.outputs.win32_x64_artifact_id }}
+          EXPECTED_SHA256: ${{ needs.prepare.outputs.win32_x64_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -I scripts/connector_release.py fetch-unsigned `
+            --source "$env:SOURCE" `
+            --run-id "$env:RUN_ID" `
+            --artifact-id "$env:ARTIFACT_ID" `
+            --target win32-x64 `
+            --expected-sha256 "$env:EXPECTED_SHA256" `
+            --output "$env:RUNNER_TEMP/unsigned-windows/cloudflared-win32-x64.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Unsigned Windows binary fetch or verification failed' }
+
+      # Never execute the artifact inside this privileged signer job.
+      - name: Sign and verify Windows PE with shared Certum action
+        id: sign
+        uses: ./.github/actions/certum-sign
+        with:
+          input-path: ${{ runner.temp }}/unsigned-windows/cloudflared-win32-x64.exe
+          expected-sha256: ${{ needs.prepare.outputs.win32_x64_sha256 }}
+          checkout-sha: ${{ github.sha }}
+          output-directory: ${{ runner.temp }}/signed-windows
+          certum-username: ${{ secrets.CERTUM_USERNAME }}
+          certum-totp-seed: ${{ secrets.CERTUM_TOTP_SEED }}
+          github-token: ${{ github.token }}
+
+      - name: Upload signed Windows binary
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: connector-signed-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed-windows/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  smoke-signed-darwin-arm64:
+    needs: [prepare, sign-macos]
+    if: inputs.publish == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.repository == 'avibe-bot/avibe'
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      smoked_sha256: ${{ steps.smoke.outputs.smoked_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts
+            desktop/scripts
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign-macos.outputs.artifact_id || 'missing-id' }}
+          path: ${{ runner.temp }}/signed-macos
+          digest-mismatch: error
+
+      - name: Verify signed darwin-arm64 code seal and run unprivileged native smoke
+        id: smoke
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.sign-macos.outputs.darwin_arm64_sha256 }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -I scripts/connector_macos_signing.py verify-signed \
+            --binary "$RUNNER_TEMP/signed-macos/cloudflared-darwin-arm64" \
+            --target darwin-arm64 \
+            --expected-sha256 "$EXPECTED_SHA256"
+          python -I scripts/connector_release.py verify-smoke \
+            --binary "$RUNNER_TEMP/signed-macos/cloudflared-darwin-arm64" \
+            --target darwin-arm64 \
+            --expected-sha256 "$EXPECTED_SHA256" \
+            --expected-version "$EXPECTED_VERSION" \
+            --github-output "$GITHUB_OUTPUT"
+
+  smoke-signed-darwin-x64:
+    needs: [prepare, sign-macos]
+    if: inputs.publish == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.repository == 'avibe-bot/avibe'
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      smoked_sha256: ${{ steps.smoke.outputs.smoked_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts
+            desktop/scripts
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign-macos.outputs.artifact_id || 'missing-id' }}
+          path: ${{ runner.temp }}/signed-macos
+          digest-mismatch: error
+
+      - name: Verify signed darwin-x64 code seal and run unprivileged native smoke
+        id: smoke
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.sign-macos.outputs.darwin_x64_sha256 }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -I scripts/connector_macos_signing.py verify-signed \
+            --binary "$RUNNER_TEMP/signed-macos/cloudflared-darwin-x64" \
+            --target darwin-x64 \
+            --expected-sha256 "$EXPECTED_SHA256"
+          python -I scripts/connector_release.py verify-smoke \
+            --binary "$RUNNER_TEMP/signed-macos/cloudflared-darwin-x64" \
+            --target darwin-x64 \
+            --expected-sha256 "$EXPECTED_SHA256" \
+            --expected-version "$EXPECTED_VERSION" \
+            --github-output "$GITHUB_OUTPUT"
+
+  smoke-signed-win32-x64:
+    needs: [prepare, sign-windows]
+    if: inputs.publish == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.repository == 'avibe-bot/avibe'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      smoked_sha256: ${{ steps.smoke.outputs.smoked_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign-windows.outputs.artifact_id || 'missing-id' }}
+          path: ${{ runner.temp }}/signed-windows
+          digest-mismatch: error
+
+      - name: Verify signed win32-x64 Authenticode and run unprivileged native smoke
+        id: smoke
+        shell: pwsh
+        env:
+          EXPECTED_SHA256: ${{ needs.sign-windows.outputs.win32_x64_sha256 }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = "$env:RUNNER_TEMP/signed-windows/cloudflared-win32-x64.exe"
+          ./scripts/verify-certum.ps1 -Path $binary
+          python -I scripts/connector_release.py verify-smoke `
+            --binary $binary `
+            --target win32-x64 `
+            --expected-sha256 "$env:EXPECTED_SHA256" `
+            --expected-version "$env:EXPECTED_VERSION" `
+            --github-output "$env:GITHUB_OUTPUT"
+          if ($LASTEXITCODE -ne 0) { throw 'Signed Windows binary smoke failed' }
+
+  publish:
+    needs:
+      - prepare
+      - sign-macos
+      - sign-windows
+      - smoke-signed-darwin-arm64
+      - smoke-signed-darwin-x64
+      - smoke-signed-win32-x64
+    if: inputs.publish == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.repository == 'avibe-bot/avibe'
+    environment: connector-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign-macos.outputs.artifact_id || 'missing-id' }}
+          path: ${{ runner.temp }}/signed-macos
+          digest-mismatch: error
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign-windows.outputs.artifact_id || 'missing-id' }}
+          path: ${{ runner.temp }}/signed-windows
+          digest-mismatch: error
+
+      - name: Re-prove unsigned inputs, bind signed and smoked SHA-256s, publish non-latest, and read back public bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source_sha }}
+          TAG: ${{ inputs.release_tag }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          ATTEMPT: ${{ inputs.build_attempt }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          DARWIN_ARM64_SIGNED_SHA256: ${{ needs.sign-macos.outputs.darwin_arm64_sha256 }}
+          DARWIN_X64_SIGNED_SHA256: ${{ needs.sign-macos.outputs.darwin_x64_sha256 }}
+          WIN32_X64_SIGNED_SHA256: ${{ needs.sign-windows.outputs.win32_x64_sha256 }}
+          DARWIN_ARM64_SMOKED_SHA256: ${{ needs.smoke-signed-darwin-arm64.outputs.smoked_sha256 }}
+          DARWIN_X64_SMOKED_SHA256: ${{ needs.smoke-signed-darwin-x64.outputs.smoked_sha256 }}
+          WIN32_X64_SMOKED_SHA256: ${{ needs.smoke-signed-win32-x64.outputs.smoked_sha256 }}
+        run: |
+          set -euo pipefail
+          python -I scripts/connector_release.py publish \
+            --source "$SOURCE" --tag "$TAG" --run-id "$RUN_ID" --attempt "$ATTEMPT" \
+            --confirmation "$CONFIRMATION" \
+            --output "$RUNNER_TEMP/published/assets" \
+            --macos-signed-dir "$RUNNER_TEMP/signed-macos" \
+            --windows-signed-dir "$RUNNER_TEMP/signed-windows" \
+            --darwin-arm64-signed-sha256 "$DARWIN_ARM64_SIGNED_SHA256" \
+            --darwin-x64-signed-sha256 "$DARWIN_X64_SIGNED_SHA256" \
+            --win32-x64-signed-sha256 "$WIN32_X64_SIGNED_SHA256" \
+            --darwin-arm64-smoked-sha256 "$DARWIN_ARM64_SMOKED_SHA256" \
+            --darwin-x64-smoked-sha256 "$DARWIN_X64_SMOKED_SHA256" \
+            --win32-x64-smoked-sha256 "$WIN32_X64_SMOKED_SHA256"
+
+      - name: Preserve public readback and manifest proposal (never edit consumer pin)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: connector-public-readback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/published/public-readback.json
+            ${{ runner.temp }}/published/cloudflared_runtime_manifest.proposal.json
+          if-no-files-found: error
+          retention-days: 90

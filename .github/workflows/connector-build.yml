@@ -1,0 +1,110 @@
+name: avibe-connector
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - packaging/connector/**
+      - scripts/connector_release.py
+      - .github/workflows/connector-build.yml
+  pull_request:
+    paths:
+      - packaging/connector/**
+      - scripts/connector_release.py
+      - .github/workflows/connector-build.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  # Cancel superseded PR runs; never cancel or serialize master push or manual dispatch.
+  group: avibe-connector-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-test:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+          - target: linux-x64
+            os: ubuntu-24.04
+          - target: darwin-arm64
+            os: macos-26
+          - target: darwin-x64
+            os: macos-26-intel
+          - target: win32-x64
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Read pinned Go toolchain from source.json
+        id: source
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          cfg = json.loads(Path("packaging/connector/source.json").read_text(encoding="utf-8"))
+          go_version = cfg["go_version"]
+          if not isinstance(go_version, str) or not re.fullmatch(r"[1-9][0-9]*\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?", go_version):
+              raise SystemExit(f"invalid go_version: {go_version!r}")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+              out.write(f"go_version={go_version}\n")
+          PY
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.source.outputs.go_version }}
+          check-latest: false
+          cache: false
+
+      - name: Build and run native connector tests
+        env:
+          TARGET: ${{ matrix.target }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/connector-artifact"
+          python packaging/connector/build.py --output "$RUNNER_TEMP/connector-artifact" --target "$TARGET"
+
+      - name: Verify build output contract
+        env:
+          TARGET: ${{ matrix.target }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python -I scripts/connector_release.py check-output \
+            --directory "$RUNNER_TEMP/connector-artifact" \
+            --target "$TARGET" \
+            --source-sha "$SOURCE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT"
+
+      - name: Upload unsigned build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: avibe-connector-${{ matrix.target }}-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/connector-artifact/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
