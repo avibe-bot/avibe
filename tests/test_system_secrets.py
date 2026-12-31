@@ -1,6 +1,7 @@
 """Contract tests for config credential identity and passive, secret-free reads."""
 
 import json
+import os
 
 import pytest
 
@@ -499,6 +500,25 @@ def test_detached_reader_rotation_unpair_and_missing_current(custody):
     store.delete_and_commit([SLACK])
     result = store.resolve(detached)
     assert not result.values and not result.errors
+
+
+def test_a_stored_credential_is_replaced_where_utime_cannot_spare_links(custody, monkeypatch):
+    """Windows: `os.utime` raises as soon as it is asked not to follow links, so no stored key could be replaced."""
+    touched, real = [], os.utime
+
+    def utime(path, *args, follow_symlinks=True, **kwargs):
+        if not follow_symlinks:
+            raise NotImplementedError("utime: follow_symlinks unavailable on this platform")
+        touched.append(path)
+        real(path, *args, **kwargs)
+
+    store, _ = custody
+    store.put_and_commit({SLACK: "xoxb-before-fixture"})
+    before = store.path(SLACK, V2Config.load(store.config_path).slack.bot_token_generation)
+    monkeypatch.setattr(os, "utime", utime)
+    store.put_and_commit({SLACK: "xoxb-after-fixture"})
+    assert touched == [before] and before.is_file()
+    assert store.resolve(V2Config.load(store.config_path)).values == {SLACK: "xoxb-after-fixture"}
 
 
 def test_seal_paused_before_publication_gc_and_stale_guard(custody, monkeypatch):
