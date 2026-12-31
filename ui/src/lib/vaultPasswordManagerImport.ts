@@ -1107,11 +1107,12 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
     if (Array.isArray(rawItem.fields)) {
       for (const customField of rawItem.fields) {
         if (!isRecord(customField)) continue;
-        // Bitwarden field types: 0 = Text, 1 = Hidden, 2 = Boolean, 3 = Linked (skip linked).
-        const fieldTypeNum = typeof customField.type === 'number' ? customField.type : -1;
-        if (fieldTypeNum !== 0 && fieldTypeNum !== 1 && fieldTypeNum !== 2) continue;
-        if (customField.value == null) continue;
-        const value = typeof customField.value === 'string' ? customField.value : String(customField.value);
+        // Bitwarden field types: 0 = Text, 1 = Hidden, 2 = Boolean, 3 = Linked. A linked field points at
+        // another field and has no value of its own; any other kind that carries a value is kept.
+        if (customField.type === 3) continue;
+        const rawValue = customField.value;
+        if (typeof rawValue !== 'string' && typeof rawValue !== 'number' && typeof rawValue !== 'boolean') continue;
+        const value = String(rawValue);
         if (!value) continue;
         const label = asTrimmedString(customField.name) || 'field';
         rawFields.push({ rawKey: label, sourceLabel: label, value });
@@ -1263,6 +1264,7 @@ function splitBitwardenCsvUris(raw: string): string[] {
  * of several lines continues on the lines that follow, so a line that does not begin a field belongs to
  * the value before it, exactly as it stands: empty, or ending in a colon. Only a line shaped like
  * `name: value` inside a value cannot be told from a new field; the JSON export has no such doubt.
+ * A cell that does not begin with a field at all comes in whole, as one field named `fields`.
  */
 function parseBitwardenCsvFieldsColumn(raw: string): Array<{ key: string; value: string }> {
   if (!raw) return [];
@@ -1276,11 +1278,30 @@ function parseBitwardenCsvFieldsColumn(raw: string): Array<{ key: string; value:
       parsed.push({ key, value: line.slice(colonSpaceIdx + 2) });
     } else if (parsed.length > 0) {
       parsed[parsed.length - 1].value += `\n${line}`;
+    } else if (line.trim()) {
+      // The cell does not begin with a field, so it is not what the exporter writes: kept whole.
+      return [{ key: 'fields', value: raw }];
     }
   }
 
   return parsed.filter((entry) => entry.value.length > 0);
 }
+
+/** The columns of a Bitwarden CSV this reader reads, or leaves out on purpose (`favorite`, `reprompt`). */
+const BITWARDEN_CSV_COLUMNS = new Set([
+  'folder',
+  'favorite',
+  'type',
+  'name',
+  'notes',
+  'fields',
+  'reprompt',
+  'login_uri',
+  'login_username',
+  'login_password',
+  'login_totp',
+  'collections',
+]);
 
 function parseBitwardenCsvRows(headers: readonly string[], dataRows: readonly string[][]): ParsedPasswordManagerImport {
   if (dataRows.length === 0) {
@@ -1290,7 +1311,12 @@ function parseBitwardenCsvRows(headers: readonly string[], dataRows: readonly st
   const colIndex = new Map<string, number>();
   headers.forEach((header, idx) => {
     const key = header.trim().toLowerCase();
-    if (key && !colIndex.has(key)) colIndex.set(key, idx);
+    if (!key) return;
+    // Bitwarden's columns are fixed; of two with one name, one would be read and the other dropped.
+    if (colIndex.has(key)) {
+      throw new PasswordManagerImportError('malformed_csv', 'Bitwarden CSV export names a column twice.');
+    }
+    colIndex.set(key, idx);
   });
 
   const cell = (row: readonly string[], col: string): string => {
@@ -1363,6 +1389,13 @@ function parseBitwardenCsvRows(headers: readonly string[], dataRows: readonly st
       rawFields.push({ rawKey: custom.key, sourceLabel: custom.key, value: custom.value });
     }
 
+    // A column this reader does not know is kept as a field, not dropped.
+    for (const [key, idx] of colIndex) {
+      if (BITWARDEN_CSV_COLUMNS.has(key) || !row[idx]) continue;
+      const label = headers[idx].trim();
+      rawFields.push({ rawKey: label, sourceLabel: label, value: row[idx] });
+    }
+
     const rawTags: string[] = [];
     const folder = cell(row, 'folder').trim();
     if (folder) rawTags.push(folder);
@@ -1411,23 +1444,9 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
   }
 
   const normalizedHeaders = headers.map((h) => h.trim().toLowerCase());
-  const KNOWN_META_COLUMNS = new Set([
-    'title',
-    'username',
-    'password',
-    'otpauth',
-    'one-time password',
-    'totp',
-    'url',
-    'website',
-    'notes',
-    'type',
-    'tags',
-    'favorite',
-    'archived',
-    'trashed',
-    'vault',
-  ]);
+  // What an item is, not what it holds, and the addresses, which have their own loop. Every other cell
+  // with a value is either read below or kept as a field: a second `password` column is not dropped.
+  const NOT_FIELD_COLUMNS = new Set(['title', 'url', 'website', 'type', 'tags', 'favorite', 'archived', 'trashed', 'vault']);
 
   const items: ParsedImportItem[] = [];
   const skipped: SkippedImportItem[] = [];
@@ -1435,10 +1454,12 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
   let totalRows = 0;
 
   for (const row of dataRows) {
+    const readColumns = new Set<number>();
     const getFirst = (names: readonly string[]): string => {
       for (const name of names) {
         const idx = normalizedHeaders.indexOf(name);
         if (idx >= 0 && idx < row.length && row[idx].length > 0) {
+          readColumns.add(idx);
           return row[idx];
         }
       }
@@ -1512,10 +1533,10 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
       rawFields.push({ rawKey: 'notes', sourceLabel: 'notes', value: notes, coreField: true });
     }
 
-    // Preserve any extra custom CSV columns as encrypted fields.
+    // Every other column that holds a value is kept as an encrypted field.
     for (let idx = 0; idx < normalizedHeaders.length; idx += 1) {
       const col = normalizedHeaders[idx];
-      if (!col || KNOWN_META_COLUMNS.has(col)) continue;
+      if (!col || readColumns.has(idx) || NOT_FIELD_COLUMNS.has(col)) continue;
       const cellVal = idx < row.length ? row[idx] : '';
       if (!cellVal) continue;
       const originalHeader = headers[idx].trim() || col;
@@ -1565,6 +1586,29 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
   };
 }
 
+/**
+ * The rows must be a table: each as wide as the header, and no value in a column that has no name. A cell
+ * is found by its column's place, so one comma too many or too few would put a value under another name
+ * or drop it. Such a file is refused whole; no cell's content goes into the message.
+ */
+function assertCsvTable(headers: readonly string[], dataRows: readonly string[][]): void {
+  const namelessColumns = headers.flatMap((header, idx) => (header.trim() ? [] : [idx]));
+  dataRows.forEach((row, rowIdx) => {
+    if (row.length !== headers.length) {
+      throw new PasswordManagerImportError(
+        'malformed_csv',
+        `CSV data row ${rowIdx + 1} has ${row.length} columns where the header has ${headers.length}.`,
+      );
+    }
+    if (namelessColumns.some((idx) => row[idx].length > 0)) {
+      throw new PasswordManagerImportError(
+        'malformed_csv',
+        `CSV data row ${rowIdx + 1} has a value in a column without a name.`,
+      );
+    }
+  });
+}
+
 function parseCsvText(text: string): ParsedPasswordManagerImport {
   const rows = parseCsvRows(text);
   const [headers, ...dataRows] = rows;
@@ -1575,6 +1619,7 @@ function parseCsvText(text: string): ParsedPasswordManagerImport {
       'CSV headers do not match 1Password or Bitwarden export formats.',
     );
   }
+  assertCsvTable(headers, dataRows);
   return format === 'bitwarden_csv'
     ? parseBitwardenCsvRows(headers, dataRows)
     : parseOnePasswordCsvRows(headers, dataRows);

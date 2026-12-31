@@ -505,6 +505,9 @@ describe('Bitwarden .json parser', () => {
             { name: 'Admin Flag', value: 'true', type: 2 },
             { name: 'Empty Field', value: '', type: 0 },
             { name: 'Linked Username', value: null, type: 3, linkedId: 100 },
+            { name: 'Linked With Value', value: 'never read', type: 3, linkedId: 101 },
+            { name: 'Later Kind', value: 'kept-all-the-same', type: 7 },
+            { name: 'Object Value', value: { nested: true }, type: 0 },
           ],
           login: {
             username: 'octo-demo',
@@ -591,6 +594,9 @@ describe('Bitwarden .json parser', () => {
     expect(gh.fields.find((f) => f.fieldName === 'secret_token')?.value).toBe('tok_synth_1');
     expect(gh.fields.find((f) => f.fieldName === 'admin_flag')?.value).toBe('true');
     expect(gh.fields.some((f) => f.fieldName === 'linked_username' || f.fieldName === 'empty_field')).toBe(false);
+    // Only a linked field has no value of its own; a kind this reader does not know yet keeps its value.
+    expect(gh.fields.find((f) => f.fieldName === 'later_kind')?.value).toBe('kept-all-the-same');
+    expect(gh.fields.some((f) => f.fieldName === 'linked_with_value' || f.fieldName === 'object_value')).toBe(false);
 
     expect(parsed.items[1].category).toBe('secure_note');
     expect(parsed.items[1].defaultField).toBe('notes');
@@ -681,6 +687,75 @@ describe('Bitwarden .csv parser', () => {
       parsePasswordManagerImportBytes('1p-broken.csv', new TextEncoder().encode(onePassword)),
       'malformed_csv',
     );
+  });
+
+  it('refuses a CSV whose rows are not as wide as its header, or that has a value in a column without a name', async () => {
+    const parse = (name: string, lines: string[]) =>
+      parsePasswordManagerImportBytes(name, new TextEncoder().encode(lines.join('\n')));
+
+    // One comma too many: `second` would be read as the notes and `note` dropped.
+    await expectImportError(parse('1p-wide.csv', ['Title,Username,Password,Notes', 'Demo,u,first,second,note']), 'malformed_csv');
+    // One too few: the password would be read as the notes' neighbour, or not at all.
+    await expectImportError(parse('1p-narrow.csv', ['Title,Username,Password,Notes', 'Demo,u,SYNTH_PW']), 'malformed_csv');
+    await expectImportError(
+      parse('bw-wide.csv', [
+        'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp',
+        ',0,login,Good,,,0,https://a.example.test,u,SYNTH_PW,',
+        ',0,login,Bad,,,0,https://b.example.test,u,SYNTH,PW,',
+      ]),
+      'malformed_csv',
+    );
+    // A value nothing can name is not dropped quietly either.
+    await expectImportError(parse('1p-nameless.csv', ['Title,Username,Password,,Notes', 'Demo,u,SYNTH_PW,stray,note']), 'malformed_csv');
+    // No content of a cell is in the message.
+    await expect(parse('1p-wide.csv', ['Title,Username,Password,Notes', 'Demo,u,first,second,note'])).rejects.toThrow(
+      'CSV data row 1 has 5 columns where the header has 4.',
+    );
+
+    // An empty column a spreadsheet left behind harms nothing.
+    const kept = await parse('1p-trailing.csv', ['Title,Username,Password,Notes,', 'Demo,u,SYNTH_PW,note,', 'Other,v,SYNTH_PW_2,,']);
+    expect(kept.items.map((item) => item.suggestedName)).toEqual(['DEMO', 'OTHER']);
+    expect(kept.items[0].fields.map((f) => f.fieldName)).toEqual(['username', 'password', 'notes']);
+  });
+
+  it('reads or keeps every cell that holds a value: a column named twice, one it does not know, a cell that is no list of fields', async () => {
+    const parse = (name: string, lines: string[]) =>
+      parsePasswordManagerImportBytes(name, new TextEncoder().encode(lines.join('\n')));
+    const fieldsOf = (item: { fields: Array<{ fieldName: string; value: string }> }) =>
+      item.fields.map((f) => [f.fieldName, f.value]);
+
+    // 1Password: the second password, and the one-time password beside the otpauth address, come along.
+    const onePassword = await parse('1p-twice.csv', [
+      'Title,Username,Password,Password,OTPAuth,One-time password,Notes',
+      `Demo,u,SYNTH_PW_A,SYNTH_PW_B,"${SYNTHETIC_TOTP_URI}",SYNTH_SECOND_OTP,note`,
+    ]);
+    expect(fieldsOf(onePassword.items[0])).toEqual([
+      ['username', 'u'],
+      ['password', 'SYNTH_PW_A'],
+      ['totp', SYNTHETIC_TOTP_URI],
+      ['notes', 'note'],
+      ['password_2', 'SYNTH_PW_B'],
+      ['one_time_password', 'SYNTH_SECOND_OTP'],
+    ]);
+
+    // Bitwarden's columns are fixed: one named twice is damage, one this reader does not know is kept.
+    const bitwardenHeader = 'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp';
+    await expectImportError(
+      parse('bw-twice.csv', [`${bitwardenHeader},login_password`, ',0,login,Demo,,,0,https://a.example.test,u,SYNTH_PW_A,,SYNTH_PW_B']),
+      'malformed_csv',
+    );
+    const bitwarden = await parse('bw-more.csv', [
+      `${bitwardenHeader},recovery_code`,
+      ',1,login,Demo,,"no field begins this cell\nToken: looks like one",1,https://a.example.test,u,SYNTH_PW,,SYNTH_RECOVERY',
+    ]);
+    expect(fieldsOf(bitwarden.items[0])).toEqual([
+      ['username', 'u'],
+      ['password', 'SYNTH_PW'],
+      ['url', 'https://a.example.test'],
+      // Not what the exporter writes, so nothing of it is guessed at or lost.
+      ['fields', 'no field begins this cell\nToken: looks like one'],
+      ['recovery_code', 'SYNTH_RECOVERY'],
+    ]);
   });
 });
 
