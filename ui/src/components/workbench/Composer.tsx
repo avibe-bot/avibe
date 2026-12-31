@@ -2926,6 +2926,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             disabled={disabled}
             readOnly={voiceDraftReadOnly}
             placeholder={editorPlaceholder}
+            aria-label={editorPlaceholder}
             className="max-h-40 min-h-9 min-w-0 flex-1 resize-none bg-transparent py-2 text-[13px] leading-5 text-foreground outline-none placeholder:text-muted"
           />
         )}
