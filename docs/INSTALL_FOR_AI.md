@@ -100,13 +100,15 @@ Codex (Windows PowerShell):
 powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
 ```
 
-Verify the selected agent (if the command is not on `PATH` yet, add the bin directory printed by the installer or open a new shell):
+Verify the selected agent:
 
 ```bash
 opencode --version || true
 claude --version || true
 codex --version || true
 ```
+
+If a command is not found, check again in a new terminal; on Linux, use a login shell, for example `bash -lc 'codex --version'`. Claude Code's installer does not change `PATH`: if `claude` is still not found, add `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) to `PATH`. On Windows, if Avibe was already running and does not find Codex, restart Avibe from a new PowerShell window after the user confirms.
 
 ## Step 4: Set Up Remote Web UI (Required Before the Wizard on a Server)
 

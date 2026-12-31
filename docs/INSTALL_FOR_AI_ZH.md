@@ -99,13 +99,15 @@ Codex（Windows PowerShell）：
 powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
 ```
 
-验证所选 agent（如果当前 shell 还没找到命令，把安装器输出的 bin 目录加入 `PATH`，或重开一个终端）：
+验证所选 agent：
 
 ```bash
 opencode --version || true
 claude --version || true
 codex --version || true
 ```
+
+如果提示找不到命令，请在新终端里再检查一次；在 Linux 上请用登录 shell，例如 `bash -lc 'codex --version'`。Claude Code 的安装器不会修改 `PATH`：如果仍找不到 `claude`，请把 `~/.local/bin`（Windows 上是 `%USERPROFILE%\.local\bin`）加入 `PATH`。在 Windows 上，如果 Avibe 之前就在运行、又没有找到 Codex，请在用户确认后，从新的 PowerShell 窗口重启 Avibe。
 
 ## 第 4 步：配置远程 Web UI（无屏幕服务器必须在设置向导之前完成）
 

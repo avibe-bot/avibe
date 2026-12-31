@@ -18,12 +18,14 @@ Windows PowerShell:
 powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
 ```
 
-Verify and sign in (if the command is not found, open a new terminal first):
+Verify and sign in:
 
 ```bash
 codex --help           # verify installation
 codex                  # sign in when prompted
 ```
+
+If `codex` is not found, open a new terminal. On Linux, if that is not enough, start a login shell with `bash -l`. On Windows, if Avibe was already running and does not find Codex, restart Avibe from a new PowerShell window.
 
 Codex CLI must be available on the PATH of the host running Avibe. The bot automatically runs Codex with `--json` and `--dangerously-bypass-approvals-and-sandbox`, so make sure you trust the workspace it operates in.
 
