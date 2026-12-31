@@ -198,10 +198,10 @@ def _asked_by(conn: Connection, turn_id: str) -> dict[str, str | None]:
 
 
 def _asked_for_work(conn: Connection, letter: str | None) -> bool:
-    """Whether the maker read ``write back when done`` above it. A matter can be named first in a Turn that began with mere news,
-    or with an answer: whoever wrote that never asked for it."""
-    return conn.execute(sql("SELECT 1 FROM agent_runs WHERE id = :letter AND coalesce(json_extract(metadata_json, '$.no_reply'), 0) = 0 "
-                            "AND json_extract(metadata_json, '$.answers') IS NULL"), {"letter": letter}).first() is not None
+    """Whether the maker read ``write back when done`` above it. A matter can be named first in a Turn that began with mere news:
+    whoever wrote that never asked for it."""
+    return conn.execute(sql("SELECT 1 FROM agent_runs WHERE id = :letter AND coalesce(json_extract(metadata_json, '$.no_reply'), 0) = 0"),
+                        {"letter": letter}).first() is not None
 
 
 def _finish(conn: Connection, session_id: str, end: End, old: Mapping[str, Any] | None, began: Mapping[str, Any], stamp: str, whose_words: str | None) -> None:

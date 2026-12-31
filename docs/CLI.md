@@ -1243,7 +1243,7 @@ MSG_END
 vibe send product --when later <<'MSG_END'
 Notes for your next check-in.
 MSG_END
-vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+vibe send sesr3l8q5w2n7 --ask --text-file brief.md
 vibe send --withdraw product/50415
 vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
 The second draft is ready.
@@ -1261,13 +1261,18 @@ MSG_END
   sent to your Session. An existing Session id shadows a Bot handle of the same
   spelling. For a Bot with an open mailbox, `qa@harbor` (or `qa@harbor/50433`
   to answer that letter) sends a sealed letter to a Bot on another Avibe;
-  `--when` other than `now` and `--no-reply` are not used for letters.
+  `--when` other than `now` and `--ask` are not used for letters.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
   queues the message behind the running Turn; `--when later` keeps the message
   up to 30 days until the receiver reads its inbox without waking it (requires
   an Agent Session, and is refused while the receiver is waiting for your answer
   or when answering an unread message).
-- `--no-reply` marks informational messages: no answer is wanted.
+- `--ask` asks for an answer. The receiver's input says `write back when done`, and
+  you are told once if it sits idle for half an hour without one (see
+  [`vibe agent run`](#vibe-agent-run)). Without it nothing is owed and nothing is said
+  of it. It does not go with `--when later`: such a message waits unread, and nobody
+  could tell you that no answer came. `--no-reply` is what is so anyway and stays valid; only a script outside every
+  Session still says with it that it does not wait for the final message.
 - `--json` prints exactly one JSON line with `address`, `number`, and `run_id`.
   `run_id` is `null` when the command creates no Run: a message kept with
   `--when later`, a letter to another Avibe, a message spoken directly into a
@@ -1416,8 +1421,8 @@ vibe inbox fetch li@acme.example/50414
 - `vibe inbox read [ADDRESS]` reads unread messages (or rereads one by `NUMBER`
   or `ADDRESS/NUMBER`) and prints the full text (quoting any body line that
   starts with one of Avibe's own header forms with `> `, leaving all other lines
-  untouched). Each header includes `, answers your NUMBER` when answering and a
-  second `[No reply needed. ...]` line when sent with `--no-reply`; if the text of
+  untouched). Each header includes `, answers your NUMBER` when answering and
+  `, write back when done` when sent with `--ask`; if the text of
   an older read message has been erased, it prints `The text of NUMBER is no
   longer kept.`. `read` is always the verb; a Bot named `read` is addressed by
   its Session id (`ses_read`). For a Bot with letters, incoming letters appear
@@ -1565,18 +1570,20 @@ changes the plan. Its final reply is not carried back; `vibe runs show` reads an
 Run's stored result. A run that could not start, failed, was cancelled or was
 interrupted is told to its caller Session at once.
 
-A Session that owes you an answer and does nothing any more is named to you once:
+A Session that owes you an answer and has done nothing for it in half an hour is named to
+you once:
 
 ```text
 [Harness: product is idle, your 50412 "Build the page…" has no answer, 2026-12-28 00:40 UTC+08:00]
 ```
 
-It owes one if your letter opened something and asked for a word back, it has
-taken the letter in, and it has written nothing to you since. It is not idle while
+It owes one if you brought it in with `vibe agent run` or wrote with `--ask`, it has
+taken the letter in, and it has written nothing to you since. The half hour begins with
+the first moment in which it is idle, and anew when Avibe restarts. It is not idle while
 it has a Turn, queued input, an approval of the user to wait for, a letter of its own
 that waits for an answer, or a job, Watch or one-time Task made after it took your
 letter in. A recurring Task and an older Watch do not count. Where three or more Sessions wait only for each other in
-a circle, each of them is idle. A letter that itself answers one of theirs opens nothing.
+a circle, each of them is idle.
 
 These forms are old:
 

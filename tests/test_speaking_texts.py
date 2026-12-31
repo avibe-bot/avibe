@@ -295,7 +295,7 @@ def test_harness_source_and_hint_under_mark():
     )
     assert (
         harness_hint({**from_session, "no_reply": True}, receiver="ses_product")
-        == "No reply needed. If you do not do it, tell the sender."
+        == ""
     )
     assert (
         harness_hint({**cli_numbered, "no_reply": True}, receiver="ses_product")

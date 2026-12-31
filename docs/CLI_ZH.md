@@ -832,7 +832,7 @@ MSG_END
 vibe send product --when later <<'MSG_END'
 Notes for your next check-in.
 MSG_END
-vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+vibe send sesr3l8q5w2n7 --ask --text-file brief.md
 vibe send --withdraw product/50415
 vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
 The second draft is ready.
@@ -849,11 +849,14 @@ MSG_END
   `ADDRESS/NUMBER`（`product/50414`）以回复该地址发给当前 Session 的那条消息。已存在的
   Session id 优先于同名伙伴 handle。对于已开启邮箱的伙伴，`qa@harbor`（或
   `qa@harbor/50433` 回复该信件）可向别的 Avibe 上的伙伴寄出加密信件；寄信不使用非 `now`
-  的 `--when` 与 `--no-reply`。
+  的 `--when` 与 `--ask`。
 - `--when now`（默认）加入正在进行的 Turn 或立即启动新 Turn；`--when next` 把消息排在当前
   Turn 之后；`--when later` 暂存消息最多 30 天，直到对方读取收件箱，不唤醒对方（需要在
   Agent Session 内运行；对方正在等你回复或所回复的消息尚未读取时会被拒绝）。
-- `--no-reply` 标记通知类消息：不需要回复。
+- `--ask` 表示你要一个回答。对方的输入里会写明 `write back when done`；它闲了半小时还没回答，会
+  提醒你一次（见 `vibe agent run`）。不加就什么都不欠，也不会特别说明。不能和 `--when later`
+  一起用：那样的消息一直没人读，没回答也没法提醒你。`--no-reply` 说的是本来就
+  这样的事，仍可使用；只有不在任何 Session 里的脚本还用它说明自己不等最后的回复。
 - 成功时标准输出打印 `Sent as product/50415.`（`--when later` 为
   `Kept for product as 50415, until it reads its inbox.`，回复某条消息时带
   `, answering 50414`）。若接收方设置了 `--when` 提示卡（每对会话首次展示，变更后再次展示），
@@ -958,7 +961,7 @@ vibe inbox read product/50414
   50 封；被拉黑的联系人的信最先略去。
 - `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
   输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
-  抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed. ...]`；已过
+  抬头包含 `, answers your NUMBER`，带 `--ask` 的消息包含 `, write back when done`；已过
   保留期的旧消息正文被清除时提示 `The text of NUMBER is no longer kept.`。`read` 始终是
   子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。对于有信件的伙伴，收到的信件会
   并入同一列表（被拉黑联系人的未读信件标为 `blocked`，支持 `*@harbor` 过滤），并在
@@ -1027,16 +1030,16 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 `vibe send` 写给发送方。它的最后回复不会被带回；任何 Run 的已存储结果都可以用
 `vibe runs show` 读取。没能启动、失败、取消或中断的 Run 会立即通知调用方 Session。
 
-欠着你一个回答、又什么都不再做的 Session，会向你点名一次：
+欠着你一个回答、半小时里又什么都没再做的 Session，会向你点名一次：
 
 ```text
 [Harness: product is idle, your 50412 "Build the page…" has no answer, 2026-12-28 00:40 UTC+08:00]
 ```
 
-「欠着」是指：你的消息开了一件新事并且要回答，它已经收下，之后没有给你写过任何话。只要它
-还有轮次、排队的输入、用户还没给的批准，它自己的消息还在等别人回答，或者有收下你的消息之后
+「欠着」是指：你用 `vibe agent run` 请来了它，或者用 `--ask` 写给它，它已经收下，之后没有给你写过任何话。
+半小时从它第一次闲下来算起，Avibe 重启后重新算。只要它还有轮次、排队的输入、用户还没给的批准，它自己的消息还在等别人回答，或者有收下你的消息之后
 才建的后台工作、Watch 或一次性 Task，就不算闲着。周期性的 Task 和更早的 Watch 不算。三个或更多 Session
-围成一圈、只在等下一个时，每一个都算闲着。本身就是回答的消息不开新事。
+围成一圈、只在等下一个时，每一个都算闲着。
 
 下面这些是旧写法：
 

@@ -322,10 +322,10 @@ def test_an_outcome_of_a_later_version_is_an_error_for_both(send_invoke):
 def test_send_letter_flags_refused_locally_and_never_retries_on_loss(send_invoke, monkeypatch, tmp_path):
     run, submit, _ = send_invoke
     monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda: True)
-    for flags in (("--when", "next"), ("--when", "later"), ("--no-reply",)):
+    for flags in (("--when", "next"), ("--when", "later"), ("--ask",), ("--no-reply",)):
         assert run("qa@harbor", *flags) == (
             1,
-            "Not sent: --when and --no-reply are for Bots and Sessions of this Avibe, not for letters.\n",
+            "Not sent: --when and --ask are for Bots and Sessions of this Avibe, not for letters.\n",
         )
     submit.assert_not_called()
 
@@ -1067,7 +1067,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
 
     expected_helps = {
         ("send", "--help"): (
-            "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n"
+            "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--ask] [--when {now,next,later}] [--reopen] [--json]\n"
             "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
             "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), or product/50414 to answer that message\n"
             "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
@@ -1079,7 +1079,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "  --done            strikes to-do N off that list, or N-1, one the user put there. The text says why, and they can read it\n"
             "  --edit --todo LINE   gives to-do N-1 a clearer line; takes no text and changes no message\n"
             "  --text-file FILE  read the text from a UTF-8 file instead\n"
-            "  --no-reply        no answer wanted\n"
+            "  --ask             you need an answer, and are told if the other sits idle without one\n"
             "  --when now        joins the running Turn, or starts one (default)\n"
             "  --when next       waits until the running Turn has ended\n"
             "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
@@ -1150,7 +1150,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
     assert out == "" and err == 'Not sent: vibe send reaches Bots and Sessions of this Avibe. "qa@harbor" is neither.\n'
 
     submit.reset_mock()
-    for flags in (("--when", "next"), ("--when", "later"), ("--no-reply",)):
+    for flags in (("--when", "next"), ("--when", "later"), ("--ask",), ("--no-reply",)):
         monkeypatch.setattr(sys, "stdin", io.StringIO("hello\n"))
         assert cmd_send(parser.parse_args(["send", "qa@harbor", *flags])) == 1
         out, err = capsys.readouterr()

@@ -4419,12 +4419,7 @@ class SessionTurnManager:
                     for run_id in delivery_store.agent_run_ids_for_delivery(conn, row)
                 )
             )
-            authors = {str(spec.get("source_actor") or "") for spec in harness_sources if spec.get("source_kind") == "agent"}
-            waited_for = session_delegations.waited_for(conn, receiver_session_id, authors) if authors else set()
-            for spec in harness_sources:
-                author = spec.get("source_actor") if spec.get("source_kind") == "agent" else None
-                harness_hints.append(harness_hint({**spec, "settles": author in waited_for}, receiver=receiver_session_id))
-                waited_for.discard(author)  # One word settles it. The next one of the same author can open something.
+            harness_hints += [harness_hint(spec, receiver=receiver_session_id) for spec in harness_sources]
             late, whose = {}, {}
             warn_for: set[str] = set()
             if run_ids and harness_sources:
