@@ -44,6 +44,7 @@ def channel(tmp_path, monkeypatch):
     monkeypatch.setattr(loader, "ROOTS_PATH", str(roots))
     monkeypatch.setattr(loader, "program_home", str(home))
     monkeypatch.setattr(loader, "sealed_version", lambda: SEALED_VERSION)
+    monkeypatch.setattr(program_layer, "takes_prereleases", lambda: True)
     net: dict[str, bytes] = {}
 
     def fetch(url, limit):
@@ -513,6 +514,17 @@ def test_a_layer_whose_key_was_thrown_out_is_still_named(channel):
         channel.layers.refresh()
     channel.layers.commit(SEALED, came_from=name, why="withdrawn")
     assert channel.layers.status()["left"] == {"version": "3.3.0rc11.post7301", "why": "withdrawn"}
+
+
+def test_a_layer_that_waits_is_not_offered_once_prereleases_are_switched_off(channel, monkeypatch):
+    running = install(channel, 7301)
+    channel.layers.commit(running, came_from=SEALED, why="update")
+    channel.running(running)
+    install(channel, 7302)
+    assert channel.layers.status()["ready"]
+    monkeypatch.setattr(program_layer, "takes_prereleases", lambda: False)
+    status = channel.layers.status()
+    assert (status["ready"], status["active"], status["back"]["name"]) == (None, running, SEALED)
 
 
 def test_somebody_who_takes_no_prereleases_gets_no_layer(channel, copies):
