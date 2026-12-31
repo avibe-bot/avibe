@@ -1,0 +1,154 @@
+name: 3.3.1rc1 Part 2 (a–f New Changes + 3.3.0 Negative Control for b & c)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_neg_ctrl:
+        description: "Run negative control for b (#7300) and c (#7294) against public 3.3.0 wheel"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  RC1_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc1/avibe_os-3.3.1rc1-py3-none-any.whl"
+  RC1_WHEEL_BYTES: "25657973"
+  RC1_WHEEL_SHA256: "2292905cf755a7397b8f0bf336479b99d657f855247470e97a34008e5e09ab7e"
+  V330_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/v3.3.0/avibe_os-3.3.0-py3-none-any.whl"
+  V330_WHEEL_BYTES: "25554092"
+  V330_WHEEL_SHA256: "2436beb31961bb9f304dd3554bbe619aa7b14b648a605d000d864a13d267ea3f"
+
+jobs:
+  part2-rc3101:
+    name: "3.3.1rc1 Part2 ${{ matrix.label }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Cr-Desktop
+            browser: chromium
+            device: desktop
+          - label: WK-Desktop
+            browser: webkit
+            device: desktop
+          - label: Cr-Phone
+            browser: chromium
+            device: phone
+          - label: WK-Phone
+            browser: webkit
+            device: phone
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Download & verify exact published 3.3.1rc1 wheel (2292905c)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rc3101-wheel
+          WHL="/tmp/rc3101-wheel/avibe_os-3.3.1rc1-py3-none-any.whl"
+          curl -fsSL "$RC1_WHEEL_URL" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = "$RC1_WHEEL_BYTES"
+          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC1_WHEEL_SHA256"
+          uv venv --python 3.12 .venv-p2
+          uv pip install --python .venv-p2/bin/python "$WHL"
+          PY_W="$PWD/.venv-p2/bin/python"
+          (cd /tmp && "$PY_W" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
+          echo "AVIBE_RC9_PYTHON=$PY_W" >> "$GITHUB_ENV"
+          echo "TARGET_VERSION=3.3.1rc1" >> "$GITHUB_ENV"
+      - name: Install UI & Playwright (${{ matrix.browser }})
+        working-directory: ui
+        run: |
+          if [ ! -d node_modules ]; then npm ci --no-audit --no-fund; fi
+          npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Run Part 2 (a–f) ${{ matrix.label }}
+        working-directory: ui
+        env:
+          P2_DEVICE: ${{ matrix.device }}
+          P2_LABEL: Part2-${{ matrix.label }}
+          P2_ONLY: "a,b,c,d,e,f"
+        run: |
+          npx playwright test --config=playwright.rc3101-part2.config.ts \
+            --project=${{ matrix.browser }} \
+            e2e/main-flow-smoke/rc3101-part2-new.spec.ts
+      - name: Upload Part 2 ${{ matrix.label }} reports & screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: rc3101-p2-${{ matrix.label }}
+          path: |
+            ui/e2e/.artifacts/part2-reports
+            ui/e2e/.artifacts/part2-pw
+          retention-days: 3
+
+  neg-ctrl-330:
+    name: "NegCtrl on 3.3.0 (b #7300 & c #7294 MUST FAIL)"
+    if: ${{ inputs.run_neg_ctrl != false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ["b", "c"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Download & verify public 3.3.0 wheel (2436beb3)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/v330-wheel
+          WHL="/tmp/v330-wheel/avibe_os-3.3.0-py3-none-any.whl"
+          curl -fsSL "$V330_WHEEL_URL" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = "$V330_WHEEL_BYTES"
+          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$V330_WHEEL_SHA256"
+          uv venv --python 3.12 .venv-330
+          uv pip install --python .venv-330/bin/python "$WHL"
+          echo "AVIBE_RC9_PYTHON=$PWD/.venv-330/bin/python" >> "$GITHUB_ENV"
+          echo "TARGET_VERSION=3.3.0" >> "$GITHUB_ENV"
+      - name: Install UI & Chromium
+        working-directory: ui
+        run: |
+          if [ ! -d node_modules ]; then npm ci --no-audit --no-fund; fi
+          npx playwright install --with-deps chromium
+      - name: Prove case ${{ matrix.case }} FAILS on 3.3.0 (negative control)
+        working-directory: ui
+        env:
+          P2_DEVICE: desktop
+          P2_LABEL: NegCtrl-330-case-${{ matrix.case }}
+          P2_ONLY: ${{ matrix.case }}
+        run: |
+          set +e
+          npx playwright test --config=playwright.rc3101-part2.config.ts \
+            --project=chromium \
+            e2e/main-flow-smoke/rc3101-part2-new.spec.ts
+          RC=$?
+          set -e
+          echo "NegCtrl case ${{ matrix.case }} on 3.3.0 exit code = $RC (MUST BE NON-ZERO)"
+          test "$RC" -ne 0
+      - name: Upload NegCtrl ${{ matrix.case }} evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: rc3101-negctrl-330-${{ matrix.case }}
+          path: |
+            ui/e2e/.artifacts/part2-reports
+            ui/e2e/.artifacts/part2-pw
+          retention-days: 3
