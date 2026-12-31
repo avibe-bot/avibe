@@ -265,6 +265,17 @@ def test_a_layer_says_what_it_touches_since_the_program_that_runs(channel):
     assert channel.layers.ready()["touches"] == ["sign-in"]
 
 
+def test_a_withdrawal_is_heard_beside_an_offer_of_a_kind_this_program_does_not_know(channel):
+    name = channel.publish(7301)
+    channel.layers.refresh()
+    channel.layers.install_offered()
+    channel.running(name)
+    channel.publish(7302, touched={"a later kind": 7302}, withdrawn=[name])
+    channel.layers.refresh()
+    assert channel.layers.index() == (None, (name,))
+    assert channel.layers.must_leave() == "withdrawn" and channel.layers.ready() is None
+
+
 def test_an_index_that_says_less_than_the_signed_list_is_refused(channel):
     channel.publish(7301, touched={"vault": 7290})
     document = json.loads(channel.net["index.json"])

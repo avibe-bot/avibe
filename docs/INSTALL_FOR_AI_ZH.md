@@ -75,6 +75,8 @@ curl -fsSL https://opencode.ai/install | bash
 }
 ```
 
+下面的 Claude Code 和 Codex 需要通过 `npm` 安装，因此依赖 `PATH` 中可用的系统 Node.js/`npm`（Avibe 命令行安装脚本不会全局安装 Node.js 或 `npm`）。
+
 Claude Code：
 
 ```bash

@@ -3745,6 +3745,60 @@ def test_managed_dependencies_doctor_uses_one_status_contract(monkeypatch):
     assert next(item for item in items if item.get("code") == "dependencies.node.not_ready")["status"] == "fail"
 
 
+@pytest.mark.parametrize(
+    ("node_dep", "expected_code", "status_override", "expect_not_ready", "expect_repair"),
+    [
+        ({"id": "node", "required": False, "installed": False, "status": "not_required"}, None, {"node_managed_available": True}, False, False),
+        ({"id": "node", "required": False, "installed": False, "status": "not_required"}, None, {"node_managed_available": True, "install": {"state": "failed", "reason": "runtime_archive_download_failed"}, "reason": "runtime_archive_download_failed"}, True, True),
+        ({"id": "node", "required": True, "installed": False, "status": "unsupported", "reason": "runtime_platform_unsupported"}, "dependencies.node.platform_unsupported", {"node_managed_available": False, "reason": "runtime_platform_unsupported"}, True, False),
+    ],
+)
+def test_doctor_handles_managed_node_and_unsupported_linux(monkeypatch, node_dep, expected_code, status_override, expect_not_ready, expect_repair):
+    monkeypatch.setattr(vibe.api, "dependencies_status", lambda **_kw: {"deps": [node_dep, {"id": "git-runtime", "required": False, "installed": True, "status": "ready"}]})
+    dep_codes = [i.get("code") for i in cli._managed_dependencies_doctor_items(deep=False) if str(i.get("code") or "").startswith("dependencies.node.")]
+    assert dep_codes == ([] if expected_code is None else [expected_code])
+    status = {"provider": "manifest-cache", "platform": "linux-x64", "explicit_command": None, "node_available": False, "node_supported": False, "manifest": {"runtime_version": "r"}, "archive": {"name": "r.tgz", "url": "https://example.test/r.tgz"}, "install": {"state": "absent", "install_dir": None}, **status_override}
+    monkeypatch.setattr("core.show_runtime.ShowRuntimeManager", lambda **_kw: SimpleNamespace(status=lambda: status, archive_cache_status=lambda: None))
+    items = cli._show_runtime_doctor_items(deep=False)
+    not_ready = next((i for i in items if i.get("code") == "show_runtime.not_ready"), None)
+    if not expect_not_ready:
+        assert not_ready is None and all(i["status"] == "pass" for i in items)
+    else:
+        assert not_ready is not None and not_ready["status"] == "fail"
+        assert (not_ready.get("repair", {}).get("target") == "show-runtime") is expect_repair
+        assert ("Node.js" not in not_ready["action"]) is expect_repair
+
+
+@pytest.mark.parametrize(
+    ("automatic_env", "force", "status_override", "expect_deferred"),
+    [("1", False, {}, True), (None, False, {}, False), ("1", True, {}, False), ("1", False, {"node_available": True, "node_supported": True}, False), ("1", False, {"node_managed_available": False}, False), ("1", False, {"explicit_command": "/custom/show"}, False)],
+)
+def test_runtime_prepare_automatic_deferral_matrix(monkeypatch, capsys, automatic_env, force, status_override, expect_deferred):
+    dep_calls, prepared = [], []
+    base = {"provider": "manifest-cache", "platform": "linux-x64", "explicit_command": None, "node_available": False, "node_supported": False, "node_managed_available": True, "install": {"state": "absent", "reason": None}, **status_override}
+    mgr = SimpleNamespace(status=lambda *, offline=None: base, prepare=lambda **kw: prepared.append(kw) or {"ok": True, "policy": {"state": "allowed", "reason": None}, "install": {"state": "installed", "reason": None}, "runtime": {"state": "unchecked", "reason": None}, "status": {"install": {"state": "installed", "install_dir": "/r"}}})
+    monkeypatch.delenv("VIBE_RUNTIME_PREPARE_AUTOMATIC", raising=False) if automatic_env is None else monkeypatch.setenv("VIBE_RUNTIME_PREPARE_AUTOMATIC", automatic_env)
+    monkeypatch.setattr(cli, "_show_runtime_manager_from_args", lambda _a: mgr)
+    for name in ("askill", "tmux", "git", "ripgrep", "cloudflared", "avault", "model_hub_engine"):
+        monkeypatch.setattr(cli, f"_ensure_{name}_during_prepare", lambda _n=name, **_kw: dep_calls.append(_n) or {"ok": True, "skipped": _n == "cloudflared"})
+    assert cli.cmd_runtime(SimpleNamespace(runtime_command="prepare", offline=False, force=force, json=False, strict=True)) == 0
+    out = capsys.readouterr()
+    assert dep_calls == ["askill", "tmux", "git", "ripgrep", "cloudflared", "avault", "model_hub_engine"] and prepared == ([] if expect_deferred else [{"force": force, "offline": None}])
+    if expect_deferred:
+        assert "Show Runtime" not in out.out and out.err == ""
+
+
+def test_prepare_after_install_marker_and_runtime_status_managed(monkeypatch, tmp_path, capsys):
+    recorded = {}
+    monkeypatch.delenv("VIBE_INSTALL_SKIP_SHOW_RUNTIME", raising=False)
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, **kw: recorded.update(cmd=cmd, env=kw.get("env") or {}) or SimpleNamespace(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr("vibe.upgrade.get_safe_cwd", lambda: str(tmp_path))
+    cli._prepare_show_runtime_after_install("/bin/vibe")
+    assert recorded["cmd"] == ["/bin/vibe", "runtime", "prepare", "--strict"] and recorded["env"].get("VIBE_RUNTIME_PREPARE_AUTOMATIC") == "1"
+    cli._print_runtime_status({"provider": "manifest-cache", "platform": "linux-x64", "node_available": False, "node_supported": False, "node_managed_available": True, "install": {"state": "absent"}})
+    assert "Node: managed" in capsys.readouterr().out
+
+
 def test_managed_dependencies_doctor_probes_model_hub_engine_archive(monkeypatch):
     monkeypatch.setattr(
         vibe.api,

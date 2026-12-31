@@ -309,14 +309,11 @@ def validate_plan(plan: object) -> dict:
     return plan
 
 
-# Four-lane prefork Linux unit shards per Python version:
-# - MASTER_FULL runs both 3.12 and 3.15 at 8 shards each (16 runners, 32 lanes/Python),
-#   staying under GitHub's 20-runner concurrency ceiling.
-# - PR runs the single release-default Python 3.12 at 12 shards (12 runners, 48 lanes)
-#   on full-suite PRs (TIA-selected PRs still run 1 shard [0]), cutting per-shard
-#   planned weight by 33% so full-suite PRs finish in ~5-6m even on slower runner SKUs.
-MASTER_UNIT_SHARD_COUNT = 8
-PR_UNIT_SHARD_COUNT = 12
+# Four-lane prefork Linux unit shards per Python version: 3.12 and 3.15 on the full
+# master run, the release-default 3.12 on full-suite PRs; TIA-selected PRs run one.
+# The suite costs the same runner minutes in 8 shards as in 12 (109 and 111 at the
+# end of 2026), and the slowest shard ends after 12 minutes instead of 17.
+UNIT_SHARD_COUNT = 12
 
 
 def unit_shards(
@@ -336,8 +333,7 @@ def unit_shards(
     if mode is not None:
         if mode not in MODES:
             raise ValueError(f"Unsupported matrix mode: {mode}")
-        return list(range(MASTER_UNIT_SHARD_COUNT if mode == "MASTER_FULL" else PR_UNIT_SHARD_COUNT))
-    return list(range(PR_UNIT_SHARD_COUNT if portfolio else MASTER_UNIT_SHARD_COUNT))
+    return list(range(UNIT_SHARD_COUNT))
 
 
 def unit_python_versions(mode: str) -> list[str]:

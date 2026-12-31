@@ -714,7 +714,7 @@ vibe doctor
 - checks runtime home migration state
 - checks runtime process, install, and restart metadata state
 - fails when stable `vibe` launchers select different installed versions, naming each path and version, and warns when the running service is older than the last activated install
-- checks askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js through one dependency diagnostic group
+- checks askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js through one dependency diagnostic group (for the default packaged Show manifest on supported `x64`/`arm64` macOS, Windows, and Linux `glibc >= 2.28` hosts, Avibe downloads a private Node.js 22.24.0 into `runtime/node` for Show only on first use or explicit `vibe runtime prepare`, with no `PATH` change or `npm` requirement; see [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) and [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE))
 - `vibe doctor --deep` probes missing dependency endpoints without downloading their bodies
 - managed downloads retry transient HTTP, DNS, timeout, and connection failures with bounded backoff
 

@@ -245,7 +245,11 @@ class ProgramLayers:
             raise LayerError("signature_refused", str(exc)) from exc
 
     def index(self) -> tuple[Offer | None, tuple[str, ...]]:
-        """The accepted index, proved again: the layer it offers and the layers it withdraws."""
+        """The accepted index, proved again: the layer it offers and the layers it withdraws.
+
+        An offer this program does not understand, as one of a later kind, is
+        none. It must not keep a withdrawal beside it from being heard.
+        """
 
         try:
             raw = (self.home / "index.json").read_bytes()
@@ -253,9 +257,14 @@ class ProgramLayers:
             return None, ()
         value = self._opened("index", raw)
         try:
-            return _parse_offer(value["layer"]), _strings(value["withdrawn"])
+            withdrawn = _strings(value["withdrawn"])
         except (KeyError, TypeError, ValueError) as exc:
             raise LayerError("index_invalid", type(exc).__name__) from exc
+        try:
+            return _parse_offer(value["layer"]), withdrawn
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning("The offered program layer is not understood: %s", type(exc).__name__)
+            return None, withdrawn
 
     def refresh(self) -> None:
         """Read the root's list of keys and the index, and keep each only if it is not older than what is here.
