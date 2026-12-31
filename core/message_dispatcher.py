@@ -5129,7 +5129,7 @@ class ConsolidatedMessageDispatcher:
         word = ONE_TRY.get()
         words = without_citation_markers(words)
         said = process_reply(words, include_quick_replies=False)
-        text = process_reply(without_file_lines(words, im_client.shows_title) if heard else words, include_quick_replies=False).text.strip()
+        text = process_reply(without_file_lines(words, im_client.shows_title) if heard and said.files else words, include_quick_replies=False).text.strip()
         if target.platform == "wechat":
             text = await asyncio.to_thread(im_client.format_markdown, text)
         parts = await asyncio.to_thread(self.split_room_reply, target, text) if text else []  # A file without a name of its own.
