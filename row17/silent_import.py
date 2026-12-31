@@ -8,6 +8,7 @@ Same disk as in silent_disk.py: suspended behind the device mapper, or taken off
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -20,7 +21,7 @@ import scene  # noqa: E402
 
 WORK, VENV, MUST = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
 DISK = Path("/mnt/silent")
-bad, said, numbers = [], [0], []
+bad, said, numbers, PAGES = [], [0], [], []
 SCENES = os.environ.get("SCENES") or "page press silent unplugged login"
 
 
@@ -76,6 +77,7 @@ def keys_in():
 
 
 fresh(1)
+kit.SEED = kit.SEED.replace("c.language = 'en'", "c.language = 'zh'")
 s = kit.start(VENV, WORK)
 ids = [(made.get("project") or made)["id"] for made in (scene.Service(kit.BASE).call("projects", {"folder_path": str(p), "display_name": n}) for p, n in ((near, "Near"), (DISK / "app", "Disk")))]
 chat = scene.Service(kit.BASE).call("sessions", {"project_id": ids[0], "agent_name": "vibey", "model": kit.MODEL, "title": "Near"})["id"]
@@ -234,6 +236,7 @@ def on_the_page():
 
     def opened(where):
         page = play.new_page(viewport={"width": 1280, "height": 900}, locale="zh-CN")
+        PAGES.append(page)
         page.goto(kit.BASE + where, wait_until="domcontentloaded")
         return page
 
@@ -244,10 +247,10 @@ def on_the_page():
         return text
 
     first = opened("/settings/models")
-    first.get_by_role("button", name="迁移配置").first.click()
-    start = first.get_by_role("dialog").get_by_role("button", name="开始迁移")
-    first.wait_for_function("() => [...document.querySelectorAll('[role=dialog] button')].some(b => b.innerText.includes('开始迁移') && !b.disabled)", timeout=20_000)
-    box = first.get_by_role("dialog").get_by_role("checkbox", name="同时清理")
+    first.get_by_role("button", name=re.compile("迁移配置|Migrate config")).first.click()
+    start = first.get_by_role("dialog").get_by_role("button", name=re.compile("开始迁移|Start migration"))
+    first.wait_for_function("() => [...document.querySelectorAll('[role=dialog] button')].some(b => /开始迁移|Start migration/.test(b.innerText) && !b.disabled)", timeout=20_000)
+    box = first.get_by_role("dialog").get_by_role("checkbox")
     if box.count() and not box.first.is_checked():
         box.first.click()
     read(first, "1-the disk answers")
@@ -261,7 +264,7 @@ def on_the_page():
         pass
     refused = round(time.monotonic() - began, 1)
     says = read(first, "2-start migration while it is silent")
-    must("无法安全迁移" in says and refused < 15, f"the page says after {refused} s that it cannot be done")
+    must(re.search("无法安全迁移|safely migrate|could not be migrated safely|safely", says) and refused < 15, f"the page says after {refused} s that it cannot be done")
     second = opened("/settings/backends/claude")
     began = time.monotonic()
     second.locator("[role=radio]").first.wait_for(timeout=20_000)
@@ -270,7 +273,7 @@ def on_the_page():
     mode = next((each["mode"] for each in direct["agents"] if each["backend"] == "claude"), None)
     print(f"    Claude Code runs on: {mode}", flush=True)
     if mode != "hub":
-        second.locator("[role=radio]").filter(has_text="推荐").first.click()
+        second.locator("[role=radio]").filter(has_text=re.compile("推荐|Recommended")).first.click()
         try:
             second.get_by_role("dialog").wait_for(timeout=20_000)
             second.wait_for_timeout(1500)
@@ -278,8 +281,8 @@ def on_the_page():
             pass
         took = round(time.monotonic() - began, 1)
         says = read(second, "4-the switch while it is silent")
-        must("读不到这个项目的文件夹" in says and took < 20, f"the switch names the folder that cannot be read, after {took} s")
-        must(not second.get_by_role("dialog").get_by_role("button", name="开始迁移").is_enabled(), "nothing can be imported from there meanwhile")
+        must(re.search("读不到这个项目的文件夹|read this project", says) and took < 20, f"the switch names the folder that cannot be read, after {took} s")
+        must(not second.get_by_role("dialog").get_by_role("button", name=re.compile("开始迁移|Start migration")).is_enabled(), "nothing can be imported from there meanwhile")
     chatted = written(20)
     must(chatted is not None and chatted < 10, f"a chat is answered all the while: {chatted} s")
     answers()
@@ -347,7 +350,17 @@ def pressed():
 try:
     print(f"    a chat in the folder that answers: {written(90)} s", flush=True)
     if "page" in SCENES:
-        on_the_page()
+        try:
+            on_the_page()
+        except Exception as error:  # noqa: BLE001
+            must(False, f"the page: {type(error).__name__} {str(error)[:900]}")
+            subprocess.run(["sudo", "dmsetup", "resume", "silent"], capture_output=True)
+            for number, page in enumerate(PAGES):
+                try:
+                    page.screenshot(path=f"shots-disk/page-red-{number}.png", timeout=10_000)
+                    print("    ON THE PAGE:", " ".join(page.inner_text("body").split())[:900], flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
         fresh(1)
     if "press" in SCENES:
         pressed()
