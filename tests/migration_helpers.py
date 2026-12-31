@@ -11,17 +11,8 @@ from alembic.script import ScriptDirectory
 from sqlalchemy.engine import make_url
 
 
-def normalized_schema_dump(conn: sqlite3.Connection):
-    """Validate the singleton; ignore only its freshly minted generation."""
-    for line in conn.iterdump():
-        if line.startswith('INSERT INTO "sync_state" '):
-            assert re.fullmatch(r'''INSERT INTO "sync_state" VALUES\(1,'[0-9a-f]{32}',0\);''', line), line
-            line = re.sub('[0-9a-f]{32}', '<fresh-generation>', line)
-        yield line
-
-
 def migration_seed_data(conn: sqlite3.Connection) -> list[str]:
-    """Compare real seed rows, normalizing validated migration timestamps and nonces.
+    """Compare real seed rows, normalizing validated migration timestamps only.
 
     A copied schema template and a new migration run have identical persisted
     contracts, but were established at different times. Validate that timestamp
@@ -47,7 +38,7 @@ def migration_seed_data(conn: sqlite3.Connection) -> list[str]:
         (literal,) = conn.execute("SELECT quote(?)", (stamp,)).fetchone()
         replacements.append((key, literal, "'<epoch-migration-time>'"))
     rows = []
-    for row in normalized_schema_dump(conn):
+    for row in conn.iterdump():
         if not row.startswith("INSERT INTO"):
             continue
         for key, literal, normalized in replacements:
