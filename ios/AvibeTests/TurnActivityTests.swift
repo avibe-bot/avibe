@@ -39,7 +39,8 @@ final class TurnActivityTests: XCTestCase {
             if let response { return try await response(target, method, path, body) }
             if path.contains("/turn?") { return .init(status: 200, json: ["turn": self.initial], redirected: false) }
             return .init(status: 200, json: ["activity": self.initial.merging(["status": "tracking"]) { _, new in new }], redirected: false)
-        }, mayRequest: mayRequest, available: true, isActive: active, beginBackgroundTask: background)
+        }, mayRequest: mayRequest, available: true, isActive: active, beginBackgroundTask: background,
+           pathUse: DirectPathUse(seconds: { 0 }, app: "103.1"), prefetchRetryDelay: 0)
         owner.selectTarget(target)
         return owner
     }
@@ -657,10 +658,10 @@ final class TurnActivityTests: XCTestCase {
     }
 
 
-    /// Switched off again (11-28): the shell announces neither capability, so
-    /// no page shows the setting; the methods stay recognized.
+    /// Lock Screen progress ships v2 (partner conversation + temporary Agent);
+    /// legacy v1 `liveActivities` stays absent and methods stay recognized.
     func testLockScreenProgressCapabilityReplacesLegacyCapability() {
-        XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])
+        XCTAssertEqual(NativeShellMetadata.capabilities["lockScreenProgress"], 2)
         XCTAssertNil(NativeShellMetadata.capabilities["liveActivities"])
         for method in ["setting", "setSetting", "observe", "openSettings", "status", "start", "stop"] {
             guard case .success(let request) = NativeBridgeRequest.parse(["method": "liveActivity." + method, "params": [:]]) else {
@@ -725,20 +726,21 @@ final class TurnActivityTests: XCTestCase {
     }
 
 
-    /// The shipped coordinator is switched off (11-28): a setting an earlier
-    /// build stored on reads off (and is kept as stored), nothing starts, and
-    /// only the dry-run turn prefetch runs while the stored setting is on.
+    /// The shipped coordinator is switched on (12-31): defaults on once
+    /// (recovering devices forced off by 55.1/56.1) and starts a card on leave.
     func testTheShippedCoordinatorRefusesEveryStart() async {
-        XCTAssertFalse(TurnActivityCoordinator.shipsLockScreenProgress)
-        defaults.set(true, forKey: "avibe.liveActivities.enabled")
+        XCTAssertTrue(TurnActivityCoordinator.shipsLockScreenProgress)
+        defaults.set(false, forKey: "avibe.liveActivities.enabled")
         let owner = shippedCoordinator()
-        XCTAssertFalse(owner.deviceEnabled)
-        XCTAssertEqual(owner.setting()["enabled"] as? Bool, false)
-        await owner.setSetting(true)
+        XCTAssertTrue(owner.deviceEnabled)
+        XCTAssertEqual(owner.setting()["enabled"] as? Bool, true)
         await observe(owner)
-        XCTAssertNil(owner.willDeactivate(registrationID: "registration-1"))
-        XCTAssertTrue(cards.isEmpty)
-        XCTAssertTrue(calls.allSatisfy { $0.0 == "GET" && $0.1.contains("/turn?") })
+        await owner.willDeactivate(registrationID: "registration-1")?.value
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertTrue(calls.contains { $0.0 == "PUT" })
+        // Once the user explicitly toggles it off, a relaunch keeps it off.
+        await owner.setSetting(false)
+        XCTAssertFalse(shippedCoordinator().deviceEnabled)
     }
 
     /// Switched on (`available: true`), the feature the switch restores: a
@@ -835,7 +837,7 @@ final class TurnActivityTests: XCTestCase {
             if path.contains("/turn?") { return .init(status: 200, json: ["turn": self.initial], redirected: false) }
             return .init(status: 200, json: ["activity": self.initial.merging(["status": "tracking"]) { _, new in new }], redirected: false)
         }, mayRequest: mayRequest, available: available ?? TurnActivityCoordinator.shipsLockScreenProgress,
-           isActive: active, beginBackgroundTask: { _ in {} }, pathUse: pathUse)
+           isActive: active, beginBackgroundTask: { _ in {} }, pathUse: pathUse, prefetchRetryDelay: 0)
         owner.selectTarget(target)
         return owner
     }
@@ -851,7 +853,7 @@ final class TurnActivityTests: XCTestCase {
 
     func testTurnObservationCapabilityIsAdvertisedWithoutLockScreenProgress() {
         XCTAssertEqual(NativeShellMetadata.capabilities["turnObservation"], 1)
-        XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])
+        XCTAssertEqual(NativeShellMetadata.capabilities["lockScreenProgress"], 2)
         XCTAssertNil(NativeShellMetadata.capabilities["liveActivities"])
     }
 
@@ -1200,8 +1202,10 @@ final class TurnActivityTests: XCTestCase {
 
     func testDeviceSettingDefaultsOffAndPersistsWithoutStartingAnything() async {
         let owner = coordinator()
-        XCTAssertEqual(owner.setting()["enabled"] as? Bool, false)
+        XCTAssertEqual(owner.setting()["enabled"] as? Bool, TurnActivityCoordinator.defaultLockScreenProgressEnabled)
         XCTAssertEqual(owner.setting()["systemEnabled"] as? Bool, true)
+        await owner.setSetting(false)
+        XCTAssertFalse(coordinator().deviceEnabled)
         await observe(owner)
         calls.removeAll()
         XCTAssertNil(owner.willDeactivate(registrationID: "r"))
@@ -1481,12 +1485,12 @@ final class TurnActivityTests: XCTestCase {
         XCTAssertNil(owner.willDeactivate(registrationID: "r"))
     }
 
-    func testCardDetailsResolveKeysAndRequestedLanguage() {
+    func testCardDetailsResolveKeysAndRequestedLanguage() throws {
         for phase in [TurnActivityAttributes.Phase.working, .needsYou, .done, .failed, .stopped] {
             let shown = TurnActivityShown(state: .init(phase: phase, startedAt: 1795000000,
                 endedAt: phase.isRunning ? nil : 1795000600, confirmedAt: 1795000600), isStale: false)
-            let english = shown.detail(locale: Locale(identifier: "en"))
-            let chinese = shown.detail(locale: Locale(identifier: "zh-Hans"))
+            let english = try XCTUnwrap(shown.detail(locale: Locale(identifier: "en")))
+            let chinese = try XCTUnwrap(shown.detail(locale: Locale(identifier: "zh-Hans")))
             XCTAssertFalse(english.contains("turn."))
             XCTAssertFalse(chinese.contains("turn."))
             XCTAssertNotEqual(english, chinese)
@@ -1500,7 +1504,18 @@ final class TurnActivityTests: XCTestCase {
             }
         }
         let stale = TurnActivityShown(state: .init(phase: .working, startedAt: 1795000000, confirmedAt: 1795000600), isStale: true)
-        XCTAssertTrue(stale.detail(locale: Locale(identifier: "zh-Hans")).contains("后没有更新"))
+        XCTAssertTrue(try XCTUnwrap(stale.detail(locale: Locale(identifier: "zh-Hans"))).contains("后没有更新"))
+
+        // Partner copy: bare 「正在忙」 / "At work" (no detail), 「中断了」, 「已停止」 without duration, no clock.
+        let partnerWorking = TurnActivityShown(state: .init(phase: .working, startedAt: 1795000000, confirmedAt: 1795000600), isStale: false, isPartner: true)
+        XCTAssertFalse(partnerWorking.runsTimer)
+        XCTAssertEqual(partnerWorking.statusKey, "partner.working")
+        XCTAssertNil(partnerWorking.detail(locale: Locale(identifier: "zh-Hans")))
+        let partnerFailed = TurnActivityShown(state: .init(phase: .failed, startedAt: 1795000000, endedAt: 1795000600, confirmedAt: 1795000600), isStale: false, isPartner: true)
+        XCTAssertEqual(partnerFailed.statusKey, "partner.failed")
+        XCTAssertEqual(partnerFailed.detail(locale: Locale(identifier: "zh-Hans")), "打开 Avibe 查看原因")
+        let partnerStopped = TurnActivityShown(state: .init(phase: .stopped, startedAt: 1795000000, endedAt: 1795000600, confirmedAt: 1795000600), isStale: false, isPartner: true)
+        XCTAssertEqual(partnerStopped.detail(locale: Locale(identifier: "zh-Hans")), "轻点打开对话")
     }
 
     func testCardRenderMatrix() throws {
@@ -1541,6 +1556,171 @@ final class TurnActivityTests: XCTestCase {
             XCTAssertFalse(shown.runsTimer)
             XCTAssertEqual(shown.statusKey, "turn.stale")
         }
+    }
+
+    func testPartnerCardSendsPartnerScopeDismissesImmediatelyOnDoneAndFallsBackAgainstOldHome() async throws {
+        // 1. New App + New Home (home returns `partner: true` on GET /turn):
+        let partnerTurn: [String: Any] = [
+            "turn_id": "pturn-1", "phase": "working", "started_at": 1795000000, "confirmed_at": 1795000005, "partner": true,
+        ]
+        var nextActivity: [String: Any] = [
+            "phase": "working", "started_at": 1795000000, "confirmed_at": 1795000005, "status": "tracking", "partner": true,
+        ]
+        let owner = shippedCoordinator(available: true, response: { _, method, path, _ in
+            if path.contains("/turn?") { return .init(status: 200, json: ["turn": partnerTurn], redirected: false) }
+            if method == "PUT" || method == "GET" { return .init(status: 200, json: ["activity": nextActivity], redirected: false) }
+            return .init(status: 200, json: ["ok": true], redirected: false)
+        })
+        await owner.observe(.init(
+            sessionID: "top_abc", agentName: "歪比", sessionTitle: "ignored topic title",
+            running: true, target: target, partner: true, avatar: .mascot
+        ))
+        await owner.willDeactivate(registrationID: "registration-1")?.value
+        let card = try XCTUnwrap(cards.first)
+        XCTAssertTrue(card.attributes.isPartner)
+        XCTAssertNil(card.attributes.sessionTitle)
+        XCTAssertEqual(card.attributes.partnerAvatar, .mascot)
+        let putBody = try XCTUnwrap(calls.first(where: { $0.0 == "PUT" })?.2)
+        XCTAssertEqual(putBody["scope"] as? String, "partner")
+
+        // Partner clean stop (`done`) dismisses immediately with no last card.
+        nextActivity = [
+            "phase": "done", "started_at": 1795000000, "ended_at": 1795000100, "confirmed_at": 1795000120, "status": "ended", "partner": true,
+        ]
+        await owner.reconcile(target: target)
+        XCTAssertEqual(card.state, .dismissed)
+        XCTAssertTrue(card.endedImmediately)
+
+        // 2. New App + Old Home (GET /turn omits `partner`): behaves as today's Turn card with 5-key PUT.
+        cards.removeAll()
+        calls.removeAll()
+        let oldHomeTurn: [String: Any] = [
+            "turn_id": "legacy-turn-1", "phase": "working", "started_at": 1795000000, "confirmed_at": 1795000005,
+        ]
+        let oldHomeOwner = shippedCoordinator(available: true, response: { _, method, path, _ in
+            if path.contains("/turn?") { return .init(status: 200, json: ["turn": oldHomeTurn], redirected: false) }
+            if method == "PUT" { return .init(status: 200, json: ["activity": oldHomeTurn.merging(["status": "tracking"]) { _, n in n }], redirected: false) }
+            return .init(status: 200, json: ["ok": true], redirected: false)
+        })
+        await oldHomeOwner.observe(.init(
+            sessionID: "ses_main", agentName: "歪比", sessionTitle: nil,
+            running: true, target: target, partner: true, avatar: .mascot
+        ))
+        await oldHomeOwner.willDeactivate(registrationID: "registration-1")?.value
+        let legacyCard = try XCTUnwrap(cards.first)
+        XCTAssertFalse(legacyCard.attributes.isPartner)
+        let legacyPut = try XCTUnwrap(calls.first(where: { $0.0 == "PUT" })?.2)
+        XCTAssertNil(legacyPut["scope"])
+        await oldHomeOwner.endAll(reason: "logout")
+    }
+
+    func testLiveDepartureRecordsStartedCreateFailedAndSkipOutcomes() async throws {
+        let clock = SendableClock()
+        let use = DirectPathUse(seconds: { clock.seconds }, app: "103.1")
+        let scope = DirectPathUse.Scope(store: target.storeID, host: "one.example")
+
+        // Skip outcome (`no_push_registration`) recorded on live path while running.
+        let owner = shippedCoordinator(available: true, now: { clock.now }, pathUse: use)
+        await observe(owner, running: true)
+        XCTAssertNil(owner.willDeactivate(registrationID: nil))
+        var records = use.takePendingTurnCards(for: scope)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertTrue(records[0].contains("\"outcome\":\"no_push_registration\""))
+
+        // Successful start records `started`.
+        await owner.willDeactivate(registrationID: "registration-1")?.value
+        records = use.takePendingTurnCards(for: scope)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertTrue(records[0].contains("\"outcome\":\"started\""))
+
+        // Throwing `Activity.request` records `create_failed`.
+        struct Boom: Error {}
+        let failing = TurnActivityCoordinator(
+            defaults: defaults, now: { clock.now }, enabled: { true }, activities: { [] },
+            create: { _, _ in throw Boom() },
+            request: { _, _, path, _ in
+                if path.contains("/turn?") {
+                    return .init(status: 200, json: ["turn": ["turn_id": "turn-boom", "phase": "working", "started_at": 1795000000, "confirmed_at": 1795000005]], redirected: false)
+                }
+                return .init(status: 200, json: [:], redirected: false)
+            },
+            mayRequest: { _ in true }, available: true, isActive: { true },
+            beginBackgroundTask: { _ in {} }, pathUse: use
+        )
+        failing.selectTarget(target)
+        await observe(failing, running: true)
+        XCTAssertNil(failing.willDeactivate(registrationID: "registration-1"))
+        records = use.takePendingTurnCards(for: scope)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertTrue(records[0].contains("\"outcome\":\"create_failed\""))
+        await owner.endAll(reason: "logout")
+    }
+
+    func testPartnerAvatarCompressionAndActivityBudgetGuard() throws {
+        // Synthesize a 160x160 PNG and verify thumbnail compresses below 1,800 B and fits the 3,400 B budget.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 160, height: 160))
+        let png = renderer.pngData { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 160))
+            UIColor.systemOrange.setFill()
+            ctx.fill(CGRect(x: 30, y: 30, width: 100, height: 100))
+        }
+        let thumb = try XCTUnwrap(TurnActivityCoordinator.encodeAvatarThumbnail(png))
+        XCTAssertLessThanOrEqual(thumb.count, 1800)
+
+        let state = TurnActivityAttributes.ContentState(phase: .working, startedAt: 1795000000, endedAt: nil, confirmedAt: 1795000005)
+        let okAttrs = TurnActivityAttributes(
+            agentName: "产品伙伴", sessionTitle: nil,
+            accountID: "acct-1", instanceOrigin: "https://one.example", sessionID: "top_abc", turnID: "turn-1",
+            isPartner: true, partnerAvatar: .image(thumb)
+        )
+        XCTAssertTrue(TurnActivityAttributes.fitsActivityBudget(attributes: okAttrs, state: state))
+
+        // Oversized data fails the budget guard so coordinator falls back to nil (AvibeMark).
+        let hugeAttrs = TurnActivityAttributes(
+            agentName: "产品伙伴", sessionTitle: nil,
+            accountID: "acct-1", instanceOrigin: "https://one.example", sessionID: "top_abc", turnID: "turn-1",
+            isPartner: true, partnerAvatar: .image(Data(repeating: 0xAB, count: 3000))
+        )
+        XCTAssertFalse(TurnActivityAttributes.fitsActivityBudget(attributes: hugeAttrs, state: state))
+    }
+
+    func testNoActiveTurnPrefetchRetriesOnceWhileRunning() async throws {
+        var turnAttempts = 0
+        let owner = TurnActivityCoordinator(
+            defaults: defaults,
+            enabled: { true },
+            activities: { self.cards },
+            create: { attributes, state in
+                let card = FakeTurnActivity(attributes: attributes, content: state)
+                self.cards.append(card)
+                return card
+            },
+            request: { _, _, path, _ in
+                if path.contains("/turn?") {
+                    turnAttempts += 1
+                    if turnAttempts == 1 {
+                        return .init(status: 409, json: ["error": "no_active_turn"], redirected: false)
+                    }
+                    return .init(status: 200, json: ["turn": self.initial], redirected: false)
+                }
+                return .init(status: 200, json: ["activity": self.initial.merging(["status": "tracking"]) { _, n in n }], redirected: false)
+            },
+            mayRequest: { _ in true },
+            available: true,
+            isActive: { true },
+            beginBackgroundTask: { _ in {} },
+            pathUse: DirectPathUse(seconds: { 0 }, app: "103.1"),
+            prefetchRetryDelay: 0.02
+        )
+        owner.selectTarget(target)
+        await observe(owner, running: true)
+        XCTAssertEqual(turnAttempts, 1)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(turnAttempts, 2)
+        await owner.willDeactivate(registrationID: "registration-1")?.value
+        XCTAssertEqual(cards.count, 1)
+        await owner.endAll(reason: "logout")
     }
 }
 

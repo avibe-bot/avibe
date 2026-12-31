@@ -60,6 +60,8 @@ enum TurnActivityFixtureLaunch {
         var title: String?
         var untitled: Bool?
         var stale: Bool?
+        var partner: Bool?
+        var avatar: String?
     }
 
     @MainActor static func run() async {
@@ -80,11 +82,24 @@ enum TurnActivityFixtureLaunch {
         let state = TurnActivityAttributes.ContentState(
             phase: phase, startedAt: started, endedAt: phase.isRunning ? nil : confirmed, confirmedAt: confirmed
         )
+        let isPartner = spec.partner == true
+        let partnerAvatar: TurnActivityAttributes.PartnerAvatar?
+        if isPartner {
+            switch spec.avatar {
+            case "mascot": partnerAvatar = .mascot
+            case "emoji": partnerAvatar = .emoji("🦊", hue: 32)
+            case "initial": partnerAvatar = .initial(hue: TurnActivityAttributes.nameHue("奶酪包"))
+            default: partnerAvatar = nil
+            }
+        } else {
+            partnerAvatar = nil
+        }
         let attributes = TurnActivityAttributes(
             agentName: "奶酪包",
-            sessionTitle: spec.untitled == true ? nil : (spec.title ?? "修复登录页的验证码"),
+            sessionTitle: (isPartner || spec.untitled == true) ? nil : (spec.title ?? "修复登录页的验证码"),
             accountID: "fixture", instanceOrigin: "https://fixture.invalid",
-            sessionID: "fixture", turnID: "fixture"
+            sessionID: "fixture", turnID: "fixture",
+            isPartner: isPartner, partnerAvatar: partnerAvatar
         )
         do {
             let card = try Activity.request(

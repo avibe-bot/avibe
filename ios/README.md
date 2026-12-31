@@ -2202,33 +2202,34 @@ production instance is used.
 
 ## Turn Live Activities
 
-`TurnActivityCoordinator.shipsLockScreenProgress` is the switch. **It is off
-again (11-28)** for the public build until the owner approves the card on his
-phone (off 11-26, on 11-27). Off, the shell does not announce
-`lockScreenProgress`, so no page shows the setting; the setting reads off (the
-user's stored choice is kept for a later switched-on build), nothing starts a card, and a card an earlier build left ends at launch and
-when the App comes to the front. While off, the shell still announces
-`turnObservation: 1` for `liveActivity.observe` alone so leaving a conversation
-runs a dry-run start check and queues up to eight metadata-only `turn_card`
-records for the next direct rendezvous. Only a phone whose stored
-`avibe.liveActivities.enabled` setting is already on sends the read-only
-running-Turn lookup (on observation changes and foreground return); the dry run
-never calls `Activity.request`, registers, ends cards, or writes the setting or
-persisted ledger. Switching on again also means adding
-`lockScreenProgress: 1` to `NativeShellMetadata.capabilities`. The DEBUG Turn
-card fixture (`TurnActivityFixtureLaunch`) starts its card directly, so the
-layout UI test runs either way.
+`TurnActivityCoordinator.shipsLockScreenProgress` is the switch (**on, 12-31**).
+The shell announces `lockScreenProgress: 2` (and keeps `turnObservation: 1`):
+`liveActivity.setting`, `setSetting`, `observe`, and `openSettings`. Version-1
+`status`, `start`, and `stop` calls return `unsupported`, and the shell never
+announces `liveActivities`.
 
-When shipped, the shell announces `lockScreenProgress: 1`: `liveActivity.setting`,
-`setSetting`, `observe`, and `openSettings`. Version-1 `status`, `start`, and
-`stop` calls return `unsupported`. The shell never announces `liveActivities`,
-so older Web bundles do not activate the retired entry's bridge observers. The
-new Web requires `lockScreenProgress`, so older TestFlight builds never show the
-setting or a conversation entry.
+The device-only setting defaults on once (`defaultLockScreenProgressEnabled = true`,
+keyed by `avibe.liveActivities.enabled.v2`) so users whose switch was forced off by
+builds 55.1 and 56.1 get it back automatically; any later toggle by the user is
+respected permanently. On launch with the setting off, earlier cards end locally and
+their tokens are forgotten without contacting an instance. Turning it off explicitly
+ends cards and sends best-effort DELETE `disabled`.
 
-The device-only setting defaults off. On launch with it off, earlier cards end
-locally and their tokens are forgotten without contacting an instance. Turning
-it off explicitly ends cards and sends best-effort DELETE `disabled`.
+For partner (Bot) conversations (main chat or any topic, confirmed by the home's
+`GET /turn` returning `partner: true`), the card follows the partner rather than a
+single Turn (`scope: "partner"` on PUT), displays the partner's own face (bundled
+mascot, native emoji/initial disc, or compressed <= 1.8 KB HEIC/JPEG thumbnail
+within ActivityKit's 4 KB attribute+state ceiling, falling back to `AvibeMark`),
+its name alone, and bare 「正在忙」 / "At work" without a clock; clean stops dismiss
+immediately with no last card, while 「等你处理」, 「中断了」, and 「已停止」 stay
+up to one hour. Temporary Agent cards keep their title, running clock, and 「已完成」
+card unchanged. Against an older home that omits `partner`, a new App keeps the
+legacy 5-key PUT and Turn card.
+
+Every departure while a conversation is running records a metadata-only `turn_card`
+entry (`started`, `create_failed`, `already_starting`, or skip reason) persisted in
+`UserDefaults` on `DirectPathUse.shared` so records survive App suspension or
+termination and reach the home's log on the next direct rendezvous.
 
 `TurnActivityCoordinator` keeps the latest visible conversation observation and
 prefetches its running Turn on observation changes and foreground entry. Only

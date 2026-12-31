@@ -237,16 +237,20 @@ struct DirectReturnRecord: Equatable, Sendable {
     }
 }
 
-/// One dry-run Lock Screen card start check on scene departure while the card
-/// is switched off, metadata only: monotonic seconds since the leave, closed
-/// alphabets, and clamped milliseconds. No IDs, names, titles, addresses,
-/// wall times, or free text.
-struct TurnCardRecord: Equatable, Sendable {
+/// One Lock Screen card start check on scene departure (live or dry-run),
+/// metadata only: wall or monotonic seconds since the leave, closed alphabets,
+/// and clamped milliseconds. No IDs, names, titles, addresses, wall times, or
+/// free text. Persisted in UserDefaults on `DirectPathUse.shared` so leaves
+/// followed immediately by App suspension/termination still reach the home log.
+struct TurnCardRecord: Codable, Equatable, Sendable {
     static let maxAgeSeconds = 86_400
     static let maxMilliseconds = 600_000
 
-    enum Outcome: String, CaseIterable, Equatable, Sendable {
+    enum Outcome: String, CaseIterable, Codable, Equatable, Sendable {
         case wouldStart = "would_start"
+        case started = "started"
+        case createFailed = "create_failed"
+        case alreadyStarting = "already_starting"
         case settingOff = "setting_off"
         case systemOff = "system_off"
         case notActive = "not_active"
@@ -258,7 +262,7 @@ struct TurnCardRecord: Equatable, Sendable {
         case noPushRegistration = "no_push_registration"
     }
 
-    enum Lookup: String, CaseIterable, Equatable, Sendable {
+    enum Lookup: String, CaseIterable, Codable, Equatable, Sendable {
         case none = "none"
         case pending = "pending"
         case ok = "ok"
@@ -337,7 +341,8 @@ struct TurnCardRecord: Equatable, Sendable {
 /// how many were asked and refused, a record says what one of them closed
 /// and kept, how long it took, and what kind of document refused it.
 final class DirectPathUse: @unchecked Sendable {
-    static let shared = DirectPathUse()
+    static let shared = DirectPathUse(turnCardDefaults: .standard)
+    private static let pendingTurnCardsKey = "avibe.directPath.pendingTurnCards.v1"
 
     /// The direct path present when a connection's plan was made, in the
     /// words the instance accepts.
@@ -417,7 +422,7 @@ final class DirectPathUse: @unchecked Sendable {
     /// Whose connections a count is of: the account's data store and the
     /// instance's host. Never sent; it only decides which request may
     /// carry the count.
-    struct Scope: Hashable, Sendable {
+    struct Scope: Codable, Hashable, Sendable {
         let store: UUID
         let host: String
     }
@@ -500,7 +505,7 @@ final class DirectPathUse: @unchecked Sendable {
         let record: DirectReturnRecord
     }
 
-    private struct PendingTurnCard {
+    private struct PendingTurnCard: Codable {
         let scope: Scope
         let recordedAt: Int
         let record: TurnCardRecord
@@ -590,6 +595,8 @@ final class DirectPathUse: @unchecked Sendable {
 
     private let lock = NSLock()
     private let seconds: @Sendable () -> Int
+    private let turnCardSeconds: @Sendable () -> Int
+    private let turnCardDefaults: UserDefaults?
     /// This App's build (`CFBundleVersion`, for example "57.1"), sent as each
     /// entry's `app`; nil when it is unknown or not what the instance
     /// accepts (1–32 printable ASCII characters).
@@ -603,18 +610,28 @@ final class DirectPathUse: @unchecked Sendable {
     private var nextHandoverID = 0
     /// Completed foreground-return visits, oldest first, capped at `returnLimit`.
     private var returns: [PendingReturn] = []
-    /// Dry-run Lock Screen card departure checks, oldest first, capped at `turnCardLimit`.
+    /// Lock Screen card departure checks, oldest first, capped at `turnCardLimit`.
     private var turnCards: [PendingTurnCard] = []
 
     /// `seconds`: whole seconds on a clock that never goes back and keeps
-    /// counting while the device sleeps.
+    /// counting while the device sleeps. When `turnCardDefaults` is set, pending
+    /// turn-card departure checks persist across App termination using wall time.
     init(
         seconds: @escaping @Sendable () -> Int = DirectPathUse.continuousSeconds(),
-        app: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        app: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+        turnCardDefaults: UserDefaults? = nil,
+        wallSeconds: (@Sendable () -> Int)? = nil
     ) {
         self.seconds = seconds
+        self.turnCardDefaults = turnCardDefaults
+        self.turnCardSeconds = wallSeconds ?? (turnCardDefaults != nil ? { Int(Date().timeIntervalSince1970) } : seconds)
         self.app = app.flatMap(Self.acceptedBuild)
         self.returnApp = app.flatMap(DirectReturnRecord.acceptedAppVersion)
+        if let turnCardDefaults,
+           let data = turnCardDefaults.data(forKey: Self.pendingTurnCardsKey),
+           let decoded = try? JSONDecoder().decode([PendingTurnCard].self, from: data) {
+            turnCards = Array(decoded.filter { $0.record.isValid }.suffix(Self.turnCardLimit))
+        }
     }
 
     /// The build as the instance accepts it, or nil.
@@ -909,30 +926,32 @@ final class DirectPathUse: @unchecked Sendable {
         }
     }
 
-    /// Records one dry-run Lock Screen card departure check for `scope`,
-    /// bounded to the newest `turnCardLimit` records (oldest dropped).
+    /// Records one Lock Screen card departure check for `scope`, bounded to the
+    /// newest `turnCardLimit` records (oldest dropped) and persisted when
+    /// `turnCardDefaults` is configured so records survive App suspension.
     func recordTurnCard(_ record: TurnCardRecord, scope: Scope) {
         guard record.isValid else {
             return
         }
         lock.withLock {
-            turnCards.append(PendingTurnCard(scope: scope, recordedAt: seconds(), record: record))
+            turnCards.append(PendingTurnCard(scope: scope, recordedAt: turnCardSeconds(), record: record))
             if turnCards.count > Self.turnCardLimit {
                 turnCards.removeFirst(turnCards.count - Self.turnCardLimit)
             }
+            persistTurnCardsLocked()
         }
     }
 
-    /// Atomically claims and removes `scope`'s pending dry-run Lock Screen card
-    /// records (oldest first, capped at `turnCardLimit`) before a rendezvous
-    /// request suspends. Best effort, attempted at most once, matching `returns`.
+    /// Atomically claims and removes `scope`'s pending Lock Screen card records
+    /// (oldest first, capped at `turnCardLimit`) before a rendezvous request
+    /// suspends. Best effort, attempted at most once, matching `returns`.
     func takePendingTurnCards(for scope: Scope) -> [String] {
         lock.withLock {
             let matching = turnCards.indices.filter { turnCards[$0].scope == scope }
             guard !matching.isEmpty else {
                 return []
             }
-            let now = seconds()
+            let now = turnCardSeconds()
             let taken = matching.suffix(Self.turnCardLimit).map { index in
                 let entry = turnCards[index]
                 return entry.record.json(ageSeconds: now - entry.recordedAt, app: returnApp)
@@ -940,6 +959,7 @@ final class DirectPathUse: @unchecked Sendable {
             for index in matching.reversed() {
                 turnCards.remove(at: index)
             }
+            persistTurnCardsLocked()
             return taken
         }
     }
@@ -952,6 +972,16 @@ final class DirectPathUse: @unchecked Sendable {
             guards.removeAll()
             returns.removeAll()
             turnCards.removeAll()
+            turnCardDefaults?.removeObject(forKey: Self.pendingTurnCardsKey)
+        }
+    }
+
+    private func persistTurnCardsLocked() {
+        guard let turnCardDefaults else { return }
+        if turnCards.isEmpty {
+            turnCardDefaults.removeObject(forKey: Self.pendingTurnCardsKey)
+        } else if let data = try? JSONEncoder().encode(turnCards) {
+            turnCardDefaults.set(data, forKey: Self.pendingTurnCardsKey)
         }
     }
 

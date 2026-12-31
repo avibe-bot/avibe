@@ -2390,9 +2390,8 @@ final class MobileOnboardingTests: XCTestCase {
         let announced = NativeShellMetadata(shellVersion: "1", userAgentVersion: "1").capabilities
         XCTAssertEqual(announced["deviceLink"], 1)
         XCTAssertEqual(announced["deviceHealthApproval"], 1)
-        // Withdrawn (11-21): the methods stay recognized but refuse.
-        // Lock Screen progress is switched off again (11-28).
-        XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])
+        // Lock Screen progress ships v2 (partner conversation card + temporary Agent card).
+        XCTAssertEqual(NativeShellMetadata.capabilities["lockScreenProgress"], 2)
         XCTAssertNil(NativeShellMetadata.capabilities["liveActivities"])
 
         // Single registration source: NativeBridgeRequest.parse resolves only

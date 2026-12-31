@@ -70,6 +70,7 @@ struct NativeShellMetadata: Equatable {
         "health": 2,
         "instancePresentation": 1,
         "keyboardResizesViewport": 1,
+        "lockScreenProgress": 2,
         "notifications": 1,
         "push": 1,
         "systemSchedule": 1,

@@ -11,6 +11,7 @@ final class TurnLiveActivityLayoutUITests: XCTestCase {
     private let app = XCUIApplication(bundleIdentifier: "bot.avibe.ios")
     private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
     private let title = "修复登录页的验证码"
+    private let partnerName = "奶酪包"
     /// The card's clock past one hour, its widest value (1:02:03 at start).
     private let clockPattern = #"^\d+:\d\d:\d\d$"#
 
@@ -26,7 +27,9 @@ final class TurnLiveActivityLayoutUITests: XCTestCase {
         app.launch()
         XCUIDevice.shared.press(.home)
         let gone = XCTNSPredicateExpectation(
-            predicate: NSPredicate { [self] _, _ in !springboard.images["AvibeMark"].exists },
+            predicate: NSPredicate { [self] _, _ in
+                !springboard.images["AvibeMark"].exists && !springboard.images["VibeyMascot"].exists
+            },
             object: nil
         )
         XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 30), .completed, "The fixture card did not end")
@@ -54,6 +57,28 @@ final class TurnLiveActivityLayoutUITests: XCTestCase {
         XCUIDevice.shared.press(.home)
         requireOnScreen("Lock Screen", timeout: 30) { elements in
             elements.contains { $0.label == self.title } && elements.contains { $0.isClock }
+        }
+    }
+
+    func testAPartnerCardLiesOnScreenWithoutAClockInTheIslandAndOnTheLockScreen() {
+        app.launchEnvironment["AVIBE_FIXTURE_TURN_ACTIVITY"] = #"{"phase":"working","partner":true,"avatar":"mascot"}"#
+        app.launch()
+        XCUIDevice.shared.press(.home)
+
+        requireOnScreen("partner compact island", timeout: 90) { elements in
+            elements.contains { $0.label == "VibeyMascot" } && !elements.contains { $0.isClock }
+        }
+
+        springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.035)).press(forDuration: 1.5)
+        requireOnScreen("partner expanded island", timeout: 30) { elements in
+            elements.contains { $0.label == self.partnerName } && !elements.contains { $0.isClock }
+        }
+
+        springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)).tap()
+        XCUIDevice.shared.perform(NSSelectorFromString("pressLockButton"))
+        XCUIDevice.shared.press(.home)
+        requireOnScreen("partner Lock Screen", timeout: 30) { elements in
+            elements.contains { $0.label == self.partnerName } && !elements.contains { $0.isClock }
         }
     }
 
@@ -100,7 +125,10 @@ final class TurnLiveActivityLayoutUITests: XCTestCase {
             pending.append(contentsOf: element.children)
             let label = element.label
             let isClock = label.range(of: clockPattern, options: .regularExpression) != nil
-            if label == title || (label == "AvibeMark" && element.elementType == .image) || isClock {
+            if label == title
+                || label == partnerName
+                || ((label == "AvibeMark" || label == "VibeyMascot") && element.elementType == .image)
+                || isClock {
                 found.append(Shown(label: label, frame: element.frame, isClock: isClock))
             }
         }

@@ -11,14 +11,18 @@ struct TurnLiveActivity: Widget {
                 .activityBackgroundTint(nil)
                 .widgetURL(URL(string: "avibe-app://live-activity/\(context.activityID)"))
         } dynamicIsland: { context in
-            let shown = TurnActivityShown(state: context.state, isStale: context.isStale)
+            let shown = TurnActivityShown(
+                state: context.state,
+                isStale: context.isStale,
+                isPartner: context.attributes.isPartner
+            )
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.bottom) {
                     TurnActivityCard(attributes: context.attributes, state: context.state, isStale: context.isStale)
                         .padding(.horizontal, 8).padding(.bottom, 4)
                 }
             } compactLeading: {
-                VoiceCaptureMark()
+                TurnActivityFace(attributes: context.attributes, size: 22)
             } compactTrailing: {
                 if shown.runsTimer && context.state.phase == .working {
                     TurnActivityClock(state: context.state)
@@ -38,18 +42,31 @@ struct TurnLiveActivity: Widget {
 struct TurnActivityShown {
     let state: TurnActivityAttributes.ContentState
     let isStale: Bool
-    init(state: TurnActivityAttributes.ContentState, isStale: Bool) {
+    let isPartner: Bool
+    init(state: TurnActivityAttributes.ContentState, isStale: Bool, isPartner: Bool = false) {
         self.state = state
+        self.isPartner = isPartner
         self.isStale = isStale && state.phase.isRunning
     }
-    var runsTimer: Bool { state.phase.isRunning && !isStale }
-    var statusKey: String { isStale ? "turn.stale" : "turn.\(state.phase.rawValue)" }
+    var runsTimer: Bool { !isPartner && state.phase.isRunning && !isStale }
+    var statusKey: String {
+        if isStale { return "turn.stale" }
+        if isPartner {
+            switch state.phase {
+            case .working, .done: return "partner.working"
+            case .needsYou: return "turn.needsYou"
+            case .failed: return "partner.failed"
+            case .stopped: return "turn.stopped"
+            }
+        }
+        return "turn.\(state.phase.rawValue)"
+    }
     var symbol: String {
         if isStale { return "clock" }
         switch state.phase {
         case .working: return "circle.fill"
+        case .done: return isPartner ? "circle.fill" : "checkmark"
         case .needsYou: return "hand.raised"
-        case .done: return "checkmark"
         case .failed: return "xmark"
         case .stopped: return "stop.fill"
         }
@@ -66,21 +83,100 @@ struct TurnActivityShown {
     private func localized(_ key: String, locale: Locale) -> String {
         String(localized: LocalizedStringResource(String.LocalizationValue(key), table: "TurnActivity", locale: locale))
     }
-    func detail(locale: Locale) -> String {
+    /// Secondary copy after ` · `, or `nil` when the state stands alone (partner 「正在忙」).
+    func detail(locale: Locale) -> String? {
         if isStale {
             let time = Date(timeIntervalSince1970: Double(state.confirmedAt)).formatted(Date.FormatStyle(date: .omitted, time: .shortened).locale(locale))
             return String(format: localized("turn.stale.detail", locale: locale), time)
+        }
+        if isPartner {
+            switch state.phase {
+            case .working, .done:
+                return nil
+            case .needsYou:
+                return localized("turn.needsYou.detail", locale: locale)
+            case .failed:
+                return localized("turn.failed.detail", locale: locale)
+            case .stopped:
+                return localized("partner.stopped.detail", locale: locale)
+            }
         }
         let duration = Duration.seconds(state.elapsed(at: Date())).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2).locale(locale))
         return String(format: localized("turn.\(state.phase.rawValue).detail", locale: locale), duration)
     }
 }
 
+/// The partner's own face (mascot, emoji, initial, or compressed photo) when
+/// present; falls back to the Avibe mark for temporary Agents or missing faces.
+struct TurnActivityFace: View {
+    let attributes: TurnActivityAttributes
+    let size: CGFloat
+
+    var body: some View {
+        if attributes.isPartner, let avatar = attributes.partnerAvatar {
+            switch avatar {
+            case .mascot:
+                Image("VibeyMascot")
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(1.12)
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+                    .accessibilityHidden(true)
+            case .emoji(let emoji, let hue):
+                ZStack {
+                    Circle().fill(TurnActivityStyle.avatarFill(hue: hue))
+                    Text(emoji)
+                        .font(.system(size: (size * 0.5).rounded()))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                }
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+            case .initial(let hue):
+                ZStack {
+                    Circle().fill(TurnActivityStyle.avatarFill(hue: hue))
+                    Text(TurnActivityAttributes.nameInitial(attributes.agentName))
+                        .font(.system(size: (size * 0.44).rounded(), weight: .semibold))
+                        .foregroundStyle(TurnActivityStyle.avatarInk(hue: hue))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                }
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+            case .image(let data):
+                if let uiImage = UIImage(data: data) {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipShape(Circle())
+                        .accessibilityHidden(true)
+                } else {
+                    mark
+                }
+            }
+        } else {
+            mark
+        }
+    }
+
+    private var mark: some View {
+        Image("AvibeMark")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+            .accessibilityHidden(true)
+    }
+}
+
 struct TurnActivityGlyph: View {
     let shown: TurnActivityShown
     var body: some View {
+        let dot = (shown.state.phase == .working || (shown.isPartner && shown.state.phase == .done)) && !shown.isStale
         Image(systemName: shown.symbol)
-            .font(.system(size: shown.state.phase == .working && !shown.isStale ? 9 : 13, weight: .semibold))
+            .font(.system(size: dot ? 9 : 13, weight: .semibold))
             .foregroundStyle(shown.tint)
             .accessibilityHidden(true)
     }
@@ -111,14 +207,15 @@ struct TurnActivityCard: View {
     let state: TurnActivityAttributes.ContentState
     let isStale: Bool
     var body: some View {
-        let shown = TurnActivityShown(state: state, isStale: isStale)
+        let shown = TurnActivityShown(state: state, isStale: isStale, isPartner: attributes.isPartner)
+        let title = attributes.isPartner ? nil : attributes.sessionTitle
+        let detail = shown.detail(locale: locale)
         HStack(alignment: .top, spacing: 12) {
-            Image("AvibeMark").resizable().scaledToFit().frame(width: 36, height: 36)
-                .clipShape(Circle()).accessibilityHidden(true)
+            TurnActivityFace(attributes: attributes, size: 36)
             VStack(alignment: .leading, spacing: 4) {
-                Text(attributes.sessionTitle ?? attributes.agentName)
+                Text(title ?? attributes.agentName)
                     .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                if attributes.sessionTitle != nil {
+                if title != nil {
                     Text(attributes.agentName).font(.system(size: 13)).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.tail)
                 }
@@ -126,9 +223,7 @@ struct TurnActivityCard: View {
                     // One width for every state's symbol, so the words start
                     // at the same place after a dot, a tick or a hand.
                     TurnActivityGlyph(shown: shown).frame(width: 16)
-                    (Text(LocalizedStringKey(shown.statusKey), tableName: "TurnActivity")
-                        .fontWeight(.semibold).foregroundColor(shown.tint)
-                     + Text(" · " + shown.detail(locale: locale)).foregroundColor(.secondary))
+                    statusLine(shown: shown, detail: detail)
                         // One line in every state (Product, 11-27); a width
                         // no one measured truncates rather than wraps.
                         .font(.system(size: 13)).lineLimit(1)
@@ -140,10 +235,17 @@ struct TurnActivityCard: View {
         }
         .accessibilityElement(children: .combine)
     }
+
+    private func statusLine(shown: TurnActivityShown, detail: String?) -> Text {
+        let lead = Text(LocalizedStringKey(shown.statusKey), tableName: "TurnActivity")
+            .fontWeight(.semibold).foregroundColor(shown.tint)
+        guard let detail else { return lead }
+        return lead + Text(" · " + detail).foregroundColor(.secondary)
+    }
 }
 
 
-/// Native equivalents of the reviewed gold-ink and destructive-ink tokens.
+/// Native equivalents of the reviewed gold-ink, destructive-ink, and bot-avatar hue tokens.
 private enum TurnActivityStyle {
     static let gold = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -155,4 +257,24 @@ private enum TurnActivityStyle {
             ? UIColor(red: 1, green: 107.0 / 255, blue: 107.0 / 255, alpha: 1)
             : UIColor(red: 225.0 / 255, green: 29.0 / 255, blue: 72.0 / 255, alpha: 1)
     })
+
+    static func avatarFill(hue: Int) -> Color {
+        let normalized = CGFloat(((hue % 360) + 360) % 360) / 360.0
+        return Color(uiColor: UIColor { traits in
+            if traits.userInterfaceStyle == .dark {
+                return UIColor(hue: normalized, saturation: 0.42, brightness: 0.30, alpha: 1)
+            }
+            return UIColor(hue: normalized, saturation: 0.32, brightness: 0.94, alpha: 1)
+        })
+    }
+
+    static func avatarInk(hue: Int) -> Color {
+        let normalized = CGFloat(((hue % 360) + 360) % 360) / 360.0
+        return Color(uiColor: UIColor { traits in
+            if traits.userInterfaceStyle == .dark {
+                return UIColor(hue: normalized, saturation: 0.38, brightness: 0.92, alpha: 1)
+            }
+            return UIColor(hue: normalized, saturation: 0.62, brightness: 0.36, alpha: 1)
+        })
+    }
 }

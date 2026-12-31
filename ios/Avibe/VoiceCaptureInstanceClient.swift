@@ -586,6 +586,75 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         }
         """
 
+    /// Fetches a bounded same-origin binary resource (e.g. a partner avatar
+    /// image) inside this client's isolated hidden WebView without touching
+    /// the foreground page's connection pool.
+    func fetchBinary(
+        _ path: String,
+        maxBytes: Int = 2_000_000,
+        deadline: TimeInterval = 10
+    ) async throws -> Data? {
+        let label = "GET \(path)"
+        guard !closed, path.hasPrefix("/"), !path.hasPrefix("//") else { return nil }
+        try await ensureReady(for: label)
+        guard !closed, let webView,
+              let current = webView.url,
+              WebOrigin(url: current, requiresHTTPS: false) == target.origin else {
+            return nil
+        }
+        let raw = try await webView.callAsyncJavaScript(
+            Self.fetchBinaryScript,
+            arguments: [
+                "path": path,
+                "maxBytes": maxBytes,
+                "deadlineMilliseconds": Int(deadline * 1000),
+            ],
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        guard let string = raw as? String,
+              let data = string.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (object["status"] as? Int) == 200,
+              let base64 = object["base64"] as? String,
+              !base64.isEmpty else {
+            return nil
+        }
+        return Data(base64Encoded: base64)
+    }
+
+    private static let fetchBinaryScript = """
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), deadlineMilliseconds);
+        try {
+          const response = await fetch(path, {
+            method: "GET",
+            credentials: "same-origin",
+            cache: "force-cache",
+            redirect: "manual",
+            signal: controller.signal
+          });
+          if (response.type === "opaqueredirect" || response.status !== 200) {
+            return JSON.stringify({ status: response.status });
+          }
+          const buffer = await response.arrayBuffer();
+          if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) {
+            return JSON.stringify({ status: 0 });
+          }
+          const bytes = new Uint8Array(buffer);
+          let binary = "";
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          return JSON.stringify({ status: 200, base64: btoa(binary) });
+        } catch (error) {
+          return JSON.stringify({ status: 0 });
+        } finally {
+          clearTimeout(timer);
+        }
+        """
+
     /// The document being made ready, shared by requests that overlap it.
     private var readying: Task<Void, Error>?
     /// Closed for good (its take is over, or the account is changing):
