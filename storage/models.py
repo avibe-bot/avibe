@@ -21,7 +21,6 @@ from sqlalchemy import (
     text,
 )
 
-from storage import sync_schema
 from storage.delivery_states import DELIVERY_STATES
 from storage.job_watch_index import (
     JOB_WATCH_OWNER_INDEX,
@@ -1544,33 +1543,6 @@ messages = Table(
 
 
 
-sync_state = Table(
-    "sync_state", metadata,
-    Column("id", Integer, primary_key=True),
-    Column("incarnation", Text, nullable=False),
-    Column("floor_seq", Integer, nullable=False),
-)
-
-sync_changes = Table(
-    "sync_changes", metadata,
-    Column("seq", Integer, primary_key=True),
-    Column("kind", Text, nullable=False),
-    Column("session_id", Text),
-    Column("entity_id", Text),
-    Column("message_type", Text),
-    Column("changed_at", Integer, nullable=False),
-    Index("ix_sync_session_seq", "session_id", "seq"),
-    Index("ix_sync_latest", "session_id", "entity_id", "kind", "message_type"),
-    sqlite_autoincrement=True,
-)
-# Install the triggers only after both source tables exist, without coupling
-# journal lifetimes to source rows through foreign keys.
-sync_changes.add_is_dependent_on(messages)
-sync_changes.add_is_dependent_on(agent_sessions)
-event.listen(sync_state, "after_create", DDL(sync_schema.SEED).execute_if(dialect="sqlite"))
-for _trigger in sync_schema.TRIGGERS:
-    event.listen(sync_changes, "after_create", DDL(_trigger.replace("%", "%%")).execute_if(dialect="sqlite"))
-
 message_revision_heads = Table(
     "message_revision_heads", metadata,
     Column("session_id", String, primary_key=True),
@@ -2318,6 +2290,7 @@ device_activity_events = Table(
     Column("device_id", String, nullable=False),
     Column("actor_id", String),
     Column("actor_subject", String),
+    Column("detail", Text),  # What a line says once the device is gone: its name, and from where it came.
     Index("ix_dae_time", "at"),
     Index("ix_dae_instance", "binding", "at"),
     Index("ix_dae_person", "binding", "subject", "at"),
@@ -2428,6 +2401,56 @@ remote_account_refs = Table(
     Column("reference", String),  # A live sibling needs only the known terminal outcome.
     Column("status", String),
     Column("reason", String),
+)
+
+# A device that signed in, for longer than any session: one browser (or app) of one account. ``browser`` is a hash of
+# the private cookie this instance gave it; ``recorded`` tells a first coming seen here from a device taken over.
+remote_known_devices = Table(
+    "remote_known_devices", metadata,
+    Column("key", String, primary_key=True),
+    Column("binding", String, nullable=False),
+    Column("subject", String, nullable=False),
+    Column("email", String, nullable=False),
+    Column("browser", String),
+    Column("session_id", String),
+    Column("device_id", String, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("display_name", String),
+    Column("standing", String, nullable=False),
+    Column("recorded", Integer, nullable=False),
+    Column("first_at", Integer, nullable=False),
+    Column("last_seen", Integer, nullable=False),
+    Column("country", String),
+    Column("ip", String),
+    Column("via", String),
+    Column("link_hash", String, unique=True),
+    Column("link_until", Integer),
+    Column("link_used_at", Integer),
+    Column("waits_until", Integer),
+    Column("yes_by", String),
+    Column("yes_device", String),
+    Column("yes_at", Integer),
+    Index("ix_rkd_account_browser", "binding", "subject", "browser"),  # One row each: every write looks first, under the write lock.
+    Index("ix_rkd_session", "session_id"),
+    Index("ix_rkd_device", "binding", "device_id"),
+    Index("ix_rkd_seen", "last_seen"),
+    Index("ix_rkd_ended", "standing", "last_seen"),
+    Index("ix_rkd_waits", "binding", "standing", "waits_until"),
+    Index("ix_rkd_browser", "browser"),
+)
+
+# The mail and the notice still owed about a new device. ``token`` is the secret of the mail's link: here only until sent.
+remote_new_device_mails = Table(
+    "remote_new_device_mails", metadata,
+    Column("id", String, primary_key=True),
+    Column("device_key", String, nullable=False, index=True),
+    Column("epoch", String, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("token", String, nullable=False),
+    Column("rung", Integer, nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("created_at", Integer, nullable=False),
+    Column("next_at", Integer, nullable=False, index=True),
 )
 
 remote_account_revocations = Table(

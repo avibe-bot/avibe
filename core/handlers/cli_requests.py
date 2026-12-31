@@ -158,6 +158,10 @@ def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[st
                 or files is not None and not (_is_strings(files) or isinstance(files, list) and all(isinstance(each, dict) for each in files))):
             raise ValueError('invalid_request')  # Of a letter to an Avibe each file comes with its sums: `mail_goes_up.pack` looks at them.
         return Namespace(mail_command=operation.split('.')[1] if operation != 'letter.send' else 'letter', **arguments)
+    if operation == 'who.label':
+        if arguments.keys() != {'address', 'give', 'take'} or not isinstance(arguments['address'], str) or not all(_is_strings(arguments[key]) for key in ('give', 'take')):
+            raise ValueError('invalid_request')
+        return Namespace(**arguments)
     if path[0] in ('inbox', 'outbox'):
         return Namespace(**arguments)  # exact schema checked by execute_box
     if path[0] == 'topic':
@@ -604,11 +608,14 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
             with invocation_authority(authority):
                 try:
                     cli._require_command_path_admission(path)
-                    if request.operation in ("letter.send", "letter.retract", "mail.propose"):
-                        from core.mail_box import owner
+                    if request.operation in ("letter.send", "letter.retract", "mail.propose", "mail.log", "mail.purge"):
+                        from core.mail_box import history_manager, manager
                         from vibe.authorization import InstanceAuthorizationError
                         try:
-                            owner()
+                            if request.operation in ("mail.log", "mail.purge"):
+                                history_manager()
+                            else:
+                                manager()
                         except InstanceAuthorizationError as exc:
                             raise cli.TaskCliError(str(exc), code=exc.code) from exc
                 except cli.TaskCliError as exc:
@@ -799,7 +806,7 @@ def is_allowed_fast_cli_argv(argv: list[str]) -> bool:
                 continue
             if token.startswith(("--bot=", "--session-id=", "--q=")):
                 continue
-            if token in {"--", "set", "add", "remove", "-h", "--help"}:
+            if token in {"--", "set", "add", "remove", "-h", "--help"} or token.startswith(("--label", "--unlabel")):
                 return False
         return True
     return len(argv) >= 2 and (first, argv[1]) in _FAST_CLI_TWO_TOKEN_COMMANDS
@@ -922,7 +929,7 @@ async def handle_fast_cli_dispatch(
         if (
             path not in FAST_CLI_ALLOWED_PATHS
             or (subcommand_missing and path != ("who",))
-            or (path == ("who",) and getattr(args, "who_command", None) is not None)
+            or (path == ("who",) and (getattr(args, "who_command", None) is not None or args.label or args.unlabel))
         ):
             return 400, {
                 "ok": False,

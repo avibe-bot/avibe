@@ -1,6 +1,5 @@
 """How a Session speaks to a person: a Turn keeps the policy it started with, even when a restart changes the setting."""
 import json
-import os
 from threading import Lock
 
 from sqlalchemy import select
@@ -10,7 +9,7 @@ from sqlalchemy.engine import Connection
 from modules.agents.catalog import NATIVE_CLI_BACKENDS
 from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.models import agent_messages, agent_sessions, message_deliveries, messages, runtime_records, session_turns, state_meta
-from storage.state_switches import enabled_switches, switched_off
+from storage.state_switches import switched_off
 
 
 #: On for everybody since 3.3.0, after a day on the owner's machine each: speaking by ``vibe send`` in every Session of the Web,
@@ -93,13 +92,8 @@ def set_every_session(conn: Connection, enabled: bool) -> None:
     conn.execute(insert(state_meta).values(key=_EVERY_SESSION, **values).on_conflict_do_update(index_elements=['key'], set_=values))
 
 
-#: There only where somebody has switched it on, until it has been walked with each program's own PowerShell: what is piped to
-#: ``vibe send`` can lose every Chinese character on the way (the gate deputy, 2026-12-31).
-_ONLY_WHERE_ASKED = os.name == 'nt'
-
-
 def _on(conn: Connection, key: str) -> bool:
-    return bool(enabled_switches(conn, {key}) if _ONLY_WHERE_ASKED else not switched_off(conn, {key}))
+    return not switched_off(conn, {key})
 
 
 def every_session(conn: Connection) -> bool:

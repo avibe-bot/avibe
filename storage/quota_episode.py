@@ -250,8 +250,6 @@ def saved_progress(engine: Engine, spec: Row, sid: str) -> bool:
                     receipt["label"] = effect["label"] = _promote(conn, initial)
                 receipt["progress"] = initial
                 _save(conn, sid, receipt)
-                from storage.room_journal import touch_message
-                touch_message(conn, receipt["anchor"])
         if receipt.get("room"):
             return False
         publish(engine, sid, effect)
@@ -306,8 +304,6 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     receipt["cut"] = turn["terminal_at"]
     if staged and receipt.get("push") == "owed":
         result["owed"] = receipt["first"]
-    from storage.room_journal import touch_message
-    touch_message(conn, receipt["anchor"])
     cut["notice_id"] = receipt["anchor"]
     saved = store.save_quota_notice_evidence(conn, turn, evidence)
     _save(conn, sid, receipt)
@@ -514,8 +510,6 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
         logger.warning("Quota alert unavailable for Turn=%s", tid)
     if trial and not owner and turn["start_receipt_outcome"] == "accepted":
         result["consumed"] = initial
-        if consumed := store.get_delivery(conn, initial):
-            quota_notices.touch(conn, consumed)
     if staged and not completed:
         if result.get("push") or result.get("owed"):
             return _record_effect(conn, turn, result)

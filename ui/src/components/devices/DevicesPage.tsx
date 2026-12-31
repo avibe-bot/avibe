@@ -31,10 +31,11 @@ import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
 import { computeDevicesTimeDisplayKey, enrichDevicesWithActivity, keepIfEqual, useStableOptimizeState } from './devicesPerf';
 import { deviceName } from './format';
+import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, HEALTH_RECONNECT_AFTER_SIGN_IN, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
-import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
+import { functionOffNeedsConfirm, remoteDevices, turnOffNeedsConfirm } from './rules';
 import type {
-  AddKind, ClaimDone, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute,
+  AddKind, ClaimDone, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, GuardState, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute, WaitingAnswer,
 } from './types';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
@@ -88,6 +89,8 @@ export function DevicesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { showToast } = useToast();
+  /** The switch for new devices, from the press until the page has read how it stands, and the lines after turning it on. */
+  const [guardChange, setGuardChange] = useState<GuardState | null>(null);
   const { remote, capabilities, instanceKind, letters } = useInstanceAuthorization();
   const rebindOffered = useRebindOffered();
   // The instance's owner, not everyone who may operate it: only the owner is answered on what
@@ -129,6 +132,8 @@ export function DevicesPage() {
   const names = useRef<(id: string | undefined) => string | null>(() => null);
   const [unrecognizedChange, setUnrecognizedChange] = useState<{ hostname: string } | undefined>();
   const [detail, setDetail] = useState<string | undefined>();
+  const [answering, setAnswering] = useState<WaitingAnswer | null>(null);
+  const detailRef = useLatestRef(detail);
   const [confirm, setConfirm] = useState<DevicesConfirm | undefined>();
   const [add, setAdd] = useState<AddKind | undefined>();
   const [busy, setBusy] = useState(false);
@@ -974,13 +979,63 @@ export function DevicesPage() {
     else setConfirm('this-computer-only');
   }, [devicesRef, restrictToThisComputer]);
   const handleOpenDevice = useCallback((id: string) => setDetail(id), []);
-  const handleCloseDevice = useCallback(() => setDetail(undefined), []);
+  const handleCloseDevice = useCallback(() => { setDetail(undefined); setAnswering(null); }, []);
   const handleSignOutDevice = useCallback((id: string) => {
     const device = devicesRef.current.find((each) => each.id === id);
     if (!device) return;
     setDetail(id);
     void signOut(device);
   }, [devicesRef, signOut]);
+  useEffect(() => {
+    const again = () => void load();
+    window.addEventListener(DEVICES_WAITING_EVENT, again);
+    return () => window.removeEventListener(DEVICES_WAITING_EVENT, again);
+  }, [load]);
+  const handleGuardChange = useCallback((on: boolean) => {
+    setGuardChange({ on, busy: true });
+    void api.setGuard(on).then(
+      async (known) => {
+        await load();
+        setGuardChange(on && known > 0 ? { on, justOn: { known } } : null);
+      },
+      async () => {
+        // The change or only its answer was lost: how it stands is read, and `guard` says which.
+        await load();
+        setGuardChange({ on, failed: true });
+      },
+    );
+  }, [load]);
+  const handleDismissGuardNote = useCallback(() => setGuardChange(null), []);
+  const handleAnswerWaiting = useCallback((id: string, yes: boolean) => {
+    const device = devicesRef.current.find((each) => each.id === id);
+    if (!device) return;
+    setAnswering({ device, answer: 'busy' });
+    void api.answerWaiting(id, yes).then(
+      (state) => {
+        // Refused, it stays open: what he should do next stands there.
+        if (state === 'no' && detailRef.current === id) return setAnswering({ device, answer: 'no' });
+        setAnswering(null);
+        if (state === 'no') return showToast(t('devices.guard.card.keptOut'), 'success');
+        setDetail((current) => (current === id ? undefined : current));
+        const letIn = device.group === 'others' ? 'devices.guard.card.letInOther' : 'devices.guard.card.letIn';
+        return showToast(t(state === 'yes' ? letIn : 'devices.guard.card.expired'), state === 'yes' ? 'success' : 'warning');
+      },
+      () => {
+        setAnswering(null);
+        showToast(t('devices.guard.card.failed'), 'error');
+      },
+    ).finally(() => void load());
+  }, [detailRef, devicesRef, load, showToast, t]);
+  // Between the press and its answer the switch stands where he put it; otherwise it shows what this Avibe last said.
+  const guard = useMemo<GuardState | undefined>(() => {
+    if (!snapshot.guard?.canChange) return undefined;
+    const { on } = snapshot.guard;
+    if (guardChange?.busy) return { on: guardChange.on, busy: true };
+    const lost = guardChange?.failed === true;
+    // It went through after all, and nobody said how many that are: whoever is signed in was confirmed with it.
+    const known = lost && on && guardChange.on ? remoteDevices(snapshot.devices).filter((each) => !each.pushOnly).length : 0;
+    return { on, failed: lost && guardChange.on !== on, justOn: on ? guardChange?.justOn ?? (known > 0 ? { known } : undefined) : undefined };
+  }, [guardChange, snapshot.devices, snapshot.guard]);
   const handleSignOutOthers = useCallback(
     () => setConfirm(snapshotRef.current.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others'),
     [snapshotRef],
@@ -1088,6 +1143,12 @@ export function DevicesPage() {
       onCloseDevice={handleCloseDevice}
       onFunctionChange={changeFunction}
       onSignOutDevice={handleSignOutDevice}
+      guard={guard}
+      answering={answering ?? undefined}
+      guardOn={snapshot.guard?.on}
+      onGuardChange={handleGuardChange}
+      onDismissGuardNote={handleDismissGuardNote}
+      onAnswerWaiting={handleAnswerWaiting}
       onSignOutOthers={handleSignOutOthers}
       onDisconnectHealth={handleDisconnectHealth}
       onClearHealth={handleClearHealth}

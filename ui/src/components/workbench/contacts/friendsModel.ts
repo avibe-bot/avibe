@@ -149,6 +149,12 @@ export function sanitizeSingleLineInput(raw: string, maxLength: number): string 
 export const sanitizeFriendNameInput = (raw: string): string =>
   sanitizeSingleLineInput(raw, FRIEND_NAME_MAX_LENGTH);
 
+/** What he calls it, else what it calls itself, made safe to show. Empty: it has only its address. */
+export const cleanFriendName = ({ name, named }: Pick<LetterFriend, 'name' | 'named'>): string =>
+  name ? (named ? sanitizeDisplayText(name) : sanitizeStrangerName(name)).trim() : '';
+
+export const shownFriendName = (friend: LetterFriend): string => cleanFriendName(friend) || friend.address;
+
 export const sanitizeFriendRemarkInput = (raw: string): string =>
   sanitizeSingleLineInput(raw, FRIEND_REMARK_MAX_LENGTH);
 
@@ -303,17 +309,18 @@ export function buildOutsideFriendRow(
   t: TFunction,
   now: number,
   resolveBotName: (handle: string) => string,
+  isOwner = true,
 ): FriendListRowModel {
   const cleanedName = friend.name
     ? normalizeSingleLine(friend.named ? friend.name : sanitizeStrangerName(friend.name))
     : '';
   const title = cleanedName || friend.address;
   const mono = !cleanedName;
-  // 「我的另一台」 ONLY for `same_owner: true` (`null` writes nothing about ownership).
+  // 「我的另一台」/「所有者的另一台」 ONLY for `same_owner: true` (`null` writes nothing about ownership).
   // An ordinary address stands there whole: its domain alone names a provider, not a person.
   const aside = friend.outside && cleanedName ? friend.address :
     friend.same_owner === true
-      ? t('contacts.mailFriends.myOtherAvibe')
+      ? t(isOwner ? 'contacts.mailFriends.myOtherAvibe' : 'contacts.mailFriends.ownerOtherAvibe')
       : cleanedName
         ? friend.avibe
         : undefined;
@@ -367,7 +374,8 @@ export const buildFriendRows = (
   t: TFunction,
   now: number,
   resolveBotName: (handle: string) => string,
-): FriendListRowModel[] => sortFriendsForList(friends).map((friend) => buildOutsideFriendRow(friend, t, now, resolveBotName));
+  isOwner = true,
+): FriendListRowModel[] => sortFriendsForList(friends).map((friend) => buildOutsideFriendRow(friend, t, now, resolveBotName, isOwner));
 
 /** One partner of 「我的实例」: its Avibe's number and the name it writes from. */
 export const ownKey = (id: string, name: string): string => `${id}:${name}`;

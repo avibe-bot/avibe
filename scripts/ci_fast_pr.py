@@ -94,6 +94,7 @@ DESKTOP_PYTHON_CONTRACT_FILES = frozenset({
 })
 DESKTOP_PYTHON_CONTRACT_PREFIXES = (
     'desktop/cua-driver/',
+    'desktop/program-layer/',
     'desktop/scripts/',
     'desktop/runtime-host/tests/fixtures/',
     'desktop/src-tauri/binaries/',

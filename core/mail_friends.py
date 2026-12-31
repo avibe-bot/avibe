@@ -16,7 +16,7 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_holds, mail_key_notices, mail_lines, mail_names, mail_pins, mail_quiet
+from core import contact_labels, mail, mail_holds, mail_key_notices, mail_lines, mail_names, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import Content, _CONTROL, build_content
 from core.mail_pins import Binding, Peer
@@ -54,6 +54,17 @@ class Contact:
     @property
     def shown(self) -> str | None:
         return self.nickname or self.display_name
+
+
+def require_may_lift_instance_block(conn, scope: dict, instance_id: str | None, *, is_owner: bool) -> None:
+    """Only the Owner may lift or overwrite a whole-instance block placed by his own 'not mine'."""
+    if is_owner or not instance_id or "@" in instance_id:
+        return
+    from core import mail_own
+    from vibe.authorization import InstanceAuthorizationError
+
+    if _entry(conn, scope, mail_own.NO, instance_id) is not None and _entry(conn, scope, "blocked", instance_id) is not None:
+        raise InstanceAuthorizationError("owner")
 
 
 def _entry(conn, scope, kind, slot):
@@ -145,6 +156,7 @@ def _let_go(conn, scope, each: Contact) -> None:
     now, who = mail._now(), f"{each.name}@{each.row.instance_id}"
     if each.name and (each.nickname or each.remark):
         _put(conn, scope, WORDS, who, dict(nickname=each.nickname, remark=each.remark), now, due=now + LIFETIME)
+    contact_labels.rest(conn, scope, now, LIFETIME, slot=who if each.name else f"@{each.row.instance_id}")
     conn.execute(work.delete().filter_by(backend_origin="", kind="notice").where(work.c.local_instance_id > "", work.c.slot.in_((f"friend:{who}", f"friend:{each.row.instance_id}"))))
 
 
@@ -385,7 +397,7 @@ class Friends:
             _put(conn, self.scope, "list", "", state, mail._now())
             return True
 
-    def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, remark=None, same_owner=None, by=None, wrote=None) -> None:
+    def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, remark=None, same_owner=None, by=None, wrote=None, is_owner: bool = True) -> None:
         """The first address of an Avibe, or of one whose key changed the first that he adds again, with the pair of keys that avibe.bot has for it now.
         It counts at once. ``by``: the partner that proposed it. ``wrote``: the Avibe whose letter he adds it from,
         and with a stranger's its key (`stranger_scope`)."""
@@ -393,6 +405,7 @@ class Friends:
             raise MailError("self")
         mail_pins.validate_peer(peer, self.binding, self.label)
         mail_names.check_name(name)
+        require_may_lift_instance_block(conn, self.scope, peer.instance_id, is_owner=is_owner)
         existing = _friend(conn, self.scope, peer.instance_id)
         again = existing and _again(existing)
         if existing and existing.state in _ACTIVE and not again:
@@ -471,12 +484,16 @@ class Friends:
         with self.store._connection(write=True, history=True) as conn:
             self.unblock_in(conn, entry_id)
 
-    def unblock_in(self, conn, entry_id):
-        row = conn.execute(work.delete().filter_by(**self.scope, kind="blocked", id=entry_id).returning(work.c.slot, work.c.payload_json)).first()
+    def unblock_in(self, conn, entry_id, *, is_owner: bool = True):
+        row = conn.execute(select(work.c.slot, work.c.payload_json).filter_by(**self.scope, kind="blocked", id=entry_id)).first()
         if not row:
             raise MailError("changed")
-        name, _, instance = row.slot.rpartition("@")
-        friend, was = _friend(conn, self.scope, instance), json.loads(row.payload_json).get("was")
+        require_may_lift_instance_block(conn, self.scope, row.slot, is_owner=is_owner)
+        deleted = conn.execute(work.delete().filter_by(**self.scope, kind="blocked", id=entry_id).returning(work.c.slot, work.c.payload_json)).first()
+        if not deleted:
+            raise MailError("changed")
+        name, _, instance = deleted.slot.rpartition("@")
+        friend, was = _friend(conn, self.scope, instance), json.loads(deleted.payload_json).get("was")
         if was is not None and friend and friend.state in ("friend", "stopped") and not stands(conn, self.scope, friend, name):
             also(conn, self.scope, friend, name, mail._now(), uid=entry_id, **was)  # It stood in Contacts beside somebody else of its Avibe, and does again.
         changed(conn)
@@ -628,7 +645,7 @@ class Friends:
     def expire(self) -> None:
         now = mail._now()
         waiting = select(work.c.id).filter_by(**self.scope).where(
-            work.c.kind.in_((*_ENDS, mail_key_notices.RUNG)), work.c.due_at <= now.isoformat())
+            work.c.kind.in_((*_ENDS, contact_labels.KIND, mail_key_notices.RUNG)), work.c.due_at <= now.isoformat())
         due = select(friends.c.instance_id).filter_by(**self.scope, state="ended").where(friends.c.since <= (now - LIFETIME).isoformat())
         older = select(friends.c.instance_id).filter_by(**self.scope).where(friends.c.state.in_(_OLDER)).limit(1)
         # One look by the index for everybody in every round, and nothing is written where nothing of it is left.
@@ -662,6 +679,14 @@ def expire_local(conn, scope, now):
         changed(conn)
         if row.kind == "proposal":
             decline(conn, json.loads(row.payload_json))
+    contact_labels.sweep(conn, scope, now, lambda: _standing(conn, scope))
+
+
+def _standing(conn, scope):
+    """Of an address: whether it is in Contacts, blocked by itself, or a partner's on another Avibe of his, where every one stands."""
+    here = {*contacts(conn, scope), *conn.scalars(select(work.c.slot).filter_by(**scope, kind="blocked"))}
+    own = set(conn.scalars(select(friends.c.instance_id).filter_by(**scope, added_by="@own").where(friends.c.state.in_(_ACTIVE))))
+    return lambda slot: slot in here or slot.rpartition("@")[2] in own
 
 
 def expired(friend, now: datetime) -> bool:

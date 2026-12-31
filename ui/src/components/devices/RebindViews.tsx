@@ -73,7 +73,7 @@ export function RebindRow({ state, canReset, needsBrowser, open, damagedSignIn, 
   );
   switch (state.state) {
     case 'remote':
-      lines = <Line>{t('devices.rebind.fromComputer')}</Line>;
+      lines = <Line>{t(state.organization ? 'devices.rebind.organization' : 'devices.rebind.fromComputer')}</Line>;
       break;
     case 'ready':
       lines = (
@@ -82,9 +82,11 @@ export function RebindRow({ state, canReset, needsBrowser, open, damagedSignIn, 
           {state.rejected && <Line tone="warning">{t(state.tunnelRunning ? 'devices.rebind.rejectedTunnelRunning' : 'devices.rebind.rejected')}</Line>}
           {state.replayRefused && <Line tone="warning">{t('devices.rebind.replayRefused')}</Line>}
           {state.refusal && <Line tone="warning">{rebindRefusalText(t, state.refusal)}</Line>}
+          {state.organization && <Line>{t('devices.rebind.organization')}</Line>}
+          {state.organization && !state.rejected && <Line>{t('devices.rebind.organizationKeeps')}</Line>}
         </>
       );
-      control = needsBrowser ? inBrowser : bindAgain(state.busy);
+      control = state.organization ? null : needsBrowser ? inBrowser : bindAgain(state.busy);
       break;
     case 'recovering':
       lines = <Line>{t('devices.claim.problem.recovering')}</Line>;
@@ -222,7 +224,7 @@ export function RebindRow({ state, canReset, needsBrowser, open, damagedSignIn, 
       <div className="min-w-0 flex-1">
         <div className="text-[13px] font-medium text-foreground">{t('devices.rebind.title')}</div>
         {lines}
-        {needsBrowser && !open && (state.state === 'ready' || state.state === 'asNewOffered') && <Line>{t('devices.rebind.inBrowser')}</Line>}
+        {needsBrowser && !open && (state.state === 'ready' && !state.organization || state.state === 'asNewOffered') && <Line>{t('devices.rebind.inBrowser')}</Line>}
       </div>
       {control}
     </div>

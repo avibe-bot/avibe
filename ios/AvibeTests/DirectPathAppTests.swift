@@ -9082,25 +9082,36 @@ final class DirectPathAppTests: XCTestCase {
                 number: selection.number + 1,
                 instanceID: selection.instanceID,
                 host: selection.host,
-                storeIdentifier: selection.storeIdentifier
+                storeIdentifier: selection.storeIdentifier,
+                accountID: selection.accountID
             ),
             DirectIrohSelection(
                 number: selection.number,
                 instanceID: "instance-2",
                 host: selection.host,
-                storeIdentifier: selection.storeIdentifier
+                storeIdentifier: selection.storeIdentifier,
+                accountID: selection.accountID
             ),
             DirectIrohSelection(
                 number: selection.number,
                 instanceID: selection.instanceID,
                 host: "instance-two.example",
-                storeIdentifier: selection.storeIdentifier
+                storeIdentifier: selection.storeIdentifier,
+                accountID: selection.accountID
             ),
             DirectIrohSelection(
                 number: selection.number,
                 instanceID: selection.instanceID,
                 host: selection.host,
-                storeIdentifier: UUID()
+                storeIdentifier: UUID(),
+                accountID: selection.accountID
+            ),
+            DirectIrohSelection(
+                number: selection.number,
+                instanceID: selection.instanceID,
+                host: selection.host,
+                storeIdentifier: selection.storeIdentifier,
+                accountID: selection.accountID + "-other"
             ),
         ]
         for other in others {

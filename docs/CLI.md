@@ -148,6 +148,7 @@ vibe who ses3eqbd6mtfe        # one Session with every field
 vibe who --q quota            # search visible Bots and Sessions active in the last 24 hours matching any word
 vibe who --all                # the tree, then Bots and every other Session (one line each, split by 6h / 24h)
 vibe who --json               # the same rows as data
+vibe who qa@harbor --label Client --unlabel Friend   # give a contact one label and take another off; a Bot (product) the same way
 vibe who set 'Waiting for review on PR 4539'   # this Session's own line
 vibe who set - <<'MSG_END'                         # the same line, read from stdin
 Waiting for `vibe agent run` reviewers on PR 4539
@@ -194,7 +195,12 @@ For a Bot with a mailbox on an Avibe where letters are enabled, `vibe who` also
 lists its own addresses (with the writing address first), `vibe who --bot HANDLE`
 shows another Bot's writing address when open, and `vibe who --all` adds the
 contacts at the end, on other Avibes and with an ordinary address, each with your
-user's own name and note for them; `vibe who --q WORD` looks through all of them.
+user's own name, note and labels for them; `vibe who --q WORD` looks through all of them.
+`vibe who ADDRESS --label WORD` gives a Bot or a contact a label of your user's, a
+known one or a new one of at most 16 characters, and `--unlabel WORD` takes it off;
+both may be repeated. Labels group the list on the Contacts page. They stay on this
+Avibe: the Bots here see them, the other side does not. A contact's labels can be
+changed by whoever may change its name and note, a Bot's by whoever may rename it.
 `vibe who add ADDRESS --say TEXT` proposes a
 contact on another Avibe to your user (at most 100 characters in one line), and
 `vibe who remove ADDRESS` takes back somebody you proposed for the contacts.
@@ -680,7 +686,7 @@ service for subsequent turns.
 - Runtime process, install, and restart metadata state
 - Stable `vibe` launchers that select different installed versions (fails with both paths and versions; `stable-launchers` points them all at the newest one, and changes nothing when two installs tie as the last activation)
 - A running service older than the last activated install (warns)
-- askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js readiness through one dependency diagnostic group
+- askill, avault, Git Runtime, Model Hub engine (CPA), Show Runtime, tmux, and Node.js readiness through one dependency diagnostic group (on supported `x64`/`arm64` macOS, Windows, and Linux `glibc >= 2.28` hosts using the default packaged Show manifest, Node.js 22.24.0 is downloaded privately into `runtime/node` for Show only on first Show Page use or explicit `vibe runtime prepare`, with no `PATH` change or `npm` requirement; see [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) and [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE))
 - avault's one-time macOS Keychain authorization (warns; Doctor never authorizes, see `vibe vault key authorize`)
 - `vibe doctor --deep` also probes missing dependencies without downloading their bodies
 - managed downloads retry transient HTTP, DNS, timeout, and connection failures with bounded backoff
@@ -781,7 +787,7 @@ Bind this computer to an avibe.bot account and turn on remote access.
 vibe remote login
 ```
 
-`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel.
+`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel. `vibe remote login` on a bound computer then asks whether to sign in again: `y` signs this computer in again for the same Avibe and ends its old sign-in; phones and browsers sign in once more; Enter changes nothing.
 
 The remote Workbench uses the same Instance role and Project/Agent/Show Page ACLs
 as the local UI. Viewers can read permitted resources, Editors can use runtime
@@ -826,7 +832,15 @@ To bind a computer again, run this by hand in a terminal on that computer (an SS
 vibe remote rebind
 ```
 
-It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the address it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
+It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page, or with `vibe remote login` if the Avibe belongs to an organization; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the address it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
+
+When "New devices need my confirmation" is on (Settings › Devices) and no confirmed device is at hand, let a new device in at the computer itself. On its screen, open Avibe and tap "It's me". Without a screen, run this by hand in its terminal (an SSH session works):
+
+```bash
+vibe remote allow
+```
+
+It shows each device that waits, with its account, the time and where it came from, and asks for `yes` or `no`. It does not run from an Agent, a Task, a script or a pipe. `vibe remote status` says how many devices wait.
 
 ### `vibe screenshot`
 

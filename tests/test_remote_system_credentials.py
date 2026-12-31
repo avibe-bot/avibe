@@ -284,7 +284,12 @@ async def test_confirm_damaged_reset_is_loopback_browser_only_and_clears_envelop
     from vibe import ui_server, direct_certificates, upgrade
     from storage.importer import ensure_sqlite_state
     ensure_sqlite_state()
+    from vibe import tunnel_renewal
+    monkeypatch.setattr(tunnel_renewal, 'ENABLED', True)
     cloud = seal(paired).remote_access.vibe_cloud
+    # A reset cannot depend on opening this journal with the damaged key.
+    journal = system.remote_key_home() / 'renewal.json'
+    journal.write_bytes(b'{')
     files = [custody[0].path(f.key, getattr(cloud, f.field + '_generation')) for f in system.REMOTE_FIELDS]
     files[0].unlink()
     monkeypatch.setattr(remote, 'stop', lambda *a: {'ok': True})
@@ -306,7 +311,7 @@ async def test_confirm_damaged_reset_is_loopback_browser_only_and_clears_envelop
         response = await client.post(route, json=data)
         assert response.status_code == 202, response.text
         assert not V2Config.load().remote_access.vibe_cloud.has_any_credential(), response.text
-        assert all(not f.exists() for f in files)
+        assert all(not f.exists() for f in files) and not journal.exists()
         assert (await client.post(route, json=data)).status_code != 202
 
 

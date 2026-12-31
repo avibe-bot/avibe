@@ -76,16 +76,28 @@ Then configure permission behavior if the user accepts the tradeoff:
 }
 ```
 
-Claude Code:
+Claude Code (macOS / Linux / WSL):
 
 ```bash
-npm install -g @anthropic-ai/claude-code
+curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Codex:
+Claude Code (Windows PowerShell):
+
+```powershell
+irm https://claude.ai/install.ps1 | iex
+```
+
+Codex (macOS / Linux):
 
 ```bash
-npm install -g @openai/codex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
+```
+
+Codex (Windows PowerShell):
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
 ```
 
 Verify the selected agent:
@@ -95,6 +107,8 @@ opencode --version || true
 claude --version || true
 codex --version || true
 ```
+
+If a command is not found, check again in a new terminal; on Linux, use a login shell, for example `bash -lc 'codex --version'`. Claude Code's installer does not change `PATH`: if `claude` is still not found, add `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) to `PATH`. On Windows, if Avibe was already running and does not find Codex, restart Avibe from a new PowerShell window after the user confirms.
 
 ## Step 4: Set Up Remote Web UI (Required Before the Wizard on a Server)
 

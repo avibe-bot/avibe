@@ -135,6 +135,7 @@ def test_the_service_and_the_web_ui_start_with_the_login_shell_path(monkeypatch,
     monkeypatch.setattr(runtime, "wait_for_service_pid", lambda pid, *args, **kwargs: True)
     monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, timeout=None: pid)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
+    monkeypatch.setattr(runtime, "_wait_for_ui_and_service", lambda *_a: True)
     started: dict[str, str] = {}
 
     def spawn_service(args, stdout_name, stderr_name, env=None, *, hand_over, **kwargs):

@@ -168,27 +168,19 @@ PR_FINGERPRINT_KEYS = (
 # few times while the burst is still arriving turns it into one Agent turn instead
 # of one turn per fragment that happened to cross a poll boundary.
 SETTLE_MAX_ROUNDS = 3
-REVIEW_THREADS_QUERY = """
-query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+PR_CONNECTIONS_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!,
+      $threads: Boolean!, $threadCursor: String, $events: Boolean!, $eventCursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100, after: $endCursor) {
+      headRefOid
+      reviewThreads(first: 100, after: $threadCursor) @include(if: $threads) {
         nodes { id isResolved }
         pageInfo { hasNextPage endCursor }
       }
-    }
-  }
-}
-"""
-
-
-MERGE_QUEUE_EVENTS_QUERY = """
-query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      timelineItems(first: 100, after: $endCursor, itemTypes: [
+      timelineItems(first: 100, after: $eventCursor, itemTypes: [
         ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT, MERGED_EVENT
-      ]) {
+      ]) @include(if: $events) {
         nodes {
           __typename
           ... on AddedToMergeQueueEvent { id createdAt }
@@ -1089,94 +1081,69 @@ def _review_thread_state_changes(
     ]
 
 
-def _fetch_review_threads(
-    repo: str,
-    pr_number: int,
-    token: str | None,
-) -> tuple[list[dict[str, Any]], int]:
-    if token is None:
-        return [], 0
-    try:
-        owner, repo_name = repo.split("/", 1)
-    except ValueError as err:
-        raise RuntimeError(f"Invalid repository name: {repo}") from err
-
-    threads: list[dict[str, Any]] = []
-    end_cursor: str | None = None
-    request_count = 0
-    while True:
-        data = github_graphql(
-            REVIEW_THREADS_QUERY,
-            {
-                "owner": owner,
-                "repo": repo_name,
-                "number": pr_number,
-                "endCursor": end_cursor,
-            },
-            token,
-        )
-        request_count += 1
-        repository = data.get("repository")
-        pull_request = repository.get("pullRequest") if isinstance(repository, dict) else None
-        connection = pull_request.get("reviewThreads") if isinstance(pull_request, dict) else None
-        if not isinstance(connection, dict):
-            raise RuntimeError("GitHub GraphQL response has no reviewThreads connection")
-        nodes = connection.get("nodes")
-        if not isinstance(nodes, list):
-            raise RuntimeError("GitHub GraphQL reviewThreads response has no nodes list")
-        threads.extend(node for node in nodes if isinstance(node, dict))
-        page_info = connection.get("pageInfo")
-        if not isinstance(page_info, dict) or page_info.get("hasNextPage") is not True:
-            break
-        next_cursor = page_info.get("endCursor")
-        if not isinstance(next_cursor, str) or not next_cursor:
-            raise RuntimeError("GitHub GraphQL reviewThreads page has no endCursor")
-        end_cursor = next_cursor
-    return threads, request_count
+def _connection_page(pr: dict[str, Any], name: str, seen: set[str]) -> tuple[list[dict[str, Any]], str | None]:
+    connection = pr.get(name)
+    if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
+        raise RuntimeError(f"GitHub GraphQL response has no {name} nodes list")
+    for node in connection["nodes"]:
+        if not isinstance(node, dict) or not isinstance(node.get("id"), str) or not node["id"]:
+            raise RuntimeError(f"GitHub GraphQL returned an invalid {name} node")
+        if name == "reviewThreads" and not isinstance(node.get("isResolved"), bool):
+            raise RuntimeError("GitHub GraphQL returned an invalid review thread")
+        if name == "timelineItems" and node.get("__typename") not in {
+            "AddedToMergeQueueEvent", "RemovedFromMergeQueueEvent", "MergedEvent",
+        }:
+            raise RuntimeError("GitHub GraphQL returned an invalid merge queue event")
+    page = connection.get("pageInfo")
+    if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
+        raise RuntimeError(f"GitHub GraphQL {name} response has no pageInfo")
+    if not page["hasNextPage"]:
+        return connection["nodes"], None
+    cursor = page.get("endCursor")
+    if not isinstance(cursor, str) or not cursor or cursor in seen:
+        raise RuntimeError(f"GitHub GraphQL {name} page has no advancing endCursor")
+    seen.add(cursor)
+    return connection["nodes"], cursor
 
 
-def _fetch_merge_queue_events(
+def _fetch_pr_connections(
     repo: str, pr_number: int, token: str | None,
-) -> tuple[list[dict[str, Any]] | None, int]:
-    """Read the full lifecycle timeline, including enqueue/dequeue between polls."""
-
+) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]] | None, int]:
+    """Share the first round trip, not credentials, cursors or a prior poll's verdict."""
     if token is None:
-        return None, 0
+        return None, [], None, 0
     owner, repo_name = repo.split("/", 1)
+    threads: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
-    end_cursor: str | None = None
-    seen_cursors: set[str] = set()
-    request_count = 0
+    thread_seen: set[str] = set()
+    event_seen: set[str] = set()
+    thread_cursor = event_cursor = head = None
+    count = 0
     while True:
-        data = github_graphql(
-            MERGE_QUEUE_EVENTS_QUERY,
-            {"owner": owner, "repo": repo_name, "number": pr_number, "endCursor": end_cursor},
-            token,
-        )
-        request_count += 1
+        want_threads = count == 0 or thread_cursor is not None
+        want_events = count == 0 or event_cursor is not None
+        data = github_graphql(PR_CONNECTIONS_QUERY, {
+            "owner": owner, "repo": repo_name, "number": pr_number,
+            "threads": want_threads, "threadCursor": thread_cursor,
+            "events": want_events, "eventCursor": event_cursor,
+        }, token)
         repository = data.get("repository")
         pr = repository.get("pullRequest") if isinstance(repository, dict) else None
-        connection = pr.get("timelineItems") if isinstance(pr, dict) else None
-        if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
-            raise RuntimeError("GitHub GraphQL response has no timelineItems nodes list")
-        for node in connection["nodes"]:
-            if (
-                not isinstance(node, dict) or not isinstance(node.get("id"), str)
-                or node.get("__typename") not in {
-                    "AddedToMergeQueueEvent", "RemovedFromMergeQueueEvent", "MergedEvent",
-                }
-            ):
-                raise RuntimeError("GitHub GraphQL returned an invalid merge queue event")
-            events.append(node)
-        page = connection.get("pageInfo")
-        if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
-            raise RuntimeError("GitHub GraphQL timelineItems response has no pageInfo")
-        if not page["hasNextPage"]:
-            return events, request_count
-        end_cursor = page.get("endCursor")
-        if not isinstance(end_cursor, str) or not end_cursor or end_cursor in seen_cursors:
-            raise RuntimeError("GitHub GraphQL timelineItems page has no advancing endCursor")
-        seen_cursors.add(end_cursor)
+        if not isinstance(pr, dict):
+            raise RuntimeError("GitHub GraphQL response has no pullRequest")
+        if count == 0:
+            head = pr.get("headRefOid")
+            if not isinstance(head, str) or not head:
+                raise RuntimeError("GitHub PR response has no head SHA for current-head CI monitoring")
+        count += 1
+        if want_threads:
+            nodes, thread_cursor = _connection_page(pr, "reviewThreads", thread_seen)
+            threads.extend(nodes)
+        if want_events:
+            nodes, event_cursor = _connection_page(pr, "timelineItems", event_seen)
+            events.extend(nodes)
+        if thread_cursor is None and event_cursor is None:
+            return head, threads, events, count
 
 
 def _format_merge_queue_event(event: dict[str, Any]) -> str:
@@ -1208,7 +1175,15 @@ def _fetch_state(
 ) -> tuple[dict[str, Any], int]:
     encoded_repo = urllib.parse.quote(repo, safe="/")
     base_url = f"https://api.github.com/repos/{encoded_repo}"
-    pull_request = github_get(f"{base_url}/pulls/{pr_number}", token, cache=cache)
+    # PR-only watches read status before the timeline so a concurrent merge
+    # cannot retire the watch on an older timeline. Anonymous dynamic CI also
+    # needs this initial read because it cannot use GraphQL.
+    pr_requests = 0
+    initial_head = None
+    if not ci_workflows or (not ci_sha and token is None):
+        pull_request = github_get(f"{base_url}/pulls/{pr_number}", token, cache=cache)
+        pr_requests += 1
+        initial_head = _current_pr_head_sha(pull_request)
     # The reviews endpoint ignores sort/direction (verified against api.github.com:
     # direction=desc returns the same ascending ids), so there is no way to page it
     # newest-first and no `since` support either. An unchanged review list stays
@@ -1239,13 +1214,14 @@ def _fetch_state(
         token,
         cache=cache,
     )
-    review_threads, review_thread_requests = _fetch_review_threads(repo, pr_number, token)
-    merge_queue_events, merge_queue_requests = _fetch_merge_queue_events(repo, pr_number, token)
+    graphql_head, review_threads, merge_queue_events, connection_requests = _fetch_pr_connections(
+        repo, pr_number, token,
+    )
     actions: list[dict[str, Any]] = []
     workflow_ids: dict[str, int] = {}
     identity_requests = 0
     action_requests = 0
-    selected_ci_sha = ci_sha or (_current_pr_head_sha(pull_request) if ci_workflows else None)
+    selected_ci_sha = ci_sha or graphql_head or initial_head
     if ci_workflows and not selected_ci_sha:
         raise RuntimeError(
             "GitHub PR response has no head SHA for current-head CI monitoring"
@@ -1260,21 +1236,11 @@ def _fetch_state(
             max_pages=ci_max_pages,
             cache=cache,
         )
-        # Actions are fetched after several independent PR requests. Re-read the
-        # mutable PR object after that window so a push cannot pair an old head with
-        # a terminal result from the exact SHA supplied by the caller.
+        # Revalidate after Actions, even when the caller pinned a SHA.
         pull_request = github_get(f"{base_url}/pulls/{pr_number}", token, cache=cache)
-        requests_after_actions = 1
-    else:
-        requests_after_actions = 0
-    if (
-        selected_ci_sha
-        and ci_workflows
-        and _current_pr_head_sha(pull_request).casefold() != selected_ci_sha.casefold()
-    ):
-        # The PR moved while this snapshot was assembled. The caller will report the
-        # head transition; never render Actions fetched for the previous head.
-        actions = []
+        pr_requests += 1
+        if _current_pr_head_sha(pull_request).casefold() != selected_ci_sha.casefold():
+            actions = []
     return (
         {
             "pull_request": pull_request,
@@ -1288,16 +1254,14 @@ def _fetch_state(
             "workflow_ids": workflow_ids,
         },
         (
-            1
+            pr_requests
             + review_requests
             + review_comment_requests
             + issue_comment_requests
             + reaction_requests
-            + review_thread_requests
-            + merge_queue_requests
+            + connection_requests
             + identity_requests
             + action_requests
-            + requests_after_actions
         ),
     )
 
@@ -3814,7 +3778,7 @@ def main() -> int:
             if stateless_poll:
                 _finish_http_cache(RETRY_EXIT_CODE)
                 print(cache.summary(), file=sys.stderr)
-                print(f"{POLL_WAIT_PREFIX}{effective_interval:.3f}", file=sys.stderr)
+                print(f"{POLL_WAIT_PREFIX}{cache.quiet_interval(effective_interval):.3f}", file=sys.stderr)
                 return RETRY_EXIT_CODE
         else:
             _write_cursor_output(
@@ -3884,7 +3848,7 @@ def main() -> int:
             if stateless_poll:
                 _finish_http_cache(RETRY_EXIT_CODE)
                 print(cache.summary(), file=sys.stderr)
-                print(f"{POLL_WAIT_PREFIX}{effective_interval:.3f}", file=sys.stderr)
+                print(f"{POLL_WAIT_PREFIX}{cache.quiet_interval(effective_interval):.3f}", file=sys.stderr)
                 return RETRY_EXIT_CODE
         else:
             _write_new_pr_cursor_output(args.cursor_output, pr_cursor=pr_cursor)

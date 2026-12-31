@@ -294,6 +294,7 @@ fn setup_with_choices(steps: Vec<Step>, ack: bool, retire: bool, page_choices: b
         identity: Some(account()),
         gate: None,
         methods: vec![],
+        restoring: false,
     };
     let (send, arm) = oneshot::channel();
     let (finish, result) = oneshot::channel();

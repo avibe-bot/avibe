@@ -29,7 +29,7 @@ import json
 import logging
 import re
 import subprocess
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
@@ -48,6 +48,7 @@ from core.vibe_agents import (
     is_main_bot_agent,
     normalize_agent_name,
 )
+from core import contact_labels
 from core.bot_voices import BOT_VOICES, DEFAULT_BOT_VOICE, voice_in_force
 from core.inbox_events import publish_bots_changed, publish_definitions_updated, publish_mailboxes_updated
 from storage.agent_session_rows import (
@@ -268,6 +269,8 @@ class Bot:
     removal_counts: Optional[dict[str, int]] = None
     #: The voice it speaks with (``core/bot_voices.py``): the one chosen, else the default.
     voice: str = DEFAULT_BOT_VOICE
+    #: The user's own labels on it (``core/contact_labels.py``): the word and when it was made. Read with the display order.
+    labels: Mapping[str, str] = field(default_factory=dict)
     #: Non-None when this partner kept an existing ordinary chat's Session id (``from-chat``).
     kept_session_id: Optional[str] = None
     #: Origin metadata when promoted from an ordinary chat; None for ordinary Bots.
@@ -339,6 +342,8 @@ class Bot:
             "created_at": canonical_message_timestamp(self.agent.created_at),
             "last_user_message_at": self.last_user_message_at,
         }
+        if self.labels:
+            payload["labels"] = dict(self.labels)
         if self.from_chat is not None:
             payload["from_chat"] = {
                 "title": str(self.from_chat.get("title") or "").strip() or None,
@@ -540,6 +545,8 @@ def list_bots_by_recent_use(conn: Connection, *, visible_only: bool = False) -> 
         replace(bot, last_user_message_at=latest[bot.session_id][0]) if bot.session_id in latest else bot
         for bot in bots
     ]
+    labels = contact_labels.here(conn)
+    bots = [replace(bot, labels=labels[bot.handle]) if labels.get(bot.handle) else bot for bot in bots]
     main = [bot for bot in bots if bot.builtin]
     messaged = sorted(
         (bot for bot in bots if not bot.builtin and bot.session_id in latest),
@@ -975,6 +982,7 @@ class BotService:
         avatar: Any = ...,
         hide_details: Any = ...,
         voice: Any = ...,
+        labels: Any = ...,
         caller_session_id: str | None = None,
         authorization_context: Any = None,
     ) -> Bot:
@@ -1007,6 +1015,11 @@ class BotService:
                     record["voice"] = voice
                 else:
                     raise BotError("bot_voice_invalid", f"No such voice; choose one of {', '.join(BOT_VOICES)}")
+            if labels is not ...:
+                try:
+                    contact_labels.edit_here(conn, bot.handle, labels)
+                except ValueError as exc:
+                    raise BotError("bot_labels_invalid", str(exc)) from None
             self._write_record(conn, bot.agent, record)
             if display_name is not ...:
                 self._sync_session_title(conn, bot.session_id, record["display_name"])

@@ -1015,7 +1015,7 @@ To look again:
 | | binding state `binding_rejected` | `Remote access was not started: avibe.bot is refusing this computer's binding.` + `See what can be done: vibe remote rebind` |
 | | any other binding state (record damaged, unknown) | `Remote access was not started.` + `See what can be done: vibe remote rebind` |
 | `vibe remote pair` | `operation_in_progress` | `Another change to this computer's binding or domain is running. No pairing key was used.` + `When it has finished, run the command again.` |
-| `vibe remote` on a bound computer, last lines | already bound | `To bind this computer again, or to another account:` + `  vibe remote rebind` + `To change the domain, open Devices in Avibe.` |
+| `vibe remote` on a bound computer, last lines | already bound | `To bind this computer to another account, or as a new one:` + `  vibe remote rebind` + `To change the domain, open Devices in Avibe.` |
 | a settings save that would change the binding (`vibe/api.py`, shown by the settings page as the error) | pairing identity changed in a generic save | `This computer's binding is not changed by saving settings. Bind it again from Devices, or run 'vibe remote rebind' on this computer.` (was: `Pairing identity must be changed through the remote access pairing flow`) |
 
 ## J. Command help

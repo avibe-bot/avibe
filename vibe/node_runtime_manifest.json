@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "node_version": "22.24.0",
+  "release_tag": "v22.24.0",
+  "published_at": "2026-12-07",
+  "commit": "5754ee62fba28312a5b045b28c8007c12431b04e",
+  "source": "nodejs/node",
+  "source_url": "https://nodejs.org/dist/v22.24.0/",
+  "archives": {
+    "darwin-arm64": {
+      "name": "node-v22.24.0-darwin-arm64.tar.gz",
+      "url": "https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-arm64.tar.gz",
+      "sha256": "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b",
+      "binary_sha256": "4f84c06153e97c218e58201e9730761b0b7490aabc7eb176b3c358eca045ea92",
+      "size": 50034294,
+      "bin_path": "node-v22.24.0-darwin-arm64/bin/node"
+    },
+    "darwin-x64": {
+      "name": "node-v22.24.0-darwin-x64.tar.gz",
+      "url": "https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-x64.tar.gz",
+      "sha256": "c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741",
+      "binary_sha256": "87ba859040228b40d4c9ed4d909a7eab498480c1eb731b4f2eb8f1576221469e",
+      "size": 51311203,
+      "bin_path": "node-v22.24.0-darwin-x64/bin/node"
+    },
+    "linux-arm64": {
+      "name": "node-v22.24.0-linux-arm64.tar.gz",
+      "url": "https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-arm64.tar.gz",
+      "sha256": "c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85",
+      "binary_sha256": "1c6d564647e74cc38562d7d7b163a7bd81261a67a2adbe2b535129f0b560a7a4",
+      "size": 56725471,
+      "bin_path": "node-v22.24.0-linux-arm64/bin/node"
+    },
+    "linux-x64": {
+      "name": "node-v22.24.0-linux-x64.tar.gz",
+      "url": "https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.gz",
+      "sha256": "041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463",
+      "binary_sha256": "72e21d4997cdf1d1b4046a02d2d8556a5efae6d1d734d077674bc6b1e83a117e",
+      "size": 56917695,
+      "bin_path": "node-v22.24.0-linux-x64/bin/node"
+    },
+    "win32-arm64": {
+      "name": "node-v22.24.0-win-arm64.zip",
+      "url": "https://nodejs.org/dist/v22.24.0/node-v22.24.0-win-arm64.zip",
+      "sha256": "05f458a6f16a9f035b1ee8e007416892b081fc3e3ce89f8f60feba99a8efae61",
+      "binary_sha256": "9f698fb1ce34f5441dda74f36bc1cc3a8ccc0b602117db17fc6c96544d6ed0ac",
+      "size": 31377385,
+      "bin_path": "node-v22.24.0-win-arm64/node.exe",
+      "format": "zip"
+    },
+    "win32-x64": {
+      "name": "node-v22.24.0-win-x64.zip",
+      "url": "https://nodejs.org/dist/v22.24.0/node-v22.24.0-win-x64.zip",
+      "sha256": "4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366",
+      "binary_sha256": "f691be7921d1e32d13307f3ed4ef16958d2ea36b69586c5a51043cbd220ca825",
+      "size": 35732120,
+      "bin_path": "node-v22.24.0-win-x64/node.exe",
+      "format": "zip"
+    }
+  }
+}

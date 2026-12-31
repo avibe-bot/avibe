@@ -208,6 +208,13 @@
     "device_target_model": "请为设备指定的伙伴选择模型。",
     "targetHint": "请在 Avibe 启用使用 Vibey 后端的伙伴并选择模型，然后运行 vibe device voicebox stop、vibe device voicebox target --bot <handle> 和 vibe device voicebox doctor。"
   },
+  "newDevice": {
+    "asks": "一台新设备等你确认",
+    "signedIn": "一台新设备登录了",
+    "line": "{device}，{country}，{time}",
+    "linePlain": "{device}，{time}",
+    "unknown": "未知设备"
+  },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
@@ -858,6 +865,7 @@
       "bot_main_avatar": "主伙伴始终使用 Vibey 吉祥物头像，不能更换。",
       "bot_hide_details_invalid": "「隐藏细节」只能是开或关。",
       "bot_voice_invalid": "没有这个声音。",
+      "bot_labels_invalid": "一个标签最多 16 个字，一张名片最多 20 个标签。",
       "bot_update_invalid": "这次伙伴更新无效。",
       "bot_main_unavailable": "主伙伴暂时不可用。"
     },
@@ -1533,10 +1541,10 @@
     "restartRefused": "未执行重启。这个 Avibe 由 Avibe Desktop 管理，而当前命令属于旧版安装。请改用 {path} restart。"
   },
   "cliHealth": {
-    "versionMismatch": "预期安装 OpenCode {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",
+    "versionMismatch": "预期安装 {backend} {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",
     "installReadbackFailed": "安装程序已结束，但所选 CLI 仍然缺失或无法运行，尚未验证安装成功。请修复后重试。",
     "repairUnavailable": "Avibe 无法安全确定 {backend} 的原安装来源或修复方式。请使用原安装工具重新安装，或选择正确的 CLI 路径；本次未修改任何安装。",
-    "repairPathConflict": "修复环境中仍能找到另一个 OpenCode 命令，本次未开始修复。请移除冲突的 PATH 项，或使用原安装工具重新安装 OpenCode。"
+    "repairPathConflict": "另一个 {backend} 命令或残留文件挡住了这次操作，本次未做任何安装或修复。请移除该文件或对应的 PATH 项后重试，或使用原安装工具重新安装 {backend}。"
   },
   "agentInstall": {
     "installFailed": "无法安装 {backend}。",

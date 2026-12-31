@@ -36,9 +36,57 @@ observations are copied, not mutable references to a caller's object. Every
 transition invalidates a local generation, so on–off–on cannot reuse a reply
 from the first on. Every runtime-status request captures a ticket before HTTP;
 only a reply to a request that actually carried `direct_paths_enabled: true`
-can authorize the current generation. Permission is strictly less than 15
-minutes from receipt, using a monotonic clock. Missing permission is denial.
-A later denial cannot be undone by an older response. A certificate worker's
+can authorize the current generation. A yes gives the right to start (an
+endpoint, a certificate order, an install, a new endpoint key) for strictly less
+than 15 minutes from receipt, on the clock that counts sleep. A later denial
+cannot be undone by an older response.
+
+**A no, and silence** (decided 2026-12-31 by the gate deputy and the steward;
+the owner was told by Product the same evening). They are told apart, and only
+a no closes an endpoint that is open.
+
+| What came back | It is |
+| --- | --- |
+| The backend's own answer (`ok: true`) with `direct_access_allowed` false, missing or not a Boolean | a no |
+| The pairing refused: exactly `401 invalid_device_secret`, `403 instance_credential_mismatch`, `404 instance_not_found`, `409 instance_inactive` | a no |
+| The certificate route's `direct_access_not_allowed` | a no |
+| No answer, a timeout, any other status (5xx, 429), a body that is not JSON, JSON without `ok: true` (a portal's page, another service) | silence |
+
+A no withdraws the endpoint at once, and after it only a yes opens one again,
+however long nothing is heard. In silence an endpoint that a yes opened stays
+open with the same key, relay policy included, until 7 days after the **last
+yes** (`SILENCE_MAX_AGE_SECONDS`; sleep counts; a failed request moves nothing).
+Seven days because the backend stops renewing an instance's certificate after as
+long without a report. **The switch from outside:** a yes may carry
+`direct_silence_max_seconds`, an integer from 0 to our own limit; that yes is
+then kept in silence only so long, and `0` is the old rule (15 minutes without
+an answer close). Anything else in that field is ignored. So the backend can
+shorten or end this for every instance that still hears it, before an outage. During the silence nothing is started: no certificate is
+ordered or fetched, nothing is installed, and the endpoint key's daily
+replacement waits for the next answer, because a new key reaches clients only
+through the public origin. The replacement waits earlier than the silence has a
+name: the key is replaced only on a yes younger than six minutes
+(`TURNOVER_YES_MAX_AGE_SECONDS`, one report's interval and a minute), so a
+single overdue report holds it back and the next yes lets it go.
+**A stated limit:** a silence that begins within those six minutes before the
+key falls due is not seen in time; the key is replaced, and a client that
+cannot reach the public origin then has no direct path until it can. Whatever closes the endpoint meanwhile (the
+certificate's end, a changed binary, a changed setting or pairing) closes it
+until the next yes, and a process that starts in silence opens nothing: the yes
+is kept in memory only. The instance asks once at the moment the silence begins
+(after a sleep that is the moment of waking), so a no that waited is heard at
+once. "Open" means an endpoint the sidecar has published and still has: a
+supervisor that never got one, or whose child crashes in silence (its restart
+would be a new key), holds nothing, and that ends as an expired permission.
+
+What this costs the server's switch, and why it was accepted, is in
+[the relay plan](remote-direct-relay.md#instance-preferences-and-server-permission).
+The session check is not changed by it. Only the owner of a Personal Avibe
+keeps his access without avibe.bot; for everybody else, the Owner of an
+Organization's Avibe included, access itself runs out within hours of
+avibe.bot's last answer (the session check's own refresh and outage grace in
+`vibe/remote_access.py`), so there an open endpoint in silence is worth hours,
+not seven days. A certificate worker's
 captured deadline can expire while a newer receipt refreshes the same owner
 generation; that request-local refusal retries under the fresh grant without
 discarding an installed certificate.
@@ -64,8 +112,8 @@ CONNECT, TLS/SNI and ASGI/remote-auth boundary as before; no alternative stream
 entry point is added. The supervisor publishes only after its `ready` message.
 Its generation-local rendezvous view refuses obsolete publication, without
 changing the shared rendezvous or control protocol. Stop is withdraw → stop
-supervisor → stop ingress. Permission withdrawal or expiry stops serving, not
-just certificate ordering. Renewals are polled at the client's returned
+supervisor → stop ingress. A no, or a yes older than the silence limit, stops
+serving, not just certificate ordering. Renewals are polled at the client's returned
 `next_poll_at`, including while a usable certificate is already installed.
 One cancelled order is retried once; ordinary repeated polls do not turn it
 into an unbounded retry loop.

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # (file, enclosing function, API, first argument). Keep private/staging cases
 # specific to the target expression: the very same helper once opened LIVE main.
-SITES = [
+SITES = {
     # Normal, optional no-wait and Alembic factories. Physical checkout is tested separately.
     ('storage/db.py', '_create_sqlite_engine', 'engine', 'url'),
     ('storage/db.py', 'try_admitted_sqlite_writer', 'engine', "URL.create('sqlite', database=path.as_uri(), query={'mode': 'rw', 'uri': 'true'})"),
@@ -32,12 +32,14 @@ SITES = [
     ('storage/backups.py', '_startup_sqlite_limit', 'bound', 'sqlite3.connect'),
     ('storage/mobile_read_proof.py', '_registry', 'bound', 'sqlite3.connect'),
     ('storage/mobile_read_proof.py', '_registry', 'sqlite', "path.as_uri() + ('?mode=rw' if writer else '?mode=ro')"),
+    # The day's clone: the write transaction keeps other writers out and is rolled back; the second opens the clone.
+    ('storage/daily_backup.py', 'clone_live_database', 'bound', 'sqlite3.connect'),
+    ('storage/daily_backup.py', 'clone_live_database', 'sqlite', 'staged'),
     # Private store and owned backup/initialization destinations, NOT the live main.
     ('storage/mobile_store.py', 'transaction', 'sqlite', "self.path.absolute().as_uri() + '?mode=rw'"),
     ('storage/source_filter_log.py', '_transaction', 'sqlite', "path.absolute().as_uri() + '?mode=rw'"),
     ('storage/backups.py', '_create_sqlite_migration_backup_locked', 'sqlite', 'temp_db'),
-    ('storage/backups.py', '_restore_sqlite_backup_locked', 'sqlite', 'staged'),  # Copy the candidate.
-    ('storage/backups.py', '_restore_sqlite_backup_locked', 'sqlite', 'staged'),  # Rotate only after admission.
+    ('storage/backups.py', '_restore_sqlite_backup_locked', 'sqlite', 'staged'),
     ('vibe/device_cutover_handoff.py', '_marker_writer', 'bound', 'sqlite3.connect'),
     ('storage/device_cutover.py', '_connect', 'sqlite', "path.as_uri() + '?mode=' + mode"),
     ('storage/device_cutover.py', '_private_input', 'cutover-rw', 'path'),
@@ -51,7 +53,7 @@ SITES = [
     # Dynamic URI choices: require the inspected read-only or in-memory expression.
     ('storage/migration_space.py', 'plan_space', 'sqlite', "f'{source.as_uri()}?mode=ro' if coordinated else ':memory:'"),
     ('storage/device_legacy_cut.py', 'readonly', 'sqlite', "path.as_uri() + '?mode=ro' + ('&immutable=1' if immutable else '')"),
-]
+}
 
 
 def inventory(file, text):

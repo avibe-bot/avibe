@@ -53,8 +53,10 @@ def _lines(book, bot):
             backend_origin="", local_instance_id=bot, kind="notice").order_by(c.c.due_at))]
 
 
-def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writes(management_http, monkeypatch):
-    for role, source in (("viewer", None), ("member", None), ("owner", "organization_group")):
+def test_only_who_manages_the_instance_release_guard_and_no_store_on_both_reads_and_all_writes(management_http, monkeypatch):
+    # Viewer and delegated remote owner stay 403; a Member on an organization Avibe reaches the
+    # organization not_offered guard (matching the owner on an organization Avibe).
+    for role, source in (("viewer", None), ("owner", "organization_group")):
         call = management_http(role, access_source=source)
         for path in (ROOT, ROOT + "/count", "/api/mail/quiet", "/api/mail/quiet/letter?id=local",
                      "/api/mail/strangers", "/api/mail/strangers/stranger?id=local"):
@@ -62,6 +64,14 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
         assert call("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 403
         for verb in VERBS:
             assert call("POST", ROOT + "/" + verb, payload={}).status_code == 403
+    member = management_http("member")
+    for path in (ROOT, ROOT + "/count", "/api/mail/quiet", "/api/mail/quiet/letter?id=local",
+                 "/api/mail/strangers", "/api/mail/strangers/stranger?id=local"):
+        assert member("GET", path).get_json().get("available") is not True, path
+    assert member("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 409
+    for verb in VERBS:
+        # POST /api/mail/friends/own stays Owner-only (OWNER_ONLY); other friend verbs reach not_offered (409).
+        assert member("POST", ROOT + "/" + verb, payload={}).status_code == (403 if verb == "own" else 409)
     stopped(get_cached_sqlite_engine(), "letters.preview")
     client = ui_server.app.test_client()
     headers = csrf_headers(client)
@@ -167,7 +177,10 @@ def test_his_yes_to_a_proposal_adds_at_once_tells_the_partner_and_nobody_there(h
                                        RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_FILES_UP, RuntimeWorkLane.MAIL_FILES_DOWN,
                                        RuntimeWorkLane.MAIL_SENDING}
     assert can_receive_workbench_event(instance_owner_context(), topic)
+    assert can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member", subject="member-1", instance_access_source="email"), topic)
     assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member"), topic)
+    assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="viewer", subject="viewer-1", instance_access_source="email"), topic)
+    assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="owner", subject="support-1", instance_access_source="organization_group"), topic)
 
 
 def test_taken_out_and_added_again_it_has_his_name_and_remark(homes):

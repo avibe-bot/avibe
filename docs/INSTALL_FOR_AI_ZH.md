@@ -75,16 +75,28 @@ curl -fsSL https://opencode.ai/install | bash
 }
 ```
 
-Claude Code：
+Claude Code（macOS / Linux / WSL）：
 
 ```bash
-npm install -g @anthropic-ai/claude-code
+curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Codex：
+Claude Code（Windows PowerShell）：
+
+```powershell
+irm https://claude.ai/install.ps1 | iex
+```
+
+Codex（macOS / Linux）：
 
 ```bash
-npm install -g @openai/codex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
+```
+
+Codex（Windows PowerShell）：
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
 ```
 
 验证所选 agent：
@@ -94,6 +106,8 @@ opencode --version || true
 claude --version || true
 codex --version || true
 ```
+
+如果提示找不到命令，请在新终端里再检查一次；在 Linux 上请用登录 shell，例如 `bash -lc 'codex --version'`。Claude Code 的安装器不会修改 `PATH`：如果仍找不到 `claude`，请把 `~/.local/bin`（Windows 上是 `%USERPROFILE%\.local\bin`）加入 `PATH`。在 Windows 上，如果 Avibe 之前就在运行、又没有找到 Codex，请在用户确认后，从新的 PowerShell 窗口重启 Avibe。
 
 ## 第 4 步：配置远程 Web UI（无屏幕服务器必须在设置向导之前完成）
 

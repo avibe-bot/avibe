@@ -259,23 +259,17 @@ def test_close_after_successor_probe_reads_durable_queue_and_owner(managers) -> 
 
 
 def test_fsm_template_matches_real_empty_metadata(tmp_path, _fsm_schema_template, sqlite_db_factory):
-    from tests.migration_helpers import normalized_schema_dump
-
     reference = tmp_path / "reference.sqlite"
     engine = create_sqlite_engine(reference)
     try:
         metadata.create_all(engine)
         with engine.connect() as connection:
-            for table in metadata.tables.values():
-                if table.name == 'sync_state':
-                    assert connection.execute(select(table.c.id, table.c.floor_seq)).all() == [(1, 0)]
-                else:
-                    assert connection.execute(select(table)).first() is None
+            assert all(connection.execute(select(table)).first() is None for table in metadata.tables.values())
     finally:
         engine.dispose()
     copied = sqlite_db_factory(tmp_path / "copied.sqlite", template=_fsm_schema_template)
     with closing(sqlite3.connect(reference)) as fresh, closing(sqlite3.connect(copied)) as clone:
-        assert list(normalized_schema_dump(fresh)) == list(normalized_schema_dump(clone))
+        assert list(fresh.iterdump()) == list(clone.iterdump())
         for pragma in ("journal_mode", "user_version", "application_id"):
             assert fresh.execute(f"PRAGMA {pragma}").fetchall() == clone.execute(f"PRAGMA {pragma}").fetchall()
         assert clone.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -7368,8 +7362,37 @@ async def test_concurrent_im_attachment_retry_keeps_one_reserved_owner(
             admission_context={},
         )
 
+    from storage import agent_session_rows, media_service
+
+    probes = []
+    unlinks = []
+    fingerprint, unlink = media_service._fingerprint, Path.unlink
+    lock = agent_session_rows.reserve_write_lock
+    writer_started = False
+
+    def observe_lock(conn):
+        nonlocal writer_started
+        writer_started = True
+        return lock(conn)
+
+    def observe_probe(path):
+        if path == str(first_path):
+            assert not writer_started
+        probes.append(threading.get_ident())
+        return fingerprint(path)
+
+    def observe_unlink(path, **kwargs):
+        if path == retry_path:
+            unlinks.append(threading.get_ident())
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(agent_session_rows, "reserve_write_lock", observe_lock)
+    monkeypatch.setattr(media_service, "_fingerprint", observe_probe)
+    monkeypatch.setattr(Path, "unlink", observe_unlink)
     await admit(first_path)
+    assert writer_started
     await admit(retry_path)
+    assert probes and unlinks and threading.get_ident() not in probes + unlinks
 
     with engine.connect() as conn:
         deliveries = conn.execute(select(message_deliveries)).mappings().all()

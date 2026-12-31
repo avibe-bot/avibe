@@ -877,10 +877,8 @@ jobs:
       fail-fast: false
       matrix:
         # Each Python version runs the full suite over four prefork dynamic-queue
-        # lanes per 4-vCPU runner: 8 shards per Python on master (3.12 + 3.15 = 16
-        # runners, 32 lanes/Python) and 8 shards on PRs (release-default 3.12 = 8
-        # runners, 32 lanes), under the same 20-minute job deadline.
-        # Forward compatibility runs on master, not PRs.
+        # lanes per 4-vCPU runner, in the shards scripts/ci_scope.py plans.
+        # Forward compatibility (3.15) runs on master, not PRs.
         python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
         shard: ${{ fromJSON(needs.changes.outputs.unit_shards) }}
         shard-total: ${{ fromJSON(needs.changes.outputs.unit_total) }}
@@ -991,7 +989,7 @@ jobs:
 
   publish-python-tia-map:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: [unit-test-shards]
+    needs: [changes, unit-test-shards]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1009,7 +1007,7 @@ jobs:
         run: >-
           python3 scripts/build_python_tia_runtime_map.py
           ci-python-tia-metrics
-          --expected-input-files 8
+          --expected-input-files ${{ fromJSON(needs.changes.outputs.unit_total)[0] }}
           --out python-tia-runtime-map.json
       - name: Upload Python TIA runtime map artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

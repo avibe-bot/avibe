@@ -90,6 +90,7 @@ class _FakeGitHubPRServer:
         self.rest_200 = 0
         self.rest_304 = 0
         self.graphql_calls = 0
+        self.quota_headers: dict[str, str] = {}
 
     def bump_comment(self, comment_id: int, body: str) -> None:
         self.issue_comments.append(
@@ -128,11 +129,15 @@ class _FakeGitHubPRServer:
         url = request.full_url
         if url == "https://api.github.com/graphql":
             self.graphql_calls += 1
+            body = json.loads(request.data)
+            assert all(field in body["query"] for field in ("headRefOid", "reviewThreads", "timelineItems"))
+            assert body["variables"]["threads"] and body["variables"]["events"]
             return _FakeHTTPResponse(
                 {
                     "data": {
                         "repository": {
                             "pullRequest": {
+                                "headRefOid": self.head_sha,
                                 "reviewThreads": {
                                     "nodes": [],
                                     "pageInfo": {"hasNextPage": False, "endCursor": None},
@@ -181,9 +186,11 @@ class _FakeGitHubPRServer:
 
         if request.get_header("If-none-match") == tag:
             self.rest_304 += 1
-            raise urllib.error.HTTPError(url, 304, "Not Modified", hdrs=None, fp=None)
+            raise urllib.error.HTTPError(url, 304, "Not Modified", hdrs=self.quota_headers, fp=None)
         self.rest_200 += 1
-        return _FakeHTTPResponse(payload, etag=tag)
+        response = _FakeHTTPResponse(payload, etag=tag)
+        response.headers.update(self.quota_headers)
+        return response
 
 
 def _run_wait_pr(module, server: _FakeGitHubPRServer, argv: list[str], env: dict[str, str]):
@@ -241,32 +248,31 @@ def test_old_watch_lifecycle_stateless_poll_304_replay_and_retire(tmp_path: Path
     }
 
     # Cycle 1: quiet poll -> writes .http-cache.json.gz and exits 75 with poll-wait 90.000.
-    # Combined PR+CI calls: /pulls/77 (2x, second already 304 in-cycle), reviews, comments,
-    # issue comments, reactions, workflows, runs = 7 unique URLs downloaded + 1 in-cycle 304.
-    server.rest_200 = server.rest_304 = 0
+    # One GraphQL read, four REST collections, workflows, runs and a final PR read.
+    server.rest_200 = server.rest_304 = server.graphql_calls = 0
     code, out, err = _run_wait_pr(module, server, common_args, managed_env)
     assert code == 75, err
     assert out == ""
     assert f"{POLL_WAIT_PREFIX}90.000" in err.splitlines()
     assert cache_file.exists()
-    assert server.rest_200 == 7 and server.rest_304 == 1
+    assert (server.rest_200, server.rest_304, server.graphql_calls) == (7, 0, 1)
 
-    # Cycle 2: quiet poll -> loads .http-cache.json.gz and revalidates all 8 REST requests as 304.
-    server.rest_200 = server.rest_304 = 0
+    # Cycle 2: quiet poll -> loads .http-cache.json.gz and revalidates all 7 REST requests as 304.
+    server.rest_200 = server.rest_304 = server.graphql_calls = 0
     code, out, err = _run_wait_pr(module, server, common_args, managed_env)
     assert code == 75, err
     assert out == ""
     assert f"{POLL_WAIT_PREFIX}90.000" in err.splitlines()
-    assert server.rest_200 == 0 and server.rest_304 == 8
-    assert "8 revalidated as 304" in err
+    assert (server.rest_200, server.rest_304, server.graphql_calls) == (0, 7, 1)
+    assert "7 revalidated as 304" in err
 
     # Cycle 3: new comment arrives -> reports once, stages cursors, exits 0.
     server.bump_comment(501, "Please add a test")
-    server.rest_200 = server.rest_304 = 0
+    server.rest_200 = server.rest_304 = server.graphql_calls = 0
     code, out, err = _run_wait_pr(module, server, common_args, managed_env)
     assert code == 0, err
     assert "Please add a test" in out
-    assert server.rest_200 == 1 and server.rest_304 == 7
+    assert (server.rest_200, server.rest_304, server.graphql_calls) == (1, 6, 1)
 
     # Simulated crash/restart BEFORE supervisor acknowledged delivery (same LAST_DELIVERY=""):
     # replays exact staged report without hitting GitHub at all.
@@ -279,12 +285,12 @@ def test_old_watch_lifecycle_stateless_poll_304_replay_and_retire(tmp_path: Path
     # Delivery acknowledged (AVIBE_WATCH_LAST_DELIVERY="1"): promotes staged cursors,
     # revalidates with 304, does NOT double-report, returns poll-wait 90.000.
     acked_env = {**managed_env, "AVIBE_WATCH_LAST_DELIVERY": "1"}
-    server.rest_200 = server.rest_304 = 0
+    server.rest_200 = server.rest_304 = server.graphql_calls = 0
     code, out, err = _run_wait_pr(module, server, common_args, acked_env)
     assert code == 75, err
     assert out == ""
     assert f"{POLL_WAIT_PREFIX}90.000" in err.splitlines()
-    assert server.rest_200 == 0 and server.rest_304 == 8
+    assert (server.rest_200, server.rest_304, server.graphql_calls) == (0, 7, 1)
 
     # PR merges: reports once, retires with exit 65 + done marker, and deletes cache file.
     server.merge_pr()
@@ -293,6 +299,36 @@ def test_old_watch_lifecycle_stateless_poll_304_replay_and_retire(tmp_path: Path
     assert "pr_status #77 open -> merged" in out
     assert "avibe-watch: done" in err.splitlines()
     assert not cache_file.exists()
+
+
+@pytest.mark.parametrize(("remaining", "interval", "delay"), [
+    ("1250", 60, 120), ("1251", 60, 60), ("200", 180, 180), ("?", 60, 60), ("0", 60, 903),
+])
+def test_quiet_watch_yields_core_budget_on_download_and_revalidation(tmp_path, remaining, interval, delay):
+    module = _load_wait_pr()
+    server = _FakeGitHubPRServer()
+    args = ["--repo", "avibe-bot/avibe", "--pr", "77", "--timeout", "0", "--interval", str(interval),
+            "--state-file", str(tmp_path / "quota.json")]
+    env = {"GH_TOKEN": "test-token", "AVIBE_WATCH_ID": "", POLL_WAIT_ENV: ""}
+    assert _run_wait_pr(module, server, [*args, "--seed-state"], env)[0] == 0
+    env.update({"AVIBE_WATCH_ID": "wquota123456", POLL_WAIT_ENV: "1", "AVIBE_WATCH_LAST_DELIVERY": ""})
+    server.quota_headers = {
+        "X-RateLimit-Resource": "core", "X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": remaining,
+        "X-RateLimit-Reset": str(int(module.time.time()) + 900),
+    }
+    for _ in range(2):
+        with patch.object(module.time, "time", return_value=int(server.quota_headers["X-RateLimit-Reset"]) - 900), \
+                patch("random.uniform", return_value=3):
+            code, out, err = _run_wait_pr(module, server, args, env)
+        assert (code, out) == (75, ""), err
+        assert f"{POLL_WAIT_PREFIX}{delay:.3f}" in err.splitlines()
+    assert server.rest_304 == 5
+    server.quota_headers["X-RateLimit-Reset"] = "1"
+    assert f"{POLL_WAIT_PREFIX}{interval:.3f}" in _run_wait_pr(module, server, args, env)[2].splitlines()
+    server.quota_headers["X-RateLimit-Reset"] = str(int(module.time.time()) + 900)
+    server.bump_comment(891, "Report this now")
+    code, out, err = _run_wait_pr(module, server, args, env)
+    assert code == 0 and "Report this now" in out and POLL_WAIT_PREFIX not in err
 
 
 def test_new_prs_stateless_poll_revalidates_and_reports(tmp_path: Path) -> None:
@@ -624,6 +660,15 @@ def test_stateless_poll_503_and_rate_limit_emit_poll_wait_preserve_cache_and_rec
     code, out, err = _run_wait_pr(module, not_found_server, common_args, managed_env)
     assert code == 1 and out == "", err
     assert POLL_WAIT_PREFIX not in err
+
+    # Refusal is neither a clean result nor an empty page, even with a warm cache.
+    def _deny(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, io.BytesIO(b"refused"))
+
+    cursor = state_file.read_bytes()
+    code, out, err = _run_wait_pr(module, SimpleNamespace(urlopen=_deny), common_args, managed_env)
+    assert code == 1 and not out and "403" in err
+    assert state_file.read_bytes() == cursor and cache_file.read_bytes() == cached_bytes
 
     # 4. Recovery: server comes back with a new comment -> delivers once, using preserved ETag cache.
     server.rest_200 = server.rest_304 = 0

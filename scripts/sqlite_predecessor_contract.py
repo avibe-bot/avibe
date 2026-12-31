@@ -115,9 +115,9 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261229_0160',  # Head admission requires the tables of matters in hand and waits in model metadata.
     '20261229_0159',  # Head admission requires the topic column of mail_sending in model metadata, even with mail off.
     '20261230_0161',  # A mail read names the enclosed column.
+    '20261231_0165',  # Head admission requires the known-device tables and the activity detail column in model metadata.
     '20261230_0162',  # Head admission requires definition_revisions in model metadata.
     '20261231_0163',  # Head admission requires live_activity_trackings scope/last_busy_at/last_turn_id in model metadata.
-    '20261231_0164',  # Head admission requires sync_state and sync_changes before reading or touching the journal.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
