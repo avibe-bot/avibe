@@ -123,7 +123,7 @@ def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | N
     if streak and previous.get("restart_process") == PROCESS_TOKEN:
         # This process already counted this restart (its recovery is being retried).
         return streak, response_mark
-    if turn["backend"] == "vibey":
+    if turn.get("backend", "vibey") == "vibey":
         responded = agent_transcript.last_response(conn, str(turn["session_id"]))
         response_seq = responded.context_seq if responded is not None else None
     else:
