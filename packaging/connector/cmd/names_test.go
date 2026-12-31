@@ -76,6 +76,47 @@ func TestReplaceInvalidDocument(t *testing.T) {
 	}
 }
 
+func TestRetryUnreadableRevision(t *testing.T) {
+	var table nameTable
+	if v, err := table.replace(1, nil); err == nil || v != -1 || table.received {
+		t.Fatal("unreadable first list was acknowledged", v, err)
+	}
+	table.replace(0, []byte(firstList))
+	if _, ok := table.lookup("one.example.org"); ok {
+		t.Fatal("older snapshot opened a name")
+	}
+	table.replace(1, []byte(firstList))
+	one, ok := table.lookup("one.example.org")
+	if !ok || !table.received {
+		t.Fatal("valid retry failed")
+	}
+	if v, err := table.replace(3, nil); err == nil || v != 1 || table.received || one.Err() == nil {
+		t.Fatal("unreadable next list was acknowledged", v, err)
+	}
+	table.replace(2, []byte(firstList))
+	if _, ok := table.lookup("one.example.org"); ok {
+		t.Fatal("intermediate snapshot opened a name")
+	}
+	closed := strings.Replace(firstList, "http://127.0.0.1:6000", "http_status:404", 1)
+	table.replace(3, []byte(closed))
+	if _, ok := table.lookup("two.example.org"); !ok {
+		t.Fatal("next valid revision did not recover")
+	}
+	for _, version := range []int32{-1, 3} {
+		table.replace(version, nil)
+		if _, ok := table.lookup("two.example.org"); ok || table.received {
+			t.Fatal("incomplete update did not close all names")
+		}
+		table.replace(3, []byte(firstList))
+		if _, ok := table.lookup("two.example.org"); !ok {
+			t.Fatal("lost complete revision on retry")
+		}
+		if _, ok := table.lookup("one.example.org"); ok {
+			t.Fatal("same revision reopened a closed name")
+		}
+	}
+}
+
 func TestReservedNames(t *testing.T) {
 	for _, name := range []string{"Management.argotunnel.com", "management.fed.argotunnel.com", "avibe-send-123.invalid"} {
 		var table nameTable

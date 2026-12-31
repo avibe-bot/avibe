@@ -161,7 +161,9 @@ type lifetime struct {
 
 type nameTable struct {
 	mu       sync.RWMutex
-	version  int32
+	version  int32 // Last complete revision, if accepted is non-nil.
+	floor    int32 // Highest revision seen, including incomplete updates.
+	accepted map[string]bool
 	received bool
 	active   map[string]lifetime
 }
@@ -171,8 +173,15 @@ type nameTable struct {
 func (n *nameTable) replace(version int32, raw []byte) (int32, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.received && version >= 0 && version < n.version {
-		return n.version, nil
+	last := int32(-1)
+	if n.accepted != nil {
+		last = n.version
+	}
+	if version >= 0 && version < n.floor {
+		return last, nil
+	}
+	if version >= 0 {
+		n.floor = version
 	}
 	names, err := namesFrom(raw)
 	if version < 0 {
@@ -180,15 +189,14 @@ func (n *nameTable) replace(version int32, raw []byte) (int32, error) {
 	}
 	next := make(map[string]lifetime)
 	for name, open := range names {
-		if !open {
+		// A repeat may restore a truncated snapshot, but never expand
+		// the last complete set for this revision.
+		if !open || (version == last && !n.accepted[name]) {
+			delete(names, name)
 			continue
 		}
 		life, exists := n.active[name]
 		if !exists {
-			// A repeated revision may narrow the set but never add names.
-			if n.received && version == n.version {
-				continue
-			}
 			life.ctx, life.cancel = context.WithCancel(context.Background())
 		}
 		next[name] = life
@@ -199,13 +207,12 @@ func (n *nameTable) replace(version int32, raw []byte) (int32, error) {
 		}
 	}
 	n.active = next
-	if version >= 0 {
-		n.version, n.received = version, true
-	}
+	n.received = names != nil
 	if !n.received {
-		return -1, err
+		return last, err
 	}
-	return n.version, err
+	n.version, n.accepted = version, names
+	return version, err
 }
 
 func (n *nameTable) lookup(host string) (context.Context, bool) {

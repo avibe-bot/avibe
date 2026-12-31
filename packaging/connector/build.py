@@ -138,7 +138,7 @@ def build(src: Path, target: str, output: Path) -> None:
         raise ValueError('native smoke test failed')
     from compare import compare
 
-    compare(target, PIN['upstream_version'], binary)
+    compare(target, PIN['version'], binary)
     sha = digest(binary)
     (output / (filename + '.sha256')).write_bytes(f'{sha}  {filename}\n'.encode('ascii'))
     notices = output / 'connector-notices.txt'

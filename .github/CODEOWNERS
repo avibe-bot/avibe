@@ -15,6 +15,9 @@
 /scripts/build_model_hub_engine.py @cyhhao
 /scripts/cargo_notices.py @cyhhao
 /scripts/certum_signing.py @cyhhao
+/scripts/connector_macos_signing.py @cyhhao
+/scripts/connector_release.py @cyhhao
+/packaging/connector/ @cyhhao
 /scripts/ci_avault_verifier.py @cyhhao
 /scripts/ci_install_pointer.py @cyhhao
 /scripts/ci_rc_candidate_full.py @cyhhao

@@ -17,12 +17,13 @@ _MANIFEST = Path(__file__).resolve().parents[2] / 'vibe/cloudflared_runtime_mani
 _LIMIT = 100 * 1024**2
 
 
-def _reference(target: str, version: str, directory: Path) -> Path:
+def _reference(target: str, directory: Path) -> tuple[Path, str]:
     manifest = json.loads(_MANIFEST.read_text(encoding='utf-8'))
+    version = manifest['cloudflared_version']
     info = manifest['archives'][target]
     name = info['name']
     size = info['size']
-    if (manifest['cloudflared_version'] != version or manifest['source'] != 'cloudflare/cloudflared'
+    if (manifest['release_tag'] != version or manifest['source'] != 'cloudflare/cloudflared'
             or not name.isascii() or not name.startswith('cloudflared-') or Path(name).name != name
             or info['url'] != f'https://github.com/cloudflare/cloudflared/releases/download/{version}/{name}'
             or not 0 < size < _LIMIT):
@@ -45,14 +46,14 @@ def _reference(target: str, version: str, directory: Path) -> Path:
         raise ValueError('unexpected reference binary digest')
     binary.write_bytes(data)
     binary.chmod(0o700)
-    return binary
+    return binary, version
 
 
 def compare(target: str, version: str, binary: Path) -> None:
     # Measure process creation through --version and exit, NOT line readiness.
     with tempfile.TemporaryDirectory(dir=binary.parent.parent) as folder:
         directory = Path(folder)
-        reference = _reference(target, version, directory)
+        reference, stock_version = _reference(target, directory)
         env = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR', 'PATH', 'TEMP', 'TMP') if key in os.environ}
         env.update(HOME=folder, USERPROFILE=folder, XDG_CONFIG_HOME=folder)
         timings = {reference: [], binary: []}
@@ -61,7 +62,8 @@ def compare(target: str, version: str, binary: Path) -> None:
                 start = time.perf_counter_ns()
                 value = subprocess.check_output([str(executable), '--version'], timeout=15, cwd=directory, env=env)
                 elapsed_ms = (time.perf_counter_ns() - start) / 1e6
-                if not value.startswith(f'cloudflared version {version}'.encode('ascii')):
+                expected = stock_version if executable == reference else version
+                if value.split()[:3] != [b'cloudflared', b'version', expected.encode('ascii')]:
                     raise ValueError('unexpected version output')
                 if index:
                     timings[executable].append(round(elapsed_ms, 3))
