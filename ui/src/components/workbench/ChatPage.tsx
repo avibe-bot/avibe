@@ -403,15 +403,16 @@ export const ChatPage: React.FC = () => {
   // re-render / visibility gap-recovery can't re-trigger the jump.
   const [searchParams, setSearchParams] = useSearchParams();
   const deepLinkMessageId = searchParams.get('msg');
-  const deepLinkRef = useRef(deepLinkMessageId);
-  useLayoutEffect(() => {
-    deepLinkRef.current = deepLinkMessageId;
-  }, [deepLinkMessageId]);
   // A "show me the chat" navigation carries ?view=chat (see sessionChatPath({ showChat:
   // true })) — a general signal that this navigation must leave Show Page mode.
   const showChatSignal = searchParams.get('view') === 'chat';
   // A notification tap carries ?from=notification (core/web_push_notifications.py).
   const openedFromNotification = searchParams.get('from') === 'notification';
+  // A link to a message brings the window around it. A notification names one too, and opens the chat at its end.
+  const linkedMessageRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    linkedMessageRef.current = openedFromNotification ? null : deepLinkMessageId;
+  }, [deepLinkMessageId, openedFromNotification]);
   const api = useApi();
   const {
     capabilities,
@@ -1145,6 +1146,8 @@ export const ChatPage: React.FC = () => {
   const [jumpTarget, setJumpTarget] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const handledJumpRef = useRef<string | null>(null);
+  // The message the chat was asked to open at, and whether it stood at its end then, as a chat just opening does.
+  const tappedRef = useRef<{ id: string; atEnd: boolean } | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const [messageFontSize, setMessageFontSize] = useState(() => normalizeChatMessageFontSize(undefined));
   const [loading, setLoading] = useState(true);
@@ -1801,7 +1804,7 @@ export const ChatPage: React.FC = () => {
   // that history, days back. So it goes in at rest, as an older page does. A link brings a window of its own
   // and waits for nothing. Undefined when nothing is to be waited for.
   const untilFirstWindowMayLand = useCallback(
-    () => (isChatSnapshotPainted() && !deepLinkRef.current ? readerRestRef.current?.() : undefined),
+    () => (isChatSnapshotPainted() && !linkedMessageRef.current ? readerRestRef.current?.() : undefined),
     [isChatSnapshotPainted],
   );
   const beginTranscriptSnapshotRead = useCallback((requestSessionId: string) => {
@@ -4671,6 +4674,9 @@ export const ChatPage: React.FC = () => {
     const targetMsg = deepLinkMessageId;
     if (!targetMsg || !sessionId) return;
     if (handledJumpRef.current === targetMsg) return;
+    if (tappedRef.current?.id !== targetMsg) {
+      tappedRef.current = { id: targetMsg, atEnd: session?.id !== sessionId || followingTailRef.current };
+    }
     // Wait until THIS session's initial data is present (refresh resolved and
     // the loaded session matches the route) — before that the loaded-vs-around
     // decision and the scroll target wouldn't be meaningful.
@@ -4703,8 +4709,13 @@ export const ChatPage: React.FC = () => {
     // A notification tap (?from=notification) always lands on the latest
     // message and stays pinned to the tail, even when newer rows arrived after
     // the notified message. Centering on a specific message is reserved for
-    // explicit message links (in-app Search, mentions, shared links).
+    // explicit message links (in-app Search, mentions, shared links). Whoever has
+    // pulled up since the tap is reading already, and stays where they are.
     if (openedFromNotification) {
+      if (tappedRef.current.atEnd && !followingTailRef.current) {
+        clearParam();
+        return;
+      }
       if (historicalWindowRef.current) {
         void reloadLatestMessages().then((installed) => {
           if (installed && requestSessionId === sessionIdRef.current) {
@@ -4818,7 +4829,7 @@ export const ChatPage: React.FC = () => {
   // re-enables the NEXT navigation to that id — it can't double-fire the
   // current jump.
   useEffect(() => {
-    if (!deepLinkMessageId) handledJumpRef.current = null;
+    if (!deepLinkMessageId) handledJumpRef.current = tappedRef.current = null;
   }, [deepLinkMessageId]);
 
   // Clear a pending highlight timer on unmount so it can't fire after teardown.

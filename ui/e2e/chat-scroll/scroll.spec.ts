@@ -640,8 +640,9 @@ for (const [name, query] of [['', ''], [' that turns out to show what it answers
   });
 }
 
-test('the history of a chat just opened waits while the reader is still moving, and lands without moving what they read', async ({ page, browserName }) => {
-  await openFromCard(page, browserName, '&quote=1&fontSize=20');
+// By its card, and by a push: that one names the message too, and opens the chat at its end.
+for (const [road, query] of [['', ''], [' from a notification', '&from=notification&msg=msg_00400']]) test(`the history of a chat just opened${road} waits while the reader is still moving, and lands without moving what they read`, async ({ page, browserName }) => {
+  await openFromCard(page, browserName, `&quote=1&fontSize=20${query}`);
   // The transcript keeps moving, a pixel a frame, as momentum does. iOS takes back a write made meanwhile.
   await transcript(page).evaluate((el) => {
     const fling = { stop: false };
@@ -726,4 +727,12 @@ test('a chat opened by a link shows its message although a finger rests on the p
   await page.waitForTimeout(1200);
   await expect(target).toBeInViewport();
   expect(await rowsDrawn(page)).toBeGreaterThan(20);
+});
+
+test('a notification tapped for a chat already open and scrolled up brings its newest message', async ({ page, browserName }) => {
+  await open(page, 'delay=0&images=0');
+  await pullUp(page, 420, browserName);
+  await expect.poll(() => fromBottom(page)).toBeGreaterThan(300);
+  await page.evaluate(() => window.__scrollLab.navigate('/chat/sesscrolllab01?msg=msg_00400&from=notification'));
+  await expect.poll(() => fromBottom(page)).toBeLessThan(1);
 });

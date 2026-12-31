@@ -150,8 +150,7 @@ export const mergeById = (
     const inc = incomingById.get(m.id);
     if (!inc) return m;
     if (isWorkbenchClaimedDelivery(m)) return inc;
-    // An emoji put on it meanwhile is newer than the read.
-    if (isFromInboxCard(m)) return m.reactions ? { ...inc, reactions: m.reactions } : inc;
+    if (isFromInboxCard(m)) return inPlaceOf(m, inc);
     if (
       revisionOf(inc) !== null
       || (revisionOf(m) === null && inc.withdrawn === true && m.withdrawn !== true)

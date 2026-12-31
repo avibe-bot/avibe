@@ -166,7 +166,7 @@ describe('mergeById', () => {
     const row = { ...mk('m1', t(1)), text: 'Ready', content: { quick_replies: ['Yes', 'No'] } } as unknown as WorkbenchMessage;
     expect(mergeById([{ ...card }], [row])).toEqual([row]);
     const reactions = [{ emoji: '👍', by: 'user', mine: true }] as unknown as WorkbenchMessage['reactions'];
-    expect(mergeById([{ ...card, reactions }], [row])).toEqual([{ ...row, reactions }]);
+    expect(mergeById([{ ...card, reactions, reactions_count: 1 }], [row])).toEqual([expect.objectContaining({ content: row.content, reactions, reactions_count: 1 })]);
     expect(insertMessageOrdered([card], row)).toEqual([row]);
   });
 
