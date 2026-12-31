@@ -723,7 +723,6 @@ def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, 
     from config.v2_config import V2Config
     from vibe import personal_claims, remote_access, ui_server
 
-    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
     here, address, token = "http://localhost", "https://fixture.avibe.bot", "t" * 42 + "A"
     computer, stranger = ui_server.app.test_client(), ui_server.app.test_client()
 
