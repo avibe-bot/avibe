@@ -16,7 +16,7 @@ _STATEMENT = re.compile(rf"""\s*(?:
         | vibe\ send\ (?P<before>[^\n|;&<>()]*?)@'[ \t]*\r?\n(?P<behind>(?:(?!\r?\n'@).)*)\r?\n'@(?=[ \t]*(?:;|&&|\r?\n|$))
         | (?:@'[ \t]*\r?\n(?P<piped>(?:(?!\r?\n'@).)*)\r?\n'@
             | (?:(?:echo|Write-Output)[ \t]+)?(?:'(?P<single>(?:[^']|'')*)'|"(?P<double>[^"$`\\]*)"))
-          [ \t]*\|[ \t]*vibe\ send\ (?P<heard>[^\n|;&<>]*))
+          [ \t]*\|[ \t]*vibe\ send\ (?P<heard>[^\n|;&<>]*)(?:\d?>(?:&\d|[ \t]*[^\s|;&<>]+)[ \t]*)*(?=[\r\n|;&]|$))
       (?:[ \t]*(?:;|&&|\r?\n|$))?
     | (?:\#[^\n]*
         | (?:cd|Set-Location)[ \t]+(?:{_PLAIN}|[^\s;&|<>'"()`$]+)
@@ -24,9 +24,15 @@ _STATEMENT = re.compile(rf"""\s*(?:
         | (?:(?:\$[\w:]+|\[[\w.]+\]::\w+)[ \t]*=[ \t]*)+(?:{_PLAIN}|\d+|\$\w+|\[[\w.]*Encoding\]::new\(\$?\w*\)|\[[\w.]+\]::\w+))
       [ \t]*(?:;|&&|\r?\n|$)
     )""", re.DOTALL | re.VERBOSE)
-#: Of the options that take a value the words behind them; with the first four nothing new is said here and now.
+#: However it is written, by its path or over two lines. What looks like one and was not read above vetoes the whole command.
+_SENDS = re.compile(r"vibe\S{0,12}[\s\\`^]{1,40}send\b")
+#: With these nothing new is said here and now, or it does not stand in the command.
 _NOT_NEW = ("--react", "--edit", "--withdraw", "--done", "--when", "--text-file")
 _WITH_A_VALUE = ("--todo", "--file", "--subject", "--from")
+
+
+def sends(command: str) -> bool:
+    return bool(_SENDS.search(command))
 
 
 def said_in(command: str) -> list[tuple[str | None, str]] | None:
@@ -38,7 +44,7 @@ def said_in(command: str) -> list[tuple[str | None, str]] | None:
         if arguments is not None:
             words = found["words"] or found["behind"] or found["piped"] or found["double"] or (found["single"] or "").replace("''", "'")
             said.append((_reader(arguments), words.replace("\r\n", "\n").removesuffix("\r")))
-    return None if "vibe send" in command[at:] else said
+    return None if _SENDS.search(command, at) else said
 
 
 def _reader(arguments: str) -> str | None:

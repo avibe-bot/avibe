@@ -16,7 +16,7 @@ HI = "'Hi' | vibe send main/1"
 @pytest.mark.parametrize('command, said', [
     (_heredoc('Hi'), 'Hi'), ("@'\n你好\n二\n'@ | vibe send main/1", '你好\n二'), ("vibe send main/1 @'\nHi\n'@", 'Hi'), ("vibe send main/1 @'\r\nOne.\r\nTwo.\r\n'@\r\n", 'One.\nTwo.'),
     (_heredoc('One.\r\nTwo.\r'), 'One.\nTwo.'), (HI, 'Hi'), ("'It''s 6.' | vibe send main/1", "It's 6."),
-    ("echo 'Hi' | vibe send main/1", 'Hi'), ('"D 盘还剩 40 GB。" | vibe send main/1', 'D 盘还剩 40 GB。'), ("'One.\nTwo.' | vibe send main/1", 'One.\nTwo.'), (HI + ' 2>&1', 'Hi'),
+    ("echo 'Hi' | vibe send main/1", 'Hi'), ('"D 盘还剩 40 GB。" | vibe send main/1', 'D 盘还剩 40 GB。'), ("'One.\nTwo.' | vibe send main/1", 'One.\nTwo.'), (HI + ' 2>&1', 'Hi'), (HI + ' > /dev/null 2>&1 || true', 'Hi'), (HI + ' | Out-Null', 'Hi'),
     # Nothing in front of them that they could be about.
     ("cd C:/shop; " + HI, 'Hi'), ("cd '/a b' && " + _heredoc('Hi'), 'Hi'), ("# say it\r\n\r\n  " + HI, 'Hi'), ("$x = 6\n" + HI, 'Hi'), ("export A='b c'\n" + _heredoc('Hi'), 'Hi'),
     ("$OutputEncoding = [Text.UTF8Encoding]::new(); @'\nHi\n'@ | vibe send main/1", 'Hi'),
@@ -35,6 +35,10 @@ def test_words_that_stand_alone_are_read_as_they_stand(command, said):
     "if (Test-Path x) { 'It worked.' | vibe send main/1 } else { 'It failed.' | vibe send main/1 }",
     *(f"{work}; {HI}" for work in ('$null = [IO.File]::Delete($p)', '$null = [System.IO.Directory]::CreateDirectory($d)', '$a = [Diagnostics.Process]::Start($p)',
                                    '$w = [IO.StreamWriter]::new($p)')),
+    # The shell gives it another text than this one.
+    "echo 'A draft' | vibe send main/1 < final.txt", "echo 'A draft' | vibe send main/1 2>&1 < final.txt", "vibe send main/1 < final.txt <<'M'\nA draft\nM",
+    # Written another way it is one all the same.
+    "'Hi' | vibe  send main/1", "'Hi' | ./vibe.exe send main/1", "'Hi' | & 'C:/a b/vibe' send main/1", "'Hi' | vibe \\\n  send main/1", HI + "\n'Hi' | vibe  send main/1",
     # What stands behind the text changes it.
     "vibe send main/1 @'\nThere are {0} GB left.\n'@ -f $free", "vibe send main/1 (@'\nThere are {0} GB left.\n'@ -f $free)", "vibe send main/1 (@'\nThere are {0} GB left.\n'@\n-f $free)", "vibe send main/1 @'\nIt is NN.\n'@.Replace('NN', $n)",
     # Two texts are not one.
@@ -63,6 +67,6 @@ def test_whom_the_words_were_for():
 
 def test_a_long_command_costs_nothing():
     began = time.monotonic()
-    for long in ("'" * 60000, "'a\n" * 20000, '\n' * 60000 + 'x', 'vibe send ' + 'a ' * 30000, "'x' " * 20000 + '| n', "@'\n" * 20000, "@'\n" + 'a\n' * 30000, 'x=1;' * 20000, '# a\n' * 20000 + 'vibe send', '$a = ' * 20000):
+    for long in ("'" * 60000, "'a\n" * 20000, '\n' * 60000 + 'x', 'vibe send ' + 'a ' * 30000, "'x' " * 20000 + '| n', "@'\n" * 20000, "@'\n" + 'a\n' * 30000, 'x=1;' * 20000, '# a\n' * 20000 + 'vibe send', '$a = ' * 20000, 'vibe' * 20000, "'x' | vibe send a" + ' >b' * 20000):
         said_in(long)
     assert time.monotonic() - began < 2

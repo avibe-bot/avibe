@@ -143,6 +143,9 @@ UNIX = "vibe send --todo 'pick one' main/{n} <<'MSG_END'\nIt is $42.\nMSG_END"
     ([HELLO.replace('main/{n}', 'product'), None], [], []), (['vibe send --react 👍 main/{n}', None], [], []), ([HELLO.replace('vibe send', 'vibe send --edit'), None], [], []),
     # One ran and was refused: Avibe has said why, and the end is what it chose. Whether one that nobody can read did so, neither.
     ([HELLO, None, AGAIN], [2], []), ([HELLO, None, QUOTED], [2], []), ([HELLO, None, LOOKS], [2], ['你好！我是 Vibey。']),
+    ([HELLO, None, AGAIN.replace('vibe send', 'vibe  send')], [2], []),
+    # The second response gives its call the id of the first one. That one ran.
+    ([HELLO, None, AGAIN], [2, 'one id'], []), ([HELLO, None, AGAIN], ['one id'], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']),
     ([LOOKS, None], [], []),
     # One of them did tell him: ``True`` is a word that got there, and a script of its own can say one too.
     ([HELLO, None, './tell.sh'], [], []), ([HELLO, True], [], []), ([HELLO, None, True], [], []), ([True, HELLO], [], []),
@@ -162,7 +165,7 @@ async def test_where_no_command_starts_he_is_shown_what_the_last_one_was_to_say(
     harness = _Harness(engine, tmp_path, 'avibe', [], tools=[FakeTool('powershell', execute=shell)], session_id=SID)
     request = harness.request('你好', **ASKED)
     harness.provider.scripts.extend([Done(assistant('{"doing": {"你好": "还没发出去"}}'))] if command is None else [Done(assistant('', calls=(
-        ToolCallBlock(f'c{at}', 'powershell', {'command': (HELLO if command is True else command).format(n=1), 'description': str(at)}),)))] for at, command in enumerate([*commands, None]))
+        ToolCallBlock('c' if 'one id' in ran else f'c{at}', 'powershell', {'command': (HELLO if command is True else command).format(n=1), 'description': str(at)}),)))] for at, command in enumerate([*commands, None]))
     await asyncio.wait_for(harness.agent.handle_message(request), 20)
     assert _shown(harness) == seen and len(harness.provider.requests) == len(commands) + 1
     assert not harness.controller.terminals[-1]['is_error'] and not harness.rows('notify')

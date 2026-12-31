@@ -53,7 +53,7 @@ from core.agent_core.tools.jobs import (
 from core.agent_core.tools import folder_words
 from core.agent_core.tools.paths import folder_error, os_reason
 from core.folder_health import FolderTimeout, command_silence, read_folder
-from core.words_of_a_command import said_in
+from core.words_of_a_command import said_in, sends
 from core.agent_core.tools.output import FINISH_BYTES, JobOutput
 from core.agent_core.tools.shell import BLOCKED, Shell, default_shell
 
@@ -358,7 +358,7 @@ class BashTool:
         result = await self._execute(arguments, ctx)
         token, command = ctx.env.get("AVIBE_SPEECH_CALL") or "", str(arguments.get("command"))
         # Where the token is for rooms alone, the user reads the final message (``core.speech_route.ROOMS_ONLY``).
-        if not result.details.get("never_ran") or not token or token.startswith("rooms:") or "vibe send" not in command:
+        if not result.details.get("never_ran") or not token or token.startswith("rooms:") or not sends(command):
             return result
         # GPT-6.3 wrote the same greeting 28 times and never ended (2026-12-31).
         said = said_in(command)
