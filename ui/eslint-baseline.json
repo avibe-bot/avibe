@@ -505,7 +505,7 @@
       "avibe/localized-user-text": 2
     },
     "src/components/workbench/useSessionActions.tsx": {
-      "react-hooks/refs": 4,
+      "react-hooks/refs": 3,
       "react-hooks/set-state-in-effect": 1
     },
     "src/context/ApiContext.tsx": {

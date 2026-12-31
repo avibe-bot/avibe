@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import cache
 import json
 import logging
 import re
@@ -123,6 +124,23 @@ def read(said: str) -> Slip:
     return Slip(joined(slips), "\n".join(part for word in words if (part := word.strip())), broken)
 
 
+@cache
+def _example() -> dict:
+    """The slip the prompt shows. A small model copied it whole, 1 of 65 Turns (Grok 4.6, 2026-12-31): then a Session has "rc36" in
+    hand, on its page too, and nobody ever ends it."""
+    from core.speaking_texts import CLOSING_SLIP
+
+    text = CLOSING_SLIP.format()
+    return _JSON.raw_decode(text, text.index("{"))[0]
+
+
+def _own(part: dict, key: str) -> dict:
+    """Without the example, where all of it stands there word for word. One entry alone can be meant: who really had the test machine
+    ends that with just these words, and somebody waits for it."""
+    example = _example()[key]
+    return {name: said for name, said in part.items() if name not in example} if example.items() <= part.items() else part
+
+
 def _known(value: dict) -> dict:
     """What can be used of it. A broken key takes nothing else with it, nor half an emoji, which nothing can store."""
     value = json.loads(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
@@ -130,9 +148,9 @@ def _known(value: dict) -> dict:
     if "doing" in value and value["doing"] is None:
         facts["doing"] = ""  # Nothing in hand any more, as an empty one says.
     elif isinstance(value.get("doing"), dict):
-        facts["matters"] = value["doing"]
+        facts["matters"] = _own(value["doing"], "doing")
     if isinstance(plans := value.get("next") or {}, dict):
-        plans = {" ".join(name.split()): plan for name, plan in plans.items() if name.strip()}
+        plans = _own({" ".join(name.split()): plan for name, plan in plans.items() if name.strip()}, "next")
     else:
         plans = {"next": plans}  # Nothing can be made of it, and the Session is told so: it may sleep on it.
     if plans or value.get("next") == {}:
@@ -381,7 +399,7 @@ def _where(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -
     if heard and heard["im_room"]:
         return heard["im_room"], heard["im_number"]
     room = resolve_room_input(conn, session_id, dict(heard), {"platform": "avibe", "source": "user"}) if heard else None
-    return (room.address, room.number) if room else (rooms.address_of(session_id), None)
+    return (room.address, room.number) if room else (rooms.address_of(session_id, conn=conn), None)
 
 
 def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
@@ -635,9 +653,9 @@ def _he_sees_something(conn: Connection, turn_id: str, heard: Mapping[str, Any] 
 
 
 def _mail_on_a_card(conn: Connection, heard: Mapping[str, Any]) -> bool:
-    from core.bots import bot_handle_for_session_id
+    from storage.agent_session_rows import bot_handle_for_session
 
-    bot = bot_handle_for_session_id(heard["session_id"])
+    bot = bot_handle_for_session(conn, heard["session_id"])
     return bool(bot and heard["heard_at"] and heard["heard_on"] == "avibe" and not heard["im_room"]
                 and conn.execute(sql(MAIL_ON_A_CARD), {"bot": bot, "since": heard["heard_at"], "room": heard["room_id"]}).first())
 
@@ -785,8 +803,10 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     told once that he sees nothing, and it ends with words again: he is shown them. ``said``: this last text.
 
     What he is shown is the text the line was about, the one he would always have read. The later one speaks to the line, as in "I have
-    sent it"; it counts where the first had no words. An end without words, or on a slip alone, is silence that was chosen. An end
-    that broke off chose nothing.
+    sent it". An end without words, or on a slip alone, is silence that was chosen, after the line AND BEFORE IT: what follows it then
+    are its reasons (Product, 2026-12-31: Gemini 4 Neon behind a goodbye, 2 of 3). Who owed an answer there has always sent it when the
+    line came, 24 of 24 of seven families; only a command to send that was written as text still counts. That was seen in Vibey: of
+    another program, whose Turn is over with its last message, the later words count as before. An end that broke off chose nothing.
     """
     from storage import message_deliveries as store, turn_speech
     from storage.message_revisions import work_of
@@ -797,7 +817,7 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     if now.get("speaks_by_send") is not True:
         return None
     again, first, place, origin = _before_and_after_the_line(conn, session_id, turn_id, said, slip=now.get("slip") is True)
-    if again == "" or not (first or again):
+    if again == "" or not (first or again) or not first and origin == turn_id and not _SENDS.fullmatch(again):
         return None
     if origin == turn_id:
         gone, heard = lost(conn, turn_id, len(first))
@@ -863,8 +883,8 @@ def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard
                                    {"ids": json.dumps([*topics, *spoke_in])}).scalars())
         if last := next((row for row in rows if (topic := rooms.topic_of(row)) and (topic in outside or not outside)), None):
             return *_where(conn, session_id, {**last, "im_room": None}), False
-        return rooms.address_of(next(topic for topic in spoke_in if topic in outside or not outside)), None, False
-    return *(_where(conn, session_id, heard) if heard and not heard["im_room"] else (rooms.address_of(session_id), None)), False
+        return rooms.address_of(next(topic for topic in spoke_in if topic in outside or not outside), conn=conn), None, False
+    return *(_where(conn, session_id, heard) if heard and not heard["im_room"] else (rooms.address_of(session_id, conn=conn), None)), False
 
 
 def _written(conn: Connection, row_id: str) -> str:

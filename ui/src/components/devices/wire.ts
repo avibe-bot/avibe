@@ -554,12 +554,21 @@ export function signInAttemptFromWire(raw: unknown, fallbackClaimId?: string): S
     ...(text(body.user_url) ? { userUrl: text(body.user_url) } : {}),
     ...(text(body.expires_at) ? { expiresAt: text(body.expires_at) } : {}),
     ...(text(body.code) ? { code: text(body.code) } : {}),
+    ...(text(body.confirming_account_email) ? { confirmingEmail: text(body.confirming_account_email) } : {}),
     ...(typeof body.retry_after_seconds === 'number' ? { retryAfterSeconds: body.retry_after_seconds } : {}),
     ...(body.health_reconnect === true ? { healthReconnect: true } : {}),
   };
 }
 
-export function rebindRefusal(code: string | undefined, seconds?: number): RebindRefusal {
+export function rebindRefusal(
+  code: string | undefined,
+  seconds?: number,
+  extra: { confirmingEmail?: string } = {},
+): RebindRefusal {
+  if (code === 'other_account') {
+    const email = confirmingEmail(extra.confirmingEmail);
+    return email ? { code, email } : { code };
+  }
   if (code === 'rate_limited') return { code, seconds };
   if (code === 'control_plane_unreachable') return { code: 'unreachable' };
   if (code === 'cancelled') return { code: 'declined' };

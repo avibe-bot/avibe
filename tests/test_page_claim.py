@@ -21,6 +21,10 @@ def awake(monkeypatch):
 
 @pytest.fixture
 def page(claim_peer, owner_browser):
+    return _page(owner_browser)
+
+
+def _page(owner_browser):
     """The page and its browser: ``back(more)`` is the return from avibe.bot, ``ends(state)`` what the page reads then."""
     origin, environ = owner_browser
 
@@ -104,6 +108,19 @@ def test_opened_twice_or_gone_back_to_it_binds_once(claim_peer, page, sent):
     assert "claim_error=invalid_return" in late.headers.get("Location", "") or late.status_code == 503
     assert page.ends("bound") == view and _bound() == "inst_A"
     assert len(claim_peer.calls) == asked and len(sent.bodies) == 1  # One key, redeemed once.
+
+
+@pytest.mark.parametrize("reason,more", [("active_pairing_recent", {}), ("other_account", {"confirming_account_email": "else@fixture.test"})])
+def test_a_refusal_says_why_here_too(claim_peer, monkeypatch, owner_browser, reason, more):
+    """Wait for the other computer, or sign in to the right account: what the page tells him to do."""
+    claim_peer.start_fields = {"ordinary_decision_readback": True}
+    claim_peer.outcomes.append((409, {"error": "binding_unavailable", "reason": reason, **more}, None))
+    page = _page(owner_browser)
+
+    page.back("&return_token=" + TOKEN)
+
+    view = page.ends("error")
+    assert view["code"] == reason and view.get("confirming_account_email") == more.get("confirming_account_email") and not _bound()
 
 
 def test_a_new_name_comes_the_same_way(claim_peer, page):

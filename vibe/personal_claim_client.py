@@ -205,7 +205,7 @@ class ClaimsClient:
         if (status != 409 or suffix != "/redeem" or not self._decision_ticket
                 or payload.get("claim_id") != self._decision_ticket or not isinstance(data, dict)):
             return
-        proof = {"claim_id": self._decision_ticket, "code_verifier": self._verifier}
+        proof = self._own(self._decision_ticket)
         reading = payload == {**proof, "read_decision": True}
         accepting = (text(payload.get("accepted_subject"), 200)
                      and payload == {**proof, "accepted_subject": payload["accepted_subject"]})
@@ -349,9 +349,13 @@ class ClaimsClient:
             raise ClaimError("invalid_return")
         self._return_token = token
 
-    def _proof(self, ticket: Ticket) -> dict:
-        return {"claim_id": ticket.id, "code_verifier": self._verifier,
+    def _own(self, claim_id: str) -> dict:
+        """What shows that a question about this claim is ours, and by which an answer to it is known again."""
+        return {"claim_id": claim_id, "code_verifier": self._verifier,
                 **({"return_token": self._return_token} if self._return_token is not None else {})}
+
+    def _proof(self, ticket: Ticket) -> dict:
+        return self._own(ticket.id)
 
 
 _TOKEN32 = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]", re.ASCII)

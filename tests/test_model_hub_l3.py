@@ -39,6 +39,7 @@ from config.v2_config import (
     ModelHubSourceStateConfig,
     model_hub_fixed_menu_ids,
 )
+from core.async_timeouts import timeout
 from core.handlers.model_hub.adapter import (
     DiscoveredModel,
     EngineEnsureResult,
@@ -4827,7 +4828,8 @@ def test_resolver_settles_a_bodyless_attempt_that_beats_cancellation(
         )
         await asyncio.wait_for(invoke_started.wait(), timeout=1)
         release_invoke.set()
-        await asyncio.wait_for(handle_ready.wait(), timeout=1)
+        async with timeout(1):  # On 3.10 wait_for waits in a task of its own, and the cancel would come turns later.
+            await handle_ready.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=1)
@@ -4883,7 +4885,8 @@ def test_resolver_meters_an_observed_stream_that_beats_cancellation(
         )
         await asyncio.wait_for(invoke_started.wait(), timeout=1)
         release_invoke.set()
-        await asyncio.wait_for(handle_ready.wait(), timeout=1)
+        async with timeout(1):  # On 3.10 wait_for waits in a task of its own, and the cancel would come turns later.
+            await handle_ready.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=1)

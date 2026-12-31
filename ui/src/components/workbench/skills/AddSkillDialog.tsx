@@ -344,7 +344,7 @@ export function AddSkillDialogView({
                     aria-label={skill.name}
                     onClick={() => onToggleSkill(skill.name)}
                     className={clsx(
-                      'flex items-center gap-3 rounded-lg border px-3 py-2.5 text-left transition',
+                      'flex items-center gap-3 rounded-lg border px-3 py-2.5 text-left',
                       on ? 'border-mint/40 bg-mint-soft' : 'border-edge bg-field hover:bg-field-hover',
                     )}
                   >

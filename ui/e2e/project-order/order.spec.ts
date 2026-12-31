@@ -248,7 +248,7 @@ test('while a finger holds a project, nothing can be selected; afterwards everyt
     return text;
   });
   const before = await selected();
-  expect(before).toContain('Projects');
+  expect(before).toContain('Topics');
   // Something one types into, beside the list: iOS gives no focus to a field whose text cannot be selected.
   await page.evaluate(() => {
     const beside = document.body.appendChild(document.createElement('div'));

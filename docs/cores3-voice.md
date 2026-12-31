@@ -47,7 +47,10 @@ When an ordinary request is accepted, the device says
 utterance can steer that work as usual. To hear a result when it's ready,
 say “read the previous result” the next time the device listens.
 
-A standalone farewell such as “bye” ends the exchange quietly. If you say
+A standalone farewell such as “bye” ends the exchange quietly. When the
+device supports staying connected in standby, it can wake again on the
+same connection and still receive eligible results from earlier requests.
+Older links close. If you say
 only “never mind”, “不用了”, “没事了”, “没啥了”, or “没什么了”, Avibe passes
 your original words to the partner and skips the spoken acknowledgment for
 that handoff. Any later reply follows the usual playback rules. Saying one
@@ -75,6 +78,12 @@ sentence punctuation do not matter. Other questions about a previous result
 go to the partner normally. An explicit command with nothing pending receives
 a short “no result waiting” response; silence with nothing pending ends the
 audio connection.
+
+On the managed idle connection, a recent result can be spoken proactively
+during the day if it fits in one complete sentence of up to 12 spoken
+characters in Chinese or mixed Chinese and English, or 55 in English,
+counting spaces and punctuation. A completion notice leaves the result
+pending so you can still ask to hear it.
 
 Only the device's matching final `drained` receipt confirms the whole
 envelope. A disconnect or lost receipt can cause the whole answer to repeat
@@ -143,7 +152,6 @@ Unpairing, changing the target or switching voice hardware off fences new
 input and pending playback. Accepted work still belongs to its original
 conversation. Only attributable committed replies can be spoken: an
 unaddressed reply to a Turn containing unrelated Web input is withheld.
-There are no idle announcements.
 
 Read conversation history through ordinary Avibe Web with its existing
 access controls. The managed voice mode does not expose a separate hardware
