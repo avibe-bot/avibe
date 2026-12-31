@@ -664,6 +664,8 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
       await remoteSkipBtn.click();
 
       // Land on Home without a provider -> wait for hydration to settle showing the no-model prompt (`去接模型` / `Add a model`)!
+      await page.waitForTimeout(2000);
+      await captureScreen(page, outSetUpLater, 'L02b-after-skip-remote');
       const noModelBtnRe = lang === 'zh' ? /去接模型|去添加/ : /Add a model|Add one/i;
       await expect(page.locator('button, a').filter({ hasText: noModelBtnRe }).first(), 'Set up later must display no-model prompt & action button on Home').toBeVisible({ timeout: 25_000 });
       const sL03 = await captureScreen(page, outSetUpLater, 'L03-later-home-no-model');

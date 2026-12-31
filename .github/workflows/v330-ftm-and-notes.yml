@@ -25,20 +25,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: NotesFree-330-Chromium
-            browser: chromium
-            device: desktop
-            lang: zh
-            spec: rc3010-notes-free.spec.ts
-            grep: "RC10 Notes Account-Free"
-            use_install_sh: "0"
-            hold_engine: "0"
-          - label: NotesFree-330-WebKit
+          - label: FTM-WK-Desktop-en
             browser: webkit
             device: desktop
-            lang: zh
-            spec: rc3010-notes-free.spec.ts
-            grep: "RC10 Notes Account-Free"
+            lang: en
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
             use_install_sh: "0"
             hold_engine: "0"
 
