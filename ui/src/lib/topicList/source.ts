@@ -2,13 +2,16 @@ import type { WorkbenchEventHandlers, WorkbenchProject, WorkbenchSession } from 
 import { errorMessage } from '@/lib/errorMessage';
 
 import { PROJECT_SHARED, type TopicListApi } from '../apiClient/domains/topicListApi';
+import { offerChatPrefetchSource } from '../chatPrefetch';
 import { getLocalSnapshotEpoch, getLocalSnapshotPrincipal } from '../localSnapshots';
+import { listLocalStoreSessions, type LocalStoreStoredSession } from '../localStore';
 import { sessionActivityInboxAction } from '../inboxActivity';
 import { STORED_PLACES, STORED_ROWS, writeStoredTopicList, type StoredTopicList, type StoredTopicPage } from './snapshot';
 import {
   answerTopic,
   applyTopicList,
   applyTopicPage,
+  compareTopicRows,
   dropTopic,
   EMPTY_TOPIC_STATE,
   expectTopic,
@@ -59,6 +62,30 @@ const LEFT_KEPT = 100;
 type SessionActivity = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
 type InboxRow = Parameters<NonNullable<WorkbenchEventHandlers['onInboxSessionUpdated']>>[0];
 type UnreadChange = Parameters<NonNullable<WorkbenchEventHandlers['onInboxUnreadChanged']>>[0];
+
+function isAuthError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return status === 401 || status === 403;
+}
+
+function topicRowFromLocalStore(stored: LocalStoreStoredSession): TopicRowData {
+  const { session, lastActiveAt, canChat, latestSummaryMessage, latestPreviewMessage, summary } = stored;
+  const summarySource = latestSummaryMessage ?? latestPreviewMessage;
+  const sortedAt = (summarySource ? (summarySource.delivered_at || summarySource.created_at) : null)
+    || lastActiveAt || session.last_active_at || session.updated_at || session.created_at;
+  const base = topicRowFrom(session);
+  const messageAt = summarySource ? (summarySource.delivered_at || summarySource.created_at || sortedAt) : sortedAt;
+  const sentence = summary && summarySource
+    ? { ...summary, message_id: summarySource.id, at: messageAt }
+    : null;
+  return {
+    ...base,
+    sorted_at: sortedAt,
+    sentence,
+    // Offline fallback never widens move/edit capabilities beyond what the server confirms.
+    capabilities: { can_chat: canChat, can_move: false, can_edit: false },
+  };
+}
 
 export interface TopicListHost {
   api(): TopicListApi;
@@ -129,6 +156,12 @@ const freshList = () => ({
   reader: null as string | null,
   /** The pages stored on the device that this document has not opened itself. */
   storedPages: {} as Record<string, StoredTopicPage>,
+  /** True after a 401/403 refusal on the whole list: blocks offline fallback until a live read succeeds or the reader changes. */
+  refused: false,
+  /** Places individually refused with 401/403; cleared on a live answer or discard. */
+  refusedPlaces: new Set<string>(),
+  /** Row IDs appended from `localStore` while offline paging a live group: excluded from `topics:list` persistence and stripped on live re-read. */
+  offlineRowIds: new Map<string, Set<string>>(),
 });
 
 export type TopicListSource = ReturnType<typeof createTopicListSource>;
@@ -138,9 +171,28 @@ export function createTopicListSource() {
   let list = freshList();
 
   // ── State ───────────────────────────────────────────────────────────────────
+  const offerLiveTopicsForWarming = (state: TopicState) => {
+    if (!state.live) return;
+    const candidates: Array<{ sessionId: string; lastActivityAt: string; visibility?: string | null }> = [];
+    for (const [key, group] of Object.entries(state.groups)) {
+      if (!group.sessions || group.painted) continue;
+      const offline = list.offlineRowIds.get(key);
+      for (const row of group.sessions) {
+        if (offline?.has(row.id)) continue;
+        candidates.push({
+          sessionId: row.id,
+          lastActivityAt: row.sorted_at,
+          visibility: row.visibility,
+        });
+      }
+    }
+    offerChatPrefetchSource('topics', candidates);
+  };
+
   const show = (state: TopicState) => {
     list.state = state;
     host.publish(state, list.shownMoves);
+    offerLiveTopicsForWarming(state);
     storeSoon();
   };
 
@@ -211,10 +263,84 @@ export function createTopicListSource() {
   const firstRows = () => FIRST_ROWS;
   const windowOf = (key: string) => list.windows.get(key) ?? 0;
   const windowChanged = (key: string) => list.windows.set(key, windowOf(key) + 1);
-  /** The length a place is read at: the one it has, painted rows aside. */
+  const clearOfflineRowId = (id: string): boolean => {
+    let removed = false;
+    for (const [key, ids] of list.offlineRowIds) {
+      if (!ids.delete(id)) continue;
+      removed = true;
+      if (ids.size === 0) list.offlineRowIds.delete(key);
+    }
+    return removed;
+  };
+
+  /** Promote an offline-appended row to live once the server speaks for it via
+   *  the stream, and read its full authoritative row so capabilities/fields match. */
+  const promoteOfflineRow = (id: string) => {
+    if (clearOfflineRowId(id)) dueRow(id, { provisional: true });
+  };
+
+  const stripOfflineRows = (state: TopicState, keys?: Iterable<string>): TopicState => {
+    const targets = keys ? [...keys] : [...list.offlineRowIds.keys()];
+    let next = state;
+    for (const key of targets) {
+      const ids = list.offlineRowIds.get(key);
+      if (!ids || ids.size === 0) continue;
+      list.offlineRowIds.delete(key);
+      const group = next.groups[key];
+      if (!group?.sessions) continue;
+      const filtered = group.sessions.filter((row) => !ids.has(row.id));
+      if (filtered.length !== group.sessions.length) {
+        next = {
+          ...next,
+          groups: {
+            ...next.groups,
+            [key]: { ...group, sessions: filtered },
+          },
+        };
+      }
+    }
+    return next;
+  };
+
+  /** Replay intervening mutations (`at > read`) against offline fallback rows for
+   *  one place, inside a scratch single-group state so no other group's totals
+   *  are touched, while honoring any archive, move-out, rename, pin, or answer
+   *  that landed while the read or IndexedDB lookup was awaiting. */
+  const replayOfflineRows = (read: number, key: string, rows: TopicRowData[]): TopicRowData[] => {
+    const filtered = rows.filter((row) => {
+      if (chatOvertaken(row.id, read) || list.left.has(row.id)) return false;
+      const knownPlace = placeOf(list.state, row.id);
+      if (knownPlace !== undefined && keyOf(knownPlace) !== key) return false;
+      return true;
+    });
+    if (filtered.length === 0) return [];
+    const allowed = new Set(filtered.map((row) => row.id));
+    const scratch: TopicState = {
+      ...EMPTY_TOPIC_STATE,
+      groups: {
+        [key]: {
+          sessions: filtered,
+          loading: false,
+          loadingMore: false,
+          cursor: null,
+          error: false,
+          total: filtered.length,
+        },
+      },
+    };
+    const replayed = sinceRead(read, (state) => state)(scratch).groups[key]?.sessions ?? [];
+    return replayed.filter((row) => allowed.has(row.id)).sort(compareTopicRows);
+  };
+
+  /** The length a place is read at: the one it has, painted and offline-fallback rows aside. */
   const lengthOf = (key: string) => {
     const group = list.state.groups[key];
-    return Math.max(firstRows(), group?.painted ? 0 : group?.sessions?.length ?? 0);
+    if (!group?.sessions || group.painted) return firstRows();
+    const offline = list.offlineRowIds.get(key);
+    const liveCount = offline?.size
+      ? group.sessions.filter((row) => !offline.has(row.id)).length
+      : group.sessions.length;
+    return Math.max(firstRows(), liveCount);
   };
 
   // ── Reads ───────────────────────────────────────────────────────────────────
@@ -235,6 +361,36 @@ export function createTopicListSource() {
     return whole;
   };
 
+  const fillOfflinePlaces = async (
+    mine: typeof list,
+    read: number,
+    places: readonly string[],
+    currentReader: string,
+  ): Promise<void> => {
+    try {
+      const stored = await listLocalStoreSessions({ excludeBots: true });
+      if (mine !== list || list.refused || getLocalSnapshotPrincipal() !== currentReader) return;
+      const fallbackByPlace = new Map<string, TopicRowData[]>();
+      for (const entry of stored) {
+        const placeKey = keyOf(entry.session.project_id ?? null);
+        const rows = fallbackByPlace.get(placeKey) ?? [];
+        rows.push(topicRowFromLocalStore(entry));
+        fallbackByPlace.set(placeKey, rows);
+      }
+      for (const key of places) {
+        if (list.state.groups[key]?.sessions || list.placeReads.has(key)) continue;
+        const rows = fallbackByPlace.get(key);
+        const canApply = list.reads.has(read) && !placeOvertaken(key, read) && !list.refusedPlaces.has(key);
+        const replayed = canApply && rows && rows.length > 0 ? replayOfflineRows(read, key, rows) : [];
+        if (replayed.length > 0) {
+          tell(paintTopicPage(key, { rows: replayed, more: false, total: replayed.length }));
+        }
+      }
+    } finally {
+      if (mine === list) endRead(read);
+    }
+  };
+
   const readListOnce = async (mine: typeof list) => {
     const open = [ROOT, ...await host.openProjects()];
     if (mine !== list) return;
@@ -249,6 +405,7 @@ export function createTopicListSource() {
     // This read answers whatever was waiting for one.
     clearDue();
     const read = beginRead();
+    let keepReadOpen = false;
     try {
       let answer: TopicListAnswer = await host.api().readTopicList(
         [...wanted].map(([key, length]) => ({ place: placeOfKey(key), length: Math.min(MOST_ROWS, length) })),
@@ -270,7 +427,10 @@ export function createTopicListSource() {
       const since = [...list.windows].filter(([key, version]) => version !== (windows.get(key) ?? 0)).map(([key]) => key);
       if (since.length > 0) list.listAgain = true;
       const recount = countedSince(read);
-      const next = sinceRead(read, applyTopicList(answer, new Set(since)))(list.state);
+      list.refused = false;
+      list.refusedPlaces.clear();
+      const baseState = stripOfflineRows(list.state, [...wanted.keys()].filter((key) => !since.includes(key)));
+      const next = sinceRead(read, applyTopicList(answer, new Set(since)))(baseState);
       list.left.clear();
       for (const key of wanted.keys()) if (!since.includes(key)) saysOf(read, key, []);
       list.listSaid = read;
@@ -282,12 +442,45 @@ export function createTopicListSource() {
       if (recount || isStaleOnScreen()) dueList();
     } catch (error) {
       if (mine !== list) return;
+      if (isAuthError(error)) {
+        list.refused = true;
+        list.storedPages = {};
+        // Strip offline-appended rows from live groups AND drop painted groups
+        // BEFORE clearing offlineRowIds, so refused offline rows never stay on
+        // screen or get written into topics:list.
+        tell((state) => {
+          const stripped = stripOfflineRows(state);
+          let changed = stripped !== state;
+          const nextGroups = { ...stripped.groups };
+          for (const [key, group] of Object.entries(stripped.groups)) {
+            if (group.painted) {
+              nextGroups[key] = { ...group, sessions: null, painted: false, loading: false, loadingMore: false, error: true };
+              changed = true;
+            }
+          }
+          return changed ? { ...stripped, groups: nextGroups } : state;
+        });
+        list.offlineRowIds.clear();
+        for (const key of open) {
+          if (!list.state.groups[key]?.sessions) tell(setGroupFlags(key, { loading: false, error: true }));
+        }
+        host.listRead(errorMessage(error) ?? String(error));
+        return;
+      }
       for (const key of open) {
         if (!list.state.groups[key]?.sessions) tell(setGroupFlags(key, { loading: false, error: true }));
       }
       host.listRead(errorMessage(error) ?? String(error));
+      const currentReader = getLocalSnapshotPrincipal();
+      if (!list.refused && currentReader) {
+        // Run the offline `localStore` fallback without keeping `listRead`
+        // active, so restored open projects can still issue their own page read
+        // when only the whole-list endpoint failed.
+        keepReadOpen = true;
+        void fillOfflinePlaces(mine, read, open, currentReader);
+      }
     } finally {
-      if (mine === list) endRead(read);
+      if (mine === list && !keepReadOpen) endRead(read);
     }
   };
 
@@ -349,10 +542,90 @@ export function createTopicListSource() {
       const recount = crossed || countedSince(read);
       windowChanged(key);
       saysOf(read, append ? null : key, answer.rows.map((row) => row.id));
-      show(sinceRead(read, applyTopicPage(key, answer, cursor))(list.state));
+      list.refusedPlaces.delete(key);
+      const baseState = stripOfflineRows(list.state, [key]);
+      show(sinceRead(read, applyTopicPage(key, answer, cursor))(baseState));
       if (recount || isStaleOnScreen(key)) dueList();
-    } catch {
+    } catch (error) {
       if (mine !== list) return;
+      if (isAuthError(error)) {
+        const status = (error as { status?: unknown } | null)?.status;
+        if (status === 401) list.refused = true;
+        list.refusedPlaces.add(key);
+        delete list.storedPages[key];
+        // Strip offline-appended rows from this place BEFORE deleting its id set.
+        tell((state) => {
+          const stripped = stripOfflineRows(state, [key]);
+          const group = stripped.groups[key];
+          if (!group?.painted) return stripped;
+          return {
+            ...stripped,
+            groups: {
+              ...stripped.groups,
+              [key]: { ...group, sessions: null, painted: false, loading: false, loadingMore: false, error: true },
+            },
+          };
+        });
+        list.offlineRowIds.delete(key);
+        tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
+        return;
+      }
+      const currentReader = getLocalSnapshotPrincipal();
+      if (!list.refused && !list.refusedPlaces.has(key) && currentReader && (key === ROOT || host.inTree(key))) {
+        const stored = await listLocalStoreSessions({ projectId: placeOfKey(key), excludeBots: true });
+        if (
+          mine !== list
+          || list.refused
+          || list.refusedPlaces.has(key)
+          || getLocalSnapshotPrincipal() !== currentReader
+          || (key !== ROOT && !host.inTree(key))
+        ) {
+          return;
+        }
+        const overtaken = !list.reads.has(read) || placeOvertaken(key, read)
+          || (append && list.state.groups[key]?.cursor !== cursor);
+        if (stored.length > 0 && !overtaken) {
+          const localRows = stored.map(topicRowFromLocalStore).sort(compareTopicRows);
+          const currentGroup = list.state.groups[key];
+          if (!currentGroup?.sessions) {
+            const replayed = replayOfflineRows(read, key, localRows);
+            if (replayed.length > 0) {
+              tell(paintTopicPage(key, { rows: replayed, more: false, total: replayed.length }));
+              return;
+            }
+          } else if (more) {
+            const existingIds = new Set(currentGroup.sessions.map((row) => row.id));
+            const extra = replayOfflineRows(
+              read,
+              key,
+              localRows.filter((row) => !existingIds.has(row.id)),
+            );
+            if (extra.length > 0) {
+              const tracked = list.offlineRowIds.get(key) ?? new Set<string>();
+              for (const row of extra) tracked.add(row.id);
+              list.offlineRowIds.set(key, tracked);
+              const merged = [...currentGroup.sessions, ...extra].sort(compareTopicRows);
+              // Keep live cursor, edge, and painted=false intact so the next Load-more
+              // retries the server cursor first and the list length never collapses.
+              tell((state) => ({
+                ...state,
+                groups: {
+                  ...state.groups,
+                  [key]: {
+                    ...currentGroup,
+                    sessions: merged,
+                    total: Math.max(currentGroup.total ?? 0, merged.length),
+                    loading: false,
+                    loadingMore: false,
+                    error: false,
+                  },
+                },
+              }));
+              return;
+            }
+          }
+        }
+      }
       tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
     } finally {
       if (mine === list) {
@@ -374,6 +647,7 @@ export function createTopicListSource() {
       // Its place, or a page with the chat in it, has answered since: that is newer,
       // whether this one has a row or says there is none.
       else if (!chatOvertaken(id, read) && !(row && placeOvertaken(keyOf(row.project_id), read))) {
+        clearOfflineRowId(id);
         saysOf(read, null, [id]);
         change(sinceRead(read, row ? putTopic(row) : dropTopic(id)), { counts: true });
       }
@@ -395,11 +669,16 @@ export function createTopicListSource() {
     list.due = { list: false, rows: new Map() };
   };
 
+  const isOfflineRow = (id: string): boolean => {
+    for (const ids of list.offlineRowIds.values()) if (ids.has(id)) return true;
+    return false;
+  };
+
   const readDue = () => {
     const mine = list;
     // Nobody renders the list: whoever does next reads all of it.
     if (!host.hasReader()) return clearDue();
-    const rows = [...list.due.rows].filter(([id, { provisional }]) => provisional || !heldRow(list.state, id));
+    const rows = [...list.due.rows].filter(([id, { provisional }]) => provisional || !heldRow(list.state, id) || isOfflineRow(id));
     const whole = list.due.list || rows.length > 1;
     // An answer already under way may be from before what is due: wait for it.
     const under = list.listRead ?? (rows.length === 1 && !whole ? list.rowReads.get(rows[0][0]) : undefined);
@@ -495,6 +774,7 @@ export function createTopicListSource() {
       change(moveTopic(id, { from: data.previous_project_id, to: place, scopeId: data.scope_id ?? null }), {
         counts: true, moved: { id, to: place },
       });
+      promoteOfflineRow(id);
       // How many unread messages went with it is not known without its row; it matters
       // while the numbers are the answer's own.
       if (id in before.unreadPlaces && !heldRow(before, id) && !host.unreadKnown()) dueList();
@@ -515,6 +795,7 @@ export function createTopicListSource() {
         const pin = pinned ?? row.pinned;
         return title === row.title && pin === row.pinned ? row : { ...row, title, pinned: pin };
       }));
+      promoteOfflineRow(id);
       // Pinned rows come first, so one that is not held was pinned just now.
       if (pinned && listed && !heldRow(list.state, id)) isMissing(id, keyOf(place));
       return;
@@ -534,11 +815,13 @@ export function createTopicListSource() {
     // Input or a Show Page event, which may be the last words of the chat, or work that nobody sees: no ``sentence``.
     if (!listed || data.sorted_at === undefined) return;
     change(answerTopic(id, { sentence: data.sentence, sortedAt: data.sorted_at }));
+    promoteOfflineRow(id);
     spoke(id, keyOf(place), data.sorted_at);
   };
 
   /** A chat left the list, from ``place`` if the page is told. */
   const gone = (id: string, place: TopicPlace | undefined) => {
+    clearOfflineRowId(id);
     const counted = placeOf(list.state, id) !== undefined || id in list.state.arriving;
     change(dropTopic(id), { counts: true });
     // Told twice, as an archive made here is, it is counted off once.
@@ -560,6 +843,7 @@ export function createTopicListSource() {
     if (row.sorted_at === undefined) return;
     const { session_id: id, sorted_at: sortedAt, sentence } = row;
     change(answerTopic(id, { sentence, sortedAt }));
+    promoteOfflineRow(id);
     if (row.unread_count > 0) change(noteUnreadPlace(id, row.project_id));
     spoke(id, keyOf(row.project_id), sortedAt);
   };
@@ -677,11 +961,16 @@ export function createTopicListSource() {
     const { answered, state } = list;
     if (!answered || answered.reader !== getLocalSnapshotPrincipal() || answered.epoch !== getLocalSnapshotEpoch()) return;
     const pages: Record<string, StoredTopicPage> = {};
-    const held = Object.keys(state.groups).filter((key) => state.groups[key].sessions);
-    const first = [ROOT, ...held.filter((key) => key !== ROOT && host.isOpen(key)), ...held.filter((key) => !shows(key))];
+    const held = Object.keys(state.groups).filter((key) => state.groups[key].sessions && !state.groups[key].painted);
+    const first = [
+      ...(held.includes(ROOT) ? [ROOT] : []),
+      ...held.filter((key) => key !== ROOT && host.isOpen(key)),
+      ...held.filter((key) => key !== ROOT && !shows(key)),
+    ];
     for (const key of first) {
       const { sessions, cursor, total } = state.groups[key] ?? {};
-      const rows = sessions ?? [];
+      const offline = list.offlineRowIds.get(key);
+      const rows = (sessions ?? []).filter((row) => !offline?.has(row.id));
       pages[key] = {
         // As many as a first read brings, so that its answer does not change the height.
         rows: rows.slice(0, firstRows()).map(({ unread: _unread, ...row }) => row),
@@ -689,10 +978,11 @@ export function createTopicListSource() {
         total: total ?? rows.length,
       };
     }
-    // Pages this document has not opened are kept, without the chats that are known to
-    // stand elsewhere by now.
-    const unopened = Object.entries(list.storedPages).filter(([key]) => !(key in pages) && host.inTree(key));
+    // Pages this document has not opened (or that remain painted) keep their last
+    // server-answered snapshot, without the chats that are known to stand elsewhere by now.
+    const unopened = Object.entries(list.storedPages).filter(([key]) => !(key in pages) && (key === ROOT || host.inTree(key)));
     const all = { ...pages, ...Object.fromEntries(unopened.map(([key, page]) => [key, standing(key, page)])) };
+    if (!(ROOT in all)) return;
     void writeStoredTopicList({
       projects: answered.projects.filter((project) => host.inTree(project.id)),
       pages: Object.fromEntries(Object.entries(all).slice(0, STORED_PLACES)),
@@ -738,6 +1028,7 @@ export function createTopicListSource() {
     clearDue();
     dropEchoes();
     if (list.storeTimer !== null) clearTimeout(list.storeTimer);
+    offerChatPrefetchSource('topics', []);
     const had = list;
     list = freshList();
     if (had.state !== list.state || had.moves.size > 0) host.publish(list.state, list.shownMoves);
@@ -769,6 +1060,7 @@ export function createTopicListSource() {
 
     /** The stored list, for a document that has no answer yet. */
     paint(stored: StoredTopicList, reader: string) {
+      if (list.refused) return;
       list.storedPages = stored.pages;
       if (list.state.live) return;
       list.reader = reader;
@@ -818,6 +1110,7 @@ export function createTopicListSource() {
     dispose() {
       clearDue();
       dropEchoes();
+      offerChatPrefetchSource('topics', []);
       if (list.storeTimer !== null) store();
     },
   };

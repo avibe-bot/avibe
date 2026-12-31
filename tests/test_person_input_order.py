@@ -58,9 +58,11 @@ def _send(manager, row):
     return manager.deliver(manager._request_from_delivery(row), context=_context())
 
 
-def _listen(manager, heard):
+def _listen(manager, heard, ids=None):
     async def steer(backend, request):
         heard.append(request.text)
+        if ids is not None:
+            ids.append(request.input_ids)
         return result(SteerOutcome.ACCEPTED)
 
     manager._steer = steer
@@ -75,8 +77,8 @@ async def test_lookup_finishes_out_of_order(managers, room, first, second):  # n
     manager, _, engine, _, _ = managers
     tid, _ = await _activate(manager)
     _mark_speech(engine, tid)
-    heard = []
-    _listen(manager, heard)
+    heard, ids = [], []
+    _listen(manager, heard, ids)
     older, newer = _reserve(engine, "Alpha", first, room=room), _reserve(engine, "Beta", second, room=room)
 
     async def delayed_wake():
@@ -85,6 +87,7 @@ async def test_lookup_finishes_out_of_order(managers, room, first, second):  # n
 
     await asyncio.wait_for(asyncio.gather(delayed_wake(), _send(manager, newer)), 3)
     assert heard == [older["dispatch_text"], newer["dispatch_text"]]
+    assert ids == [(older["id"],), (newer["id"],)]  # By these a program's word that it took them in finds his messages.
     assert [_row(engine, r["id"])["state"] for r in (older, newer)] == ["accepted", "accepted"]
 
 

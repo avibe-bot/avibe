@@ -1210,7 +1210,8 @@ def catalog_page_of(
 def catalog_page(skills: Sequence[ManagedSkill], page: int) -> tuple[Sequence[ManagedSkill], int | None]:
     listed = sorted(
         (skill for skill in skills if not skill.disable_model_invocation),
-        key=lambda item: (item.name.casefold(), item.name, item.description, str(item.directory)),
+        # Avibe's own come first: by the alphabet ``use-*`` leaves the first page, and with it the prompt, once somebody has 25 others.
+        key=lambda item: (item.priority[:1] != (0,), item.name.casefold(), item.name, item.description, str(item.directory)),
     )
     return catalog_page_of(listed, lambda skill: f"- {skill.name}: {skill.description}", page)
 

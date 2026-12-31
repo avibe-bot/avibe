@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from core import internal_server
-from core.agent_input import NO_REPLY_HOW, WRITE_BACK_HOW
+from core.agent_input import WRITE_BACK_HOW
 from core.bots import BotService
 from core.handlers.delegation_safety_net import DelegationSafetyNet
 from core.handlers.message_handler import MessageHandler
@@ -69,7 +69,7 @@ async def test_the_words_of_an_old_command_arrive_and_say_that_it_is_old(home, c
         code = cli.cmd_agent_run(cli.build_parser().parse_args(["agent", "run", target, "--message", "It burns", *flags]))
     said = capsys.readouterr()
     payload = json.loads(said.out)
-    now = " ".join(["vibe send", address, *(["--when next"] if "--queue" in flags else []), *(["--no-reply"] if "--no-reply" in flags else [])])
+    now = " ".join(["vibe send", address, *(["--when next"] if "--queue" in flags else []), *([] if "--no-reply" in flags else ["--ask"])])
     assert code == 0 and said.err == f"Old command, gone from 3.3.2. This is now `{now}`, with the text on standard input.\n"
     run = store.get_run(payload["run"]["id"])  # What scripts read from the answer is still there.
     assert run["prompt"] == "It burns" and payload["run"]["number"] == run["metadata"]["message_number"] and payload["ok"] is True
@@ -91,7 +91,8 @@ async def test_the_words_of_an_old_command_arrive_and_say_that_it_is_old(home, c
             if sender
             else f"message {payload['run']['number']} from the CLI. It has no address, so it cannot be answered."
         )
-        owed = f", {words}" if sender or "--no-reply" in flags else ""  # A script has no address to write back to.
+        # A script has no address to write back to. A Session that asks for nothing says nothing of it.
+        owed = f", {words}" if bool(sender) is ("--no-reply" not in flags) else ""
         assert line == f"[Harness: {origin}, sent with an old command, gone from 3.3.2: vibe send {address}{owed}]"
     store.sqlite_backend.close()
 
@@ -201,9 +202,8 @@ async def test_bot_dispatch_uses_shared_admission(home, capsys, monkeypatch, bus
                 request = manager._steer.await_args.args[1]
                 rendered = request.input_metadata.render(request.text, SimpleNamespace(include_time_info=False))
                 quiet = "--no-reply" in flags
-                assert rendered.splitlines()[:2] == [
-                    f"[Harness: message from {sender}/{payload['run']['number']}{', no reply needed' if quiet else ', write back when done'}]",
-                    NO_REPLY_HOW if quiet else WRITE_BACK_HOW]
+                line = f"[Harness: message from {sender}/{payload['run']['number']}{'' if quiet else ', write back when done'}]"
+                assert rendered.splitlines()[:-1] == [line, *([] if quiet else [WRITE_BACK_HOW])]
         assert run["metadata"]["callback_mode"] == "failure"
         if not busy:
             manager._start_persisted_turn.assert_awaited_once()

@@ -342,6 +342,7 @@ function DevicePanel({ status, busy, run }: {
           title={t('settings.experimental.voicebox.paired.otaTitle')}
           description={status.ota_address ? undefined : t('settings.experimental.voicebox.guide.addressOff')}
           meta={status.ota_address ?? undefined}
+          inlineControl={Boolean(status.ota_address)}
           control={status.ota_address
             ? <CopyButton value={status.ota_address} label={null} className="min-h-11 min-w-11" aria-label={t('settings.experimental.voicebox.guide.copyOta')} />
             : undefined}

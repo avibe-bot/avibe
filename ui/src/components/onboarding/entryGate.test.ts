@@ -372,6 +372,18 @@ describe('Direct-only Antigravity admission', () => {
         download_progress: null,
       },
     }],
+    ['retrying after a prior disk_full once progress resumes', {
+      ...RUNTIME_OK,
+      status: {
+        installed_version: null,
+        verified: false,
+        listening: null,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+      },
+    }],
   ])('admits a staged Hub route when the first engine is %s on a supported host', (_label, pendingRuntime) => {
     const read = evidence({
       agents: [VIBEY],
@@ -398,6 +410,18 @@ describe('Direct-only Antigravity admission', () => {
       ...RUNTIME_OK,
       engine_lifecycle: { state: 'blocked', reason: 'engine_withdrawn' },
       status: { installed_version: null, verified: false, listening: null, health: 'not_installed' },
+    }],
+    ['download failed because disk is full', {
+      ...RUNTIME_OK,
+      status: {
+        installed_version: null,
+        verified: false,
+        listening: null,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
     }],
     ['non-download install failure (damaged/checksum)', {
       ...RUNTIME_OK,

@@ -583,64 +583,43 @@ it needs a connection.
 
 ### 5.1 Change log
 
-A new table and its triggers come in one alembic revision; the same DDL is
-attached to the `Table` with `after_create`, so databases built from models in
-tests get it too.
+**December 31 implementation contract (supersedes the November inventory in
+section 3).** The unit is the room a person opens, not necessarily the Session
+that runs its Turns. A main chat and each of its topics have distinct
+`session_id`s. Projects, private empty rooms, partner visibility, hidden details,
+context membership, message revisions and withdrawals follow today's list and
+transcript readers. Sync grants no access of its own. Archive is reversible:
+remove the accessible chat from lists, then upsert it when restored.
 
-```sql
-CREATE TABLE sync_changes (
-  seq        INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused
-  kind       TEXT NOT NULL,                      -- 'message' | 'session'
-  entity_id  TEXT NOT NULL,
-  session_id TEXT,
-  old_type   TEXT,                               -- messages only
-  new_type   TEXT,
-  changed_at TEXT NOT NULL
-);
-CREATE INDEX ix_sync_changes_session_seq ON sync_changes (session_id, seq);
-```
+One additive revision installs `sync_changes`, its triggers and a singleton
+`sync_state`. They are also created by `storage.models`. Their exact shape is
+checked by the migration classifier: the new journal can write only its own
+tables, not an existing home's `state_meta` or history. No backfill on upgrade.
 
-Triggers:
-
-- **`messages` after insert:** one row.
-- **`messages` after update** of `session_id`, `type`, `content_text`,
-  `content_json`, `metadata_json`, or `delivered_at`:
-  - one row for the new session;
-  - when `session_id` changed, a second row for the old session, so the row
-    leaves it.
-  - `read_at` and `context_seq` are not watched.
-- **`agent_sessions` after insert, update, or delete:** one row. Updates are
-  watched only on the columns the `WorkbenchSession` payload reads. A test fails
-  when the payload builder reads a column the trigger does not watch.
-- **Derived state.** When a message's derived state changes without a row
-  write, the publisher of that `message.updated` calls `touch_message(conn, id)`
-  in the same transaction. Today that is the failure-retry state.
-- **Other derived fields lag.** This covers message sender labels and
-  provenance titles, and on sessions, the Agent display name read from the
-  `agents` table. They update when their row next changes or is read again,
-  as the derived message fields do (section 6.3).
-
-Cost and bounds:
-
-- Each write adds one bounded insert in the transaction it already holds.
-- A turn's `note_turn_mode` adds one change per row of that turn.
-- Retention runs on the existing maintenance worker, in batches like
-  `agent_events_retention`. It drops rows older than 30 days and records
-  `sync_floor_seq` in `state_meta`.
-- The log has an incarnation: a random id in `state_meta`
-  (`sync_log_incarnation`). `AUTOINCREMENT` is monotonic only for the life of
-  the table, and the sequence can move backwards two ways:
-  - a downgrade followed by an upgrade recreates the table, which writes a new
-    incarnation;
-  - restoring a backup (`storage/backups.py::_restore_sqlite_backup_locked`)
-    copies the saved database, old incarnation included. The restore path must
-    therefore write a new incarnation before the service answers any sync
-    request. So must any other path that replaces the database file.
-
-  A seq check alone cannot catch a restore: once the restored log grows past a
-  client's old cursor, that cursor looks valid and silently skips changes.
-- The queries below are `SEARCH` by primary key or by `(session_id, seq)`, and
-  their plans are pinned in tests (AGENTS.md section 6, controller event loop).
+- `seq INTEGER PRIMARY KEY AUTOINCREMENT` orders invalidations, not messages.
+  The journal stores kind, room id, optional message id and type, and Unix time.
+  It stores neither bodies nor access decisions. A reader always reprojects
+  current rows. A new invalidation replaces the previous one for that same
+  room, id, kind and type. The lookup is indexed. A busy turn editing one
+  message therefore leaves one row, not a copy per edit.
+- Triggers cover inserts, deletes and updates to projected columns on
+  `messages` and `agent_sessions`. A move or retype records both the old and
+  the new key, so edits to a now hidden row cannot swallow the visible
+  departure. `read_at` and `context_seq` alone don't journal a message.
+- A retry state transition or reaction calls `touch_message` inside its own
+  transaction. A context return invalidates history for the affected room.
+  Other derived labels (sender, provenance title, Agent display name) still
+  update on the next read of the row.
+- The maintenance worker prunes an expired prefix (30 days), up to 500 rows
+  per transaction, and advances the floor atomically. Sequence gaps from
+  coalescing are safe: the replacement has a higher sequence. Pruning the
+  last row leaves the floor as the log head.
+- Recreating the journal generates a new incarnation. A permitted SQLite
+  restore rotates it on the staged replacement, **after** restoration checks
+  and **before** the swap; an older image without a journal gets a fresh one
+  on upgrade. A restore must never bypass the device cutover guard. The
+  backup and displaced home are unchanged. Comparing only the sequence would
+  miss a restore once the replacement grew past the abandoned head.
 
 ### 5.2 Endpoints
 
@@ -795,15 +774,13 @@ message store (decision D8).
   `/api/sync/sessions` and stays in Phase 1 mode for that document.
 - **Older client.** An older client never calls the new endpoints and ignores
   the new fields.
-- **Downgrade.** The alembic downgrade drops the triggers and the table. An
+- **Downgrade.** The alembic downgrade drops the triggers and journal tables. An
   older server binary on an upgraded database (rollback without downgrade)
   still has working triggers but no pruning. The log then grows until the
   instance is upgraded again; this is noted in the release notes for that
   revision. A later upgrade recreates the table with a new incarnation, so
   every client cursor resets (section 5.2).
-- **Revision id.** The revision follows `20261030_0072_session_digests` at the
-  time of writing. The implementation PR rechecks the latest revision at its
-  final rebase.
+- **Revision id.** `20261231_0164` follows `20261231_0163_live_activity_scope`.
 
 ## 6. Security and privacy
 
@@ -1106,8 +1083,8 @@ IDs appear in test names and PR bodies. Role semantics reuse the existing
 | LSYNC-017 | A snapshot of more than one page enumerates every readable session through `snapshot_after`; a change made mid-snapshot arrives through the pinned `resume_cursor` |
 | LSYNC-002 | A session moved into a project the member cannot read is deleted from the member's device at the next visibility check |
 | LSYNC-003 | Narrowing project access (binding removed, group claim changed, project archived) removes the member's held sessions at the next check |
-| LSYNC-004 | Bot sessions never reach a non-owner's feed; a removed Bot's session leaves the owner's device |
-| LSYNC-005 | An archived session arrives as `remove` and its local history is deleted |
+| LSYNC-004 | The feed follows current room rights: visible partner main chats for instance readers, project topics only for their readers, untouched private chats only for their creator; a removed partner's main chat disappears |
+| LSYNC-005 | An archived room arrives as `remove` only for its readers and leaves the lists; restoring it produces an upsert |
 | LSYNC-006 | A revoked reader's next sync wipes every store before any further read |
 | LSYNC-007 | Sign-out wipes; a write scheduled before sign-out cannot restore data |
 | LSYNC-008 | A different reader signing in on the same device sees nothing of the previous reader, from the first frame |

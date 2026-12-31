@@ -50,11 +50,9 @@ def _written(conn: Connection, inputs: Sequence[str]) -> list[str]:
 def said(conn: Connection, inputs: Sequence[str]) -> dict[str, str]:
     """Of these inputs, oldest first, the last message a person wrote in each chat: chat -> message."""
     m = messages.c
-    rows = conn.execute(
-        select(m.id, m.session_id, _place()).where(
-            m.id.in_(_written(conn, inputs)), m.platform == "avibe", m.author == "user", m.type == "user")
-    ).all()
-    return {row.session_id: row.id for row in sorted(rows, key=lambda row: (row.place, row.id))}
+    # Asked for who wrote them too, SQLite reads every message a person ever wrote, from three inputs on.
+    rows = conn.execute(select(m.id, m.session_id, m.platform, m.author, m.type, _place()).where(m.id.in_(_written(conn, inputs)))).mappings().all()
+    return {row["session_id"]: row["id"] for row in sorted(filter(_his, rows), key=lambda row: (row["place"], row["id"]))}
 
 
 def _place():
@@ -162,6 +160,20 @@ def went_out(conn: Connection, chat: str, message_id: str, at: str) -> bool:
     return entries[0]["message_id"] == message_id
 
 
+def joined(conn: Connection, inputs: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Of the inputs a program took into its running Turn: the messages of those that stand as that Turn's, and the inputs
+    whose acceptance is not noted yet. One whose Turn is over is neither: nothing would ever take its eyes away again."""
+    d, stand, not_yet = message_deliveries.c, [], []
+    for row in conn.execute(select(d.id, d.session_id, d.state, d.turn_id, d.message_id).where(d.id.in_(inputs)).order_by(d.submitted_at, d.id)):
+        if row.state == "accepted":
+            live = active_turn(conn, row.session_id)
+            if live and live["id"] == row.turn_id:
+                stand.append(row.message_id or row.id)
+        elif row.state != "retired":
+            not_yet.append(row.id)
+    return stand, not_yet
+
+
 def turn_over(conn: Connection, session_id: str, turn_id: str | None) -> list[str]:
     """A Turn of this Agent has ended: what it took in is over, and what a Stop put back waits again. The messages of his
     whose eyes change with it."""
@@ -225,6 +237,8 @@ def taken_back(conn: Connection, delivery: Mapping) -> None:
     if left:
         _hold(conn, chat, delivery["session_id"], _pointer(left), now)
     else:
+        from storage.room_journal import touch_message
+        touch_message(conn, entries[0]['message_id'])
         conn.execute(delete(runtime_records).where(runtime_records.c.id == _KEY + chat))
 
 
@@ -295,6 +309,11 @@ def _held(conn: Connection, chat: str) -> dict | None:
 
 def _hold(conn: Connection, chat: str, session_id: str, pointer: dict, at: str) -> None:
     """``session_anchor``: whose Turn decides about it, for as long as it is open."""
+    from storage.room_journal import touch_message
+    previous = points_at(conn, chat)
+    if previous and previous != pointer['message_id']:
+        touch_message(conn, previous)
+    touch_message(conn, pointer['message_id'])
     conn.exec_driver_sql(
         """INSERT INTO runtime_records(id, record_type, record_key, session_anchor, payload_json, created_at, updated_at)
            VALUES (?, 'seen', ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET session_anchor=excluded.session_anchor,

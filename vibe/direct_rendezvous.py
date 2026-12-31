@@ -307,6 +307,9 @@ _TURN_CARD_MS = ("lookup_ms", "running_ms")
 _TURN_CARD_WORDS = {
     "outcome": (
         "would_start",
+        "started",
+        "create_failed",
+        "already_starting",
         "setting_off",
         "system_off",
         "not_active",

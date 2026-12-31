@@ -35,6 +35,8 @@ class SteerRequest:
     expected_native_turn_id: str
     text: str
     attempt_id: str = ""
+    #: The inputs in it, as they will stand in the chat: a program that tells when it takes them in says so with these (``core.seen``).
+    input_ids: tuple[str, ...] = ()
     input_metadata: AgentInputMetadata | None = None
     files: tuple[FileAttachment, ...] = ()
 

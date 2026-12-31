@@ -1904,6 +1904,12 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
         # Check the image being promoted. If that image is bad, do not open
         # live SQLite at all: even a read-only open can initialize its shm.
         _check_restore_boundaries(staged, target)
+        # Only an admitted replacement may be written to. Earlier homes have
+        # no journal: their first upgrade will mint a new generation instead.
+        from storage.room_journal import rotate_on_restore
+        with closing(sqlite3.connect(staged)) as destination:
+            if rotate_on_restore(destination):
+                _fsync_file(staged)
         _record_restore_verification(source_db.parent, status="passed")
         note_restore(target)
     except Exception:

@@ -1281,11 +1281,11 @@ def test_brief_run_payload_parses_supported_iso_instants(activity_at: str) -> No
 
 @pytest.mark.parametrize(("argv", "caller", "line"), [
     (["--bot", "product/50414", "--sync", "--message-file", "/tmp/a b.md"], "sesq7m2x9kf5d",
-     "Not sent: this is now `vibe send product/50414 --text-file '/tmp/a b.md'`."),
+     "Not sent: this is now `vibe send product/50414 --ask --text-file '/tmp/a b.md'`."),
     (["--session-id", "sesk8m4q2p7x", "--queue", "--wait-timeout", "5", "--message", "Update docs"], None,
-     "Not sent: this is now `vibe send sesk8m4q2p7x --when next`, with the text on standard input."),
+     "Not sent: this is now `vibe send sesk8m4q2p7x --when next --ask`, with the text on standard input."),
     (["--bot", "main", "--sync", "--message", "The backup is done"], "ses_main",
-     "Not sent: this is now `vibe send ses_main`, with the text on standard input."),
+     "Not sent: this is now `vibe send ses_main --ask`, with the text on standard input."),
     (["--agent", "worker", "--sync", "--title", "Read\nit", "--message", "x"], "sesq7m2x9kf5d",
      "Not started: --sync is gone. This is now `vibe agent run --agent worker --title 'Read it' --message '…'`. "
      "The new Session answers you with a letter."),
@@ -1339,9 +1339,9 @@ def test_an_ordinary_session_that_woke_itself_is_not_sent_to_its_user(who, sourc
     note = old_note(args, env)
     assert note == ("Old command, gone from 3.3.2. " + (
         "To wake yourself, use `vibe task add --name again --at TIME --message '...'`: `vibe send` to your own id is for your user."
-        if itself else f"This is now `vibe send {to}`, with the text on standard input."))
+        if itself else f"This is now `vibe send {to} --ask`, with the text on standard input."))
     refused = old_form(_parse_agent_run(["--session-id", to, "--sync", "--message", "x"]), env)
-    assert refused.startswith("Not sent: to wake yourself, use `vibe task add " if itself else f"Not sent: this is now `vibe send {to}`")
+    assert refused.startswith("Not sent: to wake yourself, use `vibe task add " if itself else f"Not sent: this is now `vibe send {to} --ask`")
 
 
 @pytest.mark.parametrize(("argv", "note"), [
@@ -1349,7 +1349,7 @@ def test_an_ordinary_session_that_woke_itself_is_not_sent_to_its_user(who, sourc
     (["--agent", "worker", "--callback", "--callback-session-id", "sesabc", "--message", "x"],
      "--callback and --callback-session-id do nothing any more: whoever you bring in answers with a letter."),
     (["--agent", "worker", "--queue", "--no-reply", "--message", "x"], "--queue and --no-reply do nothing any more: whoever you bring in answers with a letter."),
-    (["--bot", "reviewer", "--message", "x"], "Old command, gone from 3.3.2. This is now `vibe send reviewer`, with the text on standard input."),
+    (["--bot", "reviewer", "--message", "x"], "Old command, gone from 3.3.2. This is now `vibe send reviewer --ask`, with the text on standard input."),
     (["--agent", "worker", "--message", "x"], ""),
 ])
 def test_an_old_form_that_still_does_its_work_says_what_to_use(monkeypatch, capsys, argv, note):

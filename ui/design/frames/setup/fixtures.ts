@@ -188,6 +188,8 @@ export type SetupSpec = {
   downloadProgress?: RuntimeDownloadProgress | null;
   /** Optional machine failure reason reported on `status.error_reason`. */
   errorReason?: string | null;
+  /** Optional closed-list download failure cause ('offline' | 'disk_full' | 'other'). */
+  downloadFailureCause?: 'offline' | 'disk_full' | 'other' | null;
   /** Per-assistant differences from every assistant ready on the gateway. */
   assistants?: Partial<Record<Assistant, AssistantSpec>>;
   /** OpenCode still needs its tool-call permission. */
@@ -207,6 +209,7 @@ export function setupFixtures({
   verified,
   downloadProgress = null,
   errorReason = null,
+  downloadFailureCause = null,
   assistants = {},
   permissionRequired = false,
   migration = [],
@@ -251,6 +254,7 @@ export function setupFixtures({
       ...(verified !== undefined ? { verified, installed_version: verified ? baseRuntime.status.installed_version : null } : {}),
       ...(downloadProgress !== null ? { download_progress: downloadProgress } : {}),
       ...(errorReason !== null ? { error_reason: errorReason } : {}),
+      ...(downloadFailureCause !== null ? { download_failure_cause: downloadFailureCause } : {}),
     },
   };
   const reads: Record<string, unknown> = {

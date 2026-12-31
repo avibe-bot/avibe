@@ -37,7 +37,7 @@ from sqlalchemy import select, update
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import internal_server, session_turns
-from core.agent_input import NO_REPLY_HOW, WRITE_BACK_HOW
+from core.agent_input import WRITE_BACK_HOW
 from core.controller import Controller
 from core.message_context import build_context_turn_sink_key, resolve_turn_sink_key
 from core.vibe_agents import VibeAgentStore
@@ -8650,8 +8650,8 @@ def test_flush_suppressed_segment_claims_each_delivery_id_in_one_turn(tmp_path, 
         ),
         pytest.param(
             "agent_run", {"source_kind": "agent", "source_actor": "sescaller01", "no_reply": True},
-            "[Harness: agent run run-1 from #<sescaller01>, no reply needed; agent run run-2 from #<sescaller01>, no reply needed]",
-            [NO_REPLY_HOW],
+            "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
+            [],
             id="informational-runs-from-one-caller",
         ),
         pytest.param(

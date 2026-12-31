@@ -1367,11 +1367,11 @@ def test_waiters_without_an_attempt_record_blocked_supply_not_a_protocol_error(t
         claim = service.recovery.claim
         peers = []
 
-        def a_peer_claims_first(candidate, target, generation):
+        def a_peer_claims_first(candidate, target, generation, **options):
             # Another waiter wins the eligible slot between inspection and claim.
             if not peers:
                 peers.append(claim(candidate, target, service._reserve_settlement_generation(candidate.id)))
-            return claim(candidate, target, generation)
+            return claim(candidate, target, generation, **options)
 
         service.recovery.claim = a_peer_claims_first
         async with gateway_client(service, backend, models[backend]) as (gateway, client, url, headers):
