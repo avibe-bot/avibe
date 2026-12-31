@@ -47,6 +47,11 @@ def native_vendor_install_target(
     resolved_home = home or Path.home()
     if backend == "opencode":
         return resolved_home / ".opencode" / "bin" / ("opencode.exe" if os.name == "nt" else "opencode")
+    if backend == "codex":
+        if os.name == "nt":
+            local = (os.environ if env is None else env).get("LOCALAPPDATA")
+            return Path(local) / "Programs/OpenAI/Codex/bin/codex.exe" if local else None
+        return resolved_home / ".local/bin/codex"
     if backend == "claude":
         return resolved_home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude")
     if backend == "antigravity":
@@ -117,7 +122,16 @@ def identify_repair_source(
         native = native_vendor_install_target(backend, home=home, env=env)
         if native is not None:
             native = native.expanduser().absolute()
-            if backend == "claude":
+            if backend == "codex":
+                # The standalone installer publishes a symlink (Windows: directory
+                # junction) through current. The launcher name alone is also npm's.
+                codex_home = (os.environ if env is None else env).get("CODEX_HOME")
+                root = (Path(codex_home) if codex_home else home / ".codex") / "packages/standalone"
+                current = (root / "current").resolve()
+                if (original == native and current.parent == (root / "releases").resolve()
+                        and target in (current / native.name, current / "bin" / native.name)):
+                    return RepairSource("native", str(native))
+            elif backend == "claude":
                 versions = home / ".local" / "share" / "claude" / "versions"
                 if original == native and (not original.is_symlink() or target.is_relative_to(versions)):
                     return RepairSource("native", str(native))
