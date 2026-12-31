@@ -348,6 +348,8 @@ export type SignInAttempt = {
   userUrl?: string;
   expiresAt?: string;
   code?: string;
+  /** Only with `code: 'other_account'`: the account that confirmed the refusal, never the Owner. */
+  confirmingEmail?: string;
   retryAfterSeconds?: number;
   healthReconnect?: boolean;
 };
@@ -356,6 +358,7 @@ export type RebindRefusal =
   | { code: 'active_pairing_recent' | 'binding_unavailable' | 'issuer_replay_refused' | 'expired' | 'declined'
       | 'unreachable' | 'local_binding_changed' | 'operation_in_progress' | 'claim_in_progress' | 'confirmation_expired'
       | 'invalid_return' | 'other_avibe' }
+  | { code: 'other_account'; email?: string }
   | { code: 'rate_limited'; seconds?: number }
   | { code: 'unknown'; raw: string };
 
