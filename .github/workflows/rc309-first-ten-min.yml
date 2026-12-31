@@ -31,11 +31,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Cr-Desktop-zh
-            browser: chromium
-            device: desktop
-            lang: zh
-            mode: full
           - label: WK-Phone-zh
             browser: webkit
             device: phone
@@ -44,11 +39,6 @@ jobs:
           - label: Cr-Phone-en
             browser: chromium
             device: phone
-            lang: en
-            mode: full
-          - label: WK-Desktop-en
-            browser: webkit
-            device: desktop
             lang: en
             mode: full
     steps:

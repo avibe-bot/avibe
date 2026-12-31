@@ -677,17 +677,21 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         await expect(partnerBtn, 'Desktop sidebar must offer main partner avatar button to return to same chat').toBeVisible({ timeout: 15_000 });
         await partnerBtn.click();
       } else {
-        // On phone Settings -> Models: press Back to exit Settings, then tap bottom nav partner tab (`歪比` / `Vibey`)!
-        for (let step = 0; step < 3; step++) {
-          const mobilePartnerBtn = page.locator('nav button, nav a, footer button, button').filter({ hasText: lang === 'zh' ? /^歪比$|^Vibey$/i : /^Vibey$|^歪比$/i }).first();
+        // On phone Settings -> Models: press visible Back/All settings buttons to exit Settings, then tap bottom nav partner tab (`歪比` / `Vibey`)!
+        for (let step = 0; step < 4; step++) {
+          const mobilePartnerBtn = page.locator('nav button, nav a, footer button, button').filter({ hasText: lang === 'zh' ? /^歪比$|^Vibey$/i : /^Vibey$|^歪比$/i }).locator('visible=true').first();
           if ((await mobilePartnerBtn.count()) > 0 && (await mobilePartnerBtn.isVisible())) {
             await mobilePartnerBtn.click();
             break;
           }
-          const backBtn = page.locator('header button, main button, button[aria-label*="返回"], button[aria-label*="Back"], button[aria-label*="All settings"]').first();
-          await expect(backBtn, 'Phone Settings must offer Back button to return to Workbench').toBeVisible({ timeout: 10_000 });
+          const backBtn = page
+            .locator('button[aria-label*="All settings"], button[aria-label*="全部设置"], button[aria-label*="返回应用"], button[aria-label*="Back to app"], button[aria-label*="关闭设置"], button[aria-label*="Close settings"], button[aria-label*="返回"], button[aria-label*="Back"]')
+            .or(page.getByRole('button', { name: /All settings|全部设置|返回应用|Back to app|返回|Back/i }))
+            .locator('visible=true')
+            .first();
+          await expect(backBtn, 'Phone Settings must offer visible Back/All settings button to return to Workbench').toBeVisible({ timeout: 10_000 });
           await backBtn.click();
-          await page.waitForTimeout(400);
+          await page.waitForTimeout(450);
         }
       }
 
