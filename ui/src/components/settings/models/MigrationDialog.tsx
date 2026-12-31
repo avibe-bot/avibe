@@ -148,17 +148,21 @@ function blockedMessages(
 }
 
 /**
- * Neutral notice shown after an import succeeded while one or more project
- * folders did not respond. One project is named inline; several keep the list
- * folded behind the design system's ghost button disclosure control.
+ * Neutral notice for project folders that did not respond.
+ * - `mode="applied"` (default): shown after an import succeeded while projects were left out.
+ * - `mode="scan"`: shown in Settings before an import runs when the scan names silent projects.
+ * One project is named inline; several keep the list folded behind the design
+ * system's ghost button disclosure control.
  */
 export const SilentProjectsNotice: React.FC<{
   projects: readonly string[];
+  /** `applied` uses the post-import sentence; `scan` reuses `blocked.silent` before apply. */
+  mode?: 'applied' | 'scan';
   /** Inline layout for Setup's footer notice; boxed layout for MigrationDialog. */
   inline?: boolean;
   /** Optional trailing action placed beside the sentence (e.g. Retry on Setup). */
   action?: React.ReactNode;
-}> = ({ projects, inline = false, action }) => {
+}> = ({ projects, mode = 'applied', inline = false, action }) => {
   const { t } = useTranslation();
   const names = React.useMemo(
     () => projects.map((name) => name.trim()).filter(Boolean),
@@ -172,9 +176,11 @@ export const SilentProjectsNotice: React.FC<{
   const single = names.length === 1;
   const listKey = names.join('\n');
   const open = !single && expandedKey === listKey;
-  const sentence = single
-    ? t('settings.models.migration.silentProjects.one', { name: names[0] })
-    : t('settings.models.migration.silentProjects.many', { count: names.length });
+  const sentence = mode === 'scan'
+    ? t('settings.models.migration.blocked.silent')
+    : single
+      ? t('settings.models.migration.silentProjects.one', { name: names[0] })
+      : t('settings.models.migration.silentProjects.many', { count: names.length });
 
   const toggle = !single ? (
     <Button
@@ -222,7 +228,14 @@ export const SilentProjectsNotice: React.FC<{
       aria-live="polite"
       className="flex flex-col gap-1.5 rounded-lg border border-border bg-field px-3.5 py-2.5 text-left text-[12px] leading-relaxed text-foreground"
     >
-      <p>{sentence}</p>
+      {mode === 'scan' && single ? (
+        <div className="flex flex-col gap-0.5">
+          <span className="break-words font-semibold text-foreground">{names[0]}</span>
+          <span>{sentence}</span>
+        </div>
+      ) : (
+        <p>{sentence}</p>
+      )}
       {toggle}
       {!single && open && (
         <ul
@@ -377,6 +390,7 @@ export const MigrationDialog: React.FC<{
   const controlled = value !== undefined;
 
   const [ownItems, setOwnItems] = React.useState<MigrationItem[]>([]);
+  const [ownSilentProjects, setOwnSilentProjects] = React.useState<string[]>([]);
   const [ownLoading, setOwnLoading] = React.useState(true);
   const [applying, setApplying] = React.useState(false);
   const [phase, setPhase] = React.useState<SetupPhase>({ kind: 'select' });
@@ -417,11 +431,13 @@ export const MigrationDialog: React.FC<{
     // Drop any rows from a prior scan so a failed rescan can't display — or
     // submit — stale migration ids.
     setOwnItems([]);
+    setOwnSilentProjects([]);
     modelsApi
       .scanMigration()
       .then((scan) => {
         if (cancelled) return;
         setOwnItems(scan.items);
+        setOwnSilentProjects((scan.silent_projects ?? []).map((name) => name.trim()).filter(Boolean));
         setOwnLoading(false);
       })
       .catch(() => {
@@ -435,6 +451,9 @@ export const MigrationDialog: React.FC<{
   }, [open, controlled, showToast, t]);
 
   const items = controlled ? (value.scan?.items ?? []) : ownItems;
+  const scanSilentProjects = controlled
+    ? (value.scan?.silent_projects ?? []).map((name) => name.trim()).filter(Boolean)
+    : ownSilentProjects;
   const loading = controlled ? value.scan === null : ownLoading;
   const scopePredicate = eligible ?? DEFAULT_SCOPE;
   const grouped = groupMigrationCandidates(items, scopePredicate, takeable);
@@ -540,6 +559,8 @@ export const MigrationDialog: React.FC<{
   };
 
   const reporting = scope === 'setup' && phase.kind !== 'select';
+  const showPreImportSilent = scope !== 'setup' && !settingsDone && scanSilentProjects.length > 0;
+  const showPostImportSilent = settingsDone && appliedSilentProjects.length > 0;
   const decline = () => {
     onDecline?.();
     onClose();
@@ -577,7 +598,11 @@ export const MigrationDialog: React.FC<{
         ) : loading ? (
           <div className="py-8 text-center text-[13px] text-muted">{t('common.loading')}</div>
         ) : grouped.length === 0 ? (
-          <div className="py-8 text-center text-[13px] text-muted">{t('settings.models.migration.empty')}</div>
+          showPreImportSilent ? (
+            <SilentProjectsNotice mode="scan" projects={scanSilentProjects} />
+          ) : (
+            <div className="py-8 text-center text-[13px] text-muted">{t('settings.models.migration.empty')}</div>
+          )
         ) : (
           <div className="flex flex-col gap-4">
             {scope === 'setup' && (
@@ -648,7 +673,10 @@ export const MigrationDialog: React.FC<{
             {applyError && (
               <p role="alert" className="px-1 text-[12px] font-semibold leading-relaxed text-destructive-ink">{t(applyError)}</p>
             )}
-            {settingsDone && appliedSilentProjects.length > 0 && (
+            {showPreImportSilent && (
+              <SilentProjectsNotice mode="scan" projects={scanSilentProjects} />
+            )}
+            {showPostImportSilent && (
               <SilentProjectsNotice projects={appliedSilentProjects} />
             )}
           </div>

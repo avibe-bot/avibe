@@ -58,6 +58,52 @@ const designFrames = frames([
     render: migration,
   },
   {
+    name: 'silent-before-one',
+    title: '迁移配置 · 导入前，1 个项目未回应',
+    width: 1000,
+    height: 820,
+    status: 'shipped',
+    fixtures: silentDialogFixtures(silentOne),
+    render: migration,
+  },
+  {
+    name: 'silent-before-one-phone',
+    title: '迁移配置 · 导入前，1 个项目未回应（手机）',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    fixtures: silentDialogFixtures(silentOne),
+    render: migration,
+  },
+  {
+    name: 'silent-only',
+    title: '迁移配置 · 无可导入项，1 个项目未回应',
+    width: 1000,
+    height: 820,
+    status: 'shipped',
+    fixtures: {
+      api: {
+        ...baseApi,
+        '/api/models/migration/scan': ok({ scan: { items: [silentItem], silent_projects: silentOne } }),
+      },
+    },
+    render: migration,
+  },
+  {
+    name: 'silent-only-phone',
+    title: '迁移配置 · 无可导入项，1 个项目未回应（手机）',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    fixtures: {
+      api: {
+        ...baseApi,
+        '/api/models/migration/scan': ok({ scan: { items: [silentItem], silent_projects: silentOne } }),
+      },
+    },
+    render: migration,
+  },
+  {
     name: 'silent-one',
     title: '迁移配置 · 导入完成，1 个项目未回应',
     width: 1000,
