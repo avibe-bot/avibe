@@ -587,6 +587,9 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
             },
         )
         monkeypatch.setattr(remote_access, "connector_requested", lambda _req=connector_requested: _req)
+        monkeypatch.setattr(remote_access, "_running_connector_has_metrics", lambda pid: True)
+        monkeypatch.setattr(remote_access, "connector_connects", lambda **_kw: pytest.fail("probed tunnel on refused human output"))
+        monkeypatch.setattr(remote_access, "avibe_state", lambda **_kw: pytest.fail("probed avibe on refused human output"))
         assert cli.cmd_remote_status(json_off) == 0
         out = capsys.readouterr().out
         assert f"  Status: {refused_line}" in out
@@ -596,8 +599,22 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
         assert "  Status: running" not in out
         assert "  Status: bound" not in out
         assert "  Tunnel:" not in out
+        assert "  Avibe:" not in out
         assert "  Binding: refused by avibe.bot" not in out
 
+        # Even when a caller already holds `avibe` in the dict, `_print_remote_status` suppresses duplicate Avibe status.
+        cli._print_remote_status({
+            "ok": True,
+            "paired": True,
+            "enabled": True,
+            "running": running,
+            "binding_state": "binding_rejected",
+            "avibe": "not_running",
+        })
+        assert "  Avibe:" not in capsys.readouterr().out
+
+        monkeypatch.setattr(remote_access, "connector_connects", lambda **_kw: False)
+        monkeypatch.setattr(remote_access, "avibe_state", lambda **_kw: "not_running")
         assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["binding_state"] == "binding_rejected"
@@ -605,6 +622,9 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
         assert payload["paired"] is True
         assert payload["enabled"] is True
         assert payload["connector_requested"] is connector_requested
+        assert payload["avibe"] == "not_running"
+        if running:
+            assert payload["tunnel_connected"] is False
 
     for error, sentence in (("binding_rejected", "avibe.bot is refusing this computer's binding."),
                             ("reset_in_progress", "a reset of this computer's binding has not finished.")):

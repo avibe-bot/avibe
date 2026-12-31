@@ -110,7 +110,15 @@ const SNAPSHOT = {
 };
 
 describe('Refused binding local presentation', () => {
+  const originalExecCommand = document.execCommand;
+  const originalClipboard = navigator.clipboard;
+
   beforeEach(async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    document.execCommand = vi.fn(() => true);
     await i18n.changeLanguage('zh');
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(SNAPSHOT);
     vi.spyOn(devicesApi, 'activity').mockResolvedValue({ items: [], nextCursor: null });
@@ -134,6 +142,11 @@ describe('Refused binding local presentation', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: originalClipboard,
+    });
+    document.execCommand = originalExecCommand;
   });
 
   it.each([

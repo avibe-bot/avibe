@@ -14591,7 +14591,7 @@ def _print_remote_status(result: dict) -> None:
             print(f"  Tunnel: {stage}")
         else:
             print("  Tunnel: stopped")
-    if result.get("avibe") in _AVIBE_BEHIND:
+    if not refused and result.get("avibe") in _AVIBE_BEHIND:
         print(f"  {_AVIBE_BEHIND[result['avibe']]}")
     if result.get("binary_found") is not None:
         print(f"  cloudflared: {'found' if result.get('binary_found') else 'not found'}")
@@ -15018,25 +15018,6 @@ def cmd_remote_status(args):
         config = None  # status() reports its defaults for a config that does not load.
     result = remote_access.status(config)
     result["connector_requested"] = remote_access.connector_requested()
-    if (connected := _tunnel_connected(result)) is not None:
-        result["tunnel_connected"] = connected
-    if behind := _avibe_behind(result):
-        result["avibe"] = behind
-    if result.get("paired") and result.get("enabled") and not result.get("running"):
-        from core.cloudflared_runtime import CloudflaredRuntimeManager
-
-        if download := CloudflaredRuntimeManager().download_progress():
-            result["cloudflared_download"] = download
-    if config is not None:
-        # The direct lifecycle lives in the UI process. This one only knows
-        # the setting, so ask the owner as `remote direct status` does: one
-        # bounded local read, and this process's own answer when none comes.
-        try:
-            live_direct = remote_access.live_direct_status(config)
-        except Exception:
-            live_direct = None  # The direct block is extra; status itself must still print.
-        if live_direct is not None:
-            result["direct"] = live_direct
     try:
         binding_state = remote_rebind.read_state()[0]
     except Exception:
@@ -15052,11 +15033,32 @@ def cmd_remote_status(args):
             pass  # Keep the generic reset line.
     if binding_state in _REMOTE_BINDING_STATUS_LINES:
         result["binding_state"] = binding_state
+    json_mode = bool(getattr(args, "json", False))
+    if json_mode or binding_state != "binding_rejected":
+        if (connected := _tunnel_connected(result)) is not None:
+            result["tunnel_connected"] = connected
+        if behind := _avibe_behind(result):
+            result["avibe"] = behind
+    if result.get("paired") and result.get("enabled") and not result.get("running"):
+        from core.cloudflared_runtime import CloudflaredRuntimeManager
+
+        if download := CloudflaredRuntimeManager().download_progress():
+            result["cloudflared_download"] = download
+    if config is not None:
+        # The direct lifecycle lives in the UI process. This one only knows
+        # the setting, so ask the owner as `remote direct status` does: one
+        # bounded local read, and this process's own answer when none comes.
+        try:
+            live_direct = remote_access.live_direct_status(config)
+        except Exception:
+            live_direct = None  # The direct block is extra; status itself must still print.
+        if live_direct is not None:
+            result["direct"] = live_direct
     from vibe import remote_login_agent
 
     if link := remote_login_agent.waiting():
         result["login"] = {"state": "waiting", "expires_at": link["expires_at"]}
-    if getattr(args, "json", False):
+    if json_mode:
         _print_cli_payload("remote_status", **result)
     else:
         _print_remote_status(result)
