@@ -32,7 +32,7 @@ import { RenameDialogs, type RenameActions } from './RenameDialogs';
 import { settingName, settingValueText } from './rules';
 import { renameRefusalText } from './texts';
 import type {
-  AddressState, ConnectionSetting, ConnectionState, DeviceUsing, DirectPreference, DirectState, OptimizeState, RebindDialog, RebindState,
+  AddressState, ConnectionSetting, ConnectionState, DamagedSignInView, DeviceUsing, DirectPreference, DirectState, OptimizeState, RebindDialog, RebindState,
   RelayState, RenameDevice, RenameStep, RetiredName, SwitchRefusal, TunnelChange, TunnelSetting, TunnelStatus, UnbindConfirmState, UnbindState,
 } from './types';
 
@@ -101,6 +101,8 @@ export type ConnectionPageViewProps = ConnectionPageActions & {
   rebindNeedsBrowser?: boolean;
   /** This tab's own bind-again request is still open at avibe.bot: it can be cancelled. */
   rebindOpen?: 'waiting' | 'retrying';
+  /** Active sign-in recovery state when `rebind.state === 'damaged'` and `rebind.canSignIn === true`. */
+  damagedSignIn?: DamagedSignInView;
   /** A confirmed bind-again step is being carried out. */
   rebindBusy?: boolean;
 };
@@ -332,7 +334,7 @@ function RelayRow({ relay, direct, inUse, refused, busy, onChange }: {
 
 export function ConnectionPageView({
   load, connection, tunnel, remote, via, path, preference, unbind, unbindConfirm, choiceShell, directOnly, refused, sending, optimize, diagnostics, host, address, renameDevices = [],
-  rename, rebind, rebindDialog, canReset, rebindNeedsBrowser, rebindOpen, rebindBusy, ...actions
+  rename, rebind, rebindDialog, canReset, rebindNeedsBrowser, rebindOpen, damagedSignIn, rebindBusy, ...actions
 }: ConnectionPageViewProps) {
   const { t, i18n } = useTranslation();
   const unbindBusy = unbind?.state === 'unbinding' || unbind?.state === 'needsRepair';
@@ -410,7 +412,7 @@ export function ConnectionPageView({
         </div>
       ))}
       {/* Binding again waits while an unbinding runs or this computer has to sort it out. */}
-      {rebind && !unbindBusy && <RebindRow state={rebind} canReset={canReset} needsBrowser={rebindNeedsBrowser} open={rebindOpen} actions={actions} />}
+      {rebind && !unbindBusy && <RebindRow state={rebind} canReset={canReset} needsBrowser={rebindNeedsBrowser} open={rebindOpen} damagedSignIn={damagedSignIn} actions={actions} />}
     </SettingsPanel>
   ) : null;
   const dialogs = (

@@ -285,6 +285,8 @@ export class ApiCallError extends Error {
   upstreamStatus?: number;
   /** Bounded and credential-redacted by the server. Render only as text. */
   upstreamDetail?: string;
+  /** Machine failure reason attached to route errors (e.g. model_hub_engine_archive_download_failed). */
+  reason?: string;
   /** The fresh quota summary a refusal carries (a reset card whose count changed). */
   quota?: QuotaSummary;
   /** Additive provider-response block carried on pre-admission probe failures (e.g. HTTP 503 engine down). */
@@ -495,6 +497,7 @@ export const apiFailure = (
   observation?: SourceObservation;
   upstreamStatus?: number;
   upstreamDetail?: string;
+  reason?: string;
   providerResponse?: SourceProbeProviderResponse;
 } | null =>
   err instanceof ApiCallError
@@ -510,6 +513,7 @@ export const apiFailure = (
         observation: err.observation,
         upstreamStatus: err.upstreamStatus,
         upstreamDetail: err.upstreamDetail,
+        reason: err.reason,
         providerResponse: err.providerResponse,
       }
     : null;
@@ -563,6 +567,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
             typeof envelope.upstream_status === 'number' ? envelope.upstream_status : undefined,
             typeof envelope.upstream_detail === 'string' ? envelope.upstream_detail : undefined,
           );
+          if (typeof envelope.reason === 'string' && envelope.reason) failure.reason = envelope.reason;
           if (envelope.quota && typeof envelope.quota === 'object') failure.quota = envelope.quota as QuotaSummary;
           if (envelope.provider_response && typeof envelope.provider_response === 'object' && !Array.isArray(envelope.provider_response)) {
             failure.providerResponse = envelope.provider_response as SourceProbeProviderResponse;

@@ -884,10 +884,10 @@ _NAMED = 'Model "upstream-first" is not supported by any configured account in t
     (404, "NotFoundError", None, _NAMED, True), (404, "resource_not_found_error", None, _NAMED, True),
     # A code of the provider's own that names the model needs no text.
     (400, "invalid_model", "1500", None, True), (503, "new_api_error", "model_not_available", None, True),
-    # The same kind for something else: a file, a thread the provider has dropped, an entity it does not name.
+    # The same kind for something else: a file, a thread the provider has dropped, or nothing named at all.
     (404, "not_found_error", None, "File not found: file_011C", False),
     (404, "not_found_error", None, "thread: cannot continue this thread. Send the full conversation in a new create request.", False),
-    (404, "not_found_error", None, "Requested entity was not found.", False), (404, "not_found_error", None, None, False),
+    (404, "not_found_error", None, None, False),
     # A code that says what it was, beside the generic kind.
     (404, "not_found_error", "previous_response_not_found", _NAMED, False), (404, "not_found_error", "thread_not_found", None, False),
     # A bad request in kind, and in words a model that is not served, as public gateways and providers put it: OpenAI,
@@ -936,6 +936,66 @@ def test_a_missing_model_is_told_from_everything_else_that_is_not_found(status, 
     expected = ("fallback", "model_unavailable", None) if falls_back else ("surface", None, "upstream_request_invalid")
     assert (decision.action, decision.reason, decision.error_code) == expected
     assert decision.cooldown_seconds == 0
+
+
+def _google_lost_it(**changes):
+    return replace(RawCallOutcome(
+        kind=RawOutcomeKind.HTTP_ERROR, http_status=404, error_code=None, redacted_message=None, stream_started=False,
+        model_id="opus-local", source_id="src_route041", upstream_detail="Requested entity was not found.",
+    ), **changes)
+
+
+@pytest.mark.parametrize("codes", [(), ("NOT_FOUND",), ("NOT_FOUND", "404"), ("not_found_error",), ("invalid_request_error", "404")])
+def test_a_passing_404_of_google_is_tried_again(codes):
+    """MH-ROUTING-010: seen twice in a month of heavy use, each time served seconds later; nothing is wrong with the request."""
+
+    decision = classify_outcome(_google_lost_it(error_candidates=codes))
+    assert (decision.action, decision.reason, decision.retry_delays, decision.write_health) == (
+        "fallback", "server_error", (1, 2, 4, 8, 16, 30), False,
+    )
+
+
+@pytest.mark.parametrize(("changes", "listed"), [
+    ({}, False),  # A model the Source does not list: there is no reason to believe it was ever served.
+    ({"stream_started": True}, True),
+    ({"http_status": 400}, True),
+    ({"error_candidates": ("not_found_error", "previous_response_not_found")}, True),
+    ({"upstream_detail": "File not found: file_011C"}, True),
+    ({"upstream_detail": "The tool said: Requested entity was not found."}, True),
+    ({"upstream_detail": None}, True),
+])
+def test_any_other_not_found_still_ends_the_request(changes, listed):
+    decision = classify_outcome(_google_lost_it(**changes), inventory_member=listed)
+    assert (decision.action, decision.reason, decision.error_code) == ("surface", None, "upstream_request_invalid")
+
+
+def test_a_passing_404_of_google_is_answered_by_the_next_attempt(tmp_path):
+    from datetime import timedelta
+    from core.handlers.model_hub.retry import RecoveryPolicy
+
+    source = _source("src_route041", ("opus-local",))
+    config = _config([source])
+    config.agents["claude"].routes["claude-opus-4-6"] = ModelHubRouteConfig(hops=(ModelHubRouteHopConfig(source.id, "opus-local"),))
+    clock, mono, sleeps = [datetime(2026, 12, 31, 12, 44, tzinfo=timezone.utc)], [0.0], []
+
+    async def pause(seconds: float) -> None:
+        sleeps.append(seconds)
+        mono[0] += seconds
+        clock[0] += timedelta(seconds=seconds)
+
+    service, store, adapter = _service(tmp_path, config)
+    service.now = lambda: clock[0]
+    service.recovery = RecoveryPolicy(
+        now=lambda: clock[0], monotonic=lambda: mono[0], jitter=lambda low, _high: low, sleep=pause,
+    )
+    before = store.load().sources[0].state.to_payload()
+    adapter.outcomes.extend((_google_lost_it(), RawCallOutcome(
+        kind=RawOutcomeKind.SUCCESS, http_status=200, error_code=None, redacted_message=None, stream_started=True,
+        model_id="opus-local", source_id=source.id, recovery_verified=True,
+    )))
+    resolved = asyncio.run(service.resolve_with_recovery(backend="claude", model_id="claude-opus-4-6", request={}))
+    assert (resolved.source_id, len(adapter.invocations), sleeps) == (source.id, 2, [1.0])
+    assert store.load().sources[0].state.to_payload() == before
 
 
 @pytest.mark.parametrize("code", ["model_not_found", "unknown_model"])

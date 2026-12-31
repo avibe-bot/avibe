@@ -23,7 +23,7 @@ about 10 Chinese characters, at a comma too; the second may end at a comma as we
 ones are whole sentences up to about 50 characters. Through avibe.bot a piece takes about 0.8 s and 0.28 s for each
 second of sound to make (test-app, 2026-12-31), and the first one after a longer pause about 1.5 s more. The page asks
 for one while the one before it plays, never for more, so a stop costs at most one piece nobody heard. Tables, blocks
-of code, pictures and addresses are left out; the words of a link and a short name set as code are said.
+of code, pictures, addresses, hashes and ids are left out; the words of a link and a short name set as code are said.
 
 Each comes as MP3 where avibe.bot can give it (`Accept: audio/mpeg`), else as WAV: MP3 is less than half the size, and
 under Apple's Lockdown Mode a player refuses WAV. The silence that opens the player is MP3 for the same reason.
