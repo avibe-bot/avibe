@@ -74,7 +74,7 @@ export function recordFromWire(raw: unknown): DeviceRecord | undefined {
     ip: text(row.ip),
     seen: row.via === 'direct' || row.via === 'tunnel' ? row.via : undefined,
     ...(row.recorded === false ? { recorded: false as const } : {}),
-    ...(yes.by === 'device' ? { yes: { by: 'device' as const, device: text(yes.device) } } : yes.by === 'host' || yes.by === 'guardOn' ? { yes: { by: yes.by } } : {}),
+    ...(yes.by === 'device' ? { yes: { by: 'device' as const, device: text(yes.device) } } : yes.by === 'host' || yes.by === 'guardOn' || yes.by === 'passkey' ? { yes: { by: yes.by } } : {}),
   };
 }
 
@@ -292,6 +292,18 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
   };
 }
 
+/** `/api/devices/passkeys`: the keys, newest first, and what may be done with them here. `keeper` and `madeOn` make the name. */
+export type PasskeysSnapshot = { keys: Array<{ id: string; keeper?: string; madeOn?: string; at: string }>; offered: boolean; here: boolean };
+export function passkeysFromWire(body: Record<string, unknown>): PasskeysSnapshot {
+  const keys = (Array.isArray(body.keys) ? body.keys : []).flatMap((each) => {
+    const row = record(each);
+    const id = text(row.id);
+    const at = instant(row.made_at);
+    return id && at ? [{ id, at, keeper: text(row.keeper), madeOn: text(row.made_on) }] : [];
+  });
+  return { keys: keys.reverse(), offered: body.offered === true, here: body.here === true };
+}
+
 /** One entry of `/api/devices/activity`, with the device's name looked up where it is still known. */
 export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undefined) => string | null): DeviceActivity | null {
   const row = record(raw);
@@ -312,8 +324,15 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
     case 'guardOn':
     case 'guardOff': {
       const actor = text(row.actor_device_id);
+      if (row.kind === 'letIn' && actor === 'passkey') return { ...base, event: { kind: 'letIn', passkey: true } };
       if (row.kind === 'keptOut' && actor === 'link') return { ...base, event: { kind: 'keptOut', link: true } };
       return { ...base, event: { kind: row.kind, actor: actor ? nameOf(actor) : null } };
+    }
+    case 'passkeyMade':
+      return { ...base, event: { kind: 'passkeyMade', key: text(row.name) ?? null } };
+    case 'passkeyRemoved': {
+      const actor = text(row.actor_device_id);
+      return { ...base, event: { kind: 'passkeyRemoved', key: text(row.name) ?? null, actor: actor ? nameOf(actor) : null } };
     }
     case 'signedOut': {
       const actor = text(row.actor_device_id);

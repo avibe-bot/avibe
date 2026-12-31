@@ -69,6 +69,7 @@ export const APPLICATION_ROUTE_PATHS = [
   '/settings/remote-access/activity',
   '/settings/remote-access/connection',
   '/settings/remote-access/connection/address',
+  '/settings/devices/passkey',
   '/settings/backends',
   ...AGENT_BACKENDS.map((backend) => backend.settingsRoute),
   '/settings/models',

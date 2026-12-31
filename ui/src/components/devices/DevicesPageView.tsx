@@ -103,7 +103,7 @@ export type DevicesPageActions = {
   /** 「新设备需要我确认」, the lines after turning it on, and the answer to a device that waits. */
   onGuardChange?: (on: boolean) => void;
   onDismissGuardNote?: () => void;
-  /** PROPOSED (the passkey as third way): the sheet of keys, making one (only at the computer), taking one away. */
+  /** The passkey as third way: the sheet of keys, making one (only at the computer), taking one away. */
   onOpenPasskeys?: (open: boolean) => void;
   onCreatePasskey?: () => void;
   onAskRemovePasskey?: (id: string | null) => void;
@@ -197,7 +197,7 @@ export type DevicesPageViewProps = DevicesPageActions & {
   guard?: GuardState;
   /** Whether it is on, for everybody: what signing a device out means follows from it. */
   guardOn?: boolean;
-  /** PROPOSED (the passkey as third way): the keys made for confirming, for the owner of an Avibe under avibe.bot.
+  /** The keys made for confirming a new device, for the owner of an Avibe under avibe.bot.
    *  Absent where there is no such way (an organisation's Avibe, one under a domain of its own). */
   passkeys?: PasskeysState;
   /** The waiting device answered in its detail a moment ago. */

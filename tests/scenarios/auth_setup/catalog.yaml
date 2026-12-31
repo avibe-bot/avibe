@@ -2145,4 +2145,19 @@ scenarios:
       the one handed to avibe.bot for the mail. Only avibe.bot's answers and the notice itself are fixtures.
     supporting_tests:
       - tests/test_known_devices.py
+  - id: AUTH-SETUP-972
+    name: The owner's passkey lets in the new device that asked, and no other
+    status: covered
+    kind: authorization
+    layer: scenario
+    surface: web
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_new_device_passkey_scenario.py::test_his_passkey_lets_a_new_device_in_and_nobody_borrows_it
+    reason: >-
+      Four browsers go through the real routes over the real store: a key made at this computer, a new device let in by it,
+      a stranger's request brought to the owner's browser, and the key taken away. Every signature is a real one, by a key
+      of software. confirm.avibe.bot itself is tested in its own repository, and what it brought back from a real browser
+      is checked in tests/test_device_passkeys.py.
+    supporting_tests:
+      - tests/test_device_passkeys.py
 next_priority: []

@@ -119,6 +119,7 @@ const AppsTerminalPage = lazyPage(() =>
 const AppsEditorPage = lazyPage(() =>
   withCopy('apps', () => import('./components/workbench/AppsEditorPage')).then((m) => m.AppsEditorPage),
 );
+const NewDevicePasskeyPage = lazyPage(() => withCopy('settings', () => import('./components/devices/NewDevicePasskeyPage')).then((m) => m.NewDevicePasskeyPage));
 const NewDeviceWaitPage = lazyPage(() => withCopy('settings', () => import('./components/devices/NewDeviceWaitPage')).then((m) => m.NewDeviceWaitPage));
 const NewDeviceLinkPage = lazyPage(() => withCopy('settings', () => import('./components/devices/NewDeviceLinkPage')).then((m) => m.NewDeviceLinkPage));
 // The desktop pet window's page: its own small surface, outside the Workbench
@@ -1223,6 +1224,8 @@ const settingsRoute = () => (
     {/* 「设备」 keeps the old path: the claim's return and saved links point here. */}
     <Route path="remote-access" element={<DevicesPage />} />
     <Route path="remote-access/activity" element={<DevicesPage />} />
+    {/* Where confirm.avibe.bot comes back to with a key that was made: fixed in that page. */}
+    <Route path="devices/passkey" element={<DevicesPage />} />
     <Route path="remote-access/connection" element={<ConnectionPage />} />
     <Route path="remote-access/connection/address" element={<ConnectionPage />} />
     <Route path="backends" element={<SettingsBackendsPage />} />
@@ -1442,7 +1445,7 @@ preloadInitialRoute();
 
 // What the link in the mail about a new device opens, and what such a device shows while it waits. Neither has a sign-in, so
 // they stand outside every provider below: those ask for what only a signed-in person gets, and the refusal would send him to sign in.
-const OUTSIDE_PAGES = { '/new-device': NewDeviceLinkPage, '/new-device/wait': NewDeviceWaitPage } as const;
+const OUTSIDE_PAGES = { '/new-device': NewDeviceLinkPage, '/new-device/wait': NewDeviceWaitPage, '/new-device/passkey': NewDevicePasskeyPage } as const;
 
 function App() {
   const OutsidePage = OUTSIDE_PAGES[window.location.pathname.replace(/\/+$/, '') as keyof typeof OUTSIDE_PAGES];

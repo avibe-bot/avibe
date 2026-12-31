@@ -90,15 +90,15 @@ export type DeviceRecord = {
   seen?: 'direct' | 'tunnel';
   /** False for a device taken over from before such things were written down: `at` is its sign-in, not its first coming. */
   recorded?: false;
-  /** Who said yes, while new devices need one: another device by its name, the computer that runs Avibe, or nobody,
+  /** Who said yes, while new devices need one: another device by its name, the computer that runs Avibe, his passkey, or nobody,
    *  because it was signed in when the switch was turned on. */
-  yes?: { by: 'device'; device?: string } | { by: 'host' } | { by: 'guardOn' };
+  yes?: { by: 'device'; device?: string } | { by: 'host' } | { by: 'guardOn' } | { by: 'passkey' };
 };
 
 /** 「新设备需要我确认」 as the page shows it. `justOn`: turned on a moment ago here, with how many devices count as
  *  confirmed from now. Absent for whoever may not turn it. */
 export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boolean; failed?: boolean };
-/** PROPOSED (the passkey as third way): a key made for confirming new devices, as the list names it. `name`: what
+/** A key made for confirming new devices, as the list names it. `name`: what
  *  the key says of itself (its keeper: 「iCloud 钥匙串」), or where it was made (「Safari · macOS」) for a keeper this
  *  Avibe does not know: good for a name, no proof. `at`: the day it was made. `fresh`: made a moment ago, here. */
 export type PasskeyEntry = { id: string; name: string; at: string; fresh?: boolean };
@@ -110,8 +110,12 @@ export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };
 export type ActivityEvent =
   | { kind: 'signedIn' }
   | { kind: 'firstSignedIn' | 'asked'; country?: string; ip?: string }
-  /** New devices that need a yes: let in or refused, by whom or by the mail's link; and the switch itself. */
-  | { kind: 'letIn' | 'guardOn' | 'guardOff'; actor?: string | null }
+  /** New devices that need a yes: let in or refused, by whom, by his passkey or by the mail's link; the switch itself; and the keys. */
+  | { kind: 'letIn'; actor?: string | null; passkey?: boolean }
+  | { kind: 'guardOn' | 'guardOff'; actor?: string | null }
+  /** `key`: who keeps it, or the browser it was made in, as this Avibe wrote it down. */
+  | { kind: 'passkeyMade'; key: string | null }
+  | { kind: 'passkeyRemoved'; key: string | null; actor?: string | null }
   | { kind: 'keptOut'; actor?: string | null; link?: boolean }
   /** `actor`: the device it was signed out from, when this viewer may know it. `link`: by the link in the mail about it. */
   | { kind: 'signedOut'; actor?: string | null; link?: boolean }

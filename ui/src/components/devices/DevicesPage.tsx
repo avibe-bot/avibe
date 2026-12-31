@@ -41,6 +41,7 @@ import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
+import { usePasskeys } from './usePasskeys';
 import { useRebindOffered } from './useRebindOffered';
 import { claimProblem, rebindRefusal, tunnelFromStatus, type DevicesSnapshot } from './wire';
 
@@ -1020,6 +1021,7 @@ export function DevicesPage() {
     const known = lost && on && guardChange.on ? remoteDevices(snapshot.devices).filter((each) => !each.pushOnly).length : 0;
     return { on, failed: lost && guardChange.on !== on, justOn: on ? guardChange?.justOn ?? (known > 0 ? { known } : undefined) : undefined };
   }, [guardChange, snapshot.devices, snapshot.guard]);
+  const { passkeys, actions: passkeyActions } = usePasskeys(snapshot.guard?.canChange === true, snapshot.guard?.on);
   const handleSignOutOthers = useCallback(
     () => setConfirm(snapshotRef.current.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others'),
     [snapshotRef],
@@ -1128,6 +1130,8 @@ export function DevicesPage() {
       onFunctionChange={changeFunction}
       onSignOutDevice={handleSignOutDevice}
       guard={guard}
+      passkeys={passkeys}
+      {...passkeyActions}
       answering={answering ?? undefined}
       guardOn={snapshot.guard?.on}
       onGuardChange={handleGuardChange}

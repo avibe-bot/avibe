@@ -368,9 +368,12 @@ def test_complete_registered_api_management_inventory():
     # + 1 turn an ordinary Vibey chat into a partner (POST /api/bots/from-chat).
     # + 3 of the switch for new devices: who waits (Viewer; the handler shows each his own), an answer (Viewer; for another
     #   account's device the handler requires the Owner himself or this computer), and the switch (Owner, checked the same way).
-    assert len(endpoints) == 551
+    # + 4 of his passkeys for letting one in (Owner; the handler asks for him himself, and lets one be made only at this
+    #   computer, tests/test_device_passkeys.py).
+    assert len(endpoints) == 555
     for method, path, role in (("GET", "/api/devices/waiting", "viewer"), ("POST", "/api/devices/waiting/{key}", "viewer"),
-                               ("PUT", "/api/devices/guard", "owner")):
+                               ("PUT", "/api/devices/guard", "owner"), ("GET", "/api/devices/passkeys", "owner"), ("POST", "/api/devices/passkeys", "owner"),
+                               ("POST", "/api/devices/passkeys/ask", "owner"), ("DELETE", "/api/devices/passkeys/{key}", "owner")):
         assert (method, path) in endpoints and http_authorization_policy(method, path.replace("{key}", "k1")).minimum_role == role
     assert ("POST", "/api/bots/from-chat") in endpoints
     assert http_authorization_policy("POST", "/api/bots/from-chat").minimum_role == "member"

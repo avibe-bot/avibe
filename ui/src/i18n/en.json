@@ -10769,6 +10769,7 @@
       "yesBy": {
         "device": "On {{device}}",
         "host": "On the computer that runs Avibe",
+        "passkey": "With a passkey",
         "guardOn": "Signed in when the switch was turned on"
       },
       "wait": {
@@ -10790,6 +10791,7 @@
         "passkeyAction": "Use passkey",
         "passkeyChecking": "Confirming…",
         "passkeyFailed": "That did not pass. Try again.",
+        "passkeyUnopened": "The confirmation page did not open. Try again.",
         "passkeyEnded": "The passkey cannot be used for this request any more.",
         "noScreen": "If that computer has no screen, run <command>vibe remote allow</command> in its terminal.",
         "listening": "Waiting for you to confirm",
@@ -10828,6 +10830,9 @@
         "asked": "{{device}} is waiting to be confirmed",
         "letIn": "{{device}} was confirmed",
         "letInBy": "{{device}} was confirmed · by {{actor}}",
+        "letInPasskey": "{{device}} was confirmed with a passkey",
+        "passkeyMade": "Passkey {{name}} created",
+        "passkeyRemoved": "Passkey {{name}} removed",
         "keptOut": "{{device}} was refused",
         "keptOutBy": "{{device}} was refused · by {{actor}}",
         "keptOutLink": "{{device}} was refused · by the link in the mail",

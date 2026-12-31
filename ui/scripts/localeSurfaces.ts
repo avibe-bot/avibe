@@ -55,6 +55,7 @@ export const SURFACES: Record<string, string[]> = {
     'src/components/settings/settingsRoutePages.ts',
     'src/components/devices/NewDeviceLinkPage.tsx',
     'src/components/devices/NewDeviceWaitPage.tsx',
+    'src/components/devices/NewDevicePasskeyPage.tsx',
     'src/components/devices/NewDeviceAsk.tsx',
     'src/components/settings/models/SettingsModelsPage.tsx',
     'src/components/settings/models/AddModelsDialog.tsx',

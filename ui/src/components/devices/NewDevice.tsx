@@ -69,7 +69,7 @@ export function RecordFacts({ device, className = '' }: { device: NewDevice; cla
 export function GuardRow({ guard, desktopFirst = false, passkey = false, onChange, onDismiss }: {
   guard: GuardState;
   desktopFirst?: boolean;
-  /** PROPOSED (the passkey as third way): a key was made, so the computer is no longer the only way left. */
+  /** A key was made, so the computer is no longer the only way left. */
   passkey?: boolean;
   onChange?: (on: boolean) => void;
   onDismiss?: () => void;
@@ -210,10 +210,11 @@ export function KnockPlace({ children }: { children: ReactNode }) {
 
 export type WaitState = 'waiting' | 'refused' | 'expired' | 'left' | 'full';
 
-/** PROPOSED (the passkey as third way): where the third way stands on the waiting page. `offered`: it can be
- *  pressed. `busy`: the answer is back and this Avibe is checking it. `failed`: the answer was not taken, it can
- *  be pressed again. `ended`: five answers were not taken, so this request has no third way any more. */
-export type WaitPasskey = 'offered' | 'busy' | 'failed' | 'ended';
+/** Where the third way stands on the waiting page. `offered`: it can be pressed. `busy`: on the way to the page that
+ *  asks for the key, or its answer is back and this Avibe is checking it. `failed`: the answer was not taken, it can be
+ *  pressed again. `unopened`: that page did not open. `ended`: five answers were not taken, so this request has no
+ *  third way any more. */
+export type WaitPasskey = 'offered' | 'busy' | 'failed' | 'unopened' | 'ended';
 
 /** What the new device itself shows after the sign-in, before anything of this Avibe: that it is new, by
  *  which name it is asked about, and the ways in, one beside the other. Two are answered elsewhere and need
@@ -326,8 +327,8 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
             </li>
           ))}
         </ul>
-        {/* An answer that was not taken: directly under the ways, as the page he tried had it. */}
-        {passkey === 'failed' && <p role="alert" data-wait-passkey-failed="" className="mt-2 text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.wait.passkeyFailed')}</p>}
+        {/* An answer that was not taken, or a page that did not open: directly under the ways. */}
+        {(passkey === 'failed' || passkey === 'unopened') && <p role="alert" data-wait-passkey-failed="" className="mt-2 text-[12px] leading-relaxed text-gold-ink">{t(passkey === 'failed' ? 'devices.guard.wait.passkeyFailed' : 'devices.guard.wait.passkeyUnopened')}</p>}
         {!invited && <p className="mt-2.5 text-[12px] leading-relaxed text-muted">
           <Trans i18nKey="devices.guard.wait.noScreen" components={{ command: <code className="whitespace-nowrap rounded bg-field px-1 py-0.5 font-mono text-[11px] text-foreground" /> }} />
         </p>}
@@ -408,7 +409,7 @@ export function StrikePage({ device, other = false, host, waiting = false, state
   );
 }
 
-// ----- PROPOSED (the passkey as third way, 2027-01-01): not built, drawn for the owner's look -----
+// ----- The passkey as third way -----
 
 /** An answer by passkey came back into a browser that had asked for none: the one sign that somebody tries to
  *  borrow his touch. This Avibe has ended that request; the page says so, in the form of the page the mail's
@@ -470,8 +471,9 @@ export function PasskeyDoor({ count, onOpen }: { count: number; onOpen?: () => v
 export const PASSKEY_LIMIT = 5;
 
 /** The sheet behind 「通行密钥」: what it is for, the keys that were made (what each says of itself, and its
- *  day), taking one away, and making one. Where a key goes with its keeper is said on the page that makes it. Making is only for the person at the computer that runs Avibe;
- *  elsewhere the sheet says so. Taking away asks once, in the row's own place. */
+ *  day), taking one away, and making one. Where a key goes with its keeper is said on the page that makes it. Making is
+ *  only for the person at the computer that runs Avibe; elsewhere the sheet says so. Taking away asks once, in the
+ *  row's own place. */
 export function PasskeysDialog({ open, onOpenChange, keys, canCreate = false, asking = null, busy = false, failed = false, onCreate, onAskRemove, onRemove }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;

@@ -10769,6 +10769,7 @@
       "yesBy": {
         "device": "在 {{device}} 上",
         "host": "在运行 Avibe 的电脑上",
+        "passkey": "用通行密钥",
         "guardOn": "打开开关时已登录"
       },
       "wait": {
@@ -10790,6 +10791,7 @@
         "passkeyAction": "使用通行密钥",
         "passkeyChecking": "正在确认…",
         "passkeyFailed": "验证没有通过，请再试一次。",
+        "passkeyUnopened": "确认页没有打开，请再试一次。",
         "passkeyEnded": "这次不能再用通行密钥。",
         "noScreen": "那台电脑没有屏幕的话，在它的终端里运行 <command>vibe remote allow</command>。",
         "listening": "在等你确认",
@@ -10828,6 +10830,9 @@
         "asked": "{{device}} 等待确认",
         "letIn": "{{device}} 已确认",
         "letInBy": "{{device}} 已确认 · 由 {{actor}} 操作",
+        "letInPasskey": "{{device}} 已由通行密钥确认",
+        "passkeyMade": "创建了通行密钥 {{name}}",
+        "passkeyRemoved": "删除了通行密钥 {{name}}",
         "keptOut": "{{device}} 已被拒绝",
         "keptOutBy": "{{device}} 已被拒绝 · 由 {{actor}} 操作",
         "keptOutLink": "{{device}} 已被拒绝 · 由邮件里的链接操作",

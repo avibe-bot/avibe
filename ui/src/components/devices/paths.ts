@@ -2,6 +2,8 @@
 // and the installed App's route memory already point there; only the label says 「设备」.
 export const DEVICES_PATH = '/settings/remote-access';
 export const DEVICES_ACTIVITY_PATH = `${DEVICES_PATH}/activity`;
+/** Where confirm.avibe.bot comes back to, at this computer, with a passkey that was made. */
+export const DEVICES_PASSKEY_PATH = '/settings/devices/passkey';
 export const CONNECTION_PATH = `${DEVICES_PATH}/connection`;
 /** The connection page with 「更改域名」 open: reopening it comes back to a change in progress. */
 export const CONNECTION_ADDRESS_PATH = `${CONNECTION_PATH}/address`;

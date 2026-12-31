@@ -64,6 +64,7 @@
     "/settings/remote-access/activity",
     "/settings/remote-access/connection",
     "/settings/remote-access/connection/address",
+    "/settings/devices/passkey",
     "/settings/backends",
     "/settings/backends/vibey",
     "/settings/backends/opencode",

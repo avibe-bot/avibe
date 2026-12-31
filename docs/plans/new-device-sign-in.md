@@ -78,7 +78,8 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
 - **Who answers**: the owner (`vibe_instance_access_source = owner`, the account pinned above) or the person at the
   computer for any device; everybody else for the devices of his own account. Only a confirmed device has a session to
   answer with. An Agent never answers, at this computer neither; nothing that comes through the tunnel is the computer.
-- **Ways in**: the card on a confirmed device, the same card at the computer, and `vibe remote allow` in its terminal.
+- **Ways in**: the card on a confirmed device, the same card at the computer, `vibe remote allow` in its terminal, and his
+  passkey (Part 3).
 - **A yes** holds for that browser and that account, for an hour until it is used: the device signs in once more through
   the ordinary door. A no wins, also when it comes later; then the device is signed out.
 - **What ends a yes**: signed out by itself, from elsewhere or by the mail's link; 400 days without a visit. A sign-in
@@ -97,8 +98,36 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
 | `refused` | a no; the next sign-in asks again |
 | `gone` | signed out from elsewhere |
 
+## Part 3: the passkey
+
+For when none of his devices is with him and he is not at the computer. Approved by the owner on 2027-01-01.
+
+- **A key of its own**, under the name `confirm.avibe.bot`; never the Vault's, and never usable for it. The page there is
+  public (`avibe-bot/confirm-page`): served as it lies in the repository, no server function, no connection, never framed.
+- **What is signed**: SHA-256 of `avibe-confirm:v1:<word>`, the address of the Avibe that asks, and 32 bytes made here for
+  one request of one browser. The page shows the address it signs. So an answer cannot serve another Avibe, another
+  browser, another request, or the making of a key (`make` and `prove` are different words).
+- **Home judges** (`storage/device_passkeys.py`): its own bytes, unused, within two minutes; its own address; the page's
+  origin, not framed; the person verified; the signature by a key it keeps, public half only.
+- **The way there and back**: the waiting page goes to `confirm.avibe.bot/#…`, which comes back to `/new-device/passkey#…`.
+  Everything stands behind the `#`, out of every log, and leaves the address bar first. A yes is the same as any other:
+  the device signs in once more through the ordinary door.
+- **An answer in a browser that did not ask** is the sign that somebody else is at the door. That request ends before
+  anything is said; then, once, he reads which device it was, for which account, when and from which country.
+- **For whom**: the owner's own account only, and only once a key was made. The waiting page tells nobody how many there are.
+  Five wrong answers end this way for that request; the others stay.
+- **Making one** is for the person at the computer that runs Avibe, through its own pages at `127.0.0.1`: never an Agent,
+  never through the tunnel. At most five. Notice and mail tell him of each (kind `passkey`); this mail is kept for 30 days,
+  not two, and has a day's number of its own at avibe.bot. Limit: a program running as him on that computer could bring a
+  key of its own; the mail and the list with its days show it.
+- **Taking one away**: at the computer or on a confirmed device of the owner. It signs nobody out. All keys go with the pairing.
+- **Where a key goes**: wherever its keeper syncs it. Whoever gets into his Apple account or his 1Password can confirm too; the page
+  that makes one says so.
+- **Not there**: for an Avibe under a domain of its own, for an organisation, in a page saved to the home screen, and in the
+  iPhone app until it names the capability `newDevicePasskey`. The Desktop app signs in by itself and has no waiting page.
+
 ## Going back to an older version
 
-Both tables are additive and an older version leaves them alone; it drops the activity kinds it does not know. Nobody is
+All tables are additive and an older version leaves them alone; it drops the activity kinds it does not know. Nobody is
 signed out in either direction. The switch means nothing to an older version: there new devices come in unasked. Back
 on this version, whoever came in meanwhile has to be confirmed.

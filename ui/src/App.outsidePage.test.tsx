@@ -18,6 +18,7 @@ beforeEach(() => {
     if (path === '/auth/new-device') {
       return Response.json({ state: 'ask', device: { name: 'Safari · iPhone', kind: 'browser', account: 'max@example.test', at: 1_798_704_000, ip: null, country: null, via: null } });
     }
+    if (path === '/auth/new-device/passkey') return Response.json({ state: 'stray', device: { name: 'Safari · iPhone', kind: 'browser', account: 'max@example.test', at: 1_798_704_000, country: null, via: null } });
     if (path === '/auth/new-device/wait') {
       return Response.json({ state: 'waiting', known: true, until: 1_798_790_400, device: { name: 'Safari · iPhone', kind: 'browser', at: 1_798_704_000, ip: null, country: null, via: null } });
     }
@@ -45,4 +46,14 @@ it('neither does the page of a device that waits to be confirmed', async () => {
   expect(await screen.findByText('Safari · iPhone', {}, { timeout: 10_000 })).toBeTruthy();
   expect(new Set(asked)).toEqual(new Set(['/auth/new-device/wait']));
   expect(window.location.pathname).toBe('/new-device/wait');
+}, 30_000);
+
+it('neither does the page the passkey comes back to, in a browser that asked for none', async () => {
+  window.history.replaceState(null, '', `/new-device/passkey#${btoa('{"id":"k"}')}`);
+  const { default: App } = await import('./App');
+  asked.length = 0;
+  await act(async () => { render(<App />); });
+  expect(await screen.findByText('max@example.test', {}, { timeout: 10_000 })).toBeTruthy();
+  expect([...new Set(asked)].filter((each) => !['/api/csrf-token', '/auth/new-device/passkey', '/auth/new-device/wait'].includes(each))).toEqual([]);
+  expect(window.location.pathname + window.location.hash).toBe('/new-device/passkey');
 }, 30_000);

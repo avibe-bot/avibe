@@ -5,7 +5,7 @@ import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import type { RemoteAccessSettings, RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import {
   activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, rebindFromWire, rebindUnavailable, renameDeviceFromWire,
-  signedOutFromWire, signInAttemptFromWire, waitingFromWire, type DevicesSnapshot,
+  signedOutFromWire, signInAttemptFromWire, passkeysFromWire, waitingFromWire, type DevicesSnapshot, type PasskeysSnapshot,
 } from './wire';
 import type {
   AddressState, ConnectionSetting, ConnectionState, Device, DeviceActivity, DeviceFunction, RebindState, RenameDevice,
@@ -227,6 +227,16 @@ export const devicesApi = {
   setGuard: async (on: boolean): Promise<number> => {
     const { body } = await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call('/api/devices/guard', { method: 'PUT', body: { on }, signal }));
     return typeof body.known === 'number' ? body.known : 0;
+  },
+  /** The owner's passkeys for letting in a new device. Making one is for the person at the computer that runs Avibe:
+   *  `askPasskey` answers where to go for it, `keepPasskey` hands over what that page brought back. */
+  passkeys: async (): Promise<PasskeysSnapshot> => passkeysFromWire(await get('/api/devices/passkeys')),
+  askPasskey: async (): Promise<unknown> =>
+    (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys/ask', {}, signal))).go,
+  keepPasskey: async (answer: Record<string, unknown>): Promise<boolean> =>
+    (await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => post('/api/devices/passkeys', { answer }, signal))).state === 'made',
+  removePasskey: async (id: string): Promise<void> => {
+    await withApiDeadline(GUARD_DEADLINE_MS, undefined, (signal) => call(`/api/devices/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE', body: {}, signal }));
   },
   signOut: async (id: string) => signOutAnswer(await post(`/api/devices/${encodeURIComponent(id)}/sign-out`)),
   signOutOthers: async () => signOutAnswer(await post('/api/devices/sign-out-others')),

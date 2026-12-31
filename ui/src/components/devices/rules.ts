@@ -4,6 +4,7 @@ import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
 import { dayText, healthText, recordFrom, timeParts } from './format';
+import { passkeyName } from './passkeyWay';
 import { instanceUrl } from './paths';
 import type { Device, DeviceActivity, DeviceFunction, DeviceRecord, RenameDevice, TunnelSetting } from './types';
 
@@ -80,7 +81,14 @@ export function activityText(t: TFunction, language: string, item: DeviceActivit
       const from = recordFrom(t, language, event);
       return from ? t('devices.guard.activity.from', { said, from }) : said;
     }
+    case 'passkeyMade':
+      return t('devices.guard.activity.passkeyMade', { name: passkeyName(t, event.key, event.key) });
+    case 'passkeyRemoved': {
+      const said = t('devices.guard.activity.passkeyRemoved', { name: passkeyName(t, event.key, event.key) });
+      return event.actor ? t('devices.guard.activity.by', { said, actor: event.actor }) : said;
+    }
     case 'letIn':
+      if (event.passkey) return t('devices.guard.activity.letInPasskey', { device: device ?? t('devices.kindName.other') });
       return event.actor
         ? t('devices.guard.activity.letInBy', { device: device ?? t('devices.kindName.other'), actor: event.actor })
         : t('devices.guard.activity.letIn', { device: device ?? t('devices.kindName.other') });
@@ -164,6 +172,7 @@ export const recordYes = (t: TFunction, record: DeviceRecord): string | null => 
   const { yes } = record;
   if (!yes) return null;
   if (yes.by === 'device') return t('devices.guard.yesBy.device', { device: yes.device ?? t('devices.kindName.other') });
+  if (yes.by === 'passkey') return t('devices.guard.yesBy.passkey');
   return t(yes.by === 'host' ? 'devices.guard.yesBy.host' : 'devices.guard.yesBy.guardOn');
 };
 
