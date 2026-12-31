@@ -187,6 +187,11 @@ def cut(at, n, login=False):
     raise SystemExit(f"never caught at {at}")
 
 
+def count():
+    got, _ = call("models/sources")
+    return len(got["sources"]) if isinstance(got, dict) else got
+
+
 def start_without(name, away, back, seconds, confirmed=True):
     """Avibe starts while the disk is away; then it comes back and nobody touches anything."""
     old, was = length(), phase()
@@ -198,6 +203,8 @@ def start_without(name, away, back, seconds, confirmed=True):
     print(f"    the start with the disk away: a chat is answered after {first} s, then {others}; the journal {phase()!r}", flush=True)
     time.sleep(max(0, seconds - (time.monotonic() - began)))
     still = phase()
+    config = call("models/agents/claude/mode", {"mode": "hub"}, "PATCH")[0]  # A press on the page that saves the settings.
+    saved, sources_away = str(config), count()
     back()
     returned = time.monotonic()
     while phase() not in (None, "complete") and time.monotonic() - returned < 100:
@@ -211,6 +218,10 @@ def start_without(name, away, back, seconds, confirmed=True):
         print(f"    his own press then: {took} s, {str(again)[:200]}; a chat is answered after {written(20)} s", flush=True)
         must(tries == 3 and len(lines(old, "cannot be finished")) == 1 and phase() == "exposed", f"{name}: three tries, said once, and no more")
         must("migration_recovery_pending" in str(again), f"{name}: his own press is tried and says that it is not finished")
+    clean, sources_now = None, count()
+    while MUST == "without" and time.monotonic() - returned < 100 and clean is None:
+        clean = round(time.monotonic() - returned, 1) if keys_in() == [False, False] else None
+        time.sleep(0.5)
     if first is None:
         first = f"not in {seconds}; {written(90)} after it was back"
     starting.wait(120)
@@ -220,6 +231,14 @@ def start_without(name, away, back, seconds, confirmed=True):
     keys = keys_in()
     numbers.append(f"{name}: a chat answered after {first} s with the disk away, the import settled {settled} s after it was back, keys in the files {keys}")
     print(f"NUMBERS {s.version} {numbers[-1]}", flush=True)
+    if MUST == "without":
+        receipt = json.loads(journal.with_name("last-completed.json").read_text())
+        owed = [each["clean_in"] for each in receipt["retained_native_ids"].values() if each.get("clean_in")]
+        must(isinstance(first, float) and first < 30 and all(others) and max(others) < 10, f"{name}: Avibe starts and answers without the disk: {first} s, {others}")
+        must(still in (None, "complete"), f"{name}: the import was finished while the disk was away ({still})")
+        must(saved.startswith("{"), f"{name}: the settings could be saved while it was away: {saved[:120]}")
+        must(clean is not None and clean < 90, f"{name}: the key on the disk is cleaned by itself {clean} s after it is back, owed now {owed}")
+        must(sources_away == sources_now, f"{name}: every source is still there: {sources_away} and {sources_now}")
     if MUST == "after":
         must(isinstance(first, float) and first < 30 and all(others) and max(others) < 10, f"{name}: Avibe starts and answers without the disk: {first} s, {others}")
         must(still not in (None, "complete"), f"{name}: the import waits meanwhile ({still})")
@@ -398,4 +417,4 @@ finally:
     subprocess.run(["cp", str(log), f"shots-disk/import-{MUST}.log"])
     s.stop()
     subprocess.run(["sudo", "bash", "-c", f"umount -l {DISK}; dmsetup remove --retry silent; losetup -D; rm -f /var/tmp/silent.img"], capture_output=True)
-os._exit(1 if bad and MUST == "after" else 0)
+os._exit(1 if bad and MUST != "before" else 0)
