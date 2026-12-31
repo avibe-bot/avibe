@@ -15,7 +15,7 @@
 //  * Against an older instance (HTTP 404 on `/api/sync/*`), degrades silently
 //    to Phase 1 / Step 1 mode for the document without surfacing errors.
 
-import { apiFetch } from '../apiFetch';
+import * as apiFetchModule from '../apiFetch';
 import { whenIdle } from '../chatPrefetch';
 import { getLocalSnapshotPrincipal, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import {
@@ -24,7 +24,9 @@ import {
   applyLocalStoreVisibility,
   beginLocalStoreRead,
   forgetLocalStoreSession,
+  hideLocalStoreForAuthCheck,
   hideLocalStoreForExpiry,
+  markLocalStoreSyncUnsupported,
   readLocalStoreRoomSyncState,
   readLocalStoreSyncState,
   wipeLocalStoreForCurrentReader,
@@ -32,6 +34,7 @@ import {
   type SyncSessionsPayload,
   type SyncVisiblePayload,
 } from './index';
+import type { OrderKey } from './ranges';
 import {
   isLocalStoreHidden,
   isLocalStoreSyncEnabledMirrored,
@@ -52,6 +55,8 @@ const SYNC_PAGE_LIMIT = 200;
 const VISIBLE_BATCH_LIMIT = 500;
 const MAX_SYNC_PAGES_PER_PASS = 100;
 const MAX_RESETS_PER_PASS = 1;
+const MAX_VISIBILITY_PASSES = 3;
+const SYNC_REQUEST_DEADLINE_MS = 15_000;
 const PERIODIC_SYNC_MS = 10 * 60 * 1000;
 const INITIAL_RETRY_BACKOFF_MS = 2_000;
 const MAX_RETRY_BACKOFF_MS = 60_000;
@@ -166,19 +171,75 @@ type FetchSyncResult<T> =
   | { kind: 'not_found' }
   | { kind: 'transient'; retryAfterMs: number | null };
 
+function raceWithAbort<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('request aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('request aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    run().then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function runWithSyncDeadline<T>(
+  deadlineMs: number,
+  callerSignal: AbortSignal | undefined,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  let deadlineFn: typeof apiFetchModule.withApiDeadline | null = null;
+  try {
+    if (typeof apiFetchModule.withApiDeadline === 'function') {
+      deadlineFn = apiFetchModule.withApiDeadline;
+    }
+  } catch {
+    deadlineFn = null;
+  }
+  if (deadlineFn) {
+    return deadlineFn(deadlineMs, callerSignal, (signal) => raceWithAbort(signal, () => run(signal)));
+  }
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort(callerSignal.reason);
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('request timed out', 'AbortError'));
+  }, deadlineMs);
+  return raceWithAbort(controller.signal, () => run(controller.signal)).finally(() => {
+    clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+  });
+}
+
 async function fetchSyncJson<T>(
   path: string,
   init: RequestInit = {},
   { notFoundMeansUnsupported = false }: { notFoundMeansUnsupported?: boolean } = {},
 ): Promise<FetchSyncResult<T>> {
   try {
-    const response = await apiFetch(path, {
-      ...init,
-      headers: {
-        ...(init.headers ?? {}),
-        'X-Avibe-Prefetch': '1',
-      },
-    });
+    const response = await runWithSyncDeadline(
+      SYNC_REQUEST_DEADLINE_MS,
+      init.signal ?? undefined,
+      (signal) => apiFetchModule.apiFetch(path, {
+        ...init,
+        signal,
+        headers: {
+          ...(init.headers ?? {}),
+          'X-Avibe-Prefetch': '1',
+        },
+      }),
+    );
     if (response.status === 404) {
       return notFoundMeansUnsupported ? { kind: 'unsupported' } : { kind: 'not_found' };
     }
@@ -227,92 +288,108 @@ export function runLocalStoreVisibilityCheck(
     // A newer auth-change check superseded this queued check before it even started.
     if (!options.sessionIds && gen !== visibilityGeneration) return false;
 
-    const state = await readLocalStoreSyncState();
-    if (!state || state.reader !== readerAtStart || getLocalSnapshotPrincipal() !== readerAtStart) return false;
-
-    const targetIds = options.sessionIds
-      ? [...new Set(options.sessionIds)]
-      : state.heldSessionIds;
-
-    const batches: string[][] = [];
-    if (targetIds.length === 0) {
-      if (!state.hiddenUntilVerified && syncCapability === 'supported') return true;
-      batches.push([]);
-    } else {
-      for (let i = 0; i < targetIds.length; i += VISIBLE_BATCH_LIMIT) {
-        batches.push(targetIds.slice(i, i + VISIBLE_BATCH_LIMIT));
-      }
-    }
-
     let digestChanged = false;
     let wiped = false;
-    let skippedForget = false;
-    for (let i = 0; i < batches.length; i += 1) {
+    let completed = false;
+    // Loop inside the same queue slot when a concurrent page write causes a
+    // skipped forget, so we never deadlock waiting behind our own slot/Web Lock.
+    for (let pass = 0; pass < MAX_VISIBILITY_PASSES; pass += 1) {
       if (getLocalSnapshotPrincipal() !== readerAtStart) return false;
       if (!options.sessionIds && gen !== visibilityGeneration) return false;
-      const batch = batches[i]!;
-      const isFinalBatch = i === batches.length - 1;
-      const ticket = beginLocalStoreRead('__sync_visible__');
-      const result = await fetchSyncJson<SyncVisiblePayload>(
-        '/api/sync/visible',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ session_ids: batch }),
-        },
-        { notFoundMeansUnsupported: true },
-      );
-      if (getLocalSnapshotPrincipal() !== readerAtStart) return false;
-      if (!options.sessionIds && gen !== visibilityGeneration) return false;
-      if (result.kind === 'unsupported') {
-        syncCapability = 'unsupported';
-        clearRetryTimer();
-        if (state.hiddenUntilVerified) await wipeLocalStoreForCurrentReader();
-        return false;
-      }
-      if (result.kind === 'forbidden') {
-        // 403 on `/api/sync/visible` means no instance read access at all: wipe
-        // whether visible or hidden (while keeping reader claim if still named).
-        clearRetryTimer();
-        await wipeLocalStoreForCurrentReader();
-        return false;
-      }
-      if (result.kind === 'unauthorized') {
-        clearRetryTimer();
-        await hideLocalStoreForExpiry();
-        return false;
-      }
-      if (result.kind === 'transient') {
-        // Stay hidden (if hidden) and retry with Retry-After / exponential backoff;
-        // never wipe user history on a 429 or transient 5xx.
-        if (state.hiddenUntilVerified || isLocalStoreHidden(readerAtStart)) {
-          scheduleHiddenRetry(readerAtStart, result.retryAfterMs);
-        }
-        return false;
-      }
-      if (result.kind !== 'ok') return false;
 
-      syncCapability = 'supported';
-      consecutiveTransientFailures = 0;
-      clearRetryTimer();
-      const applied = await applyLocalStoreVisibility(ticket, batch, result.data, {
-        finalize: isFinalBatch && !options.sessionIds,
-      });
-      if (!applied) return false;
-      if (applied.skippedForget) skippedForget = true;
-      if (applied.accessDigestChanged) digestChanged = true;
-      if (applied.wiped) {
-        wiped = true;
+      const state = await readLocalStoreSyncState();
+      if (!state || state.reader !== readerAtStart || getLocalSnapshotPrincipal() !== readerAtStart) return false;
+
+      const targetIds = options.sessionIds
+        ? [...new Set(options.sessionIds)]
+        : state.heldSessionIds;
+
+      const batches: string[][] = [];
+      if (targetIds.length === 0) {
+        if (!state.hiddenUntilVerified && syncCapability === 'supported') {
+          completed = true;
+          break;
+        }
+        batches.push([]);
+      } else {
+        for (let i = 0; i < targetIds.length; i += VISIBLE_BATCH_LIMIT) {
+          batches.push(targetIds.slice(i, i + VISIBLE_BATCH_LIMIT));
+        }
+      }
+
+      let skippedForget = false;
+      for (let i = 0; i < batches.length; i += 1) {
+        if (getLocalSnapshotPrincipal() !== readerAtStart) return false;
+        if (!options.sessionIds && gen !== visibilityGeneration) return false;
+        const batch = batches[i]!;
+        const isFinalBatch = i === batches.length - 1;
+        const ticket = beginLocalStoreRead('__sync_visible__');
+        const result = await fetchSyncJson<SyncVisiblePayload>(
+          '/api/sync/visible',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ session_ids: batch }),
+          },
+          { notFoundMeansUnsupported: true },
+        );
+        if (getLocalSnapshotPrincipal() !== readerAtStart) return false;
+        if (!options.sessionIds && gen !== visibilityGeneration) return false;
+        if (result.kind === 'unsupported') {
+          syncCapability = 'unsupported';
+          clearRetryTimer();
+          await markLocalStoreSyncUnsupported();
+          if (state.hiddenUntilVerified || isLocalStoreHidden(readerAtStart)) {
+            await wipeLocalStoreForCurrentReader();
+          }
+          return false;
+        }
+        if (result.kind === 'forbidden') {
+          // 403 on `/api/sync/visible` means no instance read access at all: wipe
+          // whether visible or hidden (while keeping reader claim if still named).
+          clearRetryTimer();
+          await wipeLocalStoreForCurrentReader();
+          return false;
+        }
+        if (result.kind === 'unauthorized') {
+          clearRetryTimer();
+          await hideLocalStoreForExpiry();
+          return false;
+        }
+        if (result.kind === 'transient') {
+          // Stay hidden (if hidden) and retry with Retry-After / exponential backoff;
+          // never wipe user history on a 429 or transient 5xx.
+          if (state.hiddenUntilVerified || isLocalStoreHidden(readerAtStart)) {
+            scheduleHiddenRetry(readerAtStart, result.retryAfterMs);
+          }
+          return false;
+        }
+        if (result.kind !== 'ok') return false;
+
+        syncCapability = 'supported';
+        consecutiveTransientFailures = 0;
+        clearRetryTimer();
+        const applied = await applyLocalStoreVisibility(ticket, batch, result.data, {
+          finalize: isFinalBatch && !options.sessionIds,
+        });
+        if (!applied) return false;
+        if (applied.skippedForget) skippedForget = true;
+        if (applied.accessDigestChanged) digestChanged = true;
+        if (applied.wiped) {
+          wiped = true;
+          break;
+        }
+      }
+
+      if (wiped || !skippedForget || options.sessionIds) {
+        completed = true;
         break;
       }
     }
 
-    if (skippedForget && !options.sessionIds) {
-      // A concurrent write raced with a forget: re-run one fresh check before unhiding.
-      return runLocalStoreVisibilityCheck({
-        forceFresh: true,
-        triggerSessionSyncOnDigestChange: options.triggerSessionSyncOnDigestChange,
-      });
+    if (!completed) {
+      if (isLocalStoreHidden(readerAtStart)) scheduleHiddenRetry(readerAtStart, null);
+      return false;
     }
 
     if ((digestChanged || wiped) && options.triggerSessionSyncOnDigestChange !== false) {
@@ -363,6 +440,7 @@ export function syncLocalStoreSessions(): Promise<boolean> {
       if (getLocalSnapshotPrincipal() !== readerAtStart) return false;
       if (result.kind === 'unsupported') {
         syncCapability = 'unsupported';
+        await markLocalStoreSyncUnsupported();
         return false;
       }
       if (result.kind === 'forbidden') {
@@ -394,6 +472,7 @@ export function syncLocalStoreSessions(): Promise<boolean> {
       break;
     }
     if (sawDigestChange) {
+      await hideLocalStoreForAuthCheck(readerAtStart);
       void runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
     }
     return true;
@@ -427,6 +506,7 @@ export function syncLocalStoreRoom(sessionId: string): Promise<RoomSyncOutcome> 
     const allChanged: string[] = [];
     let pages = 0;
     let sawDigestChange = false;
+    let carryMaxPulledKey: OrderKey | null = null;
     while (pages < MAX_SYNC_PAGES_PER_PASS) {
       if (getLocalSnapshotPrincipal() !== readerAtStart || !isOnline() || syncCapability === 'unsupported') {
         return { kind: 'unavailable' };
@@ -469,18 +549,25 @@ export function syncLocalStoreRoom(sessionId: string): Promise<RoomSyncOutcome> 
 
       syncCapability = 'supported';
       consecutiveTransientFailures = 0;
-      const applied = await applyLocalStoreRoomChanges(ticket, sessionId, result.data);
+      const applied = await applyLocalStoreRoomChanges(ticket, sessionId, result.data, { carryMaxPulledKey });
       if (!applied) return { kind: 'unavailable' };
       pages += 1;
+      carryMaxPulledKey = applied.maxPulledKey;
       if (applied.accessDigestChanged) sawDigestChange = true;
       if (applied.wiped || applied.reset) {
-        if (sawDigestChange) void runLocalStoreVisibilityCheck({ forceFresh: true });
+        if (sawDigestChange) {
+          await hideLocalStoreForAuthCheck(readerAtStart);
+          void runLocalStoreVisibilityCheck({ forceFresh: true });
+        }
         return { kind: 'reset' };
       }
       allChanged.push(...applied.changedIds);
       if (!result.data.has_more) break;
     }
-    if (sawDigestChange) void runLocalStoreVisibilityCheck({ forceFresh: true });
+    if (sawDigestChange) {
+      await hideLocalStoreForAuthCheck(readerAtStart);
+      void runLocalStoreVisibilityCheck({ forceFresh: true });
+    }
     return { kind: 'synced', changedIds: allChanged };
   }).finally(() => {
     if (roomInFlight.get(sessionId) === promise) roomInFlight.delete(sessionId);

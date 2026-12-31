@@ -216,6 +216,62 @@ export function isCovered(ranges: readonly CoverageRange[], key: OrderKey, strea
   });
 }
 
+/** Whether two adjacent sorted ranges share at least one boundary key or overlap,
+ *  so there is no gap between them (e.g. an unverified range split at a verified
+ *  page boundary). */
+function rangesTouch(older: CoverageRange, newer: CoverageRange, streamToken: string): boolean {
+  if (tailHolds(older, streamToken)) return true;
+  if (newer.from === null) return true;
+  if (older.to === null) return false;
+  return compareKeys(older.to, newer.from) >= 0;
+}
+
+/** The contiguous span of touching ranges containing ``key`` (still stopping at
+ *  any real gap where ``older.to < newer.from``), plus every range in that span
+ *  so callers can tell whether any returned row lies in an unverified portion. */
+export function contiguousSpanAt(
+  ranges: readonly CoverageRange[],
+  key: OrderKey,
+  streamToken: string,
+): { from: OrderKey | null; to: OrderKey | null; reachesTail: boolean; parts: CoverageRange[] } | null {
+  const sorted = [...ranges].sort(compareRanges);
+  let anchorIndex = -1;
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (isCovered([sorted[i]!], key, streamToken)) {
+      anchorIndex = i;
+      break;
+    }
+  }
+  if (anchorIndex < 0) return null;
+  let start = anchorIndex;
+  while (start > 0 && rangesTouch(sorted[start - 1]!, sorted[start]!, streamToken)) {
+    start -= 1;
+  }
+  let end = anchorIndex;
+  while (end + 1 < sorted.length && rangesTouch(sorted[end]!, sorted[end + 1]!, streamToken)) {
+    end += 1;
+  }
+  const parts = sorted.slice(start, end + 1);
+  const first = parts[0]!;
+  const last = parts[parts.length - 1]!;
+  const reachesTail = parts.some((range) => tailHolds(range, streamToken));
+  return {
+    from: first.from,
+    to: reachesTail ? null : last.to,
+    reachesTail,
+    parts,
+  };
+}
+
+/** Whether ``key`` is covered by at least one verified range in ``parts``. */
+export function isKeyVerifiedInSpan(
+  parts: readonly CoverageRange[],
+  key: OrderKey,
+  streamToken: string,
+): boolean {
+  return parts.some((range) => isRangeVerified(range) && isCovered([range], key, streamToken));
+}
+
 function compareRanges(a: CoverageRange, b: CoverageRange): number {
   if (a.from === null) return b.from === null ? 0 : -1;
   if (b.from === null) return 1;

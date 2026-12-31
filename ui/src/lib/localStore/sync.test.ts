@@ -678,4 +678,186 @@ describe('Phase 2 local store sync engine', () => {
     await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
     expect((await localStore.readLocalStoreWindow('ses_r9'))?.messages).toEqual([]);
   });
+
+  it('D1-D8 round-2 regression invariants: no deadlock on skipped forget, targeted hot drop, offline split paging, multi-page pull tailGap, patch fence vs in-flight read, sync deadline, 404 unsupported clears syncEnabled, and offline pull stays unverified', async () => {
+    const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+    const env = (o: Record<string, unknown> = {}) => ({
+      reader: 'remote:alice',
+      instance_role: 'member',
+      incarnation: 'i1',
+      access_digest: 'd1',
+      ...o,
+    });
+    const vis = (rooms: Record<string, { role: string; details_hidden: boolean }>, o: Record<string, unknown> = {}) =>
+      Response.json(env({ session_ids: Object.keys(rooms), room_access: rooms, ...o }));
+    const editor = { role: 'editor', details_hidden: false };
+
+    // D1: A skipped forget re-runs inside the same queue slot and never deadlocks.
+    await seedChat('ses_d1', [msgRow('d1a', 'ses_d1', 1)], { cursor: 'cd1', incarnation: 'i1' });
+    apiFetch.mockResolvedValueOnce(vis({ ses_d1: editor }));
+    await sync.runLocalStoreVisibilityCheck({ triggerSessionSyncOnDigestChange: false });
+    let d1Posts = 0;
+    apiFetch.mockImplementation(async (p: string) => {
+      if (p !== '/api/sync/visible') return Response.json(env({ has_more: false, next_cursor: 'n', changes: [] }));
+      d1Posts += 1;
+      if (d1Posts === 1) {
+        await tick(5);
+        await seedChat('ses_d1', [msgRow('d1a', 'ses_d1', 1)], { cursor: 'cd1', incarnation: 'i1' });
+      }
+      return vis({});
+    });
+    const d1Result = await Promise.race([
+      sync.runLocalStoreVisibilityCheck({ triggerSessionSyncOnDigestChange: false }),
+      tick(500).then(() => 'STUCK' as const),
+    ]);
+    expect(d1Result).toBe(true);
+    expect(d1Posts).toBe(2);
+    expect((await localStore.readLocalStoreWindow('ses_d1'))?.messages).toEqual([]);
+    const d1Later = await Promise.race([
+      sync.syncLocalStoreRoom('ses_d1').then((r) => r.kind),
+      tick(500).then(() => 'STUCK' as const),
+    ]);
+    expect(d1Later).toBe('no_cursor');
+
+    // D2: Unrelated background/archived event does NOT empty hot chats in this tab or another.
+    for (const id of ['ses_d2a', 'ses_d2b', 'ses_d2c']) {
+      await seedChat(id, [msgRow(`m_${id}`, id, 1)], { cursor: 'cd2', incarnation: 'i1' });
+      await localStore.readLocalStoreChat(id);
+    }
+    expect(['ses_d2a', 'ses_d2b', 'ses_d2c'].filter((id) => localStore.knownLocalStoreChat(id)).length).toBe(3);
+    localStore.applyLocalStoreSessionActivity({ session_id: 'never_held_bg', event: 'updated', visibility: 'background' });
+    await tick(30);
+    expect(['ses_d2a', 'ses_d2b', 'ses_d2c'].filter((id) => localStore.knownLocalStoreChat(id)).length).toBe(3);
+    // Even forgetting one held room drops ONLY that room, keeping the other two hot!
+    await localStore.forgetLocalStoreSession('ses_d2a');
+    expect(localStore.knownLocalStoreChat('ses_d2a')).toBeNull();
+    expect(localStore.knownLocalStoreChat('ses_d2b')).not.toBeNull();
+    expect(localStore.knownLocalStoreChat('ses_d2c')).not.toBeNull();
+
+    // D3: Saved history below a first-cursor split remains readable offline (marked unverified).
+    localStore.noteLocalStoreStreamState(true);
+    const d3All = Array.from({ length: 10 }, (_, i) => msgRow(`d3_${i}`, 'ses_d3', i + 1));
+    await localStore.recordLocalStorePage(
+      localStore.beginLocalStoreRead('ses_d3'),
+      { kind: 'tail' },
+      { messages: d3All, next_before_id: null },
+      sessionRow('ses_d3'),
+      chrome(false),
+    );
+    await localStore.recordLocalStorePage(
+      localStore.beginLocalStoreRead('ses_d3'),
+      { kind: 'tail' },
+      { messages: d3All.slice(5), next_before_id: 'd3_5', sync_cursor: 'cd3', incarnation: 'i1', reader: 'remote:alice' },
+      sessionRow('ses_d3'),
+      chrome(false),
+    );
+    const atBoundary = await localStore.readLocalStoreOlder('ses_d3', d3All[5]!);
+    expect(atBoundary?.messages.map((m) => m.id)).toEqual(['d3_0', 'd3_1', 'd3_2', 'd3_3', 'd3_4']);
+    expect(atBoundary?.startReached).toBe(true);
+    expect(atBoundary?.unverified).toBe(true);
+    // Reading strictly inside the verified tail stays verified.
+    const insideVerified = await localStore.readLocalStoreOlder('ses_d3', d3All[8]!, 2);
+    expect(insideVerified?.messages.map((m) => m.id)).toEqual(['d3_6', 'd3_7']);
+    expect(insideVerified?.unverified).toBeUndefined();
+
+    // D4: Multi-page pull where page 1 has a new tail row and page 2 has an older edit still extends tail coverage.
+    await seedChat('ses_d4', [msgRow('d4a', 'ses_d4', 1), msgRow('d4b', 'ses_d4', 2)], { cursor: 'cd4', incarnation: 'i1' });
+    const ch = (o: Record<string, unknown>) => Response.json(env({ session_id: 'ses_d4', details_hidden: false, ...o }));
+    apiFetch
+      .mockResolvedValueOnce(ch({ has_more: true, next_cursor: 'n1', changes: [{ message_id: 'd4z', op: 'upsert', message: msgRow('d4z', 'ses_d4', 9) }] }))
+      .mockResolvedValueOnce(ch({ has_more: false, next_cursor: 'n2', changes: [{ message_id: 'd4a', op: 'upsert', message: msgRow('d4a', 'ses_d4', 1, 'edited') }] }));
+    expect((await sync.syncLocalStoreRoom('ses_d4')).kind).toBe('synced');
+    const d4Chat = await localStore.readLocalStoreChat('ses_d4');
+    expect(d4Chat?.messages.map((m) => `${m.id}:${m.text}`)).toEqual(['d4a:edited', 'd4b:msg d4b', 'd4z:msg d4z']);
+
+    // D5: An in-flight page read cannot overwrite a newer local title patch (via patchedAt).
+    await seedChat('ses_d5', [msgRow('d5a', 'ses_d5', 1)], { cursor: 'cd5', incarnation: 'i1' });
+    await tick(3);
+    const d5Inflight = localStore.beginLocalStoreRead('ses_d5');
+    await tick(5);
+    localStore.applyLocalStoreSessionActivity({ session_id: 'ses_d5', event: 'updated', title: 'NEW TITLE' });
+    await tick(20);
+    expect((await localStore.readLocalStoreWindow('ses_d5'))?.session?.title).toBe('NEW TITLE');
+    await localStore.recordLocalStorePage(
+      d5Inflight,
+      { kind: 'tail' },
+      { messages: [msgRow('d5a', 'ses_d5', 1)], next_before_id: null, sync_cursor: 'cd5', incarnation: 'i1', reader: 'remote:alice' },
+      sessionRow('ses_d5'),
+      chrome(false),
+    );
+    expect((await localStore.readLocalStoreWindow('ses_d5'))?.session?.title).toBe('NEW TITLE');
+
+    // D8: A pull while the stream is down does NOT mark older history verified.
+    localStore.noteLocalStoreStreamState(false);
+    await seedChat('ses_d8', [msgRow('d8a', 'ses_d8', 1), msgRow('d8b', 'ses_d8', 2)], { cursor: 'cd8', incarnation: 'i1' });
+    apiFetch.mockResolvedValueOnce(Response.json(env({
+      session_id: 'ses_d8',
+      details_hidden: false,
+      has_more: false,
+      next_cursor: 'cd8_next',
+      changes: [],
+    })));
+    await sync.syncLocalStoreRoom('ses_d8');
+    expect((await localStore.readLocalStoreOlder('ses_d8', msgRow('d8b', 'ses_d8', 2)))?.unverified).toBe(true);
+    localStore.noteLocalStoreStreamState(true);
+
+    // D7: When a server returns 404 on /api/sync/visible, syncEnabled is cleared so a subsequent
+    // authorization.changed takes the Phase 1 wipe path instead of hiding forever.
+    await seedChat('ses_d7', [msgRow('d7a', 'ses_d7', 1)], { cursor: 'cd7', incarnation: 'i1' });
+    apiFetch.mockResolvedValueOnce(vis({ ses_d7: editor }));
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    const stop7 = sync.startLocalStoreSync();
+    apiFetch.mockImplementation(async () => new Response(null, { status: 404 }));
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    await snapshots.clearLocalSnapshots();
+    await tick(30);
+    expect(localStore.isLocalStoreHidden('remote:alice')).toBe(false);
+    await seedChat('ses_d7', [msgRow('d7a', 'ses_d7', 1)]);
+    expect((await localStore.readLocalStoreWindow('ses_d7'))?.messages.map((m) => m.id)).toEqual(['d7a']);
+    stop7();
+  });
+
+  it('D6: a hung sync request times out at its deadline so later visibility checks proceed', async () => {
+    await seedChat('ses_d6', [msgRow('d6a', 'ses_d6', 1)], { cursor: 'cd6', incarnation: 'i1' });
+    const visOk = Response.json({
+      reader: 'remote:alice',
+      instance_role: 'member',
+      incarnation: 'i1',
+      access_digest: 'd1',
+      session_ids: ['ses_d6'],
+      room_access: { ses_d6: { role: 'editor', details_hidden: false } },
+    });
+    apiFetch.mockResolvedValueOnce(visOk.clone());
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    const stop = sync.startLocalStoreSync();
+    let calls = 0;
+    let resolveChangesStarted!: () => void;
+    const changesStarted = new Promise<void>((resolve) => {
+      resolveChangesStarted = resolve;
+    });
+    apiFetch.mockImplementation((path: string) => {
+      calls += 1;
+      if (path.includes('/changes')) {
+        resolveChangesStarted();
+        return new Promise(() => {});
+      }
+      return Promise.resolve(visOk.clone());
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const hungPull = sync.syncLocalStoreRoom('ses_d6');
+      await changesStarted;
+      const authClear = snapshots.clearLocalSnapshots();
+      await vi.advanceTimersByTimeAsync(16_000);
+      await hungPull;
+      await authClear;
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => {
+      expect(calls).toBeGreaterThanOrEqual(2);
+      expect(localStore.isLocalStoreHidden('remote:alice')).toBe(false);
+    });
+    stop();
+  });
 });
