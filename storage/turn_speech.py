@@ -1,5 +1,6 @@
 """How a Session speaks to a person: a Turn keeps the policy it started with, even when a restart changes the setting."""
 import json
+import os
 from threading import Lock
 
 from sqlalchemy import select
@@ -9,19 +10,22 @@ from sqlalchemy.engine import Connection
 from modules.agents.catalog import NATIVE_CLI_BACKENDS
 from storage.agent_session_rows import is_bot_session, is_partner_topic
 from storage.models import agent_messages, agent_sessions, message_deliveries, messages, runtime_records, session_turns, state_meta
-from storage.state_switches import enabled_switches
+from storage.state_switches import enabled_switches, switched_off
 
 
-#: The final message is a slip for the system (``core.closing_slip``). Internal, read with the rest when a Turn starts; off,
-#: the prompt is what it was. That lost words come back once does not hang on it.
+#: On for everybody since 3.3.0, after a day on the owner's machine each: speaking by ``vibe send`` in every Session of the Web,
+#: whatever program runs it, and the closing slip. A key only switches it off, and is the way back for one version.
+
+#: The final message is a slip for the system (``core.closing_slip``). Read with the rest when a Turn starts; off, the prompt is
+#: what it was. That lost words come back once does not hang on it.
 _SLIP = 'experimental.closing_slip'
-#: Holds back the Sessions that are no partner until their words are proven. It goes out together with the old way.
+#: The Sessions that are no partner. It goes out together with the old way.
 _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
-#: Each of the other backends has a key of its own until it has been tried with its real program. One that is not here has
-#: no shell of ours, or takes its prompt only once, and keeps its final message.
+#: Each of the other backends has a key of its own. One that is not here has no shell of ours, or takes its prompt only once, and
+#: keeps its final message.
 OTHER_BACKENDS = NATIVE_CLI_BACKENDS
 _BACKEND = 'experimental.speaks_by_send.backend.'
-#: A Session whose chat is in a chat app says its words there. A key of its own until that has been tried with a real app.
+#: A Session whose chat is in a chat app says its words there. On for everybody since 3.3.0; the key is the way back for one version.
 _CHAT_APPS = 'experimental.speaks_by_send.chat_apps'
 
 
@@ -38,7 +42,7 @@ def _ready() -> bool:
 
 
 def slip_enabled(conn: Connection) -> bool:
-    return _SLIP in enabled_switches(conn, {_SLIP})
+    return _SLIP not in switched_off(conn, {_SLIP})
 
 
 def set_slip(conn: Connection, enabled: bool) -> None:
@@ -52,7 +56,7 @@ def set_slip(conn: Connection, enabled: bool) -> None:
 
 
 def backend_speaks(conn: Connection, backend: str) -> bool:
-    return backend == 'vibey' or backend in OTHER_BACKENDS and bool(enabled_switches(conn, {_BACKEND + backend}))
+    return backend == 'vibey' or backend in OTHER_BACKENDS and not switched_off(conn, {_BACKEND + backend})
 
 
 def set_backend(conn: Connection, backend: str, enabled: bool) -> None:
@@ -66,7 +70,7 @@ def set_backend(conn: Connection, backend: str, enabled: bool) -> None:
 
 
 def chat_apps(conn: Connection) -> bool:
-    return bool(enabled_switches(conn, {_CHAT_APPS}))
+    return _on(conn, _CHAT_APPS)
 
 
 def set_chat_apps(conn: Connection, enabled: bool) -> None:
@@ -89,8 +93,27 @@ def set_every_session(conn: Connection, enabled: bool) -> None:
     conn.execute(insert(state_meta).values(key=_EVERY_SESSION, **values).on_conflict_do_update(index_elements=['key'], set_=values))
 
 
+#: There only where somebody has switched it on, until it has been walked with each program's own PowerShell: what is piped to
+#: ``vibe send`` can lose every Chinese character on the way (the gate deputy, 2026-12-31).
+_ONLY_WHERE_ASKED = os.name == 'nt'
+
+
+def _on(conn: Connection, key: str) -> bool:
+    return bool(enabled_switches(conn, {key}) if _ONLY_WHERE_ASKED else not switched_off(conn, {key}))
+
+
 def every_session(conn: Connection) -> bool:
-    return _EVERY_SESSION in enabled_switches(conn, {_EVERY_SESSION})
+    return _on(conn, _EVERY_SESSION)
+
+
+def _a_partners(conn: Connection, session_id: str) -> bool:
+    return is_partner_topic(session_id) or is_bot_session(conn, session_id)
+
+
+def keeps_topics(conn: Connection, session_id: str, backend: str) -> bool:
+    """Whether what was cut in a partner's topic may go on here. A partner that has become an ordinary chat again is shared like
+    any other, and it can speak by ``vibe send`` all the same."""
+    return _a_partners(conn, session_id) and speaks_in_snapshot(snapshot(conn, session_id, backend))
 
 
 def held_back(conn: Connection, session_id: str) -> bool:
@@ -98,8 +121,7 @@ def held_back(conn: Connection, session_id: str) -> bool:
 
     The name alone does not tell: ``ses_vibey`` can be an ordinary chat of the Agent vibey. Only such names ask the catalog.
     """
-    return (not (is_partner_topic(session_id) or is_bot_session(conn, session_id))
-            and _EVERY_SESSION not in enabled_switches(conn, {_EVERY_SESSION}))
+    return not _a_partners(conn, session_id) and not every_session(conn)
 
 
 def in_web_chat(conn, session_id) -> bool:
@@ -267,6 +289,8 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
             or not (all_reachable(conn, list(delivery_ids)) or from_topic)):
         return json.dumps({'partner_private': True}, separators=(',', ':')) if from_topic else '{}'
     facts = {'speaks_by_send': True}
+    if from_topic and not _a_partners(conn, session_id):
+        facts['partner_private'] = True
     if way := _learnt_the_old_way(conn, session_id):
         facts['pending'] = way
     if slip_enabled(conn):
@@ -436,7 +460,7 @@ def private_retry(conn: Connection, turn_id: str) -> bool:
     """Only server-owned Delivery history can carry private authority into a retry."""
     from storage import message_deliveries as store
 
-    if not marked(conn, turn_id):
+    if not facts(conn, turn_id).keys() & {'speaks_by_send', 'partner_private'}:
         return False
     turn = store.get_turn(conn, turn_id)
     rows = store.deliveries_for_turn(conn, turn_id)

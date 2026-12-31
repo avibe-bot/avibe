@@ -324,6 +324,7 @@ class IsolatedDesktopRuntime:
                 "AVIBE_LOOPBACK_GUARD_TAG": f"dsmoke:{role_tag}",
                 "AVIBE_SCOPE_NATIVE_INVENTORY": "1",
                 "AVIBE_FAKE_CLAUDE_STATE_DIR": str(self.fake_claude_state_dir),
+                "AVIBE_FAKE_CLAUDE_VIBE": json.dumps([str(self.runtime_python), "-m", "vibe"]),
                 "AVIBE_MODELS_DEV_URL": f"{self.control_url}/fixtures/models-dev.json",
                 "AVIBE_BACKEND_MODEL_CATALOG_URL": f"{self.control_url}/fixtures/backend-models.json",
                 "AVIBE_UPDATE_METADATA_URL": f"{self.control_url}/fixtures/pypi-avibe-os.json",

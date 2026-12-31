@@ -15,7 +15,7 @@ and of what stood before it Vibey has its memory, while the others' slips beside
 (`beside`). And in the way back: Vibey's Turn goes on for one step, that of the others is over with their last text, so the
 same line is the next input of the Session (`ask_again`), once.
 
-Internal and off by default: `vibe bot speaking +slip on`, for all at once. The setting is read when a Turn
+On for everybody since 3.3.0, with speaking by `vibe send` in every Session of the Web. For one version it can be switched off again, for all at once: `vibe bot speaking +slip off`. The setting is read when a Turn
 starts and kept with it (`slip` beside `speaks_by_send`). It holds for a Turn only if the prompt of that very Turn asks
 for the slip: a prompt still in the cache can be older than the setting, and then a partner's own JSON is its own.
 

@@ -1010,7 +1010,12 @@ failed response whose error envelope has type `usage_limit_reached`, its
 `resets_at` (Unix seconds) as an HTTP date, else its `resets_in_seconds` as an
 integer. A ChatGPT subscription past its cap answers 429 with both, so it cools
 as quota exhaustion until its reset instead of being re-probed. The same field
-names in any other error envelope are not advice. A 429 whose machine code names a
+names in any other error envelope are not advice. Google names a used-up quota in
+its 429's `details`: an `ErrorInfo` with reason `QUOTA_EXHAUSTED` or the endpoint,
+product or recipe form of it cools as quota exhaustion until `RetryInfo.retryDelay`,
+else until the `ErrorInfo`'s `quotaResetDelay`. Every other reason, and an answer
+without details, stays a rate limit. An answer the engine rebuilds as a Claude error
+has lost its details, so it stays a rate limit too. A 429 whose machine code names a
 plan or billing cause settles its Source by that cause instead of as a rate limit:
 `usage_not_included` (a ChatGPT plan without Codex) is `plan_excludes_product` and
 `credit_balance_exhausted` is `balance_exhausted`, and OpenAI's

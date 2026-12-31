@@ -832,30 +832,165 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     is_legacy: false,
   };
 
-  it('defaults to Stage-1 gate off (unset): hides [添加第二把], shows 2-key vault read-only, and renders Manager coarse status', async () => {
+  it('defaults to add-only mode (unset): exposes [添加第二把] with 3.2.14 rollback warning, keeps 1-key [更换] unchanged, keeps 2-key read-only (no replace/revoke), and respects kill switches', async () => {
     vi.unstubAllEnvs();
+    const oneKeyResp = settingsResponse({
+      configured: true,
+      protected_count: 5,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_LEGACY],
+      can_add: true,
+      can_change: true,
+      can_reset: false,
+      is_owner: true,
+      legacy: true,
+    });
+    api.getVaultSettings.mockResolvedValue(oneKeyResp);
+
+    // Default 1-key Owner (ZH): legacy [更换] intact + rollback warning + [添加第二把].
+    await renderDialog('zh');
+    await screen.findByText('已设置 · 保护着 5 个条目');
+    expect(screen.getByRole('button', { name: '更换' })).toBeTruthy();
+    expect(screen.getByText('加了第二把以后，就不能再退回 3.2.14 了，那一版打不开有两把钥匙的保险库。')).toBeTruthy();
+    const addBtnZh = screen.getByRole('button', { name: '添加第二把' });
+    expect(addBtnZh).toBeTruthy();
+
+    runTwoPasskeysSingleWindowFlow.mockResolvedValueOnce({
+      ok: false,
+      stage: 'before-create',
+      reason: 'cancelled',
+    });
+    fireEvent.click(addBtnZh);
+    await waitFor(() =>
+      expect(runTwoPasskeysSingleWindowFlow).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ mode: 'add' }),
+      ),
+    );
+
+    cleanup();
+    // Default 1-key Owner (EN): exact approved rollback sentence before Add button.
+    await renderDialog('en');
+    await screen.findByText('Set up · Protecting 5 items');
+    expect(
+      screen.getByText('Once you add a second passkey, you can no longer go back to 3.2.14: that version cannot open a Vault with two.'),
+    ).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Add a second one' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change' })).toBeTruthy();
+
+    cleanup();
+    // Signed Desktop App in default add-only mode: 1-key [更换] stays routed to browser (unchanged),
+    // while [添加第二把] runs directly in-app.
+    (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__ = true;
+    (window as unknown as { __AVIBE_DESKTOP_VAULT_PASSKEY__?: boolean }).__AVIBE_DESKTOP_VAULT_PASSKEY__ = true;
+    openVaultsInBrowser.mockClear();
+    runTwoPasskeysSingleWindowFlow.mockClear();
+    try {
+      await renderDialog('zh');
+      await screen.findByText('已设置 · 保护着 5 个条目');
+      fireEvent.click(screen.getByRole('button', { name: '更换' }));
+      expect(openVaultsInBrowser).toHaveBeenCalledExactlyOnceWith({ kind: 'passkey-change' });
+      expect(runTwoPasskeysSingleWindowFlow).not.toHaveBeenCalled();
+
+      openVaultsInBrowser.mockClear();
+      runTwoPasskeysSingleWindowFlow.mockResolvedValueOnce({
+        ok: false,
+        stage: 'before-create',
+        reason: 'cancelled',
+      });
+      fireEvent.click(screen.getByRole('button', { name: '添加第二把' }));
+      await waitFor(() =>
+        expect(runTwoPasskeysSingleWindowFlow).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ mode: 'add' }),
+        ),
+      );
+      expect(openVaultsInBrowser).not.toHaveBeenCalled();
+    } finally {
+      delete (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__;
+      delete (window as unknown as { __AVIBE_DESKTOP_VAULT_PASSKEY__?: boolean }).__AVIBE_DESKTOP_VAULT_PASSKEY__;
+    }
+
+    cleanup();
+    // Default 1-key Owner with 0 Protected items (can_add true, can_reset true): shows rollback warning
+    // + [添加第二把], disables [重置] while add is running, and deduplicates conversion_in_flight notes.
     api.getVaultSettings.mockResolvedValue(
       settingsResponse({
         configured: true,
-        protected_count: 5,
+        protected_count: 0,
         key_count: 1,
         max_keys: 2,
         keys: [KEY_LEGACY],
         can_add: true,
-        can_change: true,
-        can_reset: false,
+        can_change: false,
+        can_reset: true,
         is_owner: true,
-        legacy: true,
+        legacy: false,
       }),
     );
-
+    let resolvePendingAdd: ((value: { ok: false; stage: 'before-create'; reason: 'cancelled' }) => void) | undefined;
+    runTwoPasskeysSingleWindowFlow.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePendingAdd = resolve;
+        }),
+    );
     await renderDialog('zh');
-    await screen.findByText('已设置 · 保护着 5 个条目');
-    expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
+    await screen.findByText('已设置 · 没有保护档条目');
+    expect(screen.getByText(zh.vaults.settings.passkey.addSecondRollbackNote)).toBeTruthy();
+    const zeroResetBtn = screen.getByRole('button', { name: '重置' }) as HTMLButtonElement;
+    const zeroAddBtn = screen.getByRole('button', { name: '添加第二把' }) as HTMLButtonElement;
+    expect(zeroResetBtn.disabled).toBe(false);
+    expect(zeroAddBtn.disabled).toBe(false);
+    fireEvent.click(zeroAddBtn);
+    await waitFor(() => expect(zeroResetBtn.disabled).toBe(true));
+    resolvePendingAdd?.({ ok: false, stage: 'before-create', reason: 'cancelled' });
+    await waitFor(() => expect(zeroResetBtn.disabled).toBe(false));
 
     cleanup();
-    // Already-upgraded 2-key Owner vault renders both keys read-only in Stage 1:
-    // zero [添加第二把], zero per-key [更换], and zero legacy 1-key [更换].
+    api.getVaultSettings.mockResolvedValue(
+      settingsResponse({
+        configured: true,
+        protected_count: 0,
+        key_count: 1,
+        max_keys: 2,
+        keys: [KEY_LEGACY],
+        can_add: false,
+        add_blocked_reason: 'conversion_in_flight',
+        can_change: false,
+        change_blocked_reason: 'conversion_in_flight',
+        can_reset: false,
+        reset_blocked_reason: 'conversion_in_flight',
+        is_owner: true,
+        legacy: false,
+      }),
+    );
+    await renderDialog('zh');
+    await screen.findByText(zh.vaults.settings.passkey.noteConversionInFlight);
+    expect(screen.queryByText(zh.vaults.settings.passkey.changeBlocked.conversionInFlight)).toBeNull();
+    expect((screen.getByRole('button', { name: '添加第二把' }) as HTMLButtonElement).disabled).toBe(true);
+
+    cleanup();
+    // Explicit kill switches (VITE_VAULT_TWO_PASSKEYS_MANAGE=false or VITE_VAULT_TWO_PASSKEYS_ADD=false)
+    // hide [添加第二把] and rollback note completely.
+    api.getVaultSettings.mockResolvedValue(oneKeyResp);
+    for (const [key, value] of [
+      ['VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false'],
+      ['VITE_VAULT_TWO_PASSKEYS_ADD', 'false'],
+    ] as const) {
+      vi.unstubAllEnvs();
+      vi.stubEnv(key, value);
+      await renderDialog('zh');
+      await screen.findByText('已设置 · 保护着 5 个条目');
+      expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
+      expect(screen.queryByText(zh.vaults.settings.passkey.addSecondRollbackNote)).toBeNull();
+      cleanup();
+    }
+    vi.unstubAllEnvs();
+
+    // 2-key Owner vault in default add-only mode renders both keys read-only:
+    // zero [添加第二把], zero per-key [更换], zero revoke/take-away, and zero rollback warning.
     api.getVaultSettings.mockResolvedValue(
       settingsResponse({
         configured: true,
@@ -875,6 +1010,7 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     expect(screen.getByText(/12\s*月\s*27\s*日/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
     expect(screen.queryByRole('button', { name: '更换' })).toBeNull();
+    expect(screen.queryByText(zh.vaults.settings.passkey.addSecondRollbackNote)).toBeNull();
 
     cleanup();
     // Non-owner Manager sees coarse count ONLY: zero key rows, zero buttons, zero lost link.
@@ -895,6 +1031,7 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     expect(screen.queryByText(zh.vaults.settings.passkey.noteMember)).toBeNull();
     expect(screen.queryByRole('button', { name: '更换' })).toBeNull();
     expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
+    expect(screen.queryByText(zh.vaults.settings.passkey.addSecondRollbackNote)).toBeNull();
     expect(screen.queryByRole('button', { name: '通行密钥丢了？' })).toBeNull();
   });
 

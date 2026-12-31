@@ -56,6 +56,7 @@ from .relay_families import relay_families
 from .member_declarations import record_context, record_listing
 from .migration import (
     MigrationConflictError,
+    MigrationPausedError,
     MigrationCredentialsInvalidError,
     MigrationReauthorizationRequiredError,
 )
@@ -271,6 +272,12 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
                 if status.health in {EngineHealth.NOT_INSTALLED, EngineHealth.DOWN}
                 else None
             ),
+            "download_failure_cause": (
+                status.download_failure_cause
+                if status.health in {EngineHealth.NOT_INSTALLED, EngineHealth.DOWN}
+                and status.download_failure_cause in {"offline", "disk_full", "other"}
+                else None
+            ),
             "download_progress": (
                 dict(status.download_progress)
                 if status.download_progress is not None
@@ -285,6 +292,9 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
 _INSTALL_WAITS_S = (0.25, 0.5, 1, 2, 4, 8, 15, 30)
 # From a start that could not fetch the engine to the next attempt; the last one repeats until the net is back.
 _FETCH_WAITS_S = (5, 10, 20, 40, 60, 120, 300)
+# How often an import that stopped at a silent folder looks again, and how often it tries a login it cannot confirm.
+_TAKEOVER_RETRY_S = 30
+_TAKEOVER_LOGIN_TRIES = 3
 
 
 ENGINE_DOWNLOAD_FAILED = "model_hub_engine_archive_download_failed"
@@ -304,6 +314,19 @@ def _resume_cause(error: Exception) -> str:
     return type(cause).__name__ + (f":{code}" if code is not None else "")
 
 
+def _is_disk_full_error(error: Exception) -> bool:
+    from core.dependency_network import DISK_FULL_ERRNOS
+
+    if isinstance(error, ModelHubError) and isinstance(error.data, Mapping):
+        if error.data.get("download_failure_cause") == "disk_full":
+            return True
+    cause = error.__context__ if isinstance(error, ModelHubError) and error.__context__ is not None else error
+    if getattr(cause, "download_failure_cause", None) == "disk_full":
+        return True
+    code = local_os_errno(cause)
+    return isinstance(code, int) and code in DISK_FULL_ERRNOS
+
+
 async def ensure_runtime_dependency(
     adapter: EngineAdapter,
     *,
@@ -311,6 +334,8 @@ async def ensure_runtime_dependency(
     offline: bool = False,
 ) -> EngineEnsureResult:
     """Converge the pinned engine through a controller-owned adapter."""
+
+    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
 
     ensure = getattr(adapter, "ensure_installed", None)
     if not callable(ensure):
@@ -321,10 +346,18 @@ async def ensure_runtime_dependency(
         raise ModelHubError("runtime_platform_unsupported", status=422) from None
     except EngineUnavailableError as exc:
         reason = getattr(exc, "reason", None)
+        failure_cause = getattr(exc, "download_failure_cause", None)
+        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
+        data: dict[str, Any] = {}
+        if isinstance(reason, str) and reason:
+            data["reason"] = reason
+        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
+            data["download_failure_cause"] = failure_cause
         raise ModelHubError(
             "engine_down",
             status=503,
-            data={"reason": reason} if isinstance(reason, str) and reason else None,
+            data=data or None,
             local_error_detail=local_error_detail(exc),
         ) from None
     except ModelHubError:
@@ -336,10 +369,18 @@ async def ensure_runtime_dependency(
             if isinstance(reason, str) and reason.startswith("model_hub_engine_")
             else None
         )
+        failure_cause = getattr(exc, "download_failure_cause", None)
+        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
+        data = {}
+        if safe_reason:
+            data["reason"] = safe_reason
+        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
+            data["download_failure_cause"] = failure_cause
         raise ModelHubError(
             "engine_down",
             status=503,
-            data={"reason": safe_reason} if safe_reason else None,
+            data=data or None,
             local_error_detail=local_error_detail(exc),
         ) from None
 
@@ -367,6 +408,7 @@ class _ModelHubUsageAndProbeMixin:
                 status,
                 health=EngineHealth.DOWN,
                 error_reason=self._engine_preparation_failure_reason or status.error_reason,
+                download_failure_cause=self._engine_preparation_failure_cause or status.download_failure_cause,
             )
         return status
 
@@ -393,13 +435,20 @@ class _ModelHubUsageAndProbeMixin:
 
         try:
             await _service().recover_native_migration(self)
+        except MigrationPausedError:
+            # Its assistants stay closed, the journal holds them. Everything else starts without it.
+            logger.warning("Model Hub import waits for a folder that cannot be read; its assistants stay closed until then")
+            self._finish_takeover_later()
+            return
         except (TakeoverStateError, OSError):
             # Unknown recovery state cannot authorize any native credential
             # writer or native launch. Controller recovery preserves this gate.
             self.migration_blocked_backends.update(MODEL_HUB_NATIVE_BACKENDS)
             raise ModelHubError("migration_item_conflict", status=409) from None
-        if self._runtime_resume_stopped:
-            return
+        if not self._runtime_resume_stopped:
+            self._resume_runtime_later()
+
+    def _resume_runtime_later(self) -> None:
         self._runtime_resume_authorized = True
         task = self._runtime_resume_task
         if task is None or task.done():
@@ -407,6 +456,57 @@ class _ModelHubUsageAndProbeMixin:
                 self._resume_runtime_intent(),
                 name="model-hub-runtime-resume",
             )
+
+    def _finish_takeover_later(self) -> None:
+        if not self._takeover_stopped.is_set() and (self._takeover_task is None or self._takeover_task.done()):
+            self._takeover_task = asyncio.create_task(self._finish_takeover(), name="model-hub-takeover-later")
+
+    async def _finish_takeover(self) -> None:
+        """Nobody has to press anything or start Avibe again once the folder is back."""
+
+        from vibe.native_oauth_store import NativeOAuthError
+
+        said, unconfirmed = None, 0
+        while True:
+            try:
+                await asyncio.wait_for(self._takeover_stopped.wait(), timeout=_TAKEOVER_RETRY_S)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await _service().recover_native_migration(self)
+                break
+            except MigrationPausedError:
+                continue
+            except Exception as exc:
+                left = self._open_takeover()
+                if left is None:
+                    break  # It has been brought back, and says so once.
+                # A dead login looks like a line that is down. Trying it waits for every running answer and holds up
+                # new ones meanwhile, so it ends here; his own press or a new sign-in goes on from the journal.
+                unconfirmed += isinstance(exc, ModelHubError) and any(
+                    credential["kind"] == "oauth" and credential["source_id"] not in left.get("validated_source_ids", [])
+                    for credential in left.get("credentials", [])
+                )
+                # Somebody changed what the journal holds, or a login: no later look mends that, and one at the
+                # keychain may ask the person each time.
+                if unconfirmed == _TAKEOVER_LOGIN_TRIES or isinstance(
+                    exc, (TakeoverStateError, MigrationConflictError, NativeOAuthError),
+                ):
+                    logger.exception("Model Hub import cannot be finished; its assistants stay closed")
+                    return
+                # All else passes: an engine that is down, an assistant that runs outside of Avibe just now.
+                if (error := (type(exc), str(exc))) != said:
+                    logger.warning("Model Hub import is not finished yet and is tried again", exc_info=True)
+                said = error
+        logger.info("Model Hub import that waited for a folder is settled")
+        self._resume_runtime_later()
+
+    def _open_takeover(self) -> dict | None:
+        try:
+            return self.migration_journal.load()
+        except (TakeoverStateError, OSError):
+            return {}  # Unknown is not settled.
 
     async def _resume_runtime_intent(self) -> bool | None:
         waits = iter(_INSTALL_WAITS_S)
@@ -460,7 +560,7 @@ class _ModelHubUsageAndProbeMixin:
                     return  # The service stops, or the Model Hub was switched off meanwhile.
                 if self._runtime_resume_task is asyncio.current_task():
                     self._runtime_resume_failed = True
-                    if cause == ENGINE_DOWNLOAD_FAILED:
+                    if cause == ENGINE_DOWNLOAD_FAILED or _is_disk_full_error(exc):
                         self._resume_when_the_net_is_back()
                 logger.error("Model Hub runtime resume failed; the engine is prepared on demand cause=%s", cause)
                 return
@@ -764,7 +864,10 @@ class _ModelHubUsageAndProbeMixin:
                     _service()._drop_discovered_models(source, disowned)
                 if self._inventory_fingerprint(source) != self._inventory_fingerprint(current):
                     if not self._moves_supply(previous, updated):
+                        seeded_vibey = updated.vibey_supply_pending and self._seed_vibey(updated)
                         await self._commit_synced(previous, updated)
+                        if seeded_vibey:
+                            await self._announce_vibey_seed()
                         self._record_reasoning_tier_overrides(source, overrides)
                     else:
                         # A disowned row may leave on its own when the rest of
@@ -2314,6 +2417,9 @@ class _ModelHubUsageAndProbeMixin:
             raise ModelHubError("migration_permission_needed", status=409) from None
         except (TakeoverStateError, NativeOAuthError):
             raise ModelHubError("migration_configuration_blocked", status=409) from None
+        except MigrationPausedError:
+            self._finish_takeover_later()
+            raise ModelHubError("migration_recovery_pending", status=409) from None
         except (MigrationConflictError, OSError):
             raise ModelHubError("migration_item_conflict", status=409)
         except ModelHubError as exc:

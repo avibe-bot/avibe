@@ -7,9 +7,10 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 
 from .adapter import RawCallOutcome, RawOutcomeKind
+from .stream_wire import MAX_QUOTA_RESET_SECONDS
 
 
-_MAX_RESET_WINDOW = timedelta(days=7, hours=1)
+_MAX_RESET_WINDOW = timedelta(seconds=MAX_QUOTA_RESET_SECONDS)
 _PREFIX = "anthropic-ratelimit-unified-"
 _SHARED_WINDOWS = ("5h", "7d")
 _ALLOWED = {"allowed", "allowed_warning"}

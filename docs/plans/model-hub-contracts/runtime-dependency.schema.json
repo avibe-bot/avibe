@@ -134,6 +134,10 @@
           "type": ["string", "null"],
           "description": "Machine reason token for the most recent install or preparation failure (for example model_hub_engine_archive_download_failed when the download stopped), or null when not failed. OPTIONAL."
         },
+        "download_failure_cause": {
+          "enum": [null, "offline", "disk_full", "other"],
+          "description": "Closed-list classification of the most recent engine download or unpack failure (offline, disk_full, or other), or null when not failed or installed. Carries no paths, URLs, or exception text. OPTIONAL."
+        },
         "download_progress": {
           "type": ["object", "null"],
           "required": ["downloaded_bytes"],

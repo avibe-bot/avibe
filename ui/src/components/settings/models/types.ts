@@ -918,6 +918,8 @@ export type RuntimeManifest = {
   assets: RuntimeManifestAsset[];
 };
 
+export type RuntimeDownloadFailureCause = 'offline' | 'disk_full' | 'other';
+
 export type RuntimeDownloadProgress = {
   downloaded_bytes: number;
   total_bytes?: number;
@@ -929,6 +931,8 @@ export type RuntimeDependency = {
   enabled?: boolean;
   /** Server host platform, never the browser platform. */
   host_platform?: string;
+  /** Shared engine lifecycle owner snapshot, when lifecycle is enabled. */
+  engine_lifecycle?: Record<string, unknown> | null;
   manifest: RuntimeManifest;
   status: {
     installed_version?: string | null;
@@ -938,6 +942,7 @@ export type RuntimeDependency = {
     last_check?: string | null;
     error_key?: 'settings.models.install.fail.detail' | null;
     error_reason?: string | null;
+    download_failure_cause?: RuntimeDownloadFailureCause | null;
     download_progress?: RuntimeDownloadProgress | null;
   };
 };

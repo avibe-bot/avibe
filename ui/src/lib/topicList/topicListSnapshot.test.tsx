@@ -11,6 +11,8 @@ import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
 
 import { at, projectOf, sessionOf, topicServer } from '../__fixtures__/topicServer';
 import { clearLocalSnapshots, forgetLocalSnapshots, readLocalSnapshot, setLocalSnapshotPrincipal, writeLocalSnapshot } from '../localSnapshots';
+import { beginLocalStoreRead, recordLocalStorePage } from '../localStore';
+import type { WorkbenchMessage, WorkbenchSession } from '@/context/ApiContext';
 import { readExpandedProjects, rememberExpandedProjects } from '../projectExpansionSnapshot';
 import type { TopicList } from './types';
 import { useTopicList } from './useTopicList';
@@ -321,4 +323,194 @@ it('is gone after a sign-out, with what was still waiting to be stored', async (
   setLocalSnapshotPrincipal('local');
   expect(await readLocalSnapshot('topics:list', 1, (value) => value)).toBeNull();
   expect(await readExpandedProjects()).toEqual([]);
+});
+
+it('falls back to localStore offline for root and uncached expanded projects, without polluting topics:list or leaking on 403/reader switch', async () => {
+  const storeTopic = async (id: string, projectId: string | null, minutes: number, visibility: WorkbenchSession['visibility'] = 'foreground') => {
+    const ts = at(minutes);
+    await recordLocalStorePage(
+      beginLocalStoreRead(id),
+      { kind: 'tail' },
+      {
+        messages: [{
+          id: `msg_${id}`, session_id: id, type: 'result', author: 'agent', text: `Stored ${id}`,
+          content: {}, metadata: {}, created_at: ts, updated_at: ts, delivered_at: null,
+        } as WorkbenchMessage],
+        next_before_id: null,
+      },
+      { id, project_id: projectId, scope_id: projectId, title: `Title ${id}`, visibility, pinned: false, agent_status: 'idle', last_active_at: ts, updated_at: ts, created_at: ts } as WorkbenchSession,
+      { agents: [], default_agent_name: null, can_chat: true, chat_message_font_size: null },
+    );
+  };
+
+  // First visit stores projects ['a', 'b'] with only root and 'a' opened; 'b' has no stored topics:list page.
+  const server = await visit();
+
+  // Seed localStore with a project 'b' chat, a Bot main chat (`ses_main`), and a background session.
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesboffline1', 'b', 50);
+  await storeTopic('ses_main', null, 60);
+  await storeTopic('sesbgoffline1', 'b', 70, 'background');
+  setLocalSnapshotPrincipal(null);
+
+  // Offline: list and page reads fail with a network error.
+  server.api.readTopicList = vi.fn().mockRejectedValue(new Error('offline'));
+  server.api.readTopicPage = vi.fn().mockRejectedValue(new Error('offline'));
+
+  const page = open(server);
+  await settle();
+  // Expanding project 'b' (which was never in topics:list) falls back to localStore.
+  act(() => page.list.toggle('b'));
+  await settle();
+  const groupB = page.list.group('b');
+  expect(groupB.rows?.map((row) => row.id)).toEqual(['sesboffline1']);
+  expect(groupB.rows?.[0].capabilities).toEqual({ can_chat: true, can_move: false, can_edit: false });
+  expect(groupB.error).toBe(false);
+
+  // Hiding the page never writes synthetic offline rows into topics:list.
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+  vi.restoreAllMocks();
+  await settle();
+  const saved = await readLocalSnapshot('topics:list', 1, (value) => value as { pages: Record<string, unknown> });
+  expect(saved?.pages?.b).toBeUndefined();
+
+  // Switching to another reader never shows local's stored sessions offline.
+  page.as('remote:bob');
+  await settle();
+  expect(page.list.group(null).rows).toBeNull();
+  expect(page.list.group('b').rows).toBeNull();
+  cleanup();
+
+  // Without topics:list at all, root sessions stored in localStore still open offline (excluding Bots/background).
+  await clearLocalSnapshots();
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesrootoffline1', null, 80);
+  await storeTopic('ses_main', null, 90);
+  await storeTopic('sesrootbg1', null, 95, 'background');
+  setLocalSnapshotPrincipal(null);
+  const rootOnly = open(server);
+  await settle();
+  expect(rootOnly.list.group(null).rows?.map((row) => row.id)).toEqual(['sesrootoffline1']);
+  expect(rootOnly.list.group(null).error).toBe(false);
+  cleanup();
+
+  // After a 403 refusal, painted rows are cleared and a subsequent offline error must NOT refill from localStore.
+  const refusedServer = await visit();
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesrefused1', null, 85);
+  setLocalSnapshotPrincipal(null);
+  const authErr = Object.assign(new Error('forbidden'), { status: 403 });
+  refusedServer.api.readTopicList = vi.fn()
+    .mockRejectedValueOnce(authErr)
+    .mockRejectedValueOnce(new Error('offline'));
+  const refusedPage = open(refusedServer);
+  await settle();
+  expect(refusedPage.list.group(null).rows).toBeNull();
+  act(() => refusedPage.list.reload(null));
+  await settle();
+  expect(refusedPage.list.group(null).rows).toBeNull();
+  cleanup();
+
+  // Failed Load-more on a live root keeps server cursor/hasMore intact, never writes offline rows to topics:list, and recovers cleanly.
+  const liveServer = fullServer();
+  for (let i = 2; i <= 20; i += 1) liveServer.put(`r${i + 10}`, { at: at(i) });
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesghostroot1', null, 200);
+  await storeTopic('r15', null, 5);
+  setLocalSnapshotPrincipal(null);
+  // Install the readTopicPage mock BEFORE open() copies server.api (finding C).
+  const origReadPage = liveServer.api.readTopicPage;
+  liveServer.api.readTopicPage = vi.fn()
+    .mockRejectedValueOnce(new Error('500 transient'))
+    .mockImplementation(origReadPage);
+  const livePage = open(liveServer);
+  await settle();
+  expect(livePage.list.group(null).hasMore).toBe(true);
+  act(() => livePage.list.loadMore(null));
+  await settle();
+  expect(livePage.list.group(null).rows?.some((row) => row.id === 'sesghostroot1')).toBe(true);
+  expect(livePage.list.group(null).rows?.some((row) => row.id === 'r15')).toBe(true);
+  expect(livePage.list.group(null).hasMore).toBe(true);
+  // Persisting topics:list must NOT include synthetic offline row sesghostroot1.
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+  vi.restoreAllMocks();
+  await settle();
+  const rootSaved = await readLocalSnapshot('topics:list', 1, (value) => value as { pages: Record<string, { rows: Array<{ id: string }> }> });
+  expect(rootSaved?.pages?.root?.rows.some((row) => row.id === 'sesghostroot1')).toBe(false);
+
+  // Finding B: a live stream event in an offline-appended row (r15) promotes it out of
+  // offlineRowIds so the next Load-more never strips it when it sorts above the cursor.
+  act(() => {
+    liveServer.answer('r15', 500, 'live answer in r15')();
+  });
+  await settle(600);
+  act(() => livePage.list.loadMore(null));
+  await settle();
+  expect(livePage.list.group(null).rows?.some((row) => row.id === 'sesghostroot1')).toBe(false);
+  expect(livePage.list.group(null).rows?.some((row) => row.id === 'r15')).toBe(true);
+  expect(livePage.list.group(null).rows?.length).toBeGreaterThan(8);
+  cleanup();
+
+  // Finding A: a 403 on Load-more strips offline-appended rows from live groups so they
+  // neither remain on screen nor get persisted into topics:list.
+  const refuseMoreServer = fullServer();
+  for (let i = 2; i <= 15; i += 1) refuseMoreServer.put(`r${i + 10}`, { at: at(i) });
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesghostrefuse1', null, 200);
+  setLocalSnapshotPrincipal(null);
+  refuseMoreServer.api.readTopicPage = vi.fn()
+    .mockRejectedValueOnce(new Error('502 transient'))
+    .mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+  const refuseMorePage = open(refuseMoreServer);
+  await settle();
+  act(() => refuseMorePage.list.loadMore(null));
+  await settle();
+  expect(refuseMorePage.list.group(null).rows?.some((row) => row.id === 'sesghostrefuse1')).toBe(true);
+  act(() => refuseMorePage.list.loadMore(null));
+  await settle();
+  expect(refuseMorePage.list.group(null).rows?.some((row) => row.id === 'sesghostrefuse1')).toBe(false);
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+  vi.restoreAllMocks();
+  await settle();
+  const afterRefuseSaved = await readLocalSnapshot('topics:list', 1, (value) => value as { pages: Record<string, { rows: Array<{ id: string }> }> });
+  expect(afterRefuseSaved?.pages?.root?.rows.some((row) => row.id === 'sesghostrefuse1')).toBe(false);
+  cleanup();
+
+  // Intervening archive/move mutations arriving while a failed page read runs are replayed
+  // against offline rows so archived/moved chats are never resurrected into their old place.
+  const raceServer = await visit();
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesarchivedrace1', 'b', 80);
+  await storeTopic('sesmovedrace1', 'b', 81);
+  await storeTopic('seskeptrace1', 'b', 82);
+  setLocalSnapshotPrincipal(null);
+  let failPageB: ((error: Error) => void) | null = null;
+  raceServer.api.readTopicPage = vi.fn(({ place }) => {
+    if (place === 'b') {
+      return new Promise((_, reject) => {
+        failPageB = reject;
+      });
+    }
+    return Promise.reject(new Error('offline'));
+  });
+  raceServer.api.readTopicList = vi.fn().mockRejectedValue(new Error('offline'));
+  const racePage = open(raceServer);
+  await settle();
+  act(() => racePage.list.toggle('b'));
+  await settle();
+  // While page read for 'b' is in flight, archive sesarchivedrace1 and move sesmovedrace1 to root.
+  act(() => {
+    raceServer.activity('sesarchivedrace1', 'archived');
+    raceServer.tell((handler) => handler.onSessionActivity?.({
+      session_id: 'sesmovedrace1', scope_id: null, event: 'moved', project_id: null, previous_project_id: 'b',
+    }));
+  });
+  act(() => {
+    failPageB?.(new Error('offline'));
+  });
+  await settle();
+  expect(racePage.list.group('b').rows?.map((row) => row.id)).toEqual(['seskeptrace1']);
 });

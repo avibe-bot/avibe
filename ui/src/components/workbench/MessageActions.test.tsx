@@ -47,6 +47,29 @@ const tap = (x: number, y: number, marked?: string) => {
   return { top: Number.parseFloat(top), left: Number.parseFloat(left) };
 };
 
+// Designer, 2026-12-31: standing by itself it would be a sign of a message that waits.
+it('shows the arrow of a message he can take back only with the pointer over it', () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  const scroller = { current: null as HTMLDivElement | null };
+  render(
+    <>
+      <div ref={scroller} data-testid="chat">
+        <div data-message-id="m" data-testid="row"><div data-message-bubble="" data-testid="bubble">words</div></div>
+        <div data-testid="empty" />
+      </div>
+      <MessageActions scrollRef={scroller} messageById={new Map([['m', message]])} pickFor={null} onPickFor={vi.fn()} onTakeBack={{ ids: new Set(['m']), run: vi.fn() }} />
+    </>,
+  );
+  const arrow = () => document.querySelector('[data-beside-take-back]');
+  expect(arrow()).toBeNull();
+  fireEvent.mouseOver(screen.getByTestId('bubble'));
+  expect(arrow()).not.toBeNull();
+  fireEvent.mouseOver(arrow()!);
+  expect(arrow()).not.toBeNull();
+  fireEvent.mouseOver(screen.getByTestId('empty'));
+  expect(arrow()).toBeNull();
+});
+
 describe('the bar of a message', () => {
   it('stands above a short one, wherever that is tapped', () => {
     for (const y of [301, 322, 343]) expect(tap(118, y).top).toBe(300 - 8 - HEIGHT);

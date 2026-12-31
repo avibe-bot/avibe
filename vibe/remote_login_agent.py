@@ -132,10 +132,14 @@ def _write(**facts) -> None:
     write_atomic(_path(), json.dumps(facts))
 
 
+def _record():
+    return MigrationFileLock(paths.get_state_dir() / "remote-login.lock", timeout_seconds=5)
+
+
 def _turn(attempt: str | None, before: tuple[str, ...], **facts) -> bool:
     """That attempt goes on to its next state, but only from one of ``before``. One hand at a time: a link that
     was withdrawn is never written over by the half that shows it, nor an attempt by one that has ended."""
-    with MigrationFileLock(paths.get_state_dir() / "remote-login.lock", timeout_seconds=5):
+    with _record():
         now = _read()
         if now.get("id") != attempt or now.get("state") not in before:
             return False
@@ -369,8 +373,14 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
     host, email = view["hostname"], view["account"]["email"]
     # From here on it is bound, also if it was withdrawn a moment too late.
     facts = {"id": mine, "claim": claim_id, "host": host, "email": email,
-             "organization": view.get("organization") or "", "replaces": view.get("replaces") or ""}
-    _write(state="starting", **facts, **_me())
+             "organization": view.get("organization") or "", "replaces": view.get("replaces") or "",
+             "replaces_perhaps": view.get("replaces_perhaps") is True}
+    starting = {"state": "starting", **facts, **_me()}
+    try:
+        with _record():  # Also if it was withdrawn a moment too late, or the record is gone. Nobody writes over this word.
+            _write(**starting)
+    except (MigrationLockTimeout, OSError):  # It is bound: no lock keeps Avibe from starting.
+        _write(**starting)
     started = remote_login.start_avibe(open_browser=False)
     if started:
         binding_notice.deliver_now()

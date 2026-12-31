@@ -11,7 +11,7 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => {
 
 import { isApiFetchDeadlineAbort } from '@/lib/apiFetch';
 
-import { createFriendsClient, exchangedLetterState, FriendsApiError, parseFriendFindResult, parseFriendsAnswerOutcome, parseFriendsCountSnapshot, parseFriendsEditOutcome, parseFriendsRefusal, parseFriendsSnapshot } from './friendsApi';
+import { createFriendsClient, exchangedLetterState, FriendsApiError, parseFriendDealing, parseFriendFindResult, parseFriendsAnswerOutcome, parseFriendsCountSnapshot, parseFriendsEditOutcome, parseFriendsRefusal, parseFriendsSnapshot } from './friendsApi';
 import { LETTERS_POST_DEADLINE_MS } from './lettersWire';
 
 afterEach(() => {
@@ -324,6 +324,24 @@ describe('how far a letter of ours got', () => {
     expect(exchangedLetterState('files', null, false)).toBe('waiting');
     for (const reason of ['file_changed', 'file_is_ours', 'takes_no_files', 'files_full', 'files_missing', 'not_up']) {
       expect(exchangedLetterState('failed', reason, false)).toBe('notSent');
+    }
+  });
+
+  it('parses positive late counts on a contact dealing and omits zero or invalid values', () => {
+    expect(parseFriendDealing({ bot: 'release', name: '发布负责人', letters: 5, last: '2026-12-31T10:00:00Z', late: 2 })).toEqual({
+      bot: 'release',
+      name: '发布负责人',
+      letters: 5,
+      last: '2026-12-31T10:00:00Z',
+      late: 2,
+    });
+    for (const rawLate of [undefined, null, 0, -1, 1.5, '2']) {
+      expect(parseFriendDealing({ bot: 'release', name: '发布负责人', letters: 5, last: null, late: rawLate })).toEqual({
+        bot: 'release',
+        name: '发布负责人',
+        letters: 5,
+        last: null,
+      });
     }
   });
 });

@@ -620,6 +620,7 @@ def test_missing_typed_indexes_keep_authoritative_search(engine):
             assert messages_service.search_messages(conn, query="pr") == expected
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_kway_respects_context_visibility_mask_for_indexed_and_interim_rows(engine, monkeypatch):
     """Masked rows from context_return stay hidden under both short K-way and high-frequency FTS->K-way."""
     transcript = SQLiteTranscriptStore(engine)

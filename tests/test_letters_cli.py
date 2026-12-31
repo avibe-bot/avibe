@@ -1041,7 +1041,7 @@ def test_notices_closed_line_hidden_mail_and_use_letters_skill(capsys):
     assert not (root / "skills/use-mail/SKILL.md").exists()
     skill = (root / "skills/use-letters/SKILL.md").read_text(encoding="utf-8")
     assert "vibe mail" not in skill
-    assert "description: Write letters to Bots on other Avibes (qa@harbor) and ordinary mail to people (li@acme.example), and read what they write." in skill
+    assert "description: Write letters to Bots on other Avibes (qa@harbor), with files if need be, and ordinary mail to people (li@acme.example), and read what they write." in skill
     assert "6 answers in a chain." in skill
 
     parser = cli.build_parser()

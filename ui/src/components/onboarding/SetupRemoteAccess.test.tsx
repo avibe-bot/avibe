@@ -137,7 +137,7 @@ describe('Setup · remote access', () => {
     mount();
     await waitFor(() => expect(devicesApi.rebindOffered).toHaveBeenCalled());
     fireEvent.click(screen.getByRole('button', { name: '开启远程访问' }));
-    expect(await screen.findByText(said('服务器上没有浏览器的话，在它的终端运行 vibe remote rebind。'))).toBeTruthy();
+    expect(await screen.findByText(said('服务器上没有浏览器的话，在它的终端运行 vibe remote login。'))).toBeTruthy();
   });
 
   it('says in one sentence when this address cannot turn it on, and then only goes on', async () => {

@@ -519,6 +519,12 @@ export function FriendCardView({
                 : t('contacts.mailFriends.card.dealingLetters', {
                     count: dealing.letters,
                   });
+              const lateLine =
+                dealing.late && dealing.late > 0
+                  ? t('contacts.mailFriends.card.dealingNotArrived', {
+                      count: dealing.late,
+                    })
+                  : null;
               return (
                 <ContactsRow
                   key={dealing.bot}
@@ -526,6 +532,7 @@ export function FriendCardView({
                   lead={<BotAvatar avatar={localBot?.avatar ?? null} name={partnerLabel} size={40} inList />}
                   title={partnerLabel}
                   line={line}
+                  subline={lateLine}
                   onSelect={onOpenLetters ? () => onOpenLetters(dealing.bot) : undefined}
                   hideChevron={!onOpenLetters}
                 />

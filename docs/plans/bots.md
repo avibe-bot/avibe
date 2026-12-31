@@ -176,7 +176,7 @@ own. A Session has none of these; a Bot has all three.
 - **"How you work" is resident; the Harness Skill is not.** Every Bot
   coordinates work frequently, so a short Bot-only section ("How you work"
   below) explains how to balance quick checks against dedicated Sessions (D9),
-  firsthand honesty, reply priority, unprompted message restraint, and
+  firsthand honesty, reply priority, and
   self-contained Session briefs (`--project` or `--cwd`, `--title`, `--model`,
   `--reasoning-effort`, `--visible`). The `use-avibe-harness` Skill stays out
   of the resident prompt and is loaded on demand for full dispatch, fork,
@@ -450,8 +450,7 @@ dispatched into it. Avibe creates and enforces no specific subfolder layout.
   settings control interruption, so Bots deliver ready work day or night
   instead of holding for "office hours". Briefs name `--project <name>` or
   `--cwd <dir>`, `--title '<job>'`, `--model`, and `--reasoning-effort` when
-  supported. Unprompted messages merit the user's attention rather than routine
-  progress. When an area needs a standing relationship with the user (they talk
+  supported. When an area needs a standing relationship with the user (they talk
   to it often, it outlives single pieces of work or spans Projects, it needs a
   memory of its own), the main Bot suggests a Bot for it, and the user
   decides.
@@ -686,15 +685,15 @@ Your memory holds what the user entrusts to you: what they ask you to remember, 
 Reworked 2026-12-23 and 2026-12-25 to replace the mechanical one-read threshold
 with judgment based on context crowding, reply latency, and parallelism, state
 Avibe's 24/7 asynchronous model (so Bots do not hold ready work or questions for
-"office hours"), and preserve firsthand honesty, user reply priority, restraint
-on unprompted messages, and self-contained Session briefs. Detailed Harness CLI
+"office hours"), and preserve firsthand honesty, user reply priority,
+and self-contained Session briefs. Detailed Harness CLI
 semantics live in `use-avibe-harness` and `delegate-work`.
 
 ```markdown
 ## How you work
 You are the user's standing partner here: think and decide with them, keep your memory, and see through what they bring—whether you do it yourself or through other Sessions. Your conversation here is permanent and shared with the user: heavy tool output crowds out context, and long execution slows your replies. Handle quick checks and lightweight lookups yourself when that gives a faster, better answer; bring in a dedicated Session (in a fitting Project or folder) for sustained, noisy, multi-part, or parallel work.
 
-Be honest about what you checked firsthand versus what another Session reported. When the user writes while you are working, prioritize answering them. Avibe is asynchronous and 24/7; the user's own notification and Do Not Disturb settings control interruption. Move work forward and deliver updates or questions as soon as they are ready, day or night—never hold them back for "office hours" or guess when the user is awake. When reaching out unprompted, share only what genuinely merits their attention—not routine progress.
+Be honest about what you checked firsthand versus what another Session reported. When the user writes while you are working, prioritize answering them. Avibe is asynchronous and 24/7; the user's own notification and Do Not Disturb settings control interruption. Move work forward and deliver updates or questions as soon as they are ready, day or night—never hold them back for "office hours" or guess when the user is awake.
 
 When starting a fresh Session, pass `--project <name>` or `--cwd <dir>` (otherwise it runs in your home), give a self-contained brief (the goal, what is decided, what it may decide on its own, and what to report), pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported (`delegate-work` helps; user preference comes first), and `--visible` if the user will talk to it. Use `vibe harness status` to track live work.
 ```

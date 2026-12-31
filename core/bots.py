@@ -893,17 +893,17 @@ class BotService:
         agent_name: str,
         *,
         display_name: Any,
-        avatar: Any = None,
+        avatar: Any = ...,
         authorization_context: Any = None,
     ) -> Bot:
         """Make an existing enabled Vibey Agent a Bot (D4 ``set``).
 
         Its handle is its Agent name, or the handle it had if it was a Bot before, which reconnects its Session and
-        directory (D1).
+        directory (D1). So does its avatar, unless one is given; None gives it the default.
         """
         context = require_instance_role(authorization_context, "member")
         name = _clean_display_name(display_name, required=True)
-        avatar_record = clean_emoji_avatar(avatar)
+        avatar_record = None if avatar is ... else clean_emoji_avatar(avatar)
         try:
             normalized = normalize_agent_name(agent_name)
         except ValueError as exc:
@@ -941,7 +941,7 @@ class BotService:
             record = {
                 "handle": handle,
                 "display_name": name,
-                "avatar": avatar_record if avatar is not None else previous.get("avatar"),
+                "avatar": previous.get("avatar") if avatar is ... else avatar_record,
             }
             # Setting a removed Bot again reconnects its conversation as the user left it.
             if isinstance(previous.get("hide_details"), bool):
@@ -1361,6 +1361,9 @@ class BotService:
                         )
                     else:
                         md_store.retire_queued_with_run(conn, bot.session_id, str(pending_did))
+                from storage import matters
+
+                matters.session_ended(conn, bot.session_id, how="left")
                 conn.exec_driver_sql(
                     """UPDATE run_definitions
                        SET metadata_json = json_set(
@@ -1374,7 +1377,7 @@ class BotService:
                     (bot.session_id,),
                 )
                 # What has ended and still waits to be told carries the words of a private command: only that it ended is told here.
-                from storage import background as bg_store
+                from storage import background as bg_store, background_turn_runs as bg_runs
                 from storage.job_watch_privacy import only_that_it_ended
                 from storage.models import agent_runs, run_definitions
 
@@ -1386,15 +1389,21 @@ class BotService:
                         run_definitions.c.session_id == bot.session_id,
                         func.json_valid(run_definitions.c.metadata_json) == 1,
                         func.json_type(run_definitions.c.metadata_json, "$.watch_target.partner_private") == "true",
-                        agent_runs.c.status == "queued",
+                        agent_runs.c.run_type != "watch_runtime",  # The command itself, which goes on.
+                        # Behind a long Turn it is claimed, and its words stand in the queue.
+                        agent_runs.c.status.in_(("pending", "queued", "running", "processing")),
                     )
                 ).mappings().all()
                 for run in private_job_runs:
                     told = only_that_it_ended(dict(run), run["definition_id"])
                     if run["delivery_id"]:
                         if not md_store.retire_queued_with_run(conn, bot.session_id, str(run["delivery_id"])):
+                            continue  # The partner has it already.
+                    elif run["status"] in ("running", "processing"):  # On its way into the queue, which asks whether it was cancelled.
+                        if not bg_runs.cancel_bound_run(conn, run["id"], bot.session_id, None):
                             continue
-                        told.update(id=uuid4().hex[:12], delivery_id=None)
+                    if run["delivery_id"] or run["status"] in ("running", "processing"):
+                        told.update(id=uuid4().hex[:12], delivery_id=None, status="queued", started_at=None)
                     bg_store.enqueue_run_in_connection(conn, told)
                 conn.execute(
                     update(agents)
