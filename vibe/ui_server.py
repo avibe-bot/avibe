@@ -17390,10 +17390,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
         _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
-    # ``taken``: it is on its way to the Agent or there already. Of a steer without a receipt nobody knows.
-    taken = not removed and (row["state"] in ("claimed", "pending_steer", "steering", "interrupt_waiting", "accepted")
-                             or row["state"] == "reserved" and bool(row.get("current_attempt_id")))
-    return jsonify({"removed": bool(removed), **({"taken": True} if taken else {})})
+    return jsonify({"removed": bool(removed)})
 
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
