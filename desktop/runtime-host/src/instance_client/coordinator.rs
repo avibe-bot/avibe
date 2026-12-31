@@ -487,12 +487,18 @@ impl Coordinator {
     /// Actual physical destruction retires presentation authority immediately.
     /// A subsequent shell recreation uses the existing safe-local escape owner.
     pub fn window_destroyed(&self) -> u64 {
-        let epoch = self.advance(None, false).expect("unconditional window retirement");
-        let mut inner = self.inner.lock().expect("client state");
-        inner.selection = None;
-        inner.state.consent = None;
-        inner.state.connection.pending = None;
-        inner.state.connection.status = committed_status(&inner.state);
+        let epoch = {
+            let mut inner = self.inner.lock().expect("client state");
+            let epoch = self
+                .advance_locked(&mut inner, None, false)
+                .expect("unconditional window retirement");
+            inner.selection = None;
+            inner.state.consent = None;
+            inner.state.connection.pending = None;
+            inner.state.connection.status = committed_status(&inner.state);
+            epoch
+        };
+        self.view.invalidate(epoch.value);
         epoch.value
     }
 
@@ -581,10 +587,17 @@ impl Coordinator {
         self.view.changed(&state);
     }
     fn advance(&self, expected: Option<u64>, restoring: bool) -> Result<Epoch, ClientError> {
-        let mut inner = self.inner.lock().expect("client state");
-        let epoch = self.advance_locked(&mut inner, expected, restoring)?;
-        drop(inner);
+        let (epoch, cleared) = {
+            let mut inner = self.inner.lock().expect("client state");
+            let was_restoring = inner.state.account.restoring;
+            let epoch = self.advance_locked(&mut inner, expected, restoring)?;
+            let cleared = (was_restoring && !inner.state.account.restoring).then(|| inner.state.clone());
+            (epoch, cleared)
+        };
         self.view.invalidate(epoch.value);
+        if let Some(state) = cleared {
+            self.view.changed(&state);
+        }
         Ok(epoch)
     }
     fn advance_locked(&self, inner: &mut Inner, expected: Option<u64>, restoring: bool) -> Result<Epoch, ClientError> {
@@ -909,13 +922,26 @@ impl Coordinator {
         if let Some(error) = self.credential_io.lock().await.cleanup_error.clone() {
             return Err(error);
         }
-        let mut inner = self.inner.lock().expect("client state");
-        if inner.state.generation != expected || (restoring && !inner.restore_allowed) {
-            return Err(ClientError::new("stale_generation"));
-        }
-        if !restoring {
-            inner.restore_allowed = false;
-            inner.state.account.restoring = false;
+        let cleared = {
+            let mut inner = self.inner.lock().expect("client state");
+            if inner.state.generation != expected || (restoring && !inner.restore_allowed) {
+                return Err(ClientError::new("stale_generation"));
+            }
+            if !restoring {
+                inner.restore_allowed = false;
+                if inner.state.account.restoring {
+                    inner.state.account.restoring = false;
+                    inner.state.revision += 1;
+                    Some(inner.state.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(state) = cleared {
+            self.view.changed(&state);
         }
         Ok(())
     }

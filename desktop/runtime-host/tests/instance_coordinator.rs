@@ -5130,9 +5130,9 @@ async fn startup_account_restoring_flag_is_additive_and_always_ends() {
     });
     let superseded = Coordinator::new(
         ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
-        record,
+        record.clone(),
         seeded.store.clone(),
-        empty_http,
+        empty_http.clone(),
         seeded.private.clone(),
         Arc::new(NoPasskeys),
         seeded.view.clone(),
@@ -5143,4 +5143,45 @@ async fn startup_account_restoring_flag_is_additive_and_always_ends() {
     assert!(superseded.state().runtime_projection()["account"]
         .get("restoring")
         .is_none());
+
+    // 5. A user action entering `prepare_request` (e.g. RefreshInstances while signed out)
+    // clears `restoring`, bumps `revision`, and broadcasts `view.changed` even if the action fails.
+    let view_prepare = Arc::new(View::default());
+    let prepare_case = Coordinator::new(
+        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        record.clone(),
+        seeded.store.clone(),
+        empty_http.clone(),
+        seeded.private.clone(),
+        Arc::new(NoPasskeys),
+        view_prepare.clone(),
+    );
+    let initial_rev = prepare_case.state().revision;
+    assert!(prepare_case.state().account.restoring);
+    let refused = action(&prepare_case, ClientAction::RefreshInstances).await;
+    assert!(!refused.ok);
+    assert!(!prepare_case.state().account.restoring);
+    assert!(prepare_case.state().revision > initial_rev);
+    assert!(view_prepare
+        .states
+        .lock()
+        .unwrap()
+        .last()
+        .is_some_and(|s| !s.account.restoring && s.revision > initial_rev));
+
+    // 6. `window_destroyed` clears `restoring` and bumps `revision` atomically for synchronous shell sync.
+    let destroyed_case = Coordinator::new(
+        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        record,
+        seeded.store.clone(),
+        empty_http,
+        seeded.private.clone(),
+        Arc::new(NoPasskeys),
+        Arc::new(View::default()),
+    );
+    let rev_before_destroy = destroyed_case.state().revision;
+    assert!(destroyed_case.state().account.restoring);
+    destroyed_case.window_destroyed();
+    assert!(!destroyed_case.state().account.restoring);
+    assert!(destroyed_case.state().revision > rev_before_destroy);
 }
