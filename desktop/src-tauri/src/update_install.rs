@@ -362,7 +362,7 @@ pub fn install_with_before_exit(
             }
             after_drain()?;
             if let Some(attempt) = drain.as_mut() {
-                if optional_update_ticket(app, attempt.publish(version, &executable, false)).is_none() {
+                if optional_update_ticket(app, attempt.publish(version, &executable)).is_none() {
                     drop(drain.take());
                 }
             }
@@ -541,20 +541,20 @@ pub fn install_with_before_exit(
     }
     // The helper can spend minutes preparing its backup. A busy Runtime or a
     // superseded install request at this final boundary leaves the app running.
-    let prepare = || {
+    let pin_before_exit = || {
         before_install()?;
         if let Some(attempt) = drain.as_mut() {
-            attempt.prepare();
+            attempt.pin_for_cut();
         }
         after_drain()?;
         if let Some(attempt) = drain.as_mut() {
-            if optional_update_ticket(app, attempt.publish(version, &current, true)).is_none() {
+            if optional_update_ticket(app, attempt.publish(version, &current)).is_none() {
                 drop(drain.take());
             }
         }
         Ok::<(), String>(())
     };
-    if let Err(error) = prepare() {
+    if let Err(error) = pin_before_exit() {
         child
             .kill()
             .map_err(|failure| format!("installer cancellation failed: {failure}"))?;
