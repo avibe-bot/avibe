@@ -539,7 +539,9 @@ def _ring(conn: Connection, start: Mapping[str, Any]) -> list[Mapping[str, Any]]
 
 def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> None:
     """A Session is put away, or its memory was reset (``how="reset"``): what it had in hand goes with it, whoever waited for it is
-    told, and it waits for nothing itself. After a reset it would not know what its own notes mean (Product, 2026-12-29)."""
+    told, and it waits for nothing itself. After a reset it would not know what its own notes mean (Product, 2026-12-29).
+    ``how="left"``: a partner is an ordinary chat again. Its notes were written in private topics too, and one of them would wake
+    a chat that others read."""
     for row in conn.execute(sql("DELETE FROM session_waits WHERE on_session = :sid RETURNING *"), {"sid": session_id}).mappings().all():
         if row["session_id"] != session_id and row["heard"] is None:
             _tell(conn, row["session_id"], {"kind": how, "of": session_id, "matter": row["address"].partition("/")[2], "next": _own(row)},

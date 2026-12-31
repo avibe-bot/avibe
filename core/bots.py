@@ -1358,6 +1358,9 @@ class BotService:
                 ]
                 for queued_did in queued_topic_ids:
                     md_store.retire_queued_with_run(conn, bot.session_id, queued_did)
+                from storage import matters
+
+                matters.session_ended(conn, bot.session_id, how="left")
                 conn.exec_driver_sql(
                     """UPDATE run_definitions
                        SET metadata_json = json_set(

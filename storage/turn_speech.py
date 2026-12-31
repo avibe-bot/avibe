@@ -448,7 +448,7 @@ def private_retry(conn: Connection, turn_id: str) -> bool:
     """Only server-owned Delivery history can carry private authority into a retry."""
     from storage import message_deliveries as store
 
-    if not marked(conn, turn_id):
+    if not facts(conn, turn_id).keys() & {'speaks_by_send', 'partner_private'}:
         return False
     turn = store.get_turn(conn, turn_id)
     rows = store.deliveries_for_turn(conn, turn_id)
