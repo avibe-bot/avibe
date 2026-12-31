@@ -548,7 +548,7 @@ def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> No
 
         for run, delivery in conn.execute(sql(
                 "SELECT id, delivery_id FROM agent_runs WHERE source_kind = 'callback' AND session_id = :sid AND source_actor = 'matter' "
-                "AND status IN ('pending', 'queued')"), {"sid": session_id}).all():
+                "AND status IN ('pending', 'queued', 'running', 'processing')"), {"sid": session_id}).all():  # Claimed, and still in the queue.
             if delivery is None or message_deliveries.retire_not_written(conn, session_id, delivery, reason="withdrawn", withdrawn=True):
                 cancel_bound_run(conn, run, session_id, delivery, withdraw=True)
         conn.execute(sql("DELETE FROM session_who_lines WHERE session_id = :sid"), {"sid": session_id})

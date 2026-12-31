@@ -1754,13 +1754,30 @@ def test_what_a_partner_noted_does_not_wake_the_chat_it_becomes(service, home):
         f'"papers" of {sid} has ended: it is no partner any more; ask it again if you still need this')
 
 
-@pytest.mark.parametrize("in_the_queue", [False, True])
-def test_a_note_on_its_way_does_not_reach_the_chat_the_partner_becomes(service, home, in_the_queue):
-    """It has come due, and waits behind a long Turn of the partner: as a Run, and then as an input in the queue."""
+def claimed(run, sid, words=None):
+    """The road of the product: its Run is claimed, and then its words wait in the queue behind the Turn that is running."""
+    from storage import message_deliveries
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.background_turn_runs import attach_agent_run_delivery_in_connection
+
+    store = SQLiteBackgroundTaskStore()
+    assert store.claim_pending_run(run, started_at="2026-12-31T00:00:01Z")
+    if words is None:
+        return None
+    with store.engine.begin() as conn:
+        row = message_deliveries.enqueue_queued(conn, scope_id=None, session_id=sid, text=words, author_id="local", message_kind="original")
+        assert attach_agent_run_delivery_in_connection(conn, run, session_id=sid, delivery_id=row["id"])
+        assert conn.exec_driver_sql("SELECT status FROM agent_runs WHERE id=?", (run,)).scalar() == "running"
+    return row["id"]
+
+
+@pytest.mark.parametrize("how_far", ["a Run", "claimed", "in the queue"])
+def test_a_note_on_its_way_does_not_reach_the_chat_the_partner_becomes(service, home, how_far):
+    """It has come due, and waits behind a long Turn of the partner."""
     from datetime import datetime, timezone
 
     from core.handlers.matter_news import MatterNews
-    from storage import matters, message_deliveries
+    from storage import matters
     from storage.background import SQLiteBackgroundTaskStore
     from vibe.authorization import instance_owner_context
 
@@ -1781,19 +1798,18 @@ def test_a_note_on_its_way_does_not_reach_the_chat_the_partner_becomes(service, 
     lane = MatterNews(SimpleNamespace(request_store=SimpleNamespace(sqlite_backend=SQLiteBackgroundTaskStore()), _wake_runtime_work=lambda _: None,
                                       _t=lambda key, **_: key))
     lane._tell({"id": news, "session_id": sid})
-    with service.engine.begin() as conn:
+    with service.engine.connect() as conn:
         [(run, words)] = conn.exec_driver_sql("SELECT id, prompt FROM agent_runs WHERE session_id=? AND status='queued'", (sid,)).all()
-        assert words == "ZZprivatePlan"
-        if in_the_queue:
-            row = message_deliveries.enqueue_queued(conn, scope_id=None, session_id=sid, text=words, author_id="matter", message_kind="original")
-            conn.exec_driver_sql("UPDATE agent_runs SET delivery_id=? WHERE id=?", (row["id"], run))
+    assert words == "ZZprivatePlan"
+    if how_far != "a Run":
+        claimed(run, sid, words if how_far == "in the queue" else None)
 
     service.remove_bot(bot.handle, authorization_context=owner)
 
     with service.engine.connect() as conn:
         [(state, prompt)] = conn.exec_driver_sql("SELECT status, prompt FROM agent_runs WHERE session_id=?", (sid,)).all()
         waiting = conn.exec_driver_sql("SELECT state, coalesce(dispatch_text, '') FROM message_deliveries WHERE session_id=?", (sid,)).all()
-        assert (state, prompt) == ("canceled", None) and [tuple(row) for row in waiting] == ([("retired", "")] if in_the_queue else [])
+        assert (state, prompt) == ("canceled", None) and [tuple(row) for row in waiting] == ([("retired", "")] if how_far == "in the queue" else [])
         assert not conn.exec_driver_sql("SELECT count(*) FROM session_who_lines WHERE session_id=?", (sid,)).scalar()
 
 
@@ -2183,23 +2199,23 @@ def test_after_the_return_a_private_command_says_only_that_it_ended(service, hom
             )
         )
 
-        # One stands in the chat's queue already, with its words in the Delivery.
+        # One stands in the chat's queue already, with its words in the Delivery, and one is just on its way there.
         from storage import message_deliveries
 
-        waiting = message_deliveries.enqueue_queued(
-            conn, scope_id=None, session_id=sid, text="PRIVATE_IN_THE_QUEUE", author_id="local", message_kind="original",
-        )
-        conn.execute(agent_runs.insert().values(
-            id="run_priv_job_in_queue", run_type="watch", definition_id=watch2_id, session_id=sid, status="queued", delivery_id=waiting["id"],
-            prompt="PRIVATE_IN_THE_QUEUE", metadata_json='{"watch_failure_detail": "PRIVATE_DETAIL"}', created_at=now, updated_at=now,
-        ))
+        for run in ("run_priv_job_in_queue", "run_priv_job_claimed"):
+            conn.execute(agent_runs.insert().values(
+                id=run, run_type="watch", definition_id=watch2_id, session_id=sid, status="queued",
+                prompt="PRIVATE_IN_THE_QUEUE", metadata_json='{"watch_failure_detail": "PRIVATE_DETAIL"}', created_at=now, updated_at=now,
+            ))
+    waiting = claimed("run_priv_job_in_queue", sid, "PRIVATE_IN_THE_QUEUE")
+    claimed("run_priv_job_claimed", sid)
 
     # Return partner to the shared Project: the queued run keeps its place and loses the words.
     service.remove_bot(bot.handle, authorization_context=owner)
     with service.engine.connect() as conn:
-        assert message_deliveries.get_delivery(conn, waiting["id"])["state"] == "retired"
+        assert message_deliveries.get_delivery(conn, waiting)["state"] == "retired"
         runs = conn.execute(select(agent_runs).where(agent_runs.c.definition_id == watch2_id)).mappings().all()
-        assert sorted(run["status"] for run in runs) == ["canceled", "queued", "queued"]
+        assert sorted(run["status"] for run in runs) == ["canceled", "canceled", "queued", "queued", "queued"]
         assert all("PRIVATE" not in str(dict(run)) and run["delivery_id"] is None for run in runs if run["status"] == "queued")
 
     with service.engine.connect() as conn:
