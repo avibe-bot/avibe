@@ -4376,7 +4376,7 @@ def test_runtime_prepare_strict_does_not_report_policy_skip_as_ready(monkeypatch
 
 @pytest.mark.parametrize(
     ("rest_works", "part"),
-    [(True, {}), (False, {"ripgrep": {"ok": False}}), (False, {"avault": {"skipped": True, "reason": "offline"}})],
+    [(True, {}), (False, {"ripgrep": {"ok": False}}), (False, {"avault": {"ok": True, "skipped": True, "reason": "offline"}})],
 )
 @pytest.mark.parametrize(
     ("reason", "words", "then"),
