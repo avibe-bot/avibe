@@ -187,8 +187,8 @@ def round_of(where, name):
         must(len(text) > 80 and not re.search("could not be read|Loading|加载中", text), f"{name}: the page stands")
         must(all("409" in r[1] if isinstance(r[1], str) else len(r[1]) > 1 for r in results), f"{name}: a look that failed is an error or names what is missing, never an empty list")
         if where == "/setup":
-            print(f"    THE PAGE {where} after 15 s: {WHILE.get(name, '')[:700]!r}", flush=True)
-            must(bool(re.search(QUIET, WHILE.get(name, ""))), f"{name}: the quiet line stands there while the disk is silent")
+            print(f"    THE PAGE {where} after 15 s: {WHILE.get(f"{name}-2-silent", '')[:700]!r}", flush=True)
+            must(bool(re.search(QUIET, WHILE.get(f"{name}-2-silent", ""))), f"{name}: the quiet line stands there while the disk is silent")
             must(not re.search(QUIET, text), f"{name}: it is gone by itself, half a minute after the disk is back")
     took, after = scan()
     must(after == before, f"{name}: the disk answers again, the same is found under the same names after {took} s" + ("" if after == before else f": {after}"))
