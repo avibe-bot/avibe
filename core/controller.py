@@ -1186,6 +1186,8 @@ class Controller:
                 wait_for_owner_recovery=True,
             )
 
+        in_order = self._behind_stops()  # One for the word and the command: the next message waits for either.
+
         # Command handlers dict
         # Admin protection for "set_cwd" and "settings" is now handled by
         # the centralized auth pipeline (core.auth.check_auth) in IM entry points.
@@ -1198,7 +1200,9 @@ class Controller:
             "setup": inbound(self.command_handler.handle_setup),
             "settings": inbound(self.settings_handler.handle_settings),
             "agent": inbound(self.settings_handler.handle_routing),
-            "stop": inbound(self.command_handler.handle_im_stop),
+            "stop": self._dispatch_im_message_to_controller_loop(
+                self._stop_by_command, wait_for_owner_recovery=True, in_order=in_order, is_stop=lambda *_: True
+            ),
             "bind": inbound(self.command_handler.handle_bind),
         }
 
@@ -1217,6 +1221,7 @@ class Controller:
             on_message=self._dispatch_im_message_to_controller_loop(
                 _on_im_message,
                 wait_for_owner_recovery=True,
+                in_order=in_order,
             ),
             on_command=command_handlers,
             on_callback_query=inbound(self.message_handler.handle_callback_query),
@@ -1304,16 +1309,26 @@ class Controller:
 
         return _in_order
 
+    async def _stop_by_command(self, context, args=""):
+        """The adapter is gone from it by the time it can fail, so a failure is told him from here."""
+        try:
+            await self.command_handler.handle_im_stop(context, args)
+        except Exception:
+            logger.exception("The stop command failed")
+            await self.command_handler._say_stop_failed(context)
+
     def _dispatch_im_message_to_controller_loop(
         self,
         callback,
         *,
         wait_for_owner_recovery: bool = False,
+        in_order=None,
+        is_stop=BaseIMClient.is_stop_word,
     ):
         tracked_platforms = {"telegram", "wechat"}  # Their adapters wait for each message, and so keep the order themselves.
-        in_order = self._behind_stops()
+        in_order = in_order or self._behind_stops()
 
-        async def _wrapped(context, text, *args, **kwargs):
+        async def _wrapped(context, text="", *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
                     return await self._invoke_inbound(callback, context, text, *args, **kwargs)
@@ -1324,7 +1339,7 @@ class Controller:
                 return await self._run_on_controller_loop(_invoke)
             room = INBOUND_ROOM.get() or f"{context.channel_id}:{context.thread_id or ''}:{context.user_id}"
             # The Stop is noted at its first step, before it waits for a recovery that the next message may find done.
-            self._schedule_controller_callback(in_order, (platform, room), BaseIMClient.is_stop_word(context, text), _invoke)
+            self._schedule_controller_callback(in_order, (platform, room), is_stop(context, text), _invoke)
             return None
 
         return _wrapped

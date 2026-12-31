@@ -310,10 +310,11 @@ def test_setup_callbacks_gates_work_admission_but_not_runtime_evidence():
         )
     )
     controller._dispatch_im_message_to_controller_loop = Mock(
-        side_effect=lambda target, *, wait_for_owner_recovery=False: (
+        side_effect=lambda target, *, wait_for_owner_recovery=False, in_order=None, is_stop=None: (
             "message",
             target,
             wait_for_owner_recovery,
+            in_order,
         )
     )
 
@@ -322,7 +323,9 @@ def test_setup_callbacks_gates_work_admission_but_not_runtime_evidence():
     assert all(value[2] is True for value in registered["on_command"].values())
     # `/agent` opens the Agent settings the button does, on every platform.
     assert registered["on_command"]["agent"][1] is open_routing
-    assert registered["on_message"][0::2] == ("message", True)
+    assert registered["on_message"][0] == "message" and registered["on_message"][2] is True
+    # The word and the command keep one order: the next message waits for either.
+    assert registered["on_command"]["stop"][3] is registered["on_message"][3] is not None
     for name in (
         "on_callback_query",
         "on_settings_update",
