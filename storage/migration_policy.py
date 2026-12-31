@@ -405,8 +405,8 @@ def _emitted_operations(tree: ast.Module, *, startup: bool = False) -> list[ops.
                     raise UnprovenMigration("add_column guard must inspect the exact target column")
         else:
             if "sqlite_autoincrement" in kwargs and not (
-                args[0] == "agent_messages" and kwargs["sqlite_autoincrement"] is True
-                and isinstance(args[1], sa.Column) and args[1].name == "number"
+                (args[0], getattr(args[1], "name", None)) in (("agent_messages", "number"), ("sync_changes", "seq"))
+                and kwargs["sqlite_autoincrement"] is True and isinstance(args[1], sa.Column)
                 and args[1].primary_key and type(args[1].type) is sa.Integer
             ):
                 raise UnprovenMigration("unclassified SQLite autoincrement table")
@@ -414,13 +414,49 @@ def _emitted_operations(tree: ast.Module, *, startup: bool = False) -> list[ops.
         emitted.append(operation)
     if not emitted:
         raise UnprovenMigration("no proven additive operations")
-    if any(isinstance(item, ops.CreateTableOp) and item.table_name == "message_search_words" for item in emitted):
+    if any(isinstance(item, ops.CreateTableOp) and item.table_name in ("sync_state", "sync_changes") for item in emitted):
+        _validate_room_journal(emitted)
+    elif any(isinstance(item, ops.CreateTableOp) and item.table_name == "message_search_words" for item in emitted):
         _validate_words_copy_operations(emitted)
     elif any(isinstance(item, ops.CreateTableOp) and item.table_name == "definition_revisions" for item in emitted):
         _validate_definition_revisions_operations(emitted)
     else:
         _validate_search_journal_operations(emitted)
     return emitted
+
+
+def _validate_room_journal(operations: list[ops.MigrateOperation]) -> None:
+    """Only two new independent tables, their lookup indexes, seed and frozen triggers."""
+    from storage.sync_schema import SEED, TRIGGERS
+
+    tables = (
+        ("sync_state", ("id", "incarnation", "floor_seq")),
+        ("sync_changes", ("seq", "kind", "session_id", "entity_id", "message_type", "changed_at")),
+    )
+    indexes = (("ix_sync_session_seq", ["session_id", "seq"]),
+               ("ix_sync_latest", ["session_id", "entity_id", "kind", "message_type"]))
+    if len(operations) != 5 + len(TRIGGERS):
+        raise UnprovenMigration("expected the complete room journal")
+    for op, (name, names) in zip(operations[:2], tables):
+        if not (isinstance(op, ops.CreateTableOp) and op.table_name == name
+                and op.kw == ({"sqlite_autoincrement": True} if name == "sync_changes" else {})
+                and len(op.columns) == len(names)):
+            raise UnprovenMigration("unclassified room journal table")
+        for col, key in zip(op.columns, names):
+            integer = key in ("seq", "id", "floor_seq", "changed_at")
+            if not (_column_safe(col, independent=True) and col.name == key
+                    and type(col.type) is (sa.Integer if integer else sa.Text)
+                    and col.primary_key is (key in ("seq", "id")) and not col.unique
+                    and col.nullable is (key in ("session_id", "entity_id", "message_type"))
+                    and col.server_default is None):
+                raise UnprovenMigration("unclassified room journal column")
+    for op, (name, keys) in zip(operations[2:4], indexes):
+        if not (isinstance(op, ops.CreateIndexOp) and op.table_name == "sync_changes" and op.index_name == name
+                and op.columns == keys and op.unique is False and not op.kw):
+            raise UnprovenMigration("unclassified room journal index")
+    for op, sql in zip(operations[4:], (SEED, *TRIGGERS)):
+        if not isinstance(op, ops.ExecuteSQLOp) or " ".join(op.sqltext.split()) != sql:
+            raise UnprovenMigration("unclassified room journal trigger or seed")
 
 
 def _validate_search_journal_operations(operations: list[ops.MigrateOperation]) -> None:

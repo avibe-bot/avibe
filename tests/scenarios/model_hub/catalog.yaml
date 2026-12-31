@@ -45,6 +45,7 @@ capability:
     - tests/test_model_hub_inference_wait.py
     - tests/test_model_hub_retry_advice.py
     - tests/test_model_hub_google_quota.py
+    - tests/test_model_hub_person_asks.py
     - tests/test_model_hub_retry_policy.py
     - tests/test_model_hub_unlisted_backoff.py
     - tests/test_model_hub_retry_lifecycle.py
@@ -1040,6 +1041,69 @@ scenarios:
     kind: recovery
     layer: e2e
     test: tests/e2e/test_model_hub_google_quota.py::test_a_chat_with_every_google_source_used_up_goes_on_by_itself
+  - id: MH-PERSON-ASKS-001
+    name: A person's message asks a used-up Source once before its reset, and an answer ends the wait for everybody
+    status: covered
+    kind: recovery
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_an_early_answer_ends_the_wait_for_everybody
+    related_tests:
+      - tests/test_model_hub_person_asks.py::test_the_native_programs_ask_once_too
+      - tests/test_person_began_turn.py::test_only_a_new_message_of_a_person_opens_a_question
+  - id: MH-PERSON-ASKS-002
+    name: A refused question costs one call and moves the wait only by a new time the provider names
+    status: covered
+    kind: recovery
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_a_refused_question_moves_the_wait_only_by_a_new_time
+  - id: MH-PERSON-ASKS-003
+    name: A refusal in the same moment as the Turn is not older, so the Source is not asked
+    status: covered
+    kind: guard
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_a_refusal_in_the_same_moment_as_the_turn_is_not_older
+  - id: MH-PERSON-ASKS-004
+    name: Without a quick answer to who wrote, the message ends as it does without the question
+    status: covered
+    kind: guard
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_without_a_quick_yes_nobody_is_asked
+  - id: MH-PERSON-ASKS-005
+    name: Chats that write together share one question and its answer
+    status: covered
+    kind: recovery
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_chats_that_ask_together_share_one_answer
+  - id: MH-PERSON-ASKS-006
+    name: Whoever waits too long for another chat's question gets the waiting line with the known time
+    status: covered
+    kind: recovery
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_who_waits_too_long_for_the_question_still_gets_the_waiting_line
+  - id: MH-PERSON-ASKS-007
+    name: Stop while the question is out frees the trial slot and leaves the wait standing
+    status: covered
+    kind: recovery
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_stop_gives_the_slot_back
+  - id: MH-PERSON-ASKS-008
+    name: A person who writes in the very chat that waits is answered once and the cut work goes on once, or hears one line with the new time
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_google_quota.py::test_a_person_who_writes_in_the_waiting_chat_asks_google_once
+  - id: MH-PERSON-ASKS-009
+    name: An engine that goes away under a person's question leaves the waiting line and a free trial slot
+    status: covered
+    kind: recovery
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_an_engine_that_goes_away_leaves_the_wait_and_a_free_slot
+  - id: MH-PERSON-ASKS-010
+    name: A call admitted after the wait ended is not sent again when the engine loses it
+    status: covered
+    kind: guard
+    layer: unit
+    test: tests/test_model_hub_person_asks.py::test_an_ordinary_call_that_is_lost_is_not_sent_again
   - id: MH-RETRY-EVIDENCE-001
     name: Unknown buffered success passes through without proving recovery
     status: covered

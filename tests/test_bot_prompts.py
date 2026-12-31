@@ -168,7 +168,7 @@ def test_roster_prompt_matches_plan_drafts_and_teaches_one_reporting_mechanism()
     prompt = (root / "core/prompts/harness-agents.md").read_text()
     assert prompt == roster + "\n\n" + mentions + "\n"
     assert "--callback" not in prompt and "--no-callback" not in prompt
-    assert "read receipt" not in prompt and "--no-reply" in prompt
+    assert "read receipt" not in prompt and "--ask" in prompt
 
 
 @pytest.mark.parametrize("source,heading", [
@@ -256,10 +256,10 @@ def test_every_bot_always_passes_a_model_and_effort(bot):
     assert "`delegate-work` helps; user preference comes first" in shared
 
 
-def test_a_bot_reads_of_no_reply_once():
+def test_a_bot_reads_once_how_to_ask():
     """The Bot section does not repeat what the roster says of it."""
     text = "".join(_blocks(enabled_agents=_ROSTER, bot=_CSO).values())
-    assert text.count("`--no-reply`") == 1 and "read receipt" not in text
+    assert text.count("`--ask`") == 1 and "--no-reply" not in text and "read receipt" not in text
 
 
 def test_bots_get_no_messaging_guidance_in_their_system_prompt():

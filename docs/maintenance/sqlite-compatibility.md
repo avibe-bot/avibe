@@ -497,7 +497,7 @@ stays because the predecessor still pins it.
 Existing-table uniqueness, foreign keys, checks, generated columns, other expression
 indexes, rowid-alias-shadowing columns, general triggers, raw SQL, helpers,
 conditionals, rebuilds, other drops, renames, unknown constructors/options and module-level
-work are not proven. Two trigger bundles are the exception, each matched word for
+work are not proven. The trigger bundles below are exceptions, each matched word for
 word together with its new independent tables. The Message-search journal writes
 bounded ids only and does not invoke FTS; the optional index is built after
 readiness. See [the search contract](../plans/message-search-fts5.md) and its real
@@ -506,7 +506,17 @@ old-writer, crash/resume and negative-classifier tests. The copy of the words
 in the same transaction. It deletes the id first and takes any text, so it cannot
 refuse a write that `messages` accepts; what was there before is copied after
 readiness. `vibe data query` searches `transcript` by a word through it, and no one
-reads it directly. Its tests are `tests/test_message_search_words.py`. Type sizes/precision must be literal
+reads it directly. Its tests are `tests/test_message_search_words.py`.
+The definition revision counter records writes to `run_definitions` by type.
+The room journal (`storage/sync_schema.py`, `tests/test_room_journal.py`)
+adds only `sync_changes` and a generation/floor singleton. The former takes
+nullable ids and types from old writers. A trigger replaces invalidations for
+the exact same room, entity, kind and type by indexed deletion. No existing
+rows are read or rewritten on upgrade. A rollback without downgrade still
+journals writes but does not prune them until maintenance resumes. Downgrade
+drops only these triggers and two tables; recreation resets every sync cursor.
+
+Type sizes/precision must be literal
 integers: SQLAlchemy accepting a
 string constructor argument does not make its emitted DDL safe. A function or
 module annotation/default that could run code is also not proof. Extend this allowlist

@@ -142,6 +142,10 @@ class JobOutput:
         return self._offset != 0
 
     @property
+    def never_began(self) -> bool:
+        return self._jobs.never_began(self._job_id)
+
+    @property
     def path(self) -> str:
         return self._jobs.output_path(self._job_id)
 
