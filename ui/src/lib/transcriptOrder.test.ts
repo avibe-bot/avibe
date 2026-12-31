@@ -160,6 +160,16 @@ describe('mergeAnchorWindow', () => {
 });
 
 describe('mergeById', () => {
+  // A chat opened from the Inbox first shows the words its card carries, without files or buttons.
+  it("puts the server's row in the place of one drawn from an Inbox card, whatever was put on it meanwhile", () => {
+    const card = { ...mk('m1', t(1)), text: 'Ready', content: {}, projection: 'inbox_card' } as unknown as WorkbenchMessage;
+    const row = { ...mk('m1', t(1)), text: 'Ready', content: { quick_replies: ['Yes', 'No'] } } as unknown as WorkbenchMessage;
+    expect(mergeById([{ ...card }], [row])).toEqual([row]);
+    const reactions = [{ emoji: '👍', by: 'user', mine: true }] as unknown as WorkbenchMessage['reactions'];
+    expect(mergeById([{ ...card, reactions, reactions_count: 1 }], [row])).toEqual([expect.objectContaining({ content: row.content, reactions, reactions_count: 1 })]);
+    expect(insertMessageOrdered([card], row)).toEqual([row]);
+  });
+
 
   it('dedupes by id and sorts into durable order', () => {
     const existing = [mk('p1', t(1))];
