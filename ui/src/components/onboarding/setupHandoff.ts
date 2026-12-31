@@ -34,8 +34,9 @@ const FADING: Partial<Record<SetupScreenId, { selector: string; duration: number
   ],
 };
 
-/** A card without a border has the text's colour as its border colour: the flying one would land in a dark frame. */
-const borderOf = (style: CSSStyleDeclaration) => (Number.parseFloat(style.borderTopWidth) > 0 ? style.borderColor : 'transparent');
+/** A side without a border has the text's colour as its border colour: the flying card would land in a dark frame. */
+const borderOf = (style: CSSStyleDeclaration) => (['Top', 'Right', 'Bottom', 'Left'] as const)
+  .map((side) => (Number.parseFloat(style[`border${side}Width`]) > 0 ? style[`border${side}Color`] : 'transparent')).join(' ');
 
 function capturePiece(element: HTMLElement): Piece {
   const node = element.cloneNode(true) as HTMLElement;
