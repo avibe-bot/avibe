@@ -64,6 +64,7 @@ const canonicalCode = (code: string, operation: Operation): SignInErrorCode => {
     case 'provider_server_error':
     case 'provider_denied':
     case 'provider_failed':
+    case 'credentials_unavailable':
       return code;
     // A refused code (native's 403 verification_invalid, 400 invalid) on a code step is the code,
     // not the network; a provider's refusal keeps its own wording.
