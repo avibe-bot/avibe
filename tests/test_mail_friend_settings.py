@@ -670,6 +670,9 @@ def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monke
     # Not counted: waits for user press on Send (state="asks" or reason="asks_*").
     set_receipt(homes.send("bob").letter_id, state="asks", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason="asks_stranger")
     set_receipt(homes.send("bob").letter_id, state="waiting", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason="asks_stranger")
+    # Not counted: tried and got no answer (uncertain — may already have arrived).
+    uncertain = homes.send("bob")
+    set_receipt(uncertain.letter_id, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=late_at, accepted_at=None, reason=None)
     # Not counted: ended (refused, taken_back).
     set_receipt(homes.send("bob").letter_id, state="failed", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason="refused")
     set_receipt(homes.send("bob").letter_id, state="failed", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason="taken_back")
@@ -686,6 +689,10 @@ def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monke
     assert dealing("bob@two", "alice")["late"] == 4
     assert dealing("bob@two", "bob")["late"] == 1
     assert dealing("carol@two", "alice")["late"] == 1
+
+    # Once a tried letter is confirmed accepted by avibe.bot (and >10m old), it counts as late.
+    homes.store("One").finish(uncertain.letter_id)
+    assert dealing("bob@two", "alice")["late"] == 5
 
     # 3. Query plan reads open receipts via outbox state/accepted indexes, never scanning mail_letters.
     book = Friends(homes.store("One"))
