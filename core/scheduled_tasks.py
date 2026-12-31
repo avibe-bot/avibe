@@ -78,6 +78,7 @@ from core.scheduled_restart import scheduled_clock_hold
 from core import failure_notices
 from core.folder_health import read_folder
 from core.backend_failure import emit_replayed_backend_failure
+from core.agent_path import with_managed_tools
 from core.caller_context import background_command_env
 from core.command_runner import (
     SupervisedCommandStartupError,
@@ -6723,12 +6724,12 @@ class ScheduledTaskService:
                         self._require_command_worker_record, execution_id, identity
                     ),
                     max_output_bytes=COMMAND_TASK_OUTPUT_CAP_BYTES,
-                    env=background_command_env(
+                    env=await with_managed_tools(background_command_env(
                         session_id=task.session_id,
                         source="scheduled_task",
                         metadata=task.metadata,
                         run_id=execution_id,
-                    ),
+                    )),
                 )
             except SupervisedCommandStartupError as exc:
                 # Its own clause, BEFORE the broad one: the class subclasses
