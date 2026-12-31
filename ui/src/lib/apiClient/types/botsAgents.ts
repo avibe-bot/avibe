@@ -1,4 +1,4 @@
-import type { AgentBotSummary, BotMatter, BotRooms, BotTurnError } from '../../bots';
+import type { AgentBotSummary, BotAvatar, BotMatter, BotRooms, BotTurnError } from '../../bots';
 import type { HarnessDefinitionHealth, HarnessLifecycleState } from './harness';
 import type { SessionSpeed } from './settings';
 
@@ -63,6 +63,8 @@ export type VibeAgentBrief = {
   updated_at: string;
   /** The Bot this Agent is, if any (docs/plans/bots.md D1). Absent on older servers. */
   bot?: AgentBotSummary | null;
+  /** The Bot it was until its role was removed: setting it again brings that one back. Absent on older servers. */
+  former_bot?: { handle: string; display_name: string; avatar: BotAvatar | null } | null;
   /** Saved display name for user-added ACP backends (preserves original casing). */
   backend_display_name?: string | null;
   /** Optional capability flags for user-added ACP backends. */

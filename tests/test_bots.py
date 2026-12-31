@@ -284,6 +284,11 @@ def test_removing_hides_and_setting_again_reconnects(service, home):
     assert _session(bot.session_id)["status"] == "active"
     assert (home / "bots" / bot.handle / ".git").is_dir()
 
+    # Agent lists say which Bot it was, so that it can be offered under its own name and face again.
+    former = service.store.get(bot.agent.name).to_dict()
+    assert former["bot"] is None
+    assert former["former_bot"] == {"handle": bot.handle, "display_name": "Researcher", "avatar": None}
+
     # Its Agent can be renamed once it is no longer a Bot; setting it again still reconnects the old handle.
     service.store.rename(bot.agent.name, "scholar")
     again = service.set_bot("scholar", display_name="Scholar")

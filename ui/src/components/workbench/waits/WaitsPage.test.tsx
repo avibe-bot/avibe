@@ -923,6 +923,13 @@ describe('WaitsPage', () => {
     expect(await screen.findByText('当前视图没有匹配的任务。请清除筛选或搜索。')).toBeTruthy();
   });
 
+  it.each([['已暂停', '没有暂停的。'], ['已结束', '没有已结束的。']])('says of an empty %s that it holds nothing', async (tab, words) => {
+    apiRef.current = createFakeApi(makeWaitsResult([], { counts: { waiting: 4, problem: 0, paused: 0, finished: 0 } }));
+    renderWaitsPage();
+    fireEvent.click(await screen.findByRole('tab', { name: new RegExp(tab) }));
+    expect(await screen.findByText(words)).toBeTruthy();
+  });
+
   it('says how many each group holds, once the server has said it', async () => {
     const api = createFakeApi(makeWaitsResult([makeWaitRow()], { counts: { waiting: 12, problem: 2, paused: 3, finished: 1156 } }));
     apiRef.current = api;

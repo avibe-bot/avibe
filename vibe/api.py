@@ -2427,6 +2427,7 @@ def _vibe_agent_payload(agent, *, brief: bool = False, remote_safe: bool = False
             "updated_at": payload["updated_at"],
             # The Bot this Agent is, if any (``docs/plans/bots.md`` D1): handle and display name.
             "bot": payload["bot"],
+            "former_bot": payload["former_bot"],
         }
         if remote_safe:
             projected.update(

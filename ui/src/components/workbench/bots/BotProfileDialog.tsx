@@ -137,9 +137,11 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
   }, [api, createRefreshSignal]);
 
   // The existing-Agent tab's display name starts as the Agent's name until the user types one.
+  // One that was a Bot before comes back as that Bot, under the name it had.
+  const formerBot = tab === 'agent' ? pickedAgent?.former_bot ?? null : null;
   const nameTouchedRef = useRef(Boolean(editing));
   useEffect(() => {
-    if (tab === 'agent' && pickedAgent && !nameTouchedRef.current) setName(pickedAgent.name);
+    if (tab === 'agent' && pickedAgent && !nameTouchedRef.current) setName(pickedAgent.former_bot?.display_name || pickedAgent.name);
   }, [tab, pickedAgent]);
 
   // An unsaved upload's preview URL is released when it is replaced or the form closes.
@@ -325,7 +327,7 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
       ? { kind: 'emoji' as const, emoji: avatar.emoji, hue: avatar.hue }
       : avatar.kind === 'keep'
         ? editing?.avatar ?? null
-        : null;
+        : formerBot?.avatar ?? null;
   const avatarName = name.trim() || (editing ? displayName(editing) : '') || (tab === 'agent' ? pickedAgent?.name ?? '' : '');
   const hasNonDefaultAvatar = avatar.kind === 'emoji' || avatar.kind === 'image'
     || (avatar.kind === 'keep' && Boolean(editing?.avatar) && editing?.avatar?.kind !== 'mascot');
@@ -514,7 +516,7 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
               {request.kind === 'edit' && editing ? (
                 <HandleLine handle={editing.handle} note={t('bots.dialog.handleFrozen')} locked />
               ) : tab === 'agent' && pickedAgent ? (
-                <HandleLine handle={agentNameHandle(pickedAgent.name)} note={t('bots.dialog.handleLocked')} locked />
+                <HandleLine handle={formerBot?.handle ?? agentNameHandle(pickedAgent.name)} note={t('bots.dialog.handleLocked')} locked />
               ) : handleEdited || handleDraft !== null ? (
                 <div className="flex flex-col gap-1">
                   <div className="flex items-center gap-1.5">
