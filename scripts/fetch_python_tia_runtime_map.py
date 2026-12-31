@@ -12,7 +12,7 @@ to `--out`.
 On any API error, timeout, missing token, stale/unverifiable ancestry, drifted
 global invalidator, or corrupt artifact, removes `--out`, logs one concise
 fallback line to stderr, and exits 0 so `changes` falls back cleanly to
-static-AST TIA / full 8 shards without ever failing the workflow.
+static-AST TIA / all shards without ever failing the workflow.
 
 Stdlib-only: runs in `changes` before third-party Python dependencies exist.
 """

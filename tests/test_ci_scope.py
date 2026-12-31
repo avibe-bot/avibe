@@ -222,10 +222,10 @@ def test_real_unit_matrix_evidence_count_matches_pr_and_master():
 
     job = workflow()['jobs']['unit-test-shards']
     assert matrix_size(job, mode='PR') == 12
-    assert matrix_size(job, mode='MASTER_FULL') == 16
+    assert matrix_size(job, mode='MASTER_FULL') == 24
 
 
-def test_master_unit_shards_route_8_per_python_and_rollups_reject_missing_or_duplicate_shards(tmp_path):
+def test_master_unit_shards_route_12_per_python_and_rollups_reject_missing_or_duplicate_shards(tmp_path):
     output = tmp_path / "output"
     env = {
         **os.environ,
@@ -245,8 +245,8 @@ def test_master_unit_shards_route_8_per_python_and_rollups_reject_missing_or_dup
     assert routed["mode"] == "MASTER_FULL"
     assert routed["portfolio"] == "false"
     assert json.loads(routed["unit_python"]) == ["3.12", "3.15"]
-    assert json.loads(routed["unit_shards"]) == list(range(8))
-    assert json.loads(routed["unit_total"]) == [8]
+    assert json.loads(routed["unit_shards"]) == list(range(12))
+    assert json.loads(routed["unit_total"]) == [12]
     assert routed["ui_test_mode"] == "full"
     assert json.loads(routed["ui_test_shards"]) == [1, 2, 3]
     assert json.loads(routed["ui_test_selected_files"]) == []
@@ -256,21 +256,21 @@ def test_master_unit_shards_route_8_per_python_and_rollups_reject_missing_or_dup
         kwargs = {"event_name": "push", "ref": "refs/heads/master"}
         assert check_gate(gate, needs, **kwargs) == []
 
-        # Missing shard (7 shards instead of 8)
+        # Missing shard (11 shards instead of 12)
         missing = copy.deepcopy(needs)
-        missing["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(7)))
+        missing["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(11)))
         assert any("missing shard" in problem for problem in check_gate(gate, missing, **kwargs))
 
-        # Duplicate shard (same count 8, shard 0 repeated and shard 7 omitted)
+        # Duplicate shard (same count 12, shard 0 repeated and shard 11 omitted)
         dup = copy.deepcopy(needs)
-        dup["changes"]["outputs"]["unit_shards"] = json.dumps([0, *range(7)])
+        dup["changes"]["outputs"]["unit_shards"] = json.dumps([0, *range(11)])
         problems = check_gate(gate, dup, **kwargs)
         assert any("duplicate shard" in problem for problem in problems)
         assert any("missing shard" in problem for problem in problems)
 
-        # Extra shard (9 shards)
+        # Extra shard (13 shards)
         extra = copy.deepcopy(needs)
-        extra["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(9)))
+        extra["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(13)))
         assert any("unexpected shard" in problem for problem in check_gate(gate, extra, **kwargs))
 
         # Mismatched unit_total
@@ -3248,7 +3248,7 @@ def test_ci_scope_cli_consumes_verified_runtime_map_on_pr_and_ignores_on_master(
     master_out = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
     assert master_out["mode"] == "MASTER_FULL"
     assert master_out["unit_tia_mode"] == "full"
-    assert json.loads(master_out["unit_shards"]) == list(range(8))
+    assert json.loads(master_out["unit_shards"]) == list(range(12))
     assert json.loads(master_out["unit_python"]) == ["3.12", "3.15"]
     assert json.loads(master_out["macos_native_checks"]) == {
         "lifecycle": "run",
