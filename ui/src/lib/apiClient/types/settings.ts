@@ -260,6 +260,8 @@ export type RemoteAccessStatus = {
   running: boolean;
   public_url?: string;
   pid_state?: string;
+  /** Any tracked connector slot (`active`/`candidate`/`draining`); only `'stopped'` confirms gone. */
+  connector_presence?: 'running' | 'unknown' | 'stopped';
   transport_protocol?: 'auto' | 'quic' | 'http2';
   settings?: RemoteAccessSettings;
   tunnel_quality?: TunnelQualitySnapshot;

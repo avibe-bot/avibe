@@ -1432,6 +1432,44 @@ def _live_network_edge_locations(active: dict[str, Any], pid: int | None) -> lis
     return list(sample.edge_locations)
 
 
+def _connector_presence(pid: int | None, pid_state: str) -> str:
+    """Any tracked connector can serve during handover. This is not a readiness check."""
+    if pid_state == 'cloudflared':
+        return 'running'
+    try:
+        # Do not infer absence between spawn and publication. The ordinary
+        # best-effort readers conflate unreadable records with missing ones.
+        with _connector_lifecycle(timeout=0, required=True):
+            recorded = []
+            for path in (_pid_path(), _candidate_pid_path()):
+                try:
+                    recorded.append(int(path.read_text(encoding='utf-8')))
+                except FileNotFoundError:
+                    pass
+            try:
+                state = json.loads(_state_path().read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                state = {}
+            if not isinstance(state, dict):
+                return 'unknown'
+            if 'pid' in state:  # Also covers records predating the active slot.
+                recorded.append(state['pid'])
+            for slot in ('active', 'candidate', 'draining'):
+                record = state.get(slot)
+                if record is not None:
+                    recorded.append(record['pid'])
+            if any(type(value) is not int or value <= 0 for value in recorded):
+                return 'unknown'
+            states = {pid_state}
+            for other in set(recorded) - {pid}:
+                states.add(_cloudflared_pid_state(other))
+            if 'cloudflared' in states:
+                return 'running'
+            return 'stopped' if states <= {'dead', 'other'} else 'unknown'
+    except (_ConnectorLifecycleBusy, OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return 'unknown'
+
+
 def status(
     config: V2Config | None = None,
     *,
@@ -1446,6 +1484,7 @@ def status(
     pid = _read_pid()
     pid_state = _cloudflared_pid_state(pid)
     running = pid_state == "cloudflared"
+    presence = _connector_presence(pid, pid_state)
     if pid and pid_state in {"dead", "other"}:
         _discard_exited_connector_records(pid)
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None) if config else None
@@ -1459,6 +1498,7 @@ def status(
         "running": running,
         "pid": pid if running or pid_state == "unknown" else None,
         "pid_state": pid_state,
+        "connector_presence": presence,
         "binary_found": bool(binary),
         "binary_path": binary,
         "binary_version": _version(binary) if binary else None,
