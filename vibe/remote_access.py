@@ -2141,10 +2141,14 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             raise
         _clear_availability_cooldown(source="runtime_status")
         try:
-            if direct_lifecycle is not None:
+            # Only the backend's own answer decides: its ``ok`` is true, and a
+            # missing or false ``direct_access_allowed`` in it is a no. Anything
+            # else that came back as 200 (a portal's page, another service) is
+            # silence, like no answer at all.
+            if direct_lifecycle is not None and isinstance(result, dict) and result.get("ok") is True:
                 direct_lifecycle.accept_runtime_status_response(
                     runtime_status_ticket,
-                    {"ok": True, **result},
+                    {**result},
                 )
         except Exception:
             logger.debug("Direct runtime-status response handoff failed")
@@ -7179,12 +7183,14 @@ def _with_redeem_request(claim, backend_url: str, device_name: str, key: str) ->
 @pairing_operation
 def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: str, installation: str,
                         subject: str, claim_id: str, instance_id: str, hostname: str,
-                        binding_disposition: str | None = None, plain: bool = False, damaged: bool = False) -> dict[str, Any]:
+                        binding_disposition: str | None = None, plain: bool = False, same_avibe: bool = False,
+                        damaged: bool = False) -> dict[str, Any]:
     """Atomic handoff into the same request-bound pairing journal used by Desktop.
 
     ``plain``: an ordinary pairing key. avibe.bot redeems it without a request id, so the journal keeps
     who and what it was for, but neither the key nor a request to repeat.
-    ``damaged``: this computer's binding has lost its credentials and gets back the same Avibe, never another.
+    ``same_avibe``: this computer is bound and gets the same Avibe again, never another; ``damaged``: its binding has
+    lost its credentials.
     """
     from vibe import desktop_local_instance as local
     from storage.importer import ensure_sqlite_state
@@ -7193,7 +7199,7 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
     _run_pending_deferred_context_migration()
     _check_pairing_home()
     ensure_sqlite_state()
-    with _pairing_persist_lock(fresh=damaged):
+    with _pairing_persist_lock(fresh=same_avibe):
         config, identity, pending = local._config(), local._installation_id(), local._pending()
         if identity != installation or local.claim_revision(config, identity, pending) != revision:
             return {"ok": False, "error": "local_binding_changed"}
@@ -7205,9 +7211,10 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
                     binding_disposition not in ("existing", "new") or not is_constrained_key(key)
                     or not config.remote_access.vibe_cloud.has_credential('instance_secret') or not config.remote_access.vibe_cloud.instance_id):
                 return {"ok": False, "error": "local_binding_changed"}
-        elif damaged:
+        elif same_avibe:
             cloud = config.remote_access.vibe_cloud
-            if not plain or instance_id != cloud.instance_id or resolve_remote_access(cloud)[1].state != "needs_reentry":
+            if (not plain or instance_id != cloud.instance_id
+                    or resolve_remote_access(cloud)[1].state != ("needs_reentry" if damaged else "ok")):
                 return {"ok": False, "error": "local_binding_changed"}
         elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.has_any_credential() or config.remote_access.vibe_cloud.instance_id:
             return {"ok": False, "error": "local_binding_changed"}
@@ -8132,9 +8139,12 @@ def make_session_cookie(
     account_enroll_before: int | None = None,
     previous: Mapping[str, Any] | None = None,
     owner_signed_out: Mapping[str, Any] | None = None,
+    browser: str | None = None,
+    origin: Any = None,
 ) -> str:
     """Issue a new session. ``previous`` (from :func:`same_browser_session`) is the session this
-    browser already holds; the new one takes over its device row and it is signed out."""
+    browser already holds; the new one takes over its device row and it is signed out. ``browser`` is
+    the private cookie this browser carries, ``origin`` from where it came (``storage.known_devices``)."""
     cloud, _ = resolve_remote_access(config)
     if not cloud.session_secret:
         raise ValueError("Remote access session secret is not configured")
@@ -8177,13 +8187,15 @@ def make_session_cookie(
         "auth_time": issued_at,
         "claims_issued_at": issued_at,
         "device_registered": True,
+        # Written down with its device, so no request of it ever does that again.
+        **({"device_known": True} if browser else {}),
         _SESSION_BROWSER_ID_KEY: secrets.token_urlsafe(24),
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }
     cookie = _encode_session_cookie(cloud.signing_secret, payload)
     register_device_session(config, payload, validated_claims, device_headers or {}, fresh=True,
                             account_session_ref=account_session_ref, account_enroll_before=account_enroll_before,
-                            previous=previous, owner_signed_out=owner_signed_out)
+                            previous=previous, owner_signed_out=owner_signed_out, browser=browser, origin=origin)
     return cookie
 
 
@@ -8195,7 +8207,7 @@ def device_binding(config: V2Config) -> str:
 
 
 def register_device_session(config, identity, claims, headers, *, fresh=True, account_session_ref=None,
-                            account_enroll_before=None, previous=None, owner_signed_out=None):
+                            account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None):
     from vibe.account_session_revoke import pairing_epoch
     from storage import device_health_registry, device_registry
     from storage.db import get_cached_sqlite_engine
@@ -8203,13 +8215,20 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
 
     if not fresh:
         raise PermissionError("session_registration_requires_sign_in")
+    notify_epoch = pairing_epoch(config) if browser else None
+    if browser and not notify_epoch:
+        logger.warning("a sign-in without a device secret: a new device would be recorded and no mail sent")
     replaced = device_registry.record_session(
         device_binding(config), identity, claims['vibe_instance_role'], describe(headers),
         expires_at=identity['auth_time'] + SESSION_ABSOLUTE_TTL_SECONDS, now=int(time.time()), fresh=True,
         epoch=pairing_epoch(config) if account_session_ref else None, reference=account_session_ref,
         account_enroll_before=account_enroll_before, previous=previous,
-        owner_signed_out=owner_signed_out,
+        owner_signed_out=owner_signed_out, browser=browser, origin=origin,
+        notify_epoch=notify_epoch,
     )
+    if browser:
+        from vibe.new_device_notices import notify_committed as new_device_committed
+        new_device_committed()
     if replaced == device_registry.ENDED:
         from storage.device_account_signout import AccountSignInEnded
         from vibe.account_signout_worker import notify_committed
@@ -8482,8 +8501,9 @@ def parse_session_identity(
     claims_issued_at = _positive_int(payload.get("claims_issued_at"))
     if claims_issued_at is not None:
         cleaned["claims_issued_at"] = claims_issued_at
-    if payload.get("device_registered") is True:
-        cleaned["device_registered"] = True
+    for flag in ("device_registered", "device_known"):
+        if payload.get(flag) is True:
+            cleaned[flag] = True
     if not allow_revoked and _browser_session_is_revoked(cleaned, now=current):
         return None
     return cleaned
@@ -9256,7 +9276,7 @@ def renew_session_cookie(
         "exp": expires_at,
         "auth_time": auth_time,
         "claims_issued_at": int(payload.get("claims_issued_at", payload.get("iat", current))),
-        **({'device_registered': True} if payload.get('device_registered') else {}),
+        **{flag: True for flag in ('device_registered', 'device_known') if payload.get(flag)},
         _SESSION_BROWSER_ID_KEY: browser_session_id,
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }

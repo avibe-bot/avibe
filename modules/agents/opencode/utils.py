@@ -216,6 +216,41 @@ def resolve_opencode_model_id(
     return model_id
 
 
+def _modalities_include_image(modalities: object) -> Optional[bool]:
+    if isinstance(modalities, dict):
+        image = modalities.get("image")
+        if isinstance(image, bool):
+            return image
+        return None
+    if isinstance(modalities, (list, tuple)):
+        values = [item.strip().lower() for item in modalities if isinstance(item, str) and item.strip()]
+        if not values:
+            return None
+        return any(value == "image" or value.startswith("image/") for value in values)
+    return None
+
+
+def opencode_model_supports_images(model_info: Any) -> Optional[bool]:
+    """Return whether an OpenCode catalog model accepts image input, or None if undeclared."""
+    if not isinstance(model_info, dict):
+        return None
+    capabilities = model_info.get("capabilities")
+    if isinstance(capabilities, dict):
+        verdict = _modalities_include_image(capabilities.get("input"))
+        if verdict is not None:
+            return verdict
+    modalities = model_info.get("modalities")
+    if isinstance(modalities, dict):
+        verdict = _modalities_include_image(modalities.get("input"))
+        if verdict is not None:
+            return verdict
+    if isinstance(capabilities, dict) and isinstance(capabilities.get("attachment"), bool):
+        return capabilities["attachment"]
+    if isinstance(model_info.get("attachment"), bool):
+        return model_info["attachment"]
+    return None
+
+
 def _opencode_model_supports_variant(model_info: dict | None, variant: str | None) -> bool:
     if not isinstance(model_info, dict) or not isinstance(variant, str) or not variant.strip():
         return False

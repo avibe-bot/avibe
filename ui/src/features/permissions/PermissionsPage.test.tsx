@@ -1716,7 +1716,7 @@ describe('PermissionsPage conflict handling', () => {
     const cancel = within(dialog).getByRole('button', { name: 'common.cancel' });
     expect(cancel.hasAttribute('disabled')).toBe(true);
     fireEvent.click(cancel);
-    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    fireEvent.click(screen.getByRole('button', { name: 'common.close' }));
     expect(screen.getByRole('dialog')).toBe(dialog);
 
     await act(async () => {
@@ -1746,7 +1746,7 @@ describe('PermissionsPage conflict handling', () => {
     const cancel = within(dialog).getByRole('button', { name: 'common.cancel' });
     expect(cancel.hasAttribute('disabled')).toBe(true);
     fireEvent.click(cancel);
-    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    fireEvent.click(screen.getByRole('button', { name: 'common.close' }));
     expect(screen.getByRole('dialog')).toBe(dialog);
 
     await act(async () => {

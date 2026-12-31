@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
@@ -53,11 +54,13 @@ from vibe.ui_compat import (
     jsonify,
     redirect,
     request,
-    send_file,
+    send_file as send_file,  # Re-exported for ui_agents_bots_routes.
 )
 
 from config import paths
 from config.atomic_io import read_snapshot
+from core.blocking import run_blocking
+from core.folder_health import FolderTimeout, read_folder
 from core.json_response import JSONResponse, event_chunk
 from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import V2Config
@@ -619,7 +622,8 @@ REMOTE_OAUTH_HANDSHAKE_TTL_SECONDS = 300
 # attacker cannot supply for a victim's browser — this closes the login-CSRF that
 # a bare code+state callback URL would otherwise allow.
 REMOTE_OAUTH_DEVICE_COOKIE_NAME = "__Host-vibe_oauth_device"
-REMOTE_OAUTH_DEVICE_TTL_SECONDS = 180 * 24 * 60 * 60
+# Also what a remembered device is known by (``storage/known_devices.py``): kept as long as a browser allows.
+REMOTE_OAUTH_DEVICE_TTL_SECONDS = 400 * 24 * 60 * 60
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 TRUSTED_PROXY_IPS_ENV = declared_proxy.PEERS_ENV
 TRUSTED_PUBLIC_ORIGINS_ENV = declared_proxy.ORIGINS_ENV
@@ -2093,6 +2097,10 @@ _PWA_PUBLIC_ASSETS = frozenset(
 )
 
 
+# The page behind the mail about a new device asks for no sign-in: the link itself is the right to end that one device.
+_NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end"})
+
+
 def _remote_auth_exempt_path() -> bool:
     path = request.path
     return (
@@ -2102,6 +2110,7 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/api/mcp/oauth/callback"
         or path == "/auth/show-identity/callback"
         or path == "/auth/logout"
+        or path in _NEW_DEVICE_LINK_PATHS
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
@@ -2379,6 +2388,11 @@ def _redirect_to_vibe_cloud_login(
         path="/",
         max_age=REMOTE_OAUTH_HANDSHAKE_TTL_SECONDS,
     )
+    _set_device_cookie(response, device_id)
+    return response
+
+
+def _set_device_cookie(response, device_id: str) -> None:
     response.set_cookie(
         REMOTE_OAUTH_DEVICE_COOKIE_NAME,
         device_id,
@@ -2388,7 +2402,75 @@ def _redirect_to_vibe_cloud_login(
         path="/",
         max_age=REMOTE_OAUTH_DEVICE_TTL_SECONDS,
     )
-    return response
+
+
+def _sign_in_origin():
+    """From where this sign-in came, as far as this instance itself can tell. Shown and mailed, never a right."""
+    from storage.known_devices import Origin
+
+    def address(value: str) -> str | None:
+        try:
+            parsed = ipaddress.ip_address(value.strip())
+        except ValueError:
+            return None
+        return (getattr(parsed, "ipv4_mapped", None) or parsed).compressed
+
+    if _is_direct_ingress_request():
+        return Origin(via="direct")  # Its transport names an endpoint, not an address.
+    if _has_trusted_forwarded_metadata():
+        # Behind a proxy of the owner's own only what that proxy adds counts, as for the rate limit (``_auth_client_id``).
+        forwarded = _trusted_forwarded_client_address() if _trusted_forwarded_host() is not None else None
+        return Origin(ip=forwarded.compressed if forwarded else None)
+    if _is_loopback_peer() and (ip := address(request.headers.get("CF-Connecting-IP") or "")):
+        country = (request.headers.get("CF-IPCountry") or "").strip().upper()
+        # XX is unknown and T1 is Tor: neither is a country.
+        return Origin(ip=ip, country=country if re.fullmatch(r"[A-Z]{2}", country) and country != "XX" else None, via="tunnel")
+    return Origin()
+
+
+_REMEMBERED_SESSIONS_MAX = 4096
+_remembered_sessions: OrderedDict[str, None] = OrderedDict()
+
+
+def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
+    """Take over a device that was signed in before devices were remembered: once per session, silently.
+
+    A session issued since then was written with its device. Never in the way of the request: a busy store is
+    asked again with the next one.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+    from storage import known_devices
+    from storage.agent_session_rows import try_reserve_write_lock
+    from storage.db import get_cached_sqlite_engine
+
+    sid = str(identity.get("browser_session_id") or "")
+    binding = identity.get("_device_binding")
+    if not sid or not binding or identity.get("device_known") or sid in _remembered_sessions or _is_ui_static_request():
+        return  # A file that every browser caches is no place for a cookie.
+    try:
+        engine = get_cached_sqlite_engine()
+        with engine.connect() as conn:
+            done = known_devices.recorded(conn, sid)
+        if not done:
+            token = _oauth_device_id()
+            if not token:
+                # The same for every request of this session, however many arrive before the first cookie is stored.
+                secret = resolve_remote_access(config)[0].signing_secret
+                token = base64.urlsafe_b64encode(
+                    hmac.digest(secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")).rstrip(b"=").decode("ascii")
+                g.new_device_cookie = token
+            with engine.connect() as conn:
+                if not try_reserve_write_lock(conn):
+                    return  # Somebody is writing. This request does not wait for that; the next one asks again.
+                known_devices.take_over(conn, binding=binding, subject=str(identity["sub"]), session_id=sid,
+                                        browser=known_devices.browser_hash(token), now=int(time.time()))
+                conn.commit()
+    except (OSError, SQLAlchemyError):
+        logger.warning("a signed-in device could not be remembered yet")
+        return
+    _remembered_sessions[sid] = None
+    while len(_remembered_sessions) > _REMEMBERED_SESSIONS_MAX:
+        _remembered_sessions.popitem(last=False)
 
 
 def _restart_vibe_cloud_login_from_state(config: V2Config, state: str | None):
@@ -3054,6 +3136,7 @@ def enforce_remote_access_cookie():
         g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
+        _remember_device(config, identity)
         if remote_access.session_needs_renewal(
             payload,
             instance_kind=config.remote_access.vibe_cloud.instance_kind,
@@ -4515,7 +4598,7 @@ class _ShowOpeningLog:
         if not _is_show_page_entry_asset(name) and accept != 'html' and mode != 'navigate' and dest not in ('document', 'iframe'):
             session = state.get('show_session') if status != 'no_response' else None
             if Path(name).suffix or (session and len(name) <= 512 and not Path(name).anchor and decoded_path(name) == name
-                                    and await is_page_file(paths.get_show_page_dir(session), name)):
+                                    and await is_page_file(await _show_page_root(session), name)):
                 return
         key = surface + ':' + hashlib.sha256(page.encode()).hexdigest()[:12]
         with self.lock:
@@ -4610,6 +4693,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
     if getattr(g, "remote_session_logout", False):
         return response
+    if new_device_cookie := getattr(g, "new_device_cookie", None):
+        _set_device_cookie(response, new_device_cookie)
     # A credentialed Push worker read is not an interactive visit. It may
     # arrive regularly while the app is closed and must not keep a remote
     # browser session alive merely by refreshing its icon badge.
@@ -4661,6 +4746,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
         path="/",
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
+    if device_id := _oauth_device_id():
+        _set_device_cookie(response, device_id)  # What the device is known by outlives its sign-in.
     return response
 
 
@@ -5080,6 +5167,45 @@ async def websocket_echo(websocket: WebSocket):
         return
 
 
+async def _show_page_root(session_id: str) -> Path:
+    # The service pins its home. Without a pin even finding the root can
+    # resolve a symlink, before we have a directory to key the read by.
+    if paths.pinned_service_home() is not None:
+        return paths.get_show_page_dir(session_id)
+    return await read_folder(
+        None, functools.partial(paths.get_show_page_dir, session_id),
+        opaque_key=(paths.get_show_page_dir, session_id),
+    )
+
+
+async def _read_show_page(session_id, operation, /, *args, on_timeout=None, **kwargs):
+    """Only workspace reads. Never detach workspace creation, tokens or store work."""
+    try:
+        root = await _show_page_root(session_id)
+        return await read_folder(root, functools.partial(operation, *args, **kwargs))
+    except FolderTimeout:
+        return on_timeout
+
+
+_show_page_seed_locks = weakref.WeakValueDictionary()
+
+
+async def _prepare_show_page(session_id: str) -> Path | None:
+    from core.show_pages import ensure_show_page_dir, show_page_runtime_ready
+
+    # Before offloading, one request always finished seeding before another
+    # could observe a partially written shell. Keep that ordering per page.
+    key = (asyncio.get_running_loop(), session_id)
+    async with _show_page_seed_locks.setdefault(key, asyncio.Lock()):
+        try:
+            root = await _show_page_root(session_id)
+            if await read_folder(root, functools.partial(show_page_runtime_ready, session_id)):
+                return root
+        except FolderTimeout:
+            return None  # Silence is not evidence that a file needs creating.
+        return await run_blocking(ensure_show_page_dir, session_id)
+
+
 async def _show_page_store_call(operation):
     """Keep even cold SQLite bootstrap, the lookup and close on one worker."""
     def run():
@@ -5139,7 +5265,7 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
         await websocket.close(code=1008)
         return
 
-    if not await asyncio.to_thread(paths.get_show_page_dir(session_id).is_dir):
+    if not await _read_show_page(session_id, lambda: paths.get_show_page_dir(session_id).is_dir()):
         await websocket.close(code=1008)
         return
 
@@ -5208,7 +5334,7 @@ async def public_show_runtime_hmr_websocket(websocket: WebSocket, share_id: str)
         return
     session_id = page.session_id
 
-    if not await asyncio.to_thread(paths.get_show_page_dir(session_id).is_dir):
+    if not await _read_show_page(session_id, lambda: paths.get_show_page_dir(session_id).is_dir()):
         await websocket.close(code=1008)
         return
 
@@ -6047,7 +6173,7 @@ async def _proxy_show_runtime_websocket(
             async def client_to_upstream():
                 from core.show_runtime_address import hmr_message
 
-                editor_root = paths.get_show_page_dir(session_id) if context is ShowRuntimeContext.PRIVATE else None
+                editor_root = await _show_page_root(session_id) if context is ShowRuntimeContext.PRIVATE else None
                 try:
                     while True:
                         message = await websocket.receive()
@@ -9951,6 +10077,7 @@ def direct_rendezvous():
     rendezvous_state.log_path_guard(payload.get("path_guard"))
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
+    rendezvous_state.log_dial_faults(payload.get("dial_faults"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
@@ -10540,6 +10667,7 @@ def remote_access_auth_callback():
     if claims.get("nonce") != handshake_nonce:
         return _oauth_callback_error_response("invalid_oauth_nonce", next_target=next_target)
     from vibe.account_session_revoke import verified_reference
+    device_id = _oauth_device_id() or secrets.token_urlsafe(24)
     try:
         session_cookie = remote_access.make_session_cookie(
             config,
@@ -10555,6 +10683,8 @@ def remote_access_auth_callback():
             # The signed-out session this browser's own cookie names: an owner sign-out to finish.
             owner_signed_out=remote_access.signed_out_session(
                 config, request.cookies.get(remote_access.SESSION_COOKIE_NAME)),
+            browser=device_id,
+            origin=_sign_in_origin(),
         )
     except AccountSignInEnded:
         # Committed here: avibe.bot's sign-out of this account session is queued (the worker may
@@ -10580,6 +10710,7 @@ def remote_access_auth_callback():
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
     response.delete_cookie(REMOTE_OAUTH_COOKIE_NAME, path="/", secure=True, samesite="Lax")
+    _set_device_cookie(response, device_id)
     _observe_device_proof(response, config, session_cookie=session_cookie)
     return response
 
@@ -11576,6 +11707,96 @@ def device_sign_out(device_id=None):
     return response
 
 
+def _new_device_link_answer(body, status=200):
+    response = jsonify(body)
+    response.status_code = status
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
+
+
+@app.route('/auth/new-device', methods=['POST'])
+@app.route('/auth/new-device/end', methods=['POST'])
+def new_device_link():
+    """What the link in the mail about a new device shows, and its one button.
+
+    The secret comes in the body, so no address and no log holds it. Looking changes nothing. A link nobody
+    was given is answered like one whose device is gone.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+    from core.handlers.mobile_health import remembered_owner
+    from core.mobile_health_contract import MobileError
+    from storage import device_registry, known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe import remote_access
+    from vibe.account_session_revoke import pairing_epoch
+
+    if _auth_rate_limited():
+        return _auth_rate_limit_response()
+    body = request.json
+    token = body.get('token') if isinstance(body, dict) and set(body) == {'token'} else None
+    if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
+        return _new_device_link_answer({'state': 'gone', 'device': None})
+    config = _load_remote_access_config()
+    if config is None or not config.remote_access.vibe_cloud.is_runtime_paired():
+        return _new_device_link_answer({'state': 'gone', 'device': None})
+    ensure_sqlite_state()
+    binding = remote_access.device_binding(config)
+
+    def of_another(row):
+        """The mail goes to the owner for everybody's devices: what to do about an account is said to him only about his own."""
+        try:
+            owner = remembered_owner(config)[0]
+        except MobileError:
+            return False
+        subject = owner['owner_subject']
+        return row['subject'] != subject if subject else row['email'].casefold() != owner['owner']
+
+    def said(state, row):
+        return {'state': state, 'device': row and {
+            'name': row['display_name'], 'kind': row['kind'], 'account': row['email'], 'at': row['first_at'],
+            'ip': row['ip'], 'country': row['country'], 'via': row['via'], 'other': of_another(row),
+        }}
+
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        row = known_devices.by_link(conn, binding, token)
+    state = known_devices.link_state(row, int(time.time()))
+    if request.path == '/auth/new-device' or state != 'ask':
+        return _new_device_link_answer(said(state, row))
+    spent = []
+
+    def spend(conn):
+        spent.append(known_devices.use_link(conn, binding, token, int(time.time())))
+        if spent[0][0] != 'ask':
+            raise PermissionError('new_device_link_spent')
+        if spent[0][1]['device_id'] != row['device_id']:
+            # The list filed it under another id since it was read: nothing is spent, the button stays.
+            raise DeviceMoved
+
+    class DeviceMoved(Exception):
+        pass
+
+    # The host's own sign-out of this one device, avibe.bot's sign-in of it included; the link is spent in the same write.
+    epoch, retired, selection = pairing_epoch(config), None, {}
+    if device_channel_release.SHIPS_V1:
+        from storage.device_cutover import open_paired_source
+        retired, selection = set(), {'open_source': open_paired_source}
+    try:
+        ids, _, _, _ = device_registry.sign_out(
+            binding, None, owner=True, caller=None, device_id=row['device_id'], now=int(time.time()),
+            lifetime=remote_access.SESSION_ABSOLUTE_TTL_SECONDS, delegate=True, host_epoch=epoch, receipt_scope=epoch,
+            by_owner=True, prepare=spend, actor='link', retired_channel_devices=retired, **selection)
+    except PermissionError:
+        return _new_device_link_answer(said(*spent[0]))
+    except (DeviceMoved, MobileError, SQLAlchemyError):  # Busy, or changed since it was read: nothing was spent.
+        return _new_device_link_answer({'error': 'try_again'}, 503)
+    for sid in ids:
+        remote_access.publish_browser_session_revoked(sid)
+    return _new_device_link_answer(said('done', row))
+
+
 _unbind_confirmations = {}
 _unbind_confirmation_lock = threading.Lock()
 
@@ -11771,6 +11992,7 @@ def api_session():
                 "instance_role": "owner",
                 **_session_experiments(context),
                 "capabilities": context.capability_projection(),
+                "owns_instance": context.owns_instance,
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
                 # UI can recognise them as its own. Only a direct loopback
@@ -11835,6 +12057,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
+                        "owns_instance": context.owns_instance,
                         **_session_experiments(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
@@ -12157,7 +12380,8 @@ async def thread_settings_post(starlette_request: FastAPIRequest):
         body = await starlette_request.body()
         payload = await starlette_request.json() if body else {}
         try:
-            return api.save_thread_settings(
+            return await asyncio.to_thread(
+                api.save_thread_settings,
                 payload if isinstance(payload, dict) else {},
                 user_context=_request_authorization_context(),
             )
@@ -16712,7 +16936,7 @@ async def sessions_messages_create(session_id: str):
                                             authorization_context=getattr(g, "authorization_context", None))
 
     def _current_delivery_response() -> tuple[dict, dict | None]:
-        from storage import message_deliveries, unanswered
+        from storage import message_deliveries
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
         with engine.connect() as conn:
@@ -16763,11 +16987,6 @@ async def sessions_messages_create(session_id: str):
             # An upsert of an existing notice is not new user communication.
             try:
                 broker.publish("message.updated", retry_notice)
-                with engine.connect() as conn:  # The topic he had asked in: it is being tried again.
-                    source = (message_deliveries.failure_retry_binding(current) or {}).get("source_turn_id")
-                    asked = [messages_service.get_message(conn, mid) for mid in unanswered.about(conn, source)]
-                for row in filter(None, asked):
-                    broker.publish("message.updated", row)
             except Exception:
                 logger.warning("Could not publish retry notice", exc_info=True)
         return payload, accepted
@@ -17344,10 +17563,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
         _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
-    # ``taken``: it is on its way to the Agent or there already. Of a steer without a receipt nobody knows.
-    taken = not removed and (row["state"] in ("claimed", "pending_steer", "steering", "interrupt_waiting", "accepted")
-                             or row["state"] == "reserved" and bool(row.get("current_attempt_id")))
-    return jsonify({"removed": bool(removed), **({"taken": True} if taken else {})})
+    return jsonify({"removed": bool(removed)})
 
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
@@ -17729,13 +17945,6 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         if data.pop('quote', None) is not None:
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
-            changed = True
-        if data.pop('unanswered', None) is not None:
-            # It leads to another chat; not everybody who reads this one may open that.
-            from storage import unanswered
-
-            with _projects_engine().connect() as conn:
-                unanswered.attach(conn, [data], context)
             changed = True
         if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.
@@ -19348,20 +19557,28 @@ def _show_page_file_response(root: Path, asset_path: str):
     root_resolved = root.resolve()
     if candidate != root_resolved and root_resolved not in candidate.parents:
         return _show_page_file_not_found_response()
-    if not candidate.exists() or not candidate.is_file():
-        return _show_page_file_not_found_response()
-    mime_type, _ = mimetypes.guess_type(str(candidate))
     try:
+        file_stat = candidate.stat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            return _show_page_file_not_found_response()
         require_non_database_file(candidate)
     except OSError:
         return _show_page_file_not_found_response()
-    response = send_file(candidate, mimetype=mime_type or "application/octet-stream")
+    mime_type, _ = mimetypes.guess_type(str(candidate))
+    response = MediaFileResponse(candidate, media_type=mime_type or "application/octet-stream", stat_result=file_stat)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
-def _show_page_runtime_failure_response(
+async def _show_page_static_response(root: Path, asset_path: str):
+    try:
+        return await read_folder(root, functools.partial(_show_page_file_response, root, asset_path))
+    except FolderTimeout:
+        return _show_page_file_not_found_response()
+
+
+async def _show_page_runtime_failure_response(
     page_dir: Path,
     session_id: str,
     asset_path: str,
@@ -19375,7 +19592,7 @@ def _show_page_runtime_failure_response(
     if not _is_show_page_spa_route_request(asset_path, starlette_request):
         return None
     if not _is_show_page_entry_asset(asset_path):
-        static_response = _show_page_file_response(page_dir, asset_path)
+        static_response = await _show_page_static_response(page_dir, asset_path)
         if static_response.status_code != 404:
             return static_response
     return _show_page_recovery_response(
@@ -20663,9 +20880,13 @@ async def _show_page_runtime_response(
     # Files retain their own cache policy. Only history fallback depends on document negotiation.
     history_path = (starlette_request.method in {'GET', 'HEAD'} and not _is_show_page_entry_asset(asset_path)
                     and not _is_show_page_non_document_path(asset_path))
-    if history_path and await asyncio.to_thread(_show_page_runtime_asset_exists, session_id, asset_path):
-        history_path = False
-        starlette_request.state.varies_page = False
+    if history_path:
+        exists = await _read_show_page(session_id, _show_page_runtime_asset_exists, session_id, asset_path)
+        if exists is None:
+            return _show_page_not_found_response()
+        if exists:
+            history_path = False
+            starlette_request.state.varies_page = False
     served_entry_fallback = history_path and _is_show_page_spa_route_request(asset_path, starlette_request)
     runtime_path = runtime_app_path("" if served_entry_fallback else asset_path)
     context = ShowRuntimeContext.SHARED if external_prefix else ShowRuntimeContext.PRIVATE
@@ -20734,20 +20955,23 @@ async def _show_page_runtime_response(
     write_cookie_path = None
     if inject_document:
         base_path = f"{external_prefix.rstrip('/')}/" if external_prefix else f"/show/{quote(session_id, safe='')}/"
+        content_stamp = None
         if external_prefix is None and show_authenticated:
             write_cookie_path = base_path
+            content_stamp = await _read_show_page(session_id, _show_page_content_stamp, session_id)
         content = _inject_show_runtime_config(
             content,
             show_config_session_id or session_id,
             base_path=base_path,
             authenticated=show_authenticated,
             include_write_token=write_cookie_path is not None,
+            content_stamp=content_stamp,
             include_annotation_bootstrap=include_annotation_bootstrap,
         )
         content = _inject_show_system_entry(
             content,
             title=_show_page_title(session_id, _request_ui_language()),
-            icon_url=_show_system_entry_icon_url(
+            icon_url=await _show_system_entry_icon_url(
                 base_path=base_path,
                 session_id=session_id,
             ),
@@ -21072,6 +21296,7 @@ def _show_runtime_config_payload(
     base_path: str,
     authenticated: bool,
     include_write_token: bool,
+    content_stamp: str | None = None,
 ) -> dict[str, Any]:
     events_path = f"{base_path}__show/events"
     payload: dict[str, Any] = {
@@ -21087,7 +21312,6 @@ def _show_runtime_config_payload(
     }
     if include_write_token:
         payload["writeToken"] = show_event_write_token(session_id)
-        content_stamp = _show_page_content_stamp(session_id)
         if content_stamp:
             payload["contentStamp"] = content_stamp
     return payload
@@ -21261,6 +21485,7 @@ def _show_runtime_config_script(
     base_path: str,
     authenticated: bool,
     include_write_token: bool,
+    content_stamp: str | None = None,
 ) -> str:
     payload = json.dumps(
         _show_runtime_config_payload(
@@ -21268,6 +21493,7 @@ def _show_runtime_config_script(
             base_path=base_path,
             authenticated=authenticated,
             include_write_token=include_write_token,
+            content_stamp=content_stamp,
         ),
         ensure_ascii=False,
         separators=(",", ":"),
@@ -21317,6 +21543,7 @@ def _inject_show_runtime_config(
     base_path: str,
     authenticated: bool,
     include_write_token: bool,
+    content_stamp: str | None = None,
     include_annotation_bootstrap: bool = True,
 ) -> bytes:
     try:
@@ -21328,6 +21555,7 @@ def _inject_show_runtime_config(
         base_path=base_path,
         authenticated=authenticated,
         include_write_token=include_write_token,
+        content_stamp=content_stamp,
     )
     bootstrap = (
         f'<script type="module" src="{base_path}__show/annotation.js"></script>'
@@ -21430,20 +21658,20 @@ def _inject_show_system_entry(
     return document.encode("utf-8")
 
 
-def _show_system_entry_icon_url(
+async def _show_system_entry_icon_url(
     *,
     base_path: str,
     session_id: str,
 ) -> str:
     from core.show_pages import show_page_icon_version
 
-    version = show_page_icon_version(session_id)
+    version = await _read_show_page(session_id, show_page_icon_version, session_id)
     if not version:
         return "/apple-touch-icon.png"
     return f"{base_path.rstrip('/')}/{_SHOW_SYSTEM_ENTRY_ICON}?v={quote(version, safe='')}"
 
 
-def _show_system_entry_response(
+async def _show_system_entry_response(
     page: ShowPage,
     asset_path: str,
     *,
@@ -21451,7 +21679,6 @@ def _show_system_entry_response(
     language: str,
 ):
     relative = (asset_path or "").strip("/")
-    icon_url = _show_system_entry_icon_url(base_path=base_path, session_id=page.session_id)
     if relative == _SHOW_SYSTEM_ENTRY_MANIFEST:
         from core.show_pages import show_page_web_app_manifest
 
@@ -21459,7 +21686,7 @@ def _show_system_entry_response(
             title=_show_page_title(page.session_id, language),
             start_url=base_path,
             scope=base_path,
-            icon_url=icon_url,
+            icon_url=await _show_system_entry_icon_url(base_path=base_path, session_id=page.session_id),
         )
         response = Response(
             json.dumps(manifest, ensure_ascii=False, separators=(",", ":")),
@@ -21474,7 +21701,9 @@ def _show_system_entry_response(
         from core.show_pages import ShowPageError, read_show_page_icon
 
         try:
-            result = read_show_page_icon(page.session_id, request.args.get("v", ""))
+            result = await _read_show_page(
+                page.session_id, read_show_page_icon, page.session_id, request.args.get("v", "")
+            )
         except (ShowPageError, OSError, ValueError):
             result = None
         if result is None:
@@ -21628,7 +21857,7 @@ def redirect_private_show_page_to_canonical_path(session_id):
     methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 )
 async def serve_private_show_page(session_id, asset_path):
-    from core.show_pages import ShowPageError, ensure_show_page_dir
+    from core.show_pages import ShowPageError
 
     authorization_context = _request_authorization_context()
     runtime_retry_authorized = bool(authorization_context and authorization_context.can_manage_instance)
@@ -21658,7 +21887,7 @@ async def serve_private_show_page(session_id, asset_path):
             return _show_page_markdown_error_response("session_unknown", 404)
         return _show_page_not_found_response()
     if _is_show_system_entry_asset(asset_path):
-        return _show_system_entry_response(
+        return await _show_system_entry_response(
             page,
             asset_path,
             base_path=f"/show/{quote(page.session_id, safe='')}/",
@@ -21667,8 +21896,8 @@ async def serve_private_show_page(session_id, asset_path):
     # A remote viewer is an untrusted viewer even on the private surface: keep
     # its asset reads inside the page workspace so an authored symlink cannot
     # serve out-of-Project disk files across the tunnel.
-    if _is_show_page_runtime_denied_path(
-        asset_path,
+    if await _read_show_page(
+        page.session_id, _is_show_page_runtime_denied_path, asset_path, on_timeout=True,
         session_id=page.session_id,
         confine_to_workspace=_is_remote_show_page_request(),
     ):
@@ -21687,10 +21916,11 @@ async def serve_private_show_page(session_id, asset_path):
         authorization_context
     ):
         return _show_page_access_forbidden_response()
-    markdown_requested = markdown_requested and _show_page_markdown_target_is_document(
-        page.session_id,
-        asset_path,
+    markdown_requested = markdown_requested and await _read_show_page(
+        page.session_id, _show_page_markdown_target_is_document, page.session_id, asset_path,
     )
+    if markdown_requested is None:
+        return _show_page_markdown_error_response("session_unknown", 404)
     if markdown_requested:
         return await _show_page_markdown_runtime_response(
             page.session_id,
@@ -21708,7 +21938,9 @@ async def serve_private_show_page(session_id, asset_path):
         )
     if asset_path.strip("/") in {"__show/events", "__events"}:
         return await _show_events_response(page.session_id)
-    page_dir = ensure_show_page_dir(page.session_id)
+    page_dir = await _prepare_show_page(page.session_id)
+    if page_dir is None:
+        return _show_page_not_found_response()
     response = None
     if request.method in {"GET", "HEAD"} or _is_show_api_asset(asset_path):
         from core.show_runtime import (
@@ -21732,8 +21964,8 @@ async def serve_private_show_page(session_id, asset_path):
             reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
             if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
                 return _show_page_runtime_error_response(asset_path, exc)
-            response = await asyncio.to_thread(
-                _show_page_runtime_failure_response, page_dir,
+            response = await _show_page_runtime_failure_response(
+                page_dir,
                 page.session_id,
                 asset_path,
                 request._request,
@@ -21744,7 +21976,7 @@ async def serve_private_show_page(session_id, asset_path):
             )
             _log_show_runtime_unavailable(reason, public=False, fallback=response is not None)
     if response is None:
-        response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
+        response = await _show_page_static_response(page_dir, asset_path)
     if request.method in {"GET", "HEAD"}:
         if _is_show_runtime_immutable_asset_path(asset_path):
             return response
@@ -22106,7 +22338,7 @@ async def public_show_post(starlette_request: FastAPIRequest, share_id: str, ass
     methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 )
 async def serve_public_show_page(share_id, asset_path):
-    from core.show_pages import ShowPageError, ensure_show_page_dir
+    from core.show_pages import ShowPageError
     from vibe import show_identity
 
     representation_candidate = _is_public_show_page_document_candidate(
@@ -22151,16 +22383,19 @@ async def serve_public_show_page(share_id, asset_path):
         if markdown_requested:
             return _show_page_markdown_error_response("page_offline", 404)
         return _show_page_offline_response()
-    runtime_path_denied = _is_show_page_runtime_denied_path(
-        asset_path,
+    runtime_path_denied = await _read_show_page(
+        page.session_id, _is_show_page_runtime_denied_path, asset_path, on_timeout=True,
         session_id=page.session_id,
         confine_to_workspace=True,
     )
     if not runtime_path_denied:
-        representation_candidate = (
-            representation_candidate
-            and _show_page_markdown_target_is_document(page.session_id, asset_path)
+        representation_candidate = representation_candidate and await _read_show_page(
+            page.session_id, _show_page_markdown_target_is_document, page.session_id, asset_path,
         )
+        if representation_candidate is None:
+            if markdown_requested:
+                return _show_page_markdown_error_response("session_unknown", 404)
+            return _show_page_not_found_response()
         request._request.state.public_show_representation_varies = (
             representation_candidate
         )
@@ -22292,7 +22527,7 @@ async def serve_public_show_page(share_id, asset_path):
             return _show_page_markdown_error_response("session_unknown", 404)
         return _show_page_not_found_response()
     if system_entry_asset:
-        response = _show_system_entry_response(
+        response = await _show_system_entry_response(
             page,
             asset_path,
             base_path=f"/p/{quote(share_id, safe='')}/",
@@ -22390,7 +22625,9 @@ async def serve_public_show_page(share_id, asset_path):
             return shim_response
         if limited_guest and _is_show_annotation_asset(asset_path):
             return _show_page_file_not_found_response()
-    page_dir = ensure_show_page_dir(page.session_id)
+    page_dir = await _prepare_show_page(page.session_id)
+    if page_dir is None:
+        return _show_page_not_found_response()
     response = None
     if request.method in {"GET", "HEAD"} or _is_show_api_asset(asset_path):
         from core.show_runtime import (
@@ -22420,8 +22657,8 @@ async def serve_public_show_page(share_id, asset_path):
             reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
             if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
                 return _show_page_runtime_error_response(asset_path, exc)
-            response = await asyncio.to_thread(
-                _show_page_runtime_failure_response, page_dir,
+            response = await _show_page_runtime_failure_response(
+                page_dir,
                 page.session_id,
                 asset_path,
                 request._request,
@@ -22432,7 +22669,7 @@ async def serve_public_show_page(share_id, asset_path):
             )
             _log_show_runtime_unavailable(reason, public=True, fallback=response is not None)
     if response is None:
-        response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
+        response = await _show_page_static_response(page_dir, asset_path)
     if limited_guest:
         return _with_limited_show_policy(response)
     if request.method in {"GET", "HEAD"}:

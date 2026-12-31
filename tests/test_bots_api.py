@@ -272,6 +272,12 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
     unknown = client.patch("/api/bots/cso", json={"voice": "nobody"}, headers=csrf_headers(client))
     assert (unknown.status_code, unknown.get_json()["error"]["code"]) == (400, "bot_voice_invalid")
 
+    labelled = client.patch("/api/bots/cso", json={"labels": {"give": ["发版"], "take": []}}, headers=csrf_headers(client))
+    assert list(labelled.get_json()["bot"]["labels"]) == ["发版"]
+    assert {row["handle"]: list(row.get("labels", {})) for row in client.get("/api/bots").get_json()["bots"]} == {"main": [], "cso": ["发版"]}
+    wrong = client.patch("/api/bots/cso", json={"labels": ["发版"]}, headers=csrf_headers(client))
+    assert (wrong.status_code, wrong.get_json()["error"]["code"]) == (400, "bot_labels_invalid")
+
     retired = client.patch("/api/bots/cso", json={"reply_while_working": True}, headers=csrf_headers(client))
     assert (retired.status_code, retired.get_json()["error"]["code"]) == (400, "bot_update_invalid")
 

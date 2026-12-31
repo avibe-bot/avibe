@@ -708,6 +708,28 @@ def person_input(conn: Connection, row: dict[str, Any], *, snapshot: Mapping[str
     return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
 
 
+def sent_by_person(conn: Connection, row: dict[str, Any], *, payload: Mapping[str, Any] | None = None) -> bool:
+    """Whether a person sent this input, in Avibe, on one of its pages or in a room of a chat app."""
+    from core.show_session_events import SHOW_TRIGGER_KIND
+
+    payload = payload or execution_delivery_payload(conn, row)
+    provenance = scheduled_delivery_provenance(payload)
+    if provenance and provenance["platform_specific"].get("im_origin"):
+        return True
+    page = payload["source"] == payload["author"] == "harness" and payload["author_name"] in SHOW_TRIGGER_KIND.values()
+    return page or person_input(conn, row, snapshot=payload)
+
+
+def person_began_turn(conn: Connection, turn_id: str) -> bool:
+    """Whether a person's own new message is among those that opened this Turn: no retry, carry, trial or emoji."""
+    for row in initial_deliveries_for_turn(conn, turn_id):
+        payload = execution_delivery_payload(conn, row)
+        if (sent_by_person(conn, row, payload=payload) and failure_retry_binding(row) is None and turn_carry(row) is None
+                and not is_outage_trial(row, turn_id) and not (payload.get("metadata") or {}).get("reaction")):
+            return True
+    return False
+
+
 def _partner_admission(row: Mapping[str, Any], conn: Connection | None = None) -> Mapping[str, Any] | None:
     # Bot IM carries its origin in a Harness-shaped snapshot. The admission
     # decision, not the author's name or supplied metadata, identifies it.
@@ -2035,7 +2057,8 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
-RESTART_BACKENDS = frozenset({"vibey", "codex"})
+NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity"})
+RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
 
@@ -2045,6 +2068,35 @@ def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return receipt if isinstance(receipt, dict) else {}
+
+
+def record_acp_evidence(conn: Connection, turn_id: str, native: str, owner: dict | None) -> None:
+    turn = get_turn(conn, turn_id)
+    if (not turn or turn["backend"] != "antigravity" or turn["state"] != "active"
+            or turn["native_turn_id"] != native):
+        return
+    receipt = _start_receipt(turn)
+    if owner is not None and "acp_owner" in receipt:
+        return  # A late notification must not reopen a returned prompt.
+    receipt["acp_owner"] = owner
+    if not cas_turn(conn, turn_id, expected_version=turn["version"], expected_states=("active",),
+                    values={"start_receipt_json": _canonical_json(receipt)}):
+        raise RuntimeError("ACP receipt no longer current")
+
+
+def acp_result_recorded(conn: Connection, turn: dict[str, Any]) -> bool:
+    return bool(conn.scalar(text(
+        'SELECT 1 FROM messages INDEXED BY ix_messages_turn_id '
+        f'WHERE ({MESSAGE_TURN_ID_SQL}) = :turn AND session_id = :session '
+        "AND author = 'agent' AND type = 'result' LIMIT 1"
+    ), {'turn': turn['id'], 'session': turn['session_id']}))
+
+
+def interrupted_acp_owner(turn: dict[str, Any], thread: str) -> dict | None:
+    owner = _start_receipt(turn).get("acp_owner")
+    if isinstance(owner, dict) and str(turn["native_turn_id"]).startswith(f"antigravity:{thread}:"):
+        return owner
+    return None
 
 
 def restart_receipt(turn: dict[str, Any]) -> dict[str, Any]:
@@ -2061,7 +2113,7 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route") if key in receipt}
+    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner") if key in receipt}
 
 
 def rotate_restart_generation(
@@ -2088,6 +2140,7 @@ def rotate_restart_generation(
     ):
         return None
     receipt = _start_receipt(turn)
+    receipt.pop("acp_owner", None)
     receipt.update({"restart_streak": streak, "restart_response_seq": response_seq, "restart_process": process})
     return cas_turn(
         conn,

@@ -32,15 +32,22 @@ type Attempt = {
 };
 
 /** The authorized surface owns attempts; a composer only provides their visual anchor. */
-export function AttachmentDownloads({ children, chatOnly = false, stackClassName, hitRegion }: {
+export function AttachmentDownloads({ children, chatOnly = false, stackClassName, hitRegion, scope }: {
   children: ReactNode;
   chatOnly?: boolean;
   stackClassName?: string;
   hitRegion?: boolean;
+  /** Changing the scope aborts and clears downloads without remounting `children`. */
+  scope?: string | null;
 }) {
   const attempts = useRef(new Map<string, Attempt>());
   const wide = useIsDesktop();
   const [visible, setVisible] = useState<Attempt[]>([]);
+  const [previousScope, setPreviousScope] = useState(scope);
+  if (previousScope !== scope) {
+    setPreviousScope(scope);
+    setVisible([]);
+  }
   const paint = useCallback(() => {
     setVisible([...attempts.current.values()].filter((entry) => !entry.hidden).map((entry) => ({ ...entry })));
   }, []);
@@ -224,6 +231,7 @@ export function AttachmentDownloads({ children, chatOnly = false, stackClassName
   }, [forget, paint, share, update]);
 
   useLayoutEffect(() => {
+    void scope;
     const entries = attempts.current;
     // This is a delivery filter, not a permission check. Native still checks
     // origin, document/runtime, and its existing download policy.
@@ -277,7 +285,7 @@ export function AttachmentDownloads({ children, chatOnly = false, stackClassName
       window.removeEventListener('avibe:attachment-action-result', receiveAction);
       window.removeEventListener('pagehide', leavePage);
     };
-  }, [paint, update, finishAction]);
+  }, [scope, paint, update, finishAction]);
 
   const controls = useMemo(() => ({ start, chatOnly }), [start, chatOnly]);
   return (

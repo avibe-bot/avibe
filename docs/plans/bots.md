@@ -118,7 +118,7 @@ own. A Session has none of these; a Bot has all three.
 
 - `vibe send <handle>` writes to `ses_<handle>`: it joins the running Turn (steer), or
   starts one when idle; only `--when next` asks for the queue (owner decision,
-  2026-11-15). `--no-reply` does not change delivery.
+  2026-11-15).
 - **A result is a letter its author writes** (owner decision, 2026-12-28). Nothing
   carries a Session's last reply back, no command waits for one, and
   `vibe agent run` only brings in somebody new: a Session or a fork. Its old forms
@@ -129,13 +129,15 @@ own. A Session has none of these; a Bot has all three.
   failed, was canceled or was interrupted still tells its sender at once;
   `callback_session_id` and `callback_status` are the address and the state of that
   notice, and of nothing else. Vault approval auto-resume is separate.
-- **Progressive disclosure, not system prompt guidance.** The line above a letter says
-  what is asked: `write back when done`, for one that answers, with a number or as the
-  word its reader was waiting for, `write back if something is asked or still open`, for
-  `--no-reply` `no reply needed`. It says so to everybody: whoever is later said to owe
-  an answer was told that one is wanted (Product, 2026-12-28). Ordinary and no-reply
-  Deliveries do not share a merged input batch, so each keeps its own; they may join the
-  same running Turn.
+- **No letter owes an answer unless its author asks for one** (Product, 2026-12-29), with
+  `--ask`; work handed out with `vibe agent run` always does. Its line says so, `write back
+  when done`, also where it answers another one; of any other letter the line says nothing.
+  Whoever is later said to owe an answer was told that one is wanted. In ten hours on the
+  owner's instance 2,060 of 3,703 letters had needed a flag to say that they want none, and
+  27 of 50 notices spoke of letters that had asked for nothing. `--no-reply` stays valid and
+  says what is so anyway; only a script outside every Session still tells with it that it
+  does not wait for the final message. Letters that ask and letters that do not never share
+  a merged input batch; they may join the same running Turn.
 - `vibe bot list | show | create | set | update | remove` manages Bots, so the
   main Bot can add a colleague when asked in conversation. `create` makes a
   Vibey Agent and its Bot; `set` makes an existing Vibey Agent a Bot; `remove`
@@ -580,10 +582,14 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
 - Avibe tells the sender once, in one line and with nothing below it:
   `[Harness: product is idle, your 50412 "Build the page…" has no answer, <time>]`.
   It holds no word of the other one.
-- **Owes**: A's letter opened something (it does not itself answer) and wanted an
-  answer, B has accepted it, and B has sent A nothing since. Read from the letters,
-  in the transaction that accepts them (`session_delegations`, one row per directed
-  pair with the latest such letter). Any word back settles it, also `--no-reply`.
+- **Owes**: A's letter asked for an answer (`--ask`, or `vibe agent run`), B has accepted
+  it, and B has sent A nothing since. Read from the letters, in the transaction that
+  accepts them (`session_delegations`, one row per directed pair with the latest such
+  letter). Any word back settles it.
+- **Half an hour first.** From the first moment in which B is idle, A is told only after
+  30 minutes, if B is idle then too: 13 of 23 such answers came by themselves in that time,
+  mostly from readers whom a Watch older than the letter woke. The time is kept in memory
+  and begins anew after a restart.
 - **Idle**: no live or waiting Turn, no queued input, no live Run for it, no approval of
   the user it waits for, no letter of its own that nobody has accepted yet, and no Watch,
   job, one-time Task or plan made after it accepted the letter. A recurring Task does not
@@ -595,9 +601,8 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
   to the one before it, who wakes. Where everybody in reach waits for each other, nobody
   would ever wake, so they are named; between two that cannot happen, since any word
   between two is an answer.
-- Limits (Product, 2026-12-28). B asks, A answers "the second way", B stops: A is not
-  told, because the record cannot tell that answer from a thank-you. A Watch that hangs
-  keeps its Session from being idle for as long; `vibe who` shows it.
+- Limits. Who forgets `--ask` is not told; a Turn that fails is told of all the same. A
+  Watch that hangs keeps its Session from being idle for as long; `vibe who` shows it.
 - The idle recheck, the notice Run and the once-marker commit together. The RuntimeWork
   lane checks open pairs on queue, Run and definition events, with startup and periodic
   reconciliation, by indexed probes and off the controller loop. A Turn that an older
@@ -628,7 +633,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--no-reply` to mere news, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `delegate-work`). Load `use-avibe-harness` for forks.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--ask` for an answer, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `delegate-work`). Load `use-avibe-harness` for forks.
 ```
 
 `{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "How you work" section already sets how it balances quick checks against bringing in a dedicated Session.

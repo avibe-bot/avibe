@@ -142,6 +142,8 @@ const designFrames = frames([
   rebind('rebind-phone', '重新绑定的那一行 · 375 宽', { width: 375, height: 1900 }, { state: 'ready' }),
   rebind('rebind-remote', '重新绑定 · 远程会话：只说要回到那台电脑上做，没有按钮', WIDE, { state: 'remote' }, { remote: true, via: 'tunnel' }),
   rebind('rebind-desktop', '重新绑定 · 在 Avibe Desktop 里：一个按钮，在这台电脑的浏览器里打开这一页继续', WIDE, { state: 'ready' }, { rebindNeedsBrowser: true }),
+  rebind('rebind-organization', '重新绑定 · 组织的 Avibe：avibe.bot 不接受从这一页重新绑定，所以没有按钮，说清在终端怎么做', WIDE, { state: 'ready', organization: true }),
+  rebind('rebind-organization-phone', '重新绑定 · 组织的 Avibe，在手机上：同一句话，不先让他去那台电脑的这一页', { width: 375, height: 1900 }, { state: 'remote', organization: true }),
   rebind('rebind-working', '重新绑定 · 请求已发出', WIDE, { state: 'ready', busy: true }),
   rebind('rebind-open', '重新绑定 · 请求发出后中途回来了：说还在等 avibe.bot 上的确认，可以取消', WIDE, { state: 'ready', busy: true }, { rebindOpen: 'waiting' }),
   rebind('rebind-rejected', '重新绑定 · avibe.bot 已连续拒绝这台电脑的绑定；隧道还在跑不代表绑定被接受', WIDE, { state: 'ready', rejected: true, tunnelRunning: true }),

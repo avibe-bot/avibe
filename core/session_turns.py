@@ -667,6 +667,9 @@ class _ManagedRestart:
     released: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[bool] | None = None
     resume_claim_failed: bool = False
+    expires_at: float = 0.0
+    renew_until: float | None = None
+    desktop_holder: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1854,6 +1857,12 @@ class SessionTurnManager:
             with self._sqlite_engine().connect() as conn:
                 busy |= delivery_store.session_ids_with_live_turns(conn)
         return busy
+
+    def person_began_turn(self, turn_id: str) -> bool:
+        """For the Hub gateway, from a worker thread."""
+
+        with self._sqlite_engine().connect() as conn:
+            return delivery_store.person_began_turn(conn, turn_id)
 
     def model_hub_turn_id_for_task(
         self,
@@ -4419,12 +4428,7 @@ class SessionTurnManager:
                     for run_id in delivery_store.agent_run_ids_for_delivery(conn, row)
                 )
             )
-            authors = {str(spec.get("source_actor") or "") for spec in harness_sources if spec.get("source_kind") == "agent"}
-            waited_for = session_delegations.waited_for(conn, receiver_session_id, authors) if authors else set()
-            for spec in harness_sources:
-                author = spec.get("source_actor") if spec.get("source_kind") == "agent" else None
-                harness_hints.append(harness_hint({**spec, "settles": author in waited_for}, receiver=receiver_session_id))
-                waited_for.discard(author)  # One word settles it. The next one of the same author can open something.
+            harness_hints += [harness_hint(spec, receiver=receiver_session_id) for spec in harness_sources]
             late, whose = {}, {}
             warn_for: set[str] = set()
             if run_ids and harness_sources:
@@ -7174,7 +7178,7 @@ class SessionTurnManager:
                     projected = self.in_flight.get(request.session_id)
                     should_cancel_prewrite = bool(
                         (current["state"] == "starting" or (
-                            current["backend"] == "codex" and delivery_store.restart_receipt(current)
+                            current["backend"] in delivery_store.NATIVE_RESTART_BACKENDS and delivery_store.restart_receipt(current)
                             and not current["native_turn_id"]
                         ))
                         and projected is not None
@@ -8214,7 +8218,7 @@ class SessionTurnManager:
         execution = delivery_store.recorded_execution(turn)
         known, agent = self._turn_vibe_agent(session_id, turn_id, execution, turn["backend"])
         restart_input = ""
-        if native_steps is not None:
+        if turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS:
             from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
             from core.restart_resume import restart_line
 
@@ -8235,7 +8239,7 @@ class SessionTurnManager:
             # The Turn keeps the Agent and request it was accepted with, as a live Turn
             # does when the Session's Agent or its settings change: they reach the next Turn.
             resolved.platform_specific.update({"vibe_agent_name": agent.name, "vibe_agent_id": agent.id})
-            if execution and native_steps is None:
+            if execution and turn["backend"] == "vibey":
                 resolved.platform_specific["vibey_execution"] = execution
         async with self._session_launch_lock(session_id):
             projected = self.in_flight.get(session_id)
@@ -8256,7 +8260,7 @@ class SessionTurnManager:
                 managed_resume=_ManagedResume(receipt, restart_epoch),
             )
         projected = self.in_flight.get(session_id)
-        if native_steps is None and projected is not None and projected.logical_turn_id == turn_id:
+        if turn["backend"] == "vibey" and projected is not None and projected.logical_turn_id == turn_id:
             projected.task.add_done_callback(partial(self._after_rerun, session_id, projected))
         return True
 
@@ -11773,6 +11777,17 @@ class SessionTurnManager:
                 exc_info=True,
             )
 
+    async def record_acp_evidence(self, turn_id: str, native: str, owner: dict | None) -> None:
+        """First response opens eligibility; close it before handling a returned prompt."""
+        await self._join_pending_native_start(turn_id)
+
+        def write():
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                delivery_store.record_acp_evidence(conn, turn_id, native, owner)
+
+        await self._run_off_loop(write)
+
     async def fence_native_restart(self, context: MessageContext) -> None:
         """Spend this generation's one native write, after all the blocking setup."""
         from core.restart_resume import record_resume_dispatch, restart_resume_plan, resume_dispatch, resume_dispatch_ready
@@ -13862,8 +13877,8 @@ class SessionTurnManager:
             for d in delivery_store.deliveries_for_turn(conn, turn_id)
         )
 
-    def preserve_codex_cut(self, turn_id: str | None) -> bool:
-        """Only an accepted Codex generation can pass from shutdown to startup.
+    def preserve_native_cut(self, turn_id: str | None) -> bool:
+        """Only an accepted native generation can pass from shutdown to startup.
 
         The native transport can close before or after the service flush. Keep
         both releases from settling a lost stream, but never hide a real Stop.
@@ -13874,7 +13889,7 @@ class SessionTurnManager:
             return False
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, turn_id)
-            return bool(turn and turn["backend"] == "codex" and turn["state"] == "active"
+            return bool(turn and turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS and turn["state"] == "active"
                         and turn["start_receipt_outcome"] == "accepted"
                         and delivery_store.recorded_execution(turn).get("thread_id")
                         and not stop_requested(conn, turn))
@@ -13996,7 +14011,7 @@ class SessionTurnManager:
             if self._start_is_live(str(turn["session_id"]), turn_id, attempt_id):
                 return "rerun"
             decision = self._restart_resume_coordinator().lost_runtime(conn, turn)
-            if turn["backend"] == "codex":
+            if turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS:
                 from core.restart_resume import resume_dispatch, resume_dispatch_ready
 
                 previous = resume_dispatch(conn, turn)
@@ -14005,6 +14020,12 @@ class SessionTurnManager:
                     native_id = previous.get("interrupted_turn")
                 if not native_id or turn_id in self._early_stops:
                     return "unavailable"  # Never retry a possibly written continuation.
+                if turn["backend"] == "antigravity":
+                    thread = delivery_store.recorded_execution(turn).get("thread_id")
+                    owner = (delivery_store.interrupted_acp_owner(turn, thread) if turn["native_turn_id"]
+                             else previous.get("acp_owner"))
+                    if not owner or delivery_store.acp_result_recorded(conn, turn):
+                        return "unavailable"
         if decision.disposition != "continue_native":
             return decision.disposition
         session_id = str(turn["session_id"])
@@ -14023,7 +14044,12 @@ class SessionTurnManager:
         self._dispatching_starts[attempt_id] = session_id
         try:
             steps = None
-            if turn["backend"] == "codex":
+            if turn["backend"] == "antigravity":
+                from modules.agents.antigravity.agent import prior_writer_gone
+
+                if not await asyncio.wait_for(asyncio.to_thread(prior_writer_gone, owner), timeout=3):
+                    return "unavailable"
+            elif turn["backend"] == "codex":
                 from modules.agents.codex.search_history import interrupted_steps
 
                 thread = delivery_store.recorded_execution(turn)["thread_id"]
@@ -14036,7 +14062,7 @@ class SessionTurnManager:
                 turn_id, restart_epoch, defer_status_projection=defer_status_projection, native_steps=steps,
             )
         except Exception:
-            if turn["backend"] == "codex":
+            if turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS:
                 logger.exception("Could not reopen interrupted Turn=%s", turn_id)
                 return "unavailable"
             logger.exception("restart rerun could not start Turn=%s; retrying", turn_id)
@@ -14083,7 +14109,10 @@ class SessionTurnManager:
                 return False
             record_resume_dispatch(conn, rotated, {
                 "phase": "ready", "owner": resume_dispatch_identity(rotated), "generation": rotated["version"],
-                **({"interrupted_turn": turn["native_turn_id"]} if turn["backend"] == "codex" else {}),
+                **({"interrupted_turn": turn["native_turn_id"]}
+                   if turn["backend"] in delivery_store.NATIVE_RESTART_BACKENDS else {}),
+                **({"acp_owner": delivery_store.interrupted_acp_owner(turn, delivery_store.recorded_execution(turn)["thread_id"])}
+                   if turn["backend"] == "antigravity" else {}),
             })
             return True
 
@@ -15581,7 +15610,7 @@ class SessionTurnManager:
                         (self._shutting_down or getattr(self.controller, "shutdown_requested", False) is True)
                         and durable_turn_registered and terminal_commit is None
                         and settled_by in (SETTLED_BY_NO_TERMINAL_RESULT, SETTLED_BY_RESTARTED)
-                        and not cancel_defers_queue_resume and self.preserve_codex_cut(logical_turn_id)
+                        and not cancel_defers_queue_resume and self.preserve_native_cut(logical_turn_id)
                     )
                     if preserve_cut:
                         durable_terminal_result = {"changed": False, "defer_queue_resume": True}
@@ -16192,36 +16221,81 @@ class SessionTurnManager:
     MANAGED_RESTART_GRACE = 30.0
     MANAGED_RESTART_PROOF_TIMEOUT = 2.0
     MANAGED_RESTART_HANDOFF_LEASE = 10.0
+    DESKTOP_UPDATE_HANDOFF_LIMIT = 15 * 60.0
 
-    async def prepare_managed_restart(self, token: str) -> bool:
+    async def prepare_managed_restart(self, token: str, *, desktop_holder: str | None = None) -> bool:
         """Fence execution only; keep the listeners and durable input admission online."""
         if self._shutting_down or getattr(self.controller, "shutdown_requested", False) is True:
             return False
         current = self._managed_restart
         if current is not None:
-            return token == current.token and current.task is not None and await asyncio.shield(current.task)
+            if token != current.token or current.desktop_holder != desktop_holder or current.task is None:
+                return False
+            drained = await asyncio.shield(current.task)
+            return drained and (desktop_holder is None or self.renew_desktop_update_handoff(token, desktop_holder))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.MANAGED_RESTART_GRACE
         old_admissions = tuple(self._inflight_admissions.values())
         self._managed_restart = current = _ManagedRestart(token)
+        if desktop_holder is not None:
+            current.renew_until = loop.time() + self.DESKTOP_UPDATE_HANDOFF_LIMIT
+            current.desktop_holder = desktop_holder
         self._managed_restart_epoch += 1
         task = current.task = asyncio.create_task(self._drain_for_managed_restart(deadline, old_admissions, current))
 
-        def expire() -> None:
-            asyncio.create_task(self.abort_managed_restart(token))
-
-        self._managed_restart_expiry = loop.call_at(
-            deadline + self.MANAGED_RESTART_PROOF_TIMEOUT + self.MANAGED_RESTART_HANDOFF_LEASE, expire,
+        self._arm_managed_restart_expiry(
+            current, deadline + self.MANAGED_RESTART_PROOF_TIMEOUT + self.MANAGED_RESTART_HANDOFF_LEASE,
         )
         try:
-            return await asyncio.shield(task)
+            drained = await asyncio.shield(task)
+            # Completing grace does not prove that the admitting lease still
+            # exists: a concurrent withdrawal can win before we acknowledge.
+            return drained and (desktop_holder is None or self.renew_desktop_update_handoff(token, desktop_holder))
         except Exception:
-            await self.abort_managed_restart(token)
+            await self.abort_managed_restart(token, desktop_holder=current.desktop_holder)
             raise
 
-    async def abort_managed_restart(self, token: str) -> bool:
+    def _arm_managed_restart_expiry(self, handoff: _ManagedRestart, expires_at: float) -> None:
+        loop = asyncio.get_running_loop()
+        if self._managed_restart_expiry is not None:
+            self._managed_restart_expiry.cancel()
+        handoff.expires_at = expires_at
+
+        async def expire() -> None:
+            if self._managed_restart is handoff:
+                if loop.time() >= handoff.expires_at:
+                    await self.abort_managed_restart(handoff.token, desktop_holder=handoff.desktop_holder)
+                else:
+                    self._arm_managed_restart_expiry(handoff, handoff.expires_at)
+
+        self._managed_restart_expiry = loop.call_at(expires_at, lambda: asyncio.create_task(expire()))
+
+    def renew_desktop_update_handoff(self, token: str, holder: str, next_holder: str | None = None) -> bool:
+        """Extend only the exact, confirmed fence; a late worker cannot recreate it."""
+        handoff = self._managed_restart
+        now = asyncio.get_running_loop().time()
+        if (handoff is None or handoff.token != token or handoff.desktop_holder != holder or handoff.renew_until is None
+                or not handoff.task or not handoff.task.done() or handoff.task.cancelled()
+                or handoff.task.exception() is not None or not handoff.task.result()
+                or now >= min(handoff.expires_at, handoff.renew_until)):
+            return False
+        self._arm_managed_restart_expiry(
+            handoff, min(now + self.MANAGED_RESTART_HANDOFF_LEASE, handoff.renew_until),
+        )
+        if next_holder is not None:
+            handoff.desktop_holder = next_holder
+        return True
+
+    async def abort_desktop_update_handoff(self, token: str, holder: str) -> bool:
+        handoff = self._managed_restart
+        if handoff is None or handoff.desktop_holder != holder:
+            return False
+        return await self.abort_managed_restart(token, desktop_holder=holder)
+
+    async def abort_managed_restart(self, token: str, *, desktop_holder: str | None = None) -> bool:
         current = self._managed_restart
-        if current is None or current.token != token or current.released.is_set():
+        if (current is None or current.token != token or current.desktop_holder != desktop_holder
+                or current.released.is_set()):
             return False
         current.released.set()
         if self._managed_restart_expiry is not None:
@@ -16418,7 +16492,7 @@ class SessionTurnManager:
             )
             if not user_stopped and owner["backend"] == "vibey":
                 continue
-            if not user_stopped and owner["backend"] == "codex" and self.preserve_codex_cut(turn_id):
+            if not user_stopped and owner["backend"] in delivery_store.NATIVE_RESTART_BACKENDS and self.preserve_native_cut(turn_id):
                 continue  # Startup owns this accepted Turn, including its Runs.
             if (not user_stopped and owner["backend"] in ("codex", "claude")
                     and await asyncio.to_thread(self._native_final, turn_id, shutdown=True)):

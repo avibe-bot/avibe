@@ -148,6 +148,7 @@ vibe who ses3eqbd6mtfe        # one Session with every field
 vibe who --q quota            # search visible Bots and Sessions active in the last 24 hours matching any word
 vibe who --all                # the tree, then Bots and every other Session (one line each, split by 6h / 24h)
 vibe who --json               # the same rows as data
+vibe who qa@harbor --label Client --unlabel Friend   # give a contact one label and take another off; a Bot (product) the same way
 vibe who set 'Waiting for review on PR 4539'   # this Session's own line
 vibe who set - <<'MSG_END'                         # the same line, read from stdin
 Waiting for `vibe agent run` reviewers on PR 4539
@@ -194,7 +195,12 @@ For a Bot with a mailbox on an Avibe where letters are enabled, `vibe who` also
 lists its own addresses (with the writing address first), `vibe who --bot HANDLE`
 shows another Bot's writing address when open, and `vibe who --all` adds the
 contacts at the end, on other Avibes and with an ordinary address, each with your
-user's own name and note for them; `vibe who --q WORD` looks through all of them.
+user's own name, note and labels for them; `vibe who --q WORD` looks through all of them.
+`vibe who ADDRESS --label WORD` gives a Bot or a contact a label of your user's, a
+known one or a new one of at most 16 characters, and `--unlabel WORD` takes it off;
+both may be repeated. Labels group the list on the Contacts page. They stay on this
+Avibe: the Bots here see them, the other side does not. A contact's labels can be
+changed by whoever may change its name and note, a Bot's by whoever may rename it.
 `vibe who add ADDRESS --say TEXT` proposes a
 contact on another Avibe to your user (at most 100 characters in one line), and
 `vibe who remove ADDRESS` takes back somebody you proposed for the contacts.
@@ -781,7 +787,7 @@ Bind this computer to an avibe.bot account and turn on remote access.
 vibe remote login
 ```
 
-`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel.
+`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel. `vibe remote login` on a bound computer then asks whether to sign in again: `y` signs this computer in again for the same Avibe and ends its old sign-in; phones and browsers sign in once more; Enter changes nothing.
 
 The remote Workbench uses the same Instance role and Project/Agent/Show Page ACLs
 as the local UI. Viewers can read permitted resources, Editors can use runtime
@@ -826,7 +832,7 @@ To bind a computer again, run this by hand in a terminal on that computer (an SS
 vibe remote rebind
 ```
 
-It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the address it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
+It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page, or with `vibe remote login` if the Avibe belongs to an organization; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the address it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
 
 ### `vibe screenshot`
 
@@ -1243,7 +1249,7 @@ MSG_END
 vibe send product --when later <<'MSG_END'
 Notes for your next check-in.
 MSG_END
-vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+vibe send sesr3l8q5w2n7 --ask --text-file brief.md
 vibe send --withdraw product/50415
 vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
 The second draft is ready.
@@ -1261,13 +1267,18 @@ MSG_END
   sent to your Session. An existing Session id shadows a Bot handle of the same
   spelling. For a Bot with an open mailbox, `qa@harbor` (or `qa@harbor/50433`
   to answer that letter) sends a sealed letter to a Bot on another Avibe;
-  `--when` other than `now` and `--no-reply` are not used for letters.
+  `--when` other than `now` and `--ask` are not used for letters.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
   queues the message behind the running Turn; `--when later` keeps the message
   up to 30 days until the receiver reads its inbox without waking it (requires
   an Agent Session, and is refused while the receiver is waiting for your answer
   or when answering an unread message).
-- `--no-reply` marks informational messages: no answer is wanted.
+- `--ask` asks for an answer. The receiver's input says `write back when done`, and
+  you are told once if it sits idle for half an hour without one (see
+  [`vibe agent run`](#vibe-agent-run)). Without it nothing is owed and nothing is said
+  of it. It does not go with `--when later`: such a message waits unread, and nobody
+  could tell you that no answer came. `--no-reply` is what is so anyway and stays valid; only a script outside every
+  Session still says with it that it does not wait for the final message.
 - `--json` prints exactly one JSON line with `address`, `number`, and `run_id`.
   `run_id` is `null` when the command creates no Run: a message kept with
   `--when later`, a letter to another Avibe, a message spoken directly into a
@@ -1416,8 +1427,8 @@ vibe inbox fetch li@acme.example/50414
 - `vibe inbox read [ADDRESS]` reads unread messages (or rereads one by `NUMBER`
   or `ADDRESS/NUMBER`) and prints the full text (quoting any body line that
   starts with one of Avibe's own header forms with `> `, leaving all other lines
-  untouched). Each header includes `, answers your NUMBER` when answering and a
-  second `[No reply needed. ...]` line when sent with `--no-reply`; if the text of
+  untouched). Each header includes `, answers your NUMBER` when answering and
+  `, write back when done` when sent with `--ask`; if the text of
   an older read message has been erased, it prints `The text of NUMBER is no
   longer kept.`. `read` is always the verb; a Bot named `read` is addressed by
   its Session id (`ses_read`). For a Bot with letters, incoming letters appear
@@ -1488,17 +1499,18 @@ vibe outbox --all
 vibe outbox product --q 'report'
 ```
 
-- Default `vibe outbox [ADDRESS]` shows waiting messages plus failed
+- Default `vibe outbox [ADDRESS]` shows waiting messages and letters on their way, plus failed
   (`not delivered`) and uncertain (`not certain`) ones from the last 7 days.
-  `--all` lists the last 30 days (`waiting`, `delivered`, `answered`,
+  `--all` lists the last 30 days (`waiting`, `on its way`, `delivered`, `answered`,
   `withdrawn`, `not delivered`, `not certain`); `--q WORDS` finds messages with
   any of the words among what you sent in the last 30 days even without `--all`.
   Lists show up to the newest 50 rows and report omitted older rows on the last
   line.
 - To take one back, use [`vibe send --withdraw`](#vibe-send). For a Bot with
   letters, outgoing letters share the same list, with an indented reason line
-  under `not delivered` and `not certain`, and under `waiting` and `delivered` where there is
-  something to say of its files. A letter to another Avibe
+  under `not delivered` and `not certain`, and under `waiting`, `on its way` and `delivered` where there is
+  something to say of its files. A letter is `waiting` until it leaves, and `on its way` while it
+  lies at avibe.bot and the other Avibe does not have it yet. A letter to another Avibe
   ends as `left` (at avibe.bot) unless each side has the other in its contacts:
   whether it was taken is never told, and only an answer shows it (`answered`).
 
@@ -1565,18 +1577,20 @@ changes the plan. Its final reply is not carried back; `vibe runs show` reads an
 Run's stored result. A run that could not start, failed, was cancelled or was
 interrupted is told to its caller Session at once.
 
-A Session that owes you an answer and does nothing any more is named to you once:
+A Session that owes you an answer and has done nothing for it in half an hour is named to
+you once:
 
 ```text
 [Harness: product is idle, your 50412 "Build the page…" has no answer, 2026-12-28 00:40 UTC+08:00]
 ```
 
-It owes one if your letter opened something and asked for a word back, it has
-taken the letter in, and it has written nothing to you since. It is not idle while
+It owes one if you brought it in with `vibe agent run` or wrote with `--ask`, it has
+taken the letter in, and it has written nothing to you since. The half hour begins with
+the first moment in which it is idle, and anew when Avibe restarts. It is not idle while
 it has a Turn, queued input, an approval of the user to wait for, a letter of its own
 that waits for an answer, or a job, Watch or one-time Task made after it took your
 letter in. A recurring Task and an older Watch do not count. Where three or more Sessions wait only for each other in
-a circle, each of them is idle. A letter that itself answers one of theirs opens nothing.
+a circle, each of them is idle.
 
 These forms are old:
 

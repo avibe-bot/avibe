@@ -68,7 +68,6 @@ const mocks = vi.hoisted(() => ({
   canRestoreUnsent: vi.fn(() => true),
   withdrawUnsent: vi.fn((_unsent: unknown) => true),
   appendText: vi.fn(),
-  showToast: vi.fn(),
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
 }));
 
@@ -85,7 +84,7 @@ vi.mock('../../context/ApiContext', () => ({
 }));
 
 vi.mock('../../context/ToastContext', () => ({
-  useToast: () => ({ showToast: mocks.showToast }),
+  useToast: () => ({ showToast: vi.fn() }),
 }));
 
 vi.mock('../../context/WorkbenchInboxContext', () => ({
@@ -947,69 +946,36 @@ describe('ChatPage optimistic send', () => {
     await waitFor(() => expect(screen.queryByText('one more thing')).toBeNull());
   });
 
-  // Owner, 2026-12-31: he takes it back from the bubble's bar, as from the queue.
-  describe('taking back a message that waits in the chat', () => {
+  describe('recalling a message from the queue', () => {
     const words = 'one more thing';
-    const held = (extra: Partial<WorkbenchMessage> = {}) => message('d1', words, {
-      type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true, ...extra,
-    });
-    const queueIs = async (queued: WorkbenchMessage[]) => {
-      mocks.api.listSessionQueue.mockResolvedValue({ queued });
+    const queueIs = async (extra: Partial<WorkbenchMessage> = {}) => {
+      mocks.api.listSessionQueue.mockResolvedValue({
+        queued: [message('d1', words, { type: 'queued', author: 'user', source: 'user', state: 'queued', ...extra } as never)],
+      });
       await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
     };
-    const tap = () => fireEvent.click(screen.getByText(words));
-    const item = () => document.querySelector<HTMLElement>('[data-bar-take-back]');
-    const press = async () => {
-      tap();
-      await act(async () => fireEvent.click(item()!));
-    };
+    const press = () => act(async () => fireEvent.click(screen.getByRole('button', { name: 'chat.queue.recall' })));
 
-    it.each([['reserved', undefined], ['queued', true]])('puts it back into the input (%s)', async (state, next_turn) => {
+    it('puts it back into the input', async () => {
       await openChat();
-      await queueIs([held({ state, next_turn })]);
-      mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+      await queueIs();
       mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
       await press();
       expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'd1', { recall: true });
       expect(mocks.appendText.mock.calls.map(([text]) => text)).toEqual([words]);
-      await waitFor(() => expect(screen.queryByText(words)).toBeNull());
-      expect([item(), mocks.showToast.mock.calls]).toEqual([null, []]);
     });
 
-    it.each([[true, ['chat.queue.alreadySeen']], [undefined, []]])('gives nothing back when it was too late (taken: %s)', async (taken, said) => {
+    it('gives nothing back when it was too late', async () => {
       await openChat();
-      await queueIs([held()]);
-      mocks.api.removeQueuedMessage.mockResolvedValue({ removed: false, taken });
-      // A Turn has it, and the chat has not got it yet.
-      if (taken) mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+      await queueIs();
+      mocks.api.removeQueuedMessage.mockResolvedValue({ removed: false });
       await press();
       expect(mocks.appendText).not.toHaveBeenCalled();
-      expect(mocks.showToast.mock.calls.map(([text]) => text)).toEqual(said);
-      expect(screen.getAllByText(words)).toHaveLength(1);
-      // It is not offered a second time once he was told.
-      tap();
-      expect(item() === null).toBe(Boolean(taken));
-    });
-
-    it('does not come back by a read of the queue that lands with the answer', async () => {
-      await openChat();
-      await queueIs([held()]);
-      mocks.api.listSessionMessages.mockRejectedValue(new Error('Failed to fetch'));
-      mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
-      const answer = deferred<{ removed: boolean }>();
-      mocks.api.removeQueuedMessage.mockReturnValue(answer.promise);
-      await press();
-      await act(async () => {
-        answer.resolve({ removed: true });
-        await answer.promise;
-        mocks.events!.onQueueUpdated({ session_id: SESSION });
-      });
-      expect(screen.queryByText(words)).toBeNull();
     });
 
     it('keeps the words in the draft of the chat he has left meanwhile', async () => {
       await openChat();
-      await queueIs([held()]);
+      await queueIs();
       const answer = deferred<{ removed: boolean }>();
       mocks.api.removeQueuedMessage.mockReturnValue(answer.promise);
       mocks.api.getSessionDraft.mockResolvedValue({ text: 'begun' });
@@ -1022,34 +988,20 @@ describe('ChatPage optimistic send', () => {
 
     it('takes nothing back while the input takes no words', async () => {
       await openChat();
-      await queueIs([held()]);
+      await queueIs();
       mocks.canRestoreUnsent.mockReturnValue(false);
       await press();
       mocks.canRestoreUnsent.mockReturnValue(true);
       expect(mocks.api.removeQueuedMessage).not.toHaveBeenCalled();
-      expect(screen.getAllByText(words)).toHaveLength(1);
     });
 
-    it('goes with its bar when the partner takes the message', async () => {
+    // Owner, 2027-01-01.
+    it('is not offered on a message that waits in the chat', async () => {
       await openChat();
-      await queueIs([held()]);
-      tap();
-      expect(item()).toBeTruthy();
-      act(() => mocks.events!.onMessageNew(message('d1', words, { type: 'user', author: 'user', source: 'user' })));
-      await queueIs([]);
-      expect([item(), document.querySelector('[data-message-bar]')]).toEqual([null, null]);
-    });
-
-    it.each([
-      ['with files', { content: { attachments: [{ token: 'a', name: 'a.png' }] } }],
-      ['on its way', { state: 'steering', next_turn: undefined }],
-      ['of a script', { source: 'agent' }],
-    ])('is not offered %s', async (_what, extra) => {
-      await openChat();
-      await queueIs([held(extra as Partial<WorkbenchMessage>)]);
-      const line = screen.queryByText(words);
-      if (line) fireEvent.click(line);
-      expect(item()).toBeNull();
+      await queueIs({ next_turn: true });
+      fireEvent.click(screen.getByText(words));
+      expect(screen.queryByRole('button', { name: 'chat.queue.recall' })).toBeNull();
+      expect(document.querySelector('[data-message-bar]')).toBeNull();
     });
   });
 

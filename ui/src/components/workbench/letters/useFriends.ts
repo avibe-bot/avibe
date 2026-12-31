@@ -6,6 +6,7 @@ import {
   buildContactMentionEntries,
   type ContactMentionEntry,
 } from '@/components/workbench/contacts/friendsModel';
+import { changeContactLabels, type ContactLabelsChange } from '@/lib/contactLabels';
 import { LettersApiError } from './lettersWire';
 
 import {
@@ -52,9 +53,8 @@ const upsertById = <T extends { id: string }>(list: T[], entry: T): T[] => {
 const removeById = <T extends { id: string }>(list: T[], id: string): T[] =>
   list.filter((item) => item.id !== id);
 
-/** Merge an `edit` friend response without clobbering existing `with` / `last` when the server omits history. */
-/** His name and remark for one partner, as he has just written them. */
-function nameOwnPartner(own: OwnAvibe[] | undefined, id: string, partner: string, { name, remark }: { name?: string; remark?: string }) {
+/** His name, remark and labels for one partner, as he has just written them. */
+function nameOwnPartner(own: OwnAvibe[] | undefined, id: string, partner: string, { name, remark, labels }: { name?: string; remark?: string; labels?: ContactLabelsChange }) {
   return own?.map((avibe) =>
     avibe.id !== id
       ? avibe
@@ -63,12 +63,13 @@ function nameOwnPartner(own: OwnAvibe[] | undefined, id: string, partner: string
           names: avibe.names.map((item) =>
             item.name !== partner
               ? item
-              : { ...item, ...(name === undefined ? {} : { called: name || null }), ...(remark === undefined ? {} : { remark: remark || null }) },
+              : { ...item, ...(name === undefined ? {} : { called: name || null }), ...(remark === undefined ? {} : { remark: remark || null }), ...(labels === undefined ? {} : { labels: changeContactLabels(item.labels, labels) }) },
           ),
         },
   );
 }
 
+/** Merge an `edit` friend response without clobbering existing `with` / `last` when the server omits history. */
 function mergeEditedFriend(prevList: LetterFriend[], updated: LetterFriend): LetterFriend[] {
   const existing = prevList.find((item) => item.id === updated.id);
   const merged: LetterFriend = {
@@ -160,13 +161,14 @@ export function useFriends(options?: { enabled?: boolean }) {
     [actWithTimeout],
   );
   const editFriend = useCallback(
-    (input: { id: string; name?: string; remark?: string; partner?: string }) =>
+    (input: { id: string; name?: string; remark?: string; labels?: ContactLabelsChange; partner?: string }) =>
       actWithTimeout(
         {
           dedupeKey: `edit:${JSON.stringify({
             id: input.id,
             name: input.name,
             remark: input.remark,
+            labels: input.labels,
             partner: input.partner,
           })}`,
           mark: idMark(input.id),

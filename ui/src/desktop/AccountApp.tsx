@@ -564,7 +564,7 @@ export function AccountApp() {
         if (state && state.account.status !== 'signed_in') return t('desktopAccount.errors.credentialsSignInBlocked');
       }
     }
-    return t(error === 'bridge_unavailable' || error === 'bridge_incompatible' ? 'desktopAccount.errors.bridge' : error === 'instance_upgrade_required' ? 'desktopAccount.errors.upgrade' : error === 'invalid_credentials' ? 'desktopAccount.errors.credentials' : error === 'rate_limited' ? 'desktopAccount.errors.rateLimit' : error === 'invalid_otp' || error === 'invalid_code' ? 'desktopAccount.errors.code' : 'desktopAccount.errors.request');
+    return t(error === 'bridge_unavailable' || error === 'bridge_incompatible' ? 'desktopAccount.errors.bridge' : error === 'instance_upgrade_required' ? 'desktopAccount.errors.upgrade' : error === 'new_device_waits' ? 'desktopAccount.errors.newDevice' : error === 'invalid_credentials' ? 'desktopAccount.errors.credentials' : error === 'rate_limited' ? 'desktopAccount.errors.rateLimit' : error === 'invalid_otp' || error === 'invalid_code' ? 'desktopAccount.errors.code' : 'desktopAccount.errors.request');
   };
   // An install the instance refused or failed is told by its section (the shell's receipt says `failed`). Any
   // other failed action there, a check or a switch, has no such place, and keeps this page's notice.
@@ -598,7 +598,7 @@ export function AccountApp() {
   const switcher = state && <InstanceSwitcherView state={state} localInstanceId={state.local.instance_id ?? null} thisComputer={thisComputer}
     busy={busy} pendingId={returningLocal ? 'local' : nativeSwitch ? pendingRemote ?? null : failedPending ? null : state.connection.status === 'switching' ? state.connection.pending?.instance_id ?? null : busy && activeSelection ? activeSelection.id : null}
     failure={activeSelection?.error && !nativeSwitch ? { instanceId: activeSelection.id, message: explainError(activeSelection.error, activeSelection.id === 'local' ? 'page' : 'switch') } : null}
-    switchError={nativeSwitch?.error_code === 'instance_upgrade_required' || nativeSwitch?.error_code === 'credentials_unavailable' ? explainError(nativeSwitch.error_code, 'switch') : null}
+    switchError={nativeSwitch?.error_code === 'instance_upgrade_required' || nativeSwitch?.error_code === 'new_device_waits' || nativeSwitch?.error_code === 'credentials_unavailable' ? explainError(nativeSwitch.error_code, 'switch') : null}
     onRetrySwitch={() => void act({ type: 'retry_instance_switch' })}
     returningLocal={returningLocal}
     onSignOut={signOut} onAdd={() => setView('add')} onSelect={(instance_id) => void act({ type: 'select_instance', instance_id })}

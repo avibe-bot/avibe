@@ -8,7 +8,7 @@ import re
 
 from sqlalchemy import case, func, select, tuple_, union_all
 
-from core import mail, mail_comes_down, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
+from core import contact_labels, mail, mail_comes_down, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
@@ -150,10 +150,12 @@ def _late_query(book, instances, now):
     letter_where = (c.route == "outgoing", c.quiet.is_(None), c.peer_instance_id.in_(instances), c.from_bot != "")
     joined = mail_outbox.join(mail_letters, c.id == o.row_id)
 
-    # Local open states (waiting, held, files): hits ix_mail_outbox_state.
+    # Local open states (waiting, held, files) that have never been sent over the wire: hits ix_mail_outbox_accepted.
+    # A row with attempted_at set may already have arrived (the letter page says "uncertain"), so never call it unsent.
     local_open = select(*cols).select_from(joined).where(
         *scoped,
         o.state.in_(("waiting", "held", "files")),
+        o.attempted_at.is_(None),
         o.queued_at <= late_cutoff,
         o.reason.is_(None) | ~o.reason.startswith("asks_", autoescape=True),
         o.stranger.is_not(True) | in_his_threads(o.row_id),
@@ -313,8 +315,13 @@ def _one(conn, book, instance, name=None):
     row, one = grants._friend(conn, book.scope, instance), grants.contacts(conn, book.scope, instance).get(f"{name}@{instance}") if name else None
     date = conn.scalar(select(pins.c.key_since).filter_by(**book.scope, instance_id=instance))
     # No history aggregation under the writer: the settings read fills it in.
-    names = _partners(conn)
-    return _beside(one, names, {instance: date}, {}) if one and one.also else _entry(row, names, {instance: date}, {})
+    names, beside = _partners(conn), one and one.also
+    entry = _beside(one, names, {instance: date}, {}) if beside else _entry(row, names, {instance: date}, {})
+    return _labelled(entry, contact_labels.one(conn, book.scope, f"{(name if beside else row.name) or ''}@{instance}"))
+
+
+def _labelled(entry, labels):
+    return dict(entry, labels=labels) if labels else entry
 
 
 def _beside(one, names, dates, history):
@@ -344,7 +351,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     dates = dict(conn.execute(select(pins.c.instance_id, pins.c.key_since).filter_by(**book.scope)).all())
     dealings = _dealings(conn, book, names, [row.instance_id for row in rows if not row.blocked_at and row.state in ("friend", "stopped")])
     result.update((key, found) for key, found in zip(("own", "own_asks"), mail_own.listed(conn, book.scope, dealings)) if found)
-    refused = set(conn.scalars(select(work.c.slot).filter_by(**book.scope, kind=mail_own.NO)))
+    refused, labels = set(conn.scalars(select(work.c.slot).filter_by(**book.scope, kind=mail_own.NO))), contact_labels.of(conn, book.scope)
     for row in rows:
         if row.added_by == mail_own.OWN:
             continue
@@ -353,8 +360,8 @@ def read(conn, book: Friends, *, count: bool) -> dict:
                                           name=row.nickname or row.display_name, at=row.blocked_at, was="friend",
                                           quiet=quiet.get(row.instance_id, 0)))
             continue
-        result["friends"].append(_entry(row, names, dates, dealings))
-    result["friends"].extend(_beside(one, names, dates, dealings) for one in grants.contacts(conn, book.scope).values() if one.also and not one.row.blocked_at)
+        result["friends"].append(_labelled(_entry(row, names, dates, dealings), labels.get(f"{row.name or ''}@{row.instance_id}")))
+    result["friends"].extend(_labelled(_beside(one, names, dates, dealings), labels.get(f"{one.name}@{one.row.instance_id}")) for one in grants.contacts(conn, book.scope).values() if one.also and not one.row.blocked_at)
     if mail_names.outside_released(conn):
         result["friends"].extend(mail_people.listed(conn, book.scope, names))
         if mail_names.outside_word(conn) == "open":
@@ -382,20 +389,22 @@ class Target:
 
 def validate(action, data):
     keys = {"add": {"address", "name", "remark", "confirmed", "letter"}, "answer": {"id", "answer", "confirmed"},
-            "edit": {"id", "name", "remark", "partner"}, "find": {"address"},
+            "edit": {"id", "address", "name", "remark", "labels", "partner"}, "find": {"address"},
             "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
             "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before", "alone"}, "decide": {"id", "answer", "digest", "from"}}.get(action, {"id"})
     listing = action in ("letters", "threads")
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or type(data.get("all", False)) is not bool or type(data.get("thread", False)) is not bool
-            or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all", "thread"})
-            or (action not in ("add", "find") and not listing and not data.get("id"))
+            or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all", "thread", "labels"})
+            or (action not in ("add", "find", "edit") and not listing and not data.get("id"))
+            or (action == "edit" and not data.get("id") and (data.keys() != {"address", "labels"} or not data["address"]))
+            or (action == "edit" and "id" in data and "address" in data)
             or (listing and (max(map(len, data.values()), default=0) > 256 or data.get("box", "all") not in ("all", "strangers", "junk") or not all(data.values())
                                          or {"card", "like"} <= data.keys()
                                          or "before" in data and not all(data["before"].partition("|"))
                                          or "pages" in data and not re.fullmatch("[1-9][0-9]{0,2}", data["pages"])))
             or (action in ("add", "find") and "address" not in data)
-            or (action == "edit" and (not data.keys() & {"name", "remark"} or not re.fullmatch("[a-z0-9-]{2,32}", data.get("partner", "main"))))
+            or (action == "edit" and (not data.keys() & {"name", "remark", "labels"} or not re.fullmatch("[a-z0-9-]{2,32}", data.get("partner", "main"))))
             or (action == "read" and not data.get("bot"))
             or (action == "fetch" and not re.fullmatch("[0-9]", data.get("n", "")))
             or ("name" in data and listing and ("card" not in data or not re.fullmatch("[a-z0-9-]{2,32}", data["name"])))
@@ -405,6 +414,39 @@ def validate(action, data):
         raise MailError("invalid_request")
     _line(data.get("name", ""), 64)
     _line(data.get("remark", ""), 200)
+    if "labels" in data:
+        try:
+            contact_labels.asked(data["labels"])
+        except ValueError:
+            raise MailError("invalid_request") from None
+
+
+def _label(conn, book, slot, data) -> None:
+    if "labels" in data:
+        try:
+            contact_labels.edit(conn, book.scope, slot, data["labels"])
+        except ValueError:
+            raise MailError("invalid_request") from None
+
+
+def _by_address(conn, book, address) -> tuple[dict, str]:
+    """Somebody in Contacts by the address under which a partner reads him there: his entry, as `edit` takes it, and where his labels lie."""
+    who = address.lower().removesuffix(mail._SUFFIX)
+    if one := next((one for one in grants.contacts(conn, book.scope).values() if one.name and f"{one.name}@{one.row.label}" == who), None):
+        if one.row.blocked_at:
+            raise MailError("blocked")
+        return dict(id=one.id), f"{one.name}@{one.row.instance_id}"
+    name, _, label = who.rpartition("@")
+    for entry in mail_own.listed(conn, book.scope, {})[0]:
+        if entry["avibe"] == label and name in [each["name"] for each in entry["names"]]:
+            instance = conn.scalar(select(friends.c.instance_id).filter_by(**book.scope, entry_id=entry["id"]))
+            return dict(id=entry["id"], partner=name), f"{name}@{instance}"
+    person = grants._entry(conn, book.scope, mail_people.KIND, address.lower())
+    if not person:
+        raise MailError("not_a_contact")
+    if not mail_people.find(conn, book.scope, person.id):
+        raise MailError("blocked")
+    return dict(id=person.id), person.slot
 
 
 def _work(conn, book, entry_id):
@@ -500,6 +542,10 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
     # He adds whoever wrote this letter. By now somebody else may have that name, or it another key: with a stranger's letter that stands beside it.
     wrote = conn.scalar(select(func.coalesce(mail_peer_refs.c.peer_instance_id, mail_letters.c.peer_instance_id)).select_from(mail_letters.outerjoin(
         mail_peer_refs, mail_peer_refs.c.row_id == mail_letters.c.id)).where(mail_letters.c.id == data["letter"], mail_letters.c.route == "incoming")) if data.get("letter") else None
+    if action == "edit" and "address" in data:
+        found, slot = _by_address(conn, book, data["address"])
+        apply(conn, book, action, dict(found, labels=data["labels"]), None, None, None)
+        return dict(labels=contact_labels.one(conn, book.scope, slot))
     if expected:
         if not peer or target(conn, book, action, data) != expected:
             raise MailError("changed")
@@ -546,11 +592,13 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         book.remove_in(conn, _listed(conn, book, uid, ("friend", "stopped")))
     elif action == "edit" and (person := mail_people.find(conn, book.scope, uid)):
         mail_people.edit(conn, person, data)
-        return mail_people.entry(mail_people.find(conn, book.scope, uid))
+        _label(conn, book, person.slot, data)
+        return mail_people.entry(mail_people.find(conn, book.scope, uid), labels=contact_labels.one(conn, book.scope, person.slot))
     elif action == "edit" and "partner" not in data and (one := grants.contact(conn, book.scope, uid)):
         if one.row.blocked_at:
             raise MailError("changed")
         grants.annotate(conn, book.scope, one, nickname=data.get("name", one.nickname) or None, remark=data.get("remark", one.remark) or None)
+        _label(conn, book, f"{one.name or ''}@{one.row.instance_id}", data)
         return _one(conn, book, one.row.instance_id, one.name)
     elif action == "edit":
         row = _listed(conn, book, uid, grants._ACTIVE)
@@ -558,6 +606,7 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
             raise MailError("invalid_request")
         if "partner" in data:
             mail_own.call(conn, book.scope, row, data["partner"], data)
+            _label(conn, book, f"{data['partner']}@{row.instance_id}", data)
             return {}
         conn.execute(friends.update().filter_by(**book.scope, entry_id=uid).values(
             nickname=data.get("name", row.nickname) or None, remark=data.get("remark", row.remark) or None))

@@ -19,13 +19,6 @@ export const isWaitingRow = (row: WorkbenchMessage) => (
   (row.state === 'reserved' || row.next_turn === true) && (row.source ?? row.author) === 'user'
 );
 
-/** Whether the person can take it back into the input: their own words, not on their way to the Agent yet, and no files,
- *  which the input could not take along. */
-export const canTakeBack = (row: WorkbenchMessage) => (
-  row.source === 'user' && !['pending_steer', 'steering', 'reconciling_steer'].includes(String(row.state ?? ''))
-  && !(Array.isArray(row.content?.attachments) && row.content.attachments.length > 0)
-);
-
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 
 /** What Send again sends: the row's words, files and mentions, as the composer would send them. */
