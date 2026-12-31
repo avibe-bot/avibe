@@ -613,6 +613,7 @@ def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monke
     from datetime import timedelta
     from core import mail, mail_friend_settings
     from core.mail import Address
+    from core.mail_exchange import Outcome
 
     monkeypatch.setattr(mail, "PAIR_HOURLY", 50)
     monkeypatch.setattr(mail, "SENDER_HOURLY", 50)
@@ -643,6 +644,12 @@ def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monke
     assert "late" not in dealing()
 
     # 2. All other receipt states, clock threshold, and contact/partner isolation.
+    # Send every letter before rewriting receipts so later sends never drain earlier "waiting" rows back to "accepted".
+    def send_accepted(to="bob", by="alice"):
+        sent = homes.use("One").send("ses_" + by, Address(to, "two"), "subject", "private message")
+        assert sent.outcome == Outcome.ACCEPTED and sent.letter_id
+        return sent.letter_id
+
     def set_receipt(letter_id, **values):
         with engine.begin() as conn:
             conn.execute(models.mail_outbox.update().filter_by(letter_id=letter_id).values(**values))
@@ -652,46 +659,58 @@ def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monke
     fresh_at = (now - mail_friend_settings.LATE_AFTER + timedelta(minutes=1)).isoformat()
     expired_at = (now - timedelta(days=14, minutes=1)).isoformat()
 
+    late_waiting = send_accepted("bob")
+    late_files = send_accepted("bob")
+    late_held = send_accepted("bob")
+    other_road_waiting = send_accepted("bob")
+    pure_stranger_waiting = send_accepted("bob")
+    fresh_waiting = send_accepted("bob")
+    fresh_files = send_accepted("bob")
+    asks_state = send_accepted("bob")
+    asks_reason = send_accepted("bob")
+    uncertain = send_accepted("bob")
+    failed_refused = send_accepted("bob")
+    failed_taken_back = send_accepted("bob")
+    other_road_accepted = send_accepted("bob")
+    expired_accepted = send_accepted("bob")
+    to_carol = send_accepted("carol")
+    from_bob = send_accepted("bob", by="bob")
+
     # Counted on bob@two for alice: late waiting, late files, late held, and late waiting on other_road (4 total).
-    set_receipt(homes.send("bob").letter_id, state="waiting", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason=None)
-    set_receipt(homes.send("bob").letter_id, state="files", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason=None)
-    set_receipt(homes.send("bob").letter_id, state="held", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason=None)
-    other_road_waiting = homes.send("bob")
-    set_receipt(other_road_waiting.letter_id, state="waiting", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason=None, stranger=True)
+    set_receipt(late_waiting, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None)
+    set_receipt(late_files, state="files", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None)
+    set_receipt(late_held, state="held", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None)
+    set_receipt(other_road_waiting, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None, stranger=True)
     # Not counted: pure stranger waiting (stranger=True and NOT in_his_threads).
-    pure_stranger_waiting = homes.send("bob")
-    set_receipt(pure_stranger_waiting.letter_id, state="waiting", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason=None, stranger=True)
+    set_receipt(pure_stranger_waiting, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None, stranger=True)
     with engine.begin() as conn:
-        row_id = conn.scalar(select(models.mail_outbox.c.row_id).filter_by(letter_id=pure_stranger_waiting.letter_id))
+        row_id = conn.scalar(select(models.mail_outbox.c.row_id).filter_by(letter_id=pure_stranger_waiting))
         conn.execute(models.mail_peer_refs.delete().filter_by(row_id=row_id))
     # Not counted: fresh waiting & fresh files (< 10m).
-    set_receipt(homes.send("bob").letter_id, state="waiting", queued_at=fresh_at, waiting_since=fresh_at, accepted_at=None, reason=None)
-    set_receipt(homes.send("bob").letter_id, state="files", queued_at=fresh_at, waiting_since=fresh_at, accepted_at=None, reason=None)
+    set_receipt(fresh_waiting, state="waiting", queued_at=fresh_at, waiting_since=fresh_at, attempted_at=None, accepted_at=None, reason=None)
+    set_receipt(fresh_files, state="files", queued_at=fresh_at, waiting_since=fresh_at, attempted_at=None, accepted_at=None, reason=None)
     # Not counted: waits for user press on Send (state="asks" or reason="asks_*").
-    set_receipt(homes.send("bob").letter_id, state="asks", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason="asks_stranger")
-    set_receipt(homes.send("bob").letter_id, state="waiting", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason="asks_stranger")
+    set_receipt(asks_state, state="asks", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason="asks_stranger")
+    set_receipt(asks_reason, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason="asks_stranger")
     # Not counted: tried and got no answer (uncertain — may already have arrived).
-    uncertain = homes.send("bob")
-    set_receipt(uncertain.letter_id, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=late_at, accepted_at=None, reason=None)
+    set_receipt(uncertain, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=late_at, accepted_at=None, reason=None)
     # Not counted: ended (refused, taken_back).
-    set_receipt(homes.send("bob").letter_id, state="failed", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason="refused")
-    set_receipt(homes.send("bob").letter_id, state="failed", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason="taken_back")
+    set_receipt(failed_refused, state="failed", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason="refused")
+    set_receipt(failed_taken_back, state="failed", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason="taken_back")
     # Not counted: stranger receipt accepted on relay (even when in_his_threads, arrival is never told) and expired accepted (>= 14d).
-    other_road_accepted = homes.send("bob")
-    set_receipt(other_road_accepted.letter_id, state="accepted", queued_at=late_at, waiting_since=late_at, accepted_at=late_at, stranger=True)
-    set_receipt(homes.send("bob").letter_id, state="accepted", queued_at=expired_at, waiting_since=expired_at, accepted_at=expired_at, stranger=None)
+    set_receipt(other_road_accepted, state="accepted", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=late_at, stranger=True)
+    set_receipt(expired_accepted, state="accepted", queued_at=expired_at, waiting_since=expired_at, attempted_at=None, accepted_at=expired_at, stranger=None)
     # Another contact on the same Avibe (carol@two): must not leak onto bob@two.
-    set_receipt(homes.send("carol").letter_id, state="waiting", queued_at=late_at, waiting_since=late_at, accepted_at=None, reason=None)
+    set_receipt(to_carol, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None)
     # Another local partner (bob) writing to bob@two: counted on bob's row alone.
-    from_bob = homes.use("One").send("ses_bob", Address("bob", "two"), "subject", "from bob")
-    set_receipt(from_bob.letter_id, state="accepted", queued_at=late_at, waiting_since=late_at, accepted_at=late_at, stranger=None)
+    set_receipt(from_bob, state="accepted", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=late_at, stranger=None)
 
     assert dealing("bob@two", "alice")["late"] == 4
     assert dealing("bob@two", "bob")["late"] == 1
     assert dealing("carol@two", "alice")["late"] == 1
 
     # Once a tried letter is confirmed accepted by avibe.bot (and >10m old), it counts as late.
-    homes.store("One").finish(uncertain.letter_id)
+    homes.store("One").finish(uncertain)
     assert dealing("bob@two", "alice")["late"] == 5
 
     # 3. Query plan reads open receipts via outbox state/accepted indexes, never scanning mail_letters.
