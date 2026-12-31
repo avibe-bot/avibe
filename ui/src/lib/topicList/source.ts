@@ -650,11 +650,16 @@ export function createTopicListSource() {
     list.due = { list: false, rows: new Map() };
   };
 
+  const isOfflineRow = (id: string): boolean => {
+    for (const ids of list.offlineRowIds.values()) if (ids.has(id)) return true;
+    return false;
+  };
+
   const readDue = () => {
     const mine = list;
     // Nobody renders the list: whoever does next reads all of it.
     if (!host.hasReader()) return clearDue();
-    const rows = [...list.due.rows].filter(([id, { provisional }]) => provisional || !heldRow(list.state, id));
+    const rows = [...list.due.rows].filter(([id, { provisional }]) => provisional || !heldRow(list.state, id) || isOfflineRow(id));
     const whole = list.due.list || rows.length > 1;
     // An answer already under way may be from before what is due: wait for it.
     const under = list.listRead ?? (rows.length === 1 && !whole ? list.rowReads.get(rows[0][0]) : undefined);

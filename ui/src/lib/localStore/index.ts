@@ -94,6 +94,10 @@ type StoredSession = {
   observedAt: number;
   touchedAt: number;
   lastActiveAt: string;
+  /** Newest activity actually covered by stored transcript rows or a tail page.
+   *  Never advanced by session-only metadata reads (`recordLocalStoreSession`),
+   *  so a session status probe cannot mask missing messages from idle warming. */
+  transcriptActiveAt?: string;
   bytes: number;
   /** Attachments shown in the session, by media URL, least recently stored first. */
   media?: Record<string, LocalStoreMediaMeta>;
@@ -553,7 +557,7 @@ function applyPutRow(
   if (tombstone) tx.objectStore(TOMBSTONES).delete(row.id);
   if (existing) sessionDelta.set(existing.sessionId, (sessionDelta.get(existing.sessionId) ?? 0) - existing.bytes);
   sessionDelta.set(sessionId, (sessionDelta.get(sessionId) ?? 0) + stored.bytes);
-  activeAt.set(sessionId, laterTime(activeAt.get(sessionId) ?? '', row.created_at));
+  activeAt.set(sessionId, laterTime(activeAt.get(sessionId) ?? '', row.delivered_at || row.created_at));
   return {
     written: true,
     ...(existing && existing.sessionId !== sessionId ? { movedFrom: existing.sessionId } : {}),
@@ -589,11 +593,16 @@ async function applySessionDelta(
     const stored = existing[i]
       ?? { id: sessionId, row: null, observedAt: 0, touchedAt, lastActiveAt: '', bytes: 0 };
     hasChrome.set(sessionId, Boolean(stored.row && stored.chrome));
+    const rowActivity = activeAt.get(sessionId);
+    const nextTranscriptAt = rowActivity
+      ? laterTime(stored.transcriptActiveAt ?? '', rowActivity)
+      : stored.transcriptActiveAt;
     sessions.put({
       ...stored,
       bytes: Math.max(0, stored.bytes + (sessionDelta.get(sessionId) ?? 0)),
       touchedAt: Math.max(stored.touchedAt, touchedAt),
-      lastActiveAt: laterTime(stored.lastActiveAt, activeAt.get(sessionId)),
+      lastActiveAt: laterTime(stored.lastActiveAt, rowActivity),
+      ...(nextTranscriptAt !== undefined ? { transcriptActiveAt: nextTranscriptAt } : {}),
     } satisfies StoredSession);
   }
   return hasChrome;
@@ -659,7 +668,12 @@ export async function recordLocalStorePage(
     if (current?.forgottenAt != null && current.forgottenAt >= observedAt) return;
     const sessions = tx.objectStore(SESSIONS);
     const held = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
-    if (session && session.id === sessionId) await putSession(tx, session, observedAt, now, chrome);
+    if (session && session.id === sessionId) {
+      const tailTranscriptAt = reach?.high === null
+        ? laterTime(reach.last?.at ?? '', session.last_active_at || session.updated_at || '')
+        : undefined;
+      await putSession(tx, session, observedAt, now, chrome, tailTranscriptAt);
+    }
     // "Hide details" was turned between this answer and the last one kept: the newer of the two says how the chat is
     // drawn, and what the older one covered was counted the other way.
     const heldHidden = held?.chrome && Boolean(held.chrome.details_hidden);
@@ -731,12 +745,19 @@ export async function recordLocalStorePage(
     // Where details show again, no stretch read without them is held in full.
     let ranges = mergePageCoverage(turned && !answer.details_hidden ? [] : current?.ranges ?? [], reach, { streamToken, now, tailClaim });
     if (streamedAbove && tailClaim) ranges = extendTailCoverage(ranges, streamedAbove, streamToken);
+    // Preserve tailGap if this tail response could not cover newer retained rows
+    // above it (streamedAbove without a continuous tailClaim), or on non-tail pages.
+    const hasUncoveredAbove = Boolean(streamedAbove && !tailClaim);
+    const nextTailGap = hasUncoveredAbove
+      ? true
+      : reach.high === null
+        ? false
+        : Boolean(current?.tailGap);
     rangesStore.put({
       sessionId,
       ranges,
       watermarks: [...watermarks, { low: reach.low, high: reach.high, observedAt }],
-      // A tail page closes any tail gap; non-tail pages preserve an existing gap marker.
-      ...(reach.high !== null && current?.tailGap ? { tailGap: true } : {}),
+      ...(nextTailGap ? { tailGap: true } : {}),
       // Kept: an answer read before the forget may still be on its way.
       ...(current?.forgottenAt != null ? { forgottenAt: current.forgottenAt } : {}),
     } satisfies StoredRanges);
@@ -752,13 +773,18 @@ async function putSession(
   observedAt: number,
   now: number,
   chrome?: LocalStoreChatChrome,
+  transcriptAt?: string,
 ): Promise<void> {
   const sessions = tx.objectStore(SESSIONS);
   const existing = await settle(sessions.get(session.id) as IDBRequest<StoredSession | undefined>);
   // The row and the chrome each take the newest answer for themselves (P1).
   const rowFresh = !existing || existing.observedAt <= observedAt;
   const chromeFresh = chrome !== undefined && (existing?.chromeObservedAt ?? Number.NEGATIVE_INFINITY) <= observedAt;
-  if (!rowFresh && !chromeFresh) return;
+  const nextTranscriptAt = transcriptAt !== undefined
+    ? laterTime(existing?.transcriptActiveAt ?? '', transcriptAt)
+    : existing?.transcriptActiveAt;
+  const transcriptFresh = nextTranscriptAt !== existing?.transcriptActiveAt;
+  if (!rowFresh && !chromeFresh && !transcriptFresh) return;
   const row: StoredSession = rowFresh
     ? {
       id: session.id,
@@ -767,11 +793,17 @@ async function putSession(
       touchedAt: Math.max(existing?.touchedAt ?? 0, now),
       // Messages stored since may be newer than the session row says.
       lastActiveAt: laterTime(existing?.lastActiveAt ?? '', session.last_active_at || session.updated_at),
+      ...(nextTranscriptAt !== undefined ? { transcriptActiveAt: nextTranscriptAt } : {}),
       bytes: existing?.bytes ?? 0,
       ...(existing?.media ? { media: existing.media } : {}),
       ...(existing?.detailsObservedAt !== undefined ? { detailsObservedAt: existing.detailsObservedAt } : {}),
     }
-    : { ...existing!, chrome: undefined, chromeObservedAt: undefined };
+    : {
+      ...existing!,
+      ...(nextTranscriptAt !== undefined ? { transcriptActiveAt: nextTranscriptAt } : {}),
+      chrome: undefined,
+      chromeObservedAt: undefined,
+    };
   sessions.put({
     ...row,
     // A session read that is not a bootstrap keeps what the last one said.
@@ -2096,8 +2128,8 @@ export function readLocalStoreWarmState(sessionId: string): Promise<LocalStoreWa
     const newest = chat.messages.at(-1);
     const newestAt = newest ? (newest.delivered_at || newest.created_at || '') : '';
     const lastActiveAt = laterTime(
-      stored.lastActiveAt,
-      laterTime(stored.row!.last_active_at || stored.row!.updated_at || '', newestAt),
+      stored.transcriptActiveAt ?? rangeRecord.ranges.at(-1)?.to?.at ?? '',
+      newestAt,
     );
     return {
       paintable: true,
@@ -2128,10 +2160,9 @@ export function readLocalStoreWarmIndex(): Promise<Map<string, LocalStoreWarmSta
         && rangeRecord.ranges.length > 0
         && !rangeRecord.tailGap,
       );
-      const lastActiveAt = laterTime(
-        stored.lastActiveAt,
-        stored.row!.last_active_at || stored.row!.updated_at || '',
-      );
+      // Use transcript-covered activity (never session-only metadata reads) so
+      // `recordLocalStoreSession` cannot mask missing replies from idle warming.
+      const lastActiveAt = stored.transcriptActiveAt ?? rangeRecord?.ranges.at(-1)?.to?.at ?? '';
       index.set(stored.id, {
         paintable,
         lastActiveAt,
@@ -2160,9 +2191,9 @@ async function latestMessagesIn(
         resolve({ preview, summary });
         return;
       }
-      scanned += 1;
       const { row } = current.value as StoredMessage;
       if (drawn(row)) {
+        scanned += 1;
         if (!summary && isHumanSummaryMessage(row)) summary = row;
         if (!preview && isInboxPreviewMessage(row)) preview = row;
       }
