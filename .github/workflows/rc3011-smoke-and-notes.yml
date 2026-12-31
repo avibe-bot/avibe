@@ -1,0 +1,166 @@
+name: RC11 Browser Smoke + #7239 Key-Before-Engine + #7260 Ordinary-Chat Todo + Account-Free Notes (Artifact 18309321459, Cr+WK)
+
+on:
+  push:
+    branches:
+      - scratch/rc3011-smoke-and-notes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  WHEEL_ARTIFACT_ID: "18309321459"
+  WHEEL_FILENAME: "avibe_os-3.3.0rc11-py3-none-any.whl"
+  WHEEL_BYTES: "25545979"
+  WHEEL_SHA256: "08fa02aed7b3fdb6d854bfba18e61b3a136bdd973a5feab3cb43a50b6a46bae3"
+  TARGET_VERSION: "3.3.0rc11"
+
+jobs:
+  rc11-walk:
+    name: RC11 ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: FTM-Cr-Desktop-zh
+            browser: chromium
+            device: desktop
+            lang: zh
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+          - label: FTM-WK-Desktop-en
+            browser: webkit
+            device: desktop
+            lang: en
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+          - label: FTM-Cr-Phone-en
+            browser: chromium
+            device: phone
+            lang: en
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+          - label: FTM-WK-Phone-zh
+            browser: webkit
+            device: phone
+            lang: zh
+            spec: rc309-first-ten-min.spec.ts
+            grep: "FTM Full"
+          - label: Todo7260-Chromium
+            browser: chromium
+            device: desktop
+            lang: zh
+            spec: rc3011-todo-ordinary.spec.ts
+            grep: "RC11 #7260"
+          - label: Todo7260-WebKit
+            browser: webkit
+            device: desktop
+            lang: zh
+            spec: rc3011-todo-ordinary.spec.ts
+            grep: "RC11 #7260"
+          - label: NotesFree-Chromium
+            browser: chromium
+            device: desktop
+            lang: zh
+            spec: rc3010-notes-free.spec.ts
+            grep: "RC10 Notes Account-Free"
+          - label: NotesFree-WebKit
+            browser: webkit
+            device: desktop
+            lang: zh
+            spec: rc3010-notes-free.spec.ts
+            grep: "RC10 Notes Account-Free"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Download & verify exact rc11 early wheel (artifact 18309321459) into clean venv
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rc3011-wheel
+          python3 - <<'PY'
+          import os, urllib.request, zipfile
+          url = f"https://api.github.com/repos/avibe-bot/avibe/actions/artifacts/{os.environ['WHEEL_ARTIFACT_ID']}/zip"
+          req = urllib.request.Request(url, headers={
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          })
+          zp = "/tmp/rc3011-wheel/artifact.zip"
+          with urllib.request.urlopen(req, timeout=120) as r, open(zp, "wb") as f:
+              while True:
+                  chunk = r.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  f.write(chunk)
+          with zipfile.ZipFile(zp) as zf:
+              zf.extractall("/tmp/rc3011-wheel")
+          PY
+          WHL=$(find /tmp/rc3011-wheel -name "$WHEEL_FILENAME" | head -n 1)
+          if [ -z "$WHL" ]; then
+            echo "Expected wheel $WHEEL_FILENAME not found in artifact $WHEEL_ARTIFACT_ID:" >&2
+            find /tmp/rc3011-wheel -maxdepth 3 -ls >&2
+            exit 1
+          fi
+          ACTUAL_BYTES=$(stat -c%s "$WHL")
+          ACTUAL_SHA=$(sha256sum "$WHL" | awk '{print $1}')
+          echo "rc11 early wheel: $WHL bytes=$ACTUAL_BYTES sha256=$ACTUAL_SHA"
+          if [ "$ACTUAL_BYTES" != "$WHEEL_BYTES" ] || [ "$ACTUAL_SHA" != "$WHEEL_SHA256" ]; then
+            echo "Wheel mismatch: expected ($WHEEL_BYTES, $WHEEL_SHA256) got ($ACTUAL_BYTES, $ACTUAL_SHA)" >&2
+            exit 1
+          fi
+          uv venv --python 3.12 .venv-rc11
+          uv pip install --python .venv-rc11/bin/python "$WHL"
+          PY_RC11="$PWD/.venv-rc11/bin/python"
+          (cd /tmp && "$PY_RC11" -c "import vibe, importlib.metadata; print('WHEEL_VIBE:', vibe.__file__, 'VER:', importlib.metadata.version('avibe-os'))")
+          echo "AVIBE_RC9_PYTHON=$PY_RC11" >> "$GITHUB_ENV"
+          echo "AVIBE_CHILD_PYTHON=$PY_RC11" >> "$GITHUB_ENV"
+          echo "AVIBE_SMOKE_PYTHON=$PY_RC11" >> "$GITHUB_ENV"
+          echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+      - name: Install Playwright deps
+        working-directory: ui
+        run: |
+          if [ ! -d node_modules ]; then
+            npm ci --no-audit --no-fund
+          fi
+      - name: Run ${{ matrix.label }}
+        working-directory: ui
+        env:
+          FTM_DEVICE: ${{ matrix.device }}
+          FTM_LANG: ${{ matrix.lang }}
+          FTM_LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          npx playwright test \
+            --config=playwright.rc37-row5.config.ts \
+            --project="${{ matrix.browser }}" \
+            -g "${{ matrix.grep }}" \
+            "e2e/main-flow-smoke/${{ matrix.spec }}"
+      - name: Upload artifacts (${{ matrix.label }})
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: rc3011-${{ matrix.label }}
+          path: |
+            ui/e2e/.artifacts/ftm-reports
+            ui/e2e/.artifacts/rc3011-pw
+          retention-days: 7
