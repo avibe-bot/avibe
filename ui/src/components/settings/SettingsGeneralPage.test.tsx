@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ mutateConfig: vi.fn(), getHomePreferences: vi.fn(), updateHomePreferences: vi.fn() }));
 const apiHandouts = vi.hoisted(() => [] as { t: unknown; value: unknown }[]);
-const authorization = vi.hoisted(() => ({ capabilities: { can_manage_instance: true, can_chat: false } }));
+const authorization = vi.hoisted(() => ({ ownsInstance: true, capabilities: { can_manage_instance: true, can_chat: false } }));
 const media = vi.hoisted(() => ({
   prefersLight: false,
   listeners: new Set<() => void>(),

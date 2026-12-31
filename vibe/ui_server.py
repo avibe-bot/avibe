@@ -9993,6 +9993,7 @@ def direct_rendezvous():
     rendezvous_state.log_path_guard(payload.get("path_guard"))
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
+    rendezvous_state.log_dial_faults(payload.get("dial_faults"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
@@ -11813,6 +11814,7 @@ def api_session():
                 "instance_role": "owner",
                 **_session_experiments(context),
                 "capabilities": context.capability_projection(),
+                "owns_instance": context.owns_instance,
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
                 # UI can recognise them as its own. Only a direct loopback
@@ -11877,6 +11879,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
+                        "owns_instance": context.owns_instance,
                         **_session_experiments(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",

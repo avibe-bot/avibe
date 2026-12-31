@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import socket
@@ -860,3 +861,21 @@ def test_who_subcommands_and_address_parsing_and_fast_path_selectors(
     assert _fast_cli._is_fast_path_argv(argv) is expected_fast
     assert is_allowed_fast_cli_argv(argv) is expected_fast
 
+
+@pytest.mark.parametrize("asked_by,terminal,encoding", [("an Agent", False, "utf-8"), ("an Agent", True, "cp1252"), ("a person", False, "cp1252")])
+def test_an_agents_command_answers_in_utf8_on_windows(monkeypatch, asked_by, terminal, encoding):
+    """Python writes a pipe in the ANSI code page there: the emoji stood on the message, and the command failed at saying so."""
+
+    streams = [io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict") for _ in range(2)]
+    for name, stream in zip(("stdout", "stderr"), streams, strict=True):
+        stream.isatty = lambda: terminal
+        monkeypatch.setattr(sys, name, stream)
+    for name in _fast_cli._CALLER_CONTEXT_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    environ = {**os.environ, **({"AVIBE_SESSION_ID": "sesabc1234567"} if asked_by == "an Agent" else {})}
+    monkeypatch.setattr(_fast_cli, "os", SimpleNamespace(name="nt", environ=environ))
+    monkeypatch.setattr(_fast_cli, "_fast_path_disabled", lambda: True)
+    monkeypatch.setattr(sys, "argv", ["vibe", "version"])
+    monkeypatch.setattr("vibe.cli.main", lambda: 0)
+    assert _fast_cli.main() == 0
+    assert [stream.encoding for stream in streams] == [encoding] * 2

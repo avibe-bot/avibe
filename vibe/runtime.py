@@ -107,6 +107,7 @@ class ProcessStartInfo:
     pid: int | None = None
     reused: bool = False
     launch: ServiceLaunch | None = None
+    answers: bool | None = None
 
     def capture(self, pid: int, *, reused: bool) -> int:
         self.pid = pid
@@ -3307,13 +3308,13 @@ def maybe_systemd_scope_prefix() -> list[str]:
     if governance_mode == "disabled":
         return []
     if not _ensure_linger_enabled(allow_enable=governance_mode == "enabled"):
-        logger.warning(
+        logger.info(
             "cgroup scope bootstrap: could not confirm user linger; "
             "starting service without a delegated user scope"
         )
         return []
     if not _systemd_run_self_test_ok():
-        logger.warning(
+        logger.info(
             "cgroup scope bootstrap: systemd-run self-test failed; "
             "starting service without a delegated user scope"
         )
@@ -3832,6 +3833,16 @@ def wait_for_ui_server(host: str, port: int, timeout: float = 5.0) -> bool:
     return ui_server_healthy(host, port)
 
 
+def _wait_for_ui_and_service(ui_pid: int, service_pid: int, host: str, port: int, timeout: float = 30.0) -> bool:
+    """Whether the UI answers with the service behind it. Neither is waited for once it has ended."""
+    deadline = time.monotonic() + timeout
+    while not (healthy := ui_server_healthy(host, port)) and time.monotonic() < deadline:
+        if not pid_alive(ui_pid) or not pid_alive(service_pid):
+            break
+        time.sleep(0.1)
+    return healthy
+
+
 def wait_for_desktop_startup_ready(
     service_pid: int,
     host: str,
@@ -4305,7 +4316,10 @@ def start_ui(
     require_bind: bool = False,
     start_info: ProcessStartInfo | None = None,
     launcher: ServiceLauncher | None = None,
+    service_pid: int | None = None,
 ):
+    """``service_pid``: the service was started just before, and the UI is ready only with it. ``start_info`` then says
+    whether both answer, for the caller to tell the person."""
     from vibe.desktop_runtime import normalize_desktop_port
 
     port = normalize_desktop_port(port)
@@ -4381,7 +4395,9 @@ def start_ui(
         pid = spawn_background(argv, pid_path, "ui_stdout.log", "ui_stderr.log", env=env, **spawn_kwargs)
         if require_bind:
             _wait_for_ui_bind(pid, port, result_path)
-    if wait_for_ready and not wait_for_ui_server(host, port):
+    if wait_for_ready and service_pid is not None and start_info is not None:
+        start_info.answers = _wait_for_ui_and_service(pid, service_pid, host, port)
+    elif wait_for_ready and not wait_for_ui_server(host, port):
         logger.warning(
             "Started UI pid=%s but required health checks did not pass for %s",
             pid,
@@ -5185,7 +5201,46 @@ def _settle_desktop_roles(
     return list(survivors.values())
 
 
-def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
+def desktop_update_controller_owner(runtime_id: str) -> tuple[int, str] | None:
+    """Pin the lock owner independently of when its control endpoint is published."""
+    from vibe.desktop_runtime import desktop_runtime_id
+
+    try:
+        available, pid = service_instance_lock_available()
+        if available or pid is None:
+            return None
+        process = psutil.Process(pid)
+        if desktop_runtime_id(process.environ()) != runtime_id:
+            return None
+        start = process_start_token(pid)
+        if start is not None and process.is_running():
+            return pid, start
+    except (psutil.Error, OSError):
+        pass
+    return None
+
+
+def desktop_update_cut_matches_owner(
+    owner: tuple[int, str] | None, targets: list[psutil.Process],
+) -> bool:
+    """The stop snapshot and any service lock occupant must agree with the pin."""
+    if owner is None:
+        return False
+    pid, start = owner
+    try:
+        if any(p.pid != pid or (p.is_running() and process_start_token(pid) != start) for p in targets):
+            return False
+        available, holder = service_instance_lock_available()
+        # An exited predecessor is fine if the lock is still empty: the stop
+        # will only use its previously captured process handles.
+        return available or (holder == pid and process_start_token(pid) == start)
+    except (psutil.Error, OSError):
+        return False
+
+
+def stop_desktop_runtime(
+    runtime_id: str, *, before_signal: Callable[[list[psutil.Process]], None] | None = None,
+) -> DesktopRuntimeStopResult:
     """Stop only what the desktop Runtime ``runtime_id`` started.
 
     Discovery is one scan of this user's processes for the id they inherited
@@ -5229,8 +5284,13 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     def targets(role: str) -> list[psutil.Process]:
         return [entry.process for entry in found if entry.report.role == role and not entry.lineage]
 
+    # Forward updates bind the handoff to this snapshot, before any signal.
+    # Use the captured process handles even if the owner changes after proof.
+    service_targets = targets("service")
+    if before_signal is not None:
+        before_signal(service_targets)
     with _SERVICE_LOCK:
-        _stop_desktop_processes(targets("service"))
+        _stop_desktop_processes(service_targets)
     _stop_desktop_processes(targets("ui"))
     from vibe.desktop_backends import reap_abandoned_desktop_backend_installs
 
