@@ -63,12 +63,12 @@ def speaking(talk, capsys):
 async def test_the_internal_switches_are_not_for_a_partner(talk, speaking):
     for handle in ('+slip', '+every'):
         for caller in ('ses_main', 'ses_research'):
-            assert (await speaking(handle=handle, caller=caller))['enabled'] is False
+            assert (await speaking(handle=handle, caller=caller))['enabled'] is True
             for value in ('on', 'off'):
                 assert (await speaking(value, handle=handle, caller=caller))['code'] == 'partner_caller'
-        assert await speaking('on', handle=handle, caller='ses1234567890') == dict(ok=True, enabled=True, changed=True)
-        assert await speaking('on', handle=handle) == dict(ok=True, enabled=True, changed=False)
-        assert await speaking('off', handle=handle) == dict(ok=True, enabled=False, changed=True)
+        assert await speaking('off', handle=handle, caller='ses1234567890') == dict(ok=True, enabled=False, changed=True)
+        assert await speaking('off', handle=handle) == dict(ok=True, enabled=False, changed=False)
+        assert await speaking('on', handle=handle) == dict(ok=True, enabled=True, changed=True)
 
 
 def test_topics_switched_under_a_live_turn_change_the_next_one(talk):

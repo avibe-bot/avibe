@@ -30,7 +30,7 @@ _PLACE = re.compile(r"[0-9a-f]{32}")
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 Refusal = Literal["refused", "unreadable"]
 #: Why avibe.bot did not hand an ordinary mail to Amazon. Each of them: it is not there.
-UNSENT = frozenset({"kind_refused", "label_changed", "not_yours", "stopped", "too_many_avibes", "different_letter", "not_offered",
+UNSENT = frozenset({"files_missing", "files_unreadable", "kind_refused", "label_changed", "not_yours", "stopped", "too_many_avibes", "different_letter", "not_offered",
                     "day_full", "address_full", "rate_limited", "all_full", "again"})
 
 
@@ -713,9 +713,13 @@ class Relay:
         _require(x != a and hashlib.sha256(b"avibe-mail:key:v1\0" + x + a).digest() == key)
         return Peer(**obj), claim, "files" in can
 
-    def begin_files(self, key_id: str, peer: Peer, letter_id: str, lengths: list[int]) -> list[str]:
-        """A place for each file of a letter that has not gone yet, by its length as it will lie there. The same call has the same answer."""
-        _, obj = self._call("files/begin", dict(key_id=key_id, to=dict(instance_id=peer.instance_id, key_id=peer.key_id), letter_id=letter_id, files=lengths))
+    def begin_files(self, key_id: str, peer: Peer | None, letter_id: str, lengths: list[int]) -> list[str]:
+        """A place for each file of a letter that has not gone yet, by its length as it will lie there. The same call has the same answer. No `peer`: an ordinary
+        mail, whose files our mail server opens."""
+        from vibe.mail_pieces import GATEWAY
+
+        to = dict(instance_id=peer.instance_id, key_id=peer.key_id) if peer else dict(gateway=GATEWAY[1])
+        _, obj = self._call("files/begin", dict(key_id=key_id, to=to, letter_id=letter_id, files=lengths))
         _exact(obj, "places")
         places = obj["places"]
         _require(isinstance(places, list) and len(places) == len(set(map(str, places))) == len(lengths)
@@ -855,9 +859,11 @@ class Relay:
         _exact(obj, "state", "reason", "message_id")
         return _said(obj, call["letter_id"])
 
-    def outside_outcomes(self, after: int) -> tuple[list[Outcome], int, bool, str | None]:
-        """What changed since that number; the last number there is; whether there is more; until when his user is asked."""
+    def outside_outcomes(self, after: int) -> tuple[list[Outcome], int, bool, str | None, bool]:
+        """What changed since that number; the last number there is; whether there is more; until when his user is asked; whether larger files may go up to the
+        store first. Only who says that it can do that hears of it, and an older avibe.bot says nothing."""
         _, obj = self._call("outside/outcomes", {"after": after})
+        lays = isinstance(obj, _Object) and self.takes_files and "lays" in obj and "lays" not in obj.repeated and obj.pop("lays") is True
         _exact(obj, "outcomes", "last", "more", "stopped", "ask_until")
         _require(type(obj["last"]) is int and 0 <= obj["last"] < 2**53 and type(obj["more"]) is bool and isinstance(obj["outcomes"], list) and len(obj["outcomes"]) <= 100)
         found = []
@@ -873,7 +879,7 @@ class Relay:
             except ValueError:
                 raise RelayError(Failure.PROTOCOL) from None
         _why(obj["stopped"])  # Each mail hears of a stop itself.
-        return found, obj["last"], obj["more"], until
+        return found, obj["last"], obj["more"], until, lays
 
     def ack_strangers(self, key_id: str, rows: list[Stranger]) -> None:
         """A row handed out again in the meantime comes back, and its decision is on record."""

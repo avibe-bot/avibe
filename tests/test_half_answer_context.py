@@ -51,6 +51,7 @@ async def _broken(engine, tmp_path, *scripts, end=_end, **kwargs):  # noqa: F811
     return harness, turn
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("half,shown", [
     ("Half.", "Half."), (LONG, LONG), ("Half.\n<silent>secret", "Half."), ('Half.\n<envelope subject="secret', "Half."),
 ])
@@ -104,6 +105,7 @@ def _fails(kind, half=None, *, again=False):
     return [ProviderError(kind, "failed", False, partial=partial, continuable=again)]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("scripts,kept,line", [
     ([_fails("network", "Half.")], "Half.", True), ([_fails("interrupted", "Half.")], "Half.", True),
     ([_fails("stalled")], None, True),
@@ -137,6 +139,7 @@ async def test_a_whole_answer_or_nothing_shown_adds_no_row(
         assert not conn.scalars(select(messages.c.id).where(messages.c.id.like("half:%"))).all()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("half", ["Half.", LONG], ids=["short", "long"])
 async def test_after_a_stop_the_model_gets_the_fact_and_no_half(
     engine, session, tmp_path, published, continuation_policy, half,  # noqa: F811
@@ -147,6 +150,7 @@ async def test_after_a_stop_the_model_gets_the_fact_and_no_half(
     assert _sent(harness) == [("user", person_stop.fact(turn["terminal_at"]).model_text), ("user", "go on")]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_half_that_cannot_be_kept_costs_neither_the_end_nor_its_line(
     engine, session, tmp_path, published, continuation_policy, caplog,  # noqa: F811
 ):
@@ -163,6 +167,7 @@ async def test_a_half_that_cannot_be_kept_costs_neither_the_end_nor_its_line(
     assert caplog.text.count("Could not keep the half answer") == 1
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_the_page_shows_the_half_once_and_the_row_nowhere(
     engine, session, tmp_path, published, continuation_policy,  # noqa: F811
 ):
@@ -182,6 +187,7 @@ async def test_the_page_shows_the_half_once_and_the_row_nowhere(
     assert _shown(harness) == before == (["Half.", "notify"], [])
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_quota_cut_keeps_the_half_and_speaks_for_itself(
     engine, session, tmp_path, published, continuation_policy,  # noqa: F811
 ):

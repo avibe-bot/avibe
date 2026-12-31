@@ -11,7 +11,7 @@ Settle the shape first, then who.
 - **DRI, Brooks's law, Conway's law.** One matter, one Session, end to end. Each split costs talk, and the seams between people become seams in the result.
 - **Backbrief (Mission Command).** Hand over the intent, what is decided and why, the limits. Before it builds what others will live with, the owner of the work restates it, says who may see and do the new thing, and lists what is open. Start when both pictures match.
 - **Chesterton's fence, Gall's law.** Find what already does this and grow it. A second road beside the old one is the expensive answer.
-- **One-way and two-way doors.** What can be undone: the tests are enough. Data, sign-in, security, money: one reader of another family and every check there is.
+- **One-way and two-way doors.** What can be undone: the tests are enough, and the user has it the same day. What cannot (lost data, a leaked key, spent money): name the harm and whom it hits, then one reader of another family and the checks that would show it, side by side.
 - **Management by exception.** A letter is a result, a danger, or a decision only the receiver can make. Whoever must approve each step becomes the work.
 
 ## Who

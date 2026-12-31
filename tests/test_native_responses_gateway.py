@@ -16,6 +16,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from config.paths import get_state_dir
+from core.handlers.model_hub.native_refusal import NativeRefusal
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway, SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter, resolve_model_hub_launch
 from storage import message_deliveries as deliveries
@@ -111,11 +112,7 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, prot
         agent.models[0].id = MODEL
         agent.routes = {}
     installed = service.adapter.ensure_installed  # Synthetic package boundary shared with the ordinary HTTP fixture.
-    # Only the owner of this synthetic Avibe instance opts in, before constructing its supervisor.
-    state_dir = get_state_dir()  # same per-test instance as the Turn/Delivery SQLite fixture
-    state_dir.mkdir(parents=True, exist_ok=True)
-    if mode != "off":
-        (state_dir / "enable-responses-continuation").touch()
+    get_state_dir().mkdir(parents=True, exist_ok=True)  # same per-test instance as the Turn/Delivery SQLite fixture
     supervisor = EngineSupervisor(installer=object(), state_store=store)
     adapter = CLIProxyEngineAdapter(supervisor=supervisor)
     service.adapter = adapter
@@ -389,12 +386,12 @@ async def test_changed_projection_at_a_native_boundary_never_mints_parent(engine
         else:
             observe = wire.observe
 
-            async def changed(work, event_id, ready, parent, emit, check):
+            async def changed(work, event_id, ready, parent, emit, check, **more):
                 async def after_receipt():
                     rotate()
                     await check()
 
-                return await observe(work, event_id, ready, parent, emit, after_receipt)
+                return await observe(work, event_id, ready, parent, emit, after_receipt, **more)
 
             monkeypatch.setattr(wire, "observe", changed)
         result = (await exchange(client, hop))[-1]
@@ -606,11 +603,119 @@ async def test_engine_evidence_is_independent_and_no_ambiguous_replay(
 
 
 @pytest.mark.asyncio
-async def test_default_off_instance_never_offers_native(engine, tmp_path, monkeypatch):
-    async with fixture_hub(tmp_path, monkeypatch, mode="off") as hub:
+async def test_the_engine_of_the_version_before_is_never_offered_native(engine, tmp_path, monkeypatch):
+    async with fixture_hub(tmp_path, monkeypatch) as hub:
+        serving = {"runtime_version": "v0", "manifest_sha256": MANIFEST}
+        hub.supervisor._generation.document = lambda: serving
+        hub.supervisor.lifecycle = SimpleNamespace(predecessor=dict(serving))
         result = await resolved_launch(hub, claim(engine, "session_old", "turn_old"))
-        assert result.native_responses_refusal is result.pending_first_bind is result.native_responses_grant is None
+        assert result.native_responses_refusal is NativeRefusal.NO_GENERATION
+        assert result.pending_first_bind is result.native_responses_grant is None
         assert not hub.sockets and not hub.frames
+        hub.supervisor.lifecycle.predecessor = None  # The packaged engine has taken over.
+        assert (await launch(hub, claim(engine, "session_new", "turn_new"))).get("native_responses_grant")
+        hub.supervisor.lifecycle = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["reject", "not_begun", "drop"])
+async def test_a_source_that_does_not_take_this_road_rests(engine, tmp_path, monkeypatch, mode, caplog):
+    """A relay without WebSocket is asked after 1 min, 10 min, 1 h and then every 6 h, not at every request."""
+    caplog.set_level("INFO", logger="core.handlers.model_hub.native_gateway")
+    async with fixture_hub(tmp_path, monkeypatch, mode=mode, with_alternate=True) as hub, aiohttp.ClientSession() as client:
+        now = [1000.0]
+        monkeypatch.setattr(hub.service.recovery, "monotonic", lambda: now[0])
+        for n, seconds in enumerate((60, 600, 3600, 21600, 21600)):
+            hop = await launch(hub, claim(engine, f"ses_rest_{n}", f"turn_rest_{n}"))
+            assert hop.get("native_responses_grant")
+            accept(engine, f"turn_rest_{n}")
+            await exchange(client, hop)
+            await settle(engine, hub.controller.model_hub_runtime, f"turn_rest_{n}")
+            now[0] += seconds - 1
+            resting = await resolved_launch(hub, claim(engine, f"ses_calm_{n}", f"turn_calm_{n}"))
+            assert resting.native_responses_refusal is NativeRefusal.RESTING and resting.native_responses_grant is None
+            now[0] += 1
+        assert len(hub.frames) == 5
+        assert [r.args[0] for r in caplog.records if "whole conversations" in r.message] == [60, 600, 3600, 21600, 21600]
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_takes_the_connection_and_stays_silent_holds_nobody_for_long(engine, tmp_path, monkeypatch):
+    from core.handlers.model_hub import native_gateway
+
+    async def silent(sock, event):
+        if len(hub.frames) == 1:
+            return False  # The first answer comes.
+        await sock.wait_closed()
+        return True
+
+    monkeypatch.setattr(native_gateway, "_FIRST_SIGN_SECONDS", 0.3)
+    async with fixture_hub(tmp_path, monkeypatch, mode=silent) as hub, aiohttp.ClientSession() as client:
+        native = hub.gateway._native
+        for n in range(2):
+            hop = await launch(hub, claim(engine, f"ses_silent_{n}", f"turn_silent_{n}"))
+            accept(engine, f"turn_silent_{n}")
+            answer = asyncio.create_task(exchange(client, hop))
+            if n == 0:
+                assert (await answer)[-1]["disposition"] == "committed" and len(native.proven) == 1
+            else:  # Once proven it has the ordinary time: a long thought is no fault.
+                assert not (await asyncio.wait({answer}, timeout=1))[0]
+                native.pool.invalidate("ses_silent_1")
+                await asyncio.gather(answer, return_exceptions=True)
+            await settle(engine, hub.controller.model_hub_runtime, f"turn_silent_{n}")
+        assert not native.resting
+        native.proven.clear()
+        hop = await launch(hub, claim(engine, "ses_silent_2", "turn_silent_2"))
+        accept(engine, "turn_silent_2")
+        assert await asyncio.wait_for(exchange(client, hop), 5) == [{"disposition": "unknown"}]
+        assert [failures for failures, _ in native.resting.values()] == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["stop", "engine"])
+async def test_an_answer_cut_off_on_this_machine_rests_no_source(engine, tmp_path, monkeypatch, ended_by):
+    async def peer(sock, event):
+        if ended_by == "stop":
+            hub.gateway._native.finish("turn_cut", True)
+        else:
+            hub.supervisor._config_generation += 1  # Another configuration or another engine.
+            await sock.close()
+        return True
+
+    async with fixture_hub(tmp_path, monkeypatch, mode=peer) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "ses_cut", "turn_cut"))
+        accept(engine, "turn_cut")
+        if ended_by == "stop":
+            with pytest.raises(aiohttp.ClientError):  # The request itself is ended.
+                await exchange(client, hop)
+        else:
+            assert await exchange(client, hop) == [{"disposition": "unknown"}]
+        assert len(hub.frames) == 1 and not hub.gateway._native.resting
+
+
+@pytest.mark.asyncio
+async def test_an_answer_ends_the_rest_and_an_ended_parent_begins_none(engine, tmp_path, monkeypatch, caplog):
+    async def refuse_the_second(sock, event):
+        if len(hub.frames) != 2:
+            return False
+        await sock.send(json.dumps({"type": "native.rejected", "disposition": "not_sent", "event_id": event}))
+        return True
+
+    caplog.set_level("INFO", logger="core.handlers.model_hub.native_gateway")
+    async with fixture_hub(tmp_path, monkeypatch, mode=refuse_the_second) as hub, aiohttp.ClientSession() as client:
+        native = hub.gateway._native
+        ctx = claim(engine, "ses_parent", "turn_a")
+        first = await launch(hub, ctx)
+        native.resting[native.launches["turn_a"].identity] = (3, 0.0)
+        accept(engine, "turn_a")
+        _, committed = await exchange(client, first)
+        assert not native.resting
+        await settle(engine, hub.controller.model_hub_runtime, "turn_a")
+        second = await launch(hub, claim(engine, "ses_parent", "turn_b"))
+        accept(engine, "turn_b")
+        (refused,) = await exchange(client, second, committed["parent"], ["new"])
+        assert refused["disposition"] == "not_sent" and not native.resting
+        assert "sent only what is new" not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -4432,6 +4432,7 @@ export const ChatPage: React.FC = () => {
   // 「急停」 ends the running Turn of whoever answers here, whatever room it works for.
   const stopMessage = useCallback(async () => {
     if (!sessionId) return;
+    setError(null);
     try {
       const res = await api.cancelSession(sessionId);
       // Drop a stale response after a chat switch — it must not clear B's

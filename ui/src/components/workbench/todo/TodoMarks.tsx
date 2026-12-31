@@ -97,7 +97,7 @@ export function WithTodoMarks({ messageId, children }: { messageId: string; chil
 }
 
 /** Actions after 引用 and 复制 in the bubble bar.
- *  待办 appears only in active partner chats for users who manage; 收藏 appears everywhere. */
+ *  待办 appears in every chat that is not read-only, for users who manage; 收藏 appears everywhere. */
 export function TodoBarItems({
   message,
   place,
@@ -116,7 +116,7 @@ export function TodoBarItems({
   const { store, canManageTodos, addTodo, strikeTodo, setKeep } = useTodosContext();
   if (!place) return null;
 
-  const canTodo = Boolean(canManageTodos && todosStatus !== 'forbidden' && place.partner && !place.readOnly);
+  const canTodo = Boolean(canManageTodos && todosStatus !== 'forbidden' && !place.readOnly);
   const waits = canTodo ? store.todoOfMessage(message.id) : undefined;
   const keeps = store.keepOfMessage(message.id);
   const text = message.text ?? '';
@@ -133,12 +133,14 @@ export function TodoBarItems({
             onClick={() => {
               if (waits) {
                 strikeTodo(waits);
-              } else if (place.partner) {
+              } else {
                 addTodo({
                   sessionId: place.sessionId,
                   messageId: message.id,
                   partner: place.partner,
                   topic: place.topic,
+                  title: place.title,
+                  agentBackend: place.agentBackend,
                   line: optimisticLineFromText(text),
                 });
               }

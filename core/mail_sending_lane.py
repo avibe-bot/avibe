@@ -15,7 +15,7 @@ from functools import partial
 
 from sqlalchemy import select
 
-from core import mail, mail_asks, mail_names, mail_send_cards, mail_sending as store
+from core import mail, mail_asks, mail_goes_up, mail_names, mail_send_cards, mail_sending as store
 from core.mail_fetch import Beside
 from core.mail_pins import Binding
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane
@@ -24,7 +24,7 @@ from storage.models import mail_sending as sending
 logger = logging.getLogger(__name__)
 _OFTEN, _SELDOM, _REST = 300, 3600, 30
 #: avibe.bot's word, and the reason that is written down for the partner. The mail does not go any more.
-_ENDS = {word: word for word in ("day_full", "address_full", "stopped", "label_changed", "not_yours", "kind_refused", "too_many_avibes")} | {"different_letter": "failed"}
+_ENDS = {word: word for word in ("day_full", "address_full", "stopped", "label_changed", "not_yours", "kind_refused", "too_many_avibes")} | {"different_letter": "failed", "files_unreadable": "files_missing"}
 #: Said before avibe.bot has looked whether it knows the mail already. An earlier try may have arrived all the same.
 _UNLOOKED = frozenset({"rate_limited", "different_letter"})
 
@@ -168,6 +168,8 @@ class OutgoingMail(Beside):
             never = not earlier or no.word not in _UNLOOKED
             if no.word in _ENDS:
                 store.after_no(letters, uid, never=never, reason=_ENDS[no.word], why=no.why)
+            elif no.word == "files_missing" and never:
+                store.up_again(letters, binding, uid)
             elif no.word == "again" and tries <= 3:  # Its place at Amazon is made with the first mail.
                 store.after_no(letters, uid, never=never, wait=1)
             else:
@@ -195,12 +197,14 @@ class OutgoingMail(Beside):
             after = store.word(conn).get("after") or 0
         relay, turn = self._relay()
 
-        def told(found, until, after):
+        relay.takes_files = mail_goes_up.can(self.engine, turn.config)  # Only who can seal a file hears that larger ones may go up first.
+
+        def told(found, until, after, lays):
             with letters._connection(write=True, history=True, durable=True) as conn:
                 for one in found:
                     if uid := conn.scalar(select(sending.c.row_id).filter_by(**scope, letter_id=one.letter_id)):
                         store.settle(conn, uid, one.state, one.reason, one.message_id, one.change)
-                store.remember(conn, until, after, of=turn.scope.pairing_epoch)
+                store.remember(conn, until, after, of=turn.scope.pairing_epoch, lays=lays)
 
         def shut():
             with letters._connection(write=True) as conn:
@@ -209,7 +213,7 @@ class OutgoingMail(Beside):
 
         for _ in range(20):
             try:
-                found, last, more, until = relay.outside_outcomes(after)
+                found, last, more, until, lays = relay.outside_outcomes(after)
             except RelayError as exc:
                 if exc.code == Failure.ABSENT:  # Not for this Avibe, not now. Nothing it knows of earlier mails is forgotten.
                     turn.commit(shut)
@@ -219,7 +223,7 @@ class OutgoingMail(Beside):
                 after = 0
                 continue
             after = found[-1].change if more and found else last
-            turn.commit(told, found, until, after)  # Unpaired meanwhile, it is a word for somebody else.
+            turn.commit(told, found, until, after, lays)  # Unpaired meanwhile, it is a word for somebody else.
             if not more or not found:
                 break
         return True

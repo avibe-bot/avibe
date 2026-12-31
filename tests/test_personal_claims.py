@@ -39,6 +39,7 @@ class Peer:
         self.key = "fixture-claim-pairing-material"
         self.result = None
         self.start_fields = {}
+        self.refused_modes = ()
 
     def connection(self, *_args):
         return self
@@ -54,7 +55,9 @@ class Peer:
         assert not {"authorization", "origin", "cookie"}.intersection(k.lower() for k in headers)
         d = json.loads(body)
         self.calls.append((path, d))
-        if path == "/api/v1/claims":
+        if path == "/api/v1/claims" and d["mode"] in self.refused_modes:  # As avibe.bot answers a word it does not know.
+            self.result = (422, {"error": "invalid_request"}, None)
+        elif path == "/api/v1/claims":
             self.id = str(uuid4())
             self.challenges.append(d["code_challenge"])
             self.result = (201, {"claim_id": self.id, "user_code": self.code, "user_url": f"https://avibe.bot/connect/{self.code}",
@@ -470,7 +473,7 @@ def test_valid_browser_return_before_grant_is_not_armed(claim_peer, owner_browse
     client = ui_server.app.test_client()
     body = _start(client, origin, environ).get_json()
     claim_peer.outcomes.append((202, {"status": "pending"}, "5"))
-    url = "/remote/claim/callback?claim_id=" + body["claim_id"] + "&state=" + callback_proof(body)
+    url = "/remote/claim/callback?claim_id=" + body["claim_id"] + "&state=" + callback_proof(body) + "&return_token=" + "t" * 42 + "A"
     assert client.get(url, base_url=origin, environ_base=environ).status_code == 303
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline and not claim_peer.decisions:

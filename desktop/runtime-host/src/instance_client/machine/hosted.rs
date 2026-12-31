@@ -122,8 +122,9 @@ impl ProofNeeded {
         let requested = self.target.existing_id.is_none().then_some(self.target.prefix.as_str());
         let mut jar = flow.session.clone();
         let credential = flow.session.claim_read_cookies();
+        let asks_choices = claim.machine_page_choices();
         let evidence = claim
-            .read_ticket(&mut jar, flow, state, requested, credential.as_ref())
+            .read_ticket(&mut jar, flow, state, requested, credential.as_ref(), asks_choices)
             .await?;
         claim.current(flow, state)?;
         let Evidence::Review(read) = evidence else {
@@ -195,14 +196,30 @@ impl ReviewView<'_> {
                 selected,
                 taken,
                 names,
-            } => json!({"state":"new","prefilled_prefix":prefilled,"prefix":selected,"taken":taken,"names":names}),
+                elsewhere,
+            } => {
+                let mut body =
+                    json!({"state":"new","prefilled_prefix":prefilled,"prefix":selected,"taken":taken,"names":names});
+                if *elsewhere {
+                    body["elsewhere"] = json!(true);
+                }
+                body
+            }
             Screen::Existing { prefix, hostname } if self.can_confirm => {
                 json!({"state":"existing","prefix":prefix,"hostname":hostname})
             }
             Screen::Existing { .. } => json!({"state":"local_runtime_upgrade_required"}),
             Screen::OtherAccount => json!({"state":"owner_conflict"}),
-            Screen::Capacity { prefilled, names } => {
-                json!({"state":"name_holding_limit_reached","prefilled_prefix":prefilled,"names":names})
+            Screen::Capacity {
+                prefilled,
+                names,
+                elsewhere,
+            } => {
+                let mut body = json!({"state":"name_holding_limit_reached","prefilled_prefix":prefilled,"names":names});
+                if *elsewhere {
+                    body["elsewhere"] = json!(true);
+                }
+                body
             }
         };
         json!({"account_email":self.account_email,"device_name":self.device_name,"screen":screen})
@@ -255,6 +272,23 @@ impl HostedClaim {
     }
     pub(crate) fn machine_live(&self) -> bool {
         self.machine.as_ref().is_some_and(|m| m.check_live().is_ok())
+    }
+    fn machine_page_choices(&self) -> bool {
+        self.machine.as_ref().is_some_and(MachineAttempt::page_choices)
+    }
+    pub(in crate::instance_client) fn offers_elsewhere(&self) -> bool {
+        self.machine_page_choices()
+            && self.review.as_ref().is_some_and(|r| {
+                matches!(
+                    r.screen,
+                    Screen::New { elsewhere: true, .. } | Screen::Capacity { elsewhere: true, .. }
+                )
+            })
+    }
+    pub(in crate::instance_client) fn local_origin(&self) -> Result<crate::LoopbackOrigin> {
+        let m = self.machine.as_ref().ok_or_else(retired)?;
+        m.check_live()?;
+        Ok(m.origin().clone())
     }
     pub(crate) fn deadline(&self) -> Result<tokio::time::Instant> {
         Ok(self.machine.as_ref().ok_or_else(retired)?.ticket.deadline)
@@ -341,8 +375,9 @@ impl HostedClaim {
         self.current(flow, state)?;
         let mut jar = flow.session.clone();
         let credential = flow.session.claim_read_cookies();
+        let asks_choices = self.machine_page_choices();
         let evidence = self
-            .read_ticket(&mut jar, flow, state, requested, credential.as_ref())
+            .read_ticket(&mut jar, flow, state, requested, credential.as_ref(), asks_choices)
             .await?;
         self.current(flow, state)?;
         match evidence {
@@ -366,6 +401,7 @@ impl HostedClaim {
         state: &AccountState,
         requested: Option<&str>,
         credential: Option<&FactorCookies>,
+        asks_choices: bool,
     ) -> Result<Evidence> {
         let (m, _) = self.current(flow, state)?;
         let mut body = json!({"user_code":m.ticket.user_code});
@@ -373,12 +409,12 @@ impl HostedClaim {
             body["prefix"] = json!(prefix);
         }
         let response = jar
-            .read_claim_ticket(body, credential)
+            .read_claim_ticket(body, credential, asks_choices)
             .await
             .map_err(|_| ClientError::new("control_plane_unreachable"))?;
         let (m, a) = self.current(flow, state)?;
         if response.status == 200 {
-            return projection::parse(&response.body, &m.ticket, &m.locale, a, requested);
+            return projection::parse(&response.body, &m.ticket, &m.locale, a, requested, asks_choices);
         }
         if error_code(&response) == Some((409, "name_holding_limit_reached")) {
             // A capacity error, unlike read success, has no subject. Before exposing its
@@ -387,10 +423,14 @@ impl HostedClaim {
                 screen: Screen::Capacity {
                     prefilled: None,
                     names: None,
+                    elsewhere: false,
                 },
                 target: None,
             };
-            let (Ok(details), Some(sent)) = (projection::capacity(&response.body, requested), credential) else {
+            let (Ok(details), Some(sent)) = (
+                projection::capacity(&response.body, requested, asks_choices),
+                credential,
+            ) else {
                 // Generic capacity needs no holder inventory. An unattributed error
                 // is not an account refresh; do not carry its Set-Cookie into the review.
                 *jar = flow.session.clone();
@@ -418,6 +458,7 @@ impl HostedClaim {
     ) -> Result<GrantResponse> {
         self.consume_revision(expected)?;
         let confirmed_content = self.screen(flow, state)?.content();
+        let previous_elsewhere = self.offers_elsewhere();
         let target = self.review.take().and_then(|r| r.target).ok_or_else(changed)?;
         let (m, a) = self.current(flow, state)?;
         if target.existing_id.is_some() && !m.ticket.existing_readback {
@@ -473,6 +514,7 @@ impl HostedClaim {
                         selected: Some(target.prefix),
                         taken: true,
                         names: None,
+                        elsewhere: previous_elsewhere,
                     },
                     target: None,
                 });
@@ -494,7 +536,7 @@ impl HostedClaim {
         // granted read contains only hostname, no recorded kind/immutable existing ID or
         // evidence tying it to *this* dispatch. Even a matching name cannot arm the helper.
         let mut original = flow.session.clone();
-        let evidence = self.read_ticket(&mut original, flow, state, None, None).await;
+        let evidence = self.read_ticket(&mut original, flow, state, None, None, false).await;
         self.current(flow, state)?;
         self.machine.take(); // unresolved result retires this private pipe; no later retry
         if matches!(evidence,Ok(Evidence::RecordedHostname(ref h)) if h != &target.hostname) {
