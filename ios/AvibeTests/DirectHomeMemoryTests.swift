@@ -287,9 +287,16 @@ final class DirectHomeMemoryTests: XCTestCase {
                      .networkConnectionLost] {
             XCTAssertEqual(read(code), .unreachable, "\(code.rawValue)")
         }
-        // No answer whatever: the three seconds.
+        // No answer whatever in the three seconds: the only silence.
         XCTAssertEqual(read(.timedOut), .silence)
-        XCTAssertEqual(DirectHomeConfirmer.read(failure: CancellationError()), .silence)
+        // Reader on ec5619f4: whatever else ends a request ends it at once and says nothing of
+        // the public origin. It must not let a held path carry.
+        for code in [URLError.Code.cancelled, .badURL, .unsupportedURL, .cannotDecodeContentData, .cannotDecodeRawData,
+                     .zeroByteResource, .dataLengthExceedsMaximum, .clientCertificateRequired,
+                     .clientCertificateRejected, .appTransportSecurityRequiresSecureConnection, .unknown] {
+            XCTAssertEqual(read(code), .alive, "\(code.rawValue)")
+        }
+        XCTAssertEqual(DirectHomeConfirmer.read(failure: CancellationError()), .alive)
         // What answers does not hold the public name's certificate (a portal, a router that
         // answers every name itself when its line is down): the public origin is not reached.
         for code in [URLError.Code.serverCertificateUntrusted, .serverCertificateHasUnknownRoot,

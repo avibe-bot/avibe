@@ -4650,12 +4650,18 @@ final class AppModel: ObservableObject {
     /// Only for the runtime that is selected and shown, like the rendezvous.
     ///
     /// Before that load, everything in the page's store that can hold code
-    /// goes (the HTTP caches, fetch caches, service workers): what answered
-    /// on the closed path may have left some. What he wrote stays: local
+    /// goes (the HTTP caches, fetch caches, service workers), and the App's
+    /// own stored copy of the page: what answered on the closed path may
+    /// have left some. What he wrote stays: local
     /// storage and databases are not touched.
     func reloadPageAfterFormerEndpoint(for selection: DirectIrohSelection) {
         guard directRendezvousWebView(for: selection) != nil else {
             return
+        }
+        // The App's own copy of the page, which a cold start would show
+        // before any load.
+        if let runtime = directPathController?.selectedTarget?.runtime {
+            runtimePageCacheAccess(for: runtime)?.remove()
         }
         let store = websiteDataStore.dataStore
         Task { @MainActor [weak self] in

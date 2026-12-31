@@ -606,8 +606,13 @@ final class DirectHomeConfirmer: Sendable {
              .cannotParseResponse?:
             // Under the name's certificate, and not an answer of ours.
             return .alive
-        default:
+        case .timedOut?:
+            // The only silence: nothing came back in the three seconds.
             return .silence
+        default:
+            // Whatever else ended the request says nothing of the public
+            // origin, and it ended at once: it lets nothing carry.
+            return .alive
         }
     }
 
@@ -644,7 +649,8 @@ final class DirectHomeConfirmer: Sendable {
         var nonce = Data(count: 32)
         let made = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
         guard made == errSecSuccess, let url = Self.url(host: host, nonce: nonce, endpointID: endpointID) else {
-            return .silence
+            // The question could not be asked: that is not the public name's silence.
+            return .alive
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"

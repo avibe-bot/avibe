@@ -948,6 +948,9 @@ final class DirectIrohTransport {
                 dropHeld()
                 dropLease()
                 dialSource = .answer
+                memoryBeganAt = nil
+                wordTimer?.cancel()
+                wordTimer = nil
             }
             let now = uptime()
             let remaining = accepted.deadline - now
@@ -1073,11 +1076,12 @@ final class DirectIrohTransport {
             install(link, under: accepted, source: source)
             return
         case .alive?, .another?:
-            // The public origin answered and did not say yes: this path is not used.
+            // The public origin answered and did not say yes: this path is
+            // not used, and nothing more is asked about it.
             link.close()
             dropLease()
+            endPublicWord()
             dialSource = .answer
-            memoryBeganAt = nil
             ensureAsking()
             return
         case nil:
@@ -1279,8 +1283,9 @@ final class DirectIrohTransport {
                 }
             }
         }
-        // While a path to this endpoint stays open, the public name is asked again.
-        guard aboutThePath, session != nil || dialStamp != nil else {
+        // While a path to this endpoint stays open, the public name is asked
+        // again; not when what this answer led to ended the question itself.
+        guard aboutThePath, confirmStamp != nil, session != nil || dialStamp != nil else {
             return
         }
         // Sooner while the path carries, or is about to, without the public name's word.
