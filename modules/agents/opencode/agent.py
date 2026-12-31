@@ -10,6 +10,7 @@ Most heavy lifting lives in:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from contextlib import asynccontextmanager, nullcontext
 import logging
 import os
@@ -146,6 +147,13 @@ from .v2_client import (
 from .utils import resolve_opencode_model_id, resolve_opencode_reasoning_effort
 
 logger = logging.getLogger(__name__)
+
+# Carries the FSM-owned Model Hub Turn id from handle_message() into the child
+# _process_message() task without changing _process_message's 1-arg signature.
+_DISPATCH_MODEL_HUB_TURN_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "avibe_opencode_dispatch_model_hub_turn_id",
+    default=None,
+)
 _STEERING_SNAPSHOT_KEY = "opencode_native_steering"
 _MODEL_HUB_DISPLAY_MODEL_KEY = "model_hub_display_model"
 _CALLER_CONTEXT_ENV_SNAPSHOT_KEY = "opencode_caller_context_env"
@@ -1758,9 +1766,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     request.base_session_id,
                 )
 
-            task = asyncio.create_task(
-                self._process_message(request, model_hub_turn_id=model_hub_turn_id)
-            )
+            ctx_token = _DISPATCH_MODEL_HUB_TURN_ID.set(model_hub_turn_id)
+            try:
+                task = asyncio.create_task(self._process_message(request))
+            finally:
+                _DISPATCH_MODEL_HUB_TURN_ID.reset(ctx_token)
             self._active_requests[request.base_session_id] = task
 
         if not task:
@@ -1793,15 +1803,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     else:
                         _mark(request.context)
 
-    async def _process_message(
-        self,
-        request: AgentRequest,
-        *,
-        model_hub_turn_id: Optional[str] = None,
-    ) -> None:
+    async def _process_message(self, request: AgentRequest) -> None:
         turn = _TurnGeneration()
         try:
-            await self._run_turn(request, turn, model_hub_turn_id=model_hub_turn_id)
+            await self._run_turn(request, turn)
         finally:
             generation = turn.binding.generation.runtime if turn.binding is not None else None
             if generation is not None and self._session_generations.get(request.base_session_id) is generation:
@@ -1817,13 +1822,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 self._session_generations.pop(request.base_session_id, None)
             await self._release_binding(turn.binding)
 
-    async def _run_turn(
-        self,
-        request: AgentRequest,
-        turn: _TurnGeneration,
-        *,
-        model_hub_turn_id: Optional[str] = None,
-    ) -> None:
+    async def _run_turn(self, request: AgentRequest, turn: _TurnGeneration) -> None:
+        model_hub_turn_id = _DISPATCH_MODEL_HUB_TURN_ID.get()
         run_registered = False
         steer_state: _OpenCodeSteerState | None = None
         poll_server: _SteeringAwareOpenCodeServer | None = None

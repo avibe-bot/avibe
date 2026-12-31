@@ -24,7 +24,7 @@ from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter, resolve_opencode_overlay_launch
 from modules.agents.opencode import caller_context
-from modules.agents.opencode.agent import OpenCodeAgent
+from modules.agents.opencode.agent import OpenCodeAgent, _DISPATCH_MODEL_HUB_TURN_ID
 from modules.agents.opencode.client import native_message_id_for_attempt
 from modules.agents.opencode.server import OpenCodeLaunchSpec, PROTOCOL_V1, _launch_environment
 from modules.agents.opencode.v2_client import V2_PLUGIN_SOURCE
@@ -516,9 +516,9 @@ async def test_opencode_all_sources_cooling_records_quota_cut_on_turn(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_opencode_handle_message_resolves_turn_id_in_dispatch_task():
-    """Contract: OpenCodeAgent.handle_message reads session_turns.model_hub_turn_id_for_task() in the dispatch task (before creating the child _process_message task) and forwards it to _process_message.
-    Regression: Calling model_hub_turn_id_for_task() inside the child _run_turn task returns None because session_turns tracks the outer dispatch task.
-    Gap: Existing OpenCode tests did not assert task-boundary forwarding of the Model Hub turn id.
+    """Contract: OpenCodeAgent.handle_message reads session_turns.model_hub_turn_id_for_task() in the dispatch task and propagates it to the child _process_message task via ContextVar without changing _process_message's 1-arg signature, resetting the outer context afterward.
+    Regression: Calling model_hub_turn_id_for_task() inside the child _run_turn task returns None because session_turns tracks the outer dispatch task; changing _process_message's signature breaks callers/tests expecting _process_message(request).
+    Gap: Existing OpenCode tests did not assert task-boundary propagation of the Model Hub turn id.
     """
     outer_task = asyncio.current_task()
     captured: list[str | None] = []
@@ -539,13 +539,14 @@ async def test_opencode_handle_message_resolves_turn_id_in_dispatch_task():
         pop_request_session=lambda _sid: None,
     )
 
-    async def fake_process_message(request, *, model_hub_turn_id=None):
+    async def fake_process_message(request):
         # Confirm we really are in a different child task where lookup() would have returned None.
         assert asyncio.current_task() is not outer_task
         assert lookup() is None
-        captured.append(model_hub_turn_id)
+        captured.append(_DISPATCH_MODEL_HUB_TURN_ID.get())
 
     agent._process_message = fake_process_message
     request = SimpleNamespace(base_session_id="ses_1", context=SimpleNamespace(platform_specific={}))
     await OpenCodeAgent.handle_message(agent, request)
     assert captured == ["turn_from_dispatch"]
+    assert _DISPATCH_MODEL_HUB_TURN_ID.get() is None
