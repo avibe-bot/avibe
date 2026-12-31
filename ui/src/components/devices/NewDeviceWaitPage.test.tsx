@@ -44,6 +44,13 @@ describe('a new device that waits', () => {
     expect(replaced).toHaveLength(1);
   });
 
+  it('is not empty when the first answer is already a yes', async () => {
+    stand = { state: 'in', device };
+    render(<NewDeviceWaitPage />);
+    expect(await screen.findByText('已确认，正在打开…')).toBeTruthy();
+    expect(replaced).toHaveLength(1);
+  });
+
   it.each([['refused', '这台设备没有获准进入这个 Avibe。', false], ['expired', '这个请求已过期，没有人确认。', true]])('stops at %s', async (state, words, again) => {
     render(<NewDeviceWaitPage />);
     await screen.findByText('这是一台新设备');
