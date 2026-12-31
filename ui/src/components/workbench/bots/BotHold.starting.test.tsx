@@ -238,7 +238,10 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
     });
     expect(state.sendSessionMessage).toHaveBeenCalledWith('ses_pm', {
       text: 'Hey PM',
-      metadata: { input: 'voice' },
+      metadata: {
+        input: 'voice',
+        client_message_id: expect.any(String),
+      },
     });
   });
 

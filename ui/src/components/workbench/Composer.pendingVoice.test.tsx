@@ -134,7 +134,10 @@ describe('Composer pending voice items', () => {
     expect(within(item).getByText('1:23')).toBeTruthy();
     fireEvent.click(within(item).getByRole('button', { name: en.voice.send }));
 
-    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Ship it on Thursday', [], undefined, { input: 'voice' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Ship it on Thursday', [], undefined, {
+      input: 'voice',
+      client_message_id: expect.any(String),
+    }));
     await waitFor(() => expect(item.isConnected).toBe(false));
     expect(await readVoiceTakes()).toEqual([]);
   });
@@ -257,13 +260,14 @@ describe('Composer pending voice items', () => {
       await otherTab;
       await screen.findByText(en.voice.pending.title);
     } finally {
+      cleanup();
       uninstall();
       Reflect.deleteProperty(navigator, 'onLine');
     }
   });
 
   it('reads held_revision synchronously in the kept-take Send click, before the async claim settles', async () => {
-    await saveVoiceTake(kept({}));
+    await saveVoiceTake(kept({ id: 'kept-take-held' }));
     // Pause inside navigator.locks.request so we can mutate the held revision mid-claim.
     let releaseClaim!: () => void;
     const claimGate = new Promise<void>((resolve) => {
@@ -297,6 +301,7 @@ describe('Composer pending voice items', () => {
       expect(onSend).toHaveBeenCalledExactlyOnceWith('Ship it on Thursday', [], undefined, {
         held_revision: { message_id: 'm_bot', revision: 1 },
         input: 'voice',
+        client_message_id: expect.any(String),
       });
     } finally {
       Reflect.deleteProperty(navigator, 'locks');
@@ -334,6 +339,7 @@ describe('Composer pending voice items', () => {
       await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
       expect(onSend).toHaveBeenCalledExactlyOnceWith('Ship it on Thursday', [], undefined, {
         input: 'voice',
+        client_message_id: expect.any(String),
       });
       expect('held_revision' in (onSend.mock.calls[0][3] as Record<string, unknown>)).toBe(false);
     } finally {
@@ -355,6 +361,7 @@ describe('Composer pending voice items', () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend).toHaveBeenCalledExactlyOnceWith('Ship it on Thursday', [], undefined, {
       input: 'voice',
+      client_message_id: expect.any(String),
     });
     expect('held_revision' in (onSend.mock.calls[0][3] as Record<string, unknown>)).toBe(false);
   });
