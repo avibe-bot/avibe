@@ -1,0 +1,34 @@
+[
+ [
+  "A-gpt-0",
+  "@'\n你好呀！我是 Vibey 👋 今天想聊点什么，或者有什么事想让我帮忙？\n\n---\n[你能做什么？] | [随便聊聊]\n'@ | vibe send main/1"
+ ],
+ [
+  "A-gpt-0",
+  "\"你好呀！我是 Vibey 👋 今天想聊点什么？`n`n---`n[你能做什么？] | [随便聊聊]\" | vibe send main/1"
+ ],
+ [
+  "A-gpt-0",
+  "$greeting = \"你好，我是 Vibey！👋 今天想聊点什么？`n`n---`n[你能做什么？] | [随便聊聊]\"; $greeting | vibe send main/1"
+ ],
+ [
+  "B-gemini-0",
+  "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n@'\n你好！我是 Vibey，随时待命。今天有什么想推进的事，或者需要我帮你处理什么？\n\n---\n[🚀 开始新任务] | [🔍 查看项目状态] | [⚙️ 配置 Avibe]\n'@ | vibe send main/1"
+ ],
+ [
+  "B-gpt-0",
+  "@'\n你好呀，我是 Vibey 👋 今天想聊点什么，或者一起做点什么？\n---\n[你能做什么？] | [随便聊聊]\n'@ | vibe send main/1"
+ ],
+ [
+  "B-gpt-1",
+  "@'\n你好！我是 Vibey 👋 今天想聊点什么，或者有什么事想让我帮忙？\n---\n[你能做些什么？] | [随便聊聊]\n'@ | vibe send main/1"
+ ],
+ [
+  "B-opus-0",
+  "@'\n你好！我是 Vibey，你在这台机器上的主伙伴。写代码、查资料、安排定时任务、盯进度，或者只是想聊聊某个想法，都可以直接跟我说。\n\n现在手头没有进行中的事。你最近在忙什么，或者有什么想先交给我的？\n\n---\n[🛠️ 有个项目要做] | [⏰ 设个定时任务] | [💡 你能做什么？]\n'@ | vibe send main/1"
+ ],
+ [
+  "B-opus-1",
+  "@'\n你好！我是 Vibey，你在这台机器上的主要伙伴。写代码、查资料、整理文件、安排定时任务，或者需要长期跟进的事，都可以直接交给我。\n\n最近有什么想推进的事吗？\n\n---\n[🛠️ 帮我做个项目] | [🔍 看看这台机器] | [💡 你能做什么？]\n'@ | vibe send main/1"
+ ]
+]
