@@ -239,6 +239,50 @@ def test_a_line_of_the_shell_stays_for_a_silent_project_and_is_listed_again_with
         assert not importable() and len(service.store.load().sources) == 4  # One of them serves whoever names the shell's key.
 
 
+def test_projects_that_are_owed_something_are_asked_together_and_each_for_itself(silent, two_projects, monkeypatch, tmp_path):
+    """Three on one drive that is silent, later a file nobody may read in one of them."""
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+
+    service, adapter, good, gone = two_projects
+    drive, drawer = tmp_path / "drive", tmp_path / "in the drawer"
+    places = [drive / name for name in ("a", "b", "c")]
+    for place in places:
+        _write(place / ".claude/settings.json", _claude(f"fixture-{place.name}"))
+    service.migration_project_roots = lambda: (good, *places)
+    _cut_off(two_projects, monkeypatch, "prepared")
+    drive.rename(drawer)
+    real = migration_journal._read_regular
+
+    def refused(path):
+        if path.is_relative_to(places[0]):
+            raise PermissionError(13, "not yours")
+        return real(path)
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        assert len(_owed(service)) == 3
+        drawer.rename(drive)
+        silent.root = drive
+        began = time.monotonic()
+        await dispatch_model_hub_rpc(service, "migration_scan", {})
+        assert time.monotonic() - began < 6 and len(_owed(service)) == 3
+        silent.root = None
+        silent.answer()
+        with monkeypatch.context() as patch:
+            patch.setattr(migration_journal, "_read_regular", refused)
+            patch.setattr(migration_persisted, "_read_regular", refused)
+            await service.look_after_the_absent()
+        assert _owed(service) == [[str(places[0])]]
+        await service.look_after_the_absent()
+        assert _owed(service) == []
+        service.adapter.stop = AsyncMock()
+        await service.stop()
+
+    asyncio.run(scene())
+    assert not any(b"fixture-" in (place / ".claude/settings.json").read_bytes() for place in places)
+
+
 @pytest.mark.asyncio
 async def test_whoever_opens_the_window_when_the_project_is_back_sees_all_of_it_at_once(silent, two_projects, tmp_path):
     from core.handlers.model_hub.rpc import dispatch_model_hub_rpc

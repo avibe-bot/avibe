@@ -2394,6 +2394,12 @@ async def settle_absent(
         config = host.store.load()
         live = {source.id: source.credential_ref for source in config.sources}
         roots = {str(root) for root in await asyncio.to_thread(host.migration_project_roots)}
+        # All at the same time: those that do not answer cost three seconds together, not each.
+        asked = sorted(roots & {
+            project for copy in kept for name in ("clean_in", "listed_with") for project in copy.get(name, ())
+        })
+        there = await run_owned_in_thread(side_by_side, lambda project: _is_back(Path(project), host.migration_home), asked)
+        away = {project for project, back in zip(asked, there) if not back}
         # All keys of one project and assistant at once, or each would take the others for keys of his own.
         places: dict[tuple[str, str], list[dict[str, Any]]] = {}
         changed, offered, failed = False, set(), None
@@ -2410,6 +2416,8 @@ async def settle_absent(
             # He removed the project or the copy, or that assistant signs in for itself again: the file is his.
             wanted = [copy for copy in copies if _retained_copy_live(copy, live)]
             if wanted and project in roots and config.agents[backend].mode == "hub":
+                if project in away:
+                    continue
                 try:
                     cleaned = await run_owned_in_thread(
                         _clean_project, host, config, Path(project), backend, {copy["key_fingerprint"] for copy in wanted},
@@ -2437,9 +2445,6 @@ async def settle_absent(
                 copy["clean_in"] = [other for other in copy["clean_in"] if other != project]
                 if not copy["clean_in"]:
                     del copy["clean_in"]
-        asked = sorted({project for copy in waiting for project in copy["listed_with"] if project in roots})
-        back = await run_owned_in_thread(side_by_side, lambda project: _is_back(Path(project), host.migration_home), asked)
-        away = {project for project, there in zip(asked, back) if not there}
         for copy in waiting:
             still = [project for project in copy["listed_with"] if project in away]
             changed = changed or still != copy["listed_with"]
