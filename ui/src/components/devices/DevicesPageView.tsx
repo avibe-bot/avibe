@@ -23,7 +23,7 @@ import { KeptTail } from '../ui/kept-tail';
 import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, signedInText, timeParts, unrecognized, upperFirst } from './format';
-import { recordSeen } from './NewDevice';
+import { GuardRow, KnockAnswers, recordSeen, recordYes } from './NewDevice';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
 import { RebindDialogs } from './RebindViews';
 import { ThisDeviceRouteBand, ThisDeviceRouteSkeleton } from './ThisDeviceRouteBand';
@@ -37,7 +37,7 @@ import {
 import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
-  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach, RebindDialog,
+  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, GuardState, OptimizeState, ProxyAccess, Reach, RebindDialog,
   ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth,
 } from './types';
 
@@ -97,6 +97,10 @@ export type DevicesPageActions = {
   onCopyLink?: (url: string) => void;
   /** Back from the activity list to the page. */
   onBack?: () => void;
+  /** 「新设备需要我确认」, the lines after turning it on, and the answer to a device that waits. */
+  onGuardChange?: (on: boolean) => void;
+  onDismissGuardNote?: () => void;
+  onAnswerWaiting?: (deviceId: string, yes: boolean) => void;
 };
 
 export type DevicesPageViewProps = DevicesPageActions & {
@@ -179,6 +183,10 @@ export type DevicesPageViewProps = DevicesPageActions & {
   add?: AddKind;
   /** What a design frame proposes inside these shipped surfaces (`ui/design`); the product passes none. */
   proposal?: DevicesProposal;
+  /** 「新设备需要我确认」, for whoever may turn it. */
+  guard?: GuardState;
+  /** Whether it is on, for everybody: what signing a device out means follows from it. */
+  guardOn?: boolean;
 };
 
 /** Content a design frame draws inside the shipped detail and 「添加设备」 so a proposal is reviewed
@@ -221,8 +229,10 @@ const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | n
 };
 
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
-function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, actions }: {
+function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, guard, actions }: {
   reach: Reach;
+  /** The second gate, under the first. */
+  guard?: GuardState;
   /** Under the switch while it is off. */
   ownStay?: string | null;
   thisDeviceRoute?: ThisDeviceRoute | null;
@@ -494,6 +504,8 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
       {operate && on && !damaged && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       )}
+      {/* Who gets in is said in one place: remote access above, and under it whether a new device needs his yes. */}
+      {guard && !operate && !damaged && <GuardRow guard={guard} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} />}
       <button
         type="button"
         onClick={actions.onOpenConnection}
@@ -555,6 +567,29 @@ function DeviceRow({ device, onOpen }: { device: Device; onOpen?: (id: string) =
       <span className="text-foreground">{connectionText(t, device.online, false)}</span>
     </>
   ) : device.lastActiveAt ? <span>{deviceTime(device.lastActiveAt, t, i18n.language, 'ago')}</span> : null;
+  // Signed in, not let in. The row says so in the place where others say where they are.
+  if (device.waiting) {
+    const from = device.record ? recordFrom(t, i18n.language, device.record) : null;
+    const asks = <span data-device-waiting="" className="font-medium text-gold-ink">{t('devices.guard.waiting')}</span>;
+    return (
+      <button
+        type="button"
+        onClick={() => onOpen?.(device.id)}
+        className="flex w-full items-center gap-3.5 border-b border-border bg-gold/[0.06] px-5 py-3 text-left transition-colors last:border-b-0 hover:bg-gold/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-gold/10 text-gold-ink"><Icon size={18} /></span>
+        <div className="min-w-0 flex-1">
+          <div className="min-w-0 truncate text-[13px] font-medium text-foreground">{deviceName(t, device)}</div>
+          <div className="mt-0.5 text-[11px] leading-relaxed text-muted md:truncate">
+            {joinParts(t, [device.person, device.record ? deviceTime(device.record.at, t, i18n.language, 'stamp') : null, from])}
+          </div>
+          <div className="mt-1 text-[11px] md:hidden">{asks}</div>
+        </div>
+        <div className="hidden shrink-0 text-[12px] md:block">{asks}</div>
+        <ChevronRight className="size-4 shrink-0 text-muted" />
+      </button>
+    );
+  }
   return (
     <button
       type="button"
@@ -593,8 +628,10 @@ function ActivityRow({ item, wide }: { item: DeviceActivity; wide?: boolean }) {
 }
 
 /** A device's detail: where it is, what it offers, what it did lately, one way out. */
-function DeviceDetail({ device, account, member, healthHistory, proposed, actions }: {
+function DeviceDetail({ device, account, member, healthHistory, proposed, guardOn = false, actions }: {
   device: Device; account?: string; member: boolean; healthHistory?: boolean | null; proposed?: ReactNode; actions: DevicesPageActions;
+  /** New devices need a yes, so signing in again does not bring this one back by itself. */
+  guardOn?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const Icon = deviceIcon[device.kind];
@@ -606,10 +643,28 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, action
   }
   if (device.signedInAt) facts.push([t('devices.detail.signedIn'), deviceTime(device.signedInAt, t, i18n.language, 'date')]);
   // What this Avibe wrote down when the device first came. design: device/new/list-known-detail-phone
-  const cameFrom = device.record && recordFrom(t, i18n.language, device.record);
-  if (device.record) facts.push([t('devices.guard.facts.firstCame'), joinParts(t, [deviceTime(device.record.at, t, i18n.language, 'stamp'), cameFrom]), recordSeen(t, device.record)]);
+  const { record } = device;
+  if (record) {
+    const when = deviceTime(record.at, t, i18n.language, 'stamp');
+    const from = recordFrom(t, i18n.language, record);
+    const seen = recordSeen(t, record);
+    if (device.waiting) {
+      if (device.account) facts.push([t('devices.guard.facts.account'), device.account]);
+      facts.push([t('devices.guard.facts.time'), when]);
+      if (from || seen) facts.push([t('devices.guard.facts.from'), from ?? seen!, from ? seen : null]);
+    } else {
+      // One taken over from before has no first coming on record, only how it came to be confirmed.
+      if (record.recorded !== false) facts.push([t('devices.guard.facts.firstCame'), joinParts(t, [when, from]), seen]);
+      const yes = recordYes(t, record);
+      if (yes) facts.push([t('devices.guard.facts.yes'), yes]);
+    }
+  }
   const wayOut = device.pushOnly
     ? t('devices.detail.pushOnly')
+    : guardOn
+      ? device.group === 'others'
+        ? device.person ? t('devices.guard.detail.signOutPerson', { person: device.person }) : t('devices.guard.detail.signOutPersonPlain')
+        : account ? t(member ? 'devices.guard.detail.signOutMember' : 'devices.guard.detail.signOutOwn', { account }) : t('devices.guard.detail.signOutPlain')
     : device.group === 'others'
       ? device.person ? t('devices.detail.signOutPerson', { person: device.person }) : t('devices.detail.signOutPersonPlain')
       : account
@@ -710,7 +765,13 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, action
             ))}
           </div>
         )}
-        {device.kind !== 'host' && (
+        {device.waiting && (
+          // The same question as on the card, the same two answers.
+          <div className="border-t border-border px-6 py-4 max-md:px-5">
+            <KnockAnswers other={device.group === 'others'} onAnswer={(yes) => actions.onAnswerWaiting?.(device.id, yes)} />
+          </div>
+        )}
+        {device.kind !== 'host' && !device.waiting && (
           <div className="flex flex-col gap-2 border-t border-border px-6 py-4 max-md:px-5 md:flex-row md:items-center md:justify-between">
             <p className="text-[11px] leading-relaxed text-muted md:max-w-[250px]"><KeptTail text={wayOut} /></p>
             <Button variant="destructive-soft" size="sm" className="shrink-0" onClick={() => actions.onSignOutDevice?.(device.id)}>
@@ -859,7 +920,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 
 export function DevicesPageView({
   reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, view = 'page', add, proposal, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -1025,7 +1086,7 @@ export function DevicesPageView({
           device shut itself out with 「只允许这台电脑」 nothing here can be asked of the instance any
           more, whatever was last read: the card and its 「开启远程访问」 are not offered. */}
       {/* While an unbinding runs, the notice above is all there is to say about remote access. */}
-      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} actions={actions} />}
+      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} guard={guard} actions={actions} />}
       {operateReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} operate optimize={optimize} actions={actions} />}
       {showStandaloneBand && thisDeviceRoute && (
         <SettingsPanel>
@@ -1195,7 +1256,7 @@ export function DevicesPageView({
       )}
 
       {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />}
-      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} actions={actions} />}
+      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}

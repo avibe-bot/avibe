@@ -37,6 +37,7 @@ import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../lib/us
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
+import { DEVICES_WAITING_EVENT, devicesWaitingAnnounced } from '../lib/devicesWaiting';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
 import { Button } from './ui/button';
@@ -260,6 +261,8 @@ function BotProfileDialogSlot() {
 
 // Isolates non-critical lazy desktop chrome widgets so a transient chunk failure
 // resets the lazy loader and degrades locally instead of tearing down AppShell.
+const LazyNewDeviceAsk = lazyPage(() => withCopy('settings', () => import('./devices/NewDeviceAsk')).then((m) => m.NewDeviceAsk));
+
 function OptionalChromeSlot({
   onReset,
   fallback = null,
@@ -877,6 +880,14 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
 
   const showBottomNav = !isFullScreenMobile && !chromeless && location.pathname !== '/setup';
   const bottomNavVisible = showBottomNav && !nativeKeyboardOpen;
+  // A new device that waits for a yes: said by the event stream, and only then is the card loaded.
+  const [deviceWaits, setDeviceWaits] = useState(devicesWaitingAnnounced);
+  useEffect(() => {
+    const said = () => setDeviceWaits(true);
+    window.addEventListener(DEVICES_WAITING_EVENT, said);
+    return () => window.removeEventListener(DEVICES_WAITING_EVENT, said);
+  }, []);
+
   // The open tab names the page for assistive tech in the phone's brand header.
   const activeTab = workbenchTabs.find((item) => item.to
     && (item.match ? item.match(location.pathname) : location.pathname === item.to));
@@ -901,6 +912,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       </OptionalChromeSlot>
     )}
     <NativeDeviceReporter />
+    {deviceWaits && (
+      <OptionalChromeSlot onReset={LazyNewDeviceAsk.reset}>
+        <LazyNewDeviceAsk />
+      </OptionalChromeSlot>
+    )}
     <SettingsOverlayNavigationBoundary desktop={isDesktop}>
     <DesktopSettingsCommand />
     <DesktopShowChatCommand />

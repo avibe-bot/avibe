@@ -31,10 +31,11 @@ import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
 import { computeDevicesTimeDisplayKey, enrichDevicesWithActivity, keepIfEqual, useStableOptimizeState } from './devicesPerf';
 import { deviceName } from './format';
+import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, HEALTH_RECONNECT_AFTER_SIGN_IN, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
 import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
 import type {
-  AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute,
+  AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, GuardState, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute,
 } from './types';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useDamagedSignIn } from './useDamagedSignIn';
@@ -88,6 +89,8 @@ export function DevicesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { showToast } = useToast();
+  /** The switch for new devices, from the press until the page has read how it stands, and the lines after turning it on. */
+  const [guardChange, setGuardChange] = useState<GuardState | null>(null);
   const { remote, capabilities, instanceKind, letters } = useInstanceAuthorization();
   const rebindOffered = useRebindOffered();
   // The instance's owner, not everyone who may operate it: only the owner is answered on what
@@ -959,6 +962,32 @@ export function DevicesPage() {
     setDetail(id);
     void signOut(device);
   }, [devicesRef, signOut]);
+  useEffect(() => {
+    const again = () => void load();
+    window.addEventListener(DEVICES_WAITING_EVENT, again);
+    return () => window.removeEventListener(DEVICES_WAITING_EVENT, again);
+  }, [load]);
+  const handleGuardChange = useCallback((on: boolean) => {
+    setGuardChange({ on, busy: true });
+    void api.setGuard(on).then(
+      async (known) => {
+        await load();
+        setGuardChange(on && known > 0 ? { on, justOn: { known } } : null);
+      },
+      () => setGuardChange({ on: !on, failed: true }),
+    );
+  }, [load]);
+  const handleDismissGuardNote = useCallback(() => setGuardChange(null), []);
+  const handleAnswerWaiting = useCallback((id: string, yes: boolean) => {
+    setDetail(undefined);
+    void api.answerWaiting(id, yes).then(
+      (state) => showToast(
+        t(state === 'yes' ? 'devices.guard.card.letIn' : state === 'no' ? 'devices.guard.card.keptOut' : 'devices.guard.card.expired'),
+        state === 'yes' || state === 'no' ? 'success' : 'warning',
+      ),
+      () => showToast(t('devices.guard.card.failed'), 'error'),
+    ).finally(() => void load());
+  }, [load, showToast, t]);
   const handleSignOutOthers = useCallback(
     () => setConfirm(snapshotRef.current.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others'),
     [snapshotRef],
@@ -1064,6 +1093,11 @@ export function DevicesPage() {
       onCloseDevice={handleCloseDevice}
       onFunctionChange={changeFunction}
       onSignOutDevice={handleSignOutDevice}
+      guard={snapshot.guard?.canChange ? { on: snapshot.guard.on, ...guardChange } : undefined}
+      guardOn={snapshot.guard?.on}
+      onGuardChange={handleGuardChange}
+      onDismissGuardNote={handleDismissGuardNote}
+      onAnswerWaiting={handleAnswerWaiting}
       onSignOutOthers={handleSignOutOthers}
       onDisconnectHealth={handleDisconnectHealth}
       onClearHealth={handleClearHealth}

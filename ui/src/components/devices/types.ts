@@ -77,15 +77,34 @@ export type Device = {
   recent?: DeviceActivity[];
   /** What this Avibe wrote down when the device first came. Absent for one that was there before it wrote such things down. */
   record?: DeviceRecord;
+  /** Signed in and not let in yet: it waits for a yes until then. */
+  waiting?: { until: string };
 };
 
 /** When a device first came and from where, as this Avibe itself knows it; nothing here is taken from avibe.bot.
  *  `direct`: over a direct connection. `tunnel`: the address is the one Cloudflare reported. */
-export type DeviceRecord = { at: string; country?: string; ip?: string; seen?: 'direct' | 'tunnel' };
+export type DeviceRecord = {
+  at: string;
+  country?: string;
+  ip?: string;
+  seen?: 'direct' | 'tunnel';
+  /** False for a device taken over from before such things were written down: `at` is its sign-in, not its first coming. */
+  recorded?: false;
+  /** Who said yes, while new devices need one: another device by its name, the computer that runs Avibe, or nobody,
+   *  because it was signed in when the switch was turned on. */
+  yes?: { by: 'device'; device?: string } | { by: 'host' } | { by: 'guardOn' };
+};
+
+/** 「新设备需要我确认」 as the page shows it. `justOn`: turned on a moment ago here, with how many devices count as
+ *  confirmed from now. Absent for whoever may not turn it. */
+export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boolean; failed?: boolean };
 
 export type ActivityEvent =
   | { kind: 'signedIn' }
-  | { kind: 'firstSignedIn'; country?: string; ip?: string }
+  | { kind: 'firstSignedIn' | 'asked'; country?: string; ip?: string }
+  /** New devices that need a yes: let in or refused, by whom or by the mail's link; and the switch itself. */
+  | { kind: 'letIn' | 'guardOn' | 'guardOff'; actor?: string | null }
+  | { kind: 'keptOut'; actor?: string | null; link?: boolean }
   /** `actor`: the device it was signed out from, when this viewer may know it. `link`: by the link in the mail about it. */
   | { kind: 'signedOut'; actor?: string | null; link?: boolean }
   | { kind: 'healthRead'; data: HealthData[]; fromDay: string; toDay: string; task?: string }

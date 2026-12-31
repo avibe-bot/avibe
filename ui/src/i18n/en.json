@@ -10705,16 +10705,66 @@
       "thatComputer": "the computer running Avibe"
     },
     "guard": {
+      "title": "New devices need my confirmation",
+      "lead": "A device not seen before gets in only once you tap “It’s me”.",
+      "justOn_one": "The {{count}} device below is signed in now and counts as confirmed from this moment. Please check it: open one you do not know and sign it out.",
+      "justOn_other": "The {{count}} devices below are signed in now and count as confirmed from this moment. Please check them: open one you do not know and sign it out.",
+      "justOnDismiss": "OK",
+      "failed": "That did not work. Try again.",
+      "waiting": "Waiting for you",
+      "card": {
+        "title": "A new device is waiting for you to confirm it",
+        "titleOther": "A new device of {{account}} is waiting for you to confirm it",
+        "yes": "It’s me",
+        "no": "Not me",
+        "yesOther": "Allow",
+        "noOther": "Refuse",
+        "close": "Put away",
+        "letIn": "Confirmed.",
+        "letInOther": "Allowed.",
+        "keptOut": "Refused.",
+        "then": "Somebody is signing in with your account. Under <go>Account security</go> at avibe.bot, sign out other devices, then change how you sign in.",
+        "expired": "This request has expired.",
+        "failed": "That did not work. Try again.",
+        "more_one": "{{count}} more is waiting for you",
+        "more_other": "{{count}} more are waiting for you"
+      },
       "facts": {
         "device": "Device",
         "account": "Account",
         "time": "Time",
         "from": "From",
-        "firstCame": "First came"
+        "firstCame": "First came",
+        "yes": "Confirmed"
       },
       "seen": {
         "direct": "Direct, recorded by this Avibe itself",
         "tunnel": "Through the tunnel, reported by Cloudflare"
+      },
+      "yesBy": {
+        "device": "On {{device}}",
+        "host": "On the computer that runs Avibe",
+        "guardOn": "Signed in when the switch was turned on"
+      },
+      "wait": {
+        "title": "This is a new device",
+        "lead": "It can open this Avibe once you confirm it.",
+        "thisDevice": "This device",
+        "ways": "Either way works",
+        "known": "A device you use",
+        "knownHow": "Open Avibe, tap “It’s me”",
+        "knownNone": "None yet",
+        "host": "The computer that runs Avibe",
+        "hostHow": "Open Avibe, tap “It’s me”",
+        "noScreen": "If that computer has no screen, run <command>vibe remote allow</command> in its terminal.",
+        "listening": "Waiting for you to confirm",
+        "until": "Valid until {{time}}",
+        "signOut": "Sign out",
+        "refused": "This device was not let into this Avibe.",
+        "expired": "This request has expired; nobody confirmed it.",
+        "left": "This device is signed out.",
+        "again": "Sign in again",
+        "offline": "Cannot connect. This page updates by itself once it can."
       },
       "strike": {
         "titleIn": "Sign this device out?",
@@ -10726,14 +10776,34 @@
         "expired": "This link has expired.",
         "expiredLead": "To sign a device out, open Settings › Devices in Avibe.",
         "gone": "This device is no longer there.",
-        "failed": "That did not work. Try again."
+        "failed": "That did not work. Try again.",
+        "titleWaiting": "Refuse this device?",
+        "leadWaiting": "It is not in yet. Once refused, this sign-in of it is void.",
+        "actionWaiting": "Refuse it",
+        "doneWaiting": "Refused."
       },
       "activity": {
         "firstSignedIn": "{{device}} signed in for the first time",
         "from": "{{said}} · {{from}}",
         "formerFirstSignedIn": "A device no longer in the list signed in for the first time",
         "signedOutLink": "{{device}} was signed out · by the link in the mail",
-        "formerSignedOutLink": "A device no longer in the list was signed out · by the link in the mail"
+        "formerSignedOutLink": "A device no longer in the list was signed out · by the link in the mail",
+        "asked": "{{device}} is waiting to be confirmed",
+        "letIn": "{{device}} was confirmed",
+        "letInBy": "{{device}} was confirmed · by {{actor}}",
+        "keptOut": "{{device}} was refused",
+        "keptOutBy": "{{device}} was refused · by {{actor}}",
+        "keptOutLink": "{{device}} was refused · by the link in the mail",
+        "on": "“New devices need my confirmation” turned on",
+        "off": "“New devices need my confirmation” turned off",
+        "by": "{{said}} · by {{actor}}"
+      },
+      "detail": {
+        "signOutOwn": "This device is signed out of {{account}} and cannot open your Avibe any more. When it signs in again, you have to confirm it again.",
+        "signOutMember": "This device is signed out of {{account}} and cannot open this Avibe any more. When it signs in again, it has to be confirmed again.",
+        "signOutPlain": "This device is signed out and cannot open this Avibe any more. When it signs in again, it has to be confirmed again.",
+        "signOutPerson": "Ends this device’s access only. {{person}} stays on the access list. When this device signs in again, it has to be confirmed again.",
+        "signOutPersonPlain": "Ends this device’s access only. They stay on the access list. When this device signs in again, it has to be confirmed again."
       }
     }
   },

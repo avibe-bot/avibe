@@ -9,17 +9,18 @@ import { Button } from '../ui/button';
 import { StrikePage, type NewDevice, type StrikeState } from './NewDevice';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
-type Answer = { state: StrikeState; device: NewDevice | null };
+type Answer = { state: StrikeState; waiting: boolean; device: NewDevice | null };
 const STATES: readonly StrikeState[] = ['ask', 'done', 'used', 'expired', 'gone'];
 
 async function ask(path: string, token: string, unnamed: string): Promise<Answer> {
   const response = await apiFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
   if (!response.ok) throw new Error(`new device link: ${response.status}`);
-  const body = await response.json() as { state?: StrikeState; device?: Record<string, unknown> | null };
+  const body = await response.json() as { state?: StrikeState; waiting?: boolean; device?: Record<string, unknown> | null };
   if (!body.state || !STATES.includes(body.state)) throw new Error('new device link: unknown answer');
   const record = recordFromWire(body.device);
   return {
     state: body.state,
+    waiting: body.waiting === true,
     device: body.device && record
       ? { name: String(body.device.name || unnamed), kind: deviceKindFromWire(body.device.kind), account: String(body.device.account ?? ''), record }
       : null,
@@ -37,7 +38,7 @@ export function NewDeviceLinkPage() {
   const look = useCallback(async () => {
     setUnread(false);
     try {
-      setAnswer(token ? await ask('/auth/new-device', token, unnamed) : { state: 'gone', device: null });
+      setAnswer(token ? await ask('/auth/new-device', token, unnamed) : { state: 'gone', waiting: false, device: null });
     } catch {
       setUnread(true);
     }
@@ -70,5 +71,5 @@ export function NewDeviceLinkPage() {
     );
   }
   if (!answer) return <main aria-busy="true" className="min-h-screen bg-background" />;
-  return <StrikePage device={answer.device} host={window.location.host} state={pressed ?? answer.state} onStrike={() => void strike()} />;
+  return <StrikePage device={answer.device} host={window.location.host} waiting={answer.waiting} state={pressed ?? answer.state} onStrike={() => void strike()} />;
 }

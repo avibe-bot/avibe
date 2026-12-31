@@ -11805,6 +11805,22 @@ def _tell_devices_waiting() -> None:
         logger.debug('could not tell the open pages that a new device waits', exc_info=True)
 
 
+def _somebody_waits() -> bool:
+    from sqlalchemy.exc import SQLAlchemyError
+    from storage import device_guard
+    from storage.db import get_cached_sqlite_engine
+    from vibe import remote_access
+
+    try:
+        config = _load_remote_access_config(network_only=True)
+        if config is None or not config.remote_access.vibe_cloud.is_runtime_paired():
+            return False
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return bool(device_guard.waiting(conn, remote_access.device_binding(config), None, int(time.time())))
+    except (OSError, RuntimeError, SQLAlchemyError):
+        return False
+
+
 def _waiting_row(row, viewer, owner_email):
     mine = row['subject'] == viewer[1] if viewer[3] else (row['email'] or '').casefold() == owner_email
     return {'id': row['key'], 'kind': row['kind'], 'display_name': row['display_name'], 'group': 'mine' if mine else 'others',
@@ -18645,6 +18661,10 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
             frame = f"event: {WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT}\ndata: {payload}\n\n"
             await check()
             yield frame
+            if await asyncio.to_thread(_somebody_waits):
+                # A page opened from the notice, or after the knock, hears of it as if it had been here.
+                await check()
+                yield f'event: devices.waiting\ndata: {json.dumps({"type": "devices.waiting", "data": {}}, separators=(",", ":"))}\n\n'
             last_heartbeat_at = time.monotonic()
             while True:
                 retired = address_retired_frame()

@@ -40,15 +40,15 @@ export const functionControl = (fn: DeviceFunction): 'switch' | 'state' => {
 
 /** My own signed-in devices other than this one and the computer that runs Avibe. */
 export const othersSignedIn = (devices: Device[]) =>
-  devices.filter((each) => each.group === 'mine' && each.kind !== 'host' && !each.self);
+  devices.filter((each) => each.group === 'mine' && each.kind !== 'host' && !each.self && !each.waiting);
 
 /** Every remote device, mine or not (what the computer itself can sign out at once). */
-export const remoteDevices = (devices: Device[]) => devices.filter((each) => each.kind !== 'host');
+export const remoteDevices = (devices: Device[]) => devices.filter((each) => each.kind !== 'host' && !each.waiting);
 
 /** How many of everyone's devices besides this one turning remote access off locks out: all but
  *  the host. While this device is not known it is one of them, so it is not counted twice. */
 export const lockedOutCount = (devices: Device[]) => {
-  const remote = devices.filter((each) => each.group !== 'unattributed' && each.kind !== 'host' && !each.self && !each.pushOnly);
+  const remote = devices.filter((each) => each.group !== 'unattributed' && each.kind !== 'host' && !each.self && !each.pushOnly && !each.waiting);
   return devices.some((each) => each.self) ? remote.length : Math.max(0, remote.length - 1);
 };
 
@@ -67,10 +67,27 @@ export function activityText(t: TFunction, language: string, item: DeviceActivit
   switch (event.kind) {
     case 'signedIn':
       return device ? t('devices.activity.signedIn', { device }) : t('devices.activity.formerSignedIn');
-    case 'firstSignedIn': {
-      const said = device ? t('devices.guard.activity.firstSignedIn', { device }) : t('devices.guard.activity.formerFirstSignedIn');
+    case 'firstSignedIn':
+    case 'asked': {
+      const said = event.kind === 'asked'
+        ? t('devices.guard.activity.asked', { device: device ?? t('devices.kindName.other') })
+        : device ? t('devices.guard.activity.firstSignedIn', { device }) : t('devices.guard.activity.formerFirstSignedIn');
       const from = recordFrom(t, language, event);
       return from ? t('devices.guard.activity.from', { said, from }) : said;
+    }
+    case 'letIn':
+      return event.actor
+        ? t('devices.guard.activity.letInBy', { device: device ?? t('devices.kindName.other'), actor: event.actor })
+        : t('devices.guard.activity.letIn', { device: device ?? t('devices.kindName.other') });
+    case 'keptOut': {
+      const name = device ?? t('devices.kindName.other');
+      if (event.link) return t('devices.guard.activity.keptOutLink', { device: name });
+      return event.actor ? t('devices.guard.activity.keptOutBy', { device: name, actor: event.actor }) : t('devices.guard.activity.keptOut', { device: name });
+    }
+    case 'guardOn':
+    case 'guardOff': {
+      const said = t(event.kind === 'guardOn' ? 'devices.guard.activity.on' : 'devices.guard.activity.off');
+      return event.actor ? t('devices.guard.activity.by', { said, actor: event.actor }) : said;
     }
     case 'signedOut':
       if (event.link) return device ? t('devices.guard.activity.signedOutLink', { device }) : t('devices.guard.activity.formerSignedOutLink');
