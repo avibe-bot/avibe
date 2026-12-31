@@ -1356,14 +1356,17 @@ def _parse(path: Path, before: bytes, names: frozenset[str]) -> ShellProfile:
     return ShellProfile(path, before, tuple(assignments), tuple(issues))
 
 
+def shell_profile_paths(home: Path | None) -> tuple[Path, ...]:
+    root = Path.home() if home is None else home
+    return tuple((root / name).absolute() for name in SHELL_PROFILE_NAMES)
+
+
 def read_shell_profiles(home: Path | None, names: frozenset[str]) -> tuple[ShellProfile, ...]:
     """Read only the eight fixed paths, retaining absent paths as consent guards."""
     from .migration_journal import NativeFileEdit, TakeoverStateError
 
-    root = Path.home() if home is None else home
     profiles: list[ShellProfile] = []
-    for name in SHELL_PROFILE_NAMES:
-        path = (root / name).absolute()
+    for path in shell_profile_paths(home):
         try:
             snapshot = NativeFileEdit.plan(path, None)
             before = snapshot.before

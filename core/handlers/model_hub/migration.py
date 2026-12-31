@@ -53,6 +53,7 @@ from core.handlers.model_hub.migration_journal import (
     TakeoverStateError,
 )
 from core.handlers.model_hub.migration_persisted import PersistedInventory
+from core.handlers.model_hub.migration_shell import shell_profile_paths
 from vibe.backend_model_catalog import (
     backend_model_entries,
     bundled_catalog_wire_efforts_by_model,
@@ -2175,7 +2176,6 @@ async def _prepare_takeover(
                 for identity in (_retained_key_identity(item),)
                 if (copy := item_sources.get(identity) or kept.get(identity))
             } if clean_api_keys else {},
-            "shell_files": sorted({path for item in cleanup_items if item.shell_variables for path in item.source_paths}),
             # A cleanup batch withdraws these kept keys, retiring their receipts.
             # Identities and material fingerprints both retire: a receipt
             # written under an earlier route still names this withdrawn key.
@@ -2284,7 +2284,8 @@ def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path], home: Path 
             record.update(phase="prepared", forward_only=True)
         paths = {str(edit.path) for edit in left if edit.before != edit.after}
         # The project may name a variable of a shell start file. It stays there until somebody cleans again.
-        shell = {str(edit.path) for edit in edits if str(edit.path) in record.get("shell_files", ())}
+        profiles = shell_profile_paths(home)
+        shell = {str(edit.path) for edit in edits if edit.path in profiles}
         for edit in edits:
             if str(edit.path) in shell and edit.before != edit.after and edit.path.parent not in away:
                 try:

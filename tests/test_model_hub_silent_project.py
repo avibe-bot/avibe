@@ -861,6 +861,29 @@ def test_a_variable_the_absent_project_may_name_stays_in_the_shell_start_file(tw
     assert not [item for item in service.migration_scan()["items"] if item["proposed_action"] == "import"]
 
 
+def test_a_project_that_is_there_is_cleaned_also_where_it_names_a_shell_variable(two_projects, monkeypatch, tmp_path):
+    """Only the start file of the shell gets its line back, not every file that names the variable."""
+    _, _, good, gone = two_projects
+    shell, config = tmp_path / "native/.zshrc", good / "opencode.json"
+    line = 'export OPENAI_API_KEY="fixture-shell-key"\n'
+    _write(shell, line)
+    _write(config, json.dumps({"provider": {
+        "openai": {"options": {"apiKey": "{env:OPENAI_API_KEY}"}}, "anthropic": {"options": {"apiKey": "fixture-own-key"}},
+    }}))
+    service = _cut_off(two_projects, monkeypatch, "prepared")
+    gone.rename(tmp_path / "in the drawer")
+
+    async def scene():
+        _new_process(service)
+        await service.recover_runtime_intent()
+        await service.stop()
+
+    service.adapter.stop = AsyncMock()
+    asyncio.run(scene())
+    assert shell.read_text() == line and "fixture-" not in config.read_text() and "{env:" not in config.read_text()
+    assert _owed(service) == [[str(gone)]]
+
+
 @pytest.mark.asyncio
 async def test_an_import_whose_project_falls_silent_behind_the_keys_is_finished(silent, two_projects, monkeypatch):
     from core.handlers.model_hub import migration
