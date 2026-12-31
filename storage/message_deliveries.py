@@ -2035,6 +2035,7 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
+RESTART_BACKENDS = frozenset({"vibey", "codex"})
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
 
@@ -3768,6 +3769,30 @@ def _carry_context(conn, turn, row, prior, snapshot, metadata):
         proof.append(func.json_type(c.metadata_json, '$.carry_render') == 'object')
     seq = conn.scalar(select(c.context_seq).where(*proof))
     return [mid, seq] if seq else None
+
+
+def native_restart_superseded(conn: Connection, turn: dict[str, Any]) -> bool:
+    """An immediate human input wins. Never claim it on behalf of a lost runner."""
+    if any(row["state"] in ("pending_steer", "steering", "reconciling_steer")
+           or (row["state"] == "accepted" and row["turn_role"] == "steer")
+           for row in deliveries_for_turn(conn, turn["id"])):
+        return True
+    return conn.execute(select(message_deliveries.c.id).where(
+        text(_LIVE_DELIVERY_INDEX_PREDICATE),
+        message_deliveries.c.session_id == turn["session_id"],
+        message_deliveries.c.state.in_(("reserved", "queued", "pending_steer", "steering", "reconciling_steer")),
+        message_deliveries.c.priority.in_(("p0", "p1")),
+    ).limit(1)).first() is not None
+
+
+def native_response_count(conn: Connection, turn: dict[str, Any]) -> int:
+    # Native answers have no transcript sequence. Count only committed, attached replies of this Turn.
+    return conn.scalar(text(
+        'SELECT count(*) FROM messages INDEXED BY ix_messages_turn_id '
+        f'WHERE ({MESSAGE_TURN_ID_SQL}) = :turn AND session_id = :session '
+        "AND author = 'agent' AND type IN ('assistant','output','result') AND length(content_text) > 0 "
+        "AND json_extract(metadata_json, '$.detached') IS NOT 1"
+    ), {'turn': turn['id'], 'session': turn['session_id']})
 
 
 def _last_carry_response(conn: Connection, turn: dict[str, Any]) -> int:
