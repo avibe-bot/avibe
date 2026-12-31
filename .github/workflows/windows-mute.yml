@@ -1,0 +1,73 @@
+name: Is a partner mute on Windows
+
+on:
+  push:
+    branches: [check/windows-mute]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-mute
+  cancel-in-progress: true
+
+jobs:
+  notes:
+    name: ${{ matrix.how }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [installer]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.how == 'installer'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52923018898 --repo $env:GITHUB_REPOSITORY --name dry-run-release-dist-1 --dir dist
+          $wheel = Get-ChildItem -Recurse dist -Filter 'avibe_os-3.3.0-py3-none-any.whl' | Where-Object { (Get-FileHash $_.FullName).Hash -eq '1508988ce53020c9ec7089f688f533e0e6361d107786cff5ff63b522c6a3f1db' } | Select-Object -First 1
+          if (-not $wheel) { throw 'no wheel' }
+          $env:AVIBE_INSTALL_PACKAGE_SPEC = $wheel.FullName
+          irm https://avibe.bot/install.ps1 | iex
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          vibe version
+          vibe stop
+          $pythons = @(Get-Item "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")
+          if ($pythons.Count -ne 1) { Get-ChildItem -Recurse -Depth 4 "$env:USERPROFILE\.avibe\runtime" | Select-Object FullName -First 40; throw 'no single environment' }
+          "PY=$($pythons[0].FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - if: matrix.how == 'desktop'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v3.2.14 --repo $env:GITHUB_REPOSITORY --pattern 'Avibe_3.2.14_x86_64-pc-windows-msvc.exe' --dir pkg
+          $installDir = Join-Path $env:RUNNER_TEMP 'avibe-desktop-install'
+          $proc = Start-Process -FilePath (Get-Item pkg\*.exe).FullName -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "installer: $($proc.ExitCode)" }
+          $pythons = @(Get-Item "$env:LOCALAPPDATA\bot.avibe.desktop\runtime\*\*\python\python.exe")
+          if ($pythons.Count -ne 1) { throw 'no single Python' }
+          $py = $pythons[0].FullName
+          & $py -I -B -m vibe version
+          "PY=$py" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "VIBE_CMD=$(ConvertTo-Json -Compress @($py, '-I', '-B', '-m', 'vibe'))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - shell: cmd
+        env:
+          ONLY_HELLO: ${{ runner.temp }}\requests
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+        run: |
+          "%PY%" -uB win\whole.py "%RUNNER_TEMP%\work" vibey
+      - if: always()
+        shell: pwsh
+        run: Get-ChildItem "$env:RUNNER_TEMP\work\avibe\logs\*.log" | ForEach-Object { Select-String -Path $_ -Pattern 'wrapper reported|did not start|ERROR|Traceback' | Select-Object -Last 20 }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: requests
+          path: ${{ runner.temp }}\requests
