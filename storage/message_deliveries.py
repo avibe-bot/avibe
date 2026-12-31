@@ -708,24 +708,26 @@ def person_input(conn: Connection, row: dict[str, Any], *, snapshot: Mapping[str
     return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
 
 
-def _partner_admission(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
+def _partner_admission(row: Mapping[str, Any], conn: Connection | None = None) -> Mapping[str, Any] | None:
     # Bot IM carries its origin in a Harness-shaped snapshot. The admission
     # decision, not the author's name or supplied metadata, identifies it.
-    from storage.agent_session_rows import is_bot_session_id
+    from storage.agent_session_rows import is_bot_session, is_bot_session_id
 
     event = initial_delivery_event(row)
     policy = event.get("policy")
     reason = policy.get("reason") if isinstance(policy, dict) else None
+    sid = row["session_id"]
     if reason in ("bot_conversation", OWNER_TOPIC_REASON) or (
-        reason == "source:im" and is_bot_session_id(row["session_id"])
+        reason == "source:im"
+        and (is_bot_session_id(sid) or (conn is not None and is_bot_session(conn, sid)))
     ):
         return event
     return None
 
 
-def holds_partner_input(row: Mapping[str, Any]) -> bool:
+def holds_partner_input(row: Mapping[str, Any], conn: Connection | None = None) -> bool:
     """A lost wake must not cost each later sender a fresh wait budget."""
-    admission = _partner_admission(row)
+    admission = _partner_admission(row, conn=conn)
     if not admission:
         return False
     if row["state"] != "reserved":
@@ -740,13 +742,13 @@ def holds_partner_input(row: Mapping[str, Any]) -> bool:
 def first_partner_slot(conn: Connection, candidates: Select[Any], first: dict[str, Any]) -> dict[str, Any]:
     """Only replace a partner P1 slot, among live candidates for this Session or Turn."""
     delivery = get_delivery(conn, first["delivery_id"]) if "delivery_id" in first else first
-    if not delivery or delivery["priority"] != "p1" or not _partner_admission(delivery):
+    if not delivery or delivery["priority"] != "p1" or not _partner_admission(delivery, conn=conn):
         return first
     query = candidates.order_by(None).where(message_deliveries.c.priority == "p1").add_columns(
         literal_column("message_deliveries.rowid").label("seq")
     )
     rows = conn.execute(query).mappings()
-    earliest = min((r for r in rows if _partner_admission(r)), key=lambda r: r["seq"], default=None)
+    earliest = min((r for r in rows if _partner_admission(r, conn=conn)), key=lambda r: r["seq"], default=None)
     return {k: earliest[k] for k in first} if earliest else first
 
 
@@ -757,7 +759,7 @@ def earlier_partner_input(conn: Connection, row: dict[str, Any], turn_id: str | 
     save one as an identity. IM timestamps can have whole-second precision and
     delivery IDs can be allocated before the reserving transaction starts.
     """
-    if row["priority"] != "p1" or not _partner_admission(row):
+    if row["priority"] != "p1" or not _partner_admission(row, conn=conn):
         return None
     rows = conn.execute(text(
         "SELECT rowid AS seq, id, session_id, state, delivery_history_json FROM message_deliveries "
@@ -765,7 +767,7 @@ def earlier_partner_input(conn: Connection, row: dict[str, Any], turn_id: str | 
         "AND CASE WHEN state = 'reserved' THEN 1 ELSE current_target_turn_id = :turn END "
         "AND rowid < (SELECT rowid FROM message_deliveries WHERE id = :did)"
     ), {"sid": row["session_id"], "turn": turn_id, "did": row["id"]})
-    previous = max((r for r in rows.mappings() if holds_partner_input(r)), key=lambda r: r["seq"], default=None)
+    previous = max((r for r in rows.mappings() if holds_partner_input(r, conn=conn)), key=lambda r: r["seq"], default=None)
     return previous["id"] if previous else None
 
 
@@ -2921,6 +2923,8 @@ def quiet_end(turn: dict, evidence: dict) -> None:
     if facts.get('speaks_by_send') is True:
         # And what its slip was, which the next input is told of (``core.closing_slip``).
         evidence.update({key: facts[key] for key in ('slip', 'closing') if key in facts}, speaks_by_send=True, result_text='')
+    if facts.get('partner_private') is True:
+        evidence['partner_private'] = True
 
 
 def terminalize_turn(
@@ -4152,7 +4156,7 @@ def recoverable_reservations(
     for row in conn.execute(query.order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)).mappings():
         delivery = dict(row)
         seq = delivery.pop("seq")
-        if delivery["priority"] == "p1" and _partner_admission(delivery):
+        if delivery["priority"] == "p1" and _partner_admission(delivery, conn=conn):
             slots.setdefault(delivery["session_id"], []).append((seq, len(reservations)))
         reservations.append(delivery)
     for group in slots.values():

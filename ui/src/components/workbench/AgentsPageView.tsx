@@ -298,7 +298,7 @@ function SectionHeading({ title, count, actions }: { title: string; count: numbe
 
 const rowClass = (selected: boolean) =>
   clsx(
-    'flex items-center gap-3 rounded-xl border px-3.5 text-left transition',
+    'flex items-center gap-3 rounded-xl border px-3.5 text-left',
     selected
       ? 'border-mint/40 bg-mint-soft'
       : 'border-edge bg-surface hover:bg-surface-wash shadow-elevation-0',
