@@ -98,6 +98,8 @@ import { NewTopicPicker, type NewTopicPickerHandle } from './workbench/topics/Ne
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { appLanguageFor } from '../i18n/options';
+import { isChatRoutePath } from '../lib/mobileProjectsListMemory';
+import { abandonCarriedKeyboard } from '../lib/softKeyboard';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
@@ -684,9 +686,13 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [settingsCoversSidebar]);
 
-  // Close the mobile Dock drawer on navigation.
+  // Close the mobile Dock drawer on navigation, and drop any carried new-topic shield when
+  // navigation lands outside chat so leaving mid-handoff keeps the destination page usable.
   useEffect(() => {
     setAppsDrawerOpen(false);
+    if (!isChatRoutePath(location.pathname) && location.pathname !== '/topics/new') {
+      abandonCarriedKeyboard();
+    }
   }, [location.pathname]);
 
   // Keep the visible URL honest about standalone mode. An in-tab app-to-app navigation

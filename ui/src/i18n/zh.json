@@ -11140,6 +11140,10 @@
     "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
+    "labels": {
+      "title": "标签",
+      "new": "新标签"
+    },
     "title": "通讯录",
     "partnersHere": "本机伙伴",
     "myFriends": "联系人",

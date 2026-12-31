@@ -72,7 +72,7 @@ def prepare(args) -> None:
     fields = {"description", "title", "message", "role", "reason", "say", "anchor_text", "system_prompt",
               "prompt", "device_name"}
     if args.command == "who":
-        fields.update(("line", "when"))
+        fields.update(("line", "when", "label", "unlabel"))
     if args.command in {"task", "watch", "bot"}:
         fields.add("name")
     if args.command in {"agent", "project"} and getattr(args, args.command + "_command", None) == "create":

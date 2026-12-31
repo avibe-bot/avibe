@@ -18,18 +18,18 @@ import type { Bot } from '@/lib/bots';
 import { cn } from '@/lib/utils';
 
 import { ContactAvatar } from './ContactAvatar';
+import { CardLabels } from './ContactLabels';
 import { formatRelativeTimestamp } from './contactsModel';
 import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
 import { OwnAccountWarning } from './OwnAccountWarning';
 import {
   blockQuestion,
+  cleanFriendName,
   formatFriendsRefusal,
   formatShortLocalDate,
   resolveActorPartnerName,
   resolvePartnerDisplayName,
-  sanitizeDisplayText,
-  sanitizeStrangerName,
 } from './friendsModel';
 
 // Product ruling (12-25 04:29 & 07:27): on his own second Avibe, offer 「移出通讯录」
@@ -39,6 +39,9 @@ function canRemoveOwnAvibeFriend(friend: LetterFriend): boolean {
 }
 
 export interface FriendCardViewProps {
+  /** His labels for this one, under the name; `onEditLabels` opens their sheet. */
+  labels?: readonly string[];
+  onEditLabels?: () => void;
   friend: LetterFriend | null;
   pending?: boolean;
   /** True while the first friends read is still in flight. */
@@ -80,6 +83,8 @@ export interface FriendCardViewProps {
 }
 
 export function FriendCardView({
+  labels = [],
+  onEditLabels,
   friend,
   pending = false,
   loading = false,
@@ -144,9 +149,7 @@ export function FriendCardView({
     );
   }
 
-  const cleanName = friend.name
-    ? (friend.named ? sanitizeDisplayText(friend.name) : sanitizeStrangerName(friend.name)).trim()
-    : '';
+  const cleanName = cleanFriendName(friend);
   const displayName = cleanName || friend.address;
   // Never let a name stand alone in the block confirmation without the verified address beside it.
   const blockConfirmTarget = cleanName ? `${cleanName} (${friend.address})` : friend.address;
@@ -299,6 +302,7 @@ export function FriendCardView({
             {displayName}
           </h2>
           <span className="truncate text-sm text-muted md:text-xs">{kindLine}</span>
+          <CardLabels labels={labels} onEdit={onEditLabels} />
         </div>
         {removeInMenu || canBlockFriend ? (
           // The rare acts: behind ⋯ at the right end of the head, the menu a chat's head has. Under the head

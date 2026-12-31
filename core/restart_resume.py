@@ -98,12 +98,14 @@ class RestartResumeCoordinator:
         return RestartResumeDecision("unavailable", "restart_resume_not_eligible")
 
 
-def restart_line(steps: tuple[str, ...], at: datetime) -> str:
+def restart_line(steps: tuple[str, ...] | None, at: datetime) -> str:
     from core.agent_input import format_harness_time
 
-    fact = "Avibe stopped and cut this work off" + ("" if steps else " between two steps")
+    fact = "Avibe stopped and cut this work off" + (" between two steps" if steps == () else "")
     fact += f"; it is back since {format_harness_time(at)}."
-    if len(steps) == 1:
+    if steps is None:
+        fact += " Which step was running then is not known: a command may have taken effect."
+    elif len(steps) == 1:
         fact += f" {steps[0]} was running then; it may have taken effect even if it is marked as aborted."
     elif steps:
         names = ", ".join(steps[:-1]) + " and " + steps[-1]
