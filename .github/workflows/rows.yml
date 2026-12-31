@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         round: [1]
-        what: ["goodbye v337", "goodbye src-7c87c0a2e94eddadd2517e9db5d62b7a6623375a"]
+        what: ["goodbye v338", "command v338", "last v338", "slips v338"]
         mend: [""]
         entries: ["0 0"]
     name: ${{ matrix.what }} ${{ matrix.round }}${{ matrix.mend && ' mended' }} ${{ matrix.entries }}
