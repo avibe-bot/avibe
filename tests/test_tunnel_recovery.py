@@ -1294,6 +1294,36 @@ def test_ra_tq_037_final_trigger_owns_retry_streak(monkeypatch):
     assert remote_access._parse_timestamp(recovery["next_attempt_at"]) == now + 15
 
 
+def test_ra_tq_034_monitor_defers_public_probes_and_recovery_until_binding_returns(monkeypatch, tmp_path):
+    from vibe import binding_health
+
+    config, active_pid, _, _ = _setup_recovery(monkeypatch, tmp_path, _quality(180))
+    config.remote_access.vibe_cloud.instance_secret = 'device-secret'
+    config.save()
+    binding_health._set(config, rejected=True)
+    assert binding_health.rejected_at(config) is not None
+    probes, decisions = [], []
+    monkeypatch.setattr(remote_access.tunnel_quality.BackgroundRequestPathProbe, 'poll',
+                        lambda self, context, url, **kw: probes.append(url))
+    monkeypatch.setattr(remote_access.tunnel_quality.BackgroundOriginControl, 'poll', lambda *a, **kw: None)
+    monkeypatch.setattr(remote_access.tunnel_quality, 'fast_origin', lambda *a: True)
+    monkeypatch.setattr(remote_access._QUALITY_EVALUATOR, 'automatic_decision',
+                        lambda *a: (decisions.append(len(probes)), None))
+
+    def tick(seconds):
+        if len(probes) == 2:
+            binding_health._set(config, rejected=False)
+        if len(probes) >= 3:
+            raise _StopMonitor
+
+    monkeypatch.setattr(remote_access.time, 'sleep', tick)
+    with pytest.raises(_StopMonitor):
+        remote_access._quality_monitor_loop(15, remote_access._quality_state_path())
+    assert probes == [None, None, 'https://alex.avibe.bot/health']
+    assert decisions == [3]
+    assert remote_access._read_pid() == active_pid
+
+
 def test_ra_tq_039_monitor_discards_sample_if_completion_replaces_connector(monkeypatch, tmp_path):
     real_set = remote_access._set_recovery_state
     config, _active_pid, _candidate_pid, alive = _setup_recovery(monkeypatch, tmp_path, _quality(180))

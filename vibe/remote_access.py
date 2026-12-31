@@ -350,6 +350,10 @@ def _connector_lifecycle_lock_path() -> Path:
     return paths.get_runtime_dir() / "remote-access-connector.lock"
 
 
+class _ConnectorStartDenied(RuntimeError):
+    """A binding or reset changed while the route was being evaluated."""
+
+
 class _ConnectorLifecycleBusy(Exception):
     """Another thread or process holds the connector lifecycle lock."""
 
@@ -4009,7 +4013,7 @@ def _start_candidate_connector(
 ) -> tuple[int, str]:
     from vibe.binding_health import connector_start_denial
     if reason := connector_start_denial(config):
-        raise RuntimeError(reason)
+        raise _ConnectorStartDenied(reason)
     metrics_url = _allocate_metrics_url()
     candidate_pid = _spawn_connector(config, requested_protocol, _connector_command(binary, metrics_url), candidate=True)
     candidate = _connector_record(
@@ -4596,8 +4600,11 @@ def _run_route_optimization(
             previous_p95=previous_p95,
             previous_p99=previous_p99,
         )
-    except Exception:
-        logger.warning("Tunnel route optimization failed", exc_info=True)
+    except Exception as exc:
+        if isinstance(exc, _ConnectorStartDenied):
+            logger.info("Tunnel route optimization deferred: %s", exc)
+        else:
+            logger.warning("Tunnel route optimization failed", exc_info=True)
         _finish_recovery(
             trigger=recovery_trigger,
             manual=manual,
@@ -4733,9 +4740,10 @@ def _quality_monitor_loop(
 ) -> None:
     global _QUALITY_MONITOR_STARTED
     last_report_at = 0.0
-    from vibe import connection_runtime, connection_settings
+    from vibe import binding_health, connection_runtime, connection_settings
 
     pin_window = connection_settings.PinFailureWindow()
+    rejected = False
     previous_probe_tick = 0.0
     restart_schedule = _ConnectorRestartSchedule()
     request_probe = tunnel_quality.BackgroundRequestPathProbe(
@@ -4781,8 +4789,16 @@ def _quality_monitor_loop(
             _normalize_recovery_schedule(legacy=False, now=time.time())
             recovery_state = _recovery_payload().get("state")
             public_health_url = _public_health_url(loaded) if loaded is not None else None
+            # The scheduled revision read owns rejection and re-admission. Keep
+            # local samples and lifecycle cleanup running throughout the pause.
+            if loaded is not None:
+                paused = binding_health.rejected_at(loaded) is not None
+                if paused and not rejected:
+                    logger.info('Tunnel recovery paused: binding_rejected')
+                rejected = paused
             probe_allowed = (
-                running
+                not rejected
+                and running
                 and public_health_url is not None
                 and not _is_cloudflared_pid(candidate.get("pid"))
                 and not _is_cloudflared_pid(draining.get("pid"))
@@ -4797,7 +4813,8 @@ def _quality_monitor_loop(
             # public window fails, slows, or the configured policy suspects the route.
             suspect = (request_path_sample and (not all(request_path_sample.successes)
                                                or max(request_path_sample.latency_ms, default=0) >= 250))
-            automatic = loaded is not None and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded)
+            automatic = (not rejected and loaded is not None and loaded.remote_access.vibe_cloud.enabled
+                         and _automatic_recovery_enabled(loaded))
             profile = _configured_optimization_profile(loaded) if automatic else 'balanced'
             cover = bool(probe_allowed and automatic and (suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=profile)))
             def target(generation=context[:3], cfg=loaded, url=public_health_url, cover=cover):
@@ -4810,7 +4827,7 @@ def _quality_monitor_loop(
                 connection_runtime.observe_pins(
                     pin_window, loaded, active=active, pid_state=_cloudflared_pid_state(active_pid),
                     sample=sample, interval_seconds=interval_seconds,
-                    allow_trial=not running or tunnel_quality.fast_origin(origin_sample, time.monotonic()),
+                    allow_trial=not rejected and (not running or tunnel_quality.fast_origin(origin_sample, time.monotonic())),
                 )
             except _ConnectorLifecycleBusy:
                 pass

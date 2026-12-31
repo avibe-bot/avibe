@@ -417,6 +417,39 @@ def test_worker_warns_once_after_exhausted_poll(monkeypatch, caplog) -> None:
     assert clock.sleep.call_args_list == [call(0.25), call(30)]
 
 
+def test_worker_backs_off_only_the_refused_binding(monkeypatch, caplog):
+    config = _config()
+    monkeypatch.setattr(V2Config, 'load', lambda: config)
+    monkeypatch.setattr(project_access_sync, 'project_index_descriptors', lambda: [])
+    clock = Mock()
+    now = 0
+    requests_at = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+        if now == 300:
+            config.remote_access.vibe_cloud.instance_secret = 'new-device'
+        if now > 390:
+            raise StopIteration
+
+    def request(method, url, **kwargs):
+        if method == 'PUT':
+            requests_at.append(now)
+            if now < 300 or now > 330:
+                return _Response({'error': 'invalid_device_secret'}, 401)
+        return _Response({'intents': []})
+
+    clock.sleep.side_effect = advance
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(project_access_sync, 'time', clock)
+    monkeypatch.setattr(project_access_sync._SESSION, 'request', request)
+    with pytest.raises(StopIteration):
+        project_access_sync._worker_loop(config)
+    assert requests_at == [0, 60, 180, 300, 330, 360]
+    assert len(caplog.records) == 2 and all(not record.exc_info for record in caplog.records)
+
+
 def test_unconfigured_sync_is_a_noop(monkeypatch) -> None:
     monkeypatch.setattr(
         project_access_sync._SESSION,
