@@ -14527,9 +14527,16 @@ def cmd_status():
     return 0
 
 
+_REMOTE_BINDING_REFUSED_STATUS = (
+    "Remote access isn't connected: this computer's binding is no longer valid. Bind again to restore it."
+)
+
+
 def _remote_access_result_status(result: dict) -> str:
     if not result.get("ok"):
         return "error"
+    if result.get("binding_state") == "binding_rejected":
+        return _REMOTE_BINDING_REFUSED_STATUS
     if result.get("running"):
         return "running"
     if result.get("paired"):
@@ -14540,6 +14547,7 @@ def _remote_access_result_status(result: dict) -> str:
 
 
 def _print_remote_status(result: dict) -> None:
+    refused = bool(result.get("ok")) and result.get("binding_state") == "binding_rejected"
     print("Remote access:")
     print(f"  Status: {_remote_access_result_status(result)}")
     public_url = result.get("public_url")
@@ -14549,7 +14557,7 @@ def _print_remote_status(result: dict) -> None:
         print(f"  Bound: {'yes' if result.get('paired') else 'no'}")
     if result.get("enabled") is not None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
-    if result.get("running") is not None:
+    if not refused and result.get("running") is not None:
         if result.get("running"):
             print("  Tunnel: running")
         elif download := result.get("cloudflared_download"):
@@ -14571,9 +14579,12 @@ def _print_remote_status(result: dict) -> None:
         print(f"  Direct transport: {'running' if direct.get('transport_running') else 'stopped'}")
     if link := result.get("login"):
         print(f"  Sign-in: a link is waiting until {link['expires_at']}. See: vibe remote login --wait")
-    binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
-    if binding_line:
-        print(f"  Binding: {binding_line}")
+    if refused:
+        print("  Next: vibe remote rebind")
+    else:
+        binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
+        if binding_line:
+            print(f"  Binding: {binding_line}")
     if result.get("error"):
         print(f"  Error: {result.get('error')}")
     if result.get("detail"):

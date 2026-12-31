@@ -492,7 +492,7 @@ describe('rebindFromWire', () => {
     expect(rebindFromWire({ binding_state: 'bound', next_action: 'confirm_as_new', reason_code: 'other_account', attempt: { state: 'error', code: 'installation_unverified', owner_hint: 'm***@gmail.com' } }))
       .toEqual({ state: 'asNewOffered', reason: 'other_account', hint: 'm***@gmail.com' });
     expect(rebindFromWire({ binding_state: 'binding_rejected', next_action: 'confirm_as_new', reason_code: 'predecessor_unrecoverable', attempt: { owner_hint: 'ignored' } }))
-      .toEqual({ state: 'asNewOffered', reason: 'predecessor_unrecoverable', hint: undefined });
+      .toEqual({ state: 'asNewOffered', reason: 'predecessor_unrecoverable', hint: undefined, rejected: true });
     // A refusal that does not allow it offers nothing, whatever else the answer carries.
     expect(rebindFromWire({ binding_state: 'bound', reason_code: 'active_pairing_recent', attempt: { state: 'error', code: 'installation_unverified' } }))
       .toMatchObject({ state: 'ready', refusal: { code: 'active_pairing_recent' } });

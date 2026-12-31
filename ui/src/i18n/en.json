@@ -10125,6 +10125,7 @@
       "optimizing": "Connected; optimizing the route",
       "connecting": "Connecting…",
       "connected": "Connected",
+      "refused": "Remote access isn't connected: this computer's binding is no longer valid. Bind again to restore it.",
       "held": {
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",

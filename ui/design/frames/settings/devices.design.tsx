@@ -275,6 +275,18 @@ const designFrames = frames([
   frame('starting', '从 avibe.bot 自动回来：正在开启', at(640), { reach: { state: 'starting' }, devices: onlyHost }),
   frame('loading', '第一次读状态', at(600), { reach: { state: 'loading' }, devices: onlyHost }),
   frame('unknown', '读不到远程访问的状态：照实说，可以重试', at(640), { reach: { state: 'unknown' }, devices: onlyHost }),
+  ...(['zh', 'en'] as const).flatMap((lang) => {
+    const copy = lang === 'en' ? { copy: copyFor(en) } : {};
+    const suffix = lang === 'zh' ? '' : '-en';
+    const extra = { themes: ['light', 'dark'] as ('light' | 'dark')[], fixtures: fixtures(copy) };
+    const refused: Reach = { state: 'refused', host };
+    return [
+      frame(`binding-refused${suffix}`, `绑定已失效：单一真实结果，不显示开关/复制/打开，按钮跳去重新绑定 · ${lang}`, at(720),
+        { reach: refused, devices: all('host'), activity }, extra),
+      frame(`binding-refused-phone${suffix}`, `绑定已失效 · 390 宽 · ${lang}`, PHONE_390,
+        { reach: refused, devices: all('host'), activity }, extra),
+    ];
+  }),
 
   // 2. Bound from a private-network address: this browser is no longer this computer.
   frame('moved', '从局域网另一台电脑绑定成功：请打开新地址（本机接口说过新地址）', at(640),

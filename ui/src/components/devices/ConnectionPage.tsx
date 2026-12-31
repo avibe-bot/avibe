@@ -824,9 +824,12 @@ export function ConnectionPage() {
   }, [addressRef, flowRef, markUnbindPressed, organization, readAddress, readConnection, readDevices, readRebind, readStatus, rebindStateRef]);
 
   const rawTunnel = tunnelFromStatus(status, now);
+  const bindingRejected = Boolean(rebind && 'rejected' in rebind && rebind.rejected === true);
   const tunnel = useMemo<TunnelStatus>(
-    () => ({ state: rawTunnel.state, ms: rawTunnel.ms, active: rawTunnel.active }),
-    [rawTunnel.active, rawTunnel.ms, rawTunnel.state],
+    () => (bindingRejected
+      ? { state: 'down' }
+      : { state: rawTunnel.state, ms: rawTunnel.ms, active: rawTunnel.active }),
+    [bindingRejected, rawTunnel.active, rawTunnel.ms, rawTunnel.state],
   );
   // Whose a device in a rename's list is, where the page can tell without guessing: against the
   // owner's own account when this session carries one or the list read before names it; else,

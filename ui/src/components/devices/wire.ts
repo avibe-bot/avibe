@@ -605,10 +605,18 @@ export function rebindFromWire(raw: unknown): RebindState {
     }
     case 'bound':
     case 'binding_rejected': {
+      const rejected = body.binding_state === 'binding_rejected';
       if (body.next_action === 'confirm_as_new' && (reason === 'predecessor_unrecoverable' || reason === 'other_account')) {
-        return { state: 'asNewOffered', reason, hint: reason === 'other_account' ? text(attempt.owner_hint) : undefined };
+        return {
+          state: 'asNewOffered',
+          reason,
+          hint: reason === 'other_account' ? text(attempt.owner_hint) : undefined,
+          ...(rejected ? { rejected: true } : {}),
+        };
       }
-      if (body.unavailable_reason === 'operation_in_progress') return { state: 'busy' };
+      if (body.unavailable_reason === 'operation_in_progress') {
+        return rejected ? { state: 'busy', rejected: true } : { state: 'busy' };
+      }
       const attemptCode = attempt.state === 'error' ? text(attempt.code) : undefined;
       // A refusal with a reason this page knows keeps its sentence; one that needs a qualifying
       // reason it lacks (`installation_unverified` with nothing offered) is said as unexplained.
@@ -618,7 +626,7 @@ export function rebindFromWire(raw: unknown): RebindState {
         : undefined;
       return {
         state: 'ready',
-        rejected: body.binding_state === 'binding_rejected' || undefined,
+        rejected: rejected || undefined,
         tunnelRunning: body.connector_still_running === true || undefined,
         replayRefused: reason === 'issuer_replay_refused' || undefined,
         refusal,

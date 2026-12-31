@@ -1,0 +1,271 @@
+/** @vitest-environment jsdom */
+// Refused binding (`binding_rejected`) local presentation on `/settings/remote-access` and
+// `/settings/remote-access/connection`. Protects the single truthful local result: no running,
+// waiting, or paused status beside a refused binding, no toggle/copy/open actions on the refused
+// card, exact approved zh/en copy, and no `/api/remote-access/rebind` call from remote browsers.
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { InstanceAuthorizationContext, type InstanceAuthorizationState } from '@/context/InstanceAuthorizationContext';
+import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
+import i18n from '../../i18n';
+import en from '../../i18n/en.json';
+import zh from '../../i18n/zh.json';
+import { DevicesApiError, devicesApi } from './api';
+import { ConnectionPage } from './ConnectionPage';
+import { DevicesPage } from './DevicesPage';
+import { said } from './testText';
+
+const toastMock = vi.hoisted(() => ({ showToast: vi.fn() }));
+vi.mock('@/context/ToastContext', () => ({ useToast: () => toastMock }));
+
+const HOST = 'max-app.avibe.bot';
+const OWNER_CAPABILITIES = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
+const LOCAL_OWNER: InstanceAuthorizationState = {
+  remote: false,
+  instanceKind: 'personal',
+  instanceRole: 'owner',
+  capabilities: OWNER_CAPABILITIES,
+};
+const REMOTE_OWNER: InstanceAuthorizationState = {
+  remote: true,
+  instanceKind: 'personal',
+  instanceRole: 'owner',
+  capabilities: OWNER_CAPABILITIES,
+};
+
+function LocationProbe() {
+  const { pathname, hash } = useLocation();
+  return <div data-testid="loc">{`${pathname}${hash}`}</div>;
+}
+
+function mountDevices(auth: InstanceAuthorizationState = LOCAL_OWNER) {
+  return render(
+    <InstanceAuthorizationContext.Provider value={auth}>
+      <MemoryRouter initialEntries={['/settings/remote-access']}>
+        <Routes>
+          <Route path="/settings/remote-access" element={<DevicesPage />} />
+          <Route path="/settings/remote-access/connection" element={<LocationProbe />} />
+        </Routes>
+      </MemoryRouter>
+    </InstanceAuthorizationContext.Provider>,
+  );
+}
+
+function mountConnection(auth: InstanceAuthorizationState = LOCAL_OWNER) {
+  return render(
+    <InstanceAuthorizationContext.Provider value={auth}>
+      <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
+        <Routes>
+          <Route path="/settings/remote-access/connection" element={<ConnectionPage />} />
+          <Route path="/settings/remote-access" element={<LocationProbe />} />
+        </Routes>
+      </MemoryRouter>
+    </InstanceAuthorizationContext.Provider>,
+  );
+}
+
+const HEALTHY_QUALITY = () => ({
+  schema_version: 2 as const,
+  state: 'healthy' as const,
+  grade: 'good' as const,
+  sampled_at: new Date().toISOString(),
+  protocol: 'quic' as const,
+  transport: { configured: 'auto' as const, effective: 'quic' as const },
+  connector_count: 1,
+  ha_connections: 4,
+  rtt_ms: { min: 15, median: 22, max: 35 },
+  baseline_median_rtt_ms: 20,
+  edge_locations: ['SIN'],
+  window_seconds: 60,
+  request_errors_per_minute: 0,
+  packet_loss_per_minute: 0,
+  recovery: {
+    state: 'idle' as const,
+    last_attempt_at: null,
+    last_trigger: null,
+    last_result: null,
+    next_attempt_at: null,
+    attempt_count_window: 0,
+  },
+});
+
+const SNAPSHOT = {
+  devices: [
+    {
+      id: 'host',
+      group: 'mine' as const,
+      kind: 'host' as const,
+      name: 'MacBook',
+      client: { kind: 'runtime' as const },
+      self: true,
+      functions: [{ kind: 'computerUse' as const, status: 'ready' as const }],
+    },
+  ],
+  unlinkedHealth: [],
+  signedOut: [],
+  bulk: null,
+  deviceClearAction: null,
+};
+
+describe('Refused binding local presentation', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh');
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(SNAPSHOT);
+    vi.spyOn(devicesApi, 'activity').mockResolvedValue({ items: [], nextCursor: null });
+    vi.spyOn(devicesApi, 'address').mockResolvedValue(null);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(false);
+    vi.spyOn(devicesApi, 'rebindOffered').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'interfaces').mockResolvedValue([]);
+    vi.spyOn(devicesApi, 'connection').mockResolvedValue({
+      settings: {
+        transport_protocol: 'auto',
+        auto_recovery: true,
+        optimization_profile: 'balanced',
+        edge_ip_version: '4',
+        edge_bind_address: '',
+      },
+      interfaces: [],
+      direct: 'off',
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['zh', zh.devices.reach.refused, zh.devices.rebind.action, true],
+    ['zh', zh.devices.reach.refused, zh.devices.rebind.action, false],
+    ['en', en.devices.reach.refused, en.devices.rebind.action, true],
+    ['en', en.devices.reach.refused, en.devices.rebind.action, false],
+  ] as const)(
+    'shows one truthful refused card in %s without toggle/copy/open or contradictory status (running=%s)',
+    async (lang, expectedCopy, expectedButton, running) => {
+      await i18n.changeLanguage(lang);
+      vi.spyOn(devicesApi, 'status').mockResolvedValue({
+        ok: true,
+        enabled: true,
+        paired: true,
+        running,
+        pid_state: running ? 'cloudflared' : 'none',
+        public_url: `https://${HOST}`,
+        ...(running ? { tunnel_quality: HEALTHY_QUALITY() } : {}),
+      } as never);
+      vi.spyOn(devicesApi, 'rebind').mockResolvedValue({
+        state: 'ready',
+        rejected: true,
+        tunnelRunning: running,
+      });
+
+      mountDevices(LOCAL_OWNER);
+
+      expect(await screen.findByText(said(expectedCopy))).toBeTruthy();
+      expect(screen.getByText(HOST)).toBeTruthy();
+      expect(screen.queryByRole('switch')).toBeNull();
+      expect(screen.queryByRole('button', { name: i18n.t('devices.reach.copyAddress') })).toBeNull();
+      expect(screen.queryByRole('button', { name: i18n.t('devices.reach.openAddress') })).toBeNull();
+      expect(screen.queryByText(i18n.t('devices.reach.good'))).toBeNull();
+      expect(screen.queryByText(i18n.t('devices.reach.paused'))).toBeNull();
+      expect(screen.queryByText(i18n.t('devices.reach.down'))).toBeNull();
+      expect(screen.queryByText(i18n.t('devices.list.add'))).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: expectedButton }));
+      await waitFor(() => {
+        expect(screen.getByTestId('loc').textContent).toBe('/settings/remote-access/connection#rebind');
+      });
+    },
+  );
+
+  it('does not call /api/remote-access/rebind or show the local-only refused card for a remote viewer', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: true,
+      pid_state: 'cloudflared',
+      public_url: `https://${HOST}`,
+      tunnel_quality: HEALTHY_QUALITY(),
+    } as never);
+    const rebindSpy = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready', rejected: true, tunnelRunning: true });
+
+    mountDevices(REMOTE_OWNER);
+
+    expect(await screen.findByText(HOST)).toBeTruthy();
+    expect(rebindSpy).not.toHaveBeenCalled();
+    expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
+  });
+
+  it('clears the refused state when GET /api/remote-access/rebind refuses with 403', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: true,
+      pid_state: 'cloudflared',
+      public_url: `https://${HOST}`,
+      tunnel_quality: HEALTHY_QUALITY(),
+    } as never);
+    vi.spyOn(devicesApi, 'rebind').mockRejectedValue(new DevicesApiError(403, 'direct_loopback_required', {}));
+
+    mountDevices(LOCAL_OWNER);
+
+    expect(await screen.findByText(HOST)).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByRole('switch')).toBeTruthy();
+    });
+    expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
+  });
+
+  it('shows Not connected on ConnectionPage top tunnel badge when binding is refused even if connector still runs', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: true,
+      pid_state: 'cloudflared',
+      public_url: `https://${HOST}`,
+      tunnel_quality: HEALTHY_QUALITY(),
+    } as never);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({
+      state: 'ready',
+      rejected: true,
+      tunnelRunning: true,
+    });
+
+    mountConnection(LOCAL_OWNER);
+
+    expect(await screen.findByText(zh.devices.connection.notConnected)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.connection.available)).toBeNull();
+    expect(screen.queryByText(zh.devices.reach.connecting)).toBeNull();
+  });
+
+  it('keeps the refused result on Devices and Connection while binding_rejected is in asNewOffered or busy', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: true,
+      pid_state: 'cloudflared',
+      public_url: `https://${HOST}`,
+      tunnel_quality: HEALTHY_QUALITY(),
+    } as never);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({
+      state: 'asNewOffered',
+      reason: 'predecessor_unrecoverable',
+      rejected: true,
+    });
+
+    mountDevices(LOCAL_OWNER);
+    expect(await screen.findByText(said(zh.devices.reach.refused))).toBeTruthy();
+    expect(screen.queryByRole('switch')).toBeNull();
+    cleanup();
+
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'busy', rejected: true });
+    mountConnection(LOCAL_OWNER);
+    expect(await screen.findByText(zh.devices.connection.notConnected)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.connection.available)).toBeNull();
+  });
+});

@@ -10125,6 +10125,7 @@
       "optimizing": "已连接，正在优化线路",
       "connecting": "正在连接…",
       "connected": "已连接",
+      "refused": "远程访问没有连上：这台电脑的绑定已经失效。重新绑定就能恢复。",
       "held": {
         "statusDamaged": "已停止，绑定信息读不出来",
         "damagedLead": "需要重新绑定这台电脑",

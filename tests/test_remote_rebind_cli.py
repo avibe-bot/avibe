@@ -576,10 +576,42 @@ def test_a_reset_is_replaced_only_where_its_scope_can_be_verified(bound_terminal
 def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkeypatch, capsys):
     json_off = SimpleNamespace(json=False)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: ("binding_rejected", True, None))
-    assert cli.cmd_remote_status(json_off) == 0
-    assert "  Binding: refused by avibe.bot. See: vibe remote rebind" in capsys.readouterr().out
-    assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
-    assert json.loads(capsys.readouterr().out)["binding_state"] == "binding_rejected"
+    refused_line = "Remote access isn't connected: this computer's binding is no longer valid. Bind again to restore it."
+    for running, connector_requested in ((True, True), (False, True)):
+        monkeypatch.setattr(
+            remote_access,
+            "status",
+            lambda config=None, _running=running: {
+                "ok": True,
+                "provider": "vibe_cloud",
+                "enabled": True,
+                "public_url": "https://fixture-app.avibe.bot",
+                "paired": True,
+                "running": _running,
+                "pid": 1234 if _running else None,
+                "pid_state": "cloudflared" if _running else "none",
+                "binary_found": True,
+            },
+        )
+        monkeypatch.setattr(remote_access, "connector_requested", lambda _req=connector_requested: _req)
+        assert cli.cmd_remote_status(json_off) == 0
+        out = capsys.readouterr().out
+        assert f"  Status: {refused_line}" in out
+        assert "  Next: vibe remote rebind" in out
+        assert "  Bound: yes" in out
+        assert "  Enabled: yes" in out
+        assert "  Status: running" not in out
+        assert "  Status: bound" not in out
+        assert "  Tunnel:" not in out
+        assert "  Binding: refused by avibe.bot" not in out
+
+        assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["binding_state"] == "binding_rejected"
+        assert payload["running"] is running
+        assert payload["paired"] is True
+        assert payload["enabled"] is True
+        assert payload["connector_requested"] is connector_requested
 
     for error, sentence in (("binding_rejected", "avibe.bot is refusing this computer's binding."),
                             ("reset_in_progress", "a reset of this computer's binding has not finished.")):
