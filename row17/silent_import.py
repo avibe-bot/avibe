@@ -331,6 +331,71 @@ def on_the_page():
     play.close()
 
 
+def rest_by_the_mouse():
+    """avibe-bot/avibe#7429: a new import with the disk silent takes the rest and names the project; the disk comes back, its key is listed again."""
+    from playwright.sync_api import sync_playwright
+
+    fresh(11)
+    shots = Path("shots-disk")
+    shots.mkdir(exist_ok=True)
+    play = sync_playwright().start().chromium.launch()
+    page = play.new_page(viewport={"width": 1280, "height": 900}, locale="zh-CN")
+    PAGES.append(page)
+    waits, run, had = [], threading.Event(), count()
+
+    def write():
+        while not run.is_set():
+            waits.append(written(60) or 999)
+
+    def read(name):
+        page.screenshot(path=str(shots / f"rest-{name}.png"))
+        text = " ".join(page.evaluate("[...document.querySelectorAll('[role=dialog],[data-sonner-toast]')].map(e => e.innerText).join(' | ')").split())
+        print(f"    THE PAGE {name}: {text[:800]!r}", flush=True)
+        return text
+
+    def dialog():
+        page.goto(kit.BASE + "/settings/models", wait_until="domcontentloaded")
+        page.get_by_role("button", name=re.compile("迁移配置")).first.click()
+        page.wait_for_function("() => [...document.querySelectorAll('[role=dialog] button')].some(b => /开始迁移/.test(b.innerText) && !b.disabled)", timeout=30_000)
+        box = page.get_by_role("dialog").get_by_role("checkbox", name=re.compile("同时清理"))
+        if box.count() and not box.first.is_checked():
+            box.first.click()
+
+    silence()
+    writing = threading.Thread(target=write, daemon=True)
+    writing.start()
+    began = time.monotonic()
+    dialog()
+    says = read("1-before the import, the disk silent")
+    must("Disk" in says and "Avibe 现在读不到这个项目的文件夹。" in says, f"after {time.monotonic() - began:.1f} s the window names the project that cannot be read")
+    began = time.monotonic()
+    page.get_by_role("dialog").get_by_role("button", name=re.compile("开始迁移")).click()
+    page.get_by_text("没有回应，里面的 Key 这次没有导入").first.wait_for(timeout=45_000)
+    took = time.monotonic() - began
+    says = read("2-after the import, the disk still silent")
+    must("「Disk」没有回应，里面的 Key 这次没有导入。它回来以后会重新列出来。" in says and took < 25, f"after {took:.1f} s the rest is imported and he reads which project was left out")
+    must(b"sk-ant-inert" not in files[0].read_bytes(), "the key of the project that answers is out of its file")
+    must(count() == had + 1, f"its key is in the Model Hub: {had} source(s) before, {count()} now")
+    page.wait_for_timeout(8000)
+    must(page.get_by_role("dialog").count() == 1, "the window stays until he closes it")
+    page.get_by_role("dialog").get_by_role("button", name="关闭").last.click()
+    must(call("models/agents/claude/mode", {"mode": "hub"}, "PATCH")[0].__class__ is dict, "Claude Code can be set to the Model Hub with the disk silent")
+    run.set()
+    writing.join(70)
+    must(max(waits) < 10, f"a chat was answered all the while, the longest wait {max(waits)} s in {len(waits)} messages")
+    answers()
+    time.sleep(2)
+    must(keys_in() == [False, True], f"the key on the disk was not touched: {keys_in()}")
+    dialog()
+    says = read("3-the disk is back")
+    must(str(DISK) in says and "读不到" not in says, "its key is listed again, by itself")
+    page.get_by_role("dialog").get_by_role("button", name=re.compile("开始迁移")).click()
+    page.get_by_role("dialog").wait_for(state="hidden", timeout=30_000)
+    must(keys_in() == [False, False] and count() == had + 2, f"imported as well, the window closed by itself: keys {keys_in()}, {count()} sources")
+    numbers.append(f"a new import with the disk silent: done after {took:.1f} s, the other chat at most {max(waits)} s")
+    play.close()
+
+
 def pressed():
     chosen = wanted()
     before = [path.read_bytes() for path in files]
@@ -391,6 +456,14 @@ try:
                 except Exception:  # noqa: BLE001
                     pass
         fresh(1)
+    if "rest" in SCENES:
+        try:
+            rest_by_the_mouse()
+        except Exception as error:  # noqa: BLE001
+            must(False, f"the page: {type(error).__name__} {str(error)[:900]}")
+            for number, page in enumerate(PAGES):
+                page.screenshot(path=f"shots-disk/rest-red-{number}.png", timeout=10_000)
+                print("    ON THE PAGE:", " ".join(page.inner_text("body").split())[:900], flush=True)
     if "press" in SCENES:
         pressed()
     if "silent" in SCENES:

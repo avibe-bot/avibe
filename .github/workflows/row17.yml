@@ -281,7 +281,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        must: ${{ fromJSON(contains(github.event.head_commit.message, '[one]') && '["without"]' || '["before","after"]') }}
+        must: ${{ fromJSON(contains(github.event.head_commit.message, '[rest]') && '["rest"]' || contains(github.event.head_commit.message, '[one]') && '["without"]' || '["before","after"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -298,9 +298,9 @@ jobs:
           set -a; source row17/import.env; set +a; mkdir -p new; N="$NEW_FILE"
           gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n "$NEW_ARTIFACT" -D ci; W=$(find ci -name "$N" | head -1); cp "$W" new/; W="new/$(basename "$W")"
           sha256sum "$W"; [ -z "${NEW_SUM:-}" ] || echo "$NEW_SUM *$W" | sha256sum -c -
-          if [ "${{ matrix.must }}" != before ] && [ -d row17/over ]; then python3 row17/lay_over.py "$W" row17/over; fi
+          if [ "${{ matrix.must }}" != before ] && [ "${{ matrix.must }}" != rest ] && [ -d row17/over ]; then python3 row17/lay_over.py "$W" row17/over; fi
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$W" playwright
-          case "${SCENES:-page}" in *page*) "$RUNNER_TEMP/v/bin/playwright" install --with-deps chromium > /dev/null;; esac
+          case "${SCENES:-page}" in *page*|*rest*) "$RUNNER_TEMP/v/bin/playwright" install --with-deps chromium > /dev/null;; esac
           PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v/bin/python" row17/silent_import.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "${{ matrix.must }}"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
