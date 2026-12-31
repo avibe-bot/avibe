@@ -4680,6 +4680,7 @@ class SessionTurnManager:
                 expected_native_turn_id=native_turn_id,
                 text=_segment_dispatch_text(deliveries),
                 attempt_id=attempt_id,
+                input_ids=tuple(str(row["id"]) for row in deliveries),
                 input_metadata=metadata,
                 files=files,
             )

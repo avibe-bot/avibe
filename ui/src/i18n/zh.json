@@ -3242,6 +3242,7 @@
           "dynamic_shell": "密钥由命令生成，无法读取。",
           "ambiguous_shell": "多个文件里的密钥不一致。",
           "unreadable": "没有读取这个文件的权限。",
+          "silent": "Avibe 现在读不到这个项目的文件夹。",
           "reference": "引用的变量找不到值。",
           "helper": "密钥由脚本生成，无法读取。",
           "token": "不支持这种登录令牌。",
@@ -7337,6 +7338,7 @@
     "forkedEmptyBody": "已从原话题复刻。这里从空白开始，原话题的上下文都保留着，直接接着聊就行。",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源话题",
+    "unanswered": "这条没有得到回答，原因在主对话里",
     "seen": "已送达",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {

@@ -1617,14 +1617,20 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
             composite_key,
             "steered prompt",
             kind="steer",
+            input_ids=("dlv_steered",),
         )
         receipt.state = "accepted"
         agent._advance_steering_generation(composite_key)
+        taken = []
+        monkeypatch = pytest.MonkeyPatch()
+        self.addCleanup(monkeypatch.undo)
+        monkeypatch.setattr("modules.agents.claude_agent.taken_into_the_turn", lambda ids: taken.append(list(ids)))
 
         class _Client:
             def receive_messages(self):
                 async def _iterate():
                     yield UserMessage("steered prompt")
+                    assert taken == [["dlv_steered"]]  # His message is read now, before a word of the answer is there.
                     yield type(
                         "AssistantMessage",
                         (),

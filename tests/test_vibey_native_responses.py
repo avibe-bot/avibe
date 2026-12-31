@@ -19,6 +19,13 @@ from tests.test_native_responses_gateway import accept, claim, fixture_hub, laun
 from tests.test_vibey_agent import engine  # noqa: F401
 
 
+@pytest.fixture(autouse=True)
+def _no_session_of_another_case():
+    from core.agent_core.ai import responses_native
+
+    responses_native._parents.clear()
+
+
 @pytest.mark.asyncio
 async def test_adapter_uses_only_committed_parent_across_real_turn_admissions(engine, tmp_path, monkeypatch):
     async with fixture_hub(tmp_path, monkeypatch, mode="consumer") as hub:
@@ -171,7 +178,21 @@ async def test_unproven_first_route_replays_only_a_proved_unwritten_full_seed(en
 
 @pytest.mark.parametrize("mode", ["drop", "embedded", "changed_epoch", "-2-unknown", "wrong-event", "extra",
                                   "free-text", "bad-status", "bool-status", "unknown-code", "extended-refusal"])
-async def test_ambiguous_native_exchange_does_not_retry_or_fall_back(engine, tmp_path, monkeypatch, mode):
+async def test_an_answer_that_was_lost_is_asked_for_again_over_http(engine, tmp_path, monkeypatch, mode):
+    """As after a dropped HTTP stream: one more request, whole and ordinary, never a second one on this road."""
+    from core.handlers.model_hub.adapter import RawOutcomeKind
+    from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
+
+    posts = []
+
+    async def ordinary(source_id, model_id, request, stream, origin, *, on_admitted=None):
+        if on_admitted:
+            on_admitted()
+        posts.append(dict(request))
+        return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source_id), (
+            b'data: {"type":"response.completed","response":{"id":"http-only","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":0}}}\n\n',
+        ))
+
     async def peer(sock, event):
         frame = {"type": "native.upstream_error", "event_id": event, "status": 429,
                  "code": "rate_limited", "message": "Upstream rate limit exceeded."}
@@ -188,6 +209,7 @@ async def test_ambiguous_native_exchange_does_not_retry_or_fall_back(engine, tmp
 
     behavior = mode if mode in ("drop", "embedded", "changed_epoch") else peer
     async with fixture_hub(tmp_path, monkeypatch, mode=behavior) as hub:
+        monkeypatch.setattr(hub.service.adapter, "invoke", ordinary)
         hop = await launch(hub, claim(engine, "ses_unknown", "turn_unknown"))
         accept(engine, "turn_unknown")
         obs = ThreadObservation("ses_unknown")
@@ -195,10 +217,15 @@ async def test_ambiguous_native_exchange_does_not_retry_or_fall_back(engine, tmp
         adapter = OpenAIResponsesAdapter(gateway=True)
         try:
             terminal = [e async for e in adapter.stream(req, CancelToken())][-1]
+            assert isinstance(terminal, ProviderError) and (terminal.kind, terminal.continuable) == ("network", True)
+            assert len(hub.frames) == len(obs.attempts) == 1 and not posts
+            again = ThreadObservation("ses_unknown", ordinary_retry=True)
+            answer = [e async for e in adapter.stream(replace(req, thread_observation=again), CancelToken())][-1]
         finally:
             await adapter.aclose()
-        assert isinstance(terminal, ProviderError) and not terminal.retryable and not terminal.continuable
-        assert len(hub.frames) == len(obs.attempts) == 1
+        assert isinstance(answer, Done), answer
+        assert len(posts) == len(hub.frames) == 1 and "previous_response_id" not in posts[0]
+        assert [a["mode"] for a in again.attempts] == ["direct_full"]
         assert hub.offers == [('responses.native.v2',)]  # No second handshake or dialect fallback on ambiguity.
         assert obs.attempts[0]["engine_create_bytes"] is None
         assert obs.attempts[0]["outcome"] == "unknown"
@@ -211,7 +238,7 @@ async def test_ambiguous_native_exchange_does_not_retry_or_fall_back(engine, tmp
     (503, 'server_error', 'Upstream service error.', 'cooldown'),
     (0, 'incomplete', 'Upstream response incomplete.', None),
 ])
-async def test_received_native_error_is_terminal_and_settles_only_future_requests(
+async def test_received_native_error_keeps_the_text_and_settles_only_future_requests(
     engine, tmp_path, monkeypatch, status, code, message, health,
 ):
     async def peer(sock, event):
@@ -238,7 +265,10 @@ async def test_received_native_error_is_terminal_and_settles_only_future_request
             await adapter.aclose()
         error = events[-1]
         assert isinstance(error, ProviderError) and error.message == message and error.status == (status or None)
-        assert not error.retryable and not error.continuable and error.partial.content[0].text == 'partial answer'
+        # As inside an HTTP stream: the kind decides whether Vibey goes on after the text it has.
+        assert not error.retryable and error.partial.content[0].text == 'partial answer'
+        assert error.continuable is (code != 'unauthorized'), error
+        assert error.partial.error_kind == error.kind
         assert len(hub.frames) == len(obs.attempts) == 1 and not req.successful_wires
         assert obs.attempts[0]['outcome'] == 'upstream_error' and obs.attempts[0]['engine_create_bytes'] is None
         assert 'turn_received' not in hub.gateway._native.launches
@@ -304,6 +334,7 @@ async def test_stop_after_native_text_releases_the_actual_half_open_owner(engine
             assert turn not in hub.gateway._turn_requests and service.adapter._transports_idle.is_set()
             assert not service.adapter._engine_admission.leases and not recovery.annotations(service.store.load())[source.id, source.models[0].id].in_flight
             assert len(hub.frames) == len(req.thread_observation.attempts) == 1 and not req.successful_wires
+            assert not native.resting  # A person's Stop is no fault of the Source.
         finally:
             await adapter.aclose()
 

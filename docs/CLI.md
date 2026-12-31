@@ -961,6 +961,7 @@ List and inspect Agent run records.
 vibe runs list                         # inside an Avibe Agent shell, the caller Session's runs
 vibe runs list --global --definition-id <task-or-watch-id>   # every fire, across per-run Sessions
 vibe runs show run_abc123
+vibe runs show main/57                 # the Run of a message, by what `vibe send` printed
 vibe runs show run_abc123 --brief      # status, timing, error, and callback fields only
 vibe runs show                         # inside an Avibe Agent shell, show the caller Run
 ```
