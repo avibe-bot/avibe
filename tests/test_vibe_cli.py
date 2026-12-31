@@ -1673,12 +1673,17 @@ def start_runtime(monkeypatch):
 def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
     monkeypatch, capsys, start_runtime, reused, open_browser,
 ):
+    from core import program_layer
+
+    ready = []
+    monkeypatch.setattr(program_layer.ProgramLayers, "started", lambda self: ready.append(True))
     if reused:
         start_runtime.service_path.write_text("1234", encoding="utf-8")
         start_runtime.ui_path.write_text("5678", encoding="utf-8")
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: None if reused else 1234)
 
     assert cli.cmd_start(open_browser=open_browser) == 0
+    assert ready == [True]  # The loader counted this start of a layer, whoever started the service.
 
     output = capsys.readouterr().out
     assert start_runtime.spawned == ([] if reused else ["service", "ui"])
@@ -6025,7 +6030,8 @@ def test_second_start_waits_only_for_a_young_ui_with_its_starter(start_runtime, 
         assert now[0] == pytest.approx(.05 if case == 'timeout' else 0)
 
 
-def test_start_ui_replaces_stale_live_pid_when_health_check_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale_because", ["health check fails", "another program"])
+def test_start_ui_replaces_stale_live_pid(tmp_path, monkeypatch, stale_because):
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".vibe_remote")
     runtime.ensure_dirs()
     paths.get_runtime_ui_pid_path().write_text("12345", encoding="utf-8")
@@ -6035,7 +6041,8 @@ def test_start_ui_replaces_stale_live_pid_when_health_check_fails(tmp_path, monk
     # Adoption is decided by `ui_server_compatible`, which probes the real
     # listener. Stubbing only `ui_server_healthy` let this test reach whatever
     # answers on 127.0.0.1:5123 -- a developer's own running UI -- and adopt it.
-    monkeypatch.setattr(runtime, "ui_server_compatible", lambda host, port: False)
+    monkeypatch.setattr(runtime, "ui_server_compatible", lambda host, port: stale_because != "health check fails")
+    monkeypatch.setattr(runtime, "_ui_of_another_program", lambda pid: stale_because == "another program")
     monkeypatch.setattr(
         runtime,
         "get_process_command",

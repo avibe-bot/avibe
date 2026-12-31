@@ -1188,8 +1188,8 @@ def test_start_runtime_processes_starts_service_and_ui(monkeypatch, tmp_path):
     assert calls[2][:3] == ("start_service", False, 0)
     assert calls[3] == ("bind_host", config)
     assert calls[4][:4] == ("start_ui", "0.0.0.0", 5123, False)
-    assert "launcher" not in calls[2][3]
-    assert "launcher" not in calls[4][4]
+    assert calls[2][3]["launcher"] is None  # This job's own program.
+    assert calls[4][4]["launcher"] is None
 
     status = runtime.read_status()
     # "starting", not "running", and the stubbed lock says the pid is recorded.

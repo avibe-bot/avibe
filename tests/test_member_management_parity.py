@@ -366,7 +366,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 piece of a partner's message read aloud (Editor, with the same Session ACL as message send).
     # + 3 Owner-only methods for signing in again with a damaged binding (local operator).
     # + 1 turn an ordinary Vibey chat into a partner (POST /api/bots/from-chat).
-    assert len(endpoints) == 548
+    # + 1 change of a desktop Runtime's program to the layer that is ready (POST /api/update/program), like an upgrade.
+    assert len(endpoints) == 549
     assert ("POST", "/api/bots/from-chat") in endpoints
     assert http_authorization_policy("POST", "/api/bots/from-chat").minimum_role == "member"
     assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
@@ -521,7 +522,7 @@ def test_complete_registered_api_management_inventory():
     assert http_authorization_policy("GET", "/api/desktop/computer-use/status").minimum_role == "member"
     assert ("POST", "/api/desktop/update/request") in endpoints
     assert http_authorization_policy("POST", "/api/desktop/update/request").minimum_role == "member"
-    for action in ("check", "prereleases", "auto-update"):
+    for action in ("check", "prereleases", "auto-update", "program"):
         assert ("POST", f"/api/update/{action}") in endpoints
         assert http_authorization_policy("POST", f"/api/update/{action}").minimum_role == "member"
     # Additive read-only backend projection inherits native backend-management

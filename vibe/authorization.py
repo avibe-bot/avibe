@@ -769,7 +769,7 @@ _MEMBER_HTTP_RULES = tuple(
         ("POST", r"^/api/upgrade$"),
         ("GET", r"^/api/desktop/update/idle$"),
         ("POST", r"^/api/desktop/update/request$"),
-        ("POST", r"^/api/update/(?:check|prereleases|auto-update)$"),
+        ("POST", r"^/api/update/(?:check|prereleases|auto-update|program)$"),
         ("POST", r"^/api/opencode/setup-permission$"),
         ("GET", r"^/api/opencode/permission-status$"),
         ("GET", r"^/api/claude/agents$"),

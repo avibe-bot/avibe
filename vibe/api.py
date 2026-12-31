@@ -9531,6 +9531,8 @@ def get_version_info(*, explicit: bool = False) -> dict:
     result["build"] = build.as_dict()
     if managed_by:
         result["managed_by"] = managed_by
+        if (layers := program_layer_status()) is not None:
+            result["program_layer"] = layers
     else:
         from core.update_checker import UpdateState
 
@@ -9553,6 +9555,80 @@ def get_version_info(*, explicit: bool = False) -> dict:
             else:
                 result["host_actions"].append("install")
     return result
+
+
+_PROGRAM_LAYER_STATUS_SECONDS = 5.0
+_program_layer_status: tuple[float, dict | None] | None = None
+
+
+def program_layer_status() -> dict | None:
+    """The program layers of a desktop-managed Runtime (`core/program_layer.py`); None where there are none.
+
+    Every open page asks for the version again and again, and each answer proves
+    two signatures and reads a layer's list, so one answer serves for a moment.
+    """
+
+    from core.program_layer import ProgramLayers
+
+    global _program_layer_status
+    try:
+        if _program_layer_status is None or time.monotonic() - _program_layer_status[0] > _PROGRAM_LAYER_STATUS_SECONDS:
+            _program_layer_status = time.monotonic(), ProgramLayers().status()
+        status = _program_layer_status[1]
+        return status and {**status, "change": _program_change()}
+    except Exception:  # noqa: BLE001 - every page asks for the version, and the rest of the answer is still true
+        logger.warning("The program layers could not be read", exc_info=True)
+        _program_layer_status = time.monotonic(), None
+        return None
+
+
+def _program_change() -> str | None:
+    """Whether the last restart is a change of program that is under way or `failed`.
+
+    Fetching what the new program needs can take minutes while this one answers,
+    and a refused change stops nothing: a page could not tell either by itself.
+    """
+
+    from vibe import runtime
+    from vibe.upgrade import RestartState, restart_record_is_pending
+
+    path = runtime.get_restart_status_path()
+    record = runtime.read_json(path) or {}
+    if not record.get("program"):
+        return None
+    if restart_record_is_pending(record, path):
+        return "changing"
+    return "failed" if record.get("state") != RestartState.SUCCEEDED.value else None
+
+
+def change_program(program: str) -> dict:
+    """Change to the layer that is ready, by its name, or `back` to the program that ran before.
+
+    The name is the one the person was shown: a newer layer that arrived since
+    is another decision.
+    """
+
+    from core.program_layer import LayerError, ProgramLayers
+    from storage import daily_backup
+    from vibe.program_layer_switch import request_change
+
+    layers = ProgramLayers()
+    if not layers.available:
+        return {"ok": False, "error": "not_available"}
+    if program == "back":
+        target = layers.way_back()
+        if target == (layers.active or "sealed"):
+            return {"ok": False, "error": "nothing_before"}
+        return request_change(target, why="back")
+    try:
+        ready = layers.ready()
+    except LayerError as exc:
+        return {"ok": False, "error": exc.reason}
+    if ready is None or ready["name"] != program:
+        return {"ok": False, "error": "no_update_available"}
+    if not daily_backup.has_room():
+        return {"ok": False, "error": "disk_full"}  # No copy of the database can be made.
+    return request_change(program, why="update")
 
 
 def self_update_refusal() -> dict | None:
