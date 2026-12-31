@@ -803,6 +803,10 @@ published wheel, compares every byte, and accepts it only beside a newer release
 target of a withdrawal, with the bytes of its record on `master` and no lower minimum. Clients take the newest release
 they may, so nobody moves to the older one by himself.
 
+One entry that an Avibe cannot read makes it refuse the whole list, so it would not learn of a withdrawal either. Before
+the merge, and again right before the signature, the published wheel of the oldest Avibe served (`OLDEST_READER`, 3.2.12)
+therefore reads the whole list with its own code. An engine whose manifest it cannot read needs another way.
+
 There is one reviewed producer revision at a time: commit the workflow, its tools and
 candidate record first; pin that revision in the later caller and its CI data checkout.
 The validator computes the expected digest from the pinned Git blobs (including the
