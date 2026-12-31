@@ -3024,6 +3024,24 @@ def test_get_running_vibe_path_prefers_cached_launcher(monkeypatch):
     assert resolved == "/custom/bin/vibe"
 
 
+@pytest.mark.parametrize("platform, expected", [("win32", "selected"), ("linux", "on_path")])
+def test_restart_caches_the_invoked_windows_uv_launcher_before_path(monkeypatch, tmp_path, platform, expected):
+    from vibe import launcher_path
+
+    selected = tmp_path / "tools ' $x" / "vibe.exe"
+    on_path = tmp_path / "old" / "vibe.exe"
+    for launcher in (selected, on_path):
+        launcher.parent.mkdir()
+        launcher.touch(mode=0o755)
+    monkeypatch.delenv("VIBE_CURRENT_EXECUTABLE", raising=False)
+    monkeypatch.setattr(launcher_path, "sys", SimpleNamespace(platform=platform, argv=[str(selected.with_suffix(""))]))
+    monkeypatch.setattr(launcher_path.shutil, "which", lambda *args, **kwargs: str(on_path))
+
+    target = selected if expected == "selected" else on_path
+    assert launcher_path.cache_running_vibe_path() == str(target)
+    assert os.environ["VIBE_CURRENT_EXECUTABLE"] == str(target)
+
+
 def test_get_running_vibe_path_preserves_launcher_symlink(monkeypatch):
     monkeypatch.delenv("VIBE_CURRENT_EXECUTABLE", raising=False)
     monkeypatch.setattr("vibe.upgrade.os.path.exists", lambda path: True)
