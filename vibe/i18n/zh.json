@@ -1371,6 +1371,7 @@
       "error": {
         "cannotReadArgsJson": "无法读取 --args-json 文件：{error}",
         "argsJsonObject": "--args-json 必须包含 JSON 对象",
+        "argsJsonObjectWindows": "--args-json 必须包含 JSON 对象。在 Windows 上，shell 可能去掉了引号，请改用 --arg name=value。",
         "argNameValue": "--arg 的值必须使用 name=value 格式",
         "sessionArgumentForbidden": "Computer Use session 已绑定调用方 Avibe Session，不能通过 --args-json 或 --arg 提供。",
         "outputArgumentConflict": "请在 --output 和 --args-json 中的 screenshot_out_file 之间二选一，不能同时提供。",
