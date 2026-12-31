@@ -76,19 +76,31 @@ Then configure permission behavior if the user accepts the tradeoff:
 }
 ```
 
-Claude Code:
+Claude Code (macOS / Linux / WSL):
 
 ```bash
-npm install -g @anthropic-ai/claude-code
+curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Codex:
+Claude Code (Windows PowerShell):
+
+```powershell
+irm https://claude.ai/install.ps1 | iex
+```
+
+Codex (macOS / Linux):
 
 ```bash
-npm install -g @openai/codex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
 ```
 
-Verify the selected agent:
+Codex (Windows PowerShell):
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+```
+
+Verify the selected agent (if the command is not on `PATH` yet, add the bin directory printed by the installer or open a new shell):
 
 ```bash
 opencode --version || true

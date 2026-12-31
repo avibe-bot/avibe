@@ -4,10 +4,23 @@ Avibe can route individual chat scopes to Codex instead of Claude Code. (OpenCod
 
 ## 1. Install and authenticate Codex CLI
 
+macOS / Linux:
+
 ```bash
-npm install -g @openai/codex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
 # or: brew install --cask codex
 # or: download a release binary from https://github.com/openai/codex/releases
+```
+
+Windows PowerShell:
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+```
+
+Verify and sign in (if the command is not found, open a new terminal first):
+
+```bash
 codex --help           # verify installation
 codex                  # sign in when prompted
 ```

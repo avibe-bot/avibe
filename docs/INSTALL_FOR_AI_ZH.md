@@ -75,19 +75,31 @@ curl -fsSL https://opencode.ai/install | bash
 }
 ```
 
-Claude Code：
+Claude Code（macOS / Linux / WSL）：
 
 ```bash
-npm install -g @anthropic-ai/claude-code
+curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Codex：
+Claude Code（Windows PowerShell）：
+
+```powershell
+irm https://claude.ai/install.ps1 | iex
+```
+
+Codex（macOS / Linux）：
 
 ```bash
-npm install -g @openai/codex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
 ```
 
-验证所选 agent：
+Codex（Windows PowerShell）：
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+```
+
+验证所选 agent（如果当前 shell 还没找到命令，把安装器输出的 bin 目录加入 `PATH`，或重开一个终端）：
 
 ```bash
 opencode --version || true
