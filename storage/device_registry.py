@@ -356,7 +356,7 @@ def _hand_over(conn, binding, subject, old, new_sid, identity, role, cap, now):
                             .where(ext.c.session_id == old_sid)).first()
     if counters and (counters.ticket_window is not None or counters.ticket_attempts is not None):
         conn.execute(insert(ext).values(session_id=new_sid, ticket_window=counters.ticket_window,
-                                        ticket_attempts=counters.ticket_attempts))
+                                        ticket_attempts=counters.ticket_attempts).on_conflict_do_nothing(index_elements=["session_id"]))
     # Unused pairing codes stay with the session that issued them and are cleared with it.
     pending = device_health_registry.queue_disconnect(conn, binding, subject, device, sids=[old_sid],
                                                       remove_pairing=False, codes_only=True)
@@ -414,8 +414,11 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
                 revoke_late(conn, epoch=epoch, subject=subject, reference=reference, now=locked_now)
                 return ENDED
         old = _replaced(conn, binding, subject, previous, locked_now)
-        if old is None and browser:
-            old = _held(conn, binding, subject, browser, locked_now)
+        # The one this browser is known by. Beside the one it shows it is another only where somebody mixed two browsers'
+        # cookies; it ends as well, or it would go on with no device written down for it.
+        held = _held(conn, binding, subject, browser, locked_now) if browser else None
+        if old is None:
+            old = held
         source = "session"
         key = device_key(binding, subject, source, sid)
         device = dict(device_id=key, identity_source=source)
@@ -459,6 +462,8 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
         if old is not None:
             replaced = old["session_id"], _hand_over(conn, binding, subject, old, sid, identity, role,
                                                      max(old["expires_at"], previous["cap"] if previous else 0), now)
+            if held is not None and held["session_id"] != old["session_id"]:
+                replaced[1].extend(_hand_over(conn, binding, subject, held, sid, identity, role, held["expires_at"], now))
     return replaced
 
 
@@ -489,9 +494,12 @@ def describe_in_transaction(conn, binding, subject, sid, report, now):
     previous = conn.scalar(select(sessions.c.device_id).where(*target))
     if conn.execute(stmt).rowcount:
         known_devices.renamed(conn, sid, device_id=key, kind=values["kind"], display_name=values["display_name"])
-        if previous != key and known_devices.continues(conn, sid, now):  # Before its entries are filed under the same id.
+        runs = known_devices.continues(conn, sid, now) if previous != key else None
+        if runs is not None:  # Before its entries are filed under the same id.
             device_activity.not_the_first(conn, binding=binding, subject=subject, device=previous)
         device_functions.promote(conn,binding,subject,previous,key,sid)
+        for run in runs or ():
+            _hand_over(conn, binding, subject, run, sid, run, run["login_role"], run["expires_at"], now)
         conn.execute(links.update().where(links.c.session_id == sid, links.c.binding == binding,
                                           links.c.subject == subject).values(device_id=key))
         return 200

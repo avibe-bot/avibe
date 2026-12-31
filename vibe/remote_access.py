@@ -8140,6 +8140,8 @@ def make_session_cookie(
         "auth_time": issued_at,
         "claims_issued_at": issued_at,
         "device_registered": True,
+        # Written down with its device, so no request of it ever does that again.
+        **({"device_known": True} if browser else {}),
         _SESSION_BROWSER_ID_KEY: secrets.token_urlsafe(24),
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }
@@ -8452,8 +8454,9 @@ def parse_session_identity(
     claims_issued_at = _positive_int(payload.get("claims_issued_at"))
     if claims_issued_at is not None:
         cleaned["claims_issued_at"] = claims_issued_at
-    if payload.get("device_registered") is True:
-        cleaned["device_registered"] = True
+    for flag in ("device_registered", "device_known"):
+        if payload.get(flag) is True:
+            cleaned[flag] = True
     if not allow_revoked and _browser_session_is_revoked(cleaned, now=current):
         return None
     return cleaned
@@ -9226,7 +9229,7 @@ def renew_session_cookie(
         "exp": expires_at,
         "auth_time": auth_time,
         "claims_issued_at": int(payload.get("claims_issued_at", payload.get("iat", current))),
-        **({'device_registered': True} if payload.get('device_registered') else {}),
+        **{flag: True for flag in ('device_registered', 'device_known') if payload.get(flag)},
         _SESSION_BROWSER_ID_KEY: browser_session_id,
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }

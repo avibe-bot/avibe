@@ -2441,7 +2441,7 @@ def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
 
     sid = str(identity.get("browser_session_id") or "")
     binding = identity.get("_device_binding")
-    if not sid or not binding or sid in _remembered_sessions or _is_ui_static_request():
+    if not sid or not binding or identity.get("device_known") or sid in _remembered_sessions or _is_ui_static_request():
         return  # A file that every browser caches is no place for a cookie.
     try:
         engine = get_cached_sqlite_engine()

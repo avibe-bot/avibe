@@ -241,6 +241,57 @@ def test_a_desktop_app_that_forgets_its_cookie_is_told_about_once(install, monke
     assert kinds().count("firstSignedIn") == 3
 
 
+def session_of(browser):
+    return browser._client.cookies.get(remote_access.SESSION_COOKIE_NAME, domain="alex.avibe.bot")
+
+
+def shown_with(session, known_by):
+    """A request with this session and the private cookie of another browser."""
+    mixed = new_browser()
+    for name, value in ((remote_access.SESSION_COOKIE_NAME, session), (ui_server.REMOTE_OAUTH_DEVICE_COOKIE_NAME, known_by)):
+        mixed.set_cookie(name, value, domain="alex.avibe.bot")
+    return mixed.get("/api/devices", base_url=ORIGIN).status_code
+
+
+def test_an_installation_somebody_made_up_hides_no_sign_in(install, monkeypatch):
+    first, second = new_browser(), new_browser()
+    sign_in(monkeypatch, install, first, headers={**TUNNEL, **DESKTOP})
+    assert report(first, "made-up", kind="iphone_app").status_code == 200
+    sign_in(monkeypatch, install, second, headers={**TUNNEL, **DESKTOP})
+    assert report(second, "made-up", kind="desktop_app").status_code == 200
+    assert sign_out(second, "sign-out-others").status_code == 200
+    device, = [row for row in rows(remote_known_devices) if row["standing"] == "seen"]
+    assert owed()["device_key"] == device["key"] and device["recorded"] == 1, "whoever stays in is told about"
+
+
+@pytest.mark.parametrize("way", ["mixed cookies", "a run of the Desktop app"])
+def test_no_session_goes_on_without_its_device(install, monkeypatch, way):
+    if way == "mixed cookies":
+        one, two = new_browser(), new_browser()
+        sign_in(monkeypatch, install, one)
+        sign_in(monkeypatch, install, two)
+        left = session_of(two)
+        sign_in(monkeypatch, install, two, holding=session_of(one))
+    else:
+        left = session_of(desktop_run(monkeypatch, install, "installation-1"))
+        desktop_run(monkeypatch, install, "installation-1")
+    before = {row["key"] for row in rows(remote_known_devices)}
+    ui_server._remembered_sessions.clear()
+    assert shown_with(left, "a-browser-nobody-saw") in (401, 403)
+    assert {row["key"] for row in rows(remote_known_devices)} == before
+    held = {row["session_id"] for row in rows(remote_known_devices)}
+    assert {row["session_id"] for row in rows(remote_device_sessions)} <= held
+
+
+def test_a_session_of_this_version_never_makes_another_browser_known(install, monkeypatch):
+    """Even one that lost its device: only a session from before devices were remembered is taken over."""
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser)
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_known_devices.delete())
+    assert shown_with(session_of(browser), "a-browser-nobody-saw") == 200 and not rows(remote_known_devices)
+
+
 def test_a_desktop_app_that_was_here_before_the_update_is_told_about_never(install, monkeypatch):
     desktop_run(monkeypatch, install, "installation-1")
     with get_cached_sqlite_engine().begin() as conn:  # As an older version leaves it: a session, and nothing remembered.
@@ -404,6 +455,7 @@ def test_every_walk_over_the_devices_is_bounded_by_an_index(install):
     ensure_sqlite_state()
     with get_cached_sqlite_engine().connect() as conn:
         for sql in ("SELECT key FROM remote_known_devices WHERE session_id = 'x'",
+                    "SELECT key FROM remote_known_devices WHERE binding='b' AND device_id='x' AND standing != 'gone'",
                     "SELECT * FROM remote_known_devices WHERE binding='b' AND subject='s' AND browser='x'",
                     "SELECT * FROM remote_known_devices WHERE link_hash='x' AND binding='b'",
                     "SELECT key FROM remote_known_devices WHERE last_seen <= 1 ORDER BY last_seen LIMIT 32",
