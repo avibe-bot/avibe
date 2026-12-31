@@ -12,6 +12,7 @@ import { readMessageAttachments } from '../../lib/messageAttachments';
 import { formatRelativeTime } from '../../lib/relativeTime';
 import { activityItemKind, activityKindI18nKey, activityReturnI18nKey, harnessNavPath, isQueuedRun, resolveActivityLabel, sortBackgroundActivities } from '../../lib/backgroundActivity';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
+import { canTakeBack } from '../../lib/unconfirmedRow';
 import { MODEL_HUB_SETTINGS_PATH } from '../settings/models/modelHubRoutes';
 import { transcriptRowKey } from './usePendingSends';
 import { Button } from '../ui/button';
@@ -75,7 +76,7 @@ export const QueueRow: React.FC<{
   const att = (item.content as Record<string, unknown> | undefined)?.attachments;
   const hasAttachments = Array.isArray(att) && att.length > 0;
   const fenced = isQueueDeliveryFenced(item);
-  const canRecall = item.source === 'user' && !hasAttachments && !fenced && !pending;
+  const canRecall = canTakeBack(item) && !pending;
   // Rule 08: a queued annotation belongs to the strip and nowhere else, so the
   // strip is where it has to be identifiable. Same title as the card it will
   // become, so the row the user is looking at and the bubble that replaces it
