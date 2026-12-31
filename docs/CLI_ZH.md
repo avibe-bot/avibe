@@ -534,7 +534,7 @@ vibe doctor repair tmux --yes
 - runtime 进程、安装来源和重启元数据状态
 - 稳定 `vibe` 启动器是否选中了不同的已安装版本（失败时列出两边的路径和版本；`stable-launchers` 会把它们都指向最新版本；两个安装同为最后激活时不做任何改动）
 - 正在运行的服务是否比最近一次激活的安装更旧（警告）
-- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js
+- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js（在受支持的 `x64`/`arm64` macOS、Windows 及 `glibc >= 2.28` Linux 平台上使用默认打包 Show 清单时，Avibe 仅在首次使用 Show Page 或显式运行 `vibe runtime prepare` 时将官方 Node.js 22.24.0 私有下载到 `runtime/node` 仅供 Show 使用，不修改 `PATH`，无需 `npm`，不支持 Ubuntu 18.04、CentOS 7 或 `musl`；压缩包与解压目录均附带 `LICENSE`，详见 [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) 与 [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE)）
 - avault 一次性的 macOS 钥匙串授权（警告；Doctor 从不代为授权，见 `vibe vault key authorize`）
 - `vibe doctor --deep` 还会在不下载正文的情况下探测缺失依赖的精确地址
 - 托管下载会对临时 HTTP、DNS、超时和连接故障执行有界退避重试

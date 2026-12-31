@@ -136,13 +136,26 @@ async def test_who_reads_the_chat_and_not_the_letters_sees_that_one_hangs_there_
     quote = letters("L1", 57)
     _say(owner, "ses_main", "Look", "k", quote)
     await begin(engine, wakes[-1])
+    # A Personal Manager sees the quoted letter and may quote it too.
     manager = letters.people("member")
-    seen = _last(manager)["quote"]
+    mgr_seen = _last(manager)["quote"]
+    assert (mgr_seen["kind"], mgr_seen["state"]) == ("letter", "ok") and "letter" in mgr_seen
+    # A Viewer who reads the chat sees that a letter hangs there, and nothing of it.
+    viewer = letters.people("viewer")
+    seen = _last(viewer)["quote"]
     assert (seen["kind"], seen["state"]) == ("letter", "ok") and "letter" not in seen and "wang" not in str(seen)
-    assert TITLE not in manager("GET", ROOM + "/messages").text and WORDS not in manager("GET", ROOM + "/messages").text
-    # He may write there. To hang a letter there he would have to be able to read it.
+    assert TITLE not in viewer("GET", ROOM + "/messages").text and WORDS not in viewer("GET", ROOM + "/messages").text
+    # A signed Manager carrying Agent/delegated headers gets the redacted projection too.
+    from tests.test_bot_instance_access import BASE, remote_peer
+
+    delegated_client = signed_client(V2Config.load(), "member")
+    delegated = delegated_client.get(ROOM + "/messages", headers={"X-Avibe-Session-Id": "ses_main"}, base_url=BASE, environ_base=remote_peer())
+    del_seen = next(row for row in delegated.get_json()["messages"] if row.get("quote"))["quote"]
+    assert (del_seen["kind"], del_seen["state"]) == ("letter", "ok") and "letter" not in del_seen
+    assert TITLE not in delegated.text and WORDS not in delegated.text
+    # Manager quoting the letter works; Agent-headered Manager cannot attach it.
     _say(manager, "ses_main", "And this?", "m", quote)
-    assert "quotes" not in (await asyncio.to_thread(_read, engine, wakes[-1:]))[0]
+    assert "quotes" in (await asyncio.to_thread(_read, engine, wakes[-1:]))[0]
 
 
 async def test_a_letter_that_is_gone_says_so(talk, letters):  # noqa: F811

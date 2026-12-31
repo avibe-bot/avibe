@@ -101,7 +101,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use, ui_liveness
+from vibe import direct_path_use, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import declared_proxy, local_origin, ui_network_access
@@ -3405,6 +3405,25 @@ async def enforce_instance_role_capabilities():
     return None
 
 
+@app.before_request
+async def record_http_mail_admission():
+    """Capture human-browser mail admission on `/api/` requests so indirect projections
+    (quoted letters, inbox first-letters, SSE) enforce the same header/org/role guard.
+    Never raises — unexpected failures fail closed to False."""
+    if not request.path.startswith("/api/"):
+        return None
+    if getattr(g, "mobile_device_route", False):
+        g.mail_human_admitted = False
+        return None
+    try:
+        context = getattr(g, "authorization_context", None)
+        g.mail_human_admitted = _can_manage_mail(context)
+    except Exception:
+        logger.warning("Mail: failed to evaluate HTTP mail admission; refusing mail read", exc_info=True)
+        g.mail_human_admitted = False
+    return None
+
+
 def _permissions_error_response(error: Exception):
     from storage.migrations import ServiceUpdatePending
     from vibe import permissions
@@ -4972,6 +4991,7 @@ async def api_health():
 async def health():
     result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
+    result.headers.update(switch_proof.answer(request.headers.get(switch_proof.CHALLENGE)))
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
@@ -6991,10 +7011,24 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
-def _mail_owner(context) -> None:
+def _mail_person(context) -> None:
     from vibe.mailboxes import authorize
 
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
+
+
+def _can_manage_mail(context) -> bool:
+    from vibe.authorization import InstanceAuthorizationError, instance_owner_context
+    from vibe.mailboxes import is_organization_instance
+
+    try:
+        _mail_person(context if context is not None else instance_owner_context())
+    except InstanceAuthorizationError:
+        return False
+    except Exception:
+        logger.warning("Mail: unexpected error checking mail admission; failing closed", exc_info=True)
+        return False
+    return not is_organization_instance(context)
 
 
 #: Who may write to whom without being asked, which letter a partner gets in the user's name, and which one avibe.bot reads: only he
@@ -7028,7 +7062,7 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
 
     context = getattr(g, "authorization_context", None)
     try:
-        _mail_owner(context)
+        _mail_person(context)
     except InstanceAuthorizationError:
         return None
     with _projects_engine().connect() as conn:  # A letter belongs to the partner, whichever of its rooms this is.
@@ -7053,7 +7087,9 @@ def _mail_friends(context, action: str, data, *, acts: bool) -> tuple[dict, int]
     before = stand() if acts else 0
     answer = request_friends(_projects_engine, context, action, data)
     if before and stand() != before:
-        web_push_notifications.schedule_badge_reconciliation(_notification_user_key_for_context(context), context)
+        web_push_notifications.schedule_first_letter_badge_reconciliation(
+            _notification_user_key_for_context(context), context,
+        )
     return answer
 
 
@@ -7098,7 +7134,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
 
         context, road = _request_authorization_context(), None
         try:
-            await asyncio.to_thread(_mail_owner, context)
+            await asyncio.to_thread(_mail_person, context)
             path = starlette_request.url.path
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
@@ -9444,6 +9480,27 @@ async def update_auto_update():
     return await _run_update_control("auto_update", payload["enabled"])
 
 
+@app.route("/api/update/program", methods=["POST"])
+def update_program():
+    """Change this desktop Runtime's program: to the layer that is ready, or back. `core/program_layer.py`."""
+    from vibe import api, runtime
+
+    payload = request.json
+    if not isinstance(payload, dict) or set(payload) != {"program"} or not isinstance(payload["program"], str):
+        return jsonify({"ok": False, "error": "invalid_request"}), 422
+    with _RESTART_CONTROL_LOCK:
+        if _restart_in_flight():
+            return jsonify({"ok": False, "error": "update_in_progress"}), 409
+        if runtime.desktop_provenance_refusal(include_ui=True) is not None:
+            return jsonify({"ok": False, "error": "not_desktop_managed"}), 409
+        result = api.change_program(payload["program"])
+        if result.get("ok") is False:
+            return jsonify(result), 409
+        status = runtime.read_status()
+        runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
+    return jsonify({"ok": True, "restart": result})
+
+
 @app.route("/api/desktop/update/request", methods=["POST"])
 async def desktop_update_request():
     from vibe import api
@@ -9547,29 +9604,14 @@ async def desktop_update_request():
 # could both pass the check before either seeds restart_status.json, scheduling
 # two supervisors that race on the same pid files + lock.
 _RESTART_CONTROL_LOCK = threading.Lock()
-# How long a restart status whose job cannot be verified is treated as in
-# flight: a just-seeded, pid-less status (its supervisor is still starting up),
-# or a live pid whose identity cannot be read. Past this such a status is stale
-# and must NOT block restarts.
-_RESTART_SEED_GRACE_SECONDS = 60.0
 
 
 def _restart_in_flight() -> bool:
     """True only when a restart is genuinely still running, so a stale status
     can never permanently block Web restarts."""
-    from vibe import runtime
-    from vibe.upgrade import restart_record_is_pending
+    from vibe.restart_supervisor import restart_under_way
 
-    path = runtime.get_restart_status_path()
-    status = runtime.read_json(path) or {}
-    sup_pid = status.get("supervisor_pid")
-    if isinstance(sup_pid, int) and not runtime.pid_alive(sup_pid):
-        # A job that has exited runs no restart, whatever its status says.
-        return False
-    # A live pid is the job only while its recorded identity matches: a pid
-    # reclaimed by an unrelated process (notably across a reboot) would
-    # otherwise keep blocking restarts until that process exits.
-    return restart_record_is_pending(status, path, grace_seconds=_RESTART_SEED_GRACE_SECONDS)
+    return restart_under_way() is not None
 
 
 def _runtime_refusal_payload(action: str, refusal: "DesktopRuntimeClaimRefused") -> dict[str, Any]:
@@ -12224,13 +12266,8 @@ def _session_experiments(context) -> dict[str, bool]:
         if engine is None:
             return flags
         with engine.connect() as conn:
-            if mailboxes.letters_released(conn):
-                try:
-                    _mail_owner(context)
-                except InstanceAuthorizationError:
-                    pass
-                else:
-                    flags['letters'] = True
+            if mailboxes.letters_released(conn) and _can_manage_mail(context):
+                flags['letters'] = True
     except Exception:
         # Bootstrap also runs before the instance database is available.
         logger.debug('Session experiments unavailable during bootstrap', exc_info=True)
@@ -15804,7 +15841,7 @@ async def _letter_file_response(token: str):
 
     context = _request_authorization_context()
     try:
-        await asyncio.to_thread(_mail_owner, context)
+        await asyncio.to_thread(_mail_person, context)
         found, _ = await asyncio.to_thread(request_friends, _projects_engine, context, "file", {"id": token})
     except InstanceAuthorizationError:
         found = {}
@@ -18514,7 +18551,14 @@ def _partner_topic_event_allowed(context, sid):
 
 
 @track_read_op("ui_sse_enrichment")
-def _workbench_payload_for_delivery(context, event_type, payload):
+def _workbench_payload_for_delivery(context, event_type, payload, *, mail_admitted: bool | None = None):
+    from vibe import mailboxes
+
+    with mailboxes.mail_read_admission(mail_admitted):
+        return _workbench_payload_for_delivery_inner(context, event_type, payload)
+
+
+def _workbench_payload_for_delivery_inner(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
     from storage import empty_topic, topic_list
@@ -18618,7 +18662,11 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     from vibe.event_websocket import EventStreamResponse
     from vibe.show_live_authority import ShowAccessEnded
 
-    from core.inbox_events import WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT
+    from core.inbox_events import (
+        MAILBOXES_UPDATED_EVENT,
+        MAIL_FRIENDS_UPDATED_EVENT,
+        WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT,
+    )
     from vibe.authorization import AuthorizationContext, can_receive_workbench_event, instance_owner_context
     from vibe.inbox_bridge import is_bridge_connected
     from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
@@ -18638,6 +18686,9 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
 
     stream_via = "direct" if _is_direct_ingress_request() else "other"
     authorization_context = getattr(g, "authorization_context", None)
+    stream_mail_admitted = getattr(g, "mail_human_admitted", None)
+    if stream_mail_admitted is None:
+        stream_mail_admitted = _can_manage_mail(authorization_context)
     remote_session_identity = getattr(g, "remote_session_identity", None)
     remote_session_payload = getattr(g, "remote_session_payload", None)
     fence = getattr(g, "workbench_stream_fence", None)
@@ -18808,11 +18859,20 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                         if event_type == "authorization.session-revoked":
                             await check()
                         continue
+                    if event_type in {MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT}:
+                        from vibe.mailboxes import is_organization_instance
+
+                        if not stream_mail_admitted or is_organization_instance(authorization_context):
+                            continue
                     if not local_owner or not _local_owner_event_passes_through(
                         authorization_context, event_type, payload, topic_engine,
                     ):
                         payload = await asyncio.to_thread(
-                            _workbench_payload_for_delivery, authorization_context, event_type, payload,
+                            _workbench_payload_for_delivery,
+                            authorization_context,
+                            event_type,
+                            payload,
+                            mail_admitted=stream_mail_admitted,
                         )
                     if payload is None:
                         continue
@@ -18948,7 +19008,7 @@ def inbox_list():
             bot_session_ids=bots,
         )
         result["unread_by_category"] = category_counts
-        if context is None or context.is_instance_owner:  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
+        if _can_manage_mail(context):  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
             from core import mail_key_notices
 
             result["first_letters"] = mail_key_notices.rows(conn)
@@ -23484,6 +23544,7 @@ def run_ui_server(host: str, port: int) -> None:
     from vibe import runtime
 
     entered = time.monotonic()
+    switch_proof.take_secret()
     bind_result_value = os.environ.pop(runtime._UI_BIND_RESULT_ENV, None)
     bind_result = Path(bind_result_value) if bind_result_value else None
     # Direct/container entry and reload must pass the same admission boundary

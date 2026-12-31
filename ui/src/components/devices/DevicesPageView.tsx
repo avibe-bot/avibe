@@ -224,7 +224,7 @@ const healthSyncedKeys = {
   other: 'devices.capability.healthSyncedDated',
 } as const satisfies Record<NonNullable<ReturnType<typeof timeParts>>['day'], TranslationKey>;
 
-const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | null => {
+const ownAvibesStay = (t: TFunction, avibes: readonly string[] = [], owner = true): string | null => {
   const [first, second] = avibes;
   if (!first) return null;
   const named = !second
@@ -232,7 +232,7 @@ const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | n
     : avibes.length === 2
       ? t('devices.ownAvibes.two', { first, second })
       : t('devices.ownAvibes.more', { first, second, count: avibes.length, rest: avibes.length - 2 });
-  return t('devices.ownAvibes.stay', { avibes: named });
+  return t(owner ? 'devices.ownAvibes.stay' : 'devices.ownAvibes.stayManager', { avibes: named });
 };
 
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
@@ -1025,7 +1025,7 @@ export function DevicesPageView({
       : t('devices.confirm.turnOffLockedAloneHost');
   // The domain is the owner's: only they are told it is kept for them.
   const kept = t(owner ? 'devices.confirm.turnOffKept' : 'devices.confirm.turnOffKeptMember');
-  const ownStay = ownAvibesStay(t, ownAvibes);
+  const ownStay = ownAvibesStay(t, ownAvibes, owner);
   // Who is turning it off is said only when this device is known, and by its name.
   const turnOffBody = selfName
     ? t('devices.confirm.turnOffBodyFrom', { from: t('devices.confirm.turnOffFrom', { device: selfName }), locked: lockedText, kept })

@@ -139,6 +139,7 @@ from vibe.upgrade import (
     is_desktop_managed_runtime,
     launcher_is_current_process,
     restart_is_pending,
+    RUNTIME_PREPARE_AUTOMATIC_ENV,
     should_skip_show_runtime_prepare,
     upgrade_download_help,
     UPGRADE_INSTALL_TIMEOUT_SECONDS,
@@ -9531,6 +9532,8 @@ def get_version_info(*, explicit: bool = False) -> dict:
     result["build"] = build.as_dict()
     if managed_by:
         result["managed_by"] = managed_by
+        if (layers := program_layer_status()) is not None:
+            result["program_layer"] = layers
     else:
         from core.update_checker import UpdateState
 
@@ -9553,6 +9556,80 @@ def get_version_info(*, explicit: bool = False) -> dict:
             else:
                 result["host_actions"].append("install")
     return result
+
+
+_PROGRAM_LAYER_STATUS_SECONDS = 5.0
+_program_layer_status: tuple[float, dict | None] | None = None
+
+
+def program_layer_status() -> dict | None:
+    """The program layers of a desktop-managed Runtime (`core/program_layer.py`); None where there are none.
+
+    Every open page asks for the version again and again, and each answer proves
+    two signatures and reads a layer's list, so one answer serves for a moment.
+    """
+
+    from core.program_layer import ProgramLayers
+
+    global _program_layer_status
+    try:
+        if _program_layer_status is None or time.monotonic() - _program_layer_status[0] > _PROGRAM_LAYER_STATUS_SECONDS:
+            _program_layer_status = time.monotonic(), ProgramLayers().status()
+        status = _program_layer_status[1]
+        return status and {**status, "change": _program_change()}
+    except Exception:  # noqa: BLE001 - every page asks for the version, and the rest of the answer is still true
+        logger.warning("The program layers could not be read", exc_info=True)
+        _program_layer_status = time.monotonic(), None
+        return None
+
+
+def _program_change() -> str | None:
+    """Whether the last restart is a change of program that is under way or `failed`.
+
+    Fetching what the new program needs can take minutes while this one answers,
+    and a refused change stops nothing: a page could not tell either by itself.
+    """
+
+    from vibe import runtime
+    from vibe.upgrade import RestartState, restart_record_is_pending
+
+    path = runtime.get_restart_status_path()
+    record = runtime.read_json(path) or {}
+    if not record.get("program"):
+        return None
+    if restart_record_is_pending(record, path):
+        return "changing"
+    return "failed" if record.get("state") != RestartState.SUCCEEDED.value else None
+
+
+def change_program(program: str) -> dict:
+    """Change to the layer that is ready, by its name, or `back` to the program that ran before.
+
+    The name is the one the person was shown: a newer layer that arrived since
+    is another decision.
+    """
+
+    from core.program_layer import LayerError, ProgramLayers
+    from storage import daily_backup
+    from vibe.program_layer_switch import request_change
+
+    layers = ProgramLayers()
+    if not layers.available:
+        return {"ok": False, "error": "not_available"}
+    if program == "back":
+        target = layers.way_back()
+        if target == (layers.active or "sealed"):
+            return {"ok": False, "error": "nothing_before"}
+        return request_change(target, why="back")
+    try:
+        ready = layers.ready()
+    except LayerError as exc:
+        return {"ok": False, "error": exc.reason}
+    if ready is None or ready["name"] != program:
+        return {"ok": False, "error": "no_update_available"}
+    if not daily_backup.has_room():
+        return {"ok": False, "error": "disk_full"}  # No copy of the database can be made.
+    return request_change(program, why="update")
 
 
 def self_update_refusal() -> dict | None:
@@ -9968,6 +10045,8 @@ def _prepare_show_runtime_after_upgrade(vibe_path: str | None, cwd: str) -> str 
     if not vibe_path:
         return "Show Runtime was not prepared because the vibe executable path was not available."
     try:
+        env = os.environ.copy()
+        env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
         result = subprocess.run(
             [vibe_path, "runtime", "prepare", "--strict"],
             capture_output=True,
@@ -9976,6 +10055,7 @@ def _prepare_show_runtime_after_upgrade(vibe_path: str | None, cwd: str) -> str 
             # askill, so budget for two installers nested in this one call.
             timeout=600,
             cwd=cwd,
+            env=env,
             check=False,
         )
     except Exception as exc:
@@ -15324,7 +15404,14 @@ def _show_runtime_dependencies_status(*, offline: bool) -> tuple[dict, dict]:
     srt_installed = True if install_state == "installed" else False if install_state == "absent" else None
     installed_matches_manifest = install.get("matches_manifest")
     recovery_action = install.get("recovery_action")
-    srt_status = "ready" if srt_installed is True else "missing" if srt_installed is False else "error"
+    platform_unsupported = srt.get("reason") == "runtime_platform_unsupported"
+    srt_status = (
+        "ready"
+        if srt_installed is True
+        else ("unsupported" if platform_unsupported else "missing")
+        if srt_installed is False
+        else "error"
+    )
     action_class = (
         "repairable"
         if srt_status in {"ready", "missing"} or recovery_action == "repair"
@@ -15356,13 +15443,25 @@ def _show_runtime_dependencies_status(*, offline: bool) -> tuple[dict, dict]:
         if node_inspection_failed
         else bool(srt.get("node_available")) and srt.get("node_supported") is not False
     )
+    node_managed_available = bool(srt.get("node_managed_available"))
+    if node_ok is None:
+        node_status = "error"
+    elif node_ok:
+        node_status = "ready"
+    elif node_managed_available:
+        node_status = "not_required"
+    elif platform_unsupported:
+        node_status = "unsupported"
+    else:
+        node_status = "missing"
     node = {
         "id": "node",
         "kind": "node",
-        "required": True,
+        "required": node_ok is None or not node_managed_available,
         "installed": node_ok,
         "version": srt.get("node_version"),
-        "status": "error" if node_ok is None else "ready" if node_ok else "missing",
+        "status": node_status,
+        **({"reason": "runtime_platform_unsupported"} if node_status == "unsupported" else {}),
     }
     return runtime, node
 
@@ -15644,18 +15743,29 @@ def reconcile_startup_dependencies() -> dict:
         result["model_hub_engine"] = model_hub_engine
 
         try:
-            from core.show_runtime import ShowRuntimeAvailability, get_show_runtime_manager
+            from core.show_runtime import (
+                ShowRuntimeAvailability,
+                deferred_show_preparation,
+                get_show_runtime_manager,
+            )
 
             manager = get_show_runtime_manager()
             status = manager.status(offline=True)
             node_available = bool(status.get("node_available"))
             node_supported = status.get("node_supported") is not False
             node_ok = node_available and node_supported
-            node_status = "ready" if node_ok else "missing"
-            if node_available and not node_supported:
+            deferred = None if node_ok else deferred_show_preparation(status)
+            platform_unsupported = status.get("reason") == "runtime_platform_unsupported"
+            if node_ok:
+                node_status = "ready"
+            elif deferred is not None:
+                node_status = "not_required"
+            elif platform_unsupported or (node_available and not node_supported):
                 node_status = "unsupported"
+            else:
+                node_status = "missing"
             result["node"] = {
-                "ok": node_ok,
+                "ok": node_ok or deferred is not None,
                 "status": node_status,
                 "version": status.get("node_version"),
             }
@@ -15666,8 +15776,14 @@ def reconcile_startup_dependencies() -> dict:
                 finally:
                     _set_startup_dependency_reconciling("show-runtime", False)
                 status = prepared.get("status") if isinstance(prepared.get("status"), dict) else status
+            elif deferred is not None:
+                prepared = deferred
             else:
-                reason = "runtime_node_unsupported" if node_available else "runtime_node_missing"
+                reason = (
+                    "runtime_platform_unsupported"
+                    if platform_unsupported
+                    else ("runtime_node_unsupported" if node_available else "runtime_node_missing")
+                )
                 prepared = ShowRuntimeAvailability.from_install(install_reason=reason).as_payload()
                 prepared["status"] = status
 

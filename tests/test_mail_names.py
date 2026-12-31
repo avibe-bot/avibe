@@ -700,6 +700,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch, ask
 def test_released_session_flag_needs_ownership_not_pairing(management_http, monkeypatch):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_secret = ""
+    config.remote_access.vibe_cloud.instance_kind = ""
     config.save()
     client = ui_server.app.test_client()
     assert client.get("/api/session").get_json()["letters"]
@@ -707,18 +708,25 @@ def test_released_session_flag_needs_ownership_not_pairing(management_http, monk
 
 
 def test_authorization_precedes_release_and_validation(management_http, monkeypatch):
-    for role, source in (("member", None), ("viewer", None), ("owner", "organization_group")):
+    for role, source in (("viewer", None), ("owner", "organization_group")):
         call = management_http(role, access_source=source)
         assert not call("GET", "/api/session").get_json().get("letters")
         assert call("GET", ROOT).status_code == call("GET", ROOT + "/suggest?bot=main").status_code == 403
         for verb in ("open", "close", "change", "add"):
             assert call("POST", ROOT + "/" + verb, payload={}).status_code == 403
-    assert not management_http("owner")("GET", ROOT).get_json()["available"]  # Organization.
+    for role in ("owner", "member"):
+        call = management_http(role)
+        assert not call("GET", ROOT).get_json()["available"]  # Organization.
+        assert call("POST", ROOT + "/open", payload={}).status_code == 409
     owner = instance_owner_context()
     direct = AuthorizationContext(is_remote=True, instance_role="owner", instance_access_source="owner",
                                   instance_id="not-current", subject="subject")
     with pytest.raises(InstanceAuthorizationError):
         mailboxes.availability(direct, V2Config.load())
+    assert not can_receive_workbench_event(direct, "mail.mailboxes.updated")
+    personal_cfg = V2Config.load()
+    personal_cfg.remote_access.vibe_cloud.instance_kind = "personal"
+    personal_cfg.save()
     assert can_receive_workbench_event(direct, "mail.mailboxes.updated")
     with invocation_authority(owner), pytest.raises(InstanceAuthorizationError):
         mailboxes.authorize(owner, True, {})

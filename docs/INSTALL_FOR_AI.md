@@ -76,6 +76,8 @@ Then configure permission behavior if the user accepts the tradeoff:
 }
 ```
 
+Claude Code and Codex below use `npm`, which requires a system Node.js/`npm` on `PATH` (Avibe's CLI installer does not install global Node.js or `npm`).
+
 Claude Code:
 
 ```bash

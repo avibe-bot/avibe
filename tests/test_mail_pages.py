@@ -337,11 +337,12 @@ def test_what_is_gone_says_so(homes, come):  # noqa: F811
             _api(homes, "Two", action, **data)
 
 
-def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):  # noqa: F811
+def test_only_who_manages_the_instance_in_his_own_browser(management_http, monkeypatch):  # noqa: F811
     path = "/api/mail/threads"
-    for role, source in (("viewer", None), ("member", None), ("owner", "organization_group")):
+    for role, source in (("viewer", None), ("owner", "organization_group")):
         for wrong in (path, path + "/thread?id=x"):
             assert management_http(role, access_source=source)("GET", wrong).status_code == 403
+    assert management_http("member")("GET", path).get_json().get("available") is not True  # Organization.
     client = ui_server.app.test_client()
     csrf_headers(client)
     config = V2Config.load()
