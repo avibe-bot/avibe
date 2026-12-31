@@ -293,6 +293,9 @@ from .resolver import (
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
 from .retry import (
+    ENGINE_MISSING,
+    ENGINE_MISSING_RETRY_SECONDS,
+    ENGINE_SOON_SECONDS,
     RECOVERY_ADMISSION_MARGIN_SECONDS,
     RECOVERY_EXHAUSTED_CODE,
     RecoveryPolicy,
@@ -339,6 +342,8 @@ from .service_hosted_tools import (
     _executor_failure,
 )
 from .service_usage_probe import (
+    ENGINE_DOWNLOAD_FAILED,
+    ENGINE_INSTALL_ALREADY_RUNNING,
     UserTestCall,
     _ACCOUNT_QUOTA_WINDOWS,
     _ModelHubUsageAndProbeMixin,
@@ -1153,6 +1158,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._engine_synced = False
         self._engine_preparation_failed = False
         self._engine_preparation_failure_reason: str | None = None
+        self._engine_was_ready = False  # Once in this process. Sources can be synced before any engine is here.
+        self._first_engine_task: asyncio.Task[None] | None = None
         self._runtime_install_reconcile_lock = asyncio.Lock()
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
@@ -2022,6 +2029,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if already_synced and not repaired:
                 self._engine_preparation_failed = False
                 self._engine_preparation_failure_reason = None
+                self._engine_was_ready = True
                 return
             await self._ensure_engine_synced()
         except Exception as exc:
@@ -2033,8 +2041,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             )
             self._engine_preparation_failure_reason = reason if isinstance(reason, str) and reason else None
             raise
+        if self._engine_preparation_failed:
+            self.recovery.notify()  # Requests that wait for the engine go on.
         self._engine_preparation_failed = False
         self._engine_preparation_failure_reason = None
+        self._engine_was_ready = True
 
     async def stop(self) -> None:
         self._startup_wait_stopped.set()
@@ -2059,6 +2070,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # that cancellation cannot stop, and the adapter must not stop
             # beneath it. A retired resume never starts the engine.
             await await_owned_task(resume)
+        first_engine, self._first_engine_task = self._first_engine_task, None
+        if first_engine is not None and not first_engine.done():
+            self.recovery.notify()  # Drained like the resume: it ends after the attempt it is in.
+            await asyncio.gather(await_owned_task(first_engine), return_exceptions=True)
         discovery, self._background_discovery_task = self._background_discovery_task, None
         viewed, self._viewed_discovery_task = self._viewed_discovery_task, None
         balance, self._balance_task = self._balance_task, None
@@ -10005,7 +10020,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 if pinned_hop is not None and getattr(request, "protocol", None) != source.protocol:
                     # Native content is never translated: the pinned hop must speak the request's protocol.
                     raise _pin_unavailable()
-                await self._prepare_engine_for_demand(already_synced=engine_prepared)
+                if recovery_request is None or self._engine_was_ready:
+                    await self._prepare_engine_for_demand(already_synced=engine_prepared)
+                else:
+                    await self._wait_for_the_first_engine(recovery_request.observer)
                 engine_prepared = True
                 handle, outcome, cancelled = await self._invoke(
                     source=source,
@@ -10468,6 +10486,46 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 source_id, generation, backend=backend, model_id=model_id, target_model_id=target_model_id,
             )
         return proved
+
+    async def _fetch_the_first_engine(self) -> None:
+        """One attempt after another, for every request that waits, until the engine of a new machine is here."""
+
+        while True:
+            changed = self.recovery.changed
+            try:
+                return await self._prepare_engine_for_demand()
+            except ModelHubError as exc:
+                if (
+                    exc.data.get("reason") not in {ENGINE_DOWNLOAD_FAILED, ENGINE_INSTALL_ALREADY_RUNNING}
+                    or self._runtime_resume_stopped or not self.store.load().enabled
+                ):
+                    raise
+            await self.recovery.wait(ENGINE_MISSING_RETRY_SECONDS, changed)
+            if self._runtime_resume_stopped or not self.store.load().enabled:
+                raise ModelHubError("engine_down", status=503)
+
+    async def _wait_for_the_first_engine(self, observer: Callable[[dict | None], None] | None) -> None:
+        """On a new machine a request waits for the engine, however long the net is away, and says so.
+
+        The fetching belongs to the service: a Stop ends the waiting at once, and the next request finds it going on.
+        """
+
+        fetching = self._first_engine_task
+        if fetching is None or fetching.done():
+            fetching = self._first_engine_task = asyncio.create_task(
+                self._fetch_the_first_engine(), name="model-hub-first-engine",
+            )
+            fetching.add_done_callback(lambda task: task.cancelled() or task.exception())
+        waiting = RecoveryRequest(self.recovery, observer=observer, reason=ENGINE_MISSING)
+        try:
+            await asyncio.wait({fetching}, timeout=ENGINE_SOON_SECONDS)
+            if not fetching.done() and (await self.adapter.status()).installed_version is None:
+                waiting.start()
+                waiting.publish("waiting")
+            await asyncio.shield(fetching)
+        finally:
+            if waiting.started is not None:
+                waiting.clear()
 
     async def resolve_with_recovery(
         self, *, recovery_observer: Callable[[dict | None], None] | None = None,

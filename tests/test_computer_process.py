@@ -108,6 +108,11 @@ def api(monkeypatch):
         output._obj.value = state.exit_code
         return True
 
+    def system_dir(buffer, size):
+        buffer.value = r"C:\Windows\System32"
+        return len(buffer.value)
+
+    call("GetSystemDirectoryW", system_dir)
     call("CreateJobObjectW", new_job)
     call("SetInformationJobObject", limits)
     call("GetCurrentProcess", lambda: -1)
@@ -154,6 +159,42 @@ def test_atomic_job_creation_inherits_only_stdio_and_preserves_exit_code(api, tm
     assert api.live == {21}  # close job even after the root has exited
     process.close()
     process.close()
+    assert api.live == set()
+
+
+@pytest.mark.parametrize("entry", ["node.exe", r"C:\Show & Co\node_modules\.bin\avibe-show-runtime.cmd", r"C:\Show\run.BAT"])
+async def test_show_owns_job_through_stop_after_root_exit(api, tmp_path, monkeypatch, entry):
+    """A retained transport can outlive Node. Its job must not keep esbuild alive."""
+    from core import show_runtime
+
+    manager = show_runtime.ShowRuntimeManager(
+        command=entry, runtime_dir=tmp_path / "runtime", workspace_root=tmp_path / "show",
+    )
+    monkeypatch.setenv("COMSPEC", r"C:\wrong\cmd.exe")
+    # The fake CRT in this fixture cannot open real Windows ACL-backed files.
+    monkeypatch.setattr("core.show_vault.ShowVaultSnapshot", lambda _: SimpleNamespace(environment=dict, close=lambda: None))
+    monkeypatch.setattr(show_runtime, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+    monkeypatch.setattr(show_runtime, "_resolve_command", lambda command: [command])
+    monkeypatch.setattr(manager, "_sweep_orphan_runtime_servers", lambda: None)
+    monkeypatch.setattr(manager, "_read_startup_url", lambda **kw: asyncio.sleep(0, result="http://127.0.0.1:48912"))
+    monkeypatch.setattr(manager, "_healthy", lambda url: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unowned Show launch"))
+    try:
+        assert (await manager.ensure()).available
+        retained = manager._process
+        assert api.attributes == {0x20002: [41, 42, 43], 0x2000D: [11]}
+        assert api.creation["flags"] == 0x08080604  # no window, new process group, suspended
+        assert [api.creation[key] for key in ("stdin", "stdout", "stderr")] == [41, 42, 43]
+        assert api.live == {11, 21}
+        api.exited = True
+        assert retained.poll() is not None
+        if entry.endswith(".exe"):
+            assert api.creation["application"] == entry
+        else:
+            assert api.creation["application"] == r"C:\Windows\System32\cmd.exe"
+            assert f'"{entry}"' in api.creation["command"]
+    finally:
+        manager.stop()
     assert api.live == set()
 
 
@@ -363,6 +404,36 @@ def _wait_dead(pid: int) -> None:
             return
         time.sleep(0.02)
     pytest.fail(f"owned process survived: {pid}")
+
+
+@native_windows
+@pytest.mark.parametrize("shim", [None, "avibe-show-runtime.cmd", "custom.BAT"])
+def test_windows_show_inherits_the_key_pipe_and_distinct_logs(tmp_path, shim):
+    """Exercise the CRT handles, not just their positions in STARTUPINFO."""
+    from core.show_runtime import _runtime_stdin, _spawn_runtime
+
+    out, err = tmp_path / "stdout.log", tmp_path / "stderr.log"
+    source = (
+        "import sys; data=sys.stdin.buffer.read(); "
+        "print('ready' if data == b'a'*64 else 'wrong input'); print(sys.argv[1:], file=sys.stderr)"
+    )
+    command = [sys.executable, "-c", source]
+    if shim:
+        folder = tmp_path / "Show & tools"
+        folder.mkdir()
+        (folder / "read.py").write_text(source, encoding="utf-8")
+        (folder / shim).write_text('@echo off\n"%TEST_PYTHON%" "%~dp0read.py" %*\n', encoding="ascii")
+        command = [str(folder / shim)]
+    args = ["--workspace-root", r"C:\Show&Cache\%PATH%!test!", "--port", "auto-v1"]
+    env = {**os.environ, "TEST_PYTHON": sys.executable}
+    with _runtime_stdin("a" * 64) as stdin, out.open("w") as stdout, err.open("w") as stderr:
+        process = _spawn_runtime(command + args, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
+    try:
+        assert process.wait(timeout=10) == 0
+        assert out.read_text().strip() == "ready"
+        assert err.read_text().strip() == repr(args)
+    finally:
+        process.close()
 
 
 @native_windows
