@@ -222,7 +222,7 @@ async def test_what_joins_a_running_turn_is_read_when_the_program_says_that_it_t
     with engine.begin() as conn:
         second = wait_here(conn, topic, "second")
     looked = asyncio.Event()
-    monkeypatch.setattr(seen.seen_messages, "said", lambda conn, ids, real=seen.seen_messages.said: (looked.set(), real(conn, ids))[1])
+    monkeypatch.setattr(seen.seen_messages, "joined", lambda conn, ids, real=seen.seen_messages.joined: (real(conn, ids), looked.set())[0])
     if quicker:
         seen.taken_into_the_turn([second["id"]])
         await asyncio.wait_for(looked.wait(), 5)
@@ -238,6 +238,53 @@ async def test_what_joins_a_running_turn_is_read_when_the_program_says_that_it_t
     assert end(engine, turn)
     ends(turn=turn)
     assert _eyes(engine, topic) == ("second", "over")
+
+
+async def test_a_receipt_noted_after_the_turn_is_over_opens_no_eyes(chats, ends, monkeypatch):
+    """MESSAGE-DELIVERY-347: Nothing would ever take them away again."""
+    engine, topic = chats  # noqa: F811
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda *_, **__: engine)
+    turn, _ = await _heard(engine, [(topic, "first")])
+    with engine.begin() as conn:
+        second = wait_here(conn, topic, "second")
+    await hear(engine, turn, second)
+    # The Turn ends between the look and the write.
+    real = seen.seen_messages.said
+
+    def said(conn, ids):
+        monkeypatch.setattr(seen.seen_messages, "said", real)
+        found = real(conn, ids)
+        assert end(engine, turn)
+        ends(turn=turn)
+        return found
+    monkeypatch.setattr(seen.seen_messages, "said", said)
+    await seen._taken_in((second["id"],), _now())
+    assert _eyes(engine, topic) == ("second", "over") and topic not in _standing(engine)
+    await seen._taken_in((second["id"],), _now())  # Nor one that comes later still.
+    assert _eyes(engine, topic) == ("second", "over")
+
+
+async def test_of_two_taken_in_together_the_later_one_is_waited_for(chats, monkeypatch):
+    """MESSAGE-DELIVERY-347: Claude Code echoes both at once, and the record of the second may still be on its way."""
+    engine, topic = chats  # noqa: F811
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda *_, **__: engine)
+    monkeypatch.setattr(seen, "_NOT_YET", (0, 0.05, 0.05, 0.05))
+    turn, _ = await _heard(engine, [(topic, "first")])
+    with engine.begin() as conn:
+        second, third = wait_here(conn, topic, "second"), wait_here(conn, topic, "third")
+    await hear(engine, turn, second)
+    looks, real = [], seen.seen_messages.joined
+
+    def joined(conn, ids):
+        looks.append(list(ids))
+        return real(conn, ids)
+    monkeypatch.setattr(seen.seen_messages, "joined", joined)
+    task = asyncio.create_task(seen._taken_in((second["id"], third["id"]), _now()))
+    await _until(lambda: [third["id"]] in looks)
+    assert _eyes(engine, topic) == ("third", "waits")
+    await hear(engine, turn, third)
+    await asyncio.wait_for(task, 5)
+    assert _eyes(engine, topic) == ("third", "read")
 
 
 async def test_a_program_may_have_said_its_first_word_before_it_is_noted_that_it_has_the_message(chats):
