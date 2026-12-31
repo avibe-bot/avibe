@@ -13806,12 +13806,11 @@ def cmd_start(
         # a record naming it, and no child that missed the capture is still
         # alive.
         #
-        # The UI stop leaves the tunnel alone: `vibe start` never brings a
-        # tunnel up. `remote_access.start()` is reached only from the UI's
-        # explicit endpoint and from `vibe remote`; UI startup only starts
-        # monitors. Any tunnel alive here therefore predates this command, and
-        # tearing it down would destroy a remote URL this invocation did not
-        # create -- the one irreversible mistake available to a rollback.
+        # The UI stop leaves the tunnel alone. A UI that starts restores one
+        # that was asked for, in the background, so a tunnel alive here may be
+        # this command's or older. Nothing says which, and tearing an older one
+        # down would destroy a remote URL this invocation did not create -- the
+        # one irreversible mistake available to a rollback.
         #
         # A service that was already running is not ours to stop, and against
         # one this command has then changed nothing to undo. stop_service()
@@ -14545,6 +14544,21 @@ def _tunnel_connected(result: dict) -> bool | None:
     return None
 
 
+def _avibe_behind(result: dict) -> str | None:
+    """How this computer's own Avibe is, where the address hangs on it: bound, and remote access on."""
+    from vibe import remote_access
+
+    return remote_access.avibe_state() if result.get("paired") and result.get("enabled") else None
+
+
+_AVIBE_BEHIND = {
+    "not_running": "Avibe: not running, so the address does not open. Start it: vibe start",
+    "not_answering": "Avibe: running, but it does not answer yet. If this lasts, run: vibe start",
+}
+_OPEN_LATER = {
+    "avibe_not_running": "Once Avibe runs, open:",
+    "avibe_not_answering": "Once Avibe answers, open:",
+}
 _RUNNING_TUNNEL = {True: "connected", False: "running, not connected to Cloudflare", None: "running"}
 
 
@@ -14569,6 +14583,8 @@ def _print_remote_status(result: dict) -> None:
             print(f"  Tunnel: {stage}")
         else:
             print("  Tunnel: stopped")
+    if result.get("avibe") in _AVIBE_BEHIND:
+        print(f"  {_AVIBE_BEHIND[result['avibe']]}")
     if result.get("binary_found") is not None:
         print(f"  cloudflared: {'found' if result.get('binary_found') else 'not found'}")
     direct = result.get("direct")
@@ -14797,7 +14813,7 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
         print("")
     public_url = result.get("public_url")
     if public_url:
-        print("Open:" if connected else "Once it is connected, open:")
+        print("Open:" if connected else _OPEN_LATER.get(closed, "Once it is connected, open:"))
         print(f"  {public_url}")
         print("")
         print("This URL opens the Web UI for this local Avibe instance.")
@@ -14813,16 +14829,19 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
 
 def _print_remote_already_configured(result: dict) -> None:
     print("Remote access is already configured.")
-    connected = _tunnel_connected(result)
+    connected, behind = _tunnel_connected(result), _avibe_behind(result)
     public_url = result.get("public_url")
     if public_url:
         print("")
-        print("Once it is connected, open:" if connected is False else "Open:")
+        opens = result.get("running") and connected is not False
+        print(_OPEN_LATER.get(f"avibe_{behind}", "Open:" if opens else "Once it is connected, open:"))
         print(f"  {public_url}")
         print("")
         print("When you open this URL, sign in with the same avibe.bot account to access this local Web UI.")
     print("")
     print(f"Tunnel: {_RUNNING_TUNNEL[connected] if result.get('running') else 'stopped'}")
+    if behind in _AVIBE_BEHIND:
+        print(_AVIBE_BEHIND[behind])
     print("")
     print("Useful commands:")
     print("  vibe remote status   Show the remote URL and tunnel status")
@@ -14860,16 +14879,17 @@ def _run_remote_pair(args) -> int:
     if not pairing_key and not pending_operation_exists:
         from vibe.remote_login import TEXT as login_text
 
-        if getattr(args, "json", False):
-            _print_cli_payload("remote_pair", ok=False, error="missing_pairing_key", hint="Run 'vibe remote login'.")
-            return 1
-        # Whoever comes from avibe.bot's page for older versions has a key: ask for it first.
+        # Whoever comes from avibe.bot's page for older versions has a key: ask for it first. A script gives it on
+        # stdin, also with --json, so that it stays out of the command line.
         try:
             pairing_key = getpass.getpass(login_text["key_prompt"]).strip()
         except (EOFError, KeyboardInterrupt):
             print("", file=sys.stderr)
         if not pairing_key:
-            print(login_text["no_key"], file=sys.stderr)
+            if getattr(args, "json", False):
+                _print_cli_payload("remote_pair", ok=False, error="missing_pairing_key", hint="Run 'vibe remote login'.")
+            else:
+                print(login_text["no_key"], file=sys.stderr)
             return 1
 
     from vibe import remote_login_agent
@@ -14997,6 +15017,8 @@ def cmd_remote_status(args):
     result["connector_requested"] = remote_access.connector_requested()
     if (connected := _tunnel_connected(result)) is not None:
         result["tunnel_connected"] = connected
+    if behind := _avibe_behind(result):
+        result["avibe"] = behind
     if result.get("paired") and result.get("enabled") and not result.get("running"):
         from core.cloudflared_runtime import CloudflaredRuntimeManager
 
@@ -15056,6 +15078,8 @@ def cmd_remote_start(args):
                 print("Remote access tunnel is ready.")
             if result.get("public_url"):
                 print(f"Remote URL: {result['public_url']}")
+            if (behind := remote_access.avibe_state()) in _AVIBE_BEHIND:
+                print(_AVIBE_BEHIND[behind])
         elif result.get("error") in _REMOTE_START_BINDING_REFUSALS:
             for line in _REMOTE_START_BINDING_REFUSALS[result["error"]]:
                 print(line, file=sys.stderr)
@@ -17641,7 +17665,7 @@ def build_parser(*, account_browser: bool = False):
     _add_pagination_args(runs_list_parser, help_command="vibe runs list --help")
     _add_json_noop(runs_list_parser)
     runs_show_parser = runs_subparsers.add_parser("show", help="Show one Agent run")
-    runs_show_parser.add_argument("run_id", nargs="?")
+    runs_show_parser.add_argument("run_id", nargs="?", help="Its id, or what `vibe send` printed: main/57")
     _add_brief_arg(runs_show_parser, list_command="vibe runs list")
     _add_json_noop(runs_show_parser)
     runs_cancel_parser = runs_subparsers.add_parser(

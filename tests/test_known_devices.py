@@ -528,7 +528,7 @@ def test_the_migration_runs_over_tables_that_an_early_start_already_made(tmp_pat
 
     from storage.models import metadata
 
-    step = import_module("storage.alembic.versions.20261231_0163_known_devices")
+    step = import_module("storage.alembic.versions.20261231_0164_known_devices")
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'early.sqlite'}")
     with engine.begin() as conn:
         for table in (remote_known_devices, remote_new_device_mails, device_activity_events):

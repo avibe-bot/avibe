@@ -69,7 +69,8 @@ the computer holds: a yes from a confirmed device travels through a page avibe.b
   the list to look through. It pins the owner's account: an owner avibe.bot names later is not believed here.
   Turned on at the computer before anybody could say who the owner is, only the computer itself may turn it or answer for
   other accounts. The pin goes with the pairing. The next owner is pinned at the computer: when it is turned on, or by
-  a yes there to a device of the account avibe.bot last named. Only the account that got the yes, never by a no. An organisation's Avibe does not offer the switch for now.
+  a yes there to a device of the account avibe.bot last named. Only the account that got the yes, never by a no. Retiring any pairing takes
+  the pin, also an old one that is cleared away late; the next yes at the computer brings it back. An organisation's Avibe does not offer the switch for now.
 - **A new device** that signs in correctly gets no session. It is written down as `waiting` for 24 hours, the notice and
   the mail go out, and it shows `/new-device/wait`, which knows its own request by the private cookie and nothing else.
   At most ten of one account wait at once; the next one reads why it cannot come in. Notice and mail about one account's

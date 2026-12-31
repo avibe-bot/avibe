@@ -730,6 +730,7 @@ vibe session send-now --session-id sesk8m4q2p7x              # 提升精确的�
 vibe runs list                         # 在 Avibe Agent shell 内查看调用方 Session 的 run
 vibe runs list --global --definition-id <task-or-watch-id>   # 跨每次运行各自的 Session 查看全部触发
 vibe runs show run_abc123
+vibe runs show main/57                 # 用 `vibe send` 打印的地址查看这条消息的 Run
 vibe runs show run_abc123 --brief      # 只看状态、时间、错误和回调字段
 vibe runs show                         # 在 Avibe Agent shell 内查看调用方 Run
 ```
@@ -740,8 +741,9 @@ vibe runs show                         # 在 Avibe Agent shell 内查看调用�
 时间、`error`、回调字段、发给 Agent 的文本 `message`、回复 `result_text`，以及 Run
 在哪里运行、从哪里来（Agent、Session、`source_kind`、`source_session_id`、
 `parent_run_id`）。最终回复之外送达的回复文本（例如回合中途发出的消息）在
-`other_outputs`；投递记账、turn 与进程 id，以及其他字段的副本都不输出。`--brief`
-只输出与 `vibe runs list` 相同的精简行，用于查看状态。
+`other_outputs`；投递记账、turn 与进程 id，以及其他字段的副本都不输出。同一回合里还有
+用户的消息时不输出回复：`result_withheld_reason` 为 `person_input`，尚不能确定时为
+`unknown`，没有隐藏时为 `null`。`--brief` 只输出与 `vibe runs list` 相同的精简行，用于查看状态。
 
 ### `vibe model-requests`
 

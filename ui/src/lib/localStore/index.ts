@@ -27,7 +27,9 @@ import type { SessionSpeed, WorkbenchMessage, WorkbenchSession } from '../../con
 import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
 import { botHandleForSessionId, botSessionIdForHandle, isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
 import { isDetailMessage, isTranscriptMessage } from '../chatMessageTypes';
+import type { RowSpeaker, RowSummary } from '../conversationRowSummary';
 import { createIndexedDbOpener } from '../idbOpen';
+import { specFor } from '../messageTypes';
 import {
   getLocalSnapshotPrincipal,
   registerLocalSnapshotClearHook,
@@ -92,6 +94,10 @@ type StoredSession = {
   observedAt: number;
   touchedAt: number;
   lastActiveAt: string;
+  /** Newest activity actually covered by stored transcript rows or a tail page.
+   *  Never advanced by session-only metadata reads (`recordLocalStoreSession`),
+   *  so a session status probe cannot mask missing messages from idle warming. */
+  transcriptActiveAt?: string;
   bytes: number;
   /** Attachments shown in the session, by media URL, least recently stored first. */
   media?: Record<string, LocalStoreMediaMeta>;
@@ -118,8 +124,16 @@ type Watermark = { low: OrderKey | null; high: OrderKey | null; observedAt: numb
 /** ``forgottenAt``: the session was forgotten then (in any tab). It stays on
  *  the record, through later writes, until no answer read before it can still
  *  land; ``ranges`` hold only what was written since. An answer read
- *  before it may not bring it back; the marker outlives every such answer. */
-type StoredRanges = { sessionId: string; ranges: CoverageRange[]; watermarks?: Watermark[]; forgottenAt?: number };
+ *  before it may not bring it back; the marker outlives every such answer.
+ *  ``tailGap``: true when a streamed row landed above the newest covered range
+ *  (e.g. after a stream disconnect) and no newer tail page has closed it yet. */
+type StoredRanges = {
+  sessionId: string;
+  ranges: CoverageRange[];
+  watermarks?: Watermark[];
+  forgottenAt?: number;
+  tailGap?: boolean;
+};
 type Tombstone = { id: string; sessionId: string; observedAt: number };
 
 // ---------------------------------------------------------------------------
@@ -543,7 +557,7 @@ function applyPutRow(
   if (tombstone) tx.objectStore(TOMBSTONES).delete(row.id);
   if (existing) sessionDelta.set(existing.sessionId, (sessionDelta.get(existing.sessionId) ?? 0) - existing.bytes);
   sessionDelta.set(sessionId, (sessionDelta.get(sessionId) ?? 0) + stored.bytes);
-  activeAt.set(sessionId, laterTime(activeAt.get(sessionId) ?? '', row.created_at));
+  activeAt.set(sessionId, laterTime(activeAt.get(sessionId) ?? '', row.delivered_at || row.created_at));
   return {
     written: true,
     ...(existing && existing.sessionId !== sessionId ? { movedFrom: existing.sessionId } : {}),
@@ -579,11 +593,16 @@ async function applySessionDelta(
     const stored = existing[i]
       ?? { id: sessionId, row: null, observedAt: 0, touchedAt, lastActiveAt: '', bytes: 0 };
     hasChrome.set(sessionId, Boolean(stored.row && stored.chrome));
+    const rowActivity = activeAt.get(sessionId);
+    const nextTranscriptAt = rowActivity
+      ? laterTime(stored.transcriptActiveAt ?? '', rowActivity)
+      : stored.transcriptActiveAt;
     sessions.put({
       ...stored,
       bytes: Math.max(0, stored.bytes + (sessionDelta.get(sessionId) ?? 0)),
       touchedAt: Math.max(stored.touchedAt, touchedAt),
-      lastActiveAt: laterTime(stored.lastActiveAt, activeAt.get(sessionId)),
+      lastActiveAt: laterTime(stored.lastActiveAt, rowActivity),
+      ...(nextTranscriptAt !== undefined ? { transcriptActiveAt: nextTranscriptAt } : {}),
     } satisfies StoredSession);
   }
   return hasChrome;
@@ -649,7 +668,12 @@ export async function recordLocalStorePage(
     if (current?.forgottenAt != null && current.forgottenAt >= observedAt) return;
     const sessions = tx.objectStore(SESSIONS);
     const held = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
-    if (session && session.id === sessionId) await putSession(tx, session, observedAt, now, chrome);
+    if (session && session.id === sessionId) {
+      const tailTranscriptAt = reach?.high === null
+        ? laterTime(reach.last?.at ?? '', session.last_active_at || session.updated_at || '')
+        : undefined;
+      await putSession(tx, session, observedAt, now, chrome, tailTranscriptAt);
+    }
     // "Hide details" was turned between this answer and the last one kept: the newer of the two says how the chat is
     // drawn, and what the older one covered was counted the other way.
     const heldHidden = held?.chrome && Boolean(held.chrome.details_hidden);
@@ -721,10 +745,19 @@ export async function recordLocalStorePage(
     // Where details show again, no stretch read without them is held in full.
     let ranges = mergePageCoverage(turned && !answer.details_hidden ? [] : current?.ranges ?? [], reach, { streamToken, now, tailClaim });
     if (streamedAbove && tailClaim) ranges = extendTailCoverage(ranges, streamedAbove, streamToken);
+    // Preserve tailGap if this tail response could not cover newer retained rows
+    // above it (streamedAbove without a continuous tailClaim), or on non-tail pages.
+    const hasUncoveredAbove = Boolean(streamedAbove && !tailClaim);
+    const nextTailGap = hasUncoveredAbove
+      ? true
+      : reach.high === null
+        ? false
+        : Boolean(current?.tailGap);
     rangesStore.put({
       sessionId,
       ranges,
       watermarks: [...watermarks, { low: reach.low, high: reach.high, observedAt }],
+      ...(nextTailGap ? { tailGap: true } : {}),
       // Kept: an answer read before the forget may still be on its way.
       ...(current?.forgottenAt != null ? { forgottenAt: current.forgottenAt } : {}),
     } satisfies StoredRanges);
@@ -740,13 +773,18 @@ async function putSession(
   observedAt: number,
   now: number,
   chrome?: LocalStoreChatChrome,
+  transcriptAt?: string,
 ): Promise<void> {
   const sessions = tx.objectStore(SESSIONS);
   const existing = await settle(sessions.get(session.id) as IDBRequest<StoredSession | undefined>);
   // The row and the chrome each take the newest answer for themselves (P1).
   const rowFresh = !existing || existing.observedAt <= observedAt;
   const chromeFresh = chrome !== undefined && (existing?.chromeObservedAt ?? Number.NEGATIVE_INFINITY) <= observedAt;
-  if (!rowFresh && !chromeFresh) return;
+  const nextTranscriptAt = transcriptAt !== undefined
+    ? laterTime(existing?.transcriptActiveAt ?? '', transcriptAt)
+    : existing?.transcriptActiveAt;
+  const transcriptFresh = nextTranscriptAt !== existing?.transcriptActiveAt;
+  if (!rowFresh && !chromeFresh && !transcriptFresh) return;
   const row: StoredSession = rowFresh
     ? {
       id: session.id,
@@ -755,11 +793,17 @@ async function putSession(
       touchedAt: Math.max(existing?.touchedAt ?? 0, now),
       // Messages stored since may be newer than the session row says.
       lastActiveAt: laterTime(existing?.lastActiveAt ?? '', session.last_active_at || session.updated_at),
+      ...(nextTranscriptAt !== undefined ? { transcriptActiveAt: nextTranscriptAt } : {}),
       bytes: existing?.bytes ?? 0,
       ...(existing?.media ? { media: existing.media } : {}),
       ...(existing?.detailsObservedAt !== undefined ? { detailsObservedAt: existing.detailsObservedAt } : {}),
     }
-    : { ...existing!, chrome: undefined, chromeObservedAt: undefined };
+    : {
+      ...existing!,
+      ...(nextTranscriptAt !== undefined ? { transcriptActiveAt: nextTranscriptAt } : {}),
+      chrome: undefined,
+      chromeObservedAt: undefined,
+    };
   sessions.put({
     ...row,
     // A session read that is not a bootstrap keeps what the last one said.
@@ -1056,12 +1100,21 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
         );
         if (!outcome.written) continue;
         if (outcome.movedFrom) movedOutSessions.add(outcome.movedFrom);
-        if (current && item.streamLiveAtArrival) {
-          rangesBySession.set(sessionId, {
-            ...current,
-            ranges: extendTailCoverage(current.ranges, orderKeyOf(row), streamToken),
-          });
-          dirtyRanges.add(sessionId);
+        if (current) {
+          const rowKey = orderKeyOf(row);
+          const nextRanges = item.streamLiveAtArrival
+            ? extendTailCoverage(current.ranges, rowKey, streamToken)
+            : current.ranges;
+          const covered = isCovered(nextRanges, rowKey, streamToken);
+          const nextTailGap = !covered ? true : current.tailGap;
+          if (nextRanges !== current.ranges || nextTailGap !== current.tailGap) {
+            rangesBySession.set(sessionId, {
+              ...current,
+              ranges: nextRanges,
+              ...(nextTailGap ? { tailGap: true } : {}),
+            });
+            dirtyRanges.add(sessionId);
+          }
         }
         let rows = writtenBySession.get(sessionId);
         if (!rows) {
@@ -1982,6 +2035,233 @@ export function readLocalStoreAround(
       reachesTail: toTail && !newer.more,
     };
   });
+}
+
+/** Freshness of one stored conversation, for deciding whether idle warming
+ *  needs to fetch or refresh its bootstrap without polluting the hot set. */
+export type LocalStoreWarmState = {
+  /** Whether the store holds paintable chrome and contiguous tail coverage. */
+  paintable: boolean;
+  /** The newest activity timestamp the store holds for this session. */
+  lastActiveAt: string;
+  /** When the newest bootstrap chrome was observed (ms since epoch). */
+  chromeObservedAt: number;
+};
+
+/** One non-archived conversation held on the device, for offline Inbox and
+ *  sidebar fallbacks (docs/plans/local-sync-store.md section 4.3). */
+export type LocalStoreStoredSession = {
+  session: WorkbenchSession;
+  lastActiveAt: string;
+  canChat: boolean;
+  /** Latest drawn message matching the server's `inboxPreview` policy (Agent/system
+   *  reply). Null when the stored tail holds no previewable reply. */
+  latestPreviewMessage: WorkbenchMessage | null;
+  /** Latest human-visible message for the row's second line (never raw `harness`
+   *  trigger text), with its speaker resolved for the current reader. */
+  latestSummaryMessage: WorkbenchMessage | null;
+  summary: RowSummary | null;
+};
+
+const SUMMARY_SCAN_LIMIT = 50;
+const SUMMARY_MAX_CHARS = 200;
+
+function isStoredSessionActive(stored: StoredSession, rangeRecord: StoredRanges | undefined): boolean {
+  if (!stored.row || stored.row.status === 'archived') return false;
+  if (rangeRecord?.forgottenAt != null && rangeRecord.forgottenAt >= stored.observedAt) return false;
+  return true;
+}
+
+function isHumanSummaryMessage(row: WorkbenchMessage): boolean {
+  const spec = specFor(row.type);
+  return spec.transcript && spec.render !== 'harness' && row.type !== 'interim';
+}
+
+function isInboxPreviewMessage(row: WorkbenchMessage): boolean {
+  const spec = specFor(row.type);
+  return spec.inboxPreview && spec.render !== 'harness';
+}
+
+function speakerForReader(row: WorkbenchMessage, reader: string): RowSpeaker | undefined {
+  const body = row.content && typeof row.content === 'object' ? row.content as Record<string, unknown> : null;
+  const annotation = body?.annotation && typeof body.annotation === 'object'
+    ? body.annotation as Record<string, unknown>
+    : null;
+  const isPerson = row.type === 'annotation'
+    ? annotation?.direction === 'user'
+    : row.type === 'user' && row.author === 'user';
+  if (!isPerson) return undefined;
+  const authorId = typeof row.author_id === 'string' && row.author_id ? row.author_id : null;
+  const normalizedReader = reader.startsWith('remote:') ? reader.slice('remote:'.length) : reader;
+  if (
+    (authorId && (authorId === reader || authorId === normalizedReader))
+    || (reader === 'local' && (!authorId || authorId === 'local'))
+  ) {
+    return { kind: 'you' };
+  }
+  const authorName = typeof row.author_name === 'string' ? row.author_name.trim() : '';
+  return authorName ? { kind: 'person', name: authorName } : undefined;
+}
+
+function summaryForRow(row: WorkbenchMessage, reader: string): RowSummary | null {
+  const speaker = speakerForReader(row, reader);
+  const text = typeof row.text === 'string' ? row.text.replace(/\s+/g, ' ').trim().slice(0, SUMMARY_MAX_CHARS) : '';
+  if (text) {
+    return speaker ? { text, speaker } : { text };
+  }
+  if (row.type === 'annotation') {
+    return speaker ? { text: '', kind: 'annotation', speaker } : { text: '', kind: 'annotation' };
+  }
+  return null;
+}
+
+/** Whether ``sessionId`` can paint from the store right now and how fresh it is,
+ *  without touching or evicting the in-memory hot set. */
+export function readLocalStoreWarmState(sessionId: string): Promise<LocalStoreWarmState | null> {
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    const stored = await settle(tx.objectStore(SESSIONS).get(sessionId) as IDBRequest<StoredSession | undefined>);
+    const rangeRecord = await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>);
+    if (!stored || !isStoredSessionActive(stored, rangeRecord)) return null;
+    if (!stored.chrome || !rangeRecord || rangeRecord.ranges.length === 0 || rangeRecord.tailGap) return null;
+    const chat = await chatIn(tx, sessionId);
+    if (!chat) return null;
+    const newest = chat.messages.at(-1);
+    const newestAt = newest ? (newest.delivered_at || newest.created_at || '') : '';
+    const lastActiveAt = laterTime(
+      stored.transcriptActiveAt ?? rangeRecord.ranges.at(-1)?.to?.at ?? '',
+      newestAt,
+    );
+    return {
+      paintable: true,
+      lastActiveAt,
+      chromeObservedAt: stored.chromeObservedAt ?? stored.observedAt,
+    };
+  });
+}
+
+/** Fast metadata index of stored active sessions for ranking warm candidates
+ *  (unstored or tail-gapped first, then stale), in one readonly transaction
+ *  without scanning message rows or touching the hot set. Returns null when
+ *  the store cannot be read or claimed so callers do not warm into a broken store. */
+export function readLocalStoreWarmIndex(): Promise<Map<string, LocalStoreWarmState> | null> {
+  return readAsReader([SESSIONS, RANGES], async (tx) => {
+    const [sessions, rangeRecords] = await Promise.all([
+      settle(tx.objectStore(SESSIONS).getAll() as IDBRequest<StoredSession[]>),
+      settle(tx.objectStore(RANGES).getAll() as IDBRequest<StoredRanges[]>),
+    ]);
+    const rangesBySession = new Map(rangeRecords.map((record) => [record.sessionId, record]));
+    const index = new Map<string, LocalStoreWarmState>();
+    for (const stored of sessions) {
+      const rangeRecord = rangesBySession.get(stored.id);
+      if (!isStoredSessionActive(stored, rangeRecord)) continue;
+      const paintable = Boolean(
+        stored.chrome
+        && rangeRecord
+        && rangeRecord.ranges.length > 0
+        && !rangeRecord.tailGap,
+      );
+      // Use transcript-covered activity (never session-only metadata reads) so
+      // `recordLocalStoreSession` cannot mask missing replies from idle warming.
+      const lastActiveAt = stored.transcriptActiveAt ?? rangeRecord?.ranges.at(-1)?.to?.at ?? '';
+      index.set(stored.id, {
+        paintable,
+        lastActiveAt,
+        chromeObservedAt: stored.chromeObservedAt ?? stored.observedAt,
+      });
+    }
+    return index;
+  });
+}
+
+async function latestMessagesIn(
+  tx: IDBTransaction,
+  sessionId: string,
+  chrome: LocalStoreChatChrome | undefined,
+): Promise<{ preview: WorkbenchMessage | null; summary: WorkbenchMessage | null }> {
+  const drawn = drawnIn(chrome);
+  const range = IDBKeyRange.bound([sessionId], [sessionId, []]);
+  let preview: WorkbenchMessage | null = null;
+  let summary: WorkbenchMessage | null = null;
+  let scanned = 0;
+  return new Promise((resolve, reject) => {
+    const cursor = tx.objectStore(MESSAGES).index(BY_SESSION).openCursor(range, 'prev');
+    cursor.onsuccess = () => {
+      const current = cursor.result;
+      if (!current || scanned >= SUMMARY_SCAN_LIMIT || (preview && summary)) {
+        resolve({ preview, summary });
+        return;
+      }
+      const { row } = current.value as StoredMessage;
+      if (drawn(row)) {
+        scanned += 1;
+        if (!summary && isHumanSummaryMessage(row)) summary = row;
+        if (!preview && isInboxPreviewMessage(row)) preview = row;
+      }
+      current.continue();
+    };
+    cursor.onerror = () => reject(cursor.error);
+  });
+}
+
+function compareStoredSessionsDesc(a: { lastActiveAt: string; id: string }, b: { lastActiveAt: string; id: string }): number {
+  const ta = Date.parse(a.lastActiveAt);
+  const tb = Date.parse(b.lastActiveAt);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+  if (a.lastActiveAt !== b.lastActiveAt) return a.lastActiveAt < b.lastActiveAt ? 1 : -1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? 1 : -1;
+}
+
+/** Stored non-archived conversations for the current reader, newest activity
+ *  first. Used for offline Inbox and sidebar fallbacks without widening access
+ *  beyond what this reader has already stored. */
+export function listLocalStoreSessions(options: {
+  /** When given (including ``null`` for root), keep only sessions in that place. */
+  projectId?: string | null;
+  /** Exclude Bot main chats (the topic list does not show them). */
+  excludeBots?: boolean;
+  /** Include background/system sessions (default false: user lists only). */
+  includeBackground?: boolean;
+  limit?: number;
+} = {}): Promise<LocalStoreStoredSession[]> {
+  const filterProject = Object.prototype.hasOwnProperty.call(options, 'projectId');
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx, meta) => {
+    const reader = meta.reader ?? '';
+    const [sessions, rangeRecords] = await Promise.all([
+      settle(tx.objectStore(SESSIONS).getAll() as IDBRequest<StoredSession[]>),
+      settle(tx.objectStore(RANGES).getAll() as IDBRequest<StoredRanges[]>),
+    ]);
+    const rangesBySession = new Map(rangeRecords.map((record) => [record.sessionId, record]));
+    const matched: Array<{ stored: StoredSession; session: WorkbenchSession; lastActiveAt: string; id: string }> = [];
+    for (const stored of sessions) {
+      const rangeRecord = rangesBySession.get(stored.id);
+      if (!isStoredSessionActive(stored, rangeRecord)) continue;
+      const session = stored.row!;
+      const visibility = session.visibility;
+      if (!options.includeBackground && (visibility === 'background' || visibility === 'system')) continue;
+      if (options.excludeBots && isBotSessionId(session.id)) continue;
+      if (filterProject && (session.project_id ?? null) !== (options.projectId ?? null)) continue;
+      const lastActiveAt = laterTime(stored.lastActiveAt, session.last_active_at || session.updated_at || '');
+      matched.push({ stored, session, lastActiveAt, id: session.id });
+    }
+    matched.sort(compareStoredSessionsDesc);
+    const bounded = typeof options.limit === 'number' && options.limit >= 0 ? matched.slice(0, options.limit) : matched;
+    const out: LocalStoreStoredSession[] = [];
+    for (const entry of bounded) {
+      const { preview, summary: summaryMessage } = await latestMessagesIn(tx, entry.id, entry.stored.chrome);
+      const summaryRow = summaryMessage ?? preview;
+      const latestAt = summaryRow ? (summaryRow.delivered_at || summaryRow.created_at || '') : '';
+      out.push({
+        session: entry.session,
+        lastActiveAt: laterTime(entry.lastActiveAt, latestAt),
+        canChat: entry.stored.chrome?.can_chat === true,
+        latestPreviewMessage: preview,
+        latestSummaryMessage: summaryMessage,
+        summary: summaryRow ? summaryForRow(summaryRow, reader) : null,
+      });
+    }
+    return out;
+  }).then((rows) => rows ?? []);
 }
 
 /** Run a read for the reader this document names, and only while the store is

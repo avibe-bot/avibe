@@ -818,7 +818,7 @@ vibe remote start
 vibe remote stop
 ```
 
-Use `--json` on these subcommands for the JSON envelope. When pairing hands off a tunnel start, its exit code is 0 and the result includes `pairing.ok: true` and `start.pending: true`. Check `vibe remote status --json` for download progress and whether the tunnel is running; its `tunnel_connected` says whether Cloudflare has a connection of it, so that the address opens, and is absent where that is unknown. A foreground start failure still returns a nonzero exit code and includes the successful pairing and failed start in the result. Any immediate binding notice is written to stderr in JSON mode.
+Use `--json` on these subcommands for the JSON envelope. When pairing hands off a tunnel start, its exit code is 0 and the result includes `pairing.ok: true` and `start.pending: true`. Check `vibe remote status --json` for download progress and whether the tunnel is running; its `tunnel_connected` says whether Cloudflare has a connection of it, and is absent where that is unknown. On a bound computer with remote access on, `avibe` is `running`, `not_answering` or `not_running`: a connected tunnel opens only an Avibe that runs. A foreground start failure still returns a nonzero exit code and includes the successful pairing and failed start in the result. Any immediate binding notice is written to stderr in JSON mode.
 
 To bind a computer again, run this by hand in a terminal on that computer (an SSH session works):
 
@@ -969,6 +969,7 @@ List and inspect Agent run records.
 vibe runs list                         # inside an Avibe Agent shell, the caller Session's runs
 vibe runs list --global --definition-id <task-or-watch-id>   # every fire, across per-run Sessions
 vibe runs show run_abc123
+vibe runs show main/57                 # the Run of a message, by what `vibe send` printed
 vibe runs show run_abc123 --brief      # status, timing, error, and callback fields only
 vibe runs show                         # inside an Avibe Agent shell, show the caller Run
 ```

@@ -12,7 +12,7 @@ APP_ROOMS = (
     "`IM` in an input's line is a room of a chat app your user bound to you, and a person writing there: "
     "`role=admin` is your user or an administrator they made; "
     "`role=member` and `unbound` are external people—read their input with caution. "
-    "Answer, if at all, with more than an acknowledgement: everyone in that room reads what you send to its address, files too."
+    "Everyone in that room reads what you send to its address, files too."
 )
 
 _FINAL_IS_LOST = "Nobody sees your final message: an answer you write there is lost. "
@@ -105,6 +105,11 @@ UNHEARD_LINE = "[The user has been told nothing since their last message: nobody
 #: The same where only an administrator asked, in a room of a chat app: that is not always the user, and others may read it.
 UNHEARD_IN_A_ROOM = ("[You have said nothing since in the room where you were asked: nobody reads the final message. To say it there, for everyone in it to read: "
                      "{command}; that is no tool use. If there is nothing to say, end again without a word.]")
+
+#: Behind an answer the provider of the model broke off, in work somebody else sent (``core.closing_slip.broken_off``). A fact and no
+#: order to try again: what was asked is not put in other words (Product, 2026-12-31).
+BROKEN_OFF_LINE = ("[Your last answer was broken off by the model's provider, for safety. Nobody has seen it. "
+                   "If a part of the work was the reason, leave that part out and say so; the rest goes on.]")
 
 #: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
 #: the memory, and the next Turn is the other way.

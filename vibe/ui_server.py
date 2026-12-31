@@ -17159,7 +17159,7 @@ async def sessions_messages_create(session_id: str):
                                             authorization_context=getattr(g, "authorization_context", None))
 
     def _current_delivery_response() -> tuple[dict, dict | None]:
-        from storage import message_deliveries
+        from storage import message_deliveries, unanswered
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
         with engine.connect() as conn:
@@ -17210,6 +17210,11 @@ async def sessions_messages_create(session_id: str):
             # An upsert of an existing notice is not new user communication.
             try:
                 broker.publish("message.updated", retry_notice)
+                with engine.connect() as conn:  # The topic he had asked in: it is being tried again.
+                    source = (message_deliveries.failure_retry_binding(current) or {}).get("source_turn_id")
+                    asked = [messages_service.get_message(conn, mid) for mid in unanswered.about(conn, source)]
+                for row in filter(None, asked):
+                    broker.publish("message.updated", row)
             except Exception:
                 logger.warning("Could not publish retry notice", exc_info=True)
         return payload, accepted
@@ -17758,7 +17763,7 @@ def sessions_queue_list(session_id: str):
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>", methods=["DELETE"])
 def sessions_queue_remove(session_id: str, message_id: str):
-    """Drop a queued message or dismiss an unconfirmed input."""
+    """Drop a queued message or dismiss an unconfirmed input. ``recall=1``: only one that nobody has got, its words are used again."""
     from storage import message_deliveries, seen_messages
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
@@ -17773,7 +17778,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         if not _queue_item_for_context(conn, session_id, row, context):
             return jsonify({"removed": False})
         if row["state"] == "retired":
-            removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
+            removed = request.args.get("recall") != "1" and message_deliveries.dismiss_unconfirmed_steer(conn, row)
         elif row["state"] == "reserved" and message_deliveries.is_web_composer_input(row):
             removed = message_deliveries.retire_reserved(conn, row["session_id"], message_id, reason="queue_remove")
         else:
@@ -17786,7 +17791,10 @@ def sessions_queue_remove(session_id: str, message_id: str):
         # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
         _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
-    return jsonify({"removed": bool(removed)})
+    # ``taken``: it is on its way to the Agent or there already. Of a steer without a receipt nobody knows.
+    taken = not removed and (row["state"] in ("claimed", "pending_steer", "steering", "interrupt_waiting", "accepted")
+                             or row["state"] == "reserved" and bool(row.get("current_attempt_id")))
+    return jsonify({"removed": bool(removed), **({"taken": True} if taken else {})})
 
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
@@ -18189,6 +18197,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         if data.pop('quote', None) is not None:
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
+            changed = True
+        if data.pop('unanswered', None) is not None:
+            # It leads to another chat; not everybody who reads this one may open that.
+            from storage import unanswered
+
+            with _projects_engine().connect() as conn:
+                unanswered.attach(conn, [data], context)
             changed = True
         if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.

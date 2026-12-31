@@ -1110,7 +1110,7 @@ The Web transcript and Runs view retain the full record.
 | Subcommand | Purpose |
 | --- | --- |
 | `vibe runs list` | List the caller Session's recent runs; `--session-id <id>` for another Session, `--global` for every Session |
-| `vibe runs show <run_id> [--brief]` | Show one run |
+| `vibe runs show <run_id> [--brief]` | Show one run, by its id or by what `vibe send` printed (`main/57`) |
 | `vibe runs cancel <run_id>` | Request cancellation; once the run's input reached the live Session turn, this stops that turn like Session Stop, including other runs sharing it |
 
 ## 6. Recommended Mental Model

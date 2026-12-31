@@ -739,6 +739,7 @@ def withdraw(conn, bot, number, *, address=None):
             state="failed", reason="taken_back", sealed=None, sealed_at=None, sealed_for=None))
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")
+        conn.execution_options(mail_friends_changed=True)
         conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
         from core.mail_sending import forget_page
 

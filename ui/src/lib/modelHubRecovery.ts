@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { startVisibleTicker } from './useVisibleNow';
 
 const REVEAL_AFTER_MS = 5000;
+const ENGINE_MISSING_LONG_WAIT_MS = 10 * 60 * 1000;
 /** As core/model_hub_progress.py says it in a chat app. */
 const MINUTES_FROM_SECONDS = 90;
 
@@ -77,7 +78,12 @@ export function useModelHubRecovery(snapshot: unknown, working: boolean): {
     return { active: recovery !== null, label: null };
   }
   if (recovery.engineMissing) {
-    return { active: true, label: t('chat.modelRecovery.engineMissing') };
+    return {
+      active: true,
+      label: now - recovery.startedAt >= ENGINE_MISSING_LONG_WAIT_MS
+        ? t('chat.modelRecovery.engineMissingLong')
+        : t('chat.modelRecovery.engineMissing'),
+    };
   }
   if (recovery.phase === 'attempting') {
     return { active: true, label: t('chat.modelRecovery.attempting') };
