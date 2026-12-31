@@ -1371,6 +1371,7 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
     }
     if (cmd.action === 'working_eyes_probe') {
       const durationMs = Math.max(5000, Number(cmd.duration_ms || 300000));
+      const requireTurning = Boolean(cmd.require_turning);
       // Wait up to 8s for [data-eyes] [data-drawing] to hydrate and settle
       let eyesEl = null;
       for (let w = 0; w < 16; w += 1) {
@@ -1387,16 +1388,41 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
       const msgIds = Array.from(document.querySelectorAll('[data-message-id]')).map((el) => el.getAttribute('data-message-id'));
       const animStart = typeof document.getAnimations === 'function' ? document.getAnimations().length : -1;
       const domStart = document.getElementsByTagName('*').length;
+      const reducedMotion = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      let ioIntersecting = null;
+      if (eyesEl && typeof IntersectionObserver !== 'undefined') {
+        ioIntersecting = await new Promise((resolve) => {
+          let done = false;
+          const ob = new IntersectionObserver((entries) => {
+            if (done) return;
+            done = true;
+            ob.disconnect();
+            const e = entries[entries.length - 1];
+            resolve({ isIntersecting: e.isIntersecting, ratio: e.intersectionRatio });
+          });
+          ob.observe(eyesEl);
+          setTimeout(() => { if (!done) { done = true; ob.disconnect(); resolve({ timeout: true }); } }, 1500);
+        });
+      }
+      const diag = {
+        pathname: location.pathname,
+        message_ids: msgIds,
+        eyes_present_start: Boolean(eyesEl),
+        eyes_in_viewport: inViewport,
+        working_bubble_present: workingBubble,
+        reduced_motion: reducedMotion,
+        document_hidden: document.hidden,
+        visibility_state: document.visibilityState,
+        io: ioIntersecting,
+        eyes_offset_w: eyesEl ? eyesEl.offsetWidth : 0,
+        eyes_rect: rect ? { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) } : null,
+        animations_start: animStart,
+        dom_nodes_start: domStart,
+      };
       if (!eyesEl || !inViewport || !workingBubble) {
         return {
           error: !eyesEl ? 'eyes_not_rendered' : (!inViewport ? 'eyes_out_of_viewport' : 'working_bubble_not_rendered'),
-          pathname: location.pathname,
-          message_ids: msgIds,
-          eyes_present_start: Boolean(eyesEl),
-          eyes_in_viewport: inViewport,
-          working_bubble_present: workingBubble,
-          animations_start: animStart,
-          dom_nodes_start: domStart,
+          ...diag,
         };
       }
       let activations = 0;
@@ -1416,22 +1442,26 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
         if (typeof document.getAnimations === 'function') {
           animMax = Math.max(animMax, document.getAnimations().length);
         }
+        if (requireTurning && performance.now() - t0 >= 22000 && activations === 0) {
+          mo.disconnect();
+          return {
+            error: 'eyes_never_turned_within_22s',
+            elapsed_ms: Math.round(performance.now() - t0),
+            playing_activations: activations,
+            animations_max: animMax,
+            ...diag,
+          };
+        }
       }
       mo.disconnect();
       const eyesEnd = getEyesEl();
       return {
         duration_ms: Math.round(performance.now() - t0),
-        pathname: location.pathname,
-        message_ids: msgIds,
-        eyes_present_start: Boolean(eyesEl),
+        ...diag,
         eyes_present_end: Boolean(eyesEnd),
-        eyes_in_viewport: inViewport,
-        working_bubble_present: workingBubble,
         playing_activations: activations,
-        animations_start: animStart,
         animations_max: animMax,
         animations_end: typeof document.getAnimations === 'function' ? document.getAnimations().length : -1,
-        dom_nodes_start: domStart,
         dom_nodes_end: document.getElementsByTagName('*').length,
       };
     }
@@ -1801,6 +1831,7 @@ def _measure_working_eyes_cost(
     get_tracked_pids: Any,
     duration_s: int,
     label: str,
+    require_turning: bool = False,
 ) -> dict[str, Any]:
     ctrl.run_cmd("set_theme", theme="light")
     ctrl.run_cmd("navigate", url="/chat/ses_working_eyes", selector="chat_auto", settle_ms=3000)
@@ -1812,6 +1843,7 @@ def _measure_working_eyes_cost(
     dom_probe = ctrl.run_cmd(
         "working_eyes_probe",
         duration_ms=int(duration_s * 1000),
+        require_turning=require_turning,
         timeout=float(duration_s + 90),
     )
     wall_s = max(time.monotonic() - t0, 0.1)
@@ -2321,7 +2353,11 @@ def main() -> int:
                     ab_cand["sidebar_arrow_probe"] = arrow_probe
                 if eyes_seconds > 0:
                     ab_cand["working_eyes_5m"] = _measure_working_eyes_cost(
-                        ctrl, get_tracked_pids=_get_tracked_pids, duration_s=eyes_seconds, label=f"cand_{CANDIDATE_UI_REF[:10]}"
+                        ctrl,
+                        get_tracked_pids=_get_tracked_pids,
+                        duration_s=eyes_seconds,
+                        label=f"cand_{CANDIDATE_UI_REF[:10]}",
+                        require_turning=True,
                     )
                     if ab_cand["working_eyes_5m"]["dom"].get("error"):
                         raise TraceError(f"candidate_working_eyes_failed:{ab_cand['working_eyes_5m']['dom']}")
