@@ -1137,6 +1137,115 @@ def test_invalid_slow_store_removal_batches_are_ignored_in_full(instance, caplog
     assert not any("slow_store_removal" in line for line in caplog.messages)
 
 
+# --- the public road's word on the endpoint key (section 4b) -------------------
+
+
+def _confirm(client, endpoint_id=INSTANCE_ENDPOINT, *, nonce="5a" * 32, proof=None, origin=ORIGIN, **kwargs):
+    proof = direct_rendezvous.confirm_proof(bytes.fromhex(nonce), endpoint_id) if proof is None else proof
+    return client.get(f"/api/direct/confirm?n={nonce}&p={proof}", base_url=origin, environ_base=REMOTE_PEER, **kwargs)
+
+
+def test_the_public_road_says_whether_a_remembered_endpoint_key_is_still_published(instance, caplog, monkeypatch):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    monkeypatch.setattr(remote_access, "parse_session_identity", lambda *a, **k: pytest.fail("a session was read"))
+    caplog.set_level("DEBUG")
+    stranger = app.test_client()
+    yes = _confirm(stranger)
+    assert (yes.status_code, yes.get_json()) == (200, {"current": True})
+    assert yes.headers["Cache-Control"] == "no-store"
+    # The page framework's own anti-forgery cookie may ride along, as on every answer; no session does.
+    assert remote_access.SESSION_COOKIE_NAME not in (yes.headers.get("Set-Cookie") or "")
+    # Another key, or a guess: our own "false", the only answer that is a no.
+    for other in ("b" * 64, CLIENT_ENDPOINT):
+        no = _confirm(stranger, other)
+        assert (no.status_code, no.get_json()) == (200, {"current": False})
+    assert _confirm(stranger, proof="0" * 64).get_json() == {"current": False}
+    # The same proof with another nonce is another question.
+    assert _confirm(stranger, nonce="6b" * 32, proof=direct_rendezvous.confirm_proof(bytes.fromhex("5a" * 32), INSTANCE_ENDPOINT)).get_json() == {"current": False}
+    # A signed-in caller gets no more and no less, and nothing about it is logged.
+    assert _confirm(_signed_in_without_parsing(config)).get_json() == {"current": True}
+    assert [record for record in caplog.records if record.name.startswith(("vibe", "storage", "core"))] == []
+
+
+def _signed_in_without_parsing(config):
+    client = app.test_client()
+    client.set_cookie(remote_access.SESSION_COOKIE_NAME, "not.read", domain="alex.avibe.bot")
+    return client
+
+
+@pytest.mark.parametrize("state", ["never published", "withdrawn", "past the key's limit"])
+def test_an_instance_that_publishes_nothing_says_not_now_and_never_no(instance, monkeypatch, state):
+    config, rendezvous = instance
+    if state == "withdrawn":
+        rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+        rendezvous.publish(None, reason="setting_off")
+    elif state == "past the key's limit":
+        monkeypatch.setattr(direct_rendezvous, "suspend_elapsed", lambda: 200.0)
+        rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)), retire_at=100.0)
+    answer = _confirm(app.test_client())
+    assert answer.status_code == 503 and "current" not in answer.get_json()
+    assert answer.headers["Cache-Control"] == "no-store"
+
+
+def test_the_direct_ingress_never_confirms_itself(instance, monkeypatch):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    from vibe import ui_compat
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ui_compat.CompatRequest, "direct_ingress", property(lambda self: {"peer": CLIENT_ENDPOINT}))
+        answer = _confirm(app.test_client())
+    assert answer.status_code == 404 and "current" not in answer.get_json()
+    # Nor under any other name than the instance's own public one.
+    other = _confirm(app.test_client(), origin="https://elsewhere.example")
+    assert other.status_code != 200 and "current" not in (other.get_json() if other.is_json else {})
+
+
+@pytest.mark.parametrize("query", ["", "?n=" + "5a" * 32, "?n=xyz&p=" + "0" * 64, "?n=" + "5A" * 32 + "&p=" + "0" * 64,
+                                   "?n=" + "5a" * 31 + "&p=" + "0" * 64])
+def test_a_malformed_question_is_no_answer(instance, query):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    answer = app.test_client().get("/api/direct/confirm" + query, base_url=ORIGIN, environ_base=REMOTE_PEER)
+    assert answer.status_code == 400 and "current" not in answer.get_json()
+
+
+def test_over_the_limit_the_question_is_refused_and_that_is_no_answer(instance, monkeypatch):
+    from vibe import ui_server
+
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    monkeypatch.setattr(ui_server, "_direct_confirm_window", [0.0, 0])
+    monkeypatch.setattr(ui_server, "_DIRECT_CONFIRM_MAX_PER_WINDOW", 3)
+    monkeypatch.setattr(ui_server, "_auth_rate_limited", lambda: False)
+    statuses = [_confirm(app.test_client()).status_code for _ in range(5)]
+    assert statuses == [200, 200, 200, 429, 429]
+    # And each address has the small budget of the other unauthenticated routes.
+    monkeypatch.setattr(ui_server, "_direct_confirm_window", [0.0, 0])
+    monkeypatch.setattr(ui_server, "_auth_rate_limited", lambda: True)
+    refused = _confirm(app.test_client())
+    assert refused.status_code == 429 and not refused.is_json
+
+
+def test_a_ready_answer_names_the_sign_in_by_an_opaque_tag(instance):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    cookie = remote_session_cookie(config, "viewer@example.com", "sub-viewer", role="viewer", access_source="email")
+    identity = remote_access.parse_session_identity(config, cookie)
+    first = app.test_client()
+    first.set_cookie(remote_access.SESSION_COOKIE_NAME, cookie, domain="alex.avibe.bot")
+    tag = _post(first, _body()).get_json()["client"]["sign_in"]
+    assert len(tag) == 32 and set(tag) <= set("0123456789abcdef")
+    assert identity["browser_session_id"] not in tag and tag not in identity["browser_session_id"]
+    # The same sign-in, the same tag; another sign-in of the same person, another.
+    assert _post(first, _body("d" * 64)).get_json()["client"]["sign_in"] == tag
+    assert _post(_signed_in(config), _body()).get_json()["client"]["sign_in"] != tag
+    assert direct_rendezvous.sign_in_tag((identity["_device_binding"], identity["browser_session_id"])) == tag
+    # Without a registered session there is none.
+    assert "sign_in" not in _offer(rendezvous)["client"]
+
+
 def test_before_a_transport_exists_the_answer_is_unavailable(instance):
     config, _rendezvous = instance
 

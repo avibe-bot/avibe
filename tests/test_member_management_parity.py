@@ -366,7 +366,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 piece of a partner's message read aloud (Editor, with the same Session ACL as message send).
     # + 3 Owner-only methods for signing in again with a damaged binding (local operator).
     # + 1 turn an ordinary Vibey chat into a partner (POST /api/bots/from-chat).
-    assert len(endpoints) == 548
+    # + 1 question anybody may ask the public name: is this endpoint key still published (GET /api/direct/confirm).
+    assert len(endpoints) == 549
     assert ("POST", "/api/bots/from-chat") in endpoints
     assert http_authorization_policy("POST", "/api/bots/from-chat").minimum_role == "member"
     assert ("GET", "/api/settings/experimental/topic-list") not in endpoints

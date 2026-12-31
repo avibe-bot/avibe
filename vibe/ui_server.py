@@ -2105,6 +2105,7 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
+        or path == "/api/direct/confirm"
         or path.startswith("/assets/")
         or path.startswith(f"{_SHOW_RUNTIME_VENDOR_PREFIX}/")
         or path
@@ -9965,6 +9966,60 @@ def direct_rendezvous():
         except Exception:
             pass  # A failed diagnostic must not cost the client its offer.
     response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# Anybody may ask ``/api/direct/confirm``: beside the per-client budget of the
+# unauthenticated routes, the whole process answers this many a minute.
+_DIRECT_CONFIRM_MAX_PER_WINDOW = 600
+_direct_confirm_window = [0.0, 0]
+_HEX_64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _direct_confirm_limited() -> bool:
+    if _auth_rate_limited():
+        return True
+    now = time.monotonic()
+    with _auth_ratelimit_lock:
+        if now - _direct_confirm_window[0] >= _AUTH_RATELIMIT_WINDOW_SECONDS:
+            _direct_confirm_window[:] = [now, 0]
+        _direct_confirm_window[1] += 1
+        return _direct_confirm_window[1] > _DIRECT_CONFIRM_MAX_PER_WINDOW
+
+
+@app.route("/api/direct/confirm", methods=["GET"])
+def direct_confirm():
+    """The public road's word on whether this instance still publishes an endpoint key.
+
+    Contract: docs/plans/remote-direct-rendezvous.md, section 4b. A client that
+    remembers this instance's endpoint ID asks, without a session, through the
+    public name, whether that is still the ID published here: ``n`` is 32
+    random bytes and ``p`` is ``confirm_proof`` of them and the ID, both as 64
+    lowercase hex characters. Only ``200 {"current": false}`` is a no. Nothing
+    of a session, the database or the configuration's secrets is read, and
+    nothing is logged.
+    """
+
+    from vibe import direct_rendezvous as rendezvous_state
+
+    config = _load_remote_access_config()
+    hostname = (_remote_access_public_host(config) or "") if config is not None else ""
+    if _is_direct_ingress_request() or not hostname or _effective_normalized_host() != hostname:
+        # Never on the direct ingress: there an instance would confirm itself
+        # to the very connection that was dialled from memory.
+        return jsonify({"ok": False, "error": "not_found"}), 404
+    if _direct_confirm_limited():
+        return _auth_rate_limit_response()
+    nonce, proof = request.args.get("n") or "", request.args.get("p") or ""
+    if not _HEX_64.fullmatch(nonce) or not _HEX_64.fullmatch(proof):
+        return jsonify({"ok": False, "error": "invalid_request"}), 400
+    current = rendezvous_state.rendezvous.confirms(bytes.fromhex(nonce), proof)
+    if current is None:
+        response = jsonify({"ok": False, "error": "direct_not_published"})
+        response.status_code = 503
+    else:
+        response = jsonify({"current": current})
     response.headers["Cache-Control"] = "no-store"
     return response
 
