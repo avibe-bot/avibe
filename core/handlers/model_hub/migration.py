@@ -2267,7 +2267,8 @@ def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path]) -> bool:
     if not away:
         return False
     left = [edit for edit in edits if edit.path.parent in away]
-    if record["phase"] in {"prepared", "reverting"} and any(edit.before != edit.after for edit in left):
+    # "exposed" never goes back and has nothing left to write. Every other phase can still end in the way back.
+    if record["phase"] in {"prepared", "withdrawn", "reverting"} and any(edit.before != edit.after for edit in left):
         if "copies" not in record:
             return False  # Of an older Avibe: it does not say whether the Hub still has its copies.
         if record.get("writing"):

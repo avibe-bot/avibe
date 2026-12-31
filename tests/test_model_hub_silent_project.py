@@ -465,7 +465,9 @@ def test_what_he_did_while_the_project_was_away_counts(two_projects, monkeypatch
 
 
 @pytest.mark.parametrize("away", [False, True])
-@pytest.mark.parametrize("cut", ["before the first write", "while the files are written", "while the copies are withdrawn"])
+@pytest.mark.parametrize("cut", [
+    "before the first write", "while the files are written", "before the settings are saved", "while the copies are withdrawn",
+])
 def test_each_mark_says_which_way_is_safe(two_projects, monkeypatch, tmp_path, cut, away):
     """The engine cannot be made ready at the next start, so that start would like to go back. No key may be lost, and
     where every file still has its own he gets everything back at once, absent folder or not."""
@@ -487,6 +489,9 @@ def test_each_mark_says_which_way_is_safe(two_projects, monkeypatch, tmp_path, c
             apply, patched = migration._apply_files, []
             patch.setattr(migration, "_revert_takeover", AsyncMock())
             patch.setattr(migration, "_apply_files", lambda record: (apply(record), patched.append(1), ends()))
+        elif cut == "before the settings are saved":
+            patch.setattr(migration, "_revert_takeover", AsyncMock())
+            patch.setattr(service, "_save_config", ends)
         else:
             patch.setattr(migration, "_apply_files", ends)
             patch.setattr(service, "_rollback_credential", ends)
@@ -495,6 +500,7 @@ def test_each_mark_says_which_way_is_safe(two_projects, monkeypatch, tmp_path, c
     record = service.migration_journal.load()
     assert (bool(record.get("writing")), bool(record.get("restored"))) == {
         "before the first write": (False, False), "while the files are written": (True, False),
+        "before the settings are saved": (True, False),
         "while the copies are withdrawn": (True, True),
     }[cut]
     drawer = tmp_path / "in the drawer"
@@ -502,6 +508,7 @@ def test_each_mark_says_which_way_is_safe(two_projects, monkeypatch, tmp_path, c
         gone.rename(drawer)
     if cut != "while the copies are withdrawn":
         monkeypatch.setattr(service, "_ensure_runtime_dependency", ends)
+        monkeypatch.setattr(service, "_save_config", ends)
 
     async def scene():
         _new_process(service)
@@ -511,7 +518,7 @@ def test_each_mark_says_which_way_is_safe(two_projects, monkeypatch, tmp_path, c
     asyncio.run(scene())
     if away:
         drawer.rename(gone)
-    if cut == "while the files are written" and away:
+    if away and record.get("writing") and not record.get("restored"):
         # Forward only: its own key is out or in, the Hub has it, and 3.3.0 would not withdraw it either.
         record = service.migration_journal.load()
         assert record["forward_only"] and not adapter.revoked and files[1].read_bytes() != before[1]
