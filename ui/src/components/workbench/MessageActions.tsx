@@ -118,6 +118,8 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
       const id = row?.dataset.messageId;
       const bubble = row?.querySelector<HTMLElement>(BUBBLE);
       if (row && id && bubble && (heldIds.current?.has(id) || canBeQuoted(messages.current.get(id)))) setNear((held) => (held?.bubble === bubble ? held : { id, bubble, row }));
+      // Standing by itself, the arrow would be a sign of a message that waits: it goes with the pointer.
+      else setNear((before) => (before && heldIds.current?.has(before.id) ? null : before));
     };
     const away = () => setNear(null);
     scroller.addEventListener('click', tapped);

@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
     cancelSession: vi.fn(),
     connectWorkbenchEvents: vi.fn(),
     getCachedSessionDraft: vi.fn(),
+    getSessionDraft: vi.fn(),
     getSession: vi.fn(),
     getSessionActivity: vi.fn(),
     getSessionActivityGroup: vi.fn(),
@@ -969,7 +970,7 @@ describe('ChatPage optimistic send', () => {
       mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
       mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
       await press();
-      expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'd1');
+      expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'd1', { recall: true });
       expect(mocks.appendText.mock.calls.map(([text]) => text)).toEqual([words]);
       await waitFor(() => expect(screen.queryByText(words)).toBeNull());
       expect([item(), mocks.showToast.mock.calls]).toEqual([null, []]);
@@ -984,6 +985,48 @@ describe('ChatPage optimistic send', () => {
       await press();
       expect(mocks.appendText).not.toHaveBeenCalled();
       expect(mocks.showToast.mock.calls.map(([text]) => text)).toEqual(said);
+      expect(screen.getAllByText(words)).toHaveLength(1);
+      // It is not offered a second time once he was told.
+      tap();
+      expect(item() === null).toBe(Boolean(taken));
+    });
+
+    it('does not come back by a read of the queue that lands with the answer', async () => {
+      await openChat();
+      await queueIs([held()]);
+      mocks.api.listSessionMessages.mockRejectedValue(new Error('Failed to fetch'));
+      mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+      const answer = deferred<{ removed: boolean }>();
+      mocks.api.removeQueuedMessage.mockReturnValue(answer.promise);
+      await press();
+      await act(async () => {
+        answer.resolve({ removed: true });
+        await answer.promise;
+        mocks.events!.onQueueUpdated({ session_id: SESSION });
+      });
+      expect(screen.queryByText(words)).toBeNull();
+    });
+
+    it('keeps the words in the draft of the chat he has left meanwhile', async () => {
+      await openChat();
+      await queueIs([held()]);
+      const answer = deferred<{ removed: boolean }>();
+      mocks.api.removeQueuedMessage.mockReturnValue(answer.promise);
+      mocks.api.getSessionDraft.mockResolvedValue({ text: 'begun' });
+      await press();
+      cleanup();
+      await act(async () => answer.resolve({ removed: true }));
+      expect(mocks.api.setSessionDraft).toHaveBeenLastCalledWith(SESSION, `begun ${words}`);
+      expect(mocks.appendText).not.toHaveBeenCalled();
+    });
+
+    it('takes nothing back while the input takes no words', async () => {
+      await openChat();
+      await queueIs([held()]);
+      mocks.canRestoreUnsent.mockReturnValue(false);
+      await press();
+      mocks.canRestoreUnsent.mockReturnValue(true);
+      expect(mocks.api.removeQueuedMessage).not.toHaveBeenCalled();
       expect(screen.getAllByText(words)).toHaveLength(1);
     });
 

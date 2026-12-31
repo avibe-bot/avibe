@@ -4535,24 +4535,37 @@ export const ChatPage: React.FC = () => {
   const recallQueued = useCallback(
     async (item: WorkbenchMessage, heardBy?: string) => {
       const sid = sessionId;
-      if (!sid) return;
+      // An input that takes no words now (a voice take is being written into it) would lose them.
+      if (!sid || (composerRef.current && !composerRef.current.canRestoreUnsent())) return;
       try {
-        const { removed, taken } = await api.removeQueuedMessage(sid, item.id);
-        // Bail if the user switched sessions during the request — otherwise we'd
-        // stage the old row's text into a different session's composer.
-        if (sessionIdRef.current !== sid) return;
+        const { removed, taken } = await api.removeQueuedMessage(sid, item.id, { recall: true });
+        // The user left this chat during the request: the words wait in its draft, not in another chat's composer.
+        if (sessionIdRef.current !== sid || !composerRef.current) {
+          if (!removed || !item.text) return;
+          const { text } = await api.getSessionDraft(sid);
+          const draft = text.trim() ? `${text} ${item.text}` : item.text;
+          api.cacheSessionDraft(sid, draft);
+          await api.setSessionDraft(sid, draft);
+          return;
+        }
         // ``removed: false`` means the row was already gone (double-click, or a
         // concurrent flush/other tab). Don't stage the text — that would requeue
         // a duplicate — just resync the queue.
         if (!removed) {
           if (taken && heardBy) {
-            // It stands where it is. A read now can fall between the queue and the chat, and would take it off the page.
             showToast(t('chat.queue.alreadySeen', { name: heardBy }), 'warning');
+            // It stands where it is, as one a Turn has taken. A read now can fall between the queue and the chat, and
+            // would take it off the page.
+            queueRowsRef.current = queueRowsRef.current.filter((m) => m.id !== item.id);
+            setQueue((prev) => prev.filter((m) => m.id !== item.id));
+            const afterTranscriptRead = transcriptReadGenerationRef.current;
+            setTakenRows((prev) => [...prev.filter(({ row }) => row.id !== item.id), { row: item, afterTranscriptRead }]);
             return;
           }
           void refreshQueue();
           return;
         }
+        queueRowsRef.current = queueRowsRef.current.filter((m) => m.id !== item.id); // A read that lands first must not take it for taken.
         setQueue((prev) => prev.filter((m) => m.id !== item.id));
         // A read of the queue that came first has it as taken by a Turn, and keeps it standing.
         setTakenRows((prev) => (prev.some(({ row }) => row.id === item.id) ? prev.filter(({ row }) => row.id !== item.id) : prev));
