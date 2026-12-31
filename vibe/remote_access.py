@@ -8356,6 +8356,14 @@ def revoke_browser_session_with_cleanup(
 
 def publish_browser_session_revoked(session_id: str) -> None:
     try:
+        # The transport's door closes with the session, not at its next renewal:
+        # the sidecar ends that device's connection and every stream in it.
+        from vibe import direct_rendezvous
+
+        direct_rendezvous.rendezvous.end_session(session_id)
+    except Exception:
+        logger.debug("failed to end a revoked session's direct admission", exc_info=True)
+    try:
         from vibe.sse_broker import broker
 
         broker.publish(
@@ -9204,6 +9212,34 @@ def resolve_current_authorization(
     if allow_refresh:
         return _refresh_authorization_context(config, identity, record, now=current)
     return AuthorizationResolution("unavailable", reason="instance_kind_unavailable")
+
+
+def session_counts_without_asking(config: V2Config, identity: Mapping[str, Any]) -> tuple[bool | None, bool]:
+    """Whether a session would be accepted now, looked at and not used.
+
+    For the renewal of a lasting direct admission. It is the check a request
+    passes (``resolve_current_authorization``: the sign-out register, the
+    binding, the authorization record) on the identity that session last
+    showed, with three differences, all of them "less": it asks avibe.bot
+    nothing and schedules no refresh; it renews no cookie; and it notes no
+    activity. Returns ``(counts, is_owner)``; ``counts`` is ``None`` when it
+    cannot tell without asking (an authorization that has to be refreshed).
+    """
+    now = int(time.time())
+    try:
+        if now >= _session_identity_deadline(config, identity):
+            return False, False
+        resolution = resolve_current_authorization(config, identity, now=now, allow_refresh=False)
+    except Exception:
+        logger.debug("lasting direct admission: session check failed", exc_info=True)
+        return None, False
+    if resolution.state == "unavailable":
+        return None, False
+    if not resolution.current:
+        return False, False
+    from vibe.authorization import context_from_session_payload
+
+    return True, context_from_session_payload(resolution.payload).has_role("owner")
 
 
 async def resolve_current_authorization_async(

@@ -19,7 +19,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
 from vibe.connection_settings import suspend_elapsed
@@ -42,6 +42,12 @@ UNAVAILABLE_RETRY_SECONDS = 60
 _MAX_ADDRESSES = 8
 _MAX_ADMISSIONS = 256
 _MAX_ADMISSIONS_PER_SUBJECT = 8
+# Client keys whose admission this instance renews by itself (``_Lasting``):
+# one for each session, this many for the instance, the oldest dropped first.
+_MAX_LASTING = 32
+# How often the lifecycle asks whether each lasting key's session still counts.
+# Under the sidecar's own 300 seconds, so a missed round ends nothing.
+LASTING_RENEW_SECONDS = 120
 # An endpoint ID is an Ed25519 public key in iroh's canonical lowercase hex.
 _ENDPOINT_ID_RE = re.compile(r"[0-9a-f]{64}")
 _SOCKET_ADDRESS_RE = re.compile(r"(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<v4>[0-9.]+)):(?P<port>[0-9]{1,5})")
@@ -552,6 +558,27 @@ class _Admission:
     connections: dict[int, tuple[float, dict | None]] = field(default_factory=dict)
 
 
+@dataclass
+class _Lasting:
+    """A client key the instance keeps admitted for as long as its session counts.
+
+    The App keeps one transport key and asks for this (``lasting`` in its
+    request). It is given only once that key has itself carried a request of
+    the same signed session through the direct ingress (``carried``): a page
+    that names a key of its choosing gets the ordinary 300 seconds and no more.
+    Nothing here is a credential, and nothing is kept on disk: it ends with the
+    session, with the instance endpoint key, and with the process.
+    """
+
+    subject: str
+    session: tuple[str, str]  # (pairing binding, authenticated browser session)
+    # The session identity of the last request that named the key: what the
+    # renewal asks the session check about. Never renewed by the renewal itself.
+    identity: Mapping[str, Any]
+    is_owner: bool
+    proven: bool = False
+
+
 def key_limited_ttl(retire_at: float | None, ttl: int) -> int:
     """Whole seconds safe to offer on this process's suspend-inclusive clock."""
     return ttl if retire_at is None else max(0, min(ttl, int(retire_at - suspend_elapsed())))
@@ -582,6 +609,8 @@ class DirectRendezvous:
         self._unavailable_reason = "not_running"
         # client endpoint ID -> (subject, admitted_until), oldest first.
         self._admissions: dict[str, _Admission] = {}
+        # client endpoint ID -> the session that keeps it admitted, oldest first.
+        self._lasting: dict[str, _Lasting] = {}
         self._admission_listener: AdmissionListener | None = None
 
     def claim_publisher(self) -> object:
@@ -641,6 +670,7 @@ class DirectRendezvous:
                     for key in self._admissions:
                         self._admission_listener(key, 0, 0)
                 self._admissions.clear()
+                self._lasting.clear()
                 # Never renew a route across a break in admission authority.
                 self._last_dial = None
             self._endpoint = endpoint
@@ -658,13 +688,21 @@ class DirectRendezvous:
         is_owner: bool = False,
         session: tuple[str, str] | None = None,
         session_kind: str | None = None,
+        lasting: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Describe the endpoint to one authenticated session and admit its client."""
+        """Describe the endpoint to one authenticated session and admit its client.
+
+        ``lasting`` is the caller's session identity when its request asked for
+        a lasting admission, else ``None``.
+        """
 
         now = int(self._clock())
         base = {"version": RENDEZVOUS_VERSION, "instance_id": instance_id, "hostname": hostname}
         with self._lock:
             response = self._offer_locked(base, now, subject, client_endpoint_id, is_owner, session, session_kind)
+            if response["status"] == "ready":
+                if self._name_lasting(client_endpoint_id, subject, session, session_kind, is_owner, lasting):
+                    response["client"]["lasting"] = True
             summary = self._log_summary(response, self._generation)
             tick = time.monotonic()
             previous = self._log_callers.pop(subject, None)
@@ -729,6 +767,116 @@ class DirectRendezvous:
             "endpoint": {"id": endpoint.endpoint_id, "addresses": [dict(c) for c in self._candidates], "relay": relay},
             "client": {"endpoint_id": client_endpoint_id, "admitted_until": expires_at},
         }
+
+    def _name_lasting(self, key, subject, session, session_kind, is_owner, identity) -> bool:
+        """Record or refresh the request for a lasting admission; whether it is one now."""
+        entry = self._lasting.get(key)
+        if identity is None or session is None or session_kind != "iphone_app":
+            # Named as an ordinary key. By its own session that changes nothing;
+            # by another one it is no longer that session's key alone.
+            if entry is not None and entry.session != session:
+                del self._lasting[key]
+            return False
+        if entry is not None and entry.session == session and entry.subject == subject:
+            entry.identity, entry.is_owner = dict(identity), is_owner
+            return entry.proven
+        # A request only, until the key carries the session (``carried``). It
+        # replaces this session's earlier request, never its proven key: page
+        # content that names a key of its choosing takes nothing from the App.
+        for other in [k for k, held in self._lasting.items()
+                      if k == key or (held.session == session and not held.proven)]:
+            del self._lasting[other]
+        while len(self._lasting) >= _MAX_LASTING:
+            del self._lasting[next(iter(self._lasting))]
+        self._lasting[key] = _Lasting(subject, session, dict(identity), is_owner)
+        return False
+
+    def carried(self, peer: str, session: tuple[str, str]) -> None:
+        """A request of ``session`` was accepted from transport peer ``peer`` on the direct ingress.
+
+        That is the proof a lasting admission waits for: the key holds a
+        connection of its own and a signed session travelled in it. Called for
+        every such request, so the common case is one dictionary read.
+        """
+        entry = self._lasting.get(peer)
+        if entry is None or entry.proven or entry.session != session:
+            return
+        with self._lock:
+            entry = self._lasting.get(peer)
+            admission = self._admissions.get(peer)
+            if (entry is not None and entry.session == session and admission is not None
+                    and admission.session == session and admission.until > self._clock()
+                    and key_limited_ttl(self._retire_at, 1)):
+                # One key for each session: the one it proved last.
+                for other in [k for k, held in self._lasting.items() if k != peer and held.session == session]:
+                    del self._lasting[other]
+                entry.proven = True
+
+    def lasting_sessions(self, *, publisher: object | None = None) -> list[tuple[str, tuple[str, str], dict[str, Any]]]:
+        """The lasting keys to ask the session check about: (key, session, identity)."""
+        with self._lock:
+            if publisher is not self._publisher or self._endpoint is None:
+                return []
+            now = self._clock()
+            # A request that was never followed by its proof ends with its 300 seconds.
+            for key in [k for k, held in self._lasting.items() if not held.proven
+                        and (k not in self._admissions or self._admissions[k].until <= now)]:
+                del self._lasting[key]
+            return [(key, held.session, dict(held.identity)) for key, held in self._lasting.items() if held.proven]
+
+    def renew_lasting(self, verdicts: Mapping[str, tuple[tuple[str, str], bool | None, bool]], *,
+                      publisher: object | None = None) -> tuple[int, int, int]:
+        """Apply the session check's verdicts: (renewed, ended, could not tell).
+
+        ``verdicts`` maps a key to the session it was asked for, whether that
+        session still counts (``None``: the check could not tell) and whether
+        it is the Owner's. A yes admits for another 300 seconds; a no ends the
+        admission and closes its connections; "cannot tell" renews nothing, so
+        the admission runs out by itself unless a later round can tell.
+        """
+        renewed = ended = unknown = 0
+        now = int(self._clock())
+        with self._lock:
+            endpoint = self._endpoint
+            if publisher is not self._publisher or endpoint is None:
+                return 0, 0, 0
+            ttl = key_limited_ttl(self._retire_at, RENDEZVOUS_TTL_SECONDS)
+            for key, (session, counts, is_owner) in verdicts.items():
+                entry = self._lasting.get(key)
+                if entry is None or not entry.proven or entry.session != session:
+                    continue  # Named anew, or ended, while the check ran.
+                if counts is None:
+                    unknown += 1
+                    continue
+                entry.is_owner = is_owner
+                if not counts or (endpoint.relay_policy == PUBLIC_TRIAL and not is_owner):
+                    ended += 1
+                    self._end(key)
+                    continue
+                if not ttl:
+                    continue
+                renewed += 1
+                notifications = self._admit(key, entry.subject, now + ttl, now, entry.session, "iphone_app")
+                if self._admission_listener is not None:
+                    for endpoint_id, ttl_seconds in notifications:
+                        grant = self._admissions.get(endpoint_id)
+                        self._admission_listener(endpoint_id, ttl_seconds, grant.epoch if ttl_seconds and grant else 0)
+        return renewed, ended, unknown
+
+    def end_session(self, browser_session_id: str) -> int:
+        """A session was signed out: its keys are admitted no longer, and their connections close."""
+        with self._lock:
+            keys = {key for key, held in self._lasting.items() if held.session[1] == browser_session_id}
+            keys.update(key for key, grant in self._admissions.items()
+                        if grant.session is not None and grant.session[1] == browser_session_id)
+            for key in keys:
+                self._end(key)
+            return len(keys)
+
+    def _end(self, key: str) -> None:
+        self._lasting.pop(key, None)
+        if self._admissions.pop(key, None) is not None and self._admission_listener is not None:
+            self._admission_listener(key, 0, 0)
 
     def relay_connected(self) -> bool:
         """Actual validated publication, not the policy selection or an offer/admission."""

@@ -1825,6 +1825,24 @@ def _trusted_browser_author_key() -> str | None:
     return f"avibe:remote:{subject.strip()}"
 
 
+def _note_direct_carrier(identity: dict[str, Any]) -> None:
+    """Tell the rendezvous which transport peer carried this accepted session.
+
+    A client key is admitted for longer than 300 seconds only after it has
+    itself carried a signed session (``DirectRendezvous.carried``). The peer is
+    the ingress's own label for the stream, never anything the request says.
+    """
+    ingress = getattr(request, "direct_ingress", None)
+    if ingress is None:
+        return
+    binding, sid = identity.get("_device_binding"), identity.get("browser_session_id")
+    peer = ingress.get("peer")
+    if isinstance(peer, str) and binding and sid:
+        from vibe import direct_rendezvous
+
+        direct_rendezvous.rendezvous.carried(peer, (binding, sid))
+
+
 def _note_remote_path_use(identity: dict[str, Any], *, owner: bool) -> None:
     """Counts only: which way a remote session's requests arrive (direct_path_use).
 
@@ -3054,6 +3072,7 @@ def enforce_remote_access_cookie():
         g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
+        _note_direct_carrier(identity)
         if remote_access.session_needs_renewal(
             payload,
             instance_kind=config.remote_access.vibe_cloud.instance_kind,
@@ -9939,6 +9958,9 @@ def direct_rendezvous():
                 pass  # Optional diagnostic; don't deny an otherwise valid offer.
         result = rendezvous_state.rendezvous.offer(
             session=registered_session, session_kind=session_kind,
+            # Asked for by the App that keeps its transport key (the contract's
+            # "Lasting admission"). The identity is what its renewal will ask about.
+            lasting=identity if registered_session is not None and payload.get("lasting") is True else None,
             is_owner=auth is not None and auth.has_role("owner"),
             instance_id=instance_id,
             hostname=hostname,
@@ -11825,6 +11847,7 @@ def api_session():
                 context = context_from_session_payload(payload)
                 # This route passes no gate; it is the page's routine session check.
                 _note_remote_path_use(identity, owner=context.is_instance_owner)
+                _note_direct_carrier(identity)
                 response = jsonify(
                     {
                         "remote": True,
