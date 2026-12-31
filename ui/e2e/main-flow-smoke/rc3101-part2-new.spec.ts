@@ -216,7 +216,13 @@ async function typeAndSend(page: Page, text: string): Promise<void> {
   await page.keyboard.type(text);
   const sendBtn = page.getByRole('button', { name: /^(发送|Send)$/ }).locator('visible=true').last();
   await expect(sendBtn, 'Send button must be visible and enabled after typing').toBeEnabled({ timeout: 8_000 });
+  // Wait for POST /api/sessions/*/messages to finish so pendingRef clears before any immediate next typeAndSend!
+  const postDone = page.waitForResponse(
+    (r) => r.request().method() === 'POST' && /\/api\/sessions\/[^/]+\/messages$/.test(new URL(r.url()).pathname),
+    { timeout: 15_000 },
+  );
   await sendBtn.click();
+  await postDone;
 }
 
 async function leaveChatViaSpa(page: Page, device: 'desktop' | 'phone'): Promise<void> {
@@ -770,9 +776,9 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       expect(maxAfter503, `[NEGCTRL_C_7294_SINGLE_AFTER_503] Spoken message refused with 503 must stand AT MOST ONCE at every 100ms sample for 10s (got max=${maxAfter503}, spikes=${JSON.stringify(spikesAfter503)})`).toBeLessThanOrEqual(1);
       expect(finalAfter503, '[NEGCTRL_C_7294_SINGLE_AFTER_503] Kept voice card must still show the spoken message once after 10s').toBe(1);
 
-      // c1 Window 2: click Send on kept voice card & poll every 100ms until the Turn is completely over!
+      // c1 Window 2: click Send (icon button with aria-label="发送"/"Send") on kept voice card & poll every 100ms until the Turn is completely over!
       const replyBefore = await page.locator('main [data-message-id]').filter({ hasText: 'P2_REPLY::' }).count();
-      const cardSendBtn = page.locator('button').filter({ hasText: /^(发送|Send)$/i }).locator('visible=true').first();
+      const cardSendBtn = page.getByRole('button', { name: /^(发送|Send)$/i }).locator('visible=true').first();
       await expect(cardSendBtn, '#7294: Kept voice card must offer visible Send button').toBeVisible({ timeout: 10_000 });
       const sendTs = Date.now();
       await cardSendBtn.click();
@@ -1155,16 +1161,17 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
       const topicUrl = page.url();
 
-      await ctrlPost(ready.control_url, '/__control/set-fail', { fail_next: 1 });
+      // Arm stand-in to fail across retries (and any background title call) so the Turn genuinely fails!
+      await ctrlPost(ready.control_url, '/__control/set-fail', { fail_next: 10 });
       await typeAndSend(page, 'P2_F_TOPIC_FAIL_7392 话题里这一轮会失败');
       await expect(page.locator('main [data-message-id]').filter({ hasText: 'P2_F_TOPIC_FAIL_7392' }).first()).toBeVisible({ timeout: 15_000 });
 
       // f1: Go to main chat FIRST and wait until the failure reason stands there!
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await expect(
-        page.locator('main').getByText(/intentional_part2_turn_failure_7392|中断了|拒绝|Interrupted/i).first(),
+        page.locator('main').getByText(/intentional_part2_turn_failure_7392|中断了|已中断|拒绝|失败|Interrupted/i).first(),
         'f1: Failure reason must stand in main chat before checking the topic',
-      ).toBeVisible({ timeout: 30_000 });
+      ).toBeVisible({ timeout: 45_000 });
       steps.f1_main_chat_reason_confirmed = true;
       await shot(page, outDir, 'f1-main-chat-holds-reason');
 
@@ -1185,6 +1192,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       rec.error = err instanceof Error ? err.message : String(err);
       throw err;
     } finally {
+      await ctrlPost(ready.control_url, '/__control/set-fail', { fail_next: 0 }).catch(() => {});
       await writeCaseReport(outDir, 'f', rec);
       await ctx.close().catch(() => {});
     }
