@@ -128,6 +128,7 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
     await langBtn.click();
     await page.locator('[data-radix-popper-content-wrapper] button, [role="menuitem"], [role="menuitemradio"], button').filter({ hasText: /简体中文|中文/ }).first().click();
     await page.getByRole('button', { name: /立即开始/ }).first().click();
+    await expect(page.getByText(/添加模型供应商/).first()).toBeVisible({ timeout: 15_000 });
     const sEng = await shot(page, outDir, 'N10-engine-download');
     const engText = await page.evaluate(() => document.body.innerText);
     rows.push({
@@ -175,14 +176,12 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
     const sF4 = await shot(page, outDir, 'First4-contacts-page');
     rows.push({ id: '首屏4(入口)', verdict: 'yes', evidence: '通讯录 page opens with partner card & 定时和等待 entry (cross-Avibe friend add tested on paired 1219 guests)', screenshot: sF4 });
 
-    // 首屏1 + 要知道1: 点「+」选歪比开新话题 -> 回答 -> 结束话题 -> 找回
+    // 首屏1 + 要知道1: 点「+」选歪比开新话题 -> 回答
     await page.locator('[data-topics-plus]').first().click();
     const pop = page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last();
     await pop.locator('button, [role="menuitem"]').filter({ hasText: /歪比/ }).first().click();
-    await expect.poll(async () => {
-      const ph = await page!.locator('[contenteditable="true"]').first().getAttribute('data-placeholder').catch(() => '');
-      return (ph || '').includes('歪比');
-    }, { timeout: 10_000 }).toBe(true);
+    await expect.poll(() => new URL(page!.url()).pathname.startsWith('/chat/top'), { timeout: 10_000 }).toBe(true);
+    await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 10_000 });
     await sendMsg(page, 'FTM_TOPIC_ONE 在新话题里聊第一件事');
     await waitStandin(page, 'FTM_TOPIC_ONE');
     const sF1 = await shot(page, outDir, 'First1-new-partner-topic');

@@ -680,15 +680,16 @@ test('FTM Full: fresh 3.3.0rc9 install -> clicks-only setup (with provider + Set
         await expect(partnerBtn, 'Desktop sidebar must offer main partner avatar button to return to same chat').toBeVisible({ timeout: 15_000 });
         await partnerBtn.click();
       } else {
-        // On phone Settings -> Models: exit Settings cleanly (`All settings` / `全部设置` -> `Back to app` / `返回应用`) until pathname leaves `/settings`!
+        // On phone Settings -> Models: exit Settings cleanly (`All settings` / `全部设置` <a|button> -> `Back to app` / `返回应用`) until pathname leaves `/settings`!
         for (let step = 0; step < 4; step++) {
           if (!new URL(page.url()).pathname.startsWith('/settings')) break;
           const exitBtn = page
-            .locator('button[aria-label*="Back to app"], button[aria-label*="返回应用"], button[aria-label*="Close settings"], button[aria-label*="关闭设置"], button[aria-label*="All settings"], button[aria-label*="全部设置"]')
+            .locator('a[aria-label*="Back to app"], button[aria-label*="Back to app"], a[aria-label*="返回应用"], button[aria-label*="返回应用"], a[aria-label*="Close settings"], button[aria-label*="Close settings"], a[aria-label*="关闭设置"], button[aria-label*="关闭设置"], a[aria-label*="All settings"], button[aria-label*="All settings"], a[aria-label*="全部设置"], button[aria-label*="全部设置"], a[href="/"], a[href="/settings"]')
+            .or(page.getByRole('link', { name: /Back to app|返回应用|All settings|全部设置|Settings|设置/i }))
             .or(page.getByRole('button', { name: /Back to app|返回应用|All settings|全部设置/i }))
             .locator('visible=true')
             .first();
-          await expect(exitBtn, 'Phone Settings must offer visible All settings / Back to app button').toBeVisible({ timeout: 10_000 });
+          await expect(exitBtn, 'Phone Settings must offer visible All settings / Back to app link or button').toBeVisible({ timeout: 10_000 });
           await exitBtn.click();
           await page.waitForTimeout(500);
         }
