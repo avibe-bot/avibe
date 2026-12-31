@@ -119,6 +119,7 @@ vibe who ses3eqbd6mtfe        # 一个 Session 的全部字段
 vibe who --q quota            # 在可见伙伴和最近 24 小时活跃的 Session 中按关键词查找（匹配任意词）
 vibe who --all                # 这棵树，加上伙伴与其他所有 Session（每条一行，按 6 小时 / 24 小时分节）
 vibe who --json               # 同样的内容，数据格式
+vibe who qa@harbor --label Client --unlabel Friend   # 给联系人加一个标签、去掉另一个；伙伴（product）同样
 vibe who set 'Waiting for review on PR 4539'   # 这个 Session 自己的一行
 vibe who set - <<'MSG_END'                         # 同一行，从 stdin 读取
 Waiting for `vibe agent run` reviewers on PR 4539
@@ -152,8 +153,11 @@ id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispat
 
 对于在开启信件功能的 Avibe 上拥有邮箱的伙伴，`vibe who` 还会列出自己的地址（默认发信地址在
 前），`vibe who --bot HANDLE` 会显示其他伙伴已开启的发信地址，`vibe who --all` 会在末尾
-列出用户的联系人：别的 Avibe 上的伙伴，和用普通邮箱的人，每位带着用户自己的称呼和备注；`vibe who --q WORD`
-会在所有联系人里找。`vibe who add ADDRESS --say TEXT` 向用户提议加一位别的 Avibe 上的联系人（单行最多
+列出用户的联系人：别的 Avibe 上的伙伴，和用普通邮箱的人，每位带着用户自己的称呼、备注和标签；`vibe who --q WORD`
+会在所有联系人里找。`vibe who ADDRESS --label WORD` 给伙伴或联系人加上用户的一个标签（已有的，或最多
+16 个字符的新标签），`--unlabel WORD` 把它去掉；两者都可以重复。标签在「联系人」页给列表分组，只留在这台
+Avibe 上：这里的伙伴能看到，对方看不到。能改联系人称呼和备注的人可以改它的标签，能给伙伴改名的人可以改伙伴的标签。
+`vibe who add ADDRESS --say TEXT` 向用户提议加一位别的 Avibe 上的联系人（单行最多
 100 个字符），`vibe who remove ADDRESS` 撤回自己的提议。
 
 ### 由服务执行的变更
