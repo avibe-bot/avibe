@@ -184,7 +184,7 @@ def forget(conn, session_ids, *, binding: str, subject: str | None, device_id: s
         chosen.append(known.c.device_id == device_id)
     if keep:
         chosen.append(known.c.session_id.is_distinct_from(keep))
-    ended = list(conn.scalars(select(known.c.key).where(known.c.standing != GONE, or_(known.c.session_id.in_(session_ids), and_(*chosen)))))
+    ended = list(conn.scalars(select(known.c.key).where(known.c.standing.in_(_CAME_IN), or_(known.c.session_id.in_(session_ids), and_(*chosen)))))
     conn.execute(mails.delete().where(mails.c.device_key.in_(ended)))
     conn.execute(known.update().where(known.c.key.in_(ended)).values(standing=GONE, session_id=None))
 

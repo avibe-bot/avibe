@@ -243,6 +243,19 @@ def test_what_ends_a_yes(install, monkeypatch, his):  # noqa: F811
     assert sign_in(monkeypatch, install, gone).headers["Location"].startswith("/new-device/wait"), "not here for 400 days"
 
 
+def test_signing_out_the_others_ends_every_yes_and_answers_nobody_who_waits(install, monkeypatch, his):  # noqa: F811
+    laptop, stranger = knock(install, monkeypatch), knock(install, monkeypatch)
+    answer(his, waiting(his)[0]["id"], True)
+    sign_in(monkeypatch, install, laptop)
+    with get_cached_sqlite_engine().begin() as conn:  # Its sign-in ran out: it stays known, until somebody signs it out.
+        conn.execute(remote_device_sessions.delete().where(remote_device_sessions.c.session_id != conn.scalar(
+            select(remote_known_devices.c.session_id).order_by(remote_known_devices.c.first_at).limit(1))))
+    assert sign_out(his, "sign-out-others").status_code == 200
+    assert is_in(his) and stands(stranger)["state"] == "waiting" and len(waiting(his)) == 1
+    lapse(laptop)
+    assert sign_in(monkeypatch, install, laptop).headers["Location"].startswith("/new-device/wait")
+
+
 def test_a_session_that_an_older_version_gave_a_new_device_does_not_count(install, monkeypatch, his):  # noqa: F811
     """Back on 3.2.14 nobody asks. When this version returns, whoever came in meanwhile has to be confirmed."""
     stranger = new_browser()
