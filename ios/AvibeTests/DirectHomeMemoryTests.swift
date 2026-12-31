@@ -217,6 +217,51 @@ final class DirectHomeMemoryTests: XCTestCase {
         XCTAssertNil(launch().remembered(for: home, host: host))
     }
 
+    func testTheMarkOfWhatAPathCarriedOutlivesTheRecordAndEndsWithTheYesTheCleaningOrTheKey() throws {
+        // Gate deputy on 34b51d96: whoever answers on a path from memory can end it before the
+        // public name's word comes. What says that it carried must not end with the path.
+        let other = DirectEndpointID(bytes: Data(repeating: 0xBB, count: 32))!
+        let keys = remembering()
+        XCTAssertNil(keys.carried(for: home))
+        XCTAssertTrue(keys.markCarried(endpoint, for: home))
+        XCTAssertTrue(keys.markCarried(endpoint, for: home))
+        // It is there after a new launch, and after the record is forgotten: by the public name's
+        // no, by an answer without a direct path, by a sign-in that is asked for.
+        XCTAssertEqual(launch().carried(for: home), endpoint)
+        launch().reject(endpoint, for: home)
+        XCTAssertNil(launch().remembered(for: home, host: host))
+        XCTAssertEqual(launch().carried(for: home), endpoint)
+        launch().forget(home)
+        XCTAssertEqual(launch().carried(for: home), endpoint)
+        // Remembering an endpoint again does not take it away; nor does a yes for another one.
+        XCTAssertTrue(launch().remember(offer(endpoint: other), for: home, host: host))
+        launch().confirmed(other, for: home)
+        XCTAssertEqual(launch().carried(for: home), endpoint)
+        // The public name's yes for it does, with or without a record of it.
+        launch().confirmed(endpoint, for: home)
+        XCTAssertNil(launch().carried(for: home))
+        XCTAssertNotNil(launch().remembered(for: home, host: host))
+        // So does the cleaning of the page.
+        XCTAssertTrue(launch().markCarried(other, for: home))
+        launch().unmarkCarried(for: home)
+        XCTAssertNil(launch().carried(for: home))
+        // Where it cannot be written, it does not stand: the path has to wait for the yes.
+        keychain.status = errSecInteractionNotAllowed
+        XCTAssertFalse(launch().markCarried(endpoint, for: home))
+        keychain.status = nil
+        keychain.failsWrites = true
+        XCTAssertFalse(launch().markCarried(endpoint, for: home))
+        keychain.failsWrites = false
+        XCTAssertNil(launch().carried(for: home))
+        // It ends with the key: signing out, and a list that no longer names the instance.
+        for event in [HealthAccountEvent.signedOut(explicit: true), .authenticated(accountID: "acct_1", instanceIDs: ["inst_9"])] {
+            let again = remembering()
+            XCTAssertTrue(again.markCarried(endpoint, for: home))
+            again.accountEvent(event)
+            XCTAssertNil(launch().carried(for: home))
+        }
+    }
+
     func testAnAddressOrARelayThisBuildWouldNotTakeFromAnAnswerIsNotTakenFromMemory() throws {
         let keys = remembering()
         let name = try XCTUnwrap(keychain.items.keys.first)

@@ -64,6 +64,18 @@ struct DirectIrohMemory {
     /// is still the one remembered. Called for every such no, also one that
     /// arrives after the selection it was asked for has ended.
     var reject: @MainActor (DirectIrohSelection, DirectEndpointID) -> Void
+    /// The endpoint a path from memory has carried to since the public name
+    /// last said yes for it, or nil. Kept with the App's keys, so it is
+    /// there after the path, the stay and the App's process have ended.
+    var carried: @MainActor (DirectIrohSelection) -> DirectEndpointID?
+    /// A path from memory is about to carry to this endpoint without the
+    /// public name's yes of this stay: marked, before its first stream.
+    /// Returns whether the mark stands; where it does not, the path waits.
+    var carrying: @MainActor (DirectIrohSelection, DirectEndpointID) -> Bool
+    /// The mark is taken away: the page was cleaned and loaded again, or an
+    /// answer that came by the public origin named the marked endpoint. (The
+    /// public name's yes takes it away by itself.)
+    var unmark: @MainActor (DirectIrohSelection) -> Void
     /// Asks the public name whether it still leads to this endpoint ID.
     var confirm: @Sendable (_ host: String, DirectEndpointID) async -> DirectHomeConfirmation
     /// The public name said yes.
@@ -72,10 +84,14 @@ struct DirectIrohMemory {
     var dialledLocally: @MainActor () -> Void
     /// A dial ended without a link.
     var fault: @MainActor (DirectDialFault, DirectDialSource) -> Void
-    /// The public name said no while a path from memory was usable: that
-    /// path is closed, and the page it may have been loaded over is to be
-    /// loaded again, from where the public name leads.
-    var notHome: @MainActor (DirectIrohSelection) -> Void = { _ in }
+    /// What a path brought into the page did not come from the instance, or
+    /// cannot be told to have: the path is closed already, and everything in
+    /// the page's store that can hold code is to be removed and the page
+    /// loaded again, from where the public name leads. `cleaned` is called
+    /// once the removal is done.
+    var notHome: @MainActor (DirectIrohSelection, _ cleaned: @escaping @MainActor () -> Void) -> Void = { _, cleaned in
+        cleaned()
+    }
 }
 
 /// The tags one direct stream is opened under.
@@ -438,6 +454,13 @@ final class DirectIrohTransport {
     /// may have travelled over this very path: it cannot vouch for the
     /// path, replace it, or end the questions about it.
     private var pathAwaitsYes = false
+    /// The endpoint a path from memory has carried to since the public
+    /// name's last yes for it (`DirectIrohMemory.carried`), in this stay or
+    /// before it. While it stands the public name is asked about it also
+    /// when no path is open, and its no, or an answer that is neither, has
+    /// the page cleaned and loaded again.
+    private var marked: DirectEndpointID?
+    private var markIsRead = false
     /// Where the dial under way, or the live path, got its endpoint: from
     /// memory until an accepted answer has named the same endpoint.
     private var dialSource = DirectDialSource.answer
@@ -597,6 +620,8 @@ final class DirectIrohTransport {
         selectionKey = nil
         selectionKeyIsKept = false
         memoryTried = false
+        marked = nil
+        markIsRead = false
         // The history speaks for one selection (one instance, one account).
         attempts.removeAll()
         counts = DirectPathCounts()
@@ -783,7 +808,13 @@ final class DirectIrohTransport {
             return
         }
         selectionKey = key
+        if !markIsRead {
+            // Once for a stay: the Keychain may have been shut before.
+            markIsRead = true
+            marked = memory?.carried(selection)
+        }
         startFromMemory(selection, key: key)
+        askAboutMark()
         stamp += 1
         let token = stamp
         fetchStamp = token
@@ -914,6 +945,20 @@ final class DirectIrohTransport {
                 Self.logger.info("Direct transport: the answer does not name the endpoint that was dialled from memory")
                 closePathAndAskAfresh(selection)
                 return
+            }
+            if let stood = marked, !pathAwaitsYes {
+                // This answer did not travel over a path that awaits the
+                // public name's yes: it came by the public origin, or over
+                // a path the public name has confirmed. It settles what a
+                // path from memory carried before: from the instance, if it
+                // names that endpoint; otherwise the page is cleaned and
+                // loaded again.
+                if offer.endpointID == stood {
+                    marked = nil
+                    memory?.unmark(selection)
+                } else {
+                    cleanThePage(selection)
+                }
             }
             if dialledFromMemory, lease?.offer.endpointID != offer.endpointID {
                 if dialStamp != nil || held != nil {
@@ -1089,7 +1134,7 @@ final class DirectIrohTransport {
         }
         switch publicWord {
         case .current?, .unreachable?, .silence?:
-            install(link, under: accepted, source: source)
+            carryFromMemory(link, under: accepted)
             return
         case .alive?, .another?:
             // The public origin answered and did not say yes: this path is
@@ -1138,7 +1183,50 @@ final class DirectIrohTransport {
             return
         }
         held = nil
-        install(waiting.link, under: waiting.lease, source: .memory)
+        carryFromMemory(waiting.link, under: waiting.lease)
+    }
+
+    /// A path from memory begins to carry. Without the public name's yes of
+    /// this stay that is marked first, where it outlives the path, the stay
+    /// and the App's process: whoever answers on the path could end it
+    /// before the public name's word comes, and what the path brought into
+    /// the page would stay. Where the mark cannot be written, the path waits
+    /// for the yes.
+    private func carryFromMemory(_ link: Link, under accepted: Lease) {
+        if !confirmedThisStay {
+            guard let selection, memory?.carrying(selection, accepted.offer.endpointID) == true else {
+                Self.logger.info("Direct transport: the remembered path cannot be marked and waits for the public name")
+                lease = accepted
+                held = (link, accepted)
+                return
+            }
+            marked = accepted.offer.endpointID
+        }
+        install(link, under: accepted, source: .memory)
+    }
+
+    /// Asks the public name about the marked endpoint when nothing else is
+    /// asking: the word is owed also when no path is open.
+    private func askAboutMark() {
+        if let marked, confirmStamp == nil, confirmTimer == nil {
+            askPublicName(marked)
+        }
+    }
+
+    /// What a path brought into the page is not the instance's, or cannot
+    /// be told to be: cleaned and loaded again, once. The mark goes when the
+    /// removal is done, unless a path has been marked anew meanwhile.
+    private func cleanThePage(_ selection: DirectIrohSelection) {
+        guard let memory else {
+            return
+        }
+        let hadMark = marked != nil
+        marked = nil
+        memory.notHome(selection) { [weak self] in
+            if hadMark, self?.marked == nil {
+                memory.unmark(selection)
+            }
+        }
     }
 
     /// The held path is closed without ever having carried anything.
@@ -1169,8 +1257,8 @@ final class DirectIrohTransport {
             return
         }
         dropLease()
-        if carried {
-            memory?.notHome(selection)
+        if carried || marked != nil {
+            cleanThePage(selection)
         }
         startFetch()
     }
@@ -1249,6 +1337,12 @@ final class DirectIrohTransport {
                 pathLacksYes = false
                 pathAwaitsYes = false
                 memoryBeganAt = nil
+            }
+            if marked == endpointID {
+                // The yes stands for what a path to it has carried, too.
+                marked = nil
+            }
+            if aboutThePath {
                 releaseHeld()
             }
         case .another:
@@ -1260,6 +1354,12 @@ final class DirectIrohTransport {
             // its answer is not to be believed.
             Self.logger.info("Direct transport: the public name no longer leads to the remembered endpoint")
             guard aboutThePath, session != nil || dialStamp != nil || held != nil else {
+                // No path is open. If one carried to this endpoint before,
+                // in this stay or an earlier one, and had no yes since, the
+                // page is cleaned and loaded again now.
+                if marked == endpointID {
+                    cleanThePage(selection)
+                }
                 return
             }
             if dialStamp != nil || held != nil, dialSource == .memory {
@@ -1282,12 +1382,18 @@ final class DirectIrohTransport {
             // else stands there). Nothing is moved or forgotten, and a path
             // that was waiting for a yes is not used: the public origin is
             // there to carry.
-            if aboutThePath, pathLacksYes, session != nil {
-                // A path that carries on the public name's silence ends
-                // when the public origin answers and still does not say
-                // yes: closed as after a no, and nothing is forgotten.
-                Self.logger.info("Direct transport: the public name answers and does not confirm the path that carried without its word")
-                closePathAndAskAfresh(selection)
+            if marked == endpointID {
+                // A path has carried to this endpoint without the public
+                // name's yes, and the public origin now answers and still
+                // does not say yes: as after a no, a path to it is closed
+                // and the page cleaned and loaded again. Nothing is
+                // forgotten.
+                Self.logger.info("Direct transport: the public name answers and does not confirm what carried without its word")
+                if aboutThePath, session != nil || dialStamp != nil || held != nil {
+                    closePathAndAskAfresh(selection)
+                } else {
+                    cleanThePage(selection)
+                }
                 return
             }
             if aboutThePath, publicWord == nil {
@@ -1303,11 +1409,15 @@ final class DirectIrohTransport {
         }
         // While a path to this endpoint stays open, the public name is asked
         // again; not when what this answer led to ended the question itself.
-        guard aboutThePath, confirmStamp != nil, session != nil || dialStamp != nil else {
+        // The same while a mark stands for it, path or no path.
+        let pathIsOpen = aboutThePath && (session != nil || dialStamp != nil || held != nil)
+        guard confirmStamp != nil, pathIsOpen || marked == endpointID else {
             return
         }
-        // Sooner while the path carries, or is about to, without the public name's word.
-        let withoutWord = pathLacksYes || (dialStamp != nil && dialSource == .memory && publicWord != .current)
+        // Sooner while a path carries, or is about to, without the public
+        // name's yes, and while a mark waits for its word.
+        let withoutWord = pathLacksYes || marked != nil
+            || (dialStamp != nil && dialSource == .memory && publicWord != .current)
         let again = withoutWord ? timing.confirmWithoutWordSeconds : timing.confirmEverySeconds
         confirmTimer = scheduler.schedule(after: again) { [weak self] in
             guard let self else {
@@ -1318,6 +1428,11 @@ final class DirectIrohTransport {
             // own: the session keeps the answer it was made under.
             if self.session != nil, let live = self.lease?.offer, live.isLasting || self.pathAwaitsYes {
                 self.askPublicName(live.endpointID)
+            } else if let waiting = self.held {
+                // A path that could not be marked still waits for its yes.
+                self.askPublicName(waiting.lease.offer.endpointID)
+            } else if let marked = self.marked {
+                self.askPublicName(marked)
             }
         }
     }
@@ -1927,9 +2042,11 @@ final class DirectIrohTransport {
             return
         }
         // The path is gone: its question to the public name goes with it
-        // (a no still on its way is not lost: `askPublicName`).
+        // (a no still on its way is not lost: `askPublicName`). If it
+        // carried without a yes, the word is still owed, and asked for.
         endPublicWord()
         dialSource = .answer
+        askAboutMark()
         cancelFetch()
         if retryNow {
             failures = 0
@@ -2253,9 +2370,11 @@ final class DirectIrohTransport {
         settleMemoryFault(answered: nil)
         dialSource = .answer
         // Nothing is live any more: the return chooses its key anew, so a
-        // stay that began with the iPhone locked takes the kept key then.
+        // stay that began with the iPhone locked takes the kept key then,
+        // and reads the mark again.
         selectionKey = nil
         selectionKeyIsKept = false
+        markIsRead = false
         network.stop()
         _ = endSessionReportingLoss(.lostToBackground)
     }

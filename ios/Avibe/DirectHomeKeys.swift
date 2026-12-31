@@ -107,9 +107,15 @@ struct DirectHomeState: Codable, Equatable {
     var keys: [String: DirectHomeKey] = [:]
     /// Absent in an item written before endpoints were remembered.
     var homes: [String: DirectHomeRecord]?
+    /// The endpoint ID (hex) a path from memory has carried to since the
+    /// public name last said yes for it, by binding. It outlives the record:
+    /// while it stands, what that path brought into the page is unconfirmed,
+    /// and the public name's no for it has the page cleaned and loaded again
+    /// whenever it comes.
+    var carried: [String: String]?
 
     var isEmpty: Bool {
-        keys.isEmpty && (homes ?? [:]).isEmpty
+        keys.isEmpty && (homes ?? [:]).isEmpty && (carried ?? [:]).isEmpty
     }
 }
 
@@ -364,11 +370,53 @@ final class DirectHomeKeys {
 
     /// The public name said `endpointID` is the one it leads to.
     func confirmed(_ endpointID: DirectEndpointID, for binding: DirectHomeBinding) {
-        guard var state = settled(), var record = state.homes?[binding.name], record.endpointID == endpointID.hex else {
+        guard var state = settled() else {
             return
         }
-        record.confirmedAt = now().timeIntervalSince1970
-        state.homes?[binding.name] = record
+        let before = state
+        if var record = state.homes?[binding.name], record.endpointID == endpointID.hex {
+            record.confirmedAt = now().timeIntervalSince1970
+            state.homes?[binding.name] = record
+        }
+        // The yes also stands for what a path to this endpoint has carried.
+        if state.carried?[binding.name] == endpointID.hex {
+            state.carried?[binding.name] = nil
+        }
+        if state != before {
+            try? store.save(state)
+        }
+    }
+
+    /// A path from memory is about to carry to `endpointID` without the
+    /// public name's yes of this stay. Written before its first stream.
+    /// Returns whether the mark stands: where it cannot be written (the
+    /// Keychain is shut), the path must wait for the yes.
+    func markCarried(_ endpointID: DirectEndpointID, for binding: DirectHomeBinding) -> Bool {
+        guard var state = settled() else {
+            return false
+        }
+        if state.carried?[binding.name] == endpointID.hex {
+            return true
+        }
+        var carried = state.carried ?? [:]
+        carried[binding.name] = endpointID.hex
+        state.carried = carried
+        return (try? store.save(state)) != nil
+    }
+
+    /// The endpoint a path from memory has carried to since the public
+    /// name's last yes for it, or nil.
+    func carried(for binding: DirectHomeBinding) -> DirectEndpointID? {
+        settled()?.carried?[binding.name].flatMap { DirectEndpointID(hex: $0) }
+    }
+
+    /// The page was cleaned and loaded again by the public name, or an
+    /// answer that came by the public origin named the endpoint.
+    func unmarkCarried(for binding: DirectHomeBinding) {
+        guard var state = settled(), state.carried?[binding.name] != nil else {
+            return
+        }
+        state.carried?[binding.name] = nil
         try? store.save(state)
     }
 
@@ -472,6 +520,7 @@ final class DirectHomeKeys {
             }
             kept.keys = kept.keys.filter { name, _ in stays(name) }
             kept.homes = kept.homes?.filter { name, _ in stays(name) }
+            kept.carried = kept.carried?.filter { name, _ in stays(name) }
         }
         if kept != state {
             guard (try? store.save(kept)) != nil else {
@@ -495,6 +544,9 @@ extension DirectIrohMemory {
             remember: { keys.remember($1, for: binding($0), host: $0.host) },
             forget: { keys.forget(binding($0)) },
             reject: { keys.reject($1, for: binding($0)) },
+            carried: { keys.carried(for: binding($0)) },
+            carrying: { keys.markCarried($1, for: binding($0)) },
+            unmark: { keys.unmarkCarried(for: binding($0)) },
             confirm: { host, endpointID in await confirmer.confirm(host: host, endpointID: endpointID) },
             confirmed: { keys.confirmed($1, for: binding($0)) },
             dialledLocally: { keys.noteLocalDial() },

@@ -4643,26 +4643,32 @@ final class AppModel: ObservableObject {
         return runtimeController.livePrimaryWebView
     }
 
-    /// The public name said the endpoint the App remembered for `selection`
-    /// is not the instance's (`DirectIrohMemory.notHome`): the path to it is
-    /// closed already, and the page, which may have been loaded over it, is
-    /// loaded again where it is. That load can only go by the public name.
-    /// Only for the runtime that is selected and shown, like the rendezvous.
-    ///
-    /// Before that load, everything in the page's store that can hold code
-    /// goes (the HTTP caches, fetch caches, service workers), and the App's
-    /// own stored copy of the page: what answered on the closed path may
-    /// have left some. What he wrote stays: local
+    /// What a path from memory brought into the page of `selection` did not
+    /// come from the instance, or cannot be told to have
+    /// (`DirectIrohMemory.notHome`). The path is closed already. Everything
+    /// in the page's store that can hold code goes (the HTTP caches, fetch
+    /// caches, service workers), and the App's own stored copy of the page;
+    /// then the page, if it is the one shown, is loaded again where it is,
+    /// which can only go by the public name. What he wrote stays: local
     /// storage and databases are not touched.
-    func reloadPageAfterFormerEndpoint(for selection: DirectIrohSelection) {
-        guard directRendezvousWebView(for: selection) != nil else {
+    ///
+    /// `cleaned` is called when the removal is done. It is not called while
+    /// the store of `selection` is not the one in use: nothing was removed
+    /// then, and the caller keeps what it knows for a later stay.
+    func reloadPageAfterFormerEndpoint(
+        for selection: DirectIrohSelection,
+        cleaned: @escaping @MainActor () -> Void = {}
+    ) {
+        guard
+            let target = directPathController?.selectedTarget,
+            DirectIrohSelection(target) == selection,
+            target.storeIdentifier == websiteDataStore.identifier
+        else {
             return
         }
         // The App's own copy of the page, which a cold start would show
         // before any load.
-        if let runtime = directPathController?.selectedTarget?.runtime {
-            runtimePageCacheAccess(for: runtime)?.remove()
-        }
+        runtimePageCacheAccess(for: target.runtime)?.remove()
         let store = websiteDataStore.dataStore
         Task { @MainActor [weak self] in
             let removal = Task { @MainActor in
@@ -4679,6 +4685,7 @@ final class AppModel: ObservableObject {
             }
             await removal.value
             early.cancel()
+            cleaned()
             // Always after the removal, also when the page was loaded
             // meanwhile: that load may have been served by what was still
             // there.
