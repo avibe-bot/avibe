@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from sqlalchemy import select
 from storage import device_guard, device_passkeys as passkeys
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_device_passkey_asks as asks, remote_device_passkeys, remote_known_devices as known, remote_new_device_mails as mails
-from tests.helpers.passkey import Passkey, raw
+from tests.helpers.passkey import Passkey, raw, text
 from tests.test_device_guard import HERE, answer, his as his, is_in, knock, put_guard, sign_in, stands
 from tests.test_instance_device_registry import ORIGIN, install as install, listing
 from tests.test_known_devices import DAY, fresh as fresh, kinds, new_browser, owed, rows, run_notices
@@ -217,8 +218,40 @@ def test_an_answer_whose_word_was_lost_is_told_the_same(install, monkeypatch, db
     assert db.prove(browser, lured) == ("stray", None)
 
 
-def test_without_any_key_nothing_that_is_brought_is_a_warning(install, monkeypatch, db):  # noqa: F811
-    assert db.prove("nobody", signed(Passkey(), b"x" * 32)) == ("none", None)
+def made_up():
+    said = {"clientDataJSON": text(json.dumps({"challenge": text(b"x" * 32)}).encode()), "authenticatorData": text(b"a"), "signature": text(b"s")}
+    return {"rawId": text(b"k" * 20), "type": "public-key", "response": said}
+
+
+def test_a_made_up_answer_warns_nobody(install, monkeypatch, db):  # noqa: F811
+    assert db.prove("nobody", signed(Passkey(), b"x" * 32)) == ("none", None), "no key at all"
+    key = Passkey(aaguid="00000000-0000-0000-0000-000000000000", count=4)
+    db.make(key)
+    real = signed(key, b"x" * 32)
+    for invented in (made_up(), signed(Passkey(), b"x" * 32), {**real, "response": {**real["response"], "signature": text(b"s")}}):
+        assert db.prove("nobody", invented) == ("none", None)
+    # His own touch for a question that was replaced meanwhile is a sign, also of a key that counts.
+    knock(install, monkeypatch)
+    about, browser = db.waits()
+    led = signed(key, db.ask(about, browser))
+    db.ask(about, browser)
+    assert db.prove("nobody", led) == ("stray", None) and db.standing(about) == "waiting"
+
+
+def test_who_changes_nothing_takes_no_writers_place(install, monkeypatch, his, here):  # noqa: F811
+    from vibe import ui_server
+
+    make_here(here(), Passkey())
+    told = []
+    monkeypatch.setattr(ui_server, "_tell_devices_waiting", lambda: told.append(1))
+    writer = sqlite3.connect(get_cached_sqlite_engine().url.database, isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")
+    try:
+        assert post(new_browser(), "/auth/new-device/passkey", {"answer": made_up()}).get_json() == {"state": "none"}
+        assert post(new_browser(), "/auth/new-device/passkey/ask").get_json() == {"state": "none"} and not told
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
 
 
 def test_five_wrong_ones_end_this_way_for_this_request(install, monkeypatch, db):  # noqa: F811

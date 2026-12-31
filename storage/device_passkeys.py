@@ -102,6 +102,11 @@ def _asked(conn, binding: str, credential: Any, *, before: bool = False):
     return conn.execute(select(asks).where((asks.c.spent if before else asks.c.challenge) == challenge, asks.c.binding == binding)).mappings().first()
 
 
+def answers(conn, binding: str, credential: Any) -> bool:
+    """Whether a question stands that this answers. Without one ``prove`` writes nothing."""
+    return _asked(conn, binding, credential) is not None
+
+
 def _spend(conn, about: str, *, wrong: bool = False) -> None:
     conn.execute(asks.update().where(asks.c.about == about).values(challenge=None, spent=asks.c.challenge, wrong=asks.c.wrong + wrong))
 
@@ -166,7 +171,7 @@ def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tup
     if asked is None or asked["about"] == MAKE:
         return _without_question(conn, binding, browser, credential, now), None
     row = device_guard.by_key(conn, binding, asked["about"])
-    held = _touched(conn, row, credential, asked["challenge"]) if row is not None else None
+    held = _touched(listed(conn, binding, row["subject"]), credential, asked["challenge"]) if row is not None else None
     if asked["browser"] != browser:
         _spend(conn, asked["about"])
         if row is None or row["standing"] != device_guard.WAITING:
@@ -191,7 +196,9 @@ def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tup
 
 def _without_question(conn, binding: str, browser: str, credential: Any, now: int) -> str:
     """To an answer that no open question fits: the same as before where it was judged and the word of it was lost, without
-    the facts; else what this browser asks for itself. None of it is one of the five."""
+    the facts; else what this browser asks for itself. None of it is one of the five.
+
+    Anybody can make up a link to this page: it warns only of what a key of the owner's has signed, whatever its counter says by now."""
     before = _asked(conn, binding, credential, before=True)
     if before is not None and before["about"] != MAKE:
         if before["browser"] != browser:
@@ -200,7 +207,8 @@ def _without_question(conn, binding: str, browser: str, credential: Any, now: in
     else:
         mine = device_guard.of_browser(conn, binding, browser)
         if mine is None or not _asks(mine):
-            return "stray" if _signed(credential) and listed(conn, binding) else "none"
+            his = [{**each, "sign_count": 0} for each in listed(conn, binding, device_guard.owner_of(conn) or "")]
+            return "stray" if _touched(his, credential, _signed(credential)) else "none"
     if mine is None:
         return "gone"
     found = way(conn, mine)
@@ -217,9 +225,9 @@ def _became(row, now: int) -> str:
     return {"waiting": "spent", "in": "yes", "refused": "no", "none": "gone"}.get(state, state)
 
 
-def _touched(conn, row, credential: Any, challenge: str) -> dict[str, Any] | None:
-    """The key that signed this, of the account this request is for, or None. ``now``: its counter."""
-    for each in listed(conn, row["binding"], row["subject"]):
+def _touched(held: list[dict[str, Any]], credential: Any, challenge: str | None) -> dict[str, Any] | None:
+    """The one of these keys that signed this, or None. ``now``: its counter."""
+    for each in held if challenge else ():
         try:
             found = verify_assertion(credential, credential_id=each["credential_id"], public_key=each["public_key"], alg=each["alg"],
                                      stored_sign_count=each["sign_count"], expected_challenge_hash=challenge, expected_origin=PAGE, rp_id=NAME,

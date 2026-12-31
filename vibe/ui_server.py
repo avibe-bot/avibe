@@ -12148,6 +12148,12 @@ def new_device_passkey():
     ensure_sqlite_state()
     binding, now = remote_access.device_binding(config), int(time.time())
     browser = known_devices.browser_hash(token) if (token := _oauth_device_id()) else ''
+    # Anybody can send here: what changes nothing neither waits for the writer's place nor takes it, and wakes no page.
+    with get_cached_sqlite_engine().connect() as conn:
+        if asks and (not browser or device_guard.of_browser(conn, binding, browser) is None):
+            return _new_device_link_answer({'state': 'none'})
+        if not asks and not passkeys.answers(conn, binding, credential):
+            return _new_device_link_answer({'state': passkeys.prove(conn, binding=binding, browser=browser, credential=credential, now=now)[0]})
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         if asks:
