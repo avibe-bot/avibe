@@ -60,6 +60,10 @@ struct DirectIrohMemory {
     var dialledLocally: @MainActor () -> Void
     /// A dial ended without a link.
     var fault: @MainActor (DirectDialFault, DirectDialSource) -> Void
+    /// The public name said no while a path from memory was usable: that
+    /// path is closed, and the page it may have been loaded over is to be
+    /// loaded again, from where the public name leads.
+    var notHome: @MainActor (DirectIrohSelection) -> Void = { _ in }
 }
 
 /// The tags one direct stream is opened under.
@@ -1011,12 +1015,19 @@ final class DirectIrohTransport {
                 memory?.fault(.keyChanged, .memory)
                 memoryFault = nil
             }
+            // A path that was usable may have carried the page itself.
+            let carried = session != nil
             cancelDial()
             dialSource = .answer
             guard endSessionReportingLoss(.lost(.superseded)) else {
                 return
             }
             dropLease()
+            if carried {
+                // He must not go on reading the computer that held the key:
+                // the page is loaded again, now only by the public name.
+                memory?.notHome(selection)
+            }
             ensureAsking()
             return
         case .silence:

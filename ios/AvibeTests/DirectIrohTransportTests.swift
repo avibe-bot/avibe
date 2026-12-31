@@ -3027,7 +3027,8 @@ final class DirectIrohTransportTests: XCTestCase {
                 },
                 confirmed: { [unowned self] _, _ in self.events.append("confirmed") },
                 dialledLocally: { [unowned self] in self.events.append("local") },
-                fault: { [unowned self] fault, source in self.events.append("fault \(fault.rawValue) \(source.rawValue)") }
+                fault: { [unowned self] fault, source in self.events.append("fault \(fault.rawValue) \(source.rawValue)") },
+                notHome: { [unowned self] _ in self.events.append("reload") }
             )
         }
 
@@ -3117,7 +3118,9 @@ final class DirectIrohTransportTests: XCTestCase {
         // No: forgotten, and closed before anything more is sent on it.
         memory.asked[2].resolve(.another)
         try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
-        XCTAssertEqual(memory.events.suffix(2), ["ask alice-app.avibe.bot", "forget"])
+        // And the page, which may have been loaded over that path, is loaded again: after the
+        // path is closed, so that the load can only go by the public name.
+        XCTAssertEqual(memory.events.suffix(3), ["ask alice-app.avibe.bot", "forget", "reload"])
         XCTAssertNil(memory.offer)
         XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
         await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }

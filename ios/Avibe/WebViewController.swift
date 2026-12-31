@@ -1506,7 +1506,7 @@ final class WebViewController: UIViewController {
     /// Only while the view shows the instance's own document: a sign-in page
     /// (or anything else the primary view may show) is never replaced; the
     /// return to the instance is a fresh load anyway.
-    func reloadInstancePage() {
+    func reloadInstancePage(reason: DirectPathUse.PageLoadReason = .cutWhileLoading) {
         guard
             !isInvalidatedForAccountTransition,
             let webView = retainedWebView,
@@ -1516,7 +1516,7 @@ final class WebViewController: UIViewController {
             return
         }
         directInstanceLoad?()
-        startTaggedLoad(.cutWhileLoading) {
+        startTaggedLoad(reason) {
             webView.load(URLRequest(url: url))
         }
     }

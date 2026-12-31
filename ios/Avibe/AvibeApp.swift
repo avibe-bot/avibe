@@ -220,6 +220,10 @@ struct AvibeApp: App {
         let services = LaunchServices.current
         let model: AppModel
         if services.liveModel {
+            var memory = DirectIrohMemory.kept(in: .shared, confirmer: DirectHomeConfirmer())
+            memory.notHome = { [weak source] selection in
+                source?.appModel?.reloadPageAfterFormerEndpoint(for: selection)
+            }
             let transport = DirectIrohTransport(
                 engine: DirectIrohBinding(),
                 fetchRendezvous: source.fetch,
@@ -228,7 +232,7 @@ struct AvibeApp: App {
                         for: DirectHomeBinding(accountID: selection.accountID, instanceID: selection.instanceID)
                     )
                 },
-                memory: .kept(in: .shared, confirmer: DirectHomeConfirmer())
+                memory: memory
             )
             model = AppModel(
                 directTransport: transport,
