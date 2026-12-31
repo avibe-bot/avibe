@@ -235,6 +235,9 @@ struct PageSignIns {
     private var stage: [String: Int] = [:]
     /// The tag to keep once the cleaning has ended.
     private var toKeep: [String: String] = [:]
+    /// The turn of each instance's latest cleaning, and the last turn given.
+    private var turn: [String: Int] = [:]
+    private var turns = 0
 
     init(defaults: UserDefaults, key: String = "avibe.mobile.pageSignIns") {
         self.defaults = defaults
@@ -307,20 +310,49 @@ struct PageSignIns {
         return .clean(openingAgain: false)
     }
 
-    /// A cleaning begins. `inFront`: the page is the one in front and its
-    /// removal starts now; otherwise it only stays not clean.
-    mutating func begin(_ name: String, inFront: Bool) {
-        keep(Self.notClean, as: name)
-        stage[name] = inFront ? 0 : nil
+    /// The public name said no for an endpoint a path had carried to: the
+    /// stores are cleaned at once, and no tag is kept for after (the next
+    /// one the public name gives is taken).
+    mutating func no(for name: String) -> Step {
+        toKeep[name] = nil
+        return .clean(openingAgain: true)
     }
 
-    /// WebKit has confirmed the removal. `cut`: the page was to be opened
-    /// again and could not be, so the next answer cleans once more.
-    mutating func removed(_ name: String, cut: Bool) {
-        guard stage[name] == 0 else {
-            return
+    /// Whether the instance is not clean and no cleaning of this process
+    /// waits for its load: one was cut, and is to be done once more.
+    func isCut(_ name: String) -> Bool {
+        kept(name) == Self.notClean && stage[name] == nil
+    }
+
+    /// A cleaning begins, and gets its turn: of two that overlap only the
+    /// later one may say that the removal is confirmed. `inFront`: the page
+    /// is the one in front and its removal starts now; otherwise it only
+    /// stays not clean.
+    mutating func begin(_ name: String, inFront: Bool) -> Int {
+        keep(Self.notClean, as: name)
+        turns += 1
+        turn[name] = turns
+        stage[name] = inFront ? 0 : nil
+        return turns
+    }
+
+    /// WebKit has confirmed the removal of the cleaning that began at
+    /// `turn`. False when a later cleaning of the instance has begun
+    /// meanwhile: this one then moves nothing, and opens nothing.
+    mutating func removed(_ name: String, turn began: Int) -> Bool {
+        guard turn[name] == began, stage[name] == 0 else {
+            return false
         }
-        stage[name] = cut ? nil : 1
+        stage[name] = 1
+        return true
+    }
+
+    /// The page could not be opened again after the removal: the cleaning
+    /// counts as cut, and the next answer or load does it once more.
+    mutating func cut(_ name: String, turn began: Int) {
+        if turn[name] == began {
+            stage[name] = nil
+        }
     }
 
     mutating func liveLoadStarted(_ name: String) {

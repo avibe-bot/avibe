@@ -3477,6 +3477,30 @@ final class DirectIrohTransportTests: XCTestCase {
         try await eventually("and the public name is asked") { memory.asks == 1 }
     }
 
+    func testAnAnswerUnderWhichAPathWasInstalledIsNotByThePublicName() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        _ = try await carryOnTheYes(memory, harness)
+        // The request was started while no path stood, and a path was installed before its
+        // answer came: by which way the request went cannot be told, so it names no sign-in.
+        harness.rendezvous.held[0].resolve(lastingAnswer)
+        try await eventually("the answer is taken") { memory.events.contains { $0.hasPrefix("remember") } }
+        XCTAssertEqual(memory.signIns, [])
+    }
+
+    func testAHeldPathThatEndedIsNotAdoptedByAnAnswerEither() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        let held = try await holdPath(memory, harness)
+        held.connection.drop("closed by peer: idle (code 2)")
+        let next = harness.engine.prepare()
+        harness.rendezvous.held[0].resolve(lastingAnswer)
+        try await eventually("the answer is dialled afresh") { next.dials.count == 1 }
+        XCTAssertEqual(harness.reports, [])
+    }
+
     func testAHeldPathThatTheInstanceClosedMeanwhileIsNotReportedAtTheYes() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered

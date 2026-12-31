@@ -929,6 +929,7 @@ final class DirectIrohTransport {
             if let waiting = held {
                 if
                     offer.isLasting,
+                    waiting.link.connection.closeReason == nil,
                     waiting.lease.offer.generation == offer.generation,
                     waiting.lease.offer.endpointID == offer.endpointID,
                     waiting.lease.offer.relay == offer.relay
@@ -949,7 +950,8 @@ final class DirectIrohTransport {
                     ))
                     return
                 }
-                // Another endpoint, or no lasting admission: the held path is closed unused.
+                // Another endpoint, no lasting admission, or a held
+                // connection that has ended meanwhile: closed unused.
                 dropHeld()
                 dropLease()
                 dialSource = .answer
@@ -1089,7 +1091,12 @@ final class DirectIrohTransport {
             waiting.link.close()
             dropLease()
             dialSource = .answer
-            ensureAsking()
+            returnTimes = nil
+            // Asked now, also where the ladder had set a later time: the
+            // yes has just shown that the instance can be reached.
+            if fetchStamp == nil {
+                startFetch()
+            }
             return
         }
         install(waiting.link, under: waiting.lease, source: .memory)
