@@ -1,0 +1,44 @@
+name: The first words go into a topic
+
+on:
+  push:
+    branches: [check/fresh-topic]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: fresh-topic
+  cancel-in-progress: true
+
+jobs:
+  fresh:
+    name: ${{ matrix.program }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [topic, topic-model, main]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52923018898 --repo "$GITHUB_REPOSITORY" --name dry-run-release-dist-1 --dir dist
+          mkdir new-wheel && find dist -name 'avibe_os-3.3.0-*.whl' -exec cp {} new-wheel/ \;
+          echo "1508988ce53020c9ec7089f688f533e0e6361d107786cff5ff63b522c6a3f1db  $(ls new-wheel/*.whl)" | sha256sum -c
+          for one in new; do
+            uv venv --python 3.12 "$RUNNER_TEMP/$one"
+            uv pip install --python "$RUNNER_TEMP/$one/bin/python" $one-wheel/*.whl
+          done
+          "$RUNNER_TEMP/new/bin/python" -uB old14/fresh.py "$RUNNER_TEMP/new" "$RUNNER_TEMP/work" ${{ matrix.program }} | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - if: failure()
+        run: tail -n 150 "$RUNNER_TEMP"/work/avibe/logs/vibe_*.log
