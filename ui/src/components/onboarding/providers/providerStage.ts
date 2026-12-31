@@ -122,6 +122,17 @@ export const sourceCheckKey = (source: Pick<Source, 'id' | 'credential_generatio
 export const suppliedModelCount = (source: Source): number =>
   source.models.filter((model) => !model.retired).length;
 
+/** Whether a migration scan stopped because a project folder did not answer in time. */
+export const isSilentFolderScanError = (error: unknown): boolean => {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { code?: unknown; responseStatus?: unknown };
+  return candidate.code === 'migration_item_conflict' || candidate.responseStatus === 409;
+};
+
+/** Whether a partial migration scan carries a silent/unreadable project folder blocker. */
+export const scanHasSilentFolder = (scan: MigrationScan | null | undefined): boolean =>
+  Boolean(scan?.items.some((item) => item.notes_key?.endsWith('.blocked.silent')));
+
 /**
  * The verdict a failed listing or replacement carries, once a guard refusal has been
  * told apart (the caller does that: it is a question, not a verdict).

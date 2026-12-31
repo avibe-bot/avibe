@@ -32,6 +32,7 @@ import type {
   NativeCliBackend,
   AgentSupply,
   MigrationItem,
+  MigrationScan,
   RuntimeDependency,
   RuntimeHealth,
   Source,
@@ -2883,6 +2884,155 @@ describe('ProvidersScreen — the engine', () => {
       });
       expect(cardFor('anthropic').dataset.check).toBe('connected');
       expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows own providers, +, and Continue immediately without waiting for a hanging migration scan', async () => {
+    const existing = source({ id: 'src_tape', vendor: 'openai', display_name: 'OpenAI' });
+    serve({ sources: [existing] });
+    const hangingScan = deferred<MigrationScan>();
+    vi.mocked(modelsApi.scanMigration).mockReturnValue(hangingScan.promise);
+
+    const user = userEvent.setup();
+    renderScreen();
+
+    // Own providers render and Continue unlocks while scanMigration is still hanging.
+    await waitFor(() => expect(cardFor('openai').dataset.state).toBe('connected'));
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+    expect(summary()?.dataset.tone).toBeUndefined();
+
+    // Pressing + opens AddSourceDialog immediately while the scan is still in flight.
+    await user.click(cardFor('anthropic'));
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+
+    hangingScan.resolve({ items: [] });
+  });
+
+  it('shows a quiet non-red line with Retry on 409 silent folder scan, retries every 30s while visible, and clears on recovery', async () => {
+    vi.useFakeTimers();
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let visibility: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    try {
+      const existing = source({ id: 'src_tape', vendor: 'openai', display_name: 'OpenAI' });
+      serve({ sources: [existing] });
+      const conflict409 = new ApiCallError('migration_item_conflict', undefined, true, [], [], [], 409);
+      vi.mocked(modelsApi.scanMigration)
+        .mockRejectedValueOnce(conflict409)
+        .mockRejectedValueOnce(conflict409)
+        .mockResolvedValueOnce({ items: [] });
+
+      renderScreen();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Normal summary stays calm (not red), Continue stays enabled, and the quiet notice appears with Retry.
+      expect(summary()?.dataset.tone).toBeUndefined();
+      expect(summary()?.textContent).toContain('1 provider added: OpenAI');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+
+      const notice = document.querySelector<HTMLElement>('.setup-scan-notice');
+      expect(notice).toBeTruthy();
+      expect(notice?.dataset.tone).toBeUndefined();
+      expect(within(notice!).getByText('A project folder cannot be read right now, so keys to import were not looked for.')).toBeTruthy();
+      expect(within(notice!).getByRole('button', { name: 'Retry' })).toBeTruthy();
+
+      await act(async () => { await i18n.changeLanguage('zh'); });
+      try {
+        expect(within(notice!).getByText('有个项目文件夹暂时读不到，没能查找可导入的 Key。')).toBeTruthy();
+      } finally {
+        await act(async () => { await i18n.changeLanguage('en'); });
+      }
+
+      // Clicking Retry re-runs scanMigration without hiding or re-reading own providers.
+      const listCallsBefore = vi.mocked(modelsApi.listSources).mock.calls.length;
+      fireEvent.click(within(notice!).getByRole('button', { name: 'Retry' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(modelsApi.listSources).mock.calls.length).toBe(listCallsBefore);
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+
+      // While hidden in the background, the 30s cadence pauses.
+      visibility = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(2);
+
+      // Returning to the foreground after >= 30s triggers the automatic retry, which succeeds and clears the notice.
+      visibility = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(3);
+      expect(document.querySelector('.setup-scan-notice')).toBeNull();
+    } finally {
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  it('handles .blocked.silent partial scans without offering import, then restores the import offer once a whole scan lands', async () => {
+    vi.useFakeTimers();
+    try {
+      const existing = source({ id: 'src_existing', vendor: 'anthropic', display_name: 'Anthropic' });
+      const silentBlocker: MigrationItem = {
+        id: 'mig_codex_silent',
+        backend: 'codex',
+        kind: 'api_key',
+        masked_detail: '~/.codex/config.toml',
+        proposed_action: 'reauth',
+        selected: false,
+        config_blocker: true,
+        notes_key: 'settings.models.migration.blocked.silent',
+        source_paths: ['/Volumes/SilentDisk/project/.codex/config.toml'],
+      };
+      serve({ sources: [existing] });
+      vi.mocked(modelsApi.scanMigration)
+        .mockResolvedValueOnce({ items: [CODEX_KEY, silentBlocker] })
+        .mockResolvedValueOnce({ items: [CODEX_KEY] });
+
+      renderScreen();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Quiet notice stands, summary is NOT red, and primary button stays on Continue (never Migrate N keys).
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+      expect(summary()?.dataset.tone).toBeUndefined();
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+
+      // 30s later, the next whole scan succeeds without `.blocked.silent`: notice disappears and import offer returns.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(2);
+      expect(document.querySelector('.setup-scan-notice')).toBeNull();
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
     } finally {
       vi.useRealTimers();
     }

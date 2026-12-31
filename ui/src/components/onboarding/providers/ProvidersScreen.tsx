@@ -64,6 +64,7 @@ import {
   offeredImportKeys,
   gatewayEvidenceSettled,
   gatewayIntent,
+  isSilentFolderScanError,
   nothingPassed,
   pendingImportRows,
   providerAction,
@@ -71,6 +72,7 @@ import {
   providerSlots,
   providerSummary,
   reconcileSelection,
+  scanHasSilentFolder,
   slotSelected,
   sourceCheckFailure,
   sourceCheckKey,
@@ -225,9 +227,14 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // exists, and only this read can answer that.
     const [sourceRead, setSourceRead] = React.useState<'reading' | 'unreadable' | 'read'>('reading');
     const [scanFailed, setScanFailed] = React.useState(false);
+    const [scanSilent, setScanSilent] = React.useState(false);
+    const [scanBusy, setScanBusy] = React.useState(false);
     // The sentence is about the picture, which either read can leave incomplete.
+    // A temporarily silent project folder wears its own quiet line and retry, not the red error.
     const supplyFailed = sourceRead === 'unreadable' || scanFailed;
     const [supplyToken, setSupplyToken] = React.useState(0);
+    const [scanToken, setScanToken] = React.useState(0);
+    const scanInFlightRef = React.useRef(false);
     const [gatewayRun, setGatewayRun] = React.useState<GatewayRun>({ kind: 'idle' });
     const [gatewayToken, setGatewayToken] = React.useState(0);
     // Latest runtime snapshot observed via passive status polling while waiting for
@@ -270,10 +277,16 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       () => unlistedDetected({ sources, scan: selection.scan }),
       [sources, selection.scan],
     );
+    const effectiveScanSilent = scanSilent || scanHasSilentFolder(selection.scan);
     // Against the Hub's own inventory: a key it is already supplying is not a batch
     // this screen should ask for, and the action continues instead of opening a review
-    // of work that is done.
-    const pending = React.useMemo(() => pendingImportRows(selection), [selection]);
+    // of work that is done. While any project folder is silent, the server refuses
+    // every import (409), so the primary button stays on Continue / Add until a whole
+    // scan lands again.
+    const pending = React.useMemo(
+      () => (effectiveScanSilent ? [] : pendingImportRows(selection)),
+      [effectiveScanSilent, selection],
+    );
     // ── Supply ──────────────────────────────────────────────────────────────
 
     // Whether the server's own row defaults have been honoured yet. A scan is nulled
@@ -331,6 +344,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       degraded: (stale) => stale,
     });
     const observation = observationOf(currentRuntime);
+    // Own providers load independently of migration scan: a project folder that
+    // hangs for 10s (409) must never delay showing the person's own keys or `+` / Continue.
     React.useEffect(() => {
       if (!active || !ready) return;
       let cancelled = false;
@@ -340,61 +355,144 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       // `answeredRef`.
       if (answeredRef.current !== supplyToken) setSourceRead('reading');
       void (async () => {
-        // Settled independently, because they answer different questions. A scan that
-        // fails says nothing about the sources, and discarding a source list that did
-        // arrive would report providers that exist as providers that do not — leaving
-        // the action offering 「添加」 on a machine that already has credentials.
-        const [read, scan] = await Promise.allSettled([
-          sourceReads.refresh(),
-          modelsApi.scanMigration(),
-        ]);
-        if (cancelled) return;
-        // A stale source read is neither an answer nor a failure: a newer generation
-        // superseded it, and that newer one is what will settle this.
-        if (read.status === 'rejected') {
+        try {
+          const read = await sourceReads.refresh();
+          if (cancelled) return;
+          // A stale source read is neither an answer nor a failure: a newer generation
+          // superseded it, and that newer one is what will settle this.
+          if (read.kind === 'current') {
+            setSources(read.value);
+            setSourceRead('read');
+            answeredRef.current = supplyToken;
+          }
+        } catch {
+          if (cancelled) return;
           // Nothing is held now, so the next refresh is a read with no answer behind
           // it again and says so.
           answeredRef.current = null;
           setSourceRead('unreadable');
-        } else if (read.value.kind === 'current') {
-          setSources(read.value.value);
-          setSourceRead('read');
-          answeredRef.current = supplyToken;
         }
-        // Either failure is still a failure for the sentence: what the screen cannot
-        // report is exactly what it and its retry exist to say.
-        setScanFailed(scan.status === 'rejected');
-        if (scan.status === 'rejected') return;
-        const scanned = scan.value;
-        // Read outside the updater and written after it: an updater has to be pure,
-        // and one that flips this on its first call answers its own question
-        // differently on the second.
-        const first = !seededSelectionRef.current;
-        setFlowState((previous) => {
-          // The first scan has no prior consent to carry, so it opens on the
-          // server's own defaults — the same rows the shipped dialog opens ticked.
-          // Afterwards the selection is the person's, and survives only where this
-          // scan asks the same question the last one did.
-          const offer = offeredImportKeys({ scan: scanned, selectedBackends: [] });
-          const priorDismissed = isMigrationDismissed(offeredImportKeys(previous.providerSelection));
-          const dismissed = isMigrationDismissed(offer);
-          const defaults = defaultSelection(scanned).filter((backend) =>
-            !offer.some((item) => requiredBackends(scanned.items, [backend]).has(item.backend)
-              && isMigrationDismissed([item])));
-          const selectedBackends = first && previous.providerSelection.scan === null
-            ? defaults
-            : priorDismissed && !dismissed && previous.providerSelection.selectedBackends.length === 0
-              ? defaults
-              : reconcileSelection(
-                { scan: scanned, selectedBackends: previous.providerSelection.selectedBackends },
-                previous.providerSelection.scan,
-              );
-          return { ...previous, providerSelection: { scan: scanned, selectedBackends } };
-        });
-        seededSelectionRef.current = true;
       })();
       return () => { cancelled = true; };
-    }, [active, ready, observation, supplyToken, setFlowState, sourceReads]);
+    }, [active, ready, observation, supplyToken, sourceReads]);
+
+    // Migration scan runs beside the source list so a slow or silent project folder
+    // never blocks the user's own providers. A silent folder (409 or `.blocked.silent`)
+    // shows a quiet non-red line and retries automatically every 30s while visible.
+    React.useEffect(() => {
+      if (!active || !ready) return;
+      let cancelled = false;
+      scanInFlightRef.current = true;
+      setScanBusy(true);
+      void (async () => {
+        try {
+          const scanned = await modelsApi.scanMigration();
+          if (cancelled) return;
+          const silent = scanHasSilentFolder(scanned);
+          setScanFailed(false);
+          setScanSilent(silent);
+          // Read outside the updater and written after it: an updater has to be pure,
+          // and one that flips this on its first call answers its own question
+          // differently on the second.
+          const first = !seededSelectionRef.current;
+          setFlowState((previous) => {
+            // The first complete scan has no prior consent to carry, so it opens on the
+            // server's own defaults — the same rows the shipped dialog opens ticked.
+            // Afterwards the selection is the person's, and survives only where this
+            // scan asks the same question the last one did.
+            const offer = offeredImportKeys({ scan: scanned, selectedBackends: [] });
+            const priorDismissed = isMigrationDismissed(offeredImportKeys(previous.providerSelection));
+            const dismissed = isMigrationDismissed(offer);
+            const defaults = defaultSelection(scanned).filter((backend) =>
+              !offer.some((item) => requiredBackends(scanned.items, [backend]).has(item.backend)
+                && isMigrationDismissed([item])));
+            const selectedBackends = first && (previous.providerSelection.scan === null || scanHasSilentFolder(previous.providerSelection.scan))
+              ? defaults
+              : priorDismissed && !dismissed && previous.providerSelection.selectedBackends.length === 0
+                ? defaults
+                : reconcileSelection(
+                  { scan: scanned, selectedBackends: previous.providerSelection.selectedBackends },
+                  previous.providerSelection.scan,
+                );
+            return { ...previous, providerSelection: { scan: scanned, selectedBackends } };
+          });
+          if (!silent) seededSelectionRef.current = true;
+        } catch (error) {
+          if (cancelled) return;
+          if (isSilentFolderScanError(error)) {
+            setScanFailed(false);
+            setScanSilent(true);
+          } else {
+            setScanSilent(false);
+            setScanFailed(true);
+          }
+        } finally {
+          if (!cancelled) {
+            scanInFlightRef.current = false;
+            setScanBusy(false);
+          }
+        }
+      })();
+      return () => {
+        cancelled = true;
+        scanInFlightRef.current = false;
+      };
+    }, [active, ready, observation, supplyToken, scanToken, setFlowState]);
+
+    // While a project folder is temporarily unreadable, re-scan calmly every 30s
+    // while the page is open and in the foreground, so the quiet line clears by
+    // itself once the disk or folder answers again.
+    React.useEffect(() => {
+      if (!active || !ready || !effectiveScanSilent) return;
+      const SCAN_RETRY_INTERVAL_MS = 30_000;
+      let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+      let hiddenSince: number | null = null;
+      const isHidden = (): boolean =>
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const clearTimer = () => {
+        if (timer !== undefined) {
+          globalThis.clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      const triggerScan = () => {
+        if (!scanInFlightRef.current) {
+          setScanToken((token) => token + 1);
+        }
+      };
+      const schedule = () => {
+        clearTimer();
+        if (isHidden()) return;
+        timer = globalThis.setTimeout(() => {
+          timer = undefined;
+          triggerScan();
+          schedule();
+        }, SCAN_RETRY_INTERVAL_MS);
+      };
+      const onVisibilityChange = () => {
+        if (isHidden()) {
+          hiddenSince = Date.now();
+          clearTimer();
+        } else {
+          const elapsed = hiddenSince !== null ? Date.now() - hiddenSince : 0;
+          hiddenSince = null;
+          if (elapsed >= SCAN_RETRY_INTERVAL_MS) {
+            triggerScan();
+          }
+          schedule();
+        }
+      };
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
+      if (isHidden()) {
+        hiddenSince = Date.now();
+      } else {
+        schedule();
+      }
+      return () => {
+        clearTimer();
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
+      };
+    }, [active, ready, effectiveScanSilent]);
 
     // ── Gateway ─────────────────────────────────────────────────────────────
 
@@ -575,6 +673,9 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // neither caused that nor can fix it. Rearming an install from it would be a server
     // mutation nobody asked for.
     const retrySupply = React.useCallback(() => setSupplyToken((token) => token + 1), []);
+    const retryScan = React.useCallback(() => {
+      if (!scanInFlightRef.current) setScanToken((token) => token + 1);
+    }, []);
 
     const liveDownloadProgress = gatewayRun.kind === 'running'
       ? gatewayRun.downloadProgress
@@ -1024,12 +1125,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // ── Sentence ────────────────────────────────────────────────────────────
 
     const summary = providerSummary({
-      scan: selection.scan,
+      scan: effectiveScanSilent ? null : selection.scan,
       sources,
-      selected: selection.selectedBackends,
+      selected: effectiveScanSilent ? [] : selection.selectedBackends,
       failed: supplyFailed,
       reading: sourceRead === 'reading',
     });
+    const showSilentScanNotice = effectiveScanSilent && sourceRead !== 'unreadable' && summary.kind !== 'error';
     // Said beside Continue rather than discovered on the next screen: every key on the
     // stage has been asked, and none of them can supply a model.
     // A picture the screen could not read keeps its own error and Retry instead.
@@ -1159,6 +1261,21 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
                 </span>
               )}
             </p>
+            {showSilentScanNotice && (
+              <p className="setup-scan-notice" role="status" aria-live="polite">
+                <span>{t('onboarding.providers.scanSilentFolder')}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="setup-summary-retry"
+                  disabled={scanBusy}
+                  onClick={retryScan}
+                >
+                  {t('common.retry')}
+                </Button>
+              </p>
+            )}
           </div>
         </div>
 
