@@ -347,6 +347,7 @@ from .service_usage_probe import (
     ENGINE_INSTALL_ALREADY_RUNNING,
     UserTestCall,
     _ACCOUNT_QUOTA_WINDOWS,
+    _is_disk_full_error,
     _ModelHubUsageAndProbeMixin,
     _QUOTA_PAUSE_REASONS,
     _background_discovery_period,
@@ -10566,10 +10567,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             try:
                 return await self._prepare_engine_for_demand()
             except ModelHubError as exc:
-                if (
-                    exc.data.get("reason") not in {ENGINE_DOWNLOAD_FAILED, ENGINE_INSTALL_ALREADY_RUNNING}
-                    or self._runtime_resume_stopped or not self.store.load().enabled
-                ):
+                passes = (
+                    exc.data.get("reason") in {ENGINE_DOWNLOAD_FAILED, ENGINE_INSTALL_ALREADY_RUNNING}
+                    or _is_disk_full_error(exc)
+                )
+                if not passes or self._runtime_resume_stopped or not self.store.load().enabled:
                     raise
             await self.recovery.wait(ENGINE_MISSING_RETRY_SECONDS, changed)
             if self._runtime_resume_stopped or not self.store.load().enabled:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import errno
 from dataclasses import replace
 from datetime import datetime, timedelta
 from email.utils import format_datetime
@@ -814,7 +815,7 @@ def test_half_open_projection_cannot_hide_action_or_native_blockers(tmp_path):
 
 
 def _new_machine(tmp_path, *, arrives_after):
-    """No engine and no net; the engine can be fetched after ``arrives_after`` attempts. Nothing else is made up."""
+    """No engine and no net, and once no room; the engine can be fetched after ``arrives_after`` attempts. Nothing else is made up."""
     service, clock = clock_service(tmp_path, outcomes=[
         _outcome(RawOutcomeKind.SUCCESS, status=200, source_id="src_recovery01") for _ in range(2)
     ])
@@ -825,6 +826,8 @@ def _new_machine(tmp_path, *, arrives_after):
 
     async def ensure_installed(**_kwargs):
         attempts.append(clock.now())
+        if len(attempts) == 3:
+            raise OSError(errno.ENOSPC, "it is here and does not fit unpacked")
         if len(attempts) <= arrives_after:
             raise EngineUnavailableError("models.engine.install_failed", reason=(
                 "model_hub_engine_install_already_running" if len(attempts) == 1 else "model_hub_engine_archive_download_failed"
