@@ -809,6 +809,30 @@ def visible_bot_session_ids(conn: Connection) -> set[str]:
     return set(conn.execute(_visible_bot_sessions()).scalars())
 
 
+def visible_bot_details(conn: Connection, *, can_manage: bool) -> dict[str, tuple[str, bool]]:
+    """Agent and effective detail policy by main chat in the visible roster."""
+    from storage.models import agents
+
+    hide = func.json_extract(agents.c.metadata_json, '$.bot.hide_details')
+    return {row.id: (row.bot_agent_id, not can_manage or row.hide != 0)
+            for row in conn.execute(_visible_bot_sessions().add_columns(hide.label('hide')))}
+
+
+def reserved_chat_ids(conn: Connection) -> set[str]:
+    """Batch counterpart of is_bot_session, including removed bots and handle aliases."""
+    from storage.models import agents
+
+    handle = _bot_handle_column()
+    rows = conn.execute(select(_bot_session_id_column(), handle).select_from(agents).where(handle.is_not(None)))
+    ids = {MAIN_BOT_SESSION_ID}
+    for sid, name in rows:
+        if isinstance(sid, str) and sid:
+            ids.add(sid)
+        if isinstance(name, str):
+            ids.add(BOT_SESSION_ID_PREFIX + name)
+    return ids
+
+
 def visible_bot_backends(conn: Connection, agent_ids: set[str]) -> dict[str, str]:
     """Backend by Agent id, using the same visible permanent Session as the topic list."""
     from storage.models import agents

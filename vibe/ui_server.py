@@ -3051,6 +3051,9 @@ def enforce_remote_access_cookie():
         g.authorization_context = context
         g.remote_session_identity = identity
         g.remote_session_payload = payload
+        if request.path.startswith('/api/sync/') or request.path.startswith('/api/sessions/'):
+            g.sync_binding = hmac.digest(cloud.session_secret.encode(),
+                                         b'avibe:sync-pairing:v1\0' + cloud.instance_id.encode(), 'sha256')
         g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
@@ -3530,8 +3533,8 @@ def _project_access_resource(path: str) -> tuple[str, str] | None:
 
 
 # How one message read before it was rewritten is a read of the conversation too; who gets it, its route decides.
-_BOT_CONVERSATION_READS = re.compile(r"(?:/bootstrap|/messages(?:/find|/[^/]+/versions)?|/activity|/turn-state)?")
-_BOT_CONVERSATION = frozenset({"bootstrap", "messages", "activity", "turn-state", "mark-read", "mark-unread", "attachments", "queue", "draft"})
+_BOT_CONVERSATION_READS = re.compile(r"(?:/bootstrap|/changes|/messages(?:/find|/[^/]+/versions)?|/activity|/turn-state)?")
+_BOT_CONVERSATION = frozenset({"bootstrap", "changes", "messages", "activity", "turn-state", "mark-read", "mark-unread", "attachments", "queue", "draft"})
 
 
 @app.before_request
@@ -4562,7 +4565,8 @@ def _request_counting_enabled() -> bool:
 app.add_middleware(RequestCounterMiddleware, counters=_request_counters, enabled=_request_counting_enabled)
 
 
-_CONVERSATION_PREFETCH_PATH_RE = re.compile(r"/api/sessions/[^/]+/bootstrap")
+_CONVERSATION_PREFETCH_PATH_RE = re.compile(r"/api/sessions/[^/]+/(?:bootstrap|messages)")
+_SYNC_PULL_PATH_RE = re.compile(r"/api/(?:sync/sessions|sessions/[^/]+/changes)")
 
 
 def _is_conversation_prefetch_request() -> bool:
@@ -4617,6 +4621,9 @@ def renew_remote_access_cookie(response: Response) -> Response:
         return response
     # Nor is the Web UI prefetching a conversation in idle time: an open tab
     # left alone must not keep the session alive by warming its chat cache.
+    if ((request.method == "GET" and _SYNC_PULL_PATH_RE.fullmatch(request.path))
+            or (request.method == "POST" and request.path == "/api/sync/visible")):
+        return response
     if _is_conversation_prefetch_request():
         return response
     if _is_current_immutable_static_asset_request():
@@ -13686,6 +13693,115 @@ def _append_active_input(
     return {**messages_result, "messages": current}
 
 
+def _sync_reader(context) -> str | None:
+    # Same identity as /api/session. Never accept a reader id from the page.
+    if context and context.is_remote:
+        return _remote_author_id(context.subject)
+    return 'local' if _is_direct_loopback_connection() else None
+
+
+_SYNC_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix='room-sync')
+_SYNC_GUARD = threading.Lock()
+_SYNC_ACTIVE = set()
+
+
+def _sync_pull(conn, context, reader):
+    from storage.room_sync import Pull
+    if context.is_remote:
+        key = g.sync_binding
+    else:
+        # The local-only home already has a persistent event key. Domain
+        # separation inside Pull keeps its cursor independent of Show tokens.
+        from core.show_pages import _load_or_create_show_event_secret
+        key = _load_or_create_show_event_secret().encode()
+    return Pull(conn, context, reader, key=key)
+
+
+def _sync_stamp(conn, context):
+    reader = _sync_reader(context)
+    if not reader or not context:
+        return {}
+    return _sync_pull(conn, context, reader).stamp()
+
+
+async def _read_sync(operation, *args):
+    context = _request_authorization_context()
+    reader = _sync_reader(context)
+    if not context or not context.can_read_instance or not reader:
+        return JSONResponse({'code': 'forbidden'}, status_code=403)
+    identity = getattr(g, 'remote_session_identity', None) or {}
+    device = (reader, identity.get('_device_binding') or identity.get('browser_session_id'))
+    with _SYNC_GUARD:
+        if device in _SYNC_ACTIVE or len(_SYNC_ACTIVE) >= 4:
+            return JSONResponse({'code': 'busy'}, status_code=429, headers={'Retry-After': '1'})
+        _SYNC_ACTIVE.add(device)
+
+    def read():
+        with _projects_engine().connect() as conn:
+            # The cursor, ACL, current room and projected rows must all agree.
+            conn.exec_driver_sql('BEGIN')
+            result = operation(_sync_pull(conn, context, reader), *args)
+        return JSONResponse(result, headers={'Cache-Control': 'private, no-store'})
+
+    def release(_):
+        with _SYNC_GUARD:
+            _SYNC_ACTIVE.discard(device)
+
+    try:
+        future = _SYNC_POOL.submit(contextvars.copy_context().run, read)
+    except Exception:
+        release(None)
+        raise
+    # A disconnected request does not end a running SQLite transaction.
+    future.add_done_callback(release)
+    return await asyncio.wrap_future(future)
+
+
+@app.get('/api/sync/sessions', include_in_schema=False)
+async def sync_sessions(starlette_request: FastAPIRequest):
+    from storage.room_sync import Pull
+
+    async def handler():
+        after = request.args.get('snapshot_after')
+        return await _read_sync(Pull.sessions, request.args.get('cursor'), after, _sync_limit())
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+def _sync_limit():
+    try:
+        return min(max(1, int(request.args.get('limit') or 200)), 200)
+    except ValueError:
+        return 200
+
+
+@app.get('/api/sessions/{session_id}/changes', include_in_schema=False)
+async def sync_messages(session_id: str, starlette_request: FastAPIRequest):
+    from storage.room_sync import Pull, UnreadableRoom
+
+    async def handler():
+        try:
+            return await _read_sync(Pull.messages, session_id, request.args.get('since') or '', _sync_limit())
+        except UnreadableRoom:
+            return jsonify({'ok': False, 'error': 'not_found'}), 404
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post('/api/sync/visible', include_in_schema=False)
+async def sync_visible(starlette_request: FastAPIRequest):
+    from storage.room_sync import Pull
+
+    async def handler():
+        body = request.json
+        ids = body.get('session_ids') if isinstance(body, dict) else None
+        if not isinstance(ids, list) or len(ids) > 500 or not all(isinstance(s, str) and 0 < len(s) <= 256 for s in ids):
+            return JSONResponse({'code': 'bad_request'}, status_code=400)
+        return await _read_sync(Pull.visible, list(dict.fromkeys(ids)))
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/sessions/<session_id>/bootstrap", methods=["GET"])
 async def sessions_bootstrap(session_id: str):
     """First-screen payload for the Workbench Chat page.
@@ -13802,10 +13918,10 @@ def _read_session_bootstrap(session_id, authorization_context, session):
     engine = _projects_engine()
     with engine.connect() as conn:
         conn.exec_driver_sql('BEGIN')  # The messages, the one a Turn has just taken, and the queue, all of one moment.
-        if is_partner_topic(session_id):
-            from storage.project_access_service import can_read_partner_history
-            if not can_read_partner_history(conn, authorization_context, session_id):
-                return None, False
+        stamp = _sync_stamp(conn, authorization_context)
+        from storage.project_access_service import chat_visibility_role
+        if not chat_visibility_role(conn, authorization_context, session_id, bot_conversation=True):
+            return None, False
         can_chat = _session_can_chat(conn, authorization_context, session_id)
         shared_bot = bool(authorization_context and not manages(authorization_context) and is_bot_session(conn, place(conn, session_id).person))
         if can_chat:
@@ -13892,6 +14008,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
         config_payload = None
 
     return {
+        **stamp,
         "session": session,
         "capabilities": {"can_chat": can_chat},
         "agents": agents_payload.get("agents") or [],
@@ -14900,6 +15017,7 @@ def sessions_messages_list(session_id: str):
             )
         except LookupError as err:
             return jsonify({"error": str(err)}), 404
+        stamp = _sync_stamp(conn, authorization_context)
         # Chat transcript = the dialogue + turn-terminal markers. avibe turns
         # persist intermediate assistant / tool_call rows (unified store) that we
         # keep OUT of the conversation view, but ``notify`` rows are kept: a
@@ -14921,6 +15039,7 @@ def sessions_messages_list(session_id: str):
             authorization_context=authorization_context,
             tail=tail,
         )
+        result.update(stamp)
         result.update(messages_service.counted(conn, session_id, details_hidden, authorization_context))
         if tail and not any(
             (after_id, before_id, around_id, around_native_id, around_turn_id, around_run_id)

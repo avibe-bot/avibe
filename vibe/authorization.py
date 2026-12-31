@@ -565,7 +565,8 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/bots(?:/[^/]+/(?:avatar|card))?$",
         r"^/api/sessions$",
         r"^/api/sessions/[^/]+$",
-        r"^/api/sessions/[^/]+/(?:bootstrap|messages(?:/find|/[^/]+/versions)?|activity|turn-state)$",
+        r"^/api/sync/sessions$",
+        r"^/api/sessions/[^/]+/(?:bootstrap|changes|messages(?:/find|/[^/]+/versions)?|activity|turn-state)$",
         r"^/api/search/messages$",
         r"^/api/events$",
         r"^/api/inbox$",
@@ -605,6 +606,7 @@ _VIEWER_HTTP_MUTATION_RULES = (
     ("POST", re.compile(r"^/api/devices/(?:self|sign-out-others|[^/]+/sign-out)$")),
     ("PUT", re.compile(r"^/api/notifications/preferences$")),
     ("PUT", re.compile(r"^/api/home/preferences$")),
+    ("POST", re.compile(r"^/api/sync/visible$")),
     ("POST", re.compile(r"^/api/sessions/[^/]+/mark-(?:un)?read$")),
     ("DELETE", re.compile(r"^/api/terminal/[^/]+$")),
     # Transport bootstrap for any signed-in remote user; it grants no access.
