@@ -44,6 +44,7 @@ capability:
     - tests/test_model_hub_runtime.py
     - tests/test_model_hub_inference_wait.py
     - tests/test_model_hub_retry_advice.py
+    - tests/test_model_hub_google_quota.py
     - tests/test_model_hub_retry_policy.py
     - tests/test_model_hub_unlisted_backoff.py
     - tests/test_model_hub_retry_lifecycle.py
@@ -132,6 +133,7 @@ capability:
     - tests/e2e/test_model_hub_mock_upstream.py
     - tests/e2e/test_model_hub_routing.py
     - tests/e2e/test_model_hub_refused_key.py
+    - tests/e2e/test_model_hub_google_quota.py
     - tests/e2e/test_model_hub_backend_settings.py
     - tests/e2e/test_model_hub_catalog_consumer.py
     - tests/e2e/test_codex_request_metadata.py
@@ -1020,6 +1022,24 @@ scenarios:
     test: tests/test_model_hub_retry_lifecycle.py::test_claude_cap_headers_drive_persisted_recovery_without_early_probes
     related_tests:
       - tests/test_model_hub_claude_caps.py
+  - id: MH-RETRY-ADVICE-005
+    name: A Google 429 that names a used-up quota rests the model on its Source until Google's own reset, and no other 429 does
+    status: covered
+    kind: recovery
+    layer: unit
+    test:
+      - tests/test_model_hub_google_quota.py::test_a_used_up_subscription_is_left_alone_until_its_reset
+      - tests/test_model_hub_google_quota.py::test_every_source_used_up_ends_as_a_quota_cut_with_the_reset
+    related_tests:
+      - tests/test_model_hub_google_quota.py::test_a_google_429_is_used_up_only_by_its_reason_and_keeps_its_reset
+      - tests/test_model_hub_google_quota.py::test_a_stream_that_breaks_with_the_429_keeps_its_reason_and_reset
+      - tests/e2e/test_model_hub_google_quota.py::test_the_engine_hands_on_a_used_up_subscription
+  - id: MH-RETRY-ADVICE-006
+    name: A chat whose Google Sources are all used up waits on one line with the reset and goes on by itself
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_google_quota.py::test_a_chat_with_every_google_source_used_up_goes_on_by_itself
   - id: MH-RETRY-EVIDENCE-001
     name: Unknown buffered success passes through without proving recovery
     status: covered
