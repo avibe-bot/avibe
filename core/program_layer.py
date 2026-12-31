@@ -255,6 +255,8 @@ class ProgramLayers:
         with MigrationFileLock(self.home / ".state.lock"):
             state = self._state()
             seen = state.get(f"{kind}_{order}", 0)
+            if keys is None and state.get(f"{kind}_key") not in self.loader.signing_keys(str(self.home)):
+                seen = 0  # The word of a key that was thrown out since: it must not hold back what replaces it.
             digest = hashlib.sha256(raw).hexdigest()
             if new < seen:
                 raise LayerError(f"{kind}_replayed", f"{new} after {seen}")
@@ -265,7 +267,10 @@ class ProgramLayers:
             write_atomic(self.home / name, raw.decode("utf-8"))
             write_atomic(
                 self.home / "state.json",
-                json.dumps({**state, "schema_version": 1, f"{kind}_{order}": new, f"{kind}_sha256": digest}),
+                json.dumps({
+                    **state, "schema_version": 1, f"{kind}_{order}": new, f"{kind}_sha256": digest,
+                    f"{kind}_key": json.loads(raw)["key_id"],
+                }),
             )
 
     def installed(self, name: str) -> Any:
