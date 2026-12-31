@@ -3477,6 +3477,24 @@ final class DirectIrohTransportTests: XCTestCase {
         try await eventually("and the public name is asked") { memory.asks == 1 }
     }
 
+    func testAHeldPathThatTheInstanceClosedMeanwhileIsNotReportedAtTheYes() async throws {
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        let held = try await holdPath(memory, harness)
+        // The instance closes a connection that has had no stream for five minutes.
+        held.connection.drop("closed by peer: idle (code 2)")
+        let next = harness.engine.prepare()
+        memory.asked[0].resolve(.current)
+        try await eventually("the yes is taken") { memory.events.contains("confirmed") }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        // Not usable and lost in one breath: nothing is reported, and the answer's own dial follows.
+        XCTAssertEqual(harness.reports, [])
+        harness.rendezvous.held[0].resolve(lastingAnswer)
+        try await eventually("the answer is dialled") { next.dials.count == 1 }
+        XCTAssertEqual(harness.reports, [])
+    }
+
     func testOnlyAnAnswerThatCameWhileNoPathStoodNamesTheSignInOfThePagesStores() async throws {
         let other = String(repeating: "2e", count: 16)
         let memory = Memory()

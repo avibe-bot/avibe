@@ -1075,12 +1075,23 @@ final class DirectIrohTransport {
         keepAskingPublicName(accepted.offer.endpointID)
     }
 
-    /// The held path carries from now on.
+    /// The held path carries from now on. One that ended while it was held
+    /// (the instance closes a connection without a stream after five
+    /// minutes, and nobody watches a held one) is not reported usable and
+    /// lost in one breath: it is dropped as a dial that found no path, and
+    /// the rendezvous answer's own dial follows.
     private func releaseHeld() {
         guard let waiting = held else {
             return
         }
         held = nil
+        guard waiting.link.connection.closeReason == nil else {
+            waiting.link.close()
+            dropLease()
+            dialSource = .answer
+            ensureAsking()
+            return
+        }
         install(waiting.link, under: waiting.lease, source: .memory)
     }
 
@@ -1169,7 +1180,7 @@ final class DirectIrohTransport {
             }
             // Still the question under way while its answer is taken: a
             // path that begins to carry in there asks no second one beside it.
-            self.publicNameDidAnswer(word, for: endpointID, selection: selection)
+            self.publicNameDidAnswer(word, for: endpointID, selection: selection, question: token)
             if self.confirmStamp == token {
                 self.confirmStamp = nil
                 self.confirmEndpoint = nil
@@ -1181,7 +1192,8 @@ final class DirectIrohTransport {
     private func publicNameDidAnswer(
         _ word: DirectHomeConfirmation,
         for endpointID: DirectEndpointID,
-        selection: DirectIrohSelection
+        selection: DirectIrohSelection,
+        question: Int
     ) {
         let aboutThePath = lease?.offer.endpointID == endpointID
         if returnTimes?.answered == nil {
@@ -1217,7 +1229,7 @@ final class DirectIrohTransport {
         // While a path to this endpoint stays open or held, the public name
         // is asked again; not when what this answer led to ended the
         // question itself.
-        guard aboutThePath, confirmStamp != nil, session != nil || dialStamp != nil || held != nil else {
+        guard aboutThePath, confirmStamp == question, session != nil || dialStamp != nil || held != nil else {
             return
         }
         // Sooner while a path from memory still waits for the yes.
@@ -1426,6 +1438,7 @@ final class DirectIrohTransport {
             if lease?.deadline.isFinite == false {
                 endPublicWord()
                 cancelDial()
+                dialSource = .answer
                 guard endSessionReportingLoss(.lost(.revocation)) else {
                     return
                 }
@@ -1757,6 +1770,11 @@ final class DirectIrohTransport {
                 // what was remembered, whether or not the dial got through.
                 returnTimes = nil
                 dialSource = .answer
+                if confirmStamp == nil {
+                    // The yes came before the dial failed: nothing of it
+                    // outlives the dial (a question still under way stays).
+                    endPublicWord()
+                }
                 ensureAsking()
                 return
             }
