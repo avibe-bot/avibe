@@ -764,7 +764,10 @@ class _ModelHubUsageAndProbeMixin:
                     _service()._drop_discovered_models(source, disowned)
                 if self._inventory_fingerprint(source) != self._inventory_fingerprint(current):
                     if not self._moves_supply(previous, updated):
+                        seeded_vibey = updated.vibey_supply_pending and self._seed_vibey(updated)
                         await self._commit_synced(previous, updated)
+                        if seeded_vibey:
+                            await self._announce_vibey_seed()
                         self._record_reasoning_tier_overrides(source, overrides)
                     else:
                         # A disowned row may leave on its own when the rest of
