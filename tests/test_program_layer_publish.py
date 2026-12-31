@@ -193,6 +193,14 @@ def test_a_yes_is_asked_for_once_and_the_layer_after_still_says_what_is_in_it(ma
 
 def test_the_kinds_by_path():
     assert publisher.touches([f"{PAGE}.test.ts", "core/a.py", "docs/vault.md", "tests/test_vault.py"]) == []
+    for path in (
+        "storage/device_registry.py", "storage/known_devices.py", "storage/device_guard.py", "storage/device_account_signout.py",
+        "vibe/instance_address.py", "vibe/account_session_revoke.py", "vibe/personal_claims.py", "vibe/personal_claim_client.py",
+        "vibe/binding_reset.py", "vibe/binding_admission.py", "vibe/system_secrets.py", "vibe/remote_access.py",
+        "storage/remote_access_authorization_service.py",
+    ):
+        assert publisher.touches([path]) == ["sign-in"], path
+    assert publisher.touches(["vibe/ui_server.py", "storage/device_registry_view.py", "vibe/binding_health.py"]) == []
     assert publisher.touches(["vibe/direct_ingress.py", "storage/migrations.py", "core/avault_verification.py"]) == ["database", "vault", "sign-in"]
 
 

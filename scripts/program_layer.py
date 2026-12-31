@@ -61,8 +61,11 @@ KEY_NAME = "PROGRAM_LAYER"
 KINDS = {
     "database": r"storage/(?:alembic/|migrations\.py$|migration_policy\.py$|compatibility\.py$)",
     "vault": r"(?:core|vibe|storage)/[^/]*(?:vault|avault)[^/]*(?:\.py$|/)|ui/src/lib/(?:vault|useProtectedVault)[^/]*$",
-    "sign-in": r"(?:core|vibe|storage)/(?:remote_|login_|direct_|tunnel_|authorization\.py$|native_oauth_store\.py$"
-    r"|browser_account_authority\.py$|remote_access_authorization_service\.py$)",
+    # A fault in one of these shuts every device out, or takes one person for another. The Web
+    # server itself is not here: the look from outside after the change is for all of it.
+    "sign-in": r"(?:core|vibe|storage)/(?:remote_|login_|direct_|tunnel_|personal_claim|binding_(?:reset|admission)\.py$"
+    r"|(?:authorization|native_oauth_store|browser_account_authority|instance_address|account_session_revoke|system_secrets"
+    r"|device_registry|known_devices|device_guard|device_account_signout)\.py$)",
 }
 #: The settings file: an older program has to read what a newer one wrote.
 SETTINGS = "config/v2_config.py"
