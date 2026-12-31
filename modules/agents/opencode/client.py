@@ -949,7 +949,10 @@ class OpenCodeServerClient:
                     headers={"x-opencode-directory": _percent_encode_path(directory)},
                 ) as resp:
                     if resp.status == 200:
-                        return await resp.json()
+                        found = await resp.json()
+                        if raise_on_error and not (isinstance(found, dict) and found.get("id")):
+                            raise RuntimeError(f"get session {session_id}: no session in the answer")  # Not a 404.
+                        return found
                     if resp.status == 404:
                         return None
                     if raise_on_error:

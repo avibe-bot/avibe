@@ -332,7 +332,7 @@ _TOLD = frozenset({"too_large_there", "file_refused_there", "day_full", "address
 
 def page_state(sent, state, reason) -> str:
     """How far a letter of ours to an ordinary address is. That it arrived is known to nobody, so it is never said."""
-    if state == "waiting":
+    if state in ("waiting", "files"):
         return sent if sent in ("asks", "uncertain") else "sending"
     if state == "accepted":
         return "sent"

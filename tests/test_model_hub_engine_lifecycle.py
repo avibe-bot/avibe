@@ -1710,3 +1710,58 @@ def test_recover_lifecycle_reopens_routine_admission_after_transient_avault_unav
         assert adapter._engine_admission.reason == "engine_withdrawn"
 
     asyncio.run(exercise())
+
+
+@pytest.mark.asyncio
+async def test_a_key_is_taken_while_the_first_engine_is_still_being_fetched(tmp_path, monkeypatch):
+    """The setup promises it: nobody waits for 54 MB to add a provider (#7239)."""
+    import asyncio
+
+    from aiohttp import web
+
+    from core import managed_runtime
+    from tests.test_model_hub_l3 import _service
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
+    from vibe.model_hub_runtime.state import EngineStateStore
+    from vibe.model_hub_runtime.supervisor import EngineSupervisor
+
+    async def relay(request):
+        await request.read()
+        if request.path.endswith("/models"):
+            return web.json_response({"data": [{"id": "claude-opus-5-6", "type": "model", "display_name": "Opus"}], "has_more": False})
+        return web.json_response({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "hi"}], "usage": {"input_tokens": 1, "output_tokens": 1},
+        })
+
+    fetching, let_go = threading.Event(), threading.Event()
+
+    def stands_still(*_args, **_kwargs):
+        fetching.set()
+        let_go.wait(30)
+        raise OSError("the line is cut")
+
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", stands_still)
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", relay)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    store = EngineStateStore(tmp_path / "state")
+    supervisor = EngineSupervisor(installer=EngineRuntimeManager(runtime_dir=tmp_path / "runtime"), state_store=store)
+    service = _service(tmp_path, sources=[])
+    service.adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    demand = asyncio.create_task(service._prepare_engine_for_demand(wait_for_resume=False))
+    try:
+        assert await asyncio.to_thread(fetching.wait, 20)
+        made = await asyncio.wait_for(service.create_source({
+            "kind": "api_key", "vendor": "custom", "protocol": "anthropic", "key": "inert-key-1234567890",
+            "base_url": f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}", "display_name": "Relay",
+        }), timeout=10)
+        assert made["source"]["models"] and not demand.done()
+    finally:
+        let_go.set()
+        await asyncio.gather(demand, return_exceptions=True)
+        await runner.cleanup()

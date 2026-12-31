@@ -381,3 +381,98 @@ async def test_a_card_that_lark_refuses_is_a_refusal():
     with pytest.raises(RuntimeError) as refused:
         await FeishuBot._reply_message_with_card(SimpleNamespace(_api=SimpleNamespace(reply_message=reply_message)), 'om_1', '{}')
     assert refusal(refused.value) == 'Feishu reply card failed: too many tables'
+
+
+def _second_turn(there, tid='turn_again'):
+    """The line that he sees nothing begins a Turn of its own there, in the place where he asked."""
+    with there.engine.begin() as conn:
+        row = dict(conn.exec_driver_sql("SELECT * FROM message_deliveries WHERE session_id=? AND state='queued' AND dedupe_key LIKE 'closing_net:%'", (SID,)).mappings().one())
+        store.claim_start_batch(conn, turn_id=tid, session_id=SID, backend='codex', deliveries=[row], dispatch_text=row['dispatch_text'])
+        assert accept(conn, tid)
+    return _spoken_to(there, tid, row['id'])
+
+
+def _spoken_to(there, tid, delivery):
+    context = _context('telegram', SID, turn_id=tid, delivery_id=delivery)
+    with there.engine.connect() as conn:
+        facts = turn_speech.facts(conn, tid)
+    context.platform_specific.update(agent_session_target={'id': SID, 'agent_backend': 'codex'}, vibe_agent_backend='codex',
+                                     **{key: True for key in ('speaks_by_send', 'slip') if facts.get(key)})
+    there.h.controller.session_turns.in_flight[SID] = SimpleNamespace(logical_turn_id=tid, context=context)
+    return context
+
+
+async def _ending(there, context, final):
+    """Its last message, by the real dispatcher, and the end of the Turn, by the real writer."""
+    from storage.background_turn_runs import run_update_event_transaction
+
+    ends, tid = [], context.platform_specific['turn_token']
+    there.h.controller.session_turns.on_terminal_result = lambda _, *, terminal_evidence, is_error, settled_by, **__: ends.append(terminal_evidence)
+    await there.h.controller.emit_agent_message(context, 'result', final, output=terminal_turn_output())
+    with run_update_event_transaction(there.engine) as conn:
+        store.terminalize_turn(conn, tid, outcome='completed', settled_by='terminal_result', evidence_kind='terminal_result', evidence=ends.pop())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first, again, heard', [
+    ('It is 42.', 'I have sent it.', ['It is 42.']), ('It is 42.', 'It is 42.', ['It is 42.']), ('It is 42.', '{}', []), ('{}', 'It is 42.', ['It is 42.'])])
+async def test_an_answer_its_program_only_writes_gets_there_once(there, published, first, again, heard):  # noqa: F811
+    """In the old way he read it there. A model that never sends must not leave him with nothing (the gate deputy, 2026-12-31)."""
+    tid, row = begin(there)
+    await _ending(there, _spoken_to(there, tid, row['id']), first)
+    assert there.app.sent == []
+    await _ending(there, _second_turn(there), again)
+    assert there.app.sent == heard
+    # It stands in its chat app, so no page is told of a new message; and its command, if it comes yet, finds him answered.
+    assert not [event for event in published if event[0] in ('message.new', 'inbox.session.updated')]
+    if heard:
+        with there.engine.connect() as conn:
+            [word] = spoken(conn, 'turn_again')
+        assert word.destination == SID
+    with there.engine.connect() as conn:
+        assert not conn.exec_driver_sql("SELECT count(*) FROM message_deliveries WHERE session_id=? AND state='queued'", (SID,)).scalar()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('word, final, heard, pictures', [
+    ('Here it is.', '{}', ['Here it is.'], 1), (None, 'Here it is.', ['Here it is.'], 1), (None, '{}', [], 1)])
+async def test_what_its_program_has_drawn_gets_there(there, published, tmp_path, word, final, heard, pictures):  # noqa: F811
+    from dataclasses import replace
+
+    from core import closing_slip
+
+    (tmp_path / 'cat.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 32)
+    link = f'![generated image](file://{tmp_path}/cat.png)'
+    drawn, uploads = closing_slip.Drawn(final if final != '{}' else '', link, f'Generated image:\n\n{link}'), []
+
+    async def upload(context, file_path, title=None, **_):
+        uploads.append(file_path)
+        return 'f1'
+
+    there.app.upload_image_from_path = there.app.upload_file_from_path = upload
+    tid, row = begin(there)
+    context = _spoken_to(there, tid, row['id'])
+    if word:
+        assert (await ask(there, asks(SID, message=word)))['ok']
+    await there.h.controller.emit_agent_message(context, 'result', drawn.below(drawn.said), output=replace(
+        terminal_turn_output(), metadata={closing_slip.DRAWN: drawn}))
+    assert len(uploads) == pictures and uploads[0].endswith('cat.png')
+    # Nobody would hear of a picture that is lost, so its name stays where the system says it.
+    assert [text.replace('generated image', '').strip() for text in there.app.sent if not text.startswith('Generated image')] == heard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first, again, heard', [('It is 42.', 'I have sent it.', ['It is 42.']), ('It is 42.', '{}', []), ('{}', 'I said nothing.', [])])
+async def test_vibey_there_too(there, published, tmp_path, monkeypatch, first, again, heard):  # noqa: F811
+    """Its line is one more step of the same Turn."""
+    from core.agent_core.ai.provider import Done
+    from tests import test_vibey_agent
+    from tests.agent_core.fakes import assistant
+
+    monkeypatch.setitem(test_vibey_agent._SCOPES, 'telegram', there.scope)
+    with there.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_backend='vibey', agent_variant='vibey', agent_name='vibey' WHERE id=?", (SID,))
+        turn_speech.set_slip(conn, True)
+    h = _Harness(there.engine, tmp_path, 'telegram', [[Done(assistant(first))], [Done(assistant(again))]], session_id=SID)
+    await h.agent.handle_message(h.request('What is left?'))
+    assert h.controller.im_client.sent == heard and len(h.provider.requests) == 2

@@ -139,6 +139,7 @@ def test_projection_floor_is_sql_only_and_does_not_change_fork_mask(engine, monk
         assert carry.fork_mask(conn, "ses_authority", 7) == mask
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_path):
     # Neither same-name images nor identical multi-line prompts are identities.
     body = "same\n\n---\n\nbody"
@@ -227,6 +228,7 @@ def test_legacy_lines_do_not_prove_delivery_ownership(engine, texts):
         assert surviving_input(conn, "left", IDS, {"left"}, original) is None
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("count", [1, 2])
 def test_switch_handoff_survives_removal_without_trusting_body_markers(engine, count):
     from storage.carry_members import host_only_input
@@ -299,6 +301,7 @@ async def test_carried_voice_input_preserves_only_the_backend_handoff(engine, ha
     assert projected == ([UserMessage((TextBlock(ENV), TextBlock(handoff)))] if has_handoff else [])
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("case", ["host_handoff", "member_only", "attachment", "retry", "unknown"])
 def test_runtime_projects_fully_carried_legacy_merged_initial(engine, case):
     from core.session_handoff import render_backend_handoff
@@ -527,6 +530,7 @@ def test_legacy_batch_requires_unambiguous_boundaries(engine, opaque):
             )
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_a_released_batch_is_quoted_as_it_was(engine):
     """A batch stored before the one line is read again on every load: its bytes do not follow the newer list of shapes."""
     specs = [dict(task_trigger_kind="agent_run", task_execution_id=i, source_kind="cli") for i in IDS]
@@ -541,3 +545,20 @@ def test_a_released_batch_is_quoted_as_it_was(engine):
             assert left.content[-1].text == (
                 f"[Harness: {harness_source(specs[0])}]\n[Now: 2026-12-26 10:16:00 UTC+08:00]\n"
                 f"{'> ' if letters else ''}[Input: X]\n> [Now: y]\nleft")
+
+
+@pytest.mark.usefixtures("the_old_way")
+def test_the_sentence_of_before_stays_with_the_letter_that_is_left(engine):
+    """Letters no longer say that nothing is owed. A batch stored with the sentence is read again on every load, and keeps it."""
+    from core.agent_input import RELEASED_NO_REPLY_HOW
+
+    specs = [dict(task_trigger_kind="agent_run", task_execution_id=i, source_kind="agent", source_actor="sescaller01", no_reply=True) for i in IDS]
+    letters = [harness_source(spec) for spec in specs]
+    line = f"[Harness: {'; '.join(letters)}, 2026-12-26 10:16 UTC+08:00, no reply needed]"
+    header = f"{line}\n{RELEASED_NO_REPLY_HOW}\n"
+    with engine.begin() as conn:
+        _batch(conn, ["left", "right"], [[], []], specs=specs)
+        render = {"header": header, "body_text_block": True, "files": [], "quoted_body": True, "letters": letters, "line": line}
+        conn.execute(messages.update().where(messages.c.id == "left").values(metadata_json=json.dumps({"carry_render": render})))
+        left = surviving_input(conn, "left", IDS, {"right"}, UserMessage((TextBlock(header + "left\n\n---\n\nright"),)))
+    assert RELEASED_NO_REPLY_HOW in left.content[-1].text and left.content[-1].text.endswith("left")

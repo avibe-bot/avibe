@@ -3242,6 +3242,7 @@
           "dynamic_shell": "密钥由命令生成，无法读取。",
           "ambiguous_shell": "多个文件里的密钥不一致。",
           "unreadable": "没有读取这个文件的权限。",
+          "silent": "Avibe 现在读不到这个项目的文件夹。",
           "reference": "引用的变量找不到值。",
           "helper": "密钥由脚本生成，无法读取。",
           "token": "不支持这种登录令牌。",
@@ -6885,8 +6886,6 @@
       "source": "来源",
       "parentRun": "父 Run",
       "callback": "回传",
-      "replyPolicy": "回复方式",
-      "noReply": "无需回复",
       "notifyOnFailure": "失败时通知",
       "effort": "推理 {{value}}",
       "waitingSince": "开始等待",
@@ -7044,6 +7043,8 @@
     },
     "runsRow": "运行记录",
     "emptyWaiting": "现在没有在等的事。",
+    "emptyPaused": "没有暂停的。",
+    "emptyFinished": "没有已结束的。",
     "ownerFilter": {
       "chip": "仅看：{{name}}",
       "clear": "清除筛选"
@@ -7339,6 +7340,7 @@
     "forkedEmptyBody": "已从原话题复刻。这里从空白开始，原话题的上下文都保留着，直接接着聊就行。",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源话题",
+    "unanswered": "这条没有得到回答，原因在主对话里",
     "seen": "已送达",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
@@ -7366,6 +7368,8 @@
     "thinking": "思考中…",
     "modelRecovery": {
       "engineMissing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engineHasNoRoom": "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。",
+      "engineMissingLong": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waitingMinutes": "等待重试，预计 {{minutes}} 分钟",
       "waiting": "等待重试…",
@@ -7878,6 +7882,7 @@
       "sendDeferred": "暂时无法发送到当前任务，消息仍保留在队列中。",
       "attachmentsUnavailable": "部分附件已不可用，原消息仍保留在队列中。请重新上传附件后再发送。",
       "recall": "撤回到输入框",
+      "alreadySeen": "{{name}}已经看到了，无法撤回。",
       "remove": "移出队列",
       "unconfirmed": {
         "status": "未确认送达",
@@ -9409,6 +9414,8 @@
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",
       "gatewayDownloadStopped": "下载没有成功，连上网以后会自动继续。",
+      "gatewayDownloadDiskFull": "磁盘空间不够，下载没有成功。腾出空间以后会自动继续。",
+      "gatewayDownloadFailedOther": "下载没有成功，会自动再试。",
       "cardKeyDetected": "检测到 API Key {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "已接入模型网关",
@@ -9458,6 +9465,7 @@
       "summaryAdded_one": "已添加 {{count}} 个供应商：{{names}}",
       "summaryAdded_other": "已添加 {{count}} 个供应商：{{names}}",
       "summaryError": "连接未完成，请检查配置后重试",
+      "scanSilentFolder": "有个项目文件夹暂时读不到，没能查找可导入的 Key。",
       "actionImport_one": "迁移 {{count}} 个 Key 并继续",
       "actionImport_other": "迁移 {{count}} 个 Key 并继续",
       "actionRetryImport_one": "查看 {{count}} 项迁移状态",
@@ -10154,7 +10162,7 @@
       "domain": "域名是 {{host}}。",
       "cancelOther": "取消那一个",
       "problem": {
-        "linkRequired": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启；服务器上没有浏览器的话，在它的终端运行 vibe remote rebind。",
+        "linkRequired": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启；服务器上没有浏览器的话，在它的终端运行 vibe remote login。",
         "organization": "这个 Avibe 属于一个组织，远程访问不在这里开启。",
         "invalidReturn": "没有开启：从 avibe.bot 回来的这一步没有通过验证，什么都没有绑定。请再开启一次。",
         "expired": "这次请求在确认之前过期了，什么都没有绑定。",
@@ -10168,11 +10176,20 @@
         "unexplained": "avibe.bot 拒绝了这次请求，没有给出原因。什么都没有绑定。",
         "otherAccount": "这台电脑原来的 Avibe 不在 {{email}} 这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。",
         "loopbackRequired": "avibe.bot 拒绝了：这台电脑以前绑定过，这样的电脑要在它本机地址上的浏览器里绑定。什么都没有绑定。",
-        "activeElsewhere": "avibe.bot 拒绝了：那个 Avibe 正在另一台电脑上运行，它在最近 15 分钟内还活跃。什么都没有绑定。想让它改到这台电脑上：在那台电脑上退出 Avibe，等 15 分钟后再试。那台电脑已经不在你手里的话：在 avibe.bot 上删除那个 Avibe 再重新绑定；它的访问名单会丢失，名字会为你的账号保留 30 天。",
+        "activeElsewhere": "avibe.bot 拒绝了：那个 Avibe 正在另一台电脑上运行，它在最近 15 分钟内还活跃。什么都没有绑定。想把它的地址用在这台电脑上：在那台电脑上退出 Avibe，等 15 分钟后再试。那台电脑已经不在你手里的话：清除这台电脑的绑定，在这里再开启一次远程访问，选择把已有的地址换到这台电脑，能打开它的人不变。",
         "bindingChanged": "这台电脑的绑定刚刚变了，这里没有再做任何事。",
         "inProgress": "这台电脑已经有一个绑定请求在进行。先完成或取消那一个。",
         "unknown": "avibe.bot 没有完成这次请求，什么都没有绑定。（代码：{{code}}）",
         "linkRequiredHere": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启。"
+      },
+      "done": {
+        "title": "已绑定",
+        "body": "{{host}} 现在是这台电脑的地址。远程访问连上以后，在别的设备上打开它，用 {{email}} 登录。",
+        "replaces": "这个地址原来在 {{computer}} 上。那台电脑现在不能远程打开了，上面的对话和文件都留在原处。",
+        "shared": "能打开这个地址的其他人，现在能打开这台电脑，看到里面的内容。",
+        "organization": "这个 Avibe 属于组织 {{organization}}。管理员在 avibe.bot 的控制面板里看得到它，也能删除它。",
+        "alone": "现在只有你能打开这个地址。",
+        "replacesPerhaps": "这个地址原来在 {{computer}} 上。如果那是另一台电脑，它现在不能远程打开了，上面的对话和文件都留在原处。"
       }
     },
     "list": {
@@ -10630,7 +10647,7 @@
       "asNewNeedsAttempt": "要作为一台新电脑重新绑定，先在这个浏览器里再点一次「重新绑定」。",
       "asNewAction": "作为一台新电脑重新绑定",
       "currentDomain": "现在的域名",
-      "oldName": "原来的名字",
+      "oldName": "原来的地址",
       "confirmTitle": "重新绑定远程访问？",
       "confirmBody": "这台电脑会重新向 avibe.bot 登记，用你接下来在 avibe.bot 登录的账号。完成后，旧的设备密钥作废；这台电脑上的页面不受影响。重新绑定后，已登录的设备会自动重新连上。地址通常不变；如果变了，完成后这里会显示新地址，旧名字可以在「更改域名」里拿回。",
       "copiedData": "如果这台电脑上的 Avibe 数据可能被人整个复制走过，请在 avibe.bot 上删除这个 Avibe，重新绑定后再把名字拿回来。",
@@ -10650,10 +10667,9 @@
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
       "nameBack": {
-        "title": "把原来的名字拿回来",
-        "kept": "放弃的名字会为原来的账号保留 30 天，这期间别人不能领取。",
-        "until": "原来的 Avibe 在 avibe.bot 上被删除时才放弃它的名字；在那之前名字一直归它。",
-        "how": "想让这台电脑用回 {{old}}：先在 avibe.bot 上删除原来的 Avibe。然后在 avibe.bot 请你给这台电脑上的 Avibe 起名时选这个名字，或者之后在「设备」页的「更改域名」里改。能不能拿回由 avibe.bot 决定，不保证一定可以。"
+        "title": "把原来的地址换回来",
+        "exists": "原来的 Avibe 还在的话，可以把 {{old}} 换回这台电脑：开启远程访问，用拥有它的账号登录，选择把已有的地址换到这台电脑。能打开它的人不变。这个地址现在打开的是另一台电脑的话，换过来以后，那台就不能远程打开了。",
+        "deleted": "已经删除了的话，它的名字会为原来的账号保留 30 天，这期间别人不能领取。在 avibe.bot 请你起名时选它。能不能拿回由 avibe.bot 决定，不保证一定可以。"
       },
       "toDevices": "去开启远程访问",
       "boundTitle": "已重新绑定",
@@ -11321,6 +11337,8 @@
         "dealingLettersWithTime_other": "{{count}} 封信 · {{time}}",
         "dealingLetters_one": "{{count}} 封信",
         "dealingLetters_other": "{{count}} 封信",
+        "dealingNotArrived_one": "{{count}} 封还没送到",
+        "dealingNotArrived_other": "{{count}} 封还没送到",
         "loadFailed": "暂时读不到这位的信息，稍后再试。",
         "block": "拉黑",
         "blocking": "正在拉黑…",

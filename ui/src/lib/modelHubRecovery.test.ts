@@ -55,12 +55,43 @@ describe('quiet Model Hub recovery label', () => {
     expect(result.current).toEqual({ active: false, label: null });
   });
 
-  it('says that the first engine is still being fetched, not that a provider is retried', async () => {
+  it('says that the first engine is still being fetched, and switches at ten minutes while still waiting', async () => {
     const { result } = mount([progress({ reason: 'engine_missing', next_eligible_at: null })]);
     act(() => vi.advanceTimersByTime(5000));
     expect(result.current.label).toBe('What the models need is still downloading. This message is answered by itself afterwards.');
     await act(async () => { await i18n.changeLanguage('zh'); });
     expect(result.current.label).toBe('模型要用的组件还在下载，下载好以后会自动回复这条消息。');
+
+    // Just before 10 minutes: still the initial downloading wording.
+    await act(async () => { await i18n.changeLanguage('en'); });
+    act(() => vi.advanceTimersByTime(10 * 60 * 1000 - 6000));
+    expect(result.current).toEqual({
+      active: true,
+      label: 'What the models need is still downloading. This message is answered by itself afterwards.',
+    });
+
+    // At 10 minutes: switches automatically to the long-wait wording while keeping active=true.
+    act(() => vi.advanceTimersByTime(1000));
+    expect(result.current).toEqual({
+      active: true,
+      label: 'The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.',
+    });
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    expect(result.current).toEqual({
+      active: true,
+      label: '下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。',
+    });
+  });
+
+  it('names a full disk from the first word on, and the download again once there is room', async () => {
+    const { result, rerender } = mount([progress({ reason: 'engine_has_no_room', next_eligible_at: null })]);
+    act(() => vi.advanceTimersByTime(5000));
+    expect(result.current.label).toBe("This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.");
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    act(() => vi.advanceTimersByTime(11 * 60 * 1000));
+    expect(result.current.label).toBe('这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。');
+    rerender({ snapshot: [progress({ reason: 'engine_missing', next_eligible_at: null })], working: true });
+    expect(result.current.label).toBe('下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。');
   });
 
   it('reveals at server start + 5s when a reload lands between display ticks', () => {

@@ -15,7 +15,7 @@ and of what stood before it Vibey has its memory, while the others' slips beside
 (`beside`). And in the way back: Vibey's Turn goes on for one step, that of the others is over with their last text, so the
 same line is the next input of the Session (`ask_again`), once.
 
-Internal and off by default: `vibe bot speaking +slip on`, for all at once. The setting is read when a Turn
+On for everybody since 3.3.0, with speaking by `vibe send` in every Session of the Web. For one version it can be switched off again, for all at once: `vibe bot speaking +slip off`. The setting is read when a Turn
 starts and kept with it (`slip` beside `speaks_by_send`). It holds for a Turn only if the prompt of that very Turn asks
 for the slip: a prompt still in the cache can be older than the setting, and then a partner's own JSON is its own.
 
@@ -76,7 +76,7 @@ time in it is the half hour a maker rests before he is asked.
   not kept: by habit it would wake its own Session without end. New words for that end mean the next one of its name, so they
   come back in the same Turn: it is not in hand yet. A circle is told once.
 - **`done` and nobody waits** is told to the Session whose letter began the Turn in which the name first stood, if the maker
-  read `write back when done` above that letter and has not written to it since. News and answers asked for nothing.
+  read `write back when done` above that letter and has not written to it since. News asked for nothing.
 - **The maker** reads `[8 are waiting for your rc36]` above an input when the number has grown. He is asked once for each
   matter that somebody waits for: when he has done nothing for half an hour and waits for nothing himself, or after ten Turns
   in which the words stayed the same. A lead always has a Watch, so he is never idle.

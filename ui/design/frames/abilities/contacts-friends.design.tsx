@@ -62,6 +62,7 @@ const designFrames = frames([
   phoneFrame('book-friends', '通讯录 · 联系人与已拉黑', <FriendsBookScene />, 1120),
   phoneFrame('book-proposed', '通讯录 · 一位伙伴想加一位', <FriendsBookScene proposed />, 1100),
   phoneFrame('friend-card', '通讯录 · 外面联系人的名片', <FriendCardScene variant="outside" />),
+  phoneFrame('friend-card-late', '通讯录 · 名片上有还没送到的信', <FriendCardScene variant="late" />),
   { ...phoneFrame('friend-card-menu', '通讯录 · 名片的更多操作', <FriendCardScene variant="outside" />), click: ['[data-friend-menu]'] },
   phoneFrame('friend-card-own', '通讯录 · 我的另一台 Avibe 名片', <FriendCardScene variant="own" />),
   phoneFrame('friend-card-stopped', '通讯录 · 钥匙换了的名片', <FriendCardScene variant="stopped" />),

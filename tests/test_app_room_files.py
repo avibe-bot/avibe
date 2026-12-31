@@ -205,17 +205,50 @@ async def test_what_the_app_does_not_name_keeps_its_name_in_the_words(app, tmp_p
     assert said.count("Before") == 1 and said.count("Contract Miller") == 1, read
 
 
-async def test_a_lost_file_nobody_hears_of_leaves_its_name(app, engine, tmp_path, monkeypatch):  # noqa: F811
+@pytest.fixture
+def unheard(app, monkeypatch):
     """What the system shows for a model that did not send it: no command waits for what became of it."""
     from core import speech
 
-    (tmp_path / "notes.pdf").write_bytes(b"%PDF-1.4")
-    app.broken["document"] = SendRejected("too large")
     whole = speech.send_to_room
     monkeypatch.setattr(speech, "send_to_room", lambda *args, **more: whole(*args, **more, heard=False))
     read.clear()
-    assert (await app.say(f"Here.\n\n[notes.pdf](file://{tmp_path}/notes.pdf)"))["ok"]
-    assert "notes.pdf" in str(read)
+    return app
+
+
+def _says_lost(app, words, name):
+    return (f"not deliver {name}" if app.name == "wechat" else f"not sent: {name}") in str(words)
+
+
+@pytest.mark.parametrize("silent", [False, True])
+async def test_a_lost_file_nobody_hears_of_leaves_its_name_and_is_said(unheard, tmp_path, silent):
+    (tmp_path / "notes.pdf").write_bytes(b"%PDF-1.4")
+    unheard.broken["document"] = TimeoutError() if silent else SendRejected("too large")
+    said = await unheard.say(f"Here.\n\n[notes.pdf](file://{tmp_path}/notes.pdf)")
+    assert said["ok"] and ("unconfirmed" if silent else "lost_files") in said
+    assert "notes.pdf" in str(read[0]) and len(unheard.seen) == 2 and _says_lost(unheard, read[1], "notes.pdf"), read
+
+
+@pytest.mark.parametrize("silent", [False, True])
+async def test_the_line_about_a_file_is_not_the_word(unheard, send, engine, tmp_path, monkeypatch, silent):  # noqa: F811
+    """Nothing of the word is there, so it was not said, whatever became of the line."""
+    (tmp_path / "notes.pdf").write_bytes(b"%PDF-1.4")
+    unheard.broken["document"] = SendRejected("too big")
+    if silent:
+        monkeypatch.setattr(send[2].im_clients[unheard.name], "send_message", AsyncMock(side_effect=TimeoutError("no answer")))
+    said = await unheard.say(f"[](file://{tmp_path}/notes.pdf)")
+    assert (said["code"], said["reason"]) == ("room_refused", "too big") and len(unheard.seen) == (0 if silent else 1)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT json_extract(metadata_json,'$.carried_ids') FROM messages WHERE json_type(metadata_json,'$.carried_ids') IS NOT NULL").scalars().all() == ["[]"]
+
+
+async def test_behind_a_time_out_the_other_files_are_said_too(unheard, tmp_path):
+    for name in ("a.pdf", "b.pdf"):
+        (tmp_path / name).write_bytes(b"%PDF-1.4")
+    unheard.broken["document"] = TimeoutError()
+    await unheard.say(f"Here.\n\n[a.pdf](file://{tmp_path}/a.pdf) [b.pdf](file://{tmp_path}/b.pdf)")
+    assert "document" not in dict(unheard.seen)
+    assert _says_lost(unheard, read[1:], "a.pdf") and "b.pdf" in str(read[1:]), read
 
 
 async def test_a_number_of_ours_is_no_message_of_telegram(monkeypatch, tmp_path):

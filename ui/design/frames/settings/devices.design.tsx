@@ -225,6 +225,13 @@ const designFrames = frames([
   // 1. Remote access off: one action, no key.
   frame('off', '未开启 · 浏览器：一个动作，去 avibe.bot 起名后自动回来', at(700),
     { reach: { state: 'off', surface: 'browser' }, devices: onlyHost }),
+  // Back from avibe.bot with more than a new address of his own: said once, in the terminal's words. A new address says nothing here.
+  frame('claimed-address', '刚从 avibe.bot 回来：换过来一个已有的地址，别人本来就能打开它', at(900),
+    { reach: { state: 'on', host, tunnel: 'connecting' }, devices: onlyHost, claimDone: { host, email: account, replaces: 'MacBook Air', shared: true } }),
+  frame('claimed-organization', '同上 · 绑到组织：现在只有他能打开', at(900),
+    { reach: { state: 'on', host, tunnel: 'connecting' }, devices: onlyHost, claimDone: { host, email: account, organization: 'Example Studio' } }),
+  frame('claimed-address-phone', '同上 · 375 宽', PHONE,
+    { reach: { state: 'on', host, tunnel: 'connecting' }, devices: onlyHost, claimDone: { host, email: account, replaces: 'MacBook Air', shared: true, organization: 'Example Studio' } }),
   frame('off-network-open', '未绑定 · 监听地址是网络地址：本机那一行下面一句，和「只允许这台电脑」（在这台电脑上看）', at(700),
     { reach: { state: 'off', surface: 'browser' }, devices: [macbook({ self: true, networkOpen: true })] }),
   frame('off-this-computer-only', '同上 · 在这台电脑上按下之后（不问，直接生效）：这一行只说事实，只有这台电脑能打开，没有按钮', at(700),

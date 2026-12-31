@@ -24,6 +24,7 @@ import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, signedInText, timeParts, unrecognized, upperFirst } from './format';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
+import { ClaimDoneDialog } from './ClaimDoneDialog';
 import { RebindDialogs } from './RebindViews';
 import { ThisDeviceRouteBand, ThisDeviceRouteSkeleton } from './ThisDeviceRouteBand';
 import { SUPPORT_EMAIL } from '@/lib/support';
@@ -36,7 +37,7 @@ import {
 import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
-  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach, RebindDialog,
+  AddKind, ClaimDone, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach, RebindDialog,
   ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth,
 } from './types';
 
@@ -72,6 +73,7 @@ export type DevicesPageActions = {
   onConfirmClearDamagedBinding?: () => void;
   onCloseClearDamagedBinding?: () => void;
   onDismissHealthReconnect?: () => void;
+  onCloseClaimDone?: () => void;
   /** 「只允许这台电脑」 under the computer's row: asked first when pressed from another device. */
   onThisComputerOnly?: () => void;
   onOpenDevice?: (id: string) => void;
@@ -172,6 +174,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   damagedResetBusy?: boolean;
   /** Shown once after damaged-binding sign-in succeeded with `health_reconnect: true`. */
   healthReconnectNotice?: boolean;
+  /** Just back from avibe.bot with more than a new address of one's own: said once. */
+  claimDone?: ClaimDone;
   /** The full activity list in place of the page. */
   view?: 'page' | 'activity';
   /** 「添加设备」 on one of its tabs: inline while this computer is the only device, else a dialog. */
@@ -857,7 +861,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 
 export function DevicesPageView({
   reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, view = 'page', add, proposal, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, claimDone, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -1231,6 +1235,7 @@ export function DevicesPageView({
           {...confirmProps}
         />
       )}
+      {claimDone && <ClaimDoneDialog done={claimDone} onClose={actions.onCloseClaimDone} />}
       {damagedResetDialog && (
         <RebindDialogs
           dialog={damagedResetDialog}

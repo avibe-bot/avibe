@@ -76,6 +76,7 @@ async def _server(handler):
         await runner.cleanup()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "target,supports_reasoning,expected_efforts,expected_aliases,level",
