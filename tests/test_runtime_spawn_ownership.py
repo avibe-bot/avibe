@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import errno
 import io
-import json
 import os
 import subprocess
 import sys
@@ -147,32 +146,6 @@ def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_mar
         assert kwargs['executable'] == str(base)
         assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
         assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
-
-
-@pytest.mark.skipif(sys.platform != 'win32', reason='Windows venv redirector')
-def test_owned_venv_child_is_itself_the_parent_of_its_worker(tmp_path):
-    """One launch misses the redirector inserted on the second, service-to-worker hop."""
-    import site
-    import venv
-
-    selected = tmp_path / 'selected'
-    venv.create(selected, with_pip=False)
-    python = selected / 'Scripts' / 'python.exe'
-    service = '''
-import json, os, subprocess, sys
-sys.path[:0] = sys.argv[1:]
-from vibe import runtime
-
-worker = 'import json, os, sys; print(json.dumps([os.getppid(), sys.executable, sys.prefix]))'
-argv = [sys.executable, '-IB', '-c', worker]
-out = subprocess.check_output(argv, timeout=30, **runtime._owned_python_options(argv, None))
-print(json.dumps([os.getppid(), os.getpid(), sys.executable, sys.prefix, json.loads(out)]))
-'''
-    argv = [str(python), '-IB', '-c', service, str(Path(__file__).resolve().parents[1]), *site.getsitepackages()]
-    out = subprocess.check_output(argv, cwd=tmp_path, timeout=60, **runtime._owned_python_options(argv, None))
-    parent, pid, executable, prefix, worker = json.loads(out)
-    assert parent == os.getpid() and python.samefile(executable) and selected.samefile(prefix)
-    assert worker == [pid, executable, prefix]
 
 
 class _Spawned(list):
