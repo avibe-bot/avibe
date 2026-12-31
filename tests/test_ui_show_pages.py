@@ -312,8 +312,9 @@ def _runtime_manager_with_failing_transport(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _hermetic_show_runtime(monkeypatch):
-    monkeypatch.setattr("core.show_runtime._node_version", lambda node: (22, 16, 0))
+def _hermetic_show_runtime(monkeypatch, request):
+    if "packaged_show_node" not in request.fixturenames:
+        monkeypatch.setattr("core.show_runtime._node_version", lambda node: (22, 16, 0))
     set_show_runtime_manager_for_tests(_FakeShowRuntimeManager(fail=True))
     yield
     set_show_runtime_manager_for_tests(None)
@@ -12284,6 +12285,82 @@ def test_show_runtime_manager_rejects_non_string_manifest_node_requirement(
     assert result["reason"] == "runtime_manifest_invalid"
     assert result["command"] is None
     assert not (manager.runtime_dir / "current.json").exists()
+
+
+@pytest.fixture
+def packaged_show_node(tmp_path, monkeypatch):
+    # Use the real packaged-provider path, including the two independent byte pins.
+    _write_runtime_manifest(tmp_path, _write_runtime_archive(tmp_path))
+    node = tmp_path / "node"
+    node.write_bytes(b"#!/bin/sh\necho v22.24.0\n")
+    archive = tmp_path / "node.tgz"
+    with tarfile.open(archive, "w:gz") as stream:
+        stream.add(node, arcname="dist/bin/node")
+        stream.add(node, arcname="dist/bin/npm")
+        stream.add(node, arcname="dist/LICENSE")
+    package = tmp_path / "node_runtime_manifest.json"
+    package.write_text(json.dumps({
+        "schema_version": 1, "node_version": "22.24.0",
+        "archives": {runtime_platform_tag(): {
+            "name": archive.name, "url": archive.as_uri(), "size": archive.stat().st_size,
+            "sha256": _sha256(archive), "binary_sha256": _sha256(node), "bin_path": "dist/bin/node",
+        }},
+    }))
+    monkeypatch.setattr(show_runtime.package_resources, "files", lambda _: tmp_path)
+    monkeypatch.setattr(show_runtime.paths, "get_runtime_dir", lambda: tmp_path / "runtime")
+    monkeypatch.delenv(show_runtime.DESKTOP_NODE_BIN_ENV, raising=False)
+    monkeypatch.setattr(show_runtime, "bundled_desktop_node_bin", lambda: None)
+    monkeypatch.setattr(show_runtime, "_resolve_command", lambda _: None)
+    return archive
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executable fixture uses /bin/sh")
+@pytest.mark.parametrize("old", [False, True])
+def test_packaged_show_selects_private_node_once_and_reuses_it_offline(packaged_show_node, monkeypatch, tmp_path, old):
+    if old:
+        obsolete = tmp_path / "old-node"
+        obsolete.write_bytes(b"#!/bin/sh\necho v18.1.0\n")
+        obsolete.chmod(0o755)
+        monkeypatch.setattr(show_runtime, "_resolve_command", lambda _: [str(obsolete)])
+    original_path = os.environ.get("PATH")
+    manager = ShowRuntimeManager(workspace_root=tmp_path / "show")
+    assert manager.status(offline=True)["node_available"] is old
+    assert not (tmp_path / "runtime/node").exists()
+    assert not manager.prepare(offline=True)["ok"]
+    first = manager.prepare()
+    assert first["ok"], first
+    binary = Path(first["command"][0])
+    assert binary.is_relative_to(tmp_path / "runtime/node/versions")
+    assert (binary.parent.parent / "LICENSE").is_file()
+    assert not binary.with_name("npm").exists()
+    assert first["status"]["node_version"] == "22.24.0"
+    packaged_show_node.unlink()
+    restarted = ShowRuntimeManager(workspace_root=tmp_path / "show", offline=True)
+    assert restarted.prepare()["command"] == first["command"]
+    assert os.environ.get("PATH") == original_path
+
+
+@pytest.mark.parametrize("libc", ["glibc 2.27", None])
+def test_old_linux_only_blocks_the_private_distribution(packaged_show_node, monkeypatch, tmp_path, libc):
+    monkeypatch.setattr(show_runtime, "runtime_platform_tag", lambda: "linux-x64")
+    monkeypatch.setattr(os, "confstr", lambda _: libc, raising=False)
+    manager = ShowRuntimeManager(workspace_root=tmp_path / "show")
+    assert manager.prepare()["reason"] == "runtime_platform_unsupported"
+    assert not (tmp_path / "runtime/node").exists()
+    monkeypatch.setattr(show_runtime, "_resolve_command", lambda _: ["/existing/node"])
+    monkeypatch.setattr(show_runtime, "_node_version", lambda _: (22, 12, 0))
+    assert manager.prepare()["command"][0] == "/existing/node"
+    assert not (tmp_path / "runtime/node").exists()
+
+
+def test_packaged_show_rejects_changed_node_before_execution(packaged_show_node, tmp_path):
+    path = tmp_path / "node_runtime_manifest.json"
+    payload = json.loads(path.read_text())
+    payload["archives"][runtime_platform_tag()]["binary_sha256"] = "0" * 64
+    path.write_text(json.dumps(payload))
+    result = ShowRuntimeManager(workspace_root=tmp_path / "show").prepare()
+    assert result["reason"] == "runtime_archive_checksum_mismatch"
+    assert not (tmp_path / "runtime/node/current.json").exists()
 
 
 def test_show_runtime_manager_rejects_node_below_manifest_minimum(monkeypatch, tmp_path):

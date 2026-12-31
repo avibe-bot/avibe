@@ -73,16 +73,16 @@ function parseBotsSnapshot(value: unknown): BotsSnapshot | null {
 }
 
 /** Owns the readable Bot roster (`GET /api/bots`) and each Bot Session's running state
- *  for everyone who can read the instance, plus owner-only management state (limit,
+ *  for everyone who can read the instance, plus the managers' state (limit,
  *  profile dialog, hide-details toggle, write refresh) kept strictly behind `canManage`.
  *
  *  The list is in the server's order (docs/plans/bots.md D13): the main Bot first,
  *  then by recent use, updated through `bots.changed`. A list under the user's hand
  *  holds its order (`holdOrder`) and moves once released.
  *
- *  Non-owners receive a smaller roster payload (handle, display_name, avatar,
+ *  Who only reads receives a smaller roster payload (handle, display_name, avatar,
  *  session_id, builtin — no limit, role, agent_name, or hide_details) and never
- *  call owner-only management routes. */
+ *  calls management routes. */
 function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   const api = useApi();
   const [rawBots, setBots] = useState<Bot[]>([]);

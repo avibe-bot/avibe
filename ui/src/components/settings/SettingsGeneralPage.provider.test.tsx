@@ -16,7 +16,7 @@ const apiFetch = vi.hoisted(() => vi.fn());
 // actually has, which does not.
 vi.mock('../../lib/apiFetch', () => ({ apiFetch }));
 
-const authorization = vi.hoisted(() => ({ capabilities: { can_manage_instance: true } }));
+const authorization = vi.hoisted(() => ({ ownsInstance: true, capabilities: { can_manage_instance: true } }));
 vi.mock('../../context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => authorization,
 }));

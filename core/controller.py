@@ -1738,6 +1738,13 @@ class Controller:
             self.update_checker.start()
         except Exception as e:
             logger.error(f"Failed to start update checker: {e}", exc_info=True)
+        try:
+            from core.program_layer_service import ProgramLayerService
+
+            self.program_layers = ProgramLayerService()
+            self.program_layers.start()
+        except Exception:
+            logger.exception("Failed to start program layers")
 
         try:
             await self.scheduled_task_service.prepare_cron_clocks()
@@ -3005,6 +3012,8 @@ class Controller:
             pre_stops.append(names.stop())
         if refresh := getattr(self, "native_inventory_refresh", None):
             pre_stops.append(refresh.stop())
+        if program_layers := getattr(self, "program_layers", None):
+            pre_stops.append(program_layers.stop())
         pre_stops.append(self._stop_model_hub_snapshot_reconciliation())
         if len(pre_stops) == 1:
             await pre_stops[0]
@@ -3173,7 +3182,7 @@ class Controller:
             "cli_control_stores",
             "im_client", "im_clients", "_removed_im_clients", "_im_run_exception",
             "agent_service", "agent_auth_service", "backend_restart_coordinator", "vibey_recovery",
-            "scheduled_task_service", "watch_service", "runtime_command_watcher", "native_inventory_refresh",
+            "scheduled_task_service", "watch_service", "runtime_command_watcher", "native_inventory_refresh", "program_layers",
             "model_hub_service", "model_hub_engine_adapter", "update_checker", "_loop_watchdog",
             "mcp_runtime", "live_activity_service", "show_git_checkpoint_service", "skill_observability",
             "_shutdown_task", "_runtime_work_shutdown_task", "_pending_session_binds",

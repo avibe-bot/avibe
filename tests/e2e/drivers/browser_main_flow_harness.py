@@ -27,6 +27,7 @@ import ipaddress
 import json
 import os
 import secrets
+import select
 import signal
 import socket
 import ssl
@@ -1091,6 +1092,32 @@ class IsolatedAvibeInstance:
             return f"<unavailable: {type(exc).__name__}>"
         return self._redact(text)[-3000:].strip() or "<empty>"
 
+    def terminal(self, *argv: str, say: str, timeout: float = 30.0) -> str:
+        """Run ``vibe`` by hand at a terminal of this computer, and answer the one question it asks."""
+        import pty
+
+        ours, its = pty.openpty()
+        proc = subprocess.Popen([sys.executable, "-m", "vibe", *argv], cwd=str(REPO_ROOT), env=self._child_env("terminal"),
+                                stdin=its, stdout=its, stderr=its, start_new_session=True)
+        register_owned_process(proc, founded_group=True)
+        os.close(its)
+        os.write(ours, (say + "\n").encode())
+        shown = b""
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                if select.select([ours], [], [], 0.2)[0]:
+                    try:
+                        shown += os.read(ours, 4096)
+                    except OSError:  # Linux says so when the other end is closed.
+                        break
+                elif proc.poll() is not None:
+                    break
+        finally:
+            reap_child(proc, close_stdin=False, grace=5.0, kill_wait=2.0, founded_group=True)
+            os.close(ours)
+        return self._redact(shown.decode("utf-8", errors="replace"))
+
     def _run_seed(self, seed_code: str, timeout: float = 30.0) -> None:
         # Pipes can fill while we poll. Keep the one-shot all-thread dump separate
         # so even a noisy import can't block it or push it out of the stderr tail.
@@ -1418,6 +1445,10 @@ class BrowserMainFlowHarness:
                     dropped = inst.tls_proxy.drop_event_streams()
                     self._send_json(200, {"ok": True, "instance": tag, "dropped": dropped})
                     return
+                if parsed.path == "/__control/terminal":
+                    inst = harness.instances[str(body.get("instance", "a"))]
+                    self._send_json(200, {"shown": inst.terminal(*map(str, body["argv"]), say=str(body.get("say", "")))})
+                    return
                 self._send_json(404, {"error": "not_found"})
 
         self._control_server = ThreadingHTTPServer(("127.0.0.1", 0), ControlHandler)
@@ -1443,6 +1474,7 @@ class BrowserMainFlowHarness:
                     "origin": inst.origin,
                     "host": inst.public_host,
                     "port": inst.tls_proxy.port,
+                    "local_origin": f"http://127.0.0.1:{inst.ui_port}",
                     "instance_id": inst.instance_id,
                     "subject": inst.subject,
                     "email": inst.email,

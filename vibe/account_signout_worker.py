@@ -355,12 +355,16 @@ async def _poll(probe, operation, event, label):
 
 async def serve(load_config):
     from storage import device_health_owner_checks as health
+    from vibe import new_device_notices as notices
     global _waiters
-    account_event, health_event = asyncio.Event(), asyncio.Event()
+    account_event, health_event, notice_event = asyncio.Event(), asyncio.Event(), asyncio.Event()
     _waiters = asyncio.get_running_loop(), (account_event, health_event)
+    notices.attach(asyncio.get_running_loop(), notice_event)
     hint = _BindingHint()
     try:
         await asyncio.gather(_poll(lambda: _account_delay(hint), lambda: run_once(_fresh_signout_config, hint), account_event, 'Device account sign-out'),
-                             _poll(_health_delay, lambda: health.run_once(load_config), health_event, 'Device Health owner proof'))
+                             _poll(_health_delay, lambda: health.run_once(load_config), health_event, 'Device Health owner proof'),
+                             _poll(notices.delay, lambda: notices.run_once(lambda: _load_proven_config(_fresh_signout_config)), notice_event, 'New device notice'))
     finally:
         _waiters = None
+        notices.detach()

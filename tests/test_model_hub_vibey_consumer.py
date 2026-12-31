@@ -1443,11 +1443,11 @@ async def test_plain_reasoning_is_a_declaration_of_the_official_responses_route(
         endpoint = selection_from_hop(hop).endpoint
         # The official endpoint takes the form it declares; a relay gets its own thoughts back as a list.
         assert endpoint.responses_reasoning == ("parts" if relay else "part")
-        # Not while the engine of the Avibe before still serves: it refuses the list.
-        monkeypatch.setattr(service.adapter, "predecessor_serves", True, raising=False)
+        # Not while an older engine serves: it refuses the list.
+        monkeypatch.setattr(service.adapter, "older_engine_serves", True, raising=False)
         before = selection_from_hop(await router.resolve_hop("menu-alias", process_scope="vibey:test", turn_id="turn-before")).endpoint
         assert before.responses_reasoning == (None if relay else "part")
-        monkeypatch.setattr(service.adapter, "predecessor_serves", False)
+        monkeypatch.setattr(service.adapter, "older_engine_serves", False)
         request = ModelRequest(endpoint, "system", (UserMessage((TextBlock("hello"),)),), (), 128)
         async with httpx.AsyncClient(trust_env=False) as client:
             adapter = OpenAIResponsesAdapter(client, gateway=True)

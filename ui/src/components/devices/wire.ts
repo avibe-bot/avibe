@@ -6,7 +6,7 @@
 import type { RemoteAccessSettings, RemoteAccessStatus } from '@/context/ApiContext';
 import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import type {
-  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind,
+  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind, DeviceRecord,
   DeviceStorageState, DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
   SignedOutDevice, SignInAttempt, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
@@ -62,6 +62,39 @@ function deviceFunction(raw: unknown): DeviceFunction | null {
   }
 }
 
+/** What the instance wrote down when a device first came (`first_seen`, and the device behind the mail's link). */
+export function recordFromWire(raw: unknown): DeviceRecord | undefined {
+  const row = record(raw);
+  const at = instant(row.at);
+  if (!at) return undefined;
+  const yes = record(row.yes);
+  return {
+    at,
+    country: text(row.country),
+    ip: text(row.ip),
+    seen: row.via === 'direct' || row.via === 'tunnel' ? row.via : undefined,
+    ...(row.recorded === false ? { recorded: false as const } : {}),
+    ...(yes.by === 'device' ? { yes: { by: 'device' as const, device: text(yes.device) } } : yes.by === 'host' || yes.by === 'guardOn' ? { yes: { by: yes.by } } : {}),
+  };
+}
+
+/** A device that signed in and waits for a yes (`waiting` of `/api/devices` and `/api/devices/waiting`). */
+export function waitingFromWire(raw: unknown): Device | null {
+  const row = record(raw);
+  const id = text(row.id);
+  const until = instant(row.until);
+  if (!id || !until) return null;
+  const group = row.group === 'mine' ? 'mine' as const : 'others' as const;
+  const account = text(record(row.account).email);
+  const kind = KINDS[String(row.kind)] ?? OTHER_KIND;
+  return {
+    id, group, kind: kind.kind, name: text(row.display_name) ?? null, client: { kind: kind.client }, functions: [], account,
+    person: group === 'others' ? account : undefined, record: recordFromWire(row.first_seen), waiting: { until },
+  };
+}
+
+export const deviceKindFromWire = (kind: unknown): DeviceKind => (KINDS[String(kind)] ?? OTHER_KIND).kind;
+
 /** A kind this page does not know is still a device that can open this Avibe: it is listed plainly. */
 const OTHER_KIND = { kind: 'other', client: 'other' } as const;
 
@@ -93,6 +126,7 @@ export function deviceFromWire(raw: unknown, listed?: Device['group']): Device |
     account: text(record(row.account).email),
     person: group === 'others' ? text(record(row.account).email) : undefined,
     pushOnly: row.push_only === true || undefined,
+    record: recordFromWire(row.first_seen),
     // The instance's own answer, on the host row only, and only an exact `true` or `false`: null
     // (not known, or not Avibe's to close) and a missing field both leave the row silent.
     networkOpen: id === 'host' && kind.kind === 'host' && typeof row.network_open === 'boolean' ? row.network_open : undefined,
@@ -177,6 +211,8 @@ function deviceClearActionFromWire(raw: unknown): DeviceClearAction | null {
 
 export type DevicesSnapshot = {
   devices: Device[];
+  /** Whether new devices need a yes, and whether this viewer may turn that on and off. */
+  guard?: { on: boolean; canChange: boolean };
   unlinkedHealth: UnlinkedHealth[];
   signedOut: SignedOutDevice[];
   bulk: 'other_sessions' | 'all_remote' | null;
@@ -228,13 +264,17 @@ export function unbindFromWire(raw: unknown): UnbindReport | undefined {
 
 export function devicesFromWire(raw: unknown): DevicesSnapshot {
   const body = record(raw);
-  const devices = (['mine', 'others', 'unattributed'] as const)
-    .flatMap((group) => list(body[group]).map((each) => deviceFromWire(each, group)))
-    .filter((each): each is Device => each !== null);
+  const devices = [
+    // Who waits for an answer stands first in its list.
+    ...list(body.waiting).map(waitingFromWire),
+    ...(['mine', 'others', 'unattributed'] as const).flatMap((group) => list(body[group]).map((each) => deviceFromWire(each, group))),
+  ].filter((each): each is Device => each !== null);
+  const guard = record(body.guard);
   const deviceChannelWait = deviceChannelWaitFromWire(body.device_channel_wait);
   const deviceStorage = deviceStorageFromWire(body.device_storage);
   return {
     devices,
+    ...(typeof guard.on === 'boolean' ? { guard: { on: guard.on, canChange: guard.can_change === true } } : {}),
     unlinkedHealth: list(body.unlinked_health).flatMap((each) => {
       const row = record(each);
       const id = text(row.pairing_id);
@@ -259,12 +299,25 @@ export function activityFromWire(raw: unknown, nameOf: (deviceId: string | undef
   const at = instant(row.at);
   if (!id || !at) return null;
   const deviceId = text(row.device_id);
-  const base = { id, at, deviceId, device: nameOf(deviceId) };
+  // The log itself keeps the name of a device that has left the list.
+  const base = { id, at, deviceId, device: nameOf(deviceId) ?? text(row.name) ?? null };
   switch (row.kind) {
     case 'signedIn':
       return { ...base, event: { kind: 'signedIn' } };
+    case 'firstSignedIn':
+    case 'asked':
+      return { ...base, event: { kind: row.kind, country: text(row.country), ip: text(row.ip) } };
+    case 'letIn':
+    case 'keptOut':
+    case 'guardOn':
+    case 'guardOff': {
+      const actor = text(row.actor_device_id);
+      if (row.kind === 'keptOut' && actor === 'link') return { ...base, event: { kind: 'keptOut', link: true } };
+      return { ...base, event: { kind: row.kind, actor: actor ? nameOf(actor) : null } };
+    }
     case 'signedOut': {
       const actor = text(row.actor_device_id);
+      if (actor === 'link') return { ...base, event: { kind: 'signedOut', link: true } };
       return { ...base, event: { kind: 'signedOut', actor: actor ? nameOf(actor) : null } };
     }
     case 'healthRead': {

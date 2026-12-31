@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Final, Literal, Mapping, NamedTuple, Optional, Sequence, cast
@@ -295,6 +296,7 @@ _FETCH_WAITS_S = (5, 10, 20, 40, 60, 120, 300)
 # How often an import that stopped at a silent folder looks again, and how often it tries a login it cannot confirm.
 _TAKEOVER_RETRY_S = 30
 _TAKEOVER_LOGIN_TRIES = 3
+_ABSENT_LOOK_S = 60
 
 
 ENGINE_DOWNLOAD_FAILED = "model_hub_engine_archive_download_failed"
@@ -446,7 +448,36 @@ class _ModelHubUsageAndProbeMixin:
             self.migration_blocked_backends.update(MODEL_HUB_NATIVE_BACKENDS)
             raise ModelHubError("migration_item_conflict", status=409) from None
         if not self._runtime_resume_stopped:
+            self._settle_absent_later()
             self._resume_runtime_later()
+
+    def _settle_absent_later(self) -> None:
+        self._absent_wake.set()  # One that sleeps looks at once.
+        if not self._takeover_stopped.is_set() and (self._absent_task is None or self._absent_task.done()):
+            self._absent_task = asyncio.create_task(self._settle_absent(), name="model-hub-takeover-absent")
+
+    async def _settle_absent(self) -> None:
+        """A project that was away during an import gets its own part once it is back. Nobody waits for it."""
+
+        since, said = time.monotonic(), None
+        while not self._takeover_stopped.is_set():
+            self._absent_wake.clear()
+            try:
+                if not await _service().settle_absent(
+                    self, mask_credential=_service()._mask_credential, validate_base_url=_service()._validated_base_url,
+                ):
+                    return
+            except Exception as exc:
+                # He saves a file in this very moment, or the drive goes away again: the next look settles it.
+                if repr(exc) != said:
+                    said = repr(exc)
+                    logger.warning("Model Hub could not look after a project that was away during an import", exc_info=True)
+            try:
+                # A network drive that sleeps should not be woken every minute for ever.
+                often = time.monotonic() - since < 3600
+                await asyncio.wait_for(self._absent_wake.wait(), timeout=_ABSENT_LOOK_S if often else 15 * _ABSENT_LOOK_S)
+            except asyncio.TimeoutError:
+                pass
 
     def _resume_runtime_later(self) -> None:
         self._runtime_resume_authorized = True
@@ -500,6 +531,7 @@ class _ModelHubUsageAndProbeMixin:
                     logger.warning("Model Hub import is not finished yet and is tried again", exc_info=True)
                 said = error
         logger.info("Model Hub import that waited for a folder is settled")
+        self._settle_absent_later()
         self._resume_runtime_later()
 
     def _open_takeover(self) -> dict | None:
@@ -2424,6 +2456,7 @@ class _ModelHubUsageAndProbeMixin:
                 self._migration_task = task
                 self._migration_item_ids = selection
             applied, added_to = await await_owned_task(task)
+            self._settle_absent_later()
         except MigrationCredentialsInvalidError:
             raise ModelHubError("migration_credentials_invalid", status=409) from None
         except MigrationReauthorizationRequiredError:

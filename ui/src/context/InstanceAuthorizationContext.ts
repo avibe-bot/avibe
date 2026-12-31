@@ -9,6 +9,8 @@ export interface InstanceAuthorizationValue {
   instanceKind: InstanceKind | null;
   instanceRole: InstanceRole | null;
   capabilities: InstanceCapabilities;
+  /** Whether the Avibe is the reader's own, not one they were given a role on; absent while it is not known. */
+  ownsInstance?: boolean;
   // The principal this reader's Chat rows are written as, straight from
   // ``/api/session`` -- ``local`` for a direct loopback browser, ``remote:<sub>``
   // for a Cloud session, absent for anything else (a LAN setup host, say).

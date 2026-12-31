@@ -101,7 +101,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use, ui_liveness
+from vibe import direct_path_use, switch_proof, ui_liveness
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import declared_proxy, local_origin, ui_network_access
@@ -622,7 +622,8 @@ REMOTE_OAUTH_HANDSHAKE_TTL_SECONDS = 300
 # attacker cannot supply for a victim's browser — this closes the login-CSRF that
 # a bare code+state callback URL would otherwise allow.
 REMOTE_OAUTH_DEVICE_COOKIE_NAME = "__Host-vibe_oauth_device"
-REMOTE_OAUTH_DEVICE_TTL_SECONDS = 180 * 24 * 60 * 60
+# Also what a remembered device is known by (``storage/known_devices.py``): kept as long as a browser allows.
+REMOTE_OAUTH_DEVICE_TTL_SECONDS = 400 * 24 * 60 * 60
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 TRUSTED_PROXY_IPS_ENV = declared_proxy.PEERS_ENV
 TRUSTED_PUBLIC_ORIGINS_ENV = declared_proxy.ORIGINS_ENV
@@ -1828,6 +1829,24 @@ def _trusted_browser_author_key() -> str | None:
     return f"avibe:remote:{subject.strip()}"
 
 
+def _note_direct_carrier(identity: dict[str, Any]) -> None:
+    """Tell the rendezvous which transport peer carried this accepted session.
+
+    A client key is admitted for longer than 300 seconds only after it has
+    itself carried a signed session (``DirectRendezvous.carried``). The peer is
+    the ingress's own label for the stream, never anything the request says.
+    """
+    ingress = getattr(request, "direct_ingress", None)
+    if ingress is None:
+        return
+    binding, sid = identity.get("_device_binding"), identity.get("browser_session_id")
+    peer = ingress.get("peer")
+    if isinstance(peer, str) and binding and sid:
+        from vibe import direct_rendezvous
+
+        direct_rendezvous.rendezvous.carried(peer, (binding, sid))
+
+
 def _note_remote_path_use(identity: dict[str, Any], *, owner: bool) -> None:
     """Counts only: which way a remote session's requests arrive (direct_path_use).
 
@@ -2096,6 +2115,11 @@ _PWA_PUBLIC_ASSETS = frozenset(
 )
 
 
+# The page behind the mail about a new device asks for no sign-in: the link itself is the right to end that one device.
+# Nor does the waiting device about itself: that it holds no session is the point.
+_NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end", "/auth/new-device/wait", "/auth/new-device/leave"})
+
+
 def _remote_auth_exempt_path() -> bool:
     path = request.path
     return (
@@ -2105,9 +2129,11 @@ def _remote_auth_exempt_path() -> bool:
         or path == "/api/mcp/oauth/callback"
         or path == "/auth/show-identity/callback"
         or path == "/auth/logout"
+        or path in _NEW_DEVICE_LINK_PATHS
         or path == "/api/session"
         or path == "/api/cloud/token"
         or path == "/api/csrf-token"
+        or path == "/api/direct/confirm"
         or path.startswith("/assets/")
         or path.startswith(f"{_SHOW_RUNTIME_VENDOR_PREFIX}/")
         or path
@@ -2171,7 +2197,46 @@ def _oauth_device_hash(secret: str, device_id: str) -> str:
 
 def _oauth_device_id() -> str:
     """The caller's stable per-browser binding id from its device cookie (or None)."""
-    return request.cookies.get(REMOTE_OAUTH_DEVICE_COOKIE_NAME) or ""
+    return getattr(g, "device_id_here", None) or request.cookies.get(REMOTE_OAUTH_DEVICE_COOKIE_NAME) or ""
+
+
+_DEVICE_PASS_SECONDS = 600
+
+
+def _device_pass(secret: str, device: tuple[str, str], expires: int) -> str:
+    """For the page that is open while this Avibe's address changes: its device stays the same at the new one.
+
+    A browser keeps its cookies per address, so there every device would be new; with the switch for new devices on, whoever
+    changed the address from afar would have locked himself out. Good once, for ten minutes, and only for this device."""
+    key, browser = device
+    signed = hmac.digest(secret.encode("utf-8"), f"known-device-pass:v1:{key}:{browser}:{expires}".encode("utf-8"), "sha256")
+    return f"{key}.{expires}.{base64.urlsafe_b64encode(signed).rstrip(b'=').decode('ascii')}"
+
+
+def _use_device_pass(config: V2Config, value: str) -> None:
+    from sqlalchemy.exc import SQLAlchemyError
+    from storage import known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import remote_known_devices as known
+    from sqlalchemy import select
+    from vibe import remote_access
+
+    match = re.fullmatch(r"([0-9a-f]{32})\.(\d{10})\.[A-Za-z0-9_-]{43}", value)
+    now = int(time.time())
+    if not match or not now < int(match[2]) <= now + _DEVICE_PASS_SECONDS:
+        return
+    token = _oauth_device_id() or secrets.token_urlsafe(24)
+    try:
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            browser = conn.scalar(select(known.c.browser).where(known.c.key == match[1])) or ""
+            expected = _device_pass(resolve_remote_access(config)[0].signing_secret, (match[1], browser), int(match[2]))
+            if hmac.compare_digest(value, expected) and known_devices.move(
+                    conn, binding=remote_access.device_binding(config), key=match[1], from_browser=browser,
+                    to_browser=known_devices.browser_hash(token), now=now):
+                g.device_id_here = token
+    except (OSError, SQLAlchemyError):
+        logger.warning("a device could not be carried to the new address")  # It signs in as a new one.
 
 
 def _oauth_store_record_device_bound(secret: str, record: dict[str, Any] | None) -> bool:
@@ -2382,6 +2447,11 @@ def _redirect_to_vibe_cloud_login(
         path="/",
         max_age=REMOTE_OAUTH_HANDSHAKE_TTL_SECONDS,
     )
+    _set_device_cookie(response, device_id)
+    return response
+
+
+def _set_device_cookie(response, device_id: str) -> None:
     response.set_cookie(
         REMOTE_OAUTH_DEVICE_COOKIE_NAME,
         device_id,
@@ -2391,7 +2461,75 @@ def _redirect_to_vibe_cloud_login(
         path="/",
         max_age=REMOTE_OAUTH_DEVICE_TTL_SECONDS,
     )
-    return response
+
+
+def _sign_in_origin():
+    """From where this sign-in came, as far as this instance itself can tell. Shown and mailed, never a right."""
+    from storage.known_devices import Origin
+
+    def address(value: str) -> str | None:
+        try:
+            parsed = ipaddress.ip_address(value.strip())
+        except ValueError:
+            return None
+        return (getattr(parsed, "ipv4_mapped", None) or parsed).compressed
+
+    if _is_direct_ingress_request():
+        return Origin(via="direct")  # Its transport names an endpoint, not an address.
+    if _has_trusted_forwarded_metadata():
+        # Behind a proxy of the owner's own only what that proxy adds counts, as for the rate limit (``_auth_client_id``).
+        forwarded = _trusted_forwarded_client_address() if _trusted_forwarded_host() is not None else None
+        return Origin(ip=forwarded.compressed if forwarded else None)
+    if _is_loopback_peer() and (ip := address(request.headers.get("CF-Connecting-IP") or "")):
+        country = (request.headers.get("CF-IPCountry") or "").strip().upper()
+        # XX is unknown and T1 is Tor: neither is a country.
+        return Origin(ip=ip, country=country if re.fullmatch(r"[A-Z]{2}", country) and country != "XX" else None, via="tunnel")
+    return Origin()
+
+
+_REMEMBERED_SESSIONS_MAX = 4096
+_remembered_sessions: OrderedDict[str, None] = OrderedDict()
+
+
+def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
+    """Take over a device that was signed in before devices were remembered: once per session, silently.
+
+    A session issued since then was written with its device. Never in the way of the request: a busy store is
+    asked again with the next one.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+    from storage import known_devices
+    from storage.agent_session_rows import try_reserve_write_lock
+    from storage.db import get_cached_sqlite_engine
+
+    sid = str(identity.get("browser_session_id") or "")
+    binding = identity.get("_device_binding")
+    if not sid or not binding or identity.get("device_known") or sid in _remembered_sessions or _is_ui_static_request():
+        return  # A file that every browser caches is no place for a cookie.
+    try:
+        engine = get_cached_sqlite_engine()
+        with engine.connect() as conn:
+            done = known_devices.recorded(conn, sid)
+        if not done:
+            token = _oauth_device_id()
+            if not token:
+                # The same for every request of this session, however many arrive before the first cookie is stored.
+                secret = resolve_remote_access(config)[0].signing_secret
+                token = base64.urlsafe_b64encode(
+                    hmac.digest(secret.encode("utf-8"), f"known-device:{sid}".encode("utf-8"), "sha256")).rstrip(b"=").decode("ascii")
+                g.new_device_cookie = token
+            with engine.connect() as conn:
+                if not try_reserve_write_lock(conn):
+                    return  # Somebody is writing. This request does not wait for that; the next one asks again.
+                known_devices.take_over(conn, binding=binding, subject=str(identity["sub"]), session_id=sid,
+                                        browser=known_devices.browser_hash(token), now=int(time.time()))
+                conn.commit()
+    except (OSError, SQLAlchemyError):
+        logger.warning("a signed-in device could not be remembered yet")
+        return
+    _remembered_sessions[sid] = None
+    while len(_remembered_sessions) > _REMEMBERED_SESSIONS_MAX:
+        _remembered_sessions.popitem(last=False)
 
 
 def _restart_vibe_cloud_login_from_state(config: V2Config, state: str | None):
@@ -2790,6 +2928,8 @@ def _oauth_callback_error_response(
 # its own guard. (The per-store cap and per-log throttles remain as cheap backstops.)
 _AUTH_RATELIMIT_WINDOW_SECONDS = 60.0
 _AUTH_RATELIMIT_MAX_PER_WINDOW = 60  # a real login spends a handful; this only stops floods
+# The page of a device that waits asks every three seconds. Several at one address must not use up the sign-ins from there.
+_WAIT_RATELIMIT_MAX_PER_WINDOW = 240
 _AUTH_RATELIMIT_MAX_TRACKED_CLIENTS = 4096
 _auth_ratelimit_lock = threading.Lock()
 # Bounded LRU of client -> [window_start_monotonic, count]; the least-recently-seen
@@ -2822,9 +2962,10 @@ def _auth_client_id() -> str:
     return f"peer:{(request.remote_addr or 'unknown').strip()}"
 
 
-def _auth_rate_limited() -> bool:
-    """True when the caller has exceeded the unauthenticated /auth request budget."""
-    client = _auth_client_id()
+def _auth_rate_limited(*, waits: bool = False) -> bool:
+    """True when the caller has exceeded the unauthenticated /auth request budget, or the waiting page's own (``waits``)."""
+    client = f"waits:{_auth_client_id()}" if waits else _auth_client_id()
+    allowed = _WAIT_RATELIMIT_MAX_PER_WINDOW if waits else _AUTH_RATELIMIT_MAX_PER_WINDOW
     now = time.monotonic()
     with _auth_ratelimit_lock:
         bucket = _auth_ratelimit.get(client)
@@ -2837,7 +2978,7 @@ def _auth_rate_limited() -> bool:
             _auth_ratelimit[client] = [now, 1]
             _auth_ratelimit.move_to_end(client)
             return False
-        if bucket[1] >= _AUTH_RATELIMIT_MAX_PER_WINDOW:
+        if bucket[1] >= allowed:
             return True
         bucket[1] += 1
         _auth_ratelimit.move_to_end(client)
@@ -3057,6 +3198,8 @@ def enforce_remote_access_cookie():
         g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
+        _remember_device(config, identity)
+        _note_direct_carrier(identity)
         if remote_access.session_needs_renewal(
             payload,
             instance_kind=config.remote_access.vibe_cloud.instance_kind,
@@ -3279,6 +3422,25 @@ async def enforce_instance_role_capabilities():
         if _context_owner_path(request.path):
             return _editor_refusal("not_owner", error="instance_access_forbidden", required_role=minimum_role)
         return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": minimum_role}), 403
+    return None
+
+
+@app.before_request
+async def record_http_mail_admission():
+    """Capture human-browser mail admission on `/api/` requests so indirect projections
+    (quoted letters, inbox first-letters, SSE) enforce the same header/org/role guard.
+    Never raises — unexpected failures fail closed to False."""
+    if not request.path.startswith("/api/"):
+        return None
+    if getattr(g, "mobile_device_route", False):
+        g.mail_human_admitted = False
+        return None
+    try:
+        context = getattr(g, "authorization_context", None)
+        g.mail_human_admitted = _can_manage_mail(context)
+    except Exception:
+        logger.warning("Mail: failed to evaluate HTTP mail admission; refusing mail read", exc_info=True)
+        g.mail_human_admitted = False
     return None
 
 
@@ -4613,6 +4775,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
     if getattr(g, "remote_session_logout", False):
         return response
+    if new_device_cookie := getattr(g, "new_device_cookie", None):
+        _set_device_cookie(response, new_device_cookie)
     # A credentialed Push worker read is not an interactive visit. It may
     # arrive regularly while the app is closed and must not keep a remote
     # browser session alive merely by refreshing its icon badge.
@@ -4664,6 +4828,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
         path="/",
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
+    if device_id := _oauth_device_id():
+        _set_device_cookie(response, device_id)  # What the device is known by outlives its sign-in.
     return response
 
 
@@ -4845,6 +5011,7 @@ async def api_health():
 async def health():
     result = jsonify(await ui_liveness.payload())
     result.headers["Cache-Control"] = "no-store"
+    result.headers.update(switch_proof.answer(request.headers.get(switch_proof.CHALLENGE)))
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, _valid, acknowledgement
         challenge = request.headers.get(CHALLENGE)
@@ -6864,10 +7031,24 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
-def _mail_owner(context) -> None:
+def _mail_person(context) -> None:
     from vibe.mailboxes import authorize
 
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
+
+
+def _can_manage_mail(context) -> bool:
+    from vibe.authorization import InstanceAuthorizationError, instance_owner_context
+    from vibe.mailboxes import is_organization_instance
+
+    try:
+        _mail_person(context if context is not None else instance_owner_context())
+    except InstanceAuthorizationError:
+        return False
+    except Exception:
+        logger.warning("Mail: unexpected error checking mail admission; failing closed", exc_info=True)
+        return False
+    return not is_organization_instance(context)
 
 
 #: Who may write to whom without being asked, which letter a partner gets in the user's name, and which one avibe.bot reads: only he
@@ -6901,7 +7082,7 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
 
     context = getattr(g, "authorization_context", None)
     try:
-        _mail_owner(context)
+        _mail_person(context)
     except InstanceAuthorizationError:
         return None
     with _projects_engine().connect() as conn:  # A letter belongs to the partner, whichever of its rooms this is.
@@ -6926,7 +7107,9 @@ def _mail_friends(context, action: str, data, *, acts: bool) -> tuple[dict, int]
     before = stand() if acts else 0
     answer = request_friends(_projects_engine, context, action, data)
     if before and stand() != before:
-        web_push_notifications.schedule_badge_reconciliation(_notification_user_key_for_context(context), context)
+        web_push_notifications.schedule_first_letter_badge_reconciliation(
+            _notification_user_key_for_context(context), context,
+        )
     return answer
 
 
@@ -6971,7 +7154,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
 
         context, road = _request_authorization_context(), None
         try:
-            await asyncio.to_thread(_mail_owner, context)
+            await asyncio.to_thread(_mail_person, context)
             path = starlette_request.url.path
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
@@ -9317,6 +9500,27 @@ async def update_auto_update():
     return await _run_update_control("auto_update", payload["enabled"])
 
 
+@app.route("/api/update/program", methods=["POST"])
+def update_program():
+    """Change this desktop Runtime's program: to the layer that is ready, or back. `core/program_layer.py`."""
+    from vibe import api, runtime
+
+    payload = request.json
+    if not isinstance(payload, dict) or set(payload) != {"program"} or not isinstance(payload["program"], str):
+        return jsonify({"ok": False, "error": "invalid_request"}), 422
+    with _RESTART_CONTROL_LOCK:
+        if _restart_in_flight():
+            return jsonify({"ok": False, "error": "update_in_progress"}), 409
+        if runtime.desktop_provenance_refusal(include_ui=True) is not None:
+            return jsonify({"ok": False, "error": "not_desktop_managed"}), 409
+        result = api.change_program(payload["program"])
+        if result.get("ok") is False:
+            return jsonify(result), 409
+        status = runtime.read_status()
+        runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
+    return jsonify({"ok": True, "restart": result})
+
+
 @app.route("/api/desktop/update/request", methods=["POST"])
 async def desktop_update_request():
     from vibe import api
@@ -9420,29 +9624,14 @@ async def desktop_update_request():
 # could both pass the check before either seeds restart_status.json, scheduling
 # two supervisors that race on the same pid files + lock.
 _RESTART_CONTROL_LOCK = threading.Lock()
-# How long a restart status whose job cannot be verified is treated as in
-# flight: a just-seeded, pid-less status (its supervisor is still starting up),
-# or a live pid whose identity cannot be read. Past this such a status is stale
-# and must NOT block restarts.
-_RESTART_SEED_GRACE_SECONDS = 60.0
 
 
 def _restart_in_flight() -> bool:
     """True only when a restart is genuinely still running, so a stale status
     can never permanently block Web restarts."""
-    from vibe import runtime
-    from vibe.upgrade import restart_record_is_pending
+    from vibe.restart_supervisor import restart_under_way
 
-    path = runtime.get_restart_status_path()
-    status = runtime.read_json(path) or {}
-    sup_pid = status.get("supervisor_pid")
-    if isinstance(sup_pid, int) and not runtime.pid_alive(sup_pid):
-        # A job that has exited runs no restart, whatever its status says.
-        return False
-    # A live pid is the job only while its recorded identity matches: a pid
-    # reclaimed by an unrelated process (notably across a reboot) would
-    # otherwise keep blocking restarts until that process exits.
-    return restart_record_is_pending(status, path, grace_seconds=_RESTART_SEED_GRACE_SECONDS)
+    return restart_under_way() is not None
 
 
 def _runtime_refusal_payload(action: str, refusal: "DesktopRuntimeClaimRefused") -> dict[str, Any]:
@@ -9981,6 +10170,9 @@ def direct_rendezvous():
                 pass  # Optional diagnostic; don't deny an otherwise valid offer.
         result = rendezvous_state.rendezvous.offer(
             session=registered_session, session_kind=session_kind,
+            # Asked for by the App that keeps its transport key (the contract's
+            # "Lasting admission"). The identity is what its renewal will ask about.
+            lasting=identity if registered_session is not None and payload.get("lasting") is True else None,
             is_owner=auth is not None and auth.has_role("owner"),
             instance_id=instance_id,
             hostname=hostname,
@@ -9993,6 +10185,7 @@ def direct_rendezvous():
     rendezvous_state.log_path_guard(payload.get("path_guard"))
     rendezvous_state.log_public_faults(payload.get("public_faults"))
     rendezvous_state.log_route_fallbacks(payload.get("route_fallbacks"))
+    rendezvous_state.log_dial_faults(payload.get("dial_faults"))
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
@@ -10007,6 +10200,70 @@ def direct_rendezvous():
         except Exception:
             pass  # A failed diagnostic must not cost the client its offer.
     response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# Anybody may ask ``/api/direct/confirm``: beside the per-client budget of the
+# unauthenticated routes, the whole process answers this many a minute.
+_DIRECT_CONFIRM_MAX_PER_WINDOW = 600
+_direct_confirm_window = [0.0, 0]
+_HEX_64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _direct_confirm_limited() -> bool:
+    if _auth_rate_limited():
+        return True
+    now = time.monotonic()
+    with _auth_ratelimit_lock:
+        if now - _direct_confirm_window[0] >= _AUTH_RATELIMIT_WINDOW_SECONDS:
+            _direct_confirm_window[:] = [now, 0]
+        _direct_confirm_window[1] += 1
+        return _direct_confirm_window[1] > _DIRECT_CONFIRM_MAX_PER_WINDOW
+
+
+@app.route("/api/direct/confirm", methods=["GET"])
+def direct_confirm():
+    """The public road's word on whether this instance still publishes an endpoint key.
+
+    Contract: docs/plans/remote-direct-rendezvous.md, section 6a. A client that
+    remembers this instance's endpoint ID asks, without a session, through the
+    public name, whether that is still the ID published here: ``n`` is 32
+    random bytes and ``p`` is ``confirm_proof`` of them and the ID, both as 64
+    lowercase hex characters. Only ``200 {"current": false}`` is a no. Nothing
+    of a session, the database or the configuration's secrets is read, and
+    nothing is logged.
+    """
+
+    from vibe import direct_rendezvous as rendezvous_state
+
+    if _is_direct_ingress_request():
+        # Never on the direct ingress: there an instance would confirm itself
+        # to the very connection that was dialled from memory.
+        return jsonify({"ok": False, "error": "not_found"}), 404
+    # Before any work: anybody may ask, so a flood costs a counter and no more.
+    if _direct_confirm_limited():
+        return _auth_rate_limit_response()
+    # The pairing fields from their cached snapshot: no copy of the whole configuration.
+    config = _load_remote_access_config(network_only=True)
+    hostname = (_remote_access_public_host(config) or "") if config is not None else ""
+    if not hostname or _effective_normalized_host() != hostname:
+        return jsonify({"ok": False, "error": "not_found"}), 404
+    if not config.remote_access.vibe_cloud.enabled:
+        # Remote access was turned off: say so at once, not when the endpoint has gone.
+        response = jsonify({"ok": False, "error": "direct_not_published"})
+        response.status_code = 503
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    nonce, proof = request.args.get("n") or "", request.args.get("p") or ""
+    if not _HEX_64.fullmatch(nonce) or not _HEX_64.fullmatch(proof):
+        return jsonify({"ok": False, "error": "invalid_request"}), 400
+    current = rendezvous_state.rendezvous.confirms(bytes.fromhex(nonce), proof)
+    if current is None:
+        response = jsonify({"ok": False, "error": "direct_not_published"})
+        response.status_code = 503
+    else:
+        response = jsonify({"current": current})
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -10494,12 +10751,15 @@ def remote_access_login():
         return redirect(next_target)
     if _auth_rate_limited():
         return _auth_rate_limit_response()
+    if carried := request.args.get("carry"):
+        _use_device_pass(config, carried)
     return _redirect_to_vibe_cloud_login(config, next_target=next_target)
 
 
 @app.route("/auth/callback", methods=["GET"])
 def remote_access_auth_callback():
     from storage.device_account_signout import AccountSessionSignedOut, AccountSignInEnded
+    from storage.device_guard import TooManyWaiting
     from vibe import remote_access
 
     callback_started = int(time.time())
@@ -10582,6 +10842,7 @@ def remote_access_auth_callback():
     if claims.get("nonce") != handshake_nonce:
         return _oauth_callback_error_response("invalid_oauth_nonce", next_target=next_target)
     from vibe.account_session_revoke import verified_reference
+    device_id = _oauth_device_id() or secrets.token_urlsafe(24)
     try:
         session_cookie = remote_access.make_session_cookie(
             config,
@@ -10597,7 +10858,23 @@ def remote_access_auth_callback():
             # The signed-out session this browser's own cookie names: an owner sign-out to finish.
             owner_signed_out=remote_access.signed_out_session(
                 config, request.cookies.get(remote_access.SESSION_COOKIE_NAME)),
+            browser=device_id,
+            origin=_sign_in_origin(),
         )
+    except remote_access.NewDeviceWaits:
+        # Written down, and no session: this browser gets a page that says so, until somebody confirms it.
+        _tell_devices_waiting()
+        response = redirect(f"/new-device/wait?{urlencode({'next': _safe_remote_redirect_target(next_target)})}")
+        response.delete_cookie(REMOTE_OAUTH_COOKIE_NAME, path="/", secure=True, samesite="Lax")
+        response.delete_cookie(remote_access.SESSION_COOKIE_NAME, path="/", secure=True, httponly=True, samesite="Lax")
+        _set_device_cookie(response, device_id)
+        return response
+    except TooManyWaiting:
+        # Nothing was written down about this one. It may be his own, so it reads why, and what helps.
+        response = redirect(f"/new-device/wait?{urlencode({'full': 1, 'next': _safe_remote_redirect_target(next_target)})}")
+        response.delete_cookie(REMOTE_OAUTH_COOKIE_NAME, path="/", secure=True, samesite="Lax")
+        response.delete_cookie(remote_access.SESSION_COOKIE_NAME, path="/", secure=True, httponly=True, samesite="Lax")
+        return response
     except AccountSignInEnded:
         # Committed here: avibe.bot's sign-out of this account session is queued (the worker may
         # not have sent it yet, or will not for a refused pairing). The old cookie goes too.
@@ -10622,6 +10899,7 @@ def remote_access_auth_callback():
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
     response.delete_cookie(REMOTE_OAUTH_COOKIE_NAME, path="/", secure=True, samesite="Lax")
+    _set_device_cookie(response, device_id)
     _observe_device_proof(response, config, session_cookie=session_cookie)
     return response
 
@@ -11178,6 +11456,8 @@ async def device_list():
     for key in broker.tunnel_sessions(binding):
         paths.setdefault(key, {"kind": "tunnel", "family": None, "rtt_ms": None})
 
+    guard_fields = {}
+
     def load():
         import sqlite3
         from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
@@ -11192,6 +11472,7 @@ async def device_list():
             snap = device_catalog.snapshot(conn, viewer, *scope, now, paths=paths, health_identity=health_identity,
                                            **storage)
             sign_outs = recent(conn, _device_issuer_scope(viewer) or binding, subject, viewer[2], now)
+            guard_fields.update(_devices_waiting(conn, viewer, scope[1]))
             return *snap, sign_outs, viewer[2]
 
         def paired_catalog(reg, identity):
@@ -11249,6 +11530,7 @@ async def device_list():
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
+    fields = {**fields, **guard_fields}
     if storage_state is not None and 'health_history' in health_fields:
         from vibe.binding_admission import reset_in_progress
         context = _request_authorization_context()
@@ -11618,6 +11900,301 @@ def device_sign_out(device_id=None):
     return response
 
 
+def _new_device_link_answer(body, status=200):
+    response = jsonify(body)
+    response.status_code = status
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
+
+
+@app.route('/auth/new-device', methods=['POST'])
+@app.route('/auth/new-device/end', methods=['POST'])
+def new_device_link():
+    """What the link in the mail about a new device shows, and its one button.
+
+    The secret comes in the body, so no address and no log holds it. Looking changes nothing. A link nobody
+    was given is answered like one whose device is gone.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+    from core.handlers.mobile_health import remembered_owner
+    from core.mobile_health_contract import MobileError
+    from storage import device_activity, device_guard, known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe import remote_access
+
+    if _auth_rate_limited():
+        return _auth_rate_limit_response()
+    body = request.json
+    token = body.get('token') if isinstance(body, dict) and set(body) == {'token'} else None
+    if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
+        return _new_device_link_answer({'state': 'gone', 'device': None})
+    config = _load_remote_access_config()
+    if config is None or not config.remote_access.vibe_cloud.is_runtime_paired():
+        return _new_device_link_answer({'state': 'gone', 'device': None})
+    ensure_sqlite_state()
+    binding = remote_access.device_binding(config)
+
+    def of_another(row):
+        """The mail goes to the owner for everybody's devices: what to do about an account is said to him only about his own."""
+        try:
+            owner = remembered_owner(config)[0]
+        except MobileError:
+            return False
+        subject = owner['owner_subject']
+        return row['subject'] != subject if subject else row['email'].casefold() != owner['owner']
+
+    def said(state, row):
+        outside = {'waiting': True} if row and row['standing'] in (device_guard.WAITING, device_guard.REFUSED) else {}
+        return {'state': state, **outside, 'device': row and {
+            'name': row['display_name'], 'kind': row['kind'], 'account': row['email'], 'at': row['first_at'],
+            'ip': row['ip'], 'country': row['country'], 'via': row['via'], 'other': of_another(row),
+        }}
+
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        row = known_devices.by_link(conn, binding, token)
+    state = known_devices.link_state(row, int(time.time()))
+    if request.path == '/auth/new-device' or state != 'ask':
+        return _new_device_link_answer(said(state, row))
+    spent = []
+
+    def spend(conn):
+        spent.append(known_devices.use_link(conn, binding, token, int(time.time())))
+        if spent[0][0] != 'ask':
+            raise PermissionError('new_device_link_spent')
+        if (spent[0][1]['device_id'], spent[0][1]['standing']) != (row['device_id'], row['standing']):
+            # The list filed it under another id since it was read: nothing is spent, the button stays.
+            raise DeviceMoved
+
+    class DeviceMoved(Exception):
+        pass
+
+    try:
+        # The host's own sign-out of this one device, avibe.bot's sign-in of it included; the link is spent in the same write.
+        ids = [] if row['standing'] == device_guard.WAITING else remote_access.sign_out_as_host(config, binding, row['device_id'], actor='link', prepare=spend)
+        if row['standing'] == device_guard.WAITING:
+            with engine.begin() as conn:
+                conn.exec_driver_sql('BEGIN IMMEDIATE')
+                spend(conn)
+                device_activity.record(conn, kind='keptOut', binding=binding, subject=row['subject'], device=row['device_id'],
+                                       now=int(time.time()), actor='link', name=row['display_name'])
+            _tell_devices_waiting()
+    except PermissionError:
+        return _new_device_link_answer(said(*spent[0]))
+    except (DeviceMoved, MobileError, SQLAlchemyError):  # Busy, or changed since it was read: nothing was spent.
+        return _new_device_link_answer({'error': 'try_again'}, 503)
+    for sid in ids:
+        remote_access.publish_browser_session_revoked(sid)
+    return _new_device_link_answer(said('done', row))
+
+
+def _tell_devices_waiting() -> None:
+    """Every open page asks again who waits; what each may see is decided there."""
+    try:
+        from vibe.sse_broker import broker
+
+        broker.publish('devices.waiting', {})
+    except Exception:
+        logger.debug('could not tell the open pages that a new device waits', exc_info=True)
+
+
+def _somebody_waits() -> bool:
+    from sqlalchemy.exc import SQLAlchemyError
+    from storage import device_guard
+    from storage.db import get_cached_sqlite_engine
+    from vibe import remote_access
+
+    try:
+        config = _load_remote_access_config(network_only=True)
+        if config is None or not config.remote_access.vibe_cloud.is_runtime_paired():
+            return False
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return bool(device_guard.waiting(conn, remote_access.device_binding(config), None, int(time.time())))
+    except (OSError, RuntimeError, SQLAlchemyError):
+        return False
+
+
+def _waiting_row(row, viewer, owner, owner_email):
+    # At the computer itself nobody is signed in: there it is the owner who is asked 「是我」 about his own.
+    mine = row['subject'] == (viewer[1] if viewer[3] else owner) or not viewer[3] and (row['email'] or '').casefold() == owner_email
+    return {'id': row['key'], 'kind': row['kind'], 'display_name': row['display_name'], 'group': 'mine' if mine else 'others',
+            'account': {'email': row['email']}, 'until': row['waits_until'],
+            'first_seen': {'at': row['first_at'], 'ip': row['ip'], 'country': row['country'], 'via': row['via']}}
+
+
+def _guard_owner(conn, viewer) -> bool:
+    """The person at this computer, or the owner himself. Never a borrowed owner role, nor an owner avibe.bot named since."""
+    from storage import device_guard
+
+    if not viewer[3]:
+        return bool(viewer[2])
+    if not viewer[2] or _request_authorization_context().instance_access_source != 'owner':
+        return False
+    # On, and nobody could say who the owner is when it was turned on: then only the computer itself decides.
+    owner = device_guard.owner_of(conn)
+    return owner == viewer[1] or owner is None and not device_guard.is_on(conn)
+
+
+def _devices_waiting(conn, viewer, owner_email):
+    """What a viewer reads of the switch: who may turn it reads whether it is on, everybody who waits for his own answer."""
+    from storage import device_guard
+
+    owner = _guard_owner(conn, viewer)
+    rows = device_guard.waiting(conn, viewer[0], None if owner else viewer[1], int(time.time())) if viewer[0] else []
+    on = device_guard.is_on(conn)
+    # In an organisation often nobody who reads this can reach the computer: it is not offered there for now.
+    config = _load_remote_access_config()
+    offered = on or config is not None and config.remote_access.vibe_cloud.instance_kind != 'organization'
+    return {'guard': {'on': on, 'can_change': owner and bool(viewer[0]) and offered},
+            'waiting': [_waiting_row(row, viewer, device_guard.owner_of(conn), owner_email) for row in rows]}
+
+
+def _his_own_answer(viewer):
+    """An Agent never answers this for him, at this computer neither. Reads processes; the route is off the event loop."""
+    from vibe.authorization import InstanceAuthorizationError, current_invocation_authority
+    from vibe.local_caller import CallerGone
+
+    if (not viewer or not viewer[0] or current_invocation_authority() is not None
+            or 'X-Avibe-Delegated-Caller' in request.headers or 'X-Vibe-Delegated-Change' in request.headers):
+        return False
+    try:
+        scope = request._request.scope
+        _by_his_own_hand(_request_authorization_context(), request.path, tuple(scope['client']), tuple(scope['server']))
+    except (InstanceAuthorizationError, CallerGone):
+        return False
+    return True
+
+
+def _caller_device(conn, viewer):
+    from sqlalchemy import select
+    from storage.models import remote_device_sessions as sessions
+
+    if not viewer[3]:
+        return 'host', None
+    row = conn.execute(select(sessions.c.device_id, sessions.c.display_name).where(sessions.c.session_id == viewer[3])).first()
+    return (row.device_id, row.display_name) if row else (None, None)
+
+
+@app.route('/api/devices/waiting', methods=['GET'])
+def devices_waiting():
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+
+    viewer = _device_viewer()
+    if not viewer:
+        return jsonify({'error': 'device_access_forbidden'}), 403
+    ensure_sqlite_state()
+    owner_email = _device_read_scope(viewer)[0][1] if not viewer[3] and viewer[0] else None
+    with get_cached_sqlite_engine().connect() as conn:
+        conn.exec_driver_sql('BEGIN')
+        response = jsonify(_devices_waiting(conn, viewer, owner_email))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.route('/api/devices/guard', methods=['PUT'])
+def devices_guard():
+    from storage import device_guard
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe.remote_allow import remembered
+
+    viewer = _device_viewer()
+    body = request.json
+    if not isinstance(body, dict) or set(body) != {'on'} or type(body['on']) is not bool:
+        return jsonify({'error': 'invalid_device_guard'}), 400
+    if not _his_own_answer(viewer):
+        return jsonify({'error': 'owner_required'}), 403
+    ensure_sqlite_state()
+    config = _load_remote_access_config()
+    named, known = remembered(config) if config and not viewer[3] else None, None
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        if not _guard_owner(conn, viewer):
+            return jsonify({'error': 'owner_required'}), 403
+        actor, now = _caller_device(conn, viewer)[0], int(time.time())
+        if body['on']:
+            if config and config.remote_access.vibe_cloud.instance_kind == 'organization' and not device_guard.is_on(conn):
+                return jsonify({'error': 'not_for_an_organization'}), 409
+            owner = viewer[1] or named and (named['owner_subject'] or device_guard.account_of(conn, viewer[0], named['owner'], now))
+            known = device_guard.turn_on(conn, binding=viewer[0], owner=owner or None, actor=actor, actor_subject=viewer[1], now=now)
+        else:
+            device_guard.turn_off(conn, binding=viewer[0], actor=actor, actor_subject=viewer[1], now=now)
+    _tell_devices_waiting()
+    return jsonify({'guard': {'on': body['on'], 'can_change': True}, **({'known': known} if body['on'] else {})})
+
+
+@app.route('/api/devices/waiting/<key>', methods=['POST'])
+def devices_waiting_answer(key):
+    from storage import device_guard
+    from storage.db import get_cached_sqlite_engine
+    from vibe import remote_access
+    from vibe.remote_allow import remembered
+
+    viewer = _device_viewer()
+    body = request.json
+    if not isinstance(body, dict) or set(body) != {'yes'} or type(body['yes']) is not bool:
+        return jsonify({'error': 'invalid_device_answer'}), 400
+    if not _his_own_answer(viewer):
+        return jsonify({'error': 'device_access_forbidden'}), 403
+    binding = viewer[0]
+    config = _load_remote_access_config()
+    named = remembered(config) if config and not viewer[3] else None
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        row = device_guard.by_key(conn, binding, key)
+        # Another account's device is the owner's to answer for; to anybody else it is not there.
+        if row is None or not (_guard_owner(conn, viewer) or row['subject'] == viewer[1]):
+            return jsonify({'state': 'gone'})
+        actor, name = _caller_device(conn, viewer)
+        state = device_guard.answer(conn, binding=binding, key=key, yes=body['yes'], by='device' if viewer[3] else 'host', device=name,
+                                    actor=actor, actor_subject=viewer[1], now=int(time.time()), named=named)
+    if state == 'end':
+        # Somebody said yes a moment before, and it is in: the no wins, and the device goes.
+        for sid in remote_access.end_confirmed_device(_load_remote_access_config(), binding, key, actor=actor):
+            remote_access.publish_browser_session_revoked(sid)
+        state = 'no'
+    _tell_devices_waiting()
+    return jsonify({'state': state})
+
+
+@app.route('/auth/new-device/wait', methods=['GET'])
+@app.route('/auth/new-device/leave', methods=['POST'])
+def new_device_waits():
+    """The waiting device about itself. Its private cookie is all it shows, and all it is told is how its own request stands."""
+    from storage import device_guard, known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe import remote_access
+
+    if _auth_rate_limited(waits=True):
+        return _auth_rate_limit_response()
+    config = _load_remote_access_config()
+    if config is None or not _is_remote_access_request(config) or not (token := _oauth_device_id()):
+        return _new_device_link_answer({'state': 'none'})
+    ensure_sqlite_state()
+    binding, browser, now = remote_access.device_binding(config), known_devices.browser_hash(token), int(time.time())
+    if request.path == '/auth/new-device/leave':
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.exec_driver_sql('BEGIN IMMEDIATE')
+            device_guard.leave(conn, binding, browser)
+        _tell_devices_waiting()
+        return _new_device_link_answer({'state': 'none'})
+    with get_cached_sqlite_engine().connect() as conn:
+        conn.exec_driver_sql('BEGIN')
+        row = device_guard.of_browser(conn, binding, browser)
+        state = device_guard.state_of(row, now)
+        if state == 'none':
+            return _new_device_link_answer({'state': state})
+        return _new_device_link_answer({
+            'state': state, 'until': row['waits_until'], 'known': device_guard.somebody_answers(conn, binding, row['subject'], now),
+            'invited': device_guard.of_another(conn, row['subject']),
+            'device': {'name': row['display_name'], 'kind': row['kind'], 'at': row['first_at'], 'ip': row['ip'],
+                       'country': row['country'], 'via': row['via']}})
+
+
 _unbind_confirmations = {}
 _unbind_confirmation_lock = threading.Lock()
 
@@ -11776,13 +12353,8 @@ def _session_experiments(context) -> dict[str, bool]:
         if engine is None:
             return flags
         with engine.connect() as conn:
-            if mailboxes.letters_released(conn):
-                try:
-                    _mail_owner(context)
-                except InstanceAuthorizationError:
-                    pass
-                else:
-                    flags['letters'] = True
+            if mailboxes.letters_released(conn) and _can_manage_mail(context):
+                flags['letters'] = True
     except Exception:
         # Bootstrap also runs before the instance database is available.
         logger.debug('Session experiments unavailable during bootstrap', exc_info=True)
@@ -11813,6 +12385,7 @@ def api_session():
                 "instance_role": "owner",
                 **_session_experiments(context),
                 "capabilities": context.capability_projection(),
+                "owns_instance": context.owns_instance,
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
                 # UI can recognise them as its own. Only a direct loopback
@@ -11867,6 +12440,7 @@ def api_session():
                 context = context_from_session_payload(payload)
                 # This route passes no gate; it is the page's routine session check.
                 _note_remote_path_use(identity, owner=context.is_instance_owner)
+                _note_direct_carrier(identity)
                 response = jsonify(
                     {
                         "remote": True,
@@ -11877,6 +12451,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
+                        "owns_instance": context.owns_instance,
                         **_session_experiments(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
@@ -15354,7 +15929,7 @@ async def _letter_file_response(token: str):
 
     context = _request_authorization_context()
     try:
-        await asyncio.to_thread(_mail_owner, context)
+        await asyncio.to_thread(_mail_person, context)
         found, _ = await asyncio.to_thread(request_friends, _projects_engine, context, "file", {"id": token})
     except InstanceAuthorizationError:
         found = {}
@@ -16755,7 +17330,7 @@ async def sessions_messages_create(session_id: str):
                                             authorization_context=getattr(g, "authorization_context", None))
 
     def _current_delivery_response() -> tuple[dict, dict | None]:
-        from storage import message_deliveries, unanswered
+        from storage import message_deliveries
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
         with engine.connect() as conn:
@@ -16806,11 +17381,6 @@ async def sessions_messages_create(session_id: str):
             # An upsert of an existing notice is not new user communication.
             try:
                 broker.publish("message.updated", retry_notice)
-                with engine.connect() as conn:  # The topic he had asked in: it is being tried again.
-                    source = (message_deliveries.failure_retry_binding(current) or {}).get("source_turn_id")
-                    asked = [messages_service.get_message(conn, mid) for mid in unanswered.about(conn, source)]
-                for row in filter(None, asked):
-                    broker.publish("message.updated", row)
             except Exception:
                 logger.warning("Could not publish retry notice", exc_info=True)
         return payload, accepted
@@ -17387,10 +17957,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
         _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
-    # ``taken``: it is on its way to the Agent or there already. Of a steer without a receipt nobody knows.
-    taken = not removed and (row["state"] in ("claimed", "pending_steer", "steering", "interrupt_waiting", "accepted")
-                             or row["state"] == "reserved" and bool(row.get("current_attempt_id")))
-    return jsonify({"removed": bool(removed), **({"taken": True} if taken else {})})
+    return jsonify({"removed": bool(removed)})
 
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
@@ -17564,7 +18131,7 @@ def _workbench_event_connected_frame(
     return f"event: connected\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
 
 
-def _address_retired_frame(destination: str, receipt: str | None) -> str:
+def _address_retired_frame(destination: str, receipt: str | None, carry: str | None = None) -> str:
     """The last frame of a stream whose Host stopped being this Avibe's address.
 
     Produced by the stream itself for its own connection, never published: only
@@ -17574,7 +18141,28 @@ def _address_retired_frame(destination: str, receipt: str | None) -> str:
     data: dict[str, Any] = {"moved_to": destination}
     if receipt:
         data["receipt"] = receipt
+    if carry:
+        data["carry"] = carry
     return f"event: {instance_address.ADDRESS_RETIRED_EVENT}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+
+
+def _device_of_session(session_id: str) -> tuple[str, str] | None:
+    from sqlalchemy.exc import SQLAlchemyError
+    from storage import known_devices
+    from storage.db import get_cached_sqlite_engine
+
+    try:
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return known_devices.of_session(conn, session_id)
+    except (OSError, SQLAlchemyError):
+        return None
+
+
+def _device_pass_now(device: tuple[str, str]) -> str | None:
+    config = _load_remote_access_config(network_only=True)
+    if config is None or not (secret := resolve_remote_access(config)[0].signing_secret):
+        return None
+    return _device_pass(secret, device, int(time.time()) + _DEVICE_PASS_SECONDS)
 
 
 def _workbench_event_heartbeat_frame() -> str:
@@ -17615,7 +18203,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
             data is not None
             and data.get("user_key") == _notification_user_key_for_context(context)
         )
-    if event_type in {"bots.changed", "experiments.changed"}:
+    if event_type in {"bots.changed", "experiments.changed", "devices.waiting"}:
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
     only_user_key = data.get("only_user_key") if isinstance(data, dict) else None
@@ -17772,13 +18360,6 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         if data.pop('quote', None) is not None:
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
-            changed = True
-        if data.pop('unanswered', None) is not None:
-            # It leads to another chat; not everybody who reads this one may open that.
-            from storage import unanswered
-
-            with _projects_engine().connect() as conn:
-                unanswered.attach(conn, [data], context)
             changed = True
         if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.
@@ -18058,7 +18639,14 @@ def _partner_topic_event_allowed(context, sid):
 
 
 @track_read_op("ui_sse_enrichment")
-def _workbench_payload_for_delivery(context, event_type, payload):
+def _workbench_payload_for_delivery(context, event_type, payload, *, mail_admitted: bool | None = None):
+    from vibe import mailboxes
+
+    with mailboxes.mail_read_admission(mail_admitted):
+        return _workbench_payload_for_delivery_inner(context, event_type, payload)
+
+
+def _workbench_payload_for_delivery_inner(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
     from storage import empty_topic, topic_list
@@ -18162,7 +18750,11 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     from vibe.event_websocket import EventStreamResponse
     from vibe.show_live_authority import ShowAccessEnded
 
-    from core.inbox_events import WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT
+    from core.inbox_events import (
+        MAILBOXES_UPDATED_EVENT,
+        MAIL_FRIENDS_UPDATED_EVENT,
+        WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT,
+    )
     from vibe.authorization import AuthorizationContext, can_receive_workbench_event, instance_owner_context
     from vibe.inbox_bridge import is_bridge_connected
     from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
@@ -18182,6 +18774,9 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
 
     stream_via = "direct" if _is_direct_ingress_request() else "other"
     authorization_context = getattr(g, "authorization_context", None)
+    stream_mail_admitted = getattr(g, "mail_human_admitted", None)
+    if stream_mail_admitted is None:
+        stream_mail_admitted = _can_manage_mail(authorization_context)
     remote_session_identity = getattr(g, "remote_session_identity", None)
     remote_session_payload = getattr(g, "remote_session_payload", None)
     fence = getattr(g, "workbench_stream_fence", None)
@@ -18197,11 +18792,12 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     # The public name this stream was admitted under: its own Host, or the one a
     # trusted proxy forwards while it rewrites Host to a local address.
     stream_host = _effective_normalized_host()
-    address_receipt = None
+    address_receipt = device_here = None
     if remote_session_payload is not None:
         browser_session_id = (remote_session_identity or {}).get("browser_session_id")
         if isinstance(browser_session_id, str) and instance_address.is_managed_name(stream_host):
             address_receipt = await asyncio.to_thread(instance_address.receipt_for_session, browser_session_id)
+            device_here = await asyncio.to_thread(_device_of_session, browser_session_id)
 
     def address_retired_frame() -> str | None:
         # Checked before the session, and again after every wait for the
@@ -18209,7 +18805,9 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
         # the session then fails for that very reason): at an address change the
         # page must be told where this Avibe went, not that it was signed out.
         destination = instance_address.retired_destination(stream_host)
-        return _address_retired_frame(destination, address_receipt) if destination else None
+        if not destination:
+            return None
+        return _address_retired_frame(destination, address_receipt, device_here and _device_pass_now(device_here))
 
     async def check():
         if remote_session_payload is not None:
@@ -18280,6 +18878,10 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
             frame = f"event: {WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT}\ndata: {payload}\n\n"
             await check()
             yield frame
+            if await asyncio.to_thread(_somebody_waits):
+                # A page opened from the notice, or after the knock, hears of it as if it had been here.
+                await check()
+                yield f'event: devices.waiting\ndata: {json.dumps({"type": "devices.waiting", "data": {}}, separators=(",", ":"))}\n\n'
             last_heartbeat_at = time.monotonic()
             while True:
                 retired = address_retired_frame()
@@ -18345,11 +18947,20 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                         if event_type == "authorization.session-revoked":
                             await check()
                         continue
+                    if event_type in {MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT}:
+                        from vibe.mailboxes import is_organization_instance
+
+                        if not stream_mail_admitted or is_organization_instance(authorization_context):
+                            continue
                     if not local_owner or not _local_owner_event_passes_through(
                         authorization_context, event_type, payload, topic_engine,
                     ):
                         payload = await asyncio.to_thread(
-                            _workbench_payload_for_delivery, authorization_context, event_type, payload,
+                            _workbench_payload_for_delivery,
+                            authorization_context,
+                            event_type,
+                            payload,
+                            mail_admitted=stream_mail_admitted,
                         )
                     if payload is None:
                         continue
@@ -18485,7 +19096,7 @@ def inbox_list():
             bot_session_ids=bots,
         )
         result["unread_by_category"] = category_counts
-        if context is None or context.is_instance_owner:  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
+        if _can_manage_mail(context):  # Beside the conversations, under a name of its own: the page adds it to each of its sums.
             from core import mail_key_notices
 
             result["first_letters"] = mail_key_notices.rows(conn)
@@ -23021,6 +23632,7 @@ def run_ui_server(host: str, port: int) -> None:
     from vibe import runtime
 
     entered = time.monotonic()
+    switch_proof.take_secret()
     bind_result_value = os.environ.pop(runtime._UI_BIND_RESULT_ENV, None)
     bind_result = Path(bind_result_value) if bind_result_value else None
     # Direct/container entry and reload must pass the same admission boundary

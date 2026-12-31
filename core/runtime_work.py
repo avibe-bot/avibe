@@ -196,7 +196,7 @@ _EVENT_LANES = {
     MAIL_FRIENDS_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK,
                                  RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_FILES_UP, RuntimeWorkLane.MAIL_FILES_DOWN,
                                  RuntimeWorkLane.MAIL_SENDING),
-    QUEUE_UPDATED_EVENT: (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET),
+    QUEUE_UPDATED_EVENT: (RuntimeWorkLane.SESSION_DELIVERIES,),
     RUNS_UPDATED_EVENT: (
         RuntimeWorkLane.REQUESTS,
         RuntimeWorkLane.RUN_CALLBACKS,
@@ -209,7 +209,6 @@ _EVENT_LANES = {
     DEFINITIONS_UPDATED_EVENT: (
         RuntimeWorkLane.TASK_DEFINITIONS,
         RuntimeWorkLane.WATCH_DEFINITIONS,
-        RuntimeWorkLane.DELEGATION_SAFETY_NET,
     ),
 }
 
@@ -269,14 +268,14 @@ def _lanes_for_definition_event(
     default_lanes: tuple[RuntimeWorkLane, ...],
     payload: Any,
 ) -> tuple[RuntimeWorkLane, ...]:
-    """Route definition commits to the owning store lane plus delegation safety net."""
+    """Route definition commits to the owning store lane."""
     if not isinstance(payload, dict):
         return default_lanes
     def_type = str(payload.get("definition_type") or "").strip().lower()
     if def_type == "watch":
-        return (RuntimeWorkLane.WATCH_DEFINITIONS, RuntimeWorkLane.DELEGATION_SAFETY_NET)
+        return (RuntimeWorkLane.WATCH_DEFINITIONS,)
     if def_type == "task":
-        return (RuntimeWorkLane.TASK_DEFINITIONS, RuntimeWorkLane.DELEGATION_SAFETY_NET)
+        return (RuntimeWorkLane.TASK_DEFINITIONS,)
     return default_lanes
 
 
@@ -758,14 +757,24 @@ class RuntimeWorkSupervisor:
             lanes = _lanes_for_definition_event(lanes, _payload)
         if (event_type == "session.status" and isinstance(_payload, dict)
                 and _payload.get("agent_status") in ("idle", "failed") and _payload.get("session_id")):
-            lanes = (RuntimeWorkLane.MAIL_NOTICES,)
+            # A worker's Run may already be terminal before its Turn lets go.
+            lanes = (RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.DELEGATION_SAFETY_NET)
         if not lanes:
             return
         loop = self._loop
         if loop is None or loop.is_closed() or not self._active:
             return
         try:
-            if RuntimeWorkLane.MAIL_NOTICES in lanes:
+            if RuntimeWorkLane.DELEGATION_SAFETY_NET in lanes:
+                # The JSON bridge drops the local source hint. A cancel at C
+                # may release B's outgoing letter, so C alone cannot rule it out.
+                if event_type == RUNS_UPDATED_EVENT and not isinstance(_payload, RunUpdateHint):
+                    session_id = None
+                else:
+                    session_id = str(_payload.get("session_id") or "")
+                source = _payload.source_session_id if isinstance(_payload, RunUpdateHint) else None
+                loop.call_soon_threadsafe(self._notify_session_on_loop, lanes, session_id, source)
+            elif RuntimeWorkLane.MAIL_NOTICES in lanes:
                 # A previously blocked Bot can precede the last scan cursor.
                 if event_type == MAIL_FRIENDS_UPDATED_EVENT:
                     loop.call_soon_threadsafe(self._hint_mail_exchange)
@@ -774,6 +783,17 @@ class RuntimeWorkSupervisor:
                 loop.call_soon_threadsafe(self._notify_on_loop, lanes)
         except RuntimeError:
             pass
+
+    def _notify_session_on_loop(
+        self, lanes: tuple[RuntimeWorkLane, ...], session_id: str | None, source: str | None,
+    ) -> None:
+        net = RuntimeWorkLane.DELEGATION_SAFETY_NET
+        self._notify_on_loop(tuple(lane for lane in lanes if lane != net), RuntimeWorkLane.MAIL_NOTICES in lanes)
+        registration = self._registrations.get(net)
+        if registration and registration.live:
+            concerns = getattr(registration.handler, "concerns_session", None)
+            if not concerns or concerns(session_id, source):
+                self._notify_on_loop((net,))
 
     def _hint_mail_exchange(self) -> None:
         # A scan alone does not bypass ExchangeWork's next-pull deadline.

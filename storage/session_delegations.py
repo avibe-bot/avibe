@@ -135,6 +135,15 @@ def record_accepted_exchange(conn: Connection, *, message_id: str, snapshot: dic
         ))
 
 
+def opened_by_message_query(recipient: str, message_id: str):
+    """One accepted Message may open several pairs; one wake covers all of them."""
+    return select(session_delegations.c.run_id).where(
+        session_delegations.c.recipient_session_id == recipient,
+        session_delegations.c.message_id == message_id,
+        session_delegations.c.state == "open",
+    ).limit(1)
+
+
 def candidate_query(*, limit: int, cursor: str | None = None, occupied: frozenset[str] = frozenset()):
     """Page only pending pairs, never the Run/Message history."""
     query = (
