@@ -1725,6 +1725,7 @@ def test_scoped_native_message_identity_upgrade_and_safe_downgrade(
         downgrade_legacy_schema(migrations.alembic_config(db_path), "20260801_0044")
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_scoped_native_message_identity_upgrade_preserves_accepted_delivery(
     tmp_path: Path,
 ) -> None:
