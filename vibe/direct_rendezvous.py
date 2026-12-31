@@ -407,6 +407,44 @@ def log_route_fallbacks(entries: Any) -> None:
     _log_counts(entries, "route_fallback", "reason", _ROUTE_FALLBACK_REASONS, unique=False)
 
 
+# Why a dial of the iPhone App ended without a link, by one fixed word each,
+# and whether it dialled what it remembered or what an answer had just named.
+_DIAL_FAULT_WORDS = (
+    "no_answer",    # nothing came back from any address or relay in time
+    "refused",      # the instance closed the connection: this key is not admitted
+    "no_200",       # connected, and the probe's CONNECT got no 200
+    "bind",         # the App could not open its own endpoint
+    "key_changed",  # dialled from memory, and the next answer named another endpoint key
+    "wrong_peer",   # something else answered under that address
+    "given_up",     # the App withdrew the dial itself (left, another selection, a newer answer)
+    "other",
+)
+_DIAL_FAULT_SOURCES = ("memory", "answer")
+
+
+def log_dial_faults(entries: Any) -> None:
+    """Log the App's count of dials that ended without a link, by word and source.
+
+    ``dial_faults`` is 1 to 8 rows of exactly ``word``, ``from`` and
+    ``count``; a word and source pair may appear once. No address, key or
+    time. A malformed batch is ignored in full and changes nothing else.
+    """
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
+        return
+    seen: set[tuple[str, str]] = set()
+    for row in entries:
+        if not isinstance(row, dict) or row.keys() != {"word", "from", "count"}:
+            return
+        word, source, count = row["word"], row["from"], row["count"]
+        if (not isinstance(word, str) or word not in _DIAL_FAULT_WORDS
+                or not isinstance(source, str) or source not in _DIAL_FAULT_SOURCES
+                or type(count) is not int or not 1 <= count < 2**31 or (word, source) in seen):
+            return
+        seen.add((word, source))
+    for row in entries:
+        logger.info("direct rendezvous dial_fault word=%s from=%s count=%d client=ios", row["word"], row["from"], row["count"])
+
+
 def log_path_guard(entries: Any) -> None:
     """A separate optional batch: never invalidate a legacy path_use report."""
     if not isinstance(entries, list) or not 1 <= len(entries) <= 10:
