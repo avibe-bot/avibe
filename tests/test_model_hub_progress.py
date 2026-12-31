@@ -241,6 +241,8 @@ def test_the_page_is_given_the_wait_without_the_provider_behind_it():
 
     body = {"foreground": "running", "in_flight": True, "model_recovery": [snapshot()]}
     assert _session_runtime_projection(body)["model_recovery"] == [snapshot(source_id=None, reason=None)]
+    missing = {**body, "model_recovery": [snapshot(reason="engine_missing")]}
+    assert _session_runtime_projection(missing)["model_recovery"] == [snapshot(source_id=None, reason="engine_missing")]
     # A partner's work may be in a room this guest cannot see.
     assert "model_recovery" not in _session_runtime_projection(body, shared_bot=True)
     assert "model_recovery" not in _session_runtime_projection({**body, "foreground": "idle"})

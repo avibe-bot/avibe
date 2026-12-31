@@ -13620,9 +13620,13 @@ def _session_runtime_projection(
         projection["backend"] = backend
     waits = payload.get("model_recovery")
     if foreground == "running" and isinstance(waits, list) and not shared_bot:
-        # The page draws neither the provider nor the reason, so neither leaves this computer.
+        from core.handlers.model_hub.retry import ENGINE_MISSING
+
+        # The page draws neither the provider nor the reason, so neither leaves this computer. That the engine
+        # is still being fetched is no provider's matter, and has words of its own on the page.
         projection["model_recovery"] = [
-            {**wait, "source_id": None, "reason": None} for wait in waits if isinstance(wait, dict)
+            {**wait, "source_id": None, "reason": ENGINE_MISSING if wait.get("reason") == ENGINE_MISSING else None}
+            for wait in waits if isinstance(wait, dict)
         ]
     return projection
 
