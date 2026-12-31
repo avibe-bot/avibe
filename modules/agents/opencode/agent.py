@@ -1843,10 +1843,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             caller_context_binding_path = _caller_context_path_for_server(server)
             activation_identity = getattr(server, "identity", None)
             await self._session_manager.ensure_working_dir(request.working_path)
-            # A healthy server may still be bootstrapping this directory (about
-            # a minute on a fresh host). Waiting here, before the ack is deleted,
-            # keeps the turn visibly in progress and leaves session creation to
-            # its ordinary request timeout.
+            # A healthy server may still be bootstrapping this directory (a few
+            # seconds on a fresh host, longer on a slow line). Waiting here,
+            # before the ack is deleted, keeps the turn visibly in progress and
+            # leaves session creation to its ordinary request timeout.
             await server.ensure_directory_ready(request.working_path)
         except asyncio.CancelledError:
             await self._finish_prestart_cancellation(request)
