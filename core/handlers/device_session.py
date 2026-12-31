@@ -82,6 +82,7 @@ class Envelope:
     outputs: tuple[tuple[str, str], ...]
     parts: tuple[str, ...]
     phase: str = "prepared"
+    speech_stream_started: bool = False
     result: device_pending.Result | None = None
     news: device_pending.Result | None = None
     playback_id: str | None = None
@@ -702,6 +703,25 @@ class DeviceSessions:
                 outcome = "not_heard"
         await self._speak(peer, conversation, envelope, emit)
         return {"request_id": rid, **({"outcome": outcome} if outcome else {})}
+
+    async def speech_stream_source(self, peer, cid, rid, segment):
+        """Bind one synthesis to the already selected, single-part wake envelope."""
+        conversation, envelope = await self._envelope(peer, cid, rid, [segment])
+        if (conversation.epoch is None or envelope.notify or envelope.phase != "prepared"
+                or getattr(envelope, "prompt_ref", None) is not None):
+            raise ValueError("speech_withheld")
+
+        async def authorize(*, current=True):
+            await self.check(peer, conversation)
+            if ((current and not await self._can_start_audio(peer, conversation, envelope))
+                    or conversation.closed or conversation.envelope is not envelope):
+                raise ValueError("speech_withheld")
+
+        await authorize(current=False)
+        if envelope.speech_stream_started or envelope.phase != "prepared":
+            raise ValueError("speech_withheld")
+        envelope.speech_stream_started = True
+        return envelope.parts[0], authorize
 
     async def _envelope(self, peer, cid, rid, segments):
         conversation = self._conversation(cid)

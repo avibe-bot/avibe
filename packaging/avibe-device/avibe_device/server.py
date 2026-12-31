@@ -44,6 +44,8 @@ ACK_SECONDS = 5  # Each control echo.
 NOTIFY_BUSY_BACKOFF = 1  # One repeat of a refused offer, with wake still live.
 PLAYBACK_SECONDS = 40  # tts/start to playback/drained, both echoes included.
 MAX_PLAYBACK_FRAMES = int((PLAYBACK_SECONDS - 2 * ACK_SECONDS) * 1000 // FRAME_MS)  # 30 s of speech.
+SPEECH_PREBUFFER_FRAMES = 600 // FRAME_MS  # Cover the 591 ms preview gap.
+SPEECH_UNDERRUN_SECONDS = 0.6
 # Fixed vocabularies for diagnostics: nothing else is ever written.
 PHASES = ("hello", "trigger", "open", "start", "capture", "stop", "realtime", "stt", "answer", "tts", "playback", "settle", "notify", "conversation_end")
 OUTCOMES = ("ok", "no_trigger", "no_speech", "silent", "not_heard", "farewell", "timeout", "deadline", "failed", "rejected",
@@ -119,7 +121,7 @@ class ConnectionScope:
         return await self.spawn(invoke())
 
     async def call(self, action, **arguments):
-        if action not in {"status", "open", "transcribe", "speech", "playback", "playback_unavailable", "chat_stream", "device_control", "idle_connected", "idle_begin", "idle_end", "idle_wait", "idle_status", "idle_validate", "idle_retry", "idle_release"}:
+        if action not in {"status", "open", "transcribe", "speech", "speech_stream", "playback", "playback_unavailable", "chat_stream", "device_control", "idle_connected", "idle_begin", "idle_end", "idle_wait", "idle_status", "idle_validate", "idle_retry", "idle_release"}:
             raise ValueError("invalid_scope_operation")
 
         async def invoke():
@@ -244,6 +246,7 @@ class Conversation:
         self.session_mode = False
         self.idle_link = False
         self.epoch_receipts = False
+        self.speech_stream = False
         self.badge_count = None
         self.badge_ack = None
         self.badge_expected = None
@@ -476,6 +479,7 @@ class Conversation:
                 raise ValueError("host_voice_unavailable")
             self.session_mode = policy == "device_voice_session_v1"
         self.conversation_id = opened["conversation_id"]
+        self.speech_stream = self.epoch_receipts and opened.get("speech_stream") is True
         if opened.get("device_control") is True:
             self.controls.negotiate(hello["features"])
 
@@ -966,8 +970,12 @@ class Conversation:
             raise ValueError("speech_withheld")
         self._timing("answer_complete")
         enter("tts")
-        queue = asyncio.Queue()
         try:
+            if self.speech_stream and len(chunks) == 1 and "prompt_ref" not in chunks[0]:
+                if await self._play_streamed_session(chunks[0]["segment_id"], deadline, enter, log) is False:
+                    return "silent"
+                return outcome
+            queue = asyncio.Queue()
             async with async_timeouts.timeout(max(0.0, deadline - time.monotonic())):
                 for chunk in chunks:
                     try:
@@ -995,6 +1003,82 @@ class Conversation:
             return "silent"
         return outcome
 
+    async def _play_streamed_session(self, segment_id, deadline, enter, log):
+        """Prebuffer a bounded prefix while one owner reads and validates speech."""
+        queue = asyncio.Queue(maxsize=SPEECH_PREBUFFER_FRAMES)
+        ready = asyncio.Event()
+
+        async def on_pcm(pcm):
+            await queue.put(pcm)
+            ready.set()
+
+        async def fetch():
+            try:
+                return await self.host.call("speech_stream", _emit=on_pcm, conversation_id=self.conversation_id,
+                                            request_id=self.request_id, segment_id=segment_id)
+            finally:
+                ready.set()
+
+        producer = asyncio.create_task(fetch())
+
+        def check_source():
+            if producer.done():
+                producer.result()
+
+        async def blocks():
+            while True:
+                check_source()
+                if not queue.empty():
+                    yield queue.get_nowait()
+                elif producer.done():
+                    return
+                else:
+                    ready.clear()
+                    await ready.wait()
+
+        try:
+            async with contextlib.aclosing(self.codec.output_stream(blocks())) as encoded:
+                prefix = []
+                try:
+                    async with async_timeouts.timeout(max(0.0, deadline - time.monotonic())):
+                        for _ in range(SPEECH_PREBUFFER_FRAMES):
+                            frame = await anext(encoded, None)
+                            if frame is None:
+                                break
+                            prefix.append(frame)
+                        if not prefix:
+                            # Same POST, legacy response. Validate all of it before playback.
+                            wav = base64.b64decode(producer.result()["audio"], validate=True)
+                            prefix = self.codec.output_frames(wav)
+                except HostFailure as error:
+                    if error.reason == "invalid_speech":
+                        raise _PlaybackUnavailable("invalid_speech") from error
+                    raise
+                if len(prefix) > MAX_PLAYBACK_FRAMES:
+                    raise _PlaybackUnavailable("audio_too_long")
+                if not prefix:
+                    raise ValueError("invalid_audio")
+
+                async def paced():
+                    count = len(prefix)
+                    for frame in prefix:
+                        yield frame
+                    while True:
+                        async with async_timeouts.timeout(SPEECH_UNDERRUN_SECONDS):
+                            frame = await anext(encoded, None)
+                        if frame is None:
+                            return
+                        count += 1
+                        if count > MAX_PLAYBACK_FRAMES:
+                            raise ValueError("invalid_audio")
+                        yield frame
+
+                return await self._play_session_frames(paced(), [segment_id], deadline, enter, log,
+                                                       check_source=check_source)
+        finally:
+            producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
+
     async def _play_complete(self, sentences, deadline, enter, log):
         """Validate the whole Session envelope before playback's separate clock.
 
@@ -1015,14 +1099,25 @@ class Conversation:
             raise ValueError("invalid_audio")
         if count > MAX_PLAYBACK_FRAMES:
             raise _PlaybackUnavailable("audio_too_long")
+
+        async def frame_stream():
+            for _, frames in encoded:
+                for frame in frames:
+                    yield frame
+
+        return await self._play_session_frames(frame_stream(), [segment_id for segment_id, _ in encoded],
+                                               deadline, enter, log)
+
+    async def _play_session_frames(self, frames, segments, deadline, enter, log, *, check_source=None):
         self._timing("first_audio_validated")
         self.playback_id = str(uuid4())
         started_deadline = None
         first_frame = None
-        segments = [segment_id for segment_id, _ in encoded]
 
         async def authorize():
             nonlocal first_frame
+            if check_source is not None:
+                check_source()
             try:
                 reply = await self.host.call("playback", conversation_id=self.conversation_id, request_id=self.request_id,
                     segment_ids=segments, phase="started",
@@ -1033,6 +1128,8 @@ class Conversation:
                 raise
             if reply.get("check_first_frame") is True:
                 first_frame = self._first_frame_check(segments)
+            if check_source is not None:
+                check_source()
             return True
 
         if self.epoch_receipts:
@@ -1058,19 +1155,11 @@ class Conversation:
             if time.monotonic() >= deadline:
                 raise ValueError("deadline")
             enter("playback")
-        played = []
-
-        async def frame_stream():
-            for segment_id, frames in encoded:
-                for frame in frames:
-                    yield frame
-                played.append(segment_id)
-
         if started_deadline is None:
-            await asyncio.wait_for(self._play(frame_stream(), log, played), PLAYBACK_SECONDS)
+            await asyncio.wait_for(self._play(frames, log, segments), PLAYBACK_SECONDS)
         else:
-            await asyncio.wait_for(self._play(frame_stream(), log, played, started_deadline=started_deadline,
-                                              first_frame=first_frame),
+            await asyncio.wait_for(self._play(frames, log, segments, started_deadline=started_deadline,
+                                              first_frame=first_frame, check_source=check_source),
                                    max(0, started_deadline - time.monotonic()))
 
     async def _answer_and_play(self, utterance, deadline, enter, log):
@@ -1274,7 +1363,7 @@ class Conversation:
 
         return authorize
 
-    async def _play(self, frames, log, played, *, started_deadline=None, first_frame=None):
+    async def _play(self, frames, log, played, *, started_deadline=None, first_frame=None, check_source=None):
         deadline = started_deadline if started_deadline is not None else time.monotonic() + PLAYBACK_SECONDS
         if not self.session_mode:
             self.playback_id = str(uuid4())
@@ -1293,14 +1382,22 @@ class Conversation:
         self._timing("playback_started")
         due = time.monotonic()
         log["speech_frames"] = 0
+
+        async def may_send():
+            if first_frame is not None and not await first_frame():
+                return False
+            if check_source is not None:
+                check_source()
+            return True
+
         async for frame in frames:
             # A synthesis gap must not turn the next sentence into a burst
             # that overflows the board's bounded decoder queue.
             due = max(due, time.monotonic())
-            if first_frame is None:
+            if first_frame is None and check_source is None:
                 await self.scope.send_bytes(frame)
             else:
-                if not await self.scope.send_bytes(frame, authorize=first_frame):
+                if not await self.scope.send_bytes(frame, authorize=may_send):
                     raise ValueError("speech_withheld")
                 first_frame = None
             self._timing("first_frame")
