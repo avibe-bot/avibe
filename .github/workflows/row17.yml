@@ -311,7 +311,11 @@ jobs:
           retention-days: 3
   compaction:
     if: contains(github.event.head_commit.message, '[compact]')
-    name: A GPT turn is compacted in its middle, rehearsal
+    name: A GPT turn is compacted in its middle, rehearsal, ${{ matrix.ref }}
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [5ba03aa97efe879c9e1f6d1af0957931277a5917, 9c849dae8b07a0abec00f518da6ddb56dbf04347]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -322,7 +326,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: 5ba03aa97efe879c9e1f6d1af0957931277a5917
+          ref: ${{ matrix.ref }}
           path: tree
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -341,7 +345,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: compaction
+          name: compaction-${{ matrix.ref }}
           path: out
           if-no-files-found: ignore
           retention-days: 3
