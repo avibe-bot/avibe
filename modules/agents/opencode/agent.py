@@ -10,7 +10,9 @@ Most heavy lifting lives in:
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager, nullcontext
+import io
 import logging
 import os
 import re
@@ -23,10 +25,12 @@ from typing import Any, AsyncIterator, Dict, Optional, Sequence
 from weakref import WeakSet
 
 import aiohttp
+from PIL import Image
 
 from core.agent_core.ai.image_limits import fit_image
 from core.agent_core.messages import IMAGE_MIME_TYPES
 from core.attachment_io import attachment_bytes
+from core.media_types import registered_image_formats
 
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.inbox_events import publish_runtime_activity
@@ -165,7 +169,17 @@ _GENERATION_SNAPSHOT_KEY = "opencode_generation_id"
 _PROTOCOL_SNAPSHOT_KEY = "opencode_protocol"
 _MANAGED_SKILL_PROJECT_BASE_SNAPSHOT_KEY = "opencode_managed_skill_project_base"
 _MANAGED_SKILL_BUILTIN_CATALOG_KEY = "opencode_managed_skill_builtin_catalog"
-_MAX_OPENCODE_IMAGE_BYTES = 20 * 1024 * 1024
+# Match OpenCode's Image.normalize / Anthropic's per-image 5 MiB base64 cap so
+# versions without an internal resizer (e.g. 1.0.0-1.14.x) never send oversized images.
+_MAX_OPENCODE_BASE64_BYTES = 5 * 1024 * 1024
+_OPENCODE_DECODED_FORMATS: tuple[str, ...] = ("PNG", "JPEG", "MPO", "GIF", "WEBP")
+_OPENCODE_DECODED_MIME_BY_FORMAT: dict[str, str] = {
+    "PNG": "image/png",
+    "JPEG": "image/jpeg",
+    "MPO": "image/jpeg",
+    "GIF": "image/gif",
+    "WEBP": "image/webp",
+}
 _STATUS_RECONCILIATION_FAILURE_LIMIT = 3
 # A successful prompt_async response transfers ownership to a forked worker,
 # but does not prove that worker will publish its first message. Keep this
@@ -321,6 +335,9 @@ class _OpenCodeSteerState:
     baseline_message_ids: set[str]
     supports_images: bool = False
     catalog_accepted: Any = None
+    # Serializes steer preparation + dispatch in arrival order without holding
+    # ``lock`` (which the poll loop needs) during disk read / Pillow fitting.
+    steer_order_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closing: bool = False
     awaiting_after_message_ids: set[str] | None = None
@@ -2683,172 +2700,173 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         if server is None:
             return steer_result(SteerOutcome.REFUSED, reason="runtime_unavailable", backend=self.name)
 
-        steer_text, steer_images = await self._prepare_prompt_inputs(
-            request.text,
-            request.files,
-            supports_images=state.supports_images,
-        )
+        async with state.steer_order_lock:
+            steer_text, steer_images = await self._prepare_prompt_inputs(
+                request.text,
+                request.files,
+                supports_images=state.supports_images,
+            )
 
-        try:
-            async with state.lock:
-                if (
-                    state.closing
-                    or state.task is not task
-                    or self._active_requests.get(base_session_id) is not task
-                    or _task_is_stopping(task)
-                    or self._session_manager.get_request_session(base_session_id) != request_session
-                ):
-                    return steer_result(
-                        SteerOutcome.NOT_ACTIVE,
-                        reason="no_active_native_run",
-                        backend=self.name,
-                    )
-                stop_at_ids = _steering_read_boundary(state)
-                try:
-                    messages = await list_session_messages(
-                        server,
-                        native_session_id,
-                        directory,
-                        stop_at_ids=stop_at_ids,
-                    )
-                    status = await server.get_session_status(native_session_id, directory)
-                except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
-                    return steer_result(
-                        SteerOutcome.REFUSED,
-                        reason="preflight_unavailable",
-                        backend=self.name,
-                        diagnostic=str(exc),
-                    )
-                except Exception as exc:  # noqa: BLE001 - no input write was attempted
-                    return steer_result(
-                        SteerOutcome.REFUSED,
-                        reason="preflight_failed",
-                        backend=self.name,
-                        diagnostic=str(exc),
-                    )
+            try:
+                async with state.lock:
+                    if (
+                        state.closing
+                        or state.task is not task
+                        or self._active_requests.get(base_session_id) is not task
+                        or _task_is_stopping(task)
+                        or self._session_manager.get_request_session(base_session_id) != request_session
+                    ):
+                        return steer_result(
+                            SteerOutcome.NOT_ACTIVE,
+                            reason="no_active_native_run",
+                            backend=self.name,
+                        )
+                    stop_at_ids = _steering_read_boundary(state)
+                    try:
+                        messages = await list_session_messages(
+                            server,
+                            native_session_id,
+                            directory,
+                            stop_at_ids=stop_at_ids,
+                        )
+                        status = await server.get_session_status(native_session_id, directory)
+                    except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
+                        return steer_result(
+                            SteerOutcome.REFUSED,
+                            reason="preflight_unavailable",
+                            backend=self.name,
+                            diagnostic=str(exc),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - no input write was attempted
+                        return steer_result(
+                            SteerOutcome.REFUSED,
+                            reason="preflight_failed",
+                            backend=self.name,
+                            diagnostic=str(exc),
+                        )
 
-                if status is None or status.get("type") not in {"busy", "retry"}:
-                    return steer_result(
-                        SteerOutcome.NOT_ACTIVE,
-                        reason="native_session_idle",
-                        backend=self.name,
+                    if status is None or status.get("type") not in {"busy", "retry"}:
+                        return steer_result(
+                            SteerOutcome.NOT_ACTIVE,
+                            reason="native_session_idle",
+                            backend=self.name,
+                        )
+                    before_insert = (
+                        set(state.baseline_message_ids)
+                        | set(state.awaiting_after_message_ids or ())
+                        | _SteeringAwareOpenCodeServer._message_ids(messages)
                     )
-                before_insert = (
-                    set(state.baseline_message_ids)
-                    | set(state.awaiting_after_message_ids or ())
-                    | _SteeringAwareOpenCodeServer._message_ids(messages)
-                )
-                prompt_text = self.render_input(steer_text, request.input_metadata)
-                try:
-                    prompt_kwargs = {
-                        "session_id": native_session_id,
-                        "directory": directory,
-                        "text": prompt_text,
-                        "agent": state.agent,
-                        "model": state.model,
-                        "reasoning_effort": state.reasoning_effort,
-                        "system": state.system,
-                        "tools": {"question": False, "skill": False},
-                    }
-                    if steer_images:
-                        prompt_kwargs["images"] = steer_images
-                    if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
-                        prompt_kwargs["is_steer"] = True
-                    if request.attempt_id:
-                        prompt_kwargs["attempt_id"] = request.attempt_id
-                    await server.prompt_async(
-                        **prompt_kwargs,
-                    )
-                except aiohttp.ClientConnectorError:
-                    raise
-                except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError):
+                    prompt_text = self.render_input(steer_text, request.input_metadata)
+                    try:
+                        prompt_kwargs = {
+                            "session_id": native_session_id,
+                            "directory": directory,
+                            "text": prompt_text,
+                            "agent": state.agent,
+                            "model": state.model,
+                            "reasoning_effort": state.reasoning_effort,
+                            "system": state.system,
+                            "tools": {"question": False, "skill": False},
+                        }
+                        if steer_images:
+                            prompt_kwargs["images"] = steer_images
+                        if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
+                            prompt_kwargs["is_steer"] = True
+                        if request.attempt_id:
+                            prompt_kwargs["attempt_id"] = request.attempt_id
+                        await server.prompt_async(
+                            **prompt_kwargs,
+                        )
+                    except aiohttp.ClientConnectorError:
+                        raise
+                    except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError):
+                        state.steer_epoch += 1
+                        state.awaiting_after_message_ids = before_insert
+                        state.awaiting_user_text = prompt_text
+                        state.unacknowledged_attempt_id = request.attempt_id
+                        state.awaiting_prompt_accepted = False
+                        state.awaiting_prompt_activity_deadline = None
+                        state.awaiting_active_status_observed = False
+                        raise
                     state.steer_epoch += 1
                     state.awaiting_after_message_ids = before_insert
                     state.awaiting_user_text = prompt_text
-                    state.unacknowledged_attempt_id = request.attempt_id
-                    state.awaiting_prompt_accepted = False
-                    state.awaiting_prompt_activity_deadline = None
+                    state.unacknowledged_attempt_id = None
+                    state.awaiting_prompt_accepted = True
+                    if state.catalog_accepted:
+                        state.catalog_accepted()
+                    state.awaiting_prompt_activity_deadline = (
+                        time.monotonic()
+                        + _ASYNC_PROMPT_ACCEPTED_ACTIVITY_TIMEOUT_SECONDS
+                    )
                     state.awaiting_active_status_observed = False
-                    raise
-                state.steer_epoch += 1
-                state.awaiting_after_message_ids = before_insert
-                state.awaiting_user_text = prompt_text
-                state.unacknowledged_attempt_id = None
-                state.awaiting_prompt_accepted = True
-                if state.catalog_accepted:
-                    state.catalog_accepted()
-                state.awaiting_prompt_activity_deadline = (
-                    time.monotonic()
-                    + _ASYNC_PROMPT_ACCEPTED_ACTIVITY_TIMEOUT_SECONDS
+                    await asyncio.sleep(_STEER_POST_WRITE_STATUS_SETTLE_SECONDS)
+                    try:
+                        status_after_write = await server.get_session_status(
+                            native_session_id,
+                            directory,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
+                        # The native write may have been accepted, so leave the
+                        # reconciliation evidence armed for the poll owner.
+                        return steer_result(
+                            SteerOutcome.UNKNOWN,
+                            reason="post_write_status_unknown",
+                            backend=self.name,
+                            diagnostic=str(exc),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - write already happened
+                        return steer_result(
+                            SteerOutcome.UNKNOWN,
+                            reason="post_write_status_unknown",
+                            backend=self.name,
+                            diagnostic=str(exc),
+                        )
+                    if (
+                        status_after_write is None
+                        or status_after_write.get("type") not in {"busy", "retry"}
+                    ):
+                        # The prompt write is durable, but OpenCode can take longer
+                        # than this first status sample to register the continuation as
+                        # busy. Keep the five-second reconciliation evidence armed so
+                        # the poll owner can observe either start confirmation or the
+                        # exact native attempt before any retry is admitted.
+                        return steer_result(
+                            SteerOutcome.UNKNOWN,
+                            reason="native_turn_start_pending",
+                            backend=self.name,
+                        )
+            except OpenCodePromptRejectedError as exc:
+                outcome = SteerOutcome.NOT_ACTIVE if exc.status == 404 else SteerOutcome.REFUSED
+                reason = "native_session_missing" if exc.status == 404 else "backend_refused"
+                return steer_result(
+                    outcome,
+                    reason=reason,
+                    backend=self.name,
+                    status=exc.status,
+                    diagnostic=exc.response_text,
                 )
-                state.awaiting_active_status_observed = False
-                await asyncio.sleep(_STEER_POST_WRITE_STATUS_SETTLE_SECONDS)
-                try:
-                    status_after_write = await server.get_session_status(
-                        native_session_id,
-                        directory,
-                    )
-                except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
-                    # The native write may have been accepted, so leave the
-                    # reconciliation evidence armed for the poll owner.
-                    return steer_result(
-                        SteerOutcome.UNKNOWN,
-                        reason="post_write_status_unknown",
-                        backend=self.name,
-                        diagnostic=str(exc),
-                    )
-                except Exception as exc:  # noqa: BLE001 - write already happened
-                    return steer_result(
-                        SteerOutcome.UNKNOWN,
-                        reason="post_write_status_unknown",
-                        backend=self.name,
-                        diagnostic=str(exc),
-                    )
-                if (
-                    status_after_write is None
-                    or status_after_write.get("type") not in {"busy", "retry"}
-                ):
-                    # The prompt write is durable, but OpenCode can take longer
-                    # than this first status sample to register the continuation as
-                    # busy. Keep the five-second reconciliation evidence armed so
-                    # the poll owner can observe either start confirmation or the
-                    # exact native attempt before any retry is admitted.
-                    return steer_result(
-                        SteerOutcome.UNKNOWN,
-                        reason="native_turn_start_pending",
-                        backend=self.name,
-                    )
-        except OpenCodePromptRejectedError as exc:
-            outcome = SteerOutcome.NOT_ACTIVE if exc.status == 404 else SteerOutcome.REFUSED
-            reason = "native_session_missing" if exc.status == 404 else "backend_refused"
-            return steer_result(
-                outcome,
-                reason=reason,
-                backend=self.name,
-                status=exc.status,
-                diagnostic=exc.response_text,
-            )
-        except aiohttp.ClientConnectorError as exc:
-            return steer_result(
-                SteerOutcome.REFUSED,
-                reason="runtime_unavailable",
-                backend=self.name,
-                diagnostic=str(exc),
-            )
-        except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
-            return steer_result(
-                SteerOutcome.UNKNOWN,
-                reason="acknowledgement_ambiguous",
-                backend=self.name,
-                diagnostic=str(exc),
-            )
-        except Exception as exc:  # noqa: BLE001 - a response is a definitive rejection
-            return steer_result(
-                SteerOutcome.REFUSED,
-                reason="backend_refused",
-                backend=self.name,
-                diagnostic=str(exc),
-            )
+            except aiohttp.ClientConnectorError as exc:
+                return steer_result(
+                    SteerOutcome.REFUSED,
+                    reason="runtime_unavailable",
+                    backend=self.name,
+                    diagnostic=str(exc),
+                )
+            except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
+                return steer_result(
+                    SteerOutcome.UNKNOWN,
+                    reason="acknowledgement_ambiguous",
+                    backend=self.name,
+                    diagnostic=str(exc),
+                )
+            except Exception as exc:  # noqa: BLE001 - a response is a definitive rejection
+                return steer_result(
+                    SteerOutcome.REFUSED,
+                    reason="backend_refused",
+                    backend=self.name,
+                    diagnostic=str(exc),
+                )
 
         if self._active_requests.get(base_session_id) is not task or _task_is_stopping(task):
             return steer_result(
@@ -4523,6 +4541,32 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         )
         return opencode_model_supports_images(model_info) is True
 
+    @staticmethod
+    def _fit_and_verify_image(
+        raw: bytes,
+        mime: str,
+    ) -> tuple[Optional[tuple[str, str]], Optional[str]]:
+        """Fit via Vibey's ``fit_image`` and verify full pixel decode + true MIME.
+
+        Runs on a worker thread. OpenCode's photon resizer and upstream vision
+        providers reject truncated/corrupt bytes or MIME mismatches without
+        Vibey's image_recovery fallback, so unverified images fall back to
+        path-only text.
+        """
+        loaded = fit_image(raw, mime)
+        if loaded.data is None:
+            return None, loaded.note
+        if len(loaded.data) > _MAX_OPENCODE_BASE64_BYTES:
+            return None, None
+        fitted_bytes = base64.b64decode(loaded.data)
+        allowed_formats = registered_image_formats(_OPENCODE_DECODED_FORMATS)
+        with Image.open(io.BytesIO(fitted_bytes), formats=allowed_formats) as decoded:
+            decoded.load()
+            verified_mime = _OPENCODE_DECODED_MIME_BY_FORMAT.get((decoded.format or "").upper())
+        if verified_mime is None:
+            return None, None
+        return (verified_mime, loaded.data), loaded.note
+
     async def _prepare_prompt_inputs(
         self,
         message: str,
@@ -4543,48 +4587,48 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             if mime not in IMAGE_MIME_TYPES:
                 continue
 
-            raw: bytes | None = None
-            if attachment.local_path:
-                try:
-                    raw = await attachment_bytes(Path(attachment.local_path))
-                except (OSError, FolderTimeout) as exc:
-                    logger.warning(
-                        "OpenCode could not read image attachment %s; keeping path only: %s",
-                        attachment.local_path,
-                        exc,
-                    )
-                    continue
-            elif attachment.content:
-                raw = attachment.content
-            if not raw:
-                continue
-
-            loaded = await asyncio.to_thread(fit_image, raw, mime)
-            if loaded.data is None:
-                if loaded.note:
-                    notes.append(loaded.note)
-                continue
-            decoded_size = len(loaded.data) * 3 // 4
-            if decoded_size > _MAX_OPENCODE_IMAGE_BYTES:
-                logger.warning(
-                    "OpenCode image attachment %s exceeds %d bytes after fitting (%d bytes); keeping path only",
-                    attachment.local_path or attachment.name or "image",
-                    _MAX_OPENCODE_IMAGE_BYTES,
-                    decoded_size,
-                )
-                continue
             filename = attachment.name or (
                 Path(attachment.local_path).name if attachment.local_path else None
             )
+            label = filename or attachment.local_path or "image"
+            try:
+                raw: bytes | None = None
+                if attachment.local_path:
+                    raw = await attachment_bytes(Path(attachment.local_path))
+                elif attachment.content:
+                    raw = attachment.content
+                if not raw:
+                    continue
+
+                verified, note = await asyncio.to_thread(self._fit_and_verify_image, raw, mime)
+            except Exception as exc:  # noqa: BLE001 - one bad file must never fail the Turn
+                logger.warning(
+                    "OpenCode could not prepare image attachment %s; keeping path only: %s",
+                    label,
+                    exc,
+                )
+                continue
+
+            if verified is None:
+                if note:
+                    notes.append(f"{filename}: {note}" if filename else note)
+                else:
+                    logger.warning(
+                        "OpenCode skipped unreadable or oversized image attachment %s; keeping path only",
+                        label,
+                    )
+                continue
+
+            verified_mime, data_base64 = verified
             images.append(
                 OpenCodeImageAttachment(
-                    mime=loaded.mime_type,
-                    data_base64=loaded.data,
+                    mime=verified_mime,
+                    data_base64=data_base64,
                     filename=filename,
                 )
             )
-            if loaded.note:
-                notes.append(loaded.note)
+            if note:
+                notes.append(f"{filename}: {note}" if filename else note)
 
         if notes:
             text = f"{text}\n" + "\n".join(notes) if text else "\n".join(notes)

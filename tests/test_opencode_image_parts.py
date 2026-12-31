@@ -19,7 +19,12 @@ from PIL import Image
 from core.agent_core.ai.image_limits import MAX_IMAGE_SIDE, LoadedImage
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from modules.agents.model_hub import ModelHubLaunch
-from modules.agents.opencode.agent import OpenCodeAgent, _OpenCodeSteerState
+from modules.agents.opencode.agent import (
+    _MAX_OPENCODE_BASE64_BYTES,
+    _STEERING_SNAPSHOT_KEY,
+    OpenCodeAgent,
+    _OpenCodeSteerState,
+)
 from modules.agents.opencode.client import (
     PROTOCOL_V1,
     PROTOCOL_V2,
@@ -29,6 +34,7 @@ from modules.agents.opencode.client import (
 from modules.agents.opencode.utils import opencode_model_supports_images
 from modules.agents.opencode.v2_client import V2_PLUGIN_ID, OpenCodeV2ServerClient
 from modules.im.base import FileAttachment
+from tests.test_opencode_restore_polls import _build_agent as _build_restore_agent, _make_poll as _make_restore_poll
 
 
 def _png_bytes(width: int = 8, height: int = 6, color: tuple[int, int, int] = (200, 30, 40)) -> bytes:
@@ -326,7 +332,7 @@ def test_prepare_prompt_inputs_scales_large_image_off_loop_and_keeps_paths(
         assert fit_threads[0] != loop_tid
         assert str(large_png) in text_vision
         assert str(doc_pdf) in text_vision
-        assert "original 2400x1200" in text_vision
+        assert "big.png: [Image: original 2400x1200" in text_vision
         assert len(images) == 1
         assert images[0].filename == "big.png"
         decoded = base64.b64decode(images[0].data_base64)
@@ -337,59 +343,105 @@ def test_prepare_prompt_inputs_scales_large_image_off_loop_and_keeps_paths(
     asyncio.run(scenario())
 
 
-def test_prepare_prompt_inputs_handles_jpg_alias_and_omitted_or_oversized_images(
+def test_prepare_prompt_inputs_handles_jpg_alias_mislabeled_corrupt_oversized_and_labeled_notes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Contract: image/jpg is normalized to image/jpeg; fit_image omissions append their note without sending a file part; outputs over OpenCode's 20 MiB limit are skipped.
-    Regression: Non-canonical image/jpg would be dropped as non-image, or oversized/undecodable images would trigger OpenCode 400 AttachmentError.
-    Gap: Edge cases for image/jpg normalization, fit_image omission notes, and OpenCode's 20 MiB cap were untested.
+    """Contract: image/jpg normalizes to image/jpeg; mislabeled bytes take true decoded MIME; truncated/corrupt/oversized images fall back to path-only without failing the Turn; scale/omission notes name their attachment.
+    Regression: Truncated PNG/JPEG, junk bytes, MIME mismatches, or >5 MiB base64 images fail OpenCode's photon resizer or upstream providers; pooled notes without filenames were ambiguous across multiple images.
+    Gap: Existing tests only sent valid within-cap images and single-image notes.
     """
     jpg_buf = io.BytesIO()
-    Image.new("RGB", (12, 10), color=(10, 120, 220)).save(jpg_buf, format="JPEG")
+    Image.new("RGB", (24, 18), color=(10, 120, 220)).save(jpg_buf, format="JPEG")
+    jpg_bytes = jpg_buf.getvalue()
+    png_bytes = _png_bytes(width=48, height=32, color=(200, 50, 90))
+
     jpg_path = tmp_path / "photo.jpg"
-    jpg_path.write_bytes(jpg_buf.getvalue())
-    huge_path = tmp_path / "huge.png"
-    huge_path.write_bytes(_png_bytes(width=4, height=4))
+    jpg_path.write_bytes(jpg_bytes)
+    mislabeled_path = tmp_path / "mis.png"
+    mislabeled_path.write_bytes(jpg_bytes)
+    cut_png_path = tmp_path / "cut.png"
+    cut_png_path.write_bytes(png_bytes[: len(png_bytes) // 2])
+    cut_jpg_path = tmp_path / "cut.jpg"
+    cut_jpg_path.write_bytes(jpg_bytes[: len(jpg_bytes) // 2])
+    junk_png_path = tmp_path / "junk.png"
+    junk_png_path.write_bytes(b"\x89PNG\r\n\x1a\nnot-a-real-png-body")
+    small_path = tmp_path / "small.png"
+    small_path.write_bytes(_png_bytes(width=16, height=12))
+    large_path = tmp_path / "scaled.png"
+    large_path.write_bytes(_png_bytes(width=2400, height=1200))
 
     agent = object.__new__(OpenCodeAgent)
 
     async def scenario() -> None:
-        # 1. image/jpg alias -> normalized to image/jpeg and sent.
+        # 1. image/jpg alias -> image/jpeg; mislabeled JPEG declared as image/png -> verified image/jpeg.
         text, images = await agent._prepare_prompt_inputs(
-            "Photo",
-            [FileAttachment(name="photo.jpg", mimetype="image/jpg", local_path=str(jpg_path), size=jpg_path.stat().st_size)],
+            "Check both",
+            [
+                FileAttachment(name="photo.jpg", mimetype="image/jpg", local_path=str(jpg_path), size=len(jpg_bytes)),
+                FileAttachment(name="mis.png", mimetype="image/png", local_path=str(mislabeled_path), size=len(jpg_bytes)),
+            ],
             supports_images=True,
         )
-        assert str(jpg_path) in text
-        assert len(images) == 1
-        assert images[0].mime == "image/jpeg"
-        assert images[0].filename == "photo.jpg"
+        assert str(jpg_path) in text and str(mislabeled_path) in text
+        assert [(img.filename, img.mime) for img in images] == [
+            ("photo.jpg", "image/jpeg"),
+            ("mis.png", "image/jpeg"),
+        ]
 
-        # 2. fit_image returns omitted image -> path + omission note kept, no image part.
+        # 2. Truncated PNG, truncated JPEG, and PNG-signature + junk all fall back to path-only.
+        text_bad, imgs_bad = await agent._prepare_prompt_inputs(
+            "Damaged",
+            [
+                FileAttachment(name="cut.png", mimetype="image/png", local_path=str(cut_png_path), size=cut_png_path.stat().st_size),
+                FileAttachment(name="cut.jpg", mimetype="image/jpeg", local_path=str(cut_jpg_path), size=cut_jpg_path.stat().st_size),
+                FileAttachment(name="junk.png", mimetype="image/png", local_path=str(junk_png_path), size=junk_png_path.stat().st_size),
+            ],
+            supports_images=True,
+        )
+        assert str(cut_png_path) in text_bad
+        assert str(cut_jpg_path) in text_bad
+        assert str(junk_png_path) in text_bad
+        assert imgs_bad == []
+
+        # 3. Two images (one scaled, one small): scale note names only the scaled attachment.
+        text_two, imgs_two = await agent._prepare_prompt_inputs(
+            "Compare",
+            [
+                FileAttachment(name="scaled.png", mimetype="image/png", local_path=str(large_path), size=large_path.stat().st_size),
+                FileAttachment(name="small.png", mimetype="image/png", local_path=str(small_path), size=small_path.stat().st_size),
+            ],
+            supports_images=True,
+        )
+        assert len(imgs_two) == 2
+        assert "scaled.png: [Image: original 2400x1200" in text_two
+        assert "small.png: [Image:" not in text_two
+
+        # 4. fit_image returns omitted image -> path + labeled omission note kept, no image part.
         monkeypatch.setattr(
             "modules.agents.opencode.agent.fit_image",
             lambda _raw, mime: LoadedImage(None, mime, "[Image omitted: 10000x8000 is too large to downscale to 2000x2000 for this request.]"),
         )
         text_omitted, imgs_omitted = await agent._prepare_prompt_inputs(
             "Too big",
-            [FileAttachment(name="huge.png", mimetype="image/png", local_path=str(huge_path), size=huge_path.stat().st_size)],
+            [FileAttachment(name="small.png", mimetype="image/png", local_path=str(small_path), size=small_path.stat().st_size)],
             supports_images=True,
         )
-        assert str(huge_path) in text_omitted
-        assert "[Image omitted: 10000x8000" in text_omitted
+        assert str(small_path) in text_omitted
+        assert "small.png: [Image omitted: 10000x8000" in text_omitted
         assert imgs_omitted == []
 
-        # 3. Fitted output exceeding OpenCode's 20 MiB cap -> path kept, no image part.
+        # 5. Fitted base64 exceeding 5 MiB cap -> path kept, no image part, no misleading display note.
         monkeypatch.setattr(
             "modules.agents.opencode.agent.fit_image",
-            lambda _raw, mime: LoadedImage("A" * ((20 * 1024 * 1024 * 4 // 3) + 16), mime),
+            lambda _raw, mime: LoadedImage("A" * (_MAX_OPENCODE_BASE64_BYTES + 16), mime, "[Image: original 2000x1500]"),
         )
         text_over, imgs_over = await agent._prepare_prompt_inputs(
             "Over cap",
-            [FileAttachment(name="huge.png", mimetype="image/png", local_path=str(huge_path), size=huge_path.stat().st_size)],
+            [FileAttachment(name="small.png", mimetype="image/png", local_path=str(small_path), size=small_path.stat().st_size)],
             supports_images=True,
         )
-        assert str(huge_path) in text_over
+        assert str(small_path) in text_over
+        assert "[Image: original 2000x1500]" not in text_over
         assert imgs_over == []
 
     asyncio.run(scenario())
@@ -473,3 +525,170 @@ def test_steer_active_turn_carries_images_only_for_vision_model(tmp_path: Path, 
     text_only_kwargs = asyncio.run(run_steer(supports_images=False))
     assert str(img_path) in text_only_kwargs["text"]
     assert "images" not in text_only_kwargs
+
+
+def test_steer_active_turn_preserves_arrival_order_when_image_prep_is_slow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract: Concurrent steers serialize preparation and dispatch so a later text-only steer cannot overtake an earlier image steer.
+    Regression: Preparing images before acquiring any steer lock let a fast text follow-up reach OpenCode ahead of an earlier picture steer.
+    Gap: Single-steer tests did not overlap an image steer with a subsequent text steer.
+    """
+    img_path = tmp_path / "slow.png"
+    img_path.write_bytes(_png_bytes(width=16, height=12))
+    attachment = FileAttachment(name="slow.png", mimetype="image/png", local_path=str(img_path), size=img_path.stat().st_size)
+
+    real_prepare = OpenCodeAgent._prepare_prompt_inputs
+
+    async def _slow_image_prepare(self, message, files, *, supports_images):
+        if files:
+            await asyncio.sleep(0.08)
+        return await real_prepare(self, message, files, supports_images=supports_images)
+
+    monkeypatch.setattr(OpenCodeAgent, "_prepare_prompt_inputs", _slow_image_prepare)
+
+    async def scenario() -> list[str]:
+        written: list[str] = []
+        server = SimpleNamespace(
+            protocol=PROTOCOL_V1,
+            generation_id="gen-order",
+            list_messages=AsyncMock(return_value=[]),
+            get_session_status=AsyncMock(return_value={"type": "busy"}),
+            prompt_async=AsyncMock(side_effect=lambda **kwargs: written.append(kwargs["text"])),
+        )
+        task = asyncio.create_task(asyncio.sleep(10))
+        try:
+            agent = object.__new__(OpenCodeAgent)
+            agent.controller = MagicMock()
+            agent._active_requests = {"base_1": task}
+            agent._session_manager = SimpleNamespace(
+                get_request_session=lambda base_id: ("ses_native", str(tmp_path), "sk_1") if base_id == "base_1" else None
+            )
+            state = _OpenCodeSteerState(
+                task=task,
+                base_session_id="base_1",
+                target_session_id="ses_target",
+                logical_turn_id="turn_1",
+                native_session_id="ses_native",
+                directory=str(tmp_path),
+                agent="build",
+                model={"providerID": "anthropic", "modelID": "claude-sonnet-4-6"},
+                reasoning_effort=None,
+                system=None,
+                baseline_message_ids=set(),
+                supports_images=True,
+                generation=server,
+            )
+            agent._steering_states = {"base_1": state}
+            target = ActiveSteerTarget(
+                runtime_key="base_1",
+                logical_turn_id="turn_1",
+                context=SimpleNamespace(),
+                agent=agent,
+                agent_request=SimpleNamespace(base_session_id="base_1"),
+            )
+            first_req = SteerRequest(
+                target_session_id="ses_target",
+                expected_logical_turn_id="turn_1",
+                expected_native_turn_id=state.native_turn_id,
+                text="FIRST pic",
+                files=(attachment,),
+                attempt_id="atm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+            second_req = SteerRequest(
+                target_session_id="ses_target",
+                expected_logical_turn_id="turn_1",
+                expected_native_turn_id=state.native_turn_id,
+                text="SECOND text",
+                files=(),
+                attempt_id="atm_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            )
+            t1 = asyncio.create_task(agent.steer_active_turn(first_req, target))
+            await asyncio.sleep(0.02)
+            t2 = asyncio.create_task(agent.steer_active_turn(second_req, target))
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert r1.outcome == SteerOutcome.ACCEPTED
+            assert r2.outcome == SteerOutcome.ACCEPTED
+            return written
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    written = asyncio.run(scenario())
+    assert len(written) == 2
+    assert written[0].startswith("FIRST pic")
+    assert written[1] == "SECOND text"
+
+
+@pytest.mark.parametrize("snapshot_supports_images", [True, None])
+def test_restored_poll_snapshot_preserves_supports_images_for_steering(
+    tmp_path: Path, snapshot_supports_images: bool | None
+) -> None:
+    """Contract: Restored OpenCode polls read supports_images from opencode_native_steering (True carries images on steer; legacy snapshots without the key stay path-only).
+    Regression: Restoring an active OpenCode poll across restart lost vision capability for steered images or crashed on legacy snapshots without the key.
+    Gap: Manual steer state tests did not exercise restore_active_polls snapshot hydration.
+    """
+    img_path = tmp_path / "restored.png"
+    img_path.write_bytes(_png_bytes(width=14, height=10))
+    attachment = FileAttachment(name="restored.png", mimetype="image/png", local_path=str(img_path), size=img_path.stat().st_size)
+
+    poll = _make_restore_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc_restored")
+    poll.working_path = str(tmp_path)
+    steering_meta: dict = {
+        "target_session_id": "ses_wb",
+        "logical_turn_id": "turn_restored",
+        "agent": "build",
+    }
+    if snapshot_supports_images is not None:
+        steering_meta["supports_images"] = snapshot_supports_images
+    poll.processing_indicator = {_STEERING_SNAPSHOT_KEY: steering_meta}
+
+    agent, _, _, _ = _build_restore_agent({"oc_restored": poll})
+    gate = asyncio.Event()
+
+    async def _hold_poll(_poll_info, _server):
+        await gate.wait()
+        return True
+
+    agent._poll_loop.run_restored_poll_loop = _hold_poll  # type: ignore[method-assign]
+
+    async def scenario() -> dict:
+        await agent.restore_active_polls()
+        try:
+            state = agent._steering_states["ses_wb"]
+            assert state.supports_images is bool(snapshot_supports_images)
+            target = ActiveSteerTarget(
+                runtime_key="ses_wb",
+                logical_turn_id="turn_restored",
+                context=SimpleNamespace(),
+                agent=agent,
+                agent_request=SimpleNamespace(base_session_id="ses_wb"),
+            )
+            req = SteerRequest(
+                target_session_id="ses_wb",
+                expected_logical_turn_id="turn_restored",
+                expected_native_turn_id=state.native_turn_id,
+                text="Restored steer",
+                files=(attachment,),
+                attempt_id="atm_cccccccccccccccccccccccccccccccc",
+            )
+            result = await agent.steer_active_turn(req, target)
+            assert result.outcome == SteerOutcome.ACCEPTED
+            assert len(agent._test_prompt_calls) == 1
+            return agent._test_prompt_calls[0]
+        finally:
+            gate.set()
+            task = agent._active_requests.get("ses_wb")
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+
+    sent = asyncio.run(scenario())
+    assert str(img_path) in sent["text"]
+    if snapshot_supports_images:
+        assert len(sent["images"]) == 1
+        assert sent["images"][0].filename == "restored.png"
+    else:
+        assert "images" not in sent
