@@ -12,7 +12,7 @@ from tests.test_pairing_recovery import _response, pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
 from tests.test_remote_login_cli import service as service, terminal as terminal
 from tests.test_remote_sign_in_again import _cloud, _grants, _state, custody as custody, damaged as damaged
-from vibe import cli, desktop_local_instance as local, personal_claims, remote_access, remote_login, remote_rebind, system_secrets as system
+from vibe import authorization, cli, desktop_local_instance as local, personal_claims, remote_access, remote_login, remote_rebind, system_secrets as system
 
 
 @pytest.fixture
@@ -71,6 +71,20 @@ def test_nothing_is_asked_of_avibe_bot_unless_he_wants_it(bound, terminal, monke
 
     said = capsys.readouterr().out
     assert "already configured" in said and ("Sign in again?" in "".join(terminal.prompts)) is asked
+    _unchanged(bound)
+
+
+def test_somebody_below_the_owner_hears_where_it_stands_and_is_asked_nothing(bound, terminal, monkeypatch, capsys):
+    def refuse(_role, minimum):
+        assert minimum == "owner"
+        raise authorization.InstanceAuthorizationError(minimum)
+
+    monkeypatch.setattr(authorization, "require_instance_role", refuse)
+    monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a link was asked for"))
+
+    assert _login() == 0
+
+    assert "already configured" in capsys.readouterr().out and not terminal.prompts
     _unchanged(bound)
 
 
