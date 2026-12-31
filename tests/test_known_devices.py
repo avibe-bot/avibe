@@ -10,7 +10,9 @@ from sqlalchemy import select
 from storage import known_devices
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import device_activity_events, remote_device_sessions, remote_known_devices, remote_new_device_mails
+from core.mobile_health_contract import ChannelRegistryUnavailable
+from storage.models import device_activity_events, remote_device_sessions, remote_known_devices, remote_new_device_mails, state_meta
+from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
 from tests.test_instance_device_registry import ORIGIN, install, listing, login, report, sign_out  # noqa: F401 - install is a fixture
 from tests.test_remote_access_vibe_cloud import _session_claims
 from tests.ui_server_test_helpers import csrf_headers
@@ -186,6 +188,73 @@ def test_the_link_ends_a_device_that_the_list_files_under_another_id_by_now(inst
     assert app.get("/api/devices", base_url=ORIGIN).status_code in (401, 403) and not rows(remote_device_sessions)
 
 
+def copy_of(browser):
+    """What somebody keeps who saved this browser's session before it went on."""
+    kept = new_browser()
+    kept.set_cookie(remote_access.SESSION_COOKIE_NAME, browser._client.cookies.get(remote_access.SESSION_COOKIE_NAME, domain="alex.avibe.bot"),
+                    domain="alex.avibe.bot")
+    return kept
+
+
+def test_one_browser_holds_one_session_so_the_link_leaves_none_behind(install, monkeypatch):
+    stranger = new_browser()
+    sign_in(monkeypatch, install, stranger)
+    kept = copy_of(stranger)
+    assert listing(kept)
+    sign_in(monkeypatch, install, stranger)  # Its session cookie dropped, the one it is known by kept.
+    assert len(rows(remote_device_sessions)) == 1 and kept.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+    assert ask(new_browser(), "/auth/new-device/end", owed()["token"])["state"] == "done"
+    for each in (kept, stranger):
+        assert each.get("/api/devices", base_url=ORIGIN).status_code in (401, 403)
+    device, = rows(remote_known_devices)
+    assert device["standing"] == "gone"
+
+
+def test_what_the_owner_signed_out_is_not_brought_back_by_an_older_version(install, monkeypatch):
+    owner, other = new_browser(), new_browser()
+    sign_in(monkeypatch, install, owner)
+    sign_in(monkeypatch, install, other)
+    target = next(row["id"] for row in listing(owner)["mine"] if not row["current"] and row["kind"] != "host")
+    assert sign_out(owner, target + "/sign-out").status_code == 200
+    # The older version lets it in and writes no device; then this version is back.
+    other.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
+    assert listing(other)
+    assert sorted(row["standing"] for row in rows(remote_known_devices)) == ["gone", "seen"]
+    # And the other way round: signed out under the older version, which leaves only its tombstone.
+    sid = next(row["session_id"] for row in rows(remote_known_devices) if row["session_id"])
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(remote_device_sessions.delete().where(remote_device_sessions.c.session_id == sid))
+        conn.execute(state_meta.insert().values(key=REVOKED_BROWSER_SESSION_KEY_PREFIX + sid, value_json=str(int(time.time()) + DAY), updated_at="0"))
+    sign_in(monkeypatch, install, owner)
+    assert kinds().count("firstSignedIn") == 3
+
+
+@pytest.mark.parametrize("headers", [{"X-Avibe-Background-Push": "1"}, {}])
+def test_an_old_device_gets_its_cookie_with_the_answer_that_takes_it_over(install, headers):
+    old = new_browser()
+    old.set_cookie(remote_access.SESSION_COOKIE_NAME, login(install, "owner", "owner"), domain="alex.avibe.bot")
+    answer = old.get("/api/inbox", base_url=ORIGIN, headers=headers)
+    assert len(rows(remote_known_devices)) == 1 and ui_server.REMOTE_OAUTH_DEVICE_COOKIE_NAME in answer.headers.get("set-cookie", "")
+
+
+def test_behind_a_proxy_of_his_own_nobody_writes_his_own_origin(install, monkeypatch):
+    monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, "127.0.0.1")
+    sign_in(monkeypatch, install, new_browser(), headers={**TUNNEL, "X-Forwarded-For": "198.51.100.9", "X-Forwarded-Host": "alex.avibe.bot", "X-Forwarded-Proto": "https"})
+    device, = rows(remote_known_devices)
+    assert (device["ip"], device["country"], device["via"]) == ("198.51.100.9", None, None)
+
+
+def test_a_busy_store_spends_no_link(install, monkeypatch):
+    browser = new_browser()
+    sign_in(monkeypatch, install, browser)
+    token = owed()["token"]
+    with monkeypatch.context() as busy:
+        busy.setattr("storage.device_registry.sign_out", lambda *_a, **_k: (_ for _ in ()).throw(ChannelRegistryUnavailable()))
+        guest = new_browser()
+        assert guest.post("/auth/new-device/end", base_url=ORIGIN, headers=csrf_headers(guest, ORIGIN), json={"token": token}).status_code == 503
+    assert ask(new_browser(), "/auth/new-device/end", token)["state"] == "done"
+
+
 def test_a_link_says_nothing_to_whoever_guesses_and_ends_after_seven_days(install, monkeypatch):
     browser = new_browser()
     sign_in(monkeypatch, install, browser)
@@ -275,6 +344,31 @@ def test_every_walk_over_the_devices_is_bounded_by_an_index(install):
                     "SELECT * FROM remote_known_devices WHERE binding='b' AND subject='s' AND browser='x'",
                     "SELECT * FROM remote_known_devices WHERE link_hash='x' AND binding='b'",
                     "SELECT key FROM remote_known_devices WHERE last_seen <= 1 ORDER BY last_seen LIMIT 32",
+                    "SELECT key FROM remote_known_devices WHERE standing='gone' AND last_seen <= 1 AND (link_until IS NULL OR link_until <= 1) ORDER BY last_seen LIMIT 32",
                     "SELECT min(next_at) FROM remote_new_device_mails"):
             plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql))
             assert "SEARCH" in plan and "TEMP B-TREE" not in plan, (sql, plan)
+            assert "standing=" not in sql or "ix_rkd_ended" in plan, plan
+
+
+def test_the_migration_runs_over_tables_that_an_early_start_already_made(tmp_path):
+    from importlib import import_module
+
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from storage.models import metadata
+
+    step = import_module("storage.alembic.versions.20261231_0163_known_devices")
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'early.sqlite'}")
+    with engine.begin() as conn:
+        for table in (remote_known_devices, remote_new_device_mails, device_activity_events):
+            metadata.create_all(conn, tables=[table])
+        made = {index["name"] for name in ("remote_known_devices", "remote_new_device_mails") for index in sa.inspect(conn).get_indexes(name)}
+        with Operations.context(MigrationContext.configure(conn)):
+            step.upgrade()
+            step.downgrade()
+            conn.execute(sa.text("ALTER TABLE device_activity_events ADD COLUMN detail TEXT"))
+            step.upgrade()
+        assert {index["name"] for name in ("remote_known_devices", "remote_new_device_mails") for index in sa.inspect(conn).get_indexes(name)} == made

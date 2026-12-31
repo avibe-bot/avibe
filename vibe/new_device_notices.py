@@ -47,7 +47,8 @@ def delay() -> float:
 def _claim(epoch, now):
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql("BEGIN IMMEDIATE")
-        conn.execute(mails.delete().where(mails.c.created_at <= now - MAX_AGE))
+        if conn.execute(mails.delete().where(mails.c.created_at <= now - MAX_AGE)).rowcount:
+            logger.warning("a mail about a new device could not be sent within two days and is let go")
         if epoch:
             conn.execute(mails.delete().where(mails.c.epoch != epoch))
         row = conn.execute(select(mails).where(mails.c.next_at <= now).order_by(mails.c.next_at).limit(1)).mappings().first()
@@ -68,8 +69,8 @@ def _settle(row, answer, now):
     status, wait = answer if answer else (None, None)
     with get_cached_sqlite_engine().begin() as conn:
         mine = (mails.c.id == row["id"], mails.c.attempts == row["attempts"] + 1)
-        # Refused for good: the same words would be refused again. 404 is an avibe.bot that does not have the route yet.
-        if status is not None and (200 <= status < 300 or (400 <= status < 500 and status not in (404, 408, 429))):
+        # Refused for good: the same words would be refused again. Anything else may pass, a changing secret included.
+        if status is not None and (200 <= status < 300 or status in (400, 413, 415, 422)):
             conn.execute(mails.delete().where(*mine))
             if status >= 300:
                 logger.warning("the mail about a new device was refused (%s)", status)

@@ -15,7 +15,7 @@ from sqlalchemy import exists, func, literal, select
 from sqlalchemy.dialects.sqlite import insert
 
 from storage import device_activity, known_devices
-from storage.known_devices import GONE, REMEMBERED_SECONDS, SEEN, Origin
+from storage.known_devices import GONE, SEEN, Origin
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_known_devices as known
 from storage.models import remote_new_device_mails as mails
@@ -87,11 +87,11 @@ def turn_off(conn, *, binding: str, actor: str, actor_subject: str | None, now: 
 
 def admits(conn, *, binding: str, subject: str, browser: str | None, replaces: str | None, now: int) -> bool:
     """Whether this browser is confirmed for this account, asked under the write lock of the sign-in."""
-    mine = (known.c.binding == binding, known.c.subject == subject, known.c.standing == KNOWN, known.c.last_seen > now - REMEMBERED_SECONDS)
-    if browser and conn.scalar(select(known.c.key).where(*mine, known.c.browser == browser,
-                                                         known.c.waits_until.is_(None) | (known.c.waits_until > now))):
-        return True
-    return bool(replaces and conn.scalar(select(known.c.key).where(*mine, known.c.session_id == replaces)))
+    mine = (known.c.binding == binding, known.c.subject == subject, known.c.standing == KNOWN)
+    rows = [select(known).where(*mine, known.c.session_id == replaces)] if replaces else []
+    if browser:
+        rows.append(select(known).where(*mine, known.c.browser == browser, known.c.waits_until.is_(None) | (known.c.waits_until > now)))
+    return any(row is not None and known_devices.still_known(conn, row, now) for row in (conn.execute(each).mappings().first() for each in rows))
 
 
 def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], origin: Origin,

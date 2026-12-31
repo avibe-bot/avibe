@@ -2414,12 +2414,15 @@ def _sign_in_origin():
 
     if _is_direct_ingress_request():
         return Origin(via="direct")  # Its transport names an endpoint, not an address.
+    if _has_trusted_forwarded_metadata():
+        # Behind a proxy of the owner's own only what that proxy adds counts, as for the rate limit (``_auth_client_id``).
+        forwarded = _trusted_forwarded_client_address() if _trusted_forwarded_host() is not None else None
+        return Origin(ip=forwarded.compressed if forwarded else None)
     if _is_loopback_peer() and (ip := address(request.headers.get("CF-Connecting-IP") or "")):
         country = (request.headers.get("CF-IPCountry") or "").strip().upper()
         # XX is unknown and T1 is Tor: neither is a country.
         return Origin(ip=ip, country=country if re.fullmatch(r"[A-Z]{2}", country) and country != "XX" else None, via="tunnel")
-    forwarded = _trusted_forwarded_client_address() if _trusted_forwarded_host() is not None else None
-    return Origin(ip=forwarded.compressed if forwarded else None)
+    return Origin()
 
 
 _REMEMBERED_SESSIONS_MAX = 4096
@@ -2438,8 +2441,8 @@ def _remember_device(config: V2Config, identity: Mapping[str, Any]) -> None:
 
     sid = str(identity.get("browser_session_id") or "")
     binding = identity.get("_device_binding")
-    if not sid or not binding or sid in _remembered_sessions:
-        return
+    if not sid or not binding or sid in _remembered_sessions or _is_ui_static_request():
+        return  # A file that every browser caches is no place for a cookie.
     try:
         engine = get_cached_sqlite_engine()
         with engine.connect() as conn:
@@ -4684,6 +4687,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
     if getattr(g, "remote_session_logout", False):
         return response
+    if new_device_cookie := getattr(g, "new_device_cookie", None):
+        _set_device_cookie(response, new_device_cookie)
     # A credentialed Push worker read is not an interactive visit. It may
     # arrive regularly while the app is closed and must not keep a remote
     # browser session alive merely by refreshing its icon badge.
@@ -4695,8 +4700,6 @@ def renew_remote_access_cookie(response: Response) -> Response:
         return response
     if _is_current_immutable_static_asset_request():
         return response
-    if new_device_cookie := getattr(g, "new_device_cookie", None):
-        _set_device_cookie(response, new_device_cookie)
     if response.status_code < 400 and getattr(g, "remote_session_payload", None) and _is_top_level_page_load():
         _observe_device_proof(response, g.proof_config, identity=g.remote_session_identity)
     renew = getattr(g, "remote_session_renew", None)
@@ -11671,6 +11674,8 @@ def new_device_link():
     The secret comes in the body, so no address and no log holds it. Looking changes nothing. A link nobody
     was given is answered like one whose device is gone.
     """
+    from sqlalchemy.exc import SQLAlchemyError
+    from core.mobile_health_contract import MobileError
     from storage import device_registry, known_devices
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
@@ -11726,7 +11731,7 @@ def new_device_link():
             by_owner=True, prepare=spend, actor='link', retired_channel_devices=retired, **selection)
     except PermissionError:
         return _new_device_link_answer(said(*spent[0]))
-    except DeviceMoved:
+    except (DeviceMoved, MobileError, SQLAlchemyError):  # Busy, or changed since it was read: nothing was spent.
         return _new_device_link_answer({'error': 'try_again'}, 503)
     for sid in ids:
         remote_access.publish_browser_session_revoked(sid)

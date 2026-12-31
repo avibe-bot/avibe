@@ -11,11 +11,12 @@ import hashlib
 import secrets
 from typing import Any, Mapping, NamedTuple
 
-from sqlalchemy import or_, select
+from sqlalchemy import exists, literal, or_, select
 
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_known_devices as known
 from storage.models import remote_new_device_mails as mails
+from storage.models import state_meta
 
 REMEMBERED_SECONDS = 400 * 86400  # As long as a browser keeps a cookie at most.
 LINK_SECONDS = 7 * 86400
@@ -54,6 +55,21 @@ def drop(conn, key: str) -> None:
     conn.execute(known.delete().where(known.c.key == key))
 
 
+def held_by(conn, binding: str, subject: str, browser: str) -> str | None:
+    """The session this browser holds as far as we know. It has room for one: the next sign-in takes it over."""
+    return conn.scalar(select(known.c.session_id).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser))
+
+
+def still_known(conn, row, now: int) -> bool:
+    """Seen within the time, and not signed out by a version that knows nothing of this table: that leaves only its tombstone."""
+    from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
+
+    if row["standing"] not in _CAME_IN or row["last_seen"] <= now - REMEMBERED_SECONDS:
+        return False
+    return not row["session_id"] or not conn.scalar(select(exists().where(
+        state_meta.c.key == literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + row["session_id"])))
+
+
 def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], origin: Origin,
            epoch: str | None, now: int, replaces: str | None = None) -> bool:
     """A sign-in of this browser, in the transaction that records its session. True: the first one of this device.
@@ -65,7 +81,7 @@ def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, dev
                    email=identity["email"], last_seen=now, waits_until=None)
     mine = (known.c.binding == binding, known.c.subject == subject)
     row = conn.execute(select(known).where(*mine, known.c.browser == browser)).mappings().first()
-    if row and row["standing"] in _CAME_IN and row["last_seen"] > now - REMEMBERED_SECONDS:
+    if row and still_known(conn, row, now):
         conn.execute(known.update().where(known.c.key == row["key"]).values(**current))
         return False
     if row:
@@ -108,11 +124,11 @@ def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str
             drop(conn, held.key)
         conn.execute(known.update().where(known.c.key == unnamed).values(browser=browser, last_seen=now))
         return
-    if held and held.standing in _CAME_IN:
-        conn.execute(known.update().where(known.c.key == held.key).values(**current, last_seen=now))
-        return
     if held:
-        drop(conn, held.key)
+        # One the owner signed out stays gone, whatever session an older version gave it since.
+        if held.standing in _CAME_IN:
+            conn.execute(known.update().where(known.c.key == held.key).values(**current, last_seen=now))
+        return
     conn.execute(known.insert().values(key=secrets.token_hex(16), binding=binding, subject=subject, browser=browser, standing=SEEN,
                                        recorded=0, first_at=row["signed_in_at"], last_seen=now, **current))
 
@@ -131,7 +147,12 @@ def signed_out_itself(conn, session_id: str) -> None:
     conn.execute(known.update().where(known.c.session_id == session_id).values(session_id=None, standing=SEEN))
 
 
-def forget(conn, session_ids, now: int) -> None:
+def address_changed(conn, session_ids) -> None:
+    """Every session ended with the address. Nobody removed a device."""
+    conn.execute(known.update().where(known.c.session_id.in_(session_ids)).values(session_id=None))
+
+
+def forget(conn, session_ids) -> None:
     """Signed out by somebody else, or by the mail's link: it comes back as a new device. Its link can still say that it is gone."""
     ended = list(conn.scalars(select(known.c.key).where(known.c.session_id.in_(session_ids))))
     conn.execute(mails.delete().where(mails.c.device_key.in_(ended)))
@@ -144,11 +165,12 @@ def retire(conn, binding: str) -> None:
 
 
 def prune(conn, now: int) -> None:
-    """A small page each time a session is written; the index on ``last_seen`` bounds both walks."""
+    """A small page each time a session is written. Each walk has an index that holds only what it may remove."""
     old = select(known.c.key).where(known.c.last_seen <= now - REMEMBERED_SECONDS).order_by(known.c.last_seen).limit(32)
-    gone = select(known.c.key).where(known.c.last_seen <= now - LINK_SECONDS, known.c.standing == GONE,
-                                     or_(known.c.link_until.is_(None), known.c.link_until <= now)).order_by(known.c.last_seen).limit(32)
-    for page in (old, gone):
+    ended = [select(known.c.key).where(known.c.standing == standing, known.c.last_seen <= now - LINK_SECONDS,
+                                       or_(known.c.link_until.is_(None), known.c.link_until <= now)).order_by(known.c.last_seen).limit(32)
+             for standing in (GONE, "waiting", "refused")]
+    for page in (old, *ended):
         if keys := list(conn.scalars(page)):
             conn.execute(mails.delete().where(mails.c.device_key.in_(keys)))
             conn.execute(known.delete().where(known.c.key.in_(keys)))
