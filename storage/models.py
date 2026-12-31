@@ -2430,7 +2430,7 @@ remote_known_devices = Table(
     Column("yes_by", String),
     Column("yes_device", String),
     Column("yes_at", Integer),
-    Index("ux_rkd_browser", "binding", "subject", "browser", unique=True),
+    Index("ix_rkd_account_browser", "binding", "subject", "browser"),  # One row each: every write looks first, under the write lock.
     Index("ix_rkd_session", "session_id"),
     Index("ix_rkd_device", "binding", "device_id"),
     Index("ix_rkd_seen", "last_seen"),

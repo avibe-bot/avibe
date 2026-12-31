@@ -44,7 +44,7 @@ def upgrade() -> None:
         sa.Column("yes_at", sa.Integer()),
         if_not_exists=True,
     )
-    op.create_index("ux_rkd_browser", "remote_known_devices", ["binding", "subject", "browser"], unique=True, if_not_exists=True)
+    op.create_index("ix_rkd_account_browser", "remote_known_devices", ["binding", "subject", "browser"], if_not_exists=True)
     op.create_index("ix_rkd_session", "remote_known_devices", ["session_id"], if_not_exists=True)
     op.create_index("ix_rkd_device", "remote_known_devices", ["binding", "device_id"], if_not_exists=True)
     op.create_index("ix_rkd_seen", "remote_known_devices", ["last_seen"], if_not_exists=True)
@@ -66,8 +66,7 @@ def upgrade() -> None:
     )
     op.create_index("ix_remote_new_device_mails_device_key", "remote_new_device_mails", ["device_key"], if_not_exists=True)
     op.create_index("ix_remote_new_device_mails_next_at", "remote_new_device_mails", ["next_at"], if_not_exists=True)
-    columns = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("device_activity_events")}
-    if "detail" not in columns:
+    if "detail" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("device_activity_events")}:
         op.add_column("device_activity_events", sa.Column("detail", sa.Text()))
 
 
