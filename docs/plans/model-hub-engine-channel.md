@@ -286,7 +286,7 @@ channel update is offered or adopted meanwhile. The journal names the package on
 its engine is activated, so a takeover that was cut short stays due over a restart; a
 packaged engine that failed here or was withdrawn leaves its predecessor serving. A repair
 or a check by hand tries one that failed again. Code that sends an
-engine something its predecessor refuses asks `predecessor_serves` first. Network, hashes,
+engine something an older one refuses asks `older_engine_serves` first; an older one also serves after a withdrawal. Network, hashes,
 filesystem work and process waits stay off the controller loop.
 
 Automatic checks run after startup and every **15 minutes ±20% jitter**, with
