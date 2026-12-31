@@ -471,6 +471,28 @@ def test_a_sign_in_does_not_wait_for_mail_or_notice(install, monkeypatch):
     sign_in(monkeypatch, install, new_browser())
 
 
+def test_two_sign_ins_of_one_browser_at_the_same_moment_leave_one_device(install, monkeypatch):
+    """The index does not keep it unique: whoever writes looks first, under the write lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from storage import device_registry
+
+    start, now = Barrier(2), int(time.time())
+
+    def arrives(sid):
+        start.wait(5)
+        return device_registry.record_session(
+            remote_access.device_binding(install), dict(browser_session_id=sid, sub="owner", email="owner@test.invalid", auth_time=now, exp=now + DAY), "owner",
+            dict(kind="browser", display_name="Safari"), now=now, expires_at=now + DAY, fresh=True, browser="one-browser", notify_epoch="epoch")
+
+    with ThreadPoolExecutor(2) as two:
+        list(two.map(arrives, ("sid-1", "sid-2")))
+    device, = rows(remote_known_devices)
+    session, = rows(remote_device_sessions)
+    assert device["session_id"] == session["session_id"] and len(rows(remote_new_device_mails)) == 1
+
+
 def test_no_session_without_its_device(install, monkeypatch):
     """The record is part of the sign-in: where it cannot be written, nobody gets in unseen."""
     monkeypatch.setattr(known_devices, "arrive", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("no store")))
