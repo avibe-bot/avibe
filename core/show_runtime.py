@@ -537,11 +537,53 @@ _SHOW_MANAGED_RUNTIME_SPEC = ManagedRuntimeSpec(
 )
 
 
+class _ShowNodeManager(ManagedRuntimeManager):
+    """A private executable for the packaged Show server, never an Agent PATH entry."""
+
+    def __init__(self, *, offline: bool) -> None:
+        super().__init__(
+            spec=ManagedRuntimeSpec(
+                runtime_id="node", manifest_resource="node_runtime_manifest.json",
+                version_field="node_version", default_bin_path="bin/node", require_current_manifest=True,
+                binary_and_license_only=True,
+            ),
+            runtime_dir=paths.get_runtime_dir() / "node",
+            offline=offline,
+        )
+
+    def _binary_version(self, binary: Path | None) -> str | None:
+        return _format_semver(_node_version([str(binary)])) if binary else None
+
+    def _reason(self, suffix: str) -> str:
+        # Surface the dependency through the same recovery policy as Show itself.
+        return {
+            "binary_checksum_mismatch": "runtime_archive_checksum_mismatch",
+            "binary_not_runnable": "runtime_platform_unsupported",
+            "install_lock_failed": "runtime_install_guard_unavailable",
+            "install_missing_binary": "runtime_install_missing_bin",
+        }.get(suffix, f"runtime_{suffix}")
+
+
+def _supports_node_distribution() -> bool:
+    if not runtime_platform_tag().startswith("linux-"):
+        return True
+    # Upstream's Linux binaries target glibc 2.28. musl has no GNU libc version.
+    try:
+        libc = os.confstr("CS_GNU_LIBC_VERSION") or ""
+    except (AttributeError, OSError, ValueError):
+        return False
+    match = re.fullmatch(r"glibc (\d+)\.(\d+)(?:\.\d+)?", libc)
+    return bool(match and tuple(map(int, match.groups())) >= (2, 28))
+
+
 class _ShowManifestRuntimeManager(ManagedRuntimeManager):
     """Show policy and released-record declarations over the shared installer."""
 
     def __init__(self, owner: "ShowRuntimeManager", *, offline: bool) -> None:
         self.owner = owner
+        self.install_node = False
+        self.node: list[str] | None = None
+        self.node_version: tuple[int, int, int] | None = None
         super().__init__(
             spec=_SHOW_MANAGED_RUNTIME_SPEC,
             runtime_dir=owner.runtime_dir,
@@ -600,15 +642,46 @@ class _ShowManifestRuntimeManager(ManagedRuntimeManager):
     ) -> Iterator[Path]:
         return self._manifest_install_candidates(manifest, archive)
 
+    def managed_node_available(self, manifest: ManagedRuntimeManifest) -> bool:
+        return (
+            manifest.loaded_from == _PACKAGED_RUNTIME_MANIFEST_SOURCE
+            and not os.environ.get(DESKTOP_NODE_BIN_ENV)
+            and runtime_platform_tag() in manifest.archives
+            and _supports_node_distribution()
+        )
+
     def _manifest_installable(self, manifest: ManagedRuntimeManifest) -> bool:
-        node = _resolve_node_command()
-        if node is None:
-            self._install_reason = "runtime_node_missing"
+        self.node = _resolve_node_command()
+        self.node_version = _node_version(self.node) if self.node else None
+        minimum = self._minimum_node(manifest)
+        if self.node and (not minimum or _node_satisfies_requirement(self.node_version, minimum)):
+            return True
+        self._install_reason = "runtime_node_unsupported" if self.node else "runtime_node_missing"
+        if not self.managed_node_available(manifest):
+            if manifest.loaded_from == _PACKAGED_RUNTIME_MANIFEST_SOURCE and not os.environ.get(DESKTOP_NODE_BIN_ENV):
+                self._install_reason = "runtime_platform_unsupported"
             return False
-        minimum_node = self._minimum_node(manifest)
-        if minimum_node and not _node_satisfies_requirement(_node_version(node), minimum_node):
+
+        # Only a guarded install may fetch. Status, cleanup and pointer reads may
+        # resolve an already verified copy but never provision a dependency.
+        managed = _ShowNodeManager(offline=self.offline)
+        if self.install_node:
+            result = managed.ensure()
+            if not result["ok"]:
+                self._install_reason = result["reason"]
+                self._download_error = result.get("download_error")
+                return False
+            binary = Path(result["path"])
+        else:
+            binary = managed.resolve_binary()
+            if binary is None:
+                return False
+        self.node = [str(binary)]
+        self.node_version = _node_version(self.node)
+        if not self.node_version or (minimum and not _node_satisfies_requirement(self.node_version, minimum)):
             self._install_reason = "runtime_node_unsupported"
             return False
+        self._install_reason = None
         return True
 
     def _parse_manifest(
@@ -2571,8 +2644,15 @@ class ShowRuntimeManager:
             or (manifest_manager._download_error if manifest_manager is not None else None)
         )
         platform_tag = runtime_platform_tag()
-        node = _resolve_node_command()
-        node_version = _node_version(node) if node else None
+        managed_node_available = False
+        if manifest_manager and manifest:
+            managed_node_available = manifest_manager.managed_node_available(manifest)
+            if not disk_install:
+                manifest_manager._manifest_installable(manifest)
+            node, node_version = manifest_manager.node, manifest_manager.node_version
+        else:
+            node = _resolve_node_command()
+            node_version = _node_version(node) if node else None
         minimum_node = (
             _ShowManifestRuntimeManager._minimum_node(manifest) if manifest else None
         )
@@ -2667,6 +2747,7 @@ class ShowRuntimeManager:
             "platform": platform_tag,
             "explicit_command": self.command if self._command_explicit else None,
             "node_available": node is not None,
+            "node_managed_available": managed_node_available,
             "node_version": _format_semver(node_version),
             "node_supported": node_supported,
             "manifest": manifest_status,
@@ -3789,14 +3870,11 @@ class ShowRuntimeManager:
         return _PACKAGED_RUNTIME_MANIFEST_SOURCE
 
     def _installed_manifest_runtime_command(self, *, offline: bool | None = None) -> list[str] | None:
-        node = _resolve_node_command()
-        if not node:
-            return None
         manager = self._shared_manifest_manager(offline=self.offline if offline is None else offline)
         entrypoint = manager.resolve_selected_entrypoint()
-        if entrypoint is not None:
+        if entrypoint is not None and manager.node:
             self._adopt_shared_manifest_evidence(manager)
-            command = [*node, str(entrypoint)]
+            command = [*manager.node, str(entrypoint)]
             return command if self._retain_managed_command(command) else None
 
         source_reason = manager._install_reason
@@ -3841,7 +3919,10 @@ class ShowRuntimeManager:
         entrypoint = manager._project_entrypoint(install_dir)
         if not entrypoint.is_file():
             return None
-        node = _resolve_node_command()
+        node = manager.node or _resolve_node_command()
+        minimum = metadata.get("minimum_node")
+        if node and minimum and not _node_satisfies_requirement(manager.node_version or _node_version(node), minimum):
+            node = None
         command = [*node, str(entrypoint)] if node else None
         return _ShowRuntimeDiskInstall(
             install_dir=install_dir,
@@ -4018,18 +4099,17 @@ class ShowRuntimeManager:
         offline: bool,
         candidate_validator: Callable[[list[str]], ShowRuntimeStartability] | None = None,
     ) -> list[str] | None:
-        node = _resolve_node_command()
-        if not node:
-            self._install_reason = "runtime_node_missing"
-            return None
         if force:
             self._invalidate_managed_runtime_projection()
         manager = self._shared_manifest_manager(offline=offline)
+        manager.install_node = True
         retained_publication_key: tuple[str, str] | None = None
 
         def validate_entrypoint(entrypoint: Path) -> str | None:
             nonlocal retained_publication_key
-            command = [*node, str(entrypoint)]
+            if not manager.node:
+                return "runtime_node_missing"
+            command = [*manager.node, str(entrypoint)]
             if candidate_validator is not None:
                 outcome = candidate_validator(command)
                 if outcome.state is ShowRuntimeStartabilityState.NOT_STARTABLE:
@@ -4051,6 +4131,7 @@ class ShowRuntimeManager:
             force=force,
             validate_candidate=validate_entrypoint,
         )
+        manager.install_node = False
         if not result.get("ok") and retained_publication_key is not None:
             self._release_install_reference(retained_publication_key)
         self._adopt_shared_manifest_evidence(manager, result)
@@ -4060,7 +4141,7 @@ class ShowRuntimeManager:
             and result.get("reason") == "runtime_install_guard_unavailable"
         ):
             entrypoint = manager.resolve_selected_entrypoint()
-        command = [*node, str(entrypoint)] if entrypoint is not None else None
+        command = [*manager.node, str(entrypoint)] if entrypoint is not None and manager.node else None
         return self._managed_install_operation_command(
             command,
             replacement_required=force,
