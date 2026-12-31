@@ -1,0 +1,95 @@
+name: The other backends speak
+
+# Runs only on this branch: the real program of a backend, a real service, a stand-in model.
+on:
+  push:
+    branches: [check/opencode-seen]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: other-backends-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  other:
+    name: ${{ matrix.backend }}
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [opencode-seen]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout driver branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          persist-credentials: false
+
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3886a541c4f629731a7d59df2817f4c79a8057ad
+          path: target
+          persist-credentials: false
+
+      - name: Prepare hermetic UI asset placeholder
+        run: |
+          mkdir -p target/ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > target/ui/dist/index.html
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned uv
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+
+      - name: Install target commit into isolated venv
+        run: |
+          cd target
+          uv venv "$RUNNER_TEMP/venv" --python 3.12
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . requests
+
+      - name: Prepare pinned Model Hub engine offline
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cd target
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import hashlib, json, os, pathlib
+          from scripts.release_asset_download import download_to_path
+
+          manifest = json.loads(pathlib.Path("vibe/model_hub_runtime/cliproxyapi_manifest.json").read_text())
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "model-hub-engine"
+          root.mkdir(parents=True, exist_ok=True)
+          (asset,) = [item for item in manifest["assets"] if item["platform"] == "linux-amd64"]
+          archive = root / asset["url"].rsplit("/", 1)[1]
+          download_to_path(asset["url"], archive, max_bytes=asset["size_bytes"])
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if digest != asset["sha256"] or archive.stat().st_size != asset["size_bytes"]:
+              raise SystemExit(f"engine archive digest mismatch: {digest}")
+          asset["url"] = archive.as_uri()
+          (root / "offline-manifest.json").write_text(json.dumps(manifest))
+          print(f"{manifest['asset_release_tag']} {asset['platform']} verified")
+          PY
+          echo "VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH=$RUNNER_TEMP/model-hub-engine/offline-manifest.json" >> "$GITHUB_ENV"
+
+      - name: Install the program
+        if: ${{ !startsWith(matrix.backend, 'claude') }}
+        run: npm install -g ${{ startsWith(matrix.backend, 'codex') && '@openai/codex' || 'opencode-ai' }}
+
+      - name: Speak (loopback only)
+        run: |
+          set -o pipefail
+          export NO_PROXY=127.0.0.1,localhost
+          bash target/scripts/ci_loopback_only.sh "$RUNNER_TEMP/venv/bin/python" -uB driver/way-back/other.py "$RUNNER_TEMP/work" ${{ matrix.backend }} | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: failure()
+        run: tail -n 160 "$RUNNER_TEMP"/work/avibe/logs/vibe_*.log
