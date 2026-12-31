@@ -627,10 +627,11 @@ exit 0
 
     # End-to-end Test-Installation + Write-NextSteps checks: persistence failure,
     # opt-out, and shadowing must all finish cleanly with exit 0, warn without
-    # claiming availability, and name the installed launcher by full path.
-    fake_bin = tmp_path / "fake-launcher-bin"
+    # claiming availability, and quote the installed launcher by full path.
+    fake_bin = tmp_path / "o'brien-bin"
     fake_bin.mkdir()
     fake_launcher = fake_bin / "vibe.exe"
+    quoted_launcher = f"& '{str(fake_launcher).replace(chr(39), chr(39) * 2)}'"
     help_exe = shutil.which("uv") or sys.executable
     shutil.copy2(help_exe, fake_launcher)
     test_env = dict(env)
@@ -641,19 +642,19 @@ exit 0
         (
             "failed",
             0,
-            ["could not add", r"$env:UV_NO_MODIFY_PATH = '1'", str(fake_launcher)],
+            ["could not add", r"$env:UV_NO_MODIFY_PATH = '1'", quoted_launcher],
             ["vibe command is available", "Run 'vibe' to start"],
         ),
         (
             "skipped",
             0,
-            ["did not update your User Path", "UV_NO_MODIFY_PATH is set", str(fake_launcher)],
+            ["did not update your User Path", "UV_NO_MODIFY_PATH is set", quoted_launcher],
             ["vibe command is available", "Run 'vibe' to start"],
         ),
         (
             "shadowed",
             0,
-            ["because it comes first in your Path", r"C:\Other\vibe.exe", "To use this install, run", str(fake_launcher)],
+            ["because it comes first in your Path", r"C:\Other\vibe.exe", "To use this install, run", quoted_launcher],
             ["vibe command is available", "open a new terminal", "Run 'vibe' to start"],
         ),
     ]:

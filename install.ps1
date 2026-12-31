@@ -1442,7 +1442,7 @@ function Prepare-ShowRuntime {
 
 function Write-NextSteps {
     $vibeCommand = if ($script:InstalledVibeCommand) { $script:InstalledVibeCommand } else { "vibe" }
-    if ($vibeCommand -ne "vibe" -and $vibeCommand -match '\s') {
+    if ($vibeCommand -ne "vibe") {
         $vibeCommand = "& '$($vibeCommand.Replace("'", "''"))'"
     }
     $firstStepCommand = if ($vibeCommand -eq "vibe") { "'vibe'" } else { $vibeCommand }
