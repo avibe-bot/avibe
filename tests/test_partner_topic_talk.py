@@ -246,8 +246,8 @@ async def test_private_delivery_queued_at_upgrade_never_publishes(talk, manageme
 
 
 @pytest.mark.asyncio
-async def test_marked_private_failure_and_retry_belong_to_the_main_chat(talk, partner, management_http, tmp_path, published):
-    from core.backend_failure_retry import admission_denial
+async def test_marked_private_failure_and_retry_belong_to_the_main_chat(talk, partner, management_http, tmp_path, published, monkeypatch):
+    from core.backend_failure_retry import RetryUnavailable, _private_retry, admission_denial
     from storage import turn_speech
 
     engine, owner, wakes = talk
@@ -291,6 +291,15 @@ async def test_marked_private_failure_and_retry_belong_to_the_main_chat(talk, pa
     with engine.begin() as conn:
         assert store.failure_retry_binding(retry)['retry_owner_only'] is True
         assert admission_denial(conn, retry) is None
+    # It is an ordinary chat again, and those speak with ``vibe send`` too: neither pressed nor waiting it goes on there.
+    with engine.connect() as conn, monkeypatch.context() as patch:
+        patch.setattr(turn_speech, 'is_bot_session', lambda *_: False)
+        turn_speech.set_every_session(conn, True)
+        assert turn_speech.speaks(conn, bot.session_id)
+        assert admission_denial(conn, retry) == 'retry_not_available'
+        with pytest.raises(RetryUnavailable):
+            _private_retry(conn, {'session_id': bot.session_id, 'metadata': notice['metadata']})
+        conn.rollback()
     again = start(engine, [retry], tid='private_retry')
     with engine.begin() as conn:
         claimed = store.get_delivery(conn, retry['id'])
