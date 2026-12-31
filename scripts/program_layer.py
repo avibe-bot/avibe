@@ -392,7 +392,11 @@ def layer_files(plan: Plan, wheel: Path, base_wheel: Path, *, repo: Path = ROOT)
 
 
 def with_bytecode(files: Mapping[str, bytes]) -> dict[str, bytes]:
-    """The files and their compiled forms. Compiling reads a source; it does not run it."""
+    """The files and their compiled forms. Compiling reads a source; it does not run it.
+
+    One file after another in one process: compiled side by side, equal sources
+    give unequal bytecode, and `sign` has to make the bytes that `check` tried.
+    """
 
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
         raise LayerError("the sealed Runtime is CPython 3.12, and so must be the compiler of its layers")
@@ -403,7 +407,7 @@ def with_bytecode(files: Mapping[str, bytes]) -> dict[str, bytes]:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         subprocess.run(
-            [sys.executable, "-I", "-B", "-m", "compileall", "-q", "-j", "0", "--invalidation-mode", "unchecked-hash",
+            [sys.executable, "-I", "-B", "-m", "compileall", "-q", "-j", "1", "--invalidation-mode", "unchecked-hash",
              "-s", str(root), str(root)],
             check=True, timeout=600,
         )
@@ -653,6 +657,8 @@ def _api() -> backstop.GitHubApi:
 
 
 def _output(**values: str) -> None:
+    if "GITHUB_OUTPUT" not in os.environ:
+        return
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         for name, value in values.items():
             print(f"{name}={value}", file=output)
@@ -674,6 +680,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         step.add_argument("--base-wheel", type=Path, required=True)
         step.add_argument("--output", type=Path, required=True)
     step.add_argument("--avault", required=True)
+    step.add_argument("--checked", required=True, help="the SHA-256 of the archive that `check` tried")
     step = commands.add_parser("control")
     step.add_argument("--action", required=True)
     step.add_argument("--name", default="")
@@ -704,7 +711,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "assemble":
         plan = Plan(**json.loads(args.plan.read_bytes()))
-        args.output.write_bytes(archive(with_bytecode(layer_files(plan, args.wheel, args.base_wheel))))
+        body = archive(with_bytecode(layer_files(plan, args.wheel, args.base_wheel)))
+        args.output.write_bytes(body)
+        _output(sha256=hashlib.sha256(body).hexdigest())
         return 0
 
     if os.environ.get("GITHUB_REPOSITORY") != REPOSITORY or os.environ.get("GITHUB_REF") != "refs/heads/master":
@@ -746,6 +755,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise LayerError("the plan changed since it was checked")
         files = with_bytecode(layer_files(plan, args.wheel, args.base_wheel))
         body = archive(files)
+        if hashlib.sha256(body).hexdigest() != args.checked:
+            raise LayerError("this is not the archive that was checked")
         about = {"name": plan.name, "version": plan.version, "source_sha": plan.source_sha, "over": plan.over, "touched": plan.touched}
         listed = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     with signer(args.avault, bundle) as sign:

@@ -70,6 +70,8 @@ jobs:
     if: needs.admit.outputs.name != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.assemble.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with: {ref: '${{ github.sha }}', fetch-depth: 0, persist-credentials: false}
@@ -79,6 +81,19 @@ jobs:
         with: {version: '0.13.7', enable-cache: false}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with: {name: 'program-layer-parts-${{ github.run_attempt }}', path: '${{ runner.temp }}/parts'}
+      - id: assemble
+        run: |
+          parts="$RUNNER_TEMP/parts"
+          python -I scripts/program_layer.py assemble --plan "$parts/plan.json" \
+            --wheel "$parts/wheel/"*.whl --base-wheel "$parts/base/"*.whl --output "$RUNNER_TEMP/layer.zip"
+      - name: A disk that can clone a file, as a Mac's can
+        run: |
+          sudo apt-get -qq install -y btrfs-progs >/dev/null
+          truncate -s 12G "$RUNNER_TEMP/disk.img"
+          mkfs.btrfs -q "$RUNNER_TEMP/disk.img"
+          mkdir "$RUNNER_TEMP/disk"
+          sudo mount -o loop "$RUNNER_TEMP/disk.img" "$RUNNER_TEMP/disk"
+          sudo chown "$USER" "$RUNNER_TEMP/disk"
       - name: Lie the layer over the released app, use it, and go back
         env:
           BASE_TAG: ${{ needs.admit.outputs.base_tag }}
@@ -86,10 +101,8 @@ jobs:
           parts="$RUNNER_TEMP/parts"
           mkdir "$RUNNER_TEMP/sealed"
           git archive "$BASE_TAG" desktop/program-layer | tar -x -C "$RUNNER_TEMP/sealed"
-          python -I scripts/program_layer.py assemble --plan "$parts/plan.json" \
-            --wheel "$parts/wheel/"*.whl --base-wheel "$parts/base/"*.whl --output "$RUNNER_TEMP/layer.zip"
           python -I scripts/program_layer_check.py --plan "$parts/plan.json" --layer "$RUNNER_TEMP/layer.zip" \
-            --base-wheel "$parts/base/"*.whl --sealed-loader "$RUNNER_TEMP/sealed/desktop/program-layer" --work "$RUNNER_TEMP/check"
+            --base-wheel "$parts/base/"*.whl --sealed-loader "$RUNNER_TEMP/sealed/desktop/program-layer" --work "$RUNNER_TEMP/disk/check"
 
   sign:
     needs: [admit, check]
@@ -108,11 +121,13 @@ jobs:
       - name: Admit it again, compare it with Git, and sign
         env:
           GH_TOKEN: ${{ github.token }}
+          CHECKED: ${{ needs.check.outputs.sha256 }}
           PROGRAM_LAYER_SIGNING_BUNDLE: ${{ secrets.PROGRAM_LAYER_SIGNING_BUNDLE }}
         run: |
           parts="$RUNNER_TEMP/parts"
           python -I scripts/program_layer.py sign --plan "$parts/plan.json" --wheel "$parts/wheel/"*.whl \
-            --base-wheel "$parts/base/"*.whl --avault "$(cat "$RUNNER_TEMP/verifier")" --output "$RUNNER_TEMP/signed"
+            --base-wheel "$parts/base/"*.whl --checked "$CHECKED" \
+            --avault "$(cat "$RUNNER_TEMP/verifier")" --output "$RUNNER_TEMP/signed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with: {name: 'program-layer-signed-${{ github.run_attempt }}', path: '${{ runner.temp }}/signed', if-no-files-found: error, retention-days: 14}
 

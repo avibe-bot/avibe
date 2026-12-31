@@ -292,7 +292,12 @@ def signer(master, parts, tmp_path, monkeypatch):
         monkeypatch.setenv("GITHUB_RUN_NUMBER", str(run["number"]))
         monkeypatch.setenv("PROGRAM_LAYER_SIGNING_BUNDLE", json.dumps({"key_id": "layer-1", "envelope": {}, "import": {}}))
         output = tmp_path / f"signed-{run['number']}"
-        extra = ["--plan", str(plan), "--wheel", "w", "--base-wheel", "b"] if arguments == ("sign",) else []
+        extra = []
+        if arguments[0] == "sign":
+            parts_of_it = ["--plan", str(plan), "--wheel", "w", "--base-wheel", "b"]
+            checked = tmp_path / "checked.zip"
+            assert publisher.main(["assemble", *parts_of_it, "--output", str(checked)]) == 0
+            extra = [*parts_of_it, *(() if "--checked" in arguments else ("--checked", hashlib.sha256(checked.read_bytes()).hexdigest()))]
         assert publisher.main([*arguments, *extra, "--avault", "a", "--output", str(output)]) == 0
         return output
 
@@ -330,6 +335,13 @@ def test_what_is_signed_and_published_is_what_a_computer_installs(signer, channe
     layers.refresh()
     channel.running(signer.plan.name)
     assert (layers.ready(), layers.must_leave()) == (None, "withdrawn")
+
+
+@needs_312
+def test_only_the_archive_that_was_checked_is_signed(signer):
+    signer.publish(signer.signed("control", "--action", "resume"))
+    with pytest.raises(publisher.LayerError, match="not the archive that was checked"):
+        signer.signed("sign", "--checked", "0" * 64)
 
 
 @needs_312

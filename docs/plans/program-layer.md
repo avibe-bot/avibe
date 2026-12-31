@@ -63,7 +63,8 @@ green. `scripts/program_layer.py` holds its steps:
 
 **Nothing is built.** A layer is the wheel that this very full run built and
 tested. The signer compares every file of it with Git at that commit and makes
-the bytecode itself; compiling reads a source and runs nothing. Only the web
+the bytecode itself; compiling reads a source and runs nothing. It signs only
+the very archive that `check` tried. Only the web
 pages have no place in Git: they are the ones that run tested. The version is
 `<newest released version>.post<place on master>`, and three stamps come from
 that release, whose packages and Show Runtime the layer runs with. Native code,
