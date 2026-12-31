@@ -646,6 +646,7 @@ def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monke
     # 2. All other receipt states, clock threshold, and contact/partner isolation.
     # Send every letter before rewriting receipts so later sends never drain earlier "waiting" rows back to "accepted".
     def send_accepted(to="bob", by="alice"):
+        homes.relay.advance(2)
         sent = homes.use("One").send("ses_" + by, Address(to, "two"), "subject", "private message")
         assert sent.outcome == Outcome.ACCEPTED and sent.letter_id
         return sent.letter_id
@@ -653,11 +654,6 @@ def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monke
     def set_receipt(letter_id, **values):
         with engine.begin() as conn:
             conn.execute(models.mail_outbox.update().filter_by(letter_id=letter_id).values(**values))
-
-    now = homes.relay.now
-    late_at = (now - mail_friend_settings.LATE_AFTER - timedelta(minutes=1)).isoformat()
-    fresh_at = (now - mail_friend_settings.LATE_AFTER + timedelta(minutes=1)).isoformat()
-    expired_at = (now - timedelta(days=14, minutes=1)).isoformat()
 
     late_waiting = send_accepted("bob")
     late_files = send_accepted("bob")
@@ -675,6 +671,11 @@ def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monke
     expired_accepted = send_accepted("bob")
     to_carol = send_accepted("carol")
     from_bob = send_accepted("bob", by="bob")
+
+    now = homes.relay.now
+    late_at = (now - mail_friend_settings.LATE_AFTER - timedelta(minutes=1)).isoformat()
+    fresh_at = (now - mail_friend_settings.LATE_AFTER + timedelta(minutes=1)).isoformat()
+    expired_at = (now - timedelta(days=14, minutes=1)).isoformat()
 
     # Counted on bob@two for alice: late waiting, late files, late held, and late waiting on other_road (4 total).
     set_receipt(late_waiting, state="waiting", queued_at=late_at, waiting_since=late_at, attempted_at=None, accepted_at=None, reason=None)
