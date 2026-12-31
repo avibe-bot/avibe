@@ -24,7 +24,7 @@ from core.ulid import ulid
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox as outbox, state_meta
 
 KIND, STATE = "goes_up", "files"
-OPEN = False  # Asleep, until what goes up can also come down.
+OPEN = True  # `letters.files` = false in the settings stops it on one computer.
 TRIED_FOR = timedelta(days=7)
 COPIED = 25_000_000  # Bytes of all files of a letter together. Above that they stay where they are.
 
