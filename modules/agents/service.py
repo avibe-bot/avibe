@@ -427,7 +427,9 @@ class AgentService:
         spec = dict(request.context.platform_specific or {})
         for key in ("agent_session_target", "agent_run_target"):
             if isinstance(spec.get(key), dict):  # Read before the Turn: a chat that was forked would be forked anew.
-                spec[key] = {**spec[key], "native_session_fork": None, "metadata": {}}
+                metadata = {name: value for name, value in (spec[key].get("metadata") or {}).items()
+                            if not name.startswith("fork_source")}
+                spec[key] = {**spec[key], "native_session_fork": None, "metadata": metadata}
         request.context.platform_specific = spec
         language = str(getattr(getattr(self.controller, "config", None), "language", "en") or "en")
         try:
@@ -614,6 +616,9 @@ class AgentService:
             except NativeHistoryLost:
                 await self._go_on_from_record(agent, request)
             await self._flush_pending_session_bind(request.context)
+            kept = asyncio.create_task(agent.remember_native_store(request))  # Nobody waits for it.
+            self._background_tasks.add(kept)
+            kept.add_done_callback(self._background_tasks.discard)
         except asyncio.CancelledError:
             # Shutdown / SIGTERM / supersede cancels the turn mid-flight. Without a
             # terminal emit the concise status bubble stays stuck on its last

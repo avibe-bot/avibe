@@ -99,19 +99,6 @@ CLAUDE_REMOTE_SANDBOX = {"enabled": False}
 CLAUDE_ABANDONED_CONNECT_TIMEOUT_SECONDS = 10.0
 
 
-async def claude_holds_any(session_ids: list[str]) -> bool:
-    """Whether Claude Code's home, as this start used it, has the transcript of one of these."""
-    from vibe.claude_config import get_claude_home
-
-    projects = get_claude_home() / "projects"
-
-    def look() -> bool:
-        with os.scandir(projects) as folders:
-            return any(os.path.isfile(os.path.join(folder.path, f"{sid}.jsonl")) for folder in folders for sid in session_ids)
-
-    return await read_folder(projects, look)
-
-
 class ClaudeSessionNotFoundError(RuntimeError):
     """Claude Code could not resume a persisted session. ``history_gone``: its transcript is nowhere any more.
 
@@ -133,7 +120,7 @@ class ClaudeSessionNotFoundError(RuntimeError):
         return codex_words(said.replace(self.session_id, "…"))
 
 
-def _claude_transcript_gone(projects: os.PathLike[str], session_id: str) -> bool:
+def claude_transcript_gone(projects: os.PathLike[str], session_id: str) -> bool:
     """Whether no project folder holds it. Raises OSError if one could not be looked into and no other holds it."""
     hidden: OSError | None = None
     try:
@@ -1943,7 +1930,7 @@ class SessionHandler(BaseHandler):
 
                 projects = get_claude_home() / "projects"
                 try:
-                    gone = await read_folder(projects, lambda: _claude_transcript_gone(projects, match.group(1)))
+                    gone = await read_folder(projects, lambda: claude_transcript_gone(projects, match.group(1)))
                 except (FolderTimeout, OSError):
                     gone = False  # Not known, so nobody is told to leave the chat.
                 logger.warning("Claude session %s not found from %s; its transcript is gone: %s", match.group(1), working_path, gone)

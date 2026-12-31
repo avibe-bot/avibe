@@ -13,6 +13,7 @@ import asyncio
 from contextlib import asynccontextmanager, nullcontext
 import logging
 import os
+from pathlib import Path
 import re
 import secrets
 import time
@@ -92,6 +93,7 @@ from modules.agents.model_hub import (
 )
 from modules.agents.catalog import display_name_for_backend
 from vibe.i18n import t as i18n_t
+from vibe.opencode_config import get_opencode_auth_path
 
 from .caller_context import (
     bind_session as bind_caller_context_session,
@@ -1713,6 +1715,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         # the exact task, even after Stop returns, without retaining old polls.
         return WeakSet()
 
+    def native_store(self) -> Path:
+        return get_opencode_auth_path().parent
+
     async def handle_message(self, request: AgentRequest) -> None:
         lock = self._session_manager.get_session_lock(request.base_session_id)
         task: Optional[asyncio.Task] = None
@@ -1883,20 +1888,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._finish_prestart_cancellation(request)
             raise
         except OpenCodeResumeUnavailableError as e:
-            lost = e.session_id
-
-            async def holds_any(others: list[str]) -> bool:
+            try:
                 # An older OpenCode does not see what a newer one has written, and answers as if it were gone.
                 await asyncio.to_thread(
-                    verify_session_not_downgraded, self.sessions, _target_agent_session_id(request), lost, server,
+                    verify_session_not_downgraded, self.sessions, _target_agent_session_id(request), e.session_id, server,
                     backend=self.name,
                 )
-                for other in others[:10]:
-                    if await server.get_session(other, request.working_path):
-                        return True
-                return False
-
-            if await self.leave_lost_native(request, e.session_id, holds_any):
+                gone = True
+            except OpenCodeHistoryContinuityError:
+                gone = False
+            if gone and await self.leave_lost_native(request, e.session_id):
                 raise NativeHistoryLost from e
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             # The previous session is gone server-side — surface it as a terminal

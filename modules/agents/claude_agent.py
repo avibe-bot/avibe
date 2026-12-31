@@ -4,6 +4,7 @@ import os
 import uuid
 from copy import copy
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
 from core import async_timeouts
@@ -16,7 +17,6 @@ from core.handlers.session_handler import (
     ClaudeBackendDisabledError,
     ClaudeInputNotSentError,
     ClaudeSessionNotFoundError,
-    claude_holds_any,
 )
 from core.agent_output import (
     DeliveryReceipt,
@@ -702,6 +702,16 @@ class ClaudeAgent(BaseAgent):
         )
         await self._remove_ack_reaction(request)
 
+    def native_store(self) -> Path:
+        from vibe.claude_config import get_claude_home
+
+        return get_claude_home() / "projects"
+
+    def holds_native(self, native_session_id: str) -> bool:
+        from core.handlers.session_handler import claude_transcript_gone
+
+        return not claude_transcript_gone(self.native_store(), native_session_id)
+
     async def handle_message(self, request: AgentRequest) -> None:
         context = request.context
         runtime_base_session_id = request.base_session_id
@@ -861,9 +871,7 @@ class ClaudeAgent(BaseAgent):
                     self._release_service_runtime_turn(context)
             raise
         except Exception as e:
-            if isinstance(e, ClaudeSessionNotFoundError) and e.history_gone and await self.leave_lost_native(
-                request, e.session_id, claude_holds_any,
-            ):
+            if isinstance(e, ClaudeSessionNotFoundError) and e.history_gone and await self.leave_lost_native(request, e.session_id):
                 self._remove_pending_request(runtime_session_key, request)
                 self._mark_session_idle_if_no_pending_requests(runtime_session_key)
                 raise NativeHistoryLost from e

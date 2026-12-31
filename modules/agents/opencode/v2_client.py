@@ -1182,6 +1182,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             session = (
                 dict(resp["data"]) if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else dict(resp)
             )
+            if not session.get("id"):
+                raise RuntimeError(f"OpenCode V2 session {session_id}: no session in the answer")  # Not a 404.
             await _verify_canonical_directory(
                 target_directory,
                 _extract_session_directory(session),

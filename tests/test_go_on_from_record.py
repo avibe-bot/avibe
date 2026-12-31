@@ -28,7 +28,7 @@ from storage.sessions_service import SQLiteSessionsService
 from tests.test_codex_provider_change import codex_chat  # noqa: F401
 from tests.test_codex_unopened_chat import unopened as codex_unopened  # noqa: F401
 from tests.test_unopened_chats import NATIVE, unopened  # noqa: F401
-from tests.test_vibey_agent import SESSION, _insert_session, engine, session  # noqa: F401
+from tests.test_vibey_agent import SESSION, engine, session  # noqa: F401
 
 NAMES = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode"}
 LINE = "{} no longer has its record of this chat. I am going on from the chat you see here, and may not remember every detail."
@@ -45,48 +45,34 @@ def _kept(engine):  # noqa: F811
             agent_sessions.c.session_anchor.like(f"%{rows.SUPERSEDED_ANCHOR_INFIX}%"))).mappings()]
 
 
+def _agent(store):
+    agent = object.__new__(ClaudeAgent)
+    agent.name, agent.native_store = "claude", lambda: store
+    return agent
+
+
+def _request(subagent=None, **spec):
+    return SimpleNamespace(subagent_name=subagent, context=SimpleNamespace(platform_specific={
+        "agent_session_target": {"id": SESSION, "agent_backend": "claude", "native_session_id": NATIVE}, **spec}))
+
+
 @pytest.fixture(params=["claude", "codex", "opencode"])
 def lost(request, engine, tmp_path, monkeypatch):  # noqa: F811
     """A chat with something said in it, whose program has lost the conversation and takes a new one."""
     name = request.param
-    # What stands beside it: another chat of this Avibe, whose conversation the program still has.
-    neighbour = tmp_path / "claude" / "projects" / "-work" / "neighbour.jsonl"
-    neighbour.parent.mkdir(parents=True)
-    neighbour.touch()
+    home = tmp_path / "home of the program"
+    home.mkdir()
     if name == "codex":
         chat = request.getfixturevalue("codex_unopened")
         chat.break_("gone")
-        chat.threads["neighbour"] = chat.threads["thread-0"]
-        chat.controller.neighbour = neighbour
         agent, native = chat.agent, "thread-0"
-        real = agent._acquire_generation
-
-        async def acquire(*args, **kwargs):
-            binding = await real(*args, **kwargs)
-            transport = binding.generation.runtime.transport
-            ask = transport.send_request
-
-            async def send(method, params):
-                if params.get("threadId") == "neighbour":
-                    return {"thread": {"id": "neighbour", "path": str(neighbour)}}
-                return await ask(method, params)
-
-            transport.send_request = send
-            return binding
-
-        agent._acquire_generation = acquire
     else:
         chat = request.getfixturevalue("unopened")(name)
         agent, native = chat.controller.agent_service.agents[name], NATIVE
-        monkeypatch.setattr("vibe.claude_config.get_claude_home", lambda: tmp_path / "claude")
         if name == "opencode":
-            server = agent._runtime.acquire.return_value.generation.runtime
-
-            async def get_session(session_id, *_args, **_kwargs):
-                return {"id": session_id} if session_id == "neighbour" and neighbour.exists() else None
-
-            server.get_session = get_session
-    chat.neighbour = neighbour
+            agent._runtime.acquire.return_value.generation.runtime.get_session = AsyncMock(return_value=None)
+    chat.home = home
+    monkeypatch.setattr(type(agent), "native_store", lambda _agent: chat.home)
     refuse, chat.asked, chat.new_fails, chat.native, chat.name = agent.handle_message, [], None, native, name
 
     async def handle(request):
@@ -108,11 +94,10 @@ def lost(request, engine, tmp_path, monkeypatch):  # noqa: F811
         chat.controller.mark_turn_complete(request.context)
 
     with engine.begin() as conn:
-        _insert_session(conn, "ses_neighbour", None)
-        conn.execute(update(agent_sessions).where(agent_sessions.c.id == "ses_neighbour").values(
-            agent_backend=name, native_session_id="neighbour"))
         conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(metadata_json=json.dumps(
             {"fork_source_native_session_id": "parent", "fork_source_backend": name, "codex_prompt_strategy": {"v": 1}, "kept": 1})))
+        # An earlier message went out to it there.
+        rows.keep_native_store(conn, SESSION, name, native, rows.native_store_identity(home))
         for author, kind, text in (("user", "user", "take the blue one"), ("agent", "result", "blue it is")):
             messages_service.append(conn, scope_id=None, session_id=SESSION, platform="avibe", author=author, source=author,
                                     message_type=kind, text=text)
@@ -136,7 +121,7 @@ def test_the_message_goes_on_by_itself_and_the_chat_says_so_once(lost, engine): 
 
     assert pending_native_fork(lost.asked[-1].context, lost.name) is None
     left = json.loads(_row(engine)["metadata_json"])
-    assert left["kept"] == 1 and not {"fork_source_native_session_id", "fork_source_backend", "codex_prompt_strategy"} & left.keys()
+    assert left["kept"] == 1 and not {"fork_source_native_session_id", "fork_source_backend", "codex_prompt_strategy", rows.NATIVE_STORE_METADATA_KEY} & left.keys()
 
     row, (kept,) = _row(engine), _kept(engine)
     assert (row["native_session_id"], kept["native_session_id"], kept["status"]) == ("", lost.native, "archived")
@@ -177,19 +162,55 @@ def test_a_line_that_cannot_be_said_does_not_keep_the_message(lost, monkeypatch)
     assert lost.answers()[1:] == ["answer"]
 
 
-def test_a_program_that_has_none_of_our_chats_may_only_look_elsewhere(lost, engine):  # noqa: F811
-    """Another home, or a disk that is not there: the conversation can come back, so the chat keeps its link."""
-    lost.neighbour.unlink()
+@pytest.mark.parametrize("where", ["another home", "no disk", "not known"])
+def test_a_conversation_that_was_not_seen_in_this_folder_may_come_back(lost, engine, tmp_path, where):  # noqa: F811
+    if where == "another home":
+        lost.home = tmp_path / "second home"
+        lost.home.mkdir()
+    elif where == "no disk":  # What stands at the same path while the disk is away.
+        lost.home.rename(tmp_path / "away")
+        lost.home.mkdir()
+    else:
+        with engine.begin() as conn:
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(metadata_json="{}"))
     (told,) = lost.write("first")
     assert "history can't be loaded" in told and _row(engine)["native_session_id"] == lost.native and not _kept(engine)
     assert (lost.held(), len(lost.asked)) == ([], 1)
+
+
+@pytest.mark.parametrize("went_out, holds, kept", [(True, True, True), (False, True, False), (True, False, False)])
+def test_the_folder_is_kept_only_when_a_message_went_out_to_a_conversation_in_it(
+    engine, session, tmp_path, went_out, holds, kept,  # noqa: F811
+):
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(
+            agent_backend="claude", native_session_id=NATIVE, metadata_json='{"other": 1}'))
+    agent, request = _agent(tmp_path), _request()
+    agent.holds_native = lambda native: holds and native == NATIVE
+    if went_out:
+        mark_backend_dispatch_attempted(request.context)
+    for _ in range(2):
+        asyncio.run(agent.remember_native_store(request))
+    expected = {rows.NATIVE_STORE_METADATA_KEY: {"native": NATIVE, "store": rows.native_store_identity(tmp_path)}} if kept else {}
+    assert json.loads(_row(engine)["metadata_json"]) == {"other": 1, **expected}
+
+
+def test_claude_code_is_asked_for_the_transcript_itself(tmp_path, monkeypatch):
+    """Its start does not say that it opened the conversation, so the file does."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    agent = object.__new__(ClaudeAgent)
+    (tmp_path / "projects" / "-work").mkdir(parents=True)
+    assert agent.native_store() == tmp_path / "projects" and not agent.holds_native(NATIVE)
+    (tmp_path / "projects" / "-work" / f"{NATIVE}.jsonl").touch()
+    assert agent.holds_native(NATIVE)
 
 
 def test_a_late_bind_does_not_bring_the_lost_link_back(engine, session):  # noqa: F811
     with engine.begin() as conn:
         conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(
             agent_backend="claude", native_session_id=NATIVE))
-        assert rows.leave_lost_native(conn, SESSION, backend="claude", native_session_id=NATIVE)
+        rows.keep_native_store(conn, SESSION, "claude", NATIVE, "here")
+        assert rows.leave_lost_native(conn, SESSION, backend="claude", native_session_id=NATIVE, store="here")
 
         def bind(native):  # The UPDATE of a bind whose own read came before.
             return conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION, rows.not_left_behind(native))
@@ -204,10 +225,11 @@ def test_a_session_that_is_not_this_lost_chat_is_left_as_it_is(engine, session, 
         conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(
             agent_backend="codex" if why == "another backend" else "claude",
             native_session_id="other" if why == "another native" else NATIVE,
-            status="archived" if why == "archived" else "active"))
+            status="archived" if why == "archived" else "active",
+            metadata_json=json.dumps({rows.NATIVE_STORE_METADATA_KEY: {"native": NATIVE, "store": "here"}})))
         monkeypatch.setattr(rows, "is_bot_session", lambda *_args: why == "a partner")
         before = conn.execute(select(agent_sessions)).mappings().all()
-        assert rows.leave_lost_native(conn, SESSION, backend="claude", native_session_id=NATIVE) is False
+        assert rows.leave_lost_native(conn, SESSION, backend="claude", native_session_id=NATIVE, store="here") is False
         assert conn.execute(select(agent_sessions)).mappings().all() == before
 
 
@@ -218,20 +240,15 @@ def test_a_session_that_is_not_this_lost_chat_is_left_as_it_is(engine, session, 
     ({}, "s", False, False),
     ({}, None, True, False),
 ], ids=["the chat", "routing subagent", "own base", "subagent", "already sent"])
-def test_only_the_chats_own_unsent_message_frees_it(engine, session, spec, subagent, attempted, free):  # noqa: F811
+def test_only_the_chats_own_unsent_message_frees_it(
+    engine, session, tmp_path, spec, subagent, attempted, free,  # noqa: F811
+):
     with engine.begin() as conn:
-        _insert_session(conn, "ses_neighbour", None)
-        for sid, native in ((SESSION, NATIVE), ("ses_neighbour", "neighbour")):
-            conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid).values(
-                agent_backend="claude", native_session_id=native))
-    context = SimpleNamespace(platform_specific={
-        "agent_session_target": {"id": SESSION, "agent_backend": "claude", "native_session_id": NATIVE}, **spec})
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(
+            agent_backend="claude", native_session_id=NATIVE))
+        rows.keep_native_store(conn, SESSION, "claude", NATIVE, rows.native_store_identity(tmp_path))
+    request = _request(subagent, **spec)
     if attempted:
-        mark_backend_dispatch_attempted(context)
-    agent = SimpleNamespace(
-        name="claude", _reserved_agent_session_id=ClaudeAgent._reserved_agent_session_id,
-        _uses_namespaced_backend_session=ClaudeAgent._uses_namespaced_backend_session)
-    asked = AsyncMock(return_value=True)
-    assert asyncio.run(ClaudeAgent.leave_lost_native(
-        agent, SimpleNamespace(subagent_name=subagent, context=context), NATIVE, asked)) is free
+        mark_backend_dispatch_attempted(request.context)
+    assert asyncio.run(_agent(tmp_path).leave_lost_native(request, NATIVE)) is free
     assert (_row(engine)["native_session_id"] == "") is free

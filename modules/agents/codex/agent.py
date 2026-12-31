@@ -85,6 +85,7 @@ from modules.agents.runtime_generations import (
 )
 from modules.agents import native_quota
 from vibe.codex_config import (
+    get_codex_home,
     LEGACY_MANAGED_PROVIDER_IDS,
     MANAGED_PROVIDER_ID,
     _load_auth,
@@ -264,19 +265,6 @@ class CodexResumeUnavailableError(RuntimeError):
         self.thread_id = thread_id
         self.history_unreadable = history_unreadable
         super().__init__(detail or f"thread {thread_id} was not opened")
-
-
-async def _holds_any(transport: CodexTransport, threads: list[str]) -> bool:
-    """Whether Codex knows one of these threads and its file is there."""
-    for thread_id in threads[:10]:
-        try:
-            stored = await transport.send_request("thread/read", {"threadId": thread_id, "includeTurns": False})
-        except CodexRPCError:
-            continue
-        path = (stored.get("thread") or {}).get("path")
-        if path and await read_folder(os.path.dirname(path), lambda path=path: os.path.isfile(path)):
-            return True
-    return False
 
 
 def _is_gone(path: str) -> bool:
@@ -659,6 +647,9 @@ class CodexAgent(BaseAgent):
             logger.warning("Failed to record Model Hub native cooldown", exc_info=True)
             return False
 
+    def native_store(self) -> Path:
+        return get_codex_home() / "sessions"
+
     async def handle_message(self, request: AgentRequest) -> None:
         """Process a user message by routing it through app-server.
 
@@ -919,9 +910,7 @@ class CodexAgent(BaseAgent):
                     except Exception as retry_err:
                         e = retry_err  # fall through to normal error handling
 
-            if isinstance(e, CodexResumeUnavailableError) and e.history_unreadable and await self.leave_lost_native(
-                request, e.thread_id, lambda threads: _holds_any(transport, threads),
-            ):
+            if isinstance(e, CodexResumeUnavailableError) and e.history_unreadable and await self.leave_lost_native(request, e.thread_id):
                 self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
                 raise NativeHistoryLost from e
             if isinstance(e, CodexRPCError) and (
