@@ -909,6 +909,30 @@ async def test_a_line_refused_before_there_was_a_model_is_taken_back_once(mailbo
     assert (await handler.manager.send_now("ses_bob", expected_delivery_id=second["id"]))["status"] == "claimed"  # That is his.
 
 
+@pytest.mark.parametrize("he", ["sends", "takes it back"])
+async def test_a_line_refused_behind_his_own_refused_message_goes_out_once_that_is_settled(mailbox, he):
+    """3.3.0 without a model: the mailbox opened, and a message typed. After the update his message waits for him, and ours for his."""
+    store, handler = mailbox
+    manager = handler.manager
+    first, handler = await _opened_without_a_model(store, handler)
+    his = await manager.deliver(DeliveryRequest("ses_bob", "p1", content="his own words"))
+    _refuse(manager, his.turn_id)
+    for _ in range(3):
+        assert not _items(handler)  # Nothing passes his message, and nothing is sent for him.
+    if he == "sends":
+        assert (await manager.send_now("ses_bob", expected_delivery_id=his.delivery_id))["status"] == "claimed"
+        turn, = [row["turn_id"] for row in _rows(store.engine) if row["id"] == his.delivery_id]
+        _accept(manager, _context("ses_bob"), turn)
+        assert not _items(handler)
+        await _stop_notice(handler, turn)
+    else:
+        with store.engine.begin() as conn:
+            assert manager._retire_delivery_not_written(conn, "ses_bob", his.delivery_id, reason="user_removed")
+    turn = await _accept_notice(store, handler, expected=first["dispatch_text"])  # The same lane, with no restart and no letter.
+    await _stop_notice(handler, turn)
+    assert not _items(handler) and len(_rows(store.engine)) == 3  # His, ours as it was refused, and the one that went out.
+
+
 async def test_a_refused_count_is_taken_back_and_says_what_is_unread_by_then(mailbox):
     store, handler = mailbox
     _send(store)

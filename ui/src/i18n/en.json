@@ -10812,6 +10812,7 @@
         "noScreen": "If that computer has no screen, run <command>vibe remote allow</command> in its terminal.",
         "listening": "Waiting for you to confirm",
         "listeningOwner": "Waiting for the owner to allow it",
+        "opening": "Confirmed. Opening…",
         "until": "Valid until {{time}}",
         "signOut": "Sign out",
         "refused": "This device was not let into this Avibe.",

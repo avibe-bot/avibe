@@ -414,6 +414,9 @@ final class AppModel: ObservableObject {
     /// path controller: no `direct` capability, no listener, no route write,
     /// no event, and runtimes open exactly as they did before.
     private let directTransport: DirectTransporting?
+    /// The App's kept transport keys (`DirectHomeKeys`), when this build has
+    /// a direct transport that uses them. Nil in the test host.
+    private let directHomeKeys: DirectHomeKeys?
     /// How long a recovery of the listener goes on silently, with the thin
     /// line, before the message with Retry.
     private let listenerRecoveryPatience: Duration
@@ -621,6 +624,8 @@ final class AppModel: ObservableObject {
         onHealthAccountEvent: { [weak self] event in
             self?.healthSync?.accountEvent(event)
             self?.deviceLinkAccountEvent(event)
+            // The kept transport keys follow the account too.
+            self?.directHomeKeys?.accountEvent(event)
         },
         onPreparePushLogout: { [weak self] reason in
             // Signing out or another account: the badge counted this
@@ -903,6 +908,7 @@ final class AppModel: ObservableObject {
         controlPlane: MobileControlPlaneConfiguration =
             MobileControlPlaneConfiguration(),
         directTransport: DirectTransporting? = nil,
+        directHomeKeys: DirectHomeKeys? = nil,
         listenerRecoveryPatience: Duration = .seconds(10),
         pushKeychain: PushKeychainStoring = PushKeychainStore(),
         pushGenerationStore: PushGenerationStoring =
@@ -932,6 +938,7 @@ final class AppModel: ObservableObject {
         startsAtLaunch: Bool = true
     ) {
         self.deviceChannelEnabled = deviceChannelEnabled
+        self.directHomeKeys = directHomeKeys
         self.deviceLinkStore = deviceLinkStore ?? DeviceLinkKeychainStore()
         self.deviceChannelClient = deviceChannelClient ?? DeviceChannelClient()
         self.deviceResultStore = deviceResultStore

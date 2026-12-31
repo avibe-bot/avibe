@@ -22,7 +22,23 @@ struct DirectIrohSelection: Equatable, Sendable {
     let host: String
     /// The account data store the runtime opened on.
     let storeIdentifier: UUID
+    /// The signed-in account the runtime belongs to: with `instanceID`, whose
+    /// kept transport key this selection uses (`DirectHomeKeys`). Empty where
+    /// no account is known, and then no key is kept.
+    let accountID: String
+
+    init(number: Int, instanceID: String, host: String, storeIdentifier: UUID, accountID: String = "") {
+        self.number = number
+        self.instanceID = instanceID
+        self.host = host
+        self.storeIdentifier = storeIdentifier
+        self.accountID = accountID
+    }
 }
+
+/// The App's kept transport key for a selection's account and instance, or
+/// nil when there is none to use now (`DirectHomeKeys.key`).
+typealias DirectIrohKeptKey = @MainActor (DirectIrohSelection) -> DirectIrohLaunchKey?
 
 /// The tags one direct stream is opened under.
 struct DirectIrohStreamTag: Equatable, Sendable {
@@ -162,8 +178,9 @@ enum DirectIrohProbe {
 /// persistent-proxy seam. Its rules:
 ///
 /// - **Nothing exists before a `ready` answer the App accepted:** no
-///   endpoint, no UDP socket, and so no Local Network prompt. The launch
-///   key is made at the first selection and opens nothing.
+///   endpoint, no UDP socket, and so no Local Network prompt. The key (the
+///   one the App keeps for this account and instance, or, where none can be
+///   read, one made for this launch) opens nothing.
 /// - **One path at a time.** A session is one endpoint and one connection,
 ///   for one answer. Ending it closes its streams, its connection, and its
 ///   endpoint, which is also what ends every binding call left running.
@@ -321,6 +338,7 @@ final class DirectIrohTransport {
 
     private let engine: any DirectIrohEngine
     private let fetchRendezvous: DirectIrohRendezvousFetch
+    private let keptKey: DirectIrohKeptKey?
     private let network: any DirectIrohNetworkMonitoring
     private let scheduler: any DirectIrohScheduling
     private let timing: DirectIrohTiming
@@ -329,8 +347,14 @@ final class DirectIrohTransport {
     private let uptime: @Sendable () -> TimeInterval
     private var lifecycleObservers: [NSObjectProtocol] = []
 
-    /// Made at the first selection; kept in memory for this launch only.
+    /// Used only where no kept key can be read: made at the first selection
+    /// that needs it, kept in memory for this launch only.
     private var launchKey: DirectIrohLaunchKey?
+    /// The key this selection asks and dials with, chosen at its first
+    /// request and kept until the next selection: a path's admission is for
+    /// the key its connection was made with, so a renewal must name that
+    /// key, whatever the Keychain can give by then.
+    private var selectionKey: DirectIrohLaunchKey?
     private var selection: DirectIrohSelection?
     private var report: (@MainActor (DirectIrohReport) -> Void)?
     private var isInBackground: Bool
@@ -402,6 +426,7 @@ final class DirectIrohTransport {
     init(
         engine: any DirectIrohEngine,
         fetchRendezvous: @escaping DirectIrohRendezvousFetch,
+        keptKey: DirectIrohKeptKey? = nil,
         network: (any DirectIrohNetworkMonitoring)? = nil,
         scheduler: (any DirectIrohScheduling)? = nil,
         timing: DirectIrohTiming = .standard,
@@ -411,6 +436,7 @@ final class DirectIrohTransport {
     ) {
         self.engine = engine
         self.fetchRendezvous = fetchRendezvous
+        self.keptKey = keptKey
         self.network = network ?? DirectIrohPathMonitor()
         self.scheduler = scheduler ?? DirectIrohTaskScheduler()
         self.timing = timing
@@ -468,6 +494,7 @@ final class DirectIrohTransport {
         stopWork()
         self.selection = selection
         self.report = report
+        selectionKey = nil
         // The history speaks for one selection (one instance, one account).
         attempts.removeAll()
         counts = DirectPathCounts()
@@ -492,6 +519,7 @@ final class DirectIrohTransport {
         stopWork()
         selection = nil
         report = nil
+        selectionKey = nil
         attempts.removeAll()
         counts = DirectPathCounts()
         ignoredUpdatesAtSelection = network.ignoredUpdates
@@ -636,7 +664,12 @@ final class DirectIrohTransport {
             return
         }
         let key: DirectIrohLaunchKey
-        if let existing = launchKey {
+        if let chosen = selectionKey {
+            key = chosen
+        } else if let kept = keptKey?(selection) {
+            // The same key at every launch, so that the instance can know it.
+            key = kept
+        } else if let existing = launchKey {
             key = existing
         } else if let made = try? engine.makeLaunchKey() {
             launchKey = made
@@ -645,6 +678,7 @@ final class DirectIrohTransport {
             fetchDidFail(DirectIrohError.noLaunchKey)
             return
         }
+        selectionKey = key
         stamp += 1
         let token = stamp
         fetchStamp = token
@@ -1600,7 +1634,8 @@ extension DirectIrohSelection {
             number: target.selection,
             instanceID: target.runtime.instance.id,
             host: target.authority.host,
-            storeIdentifier: target.storeIdentifier
+            storeIdentifier: target.storeIdentifier,
+            accountID: target.runtime.account.id
         )
     }
 }

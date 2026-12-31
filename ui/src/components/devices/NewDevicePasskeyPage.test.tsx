@@ -124,8 +124,10 @@ describe('back from the page that asks for the key', () => {
     stand = { state: 'in', device };
     await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
     expect(went).toEqual([]);
+    expect(screen.queryByText('已确认，正在打开…')).toBeNull();
     await act(async () => { judged({ state: 'yes' }); await vi.advanceTimersByTimeAsync(50); });
     expect(went).toEqual(['/auth/login?next=%2Finbox']);
+    expect(screen.getByText('已确认，正在打开…')).toBeTruthy();
   });
 
   it.each([['again'], ['late']])('says that it did not pass (%s), and can be pressed again', async (state) => {
@@ -145,6 +147,7 @@ describe('back from the page that asks for the key', () => {
     render(<NewDevicePasskeyPage />);
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
     expect([times, went.length]).toEqual([2, 0]);
+    expect(screen.queryByText('已确认，正在打开…')).toBeNull();
     expect(screen.getByRole('status')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: '这次确认不是这个浏览器要的，已经拒绝。' }));

@@ -211,7 +211,8 @@ export function KnockPlace({ children }: { children: ReactNode }) {
 /** A button that is not to be pressed just now, and keeps the focus. */
 const RESTING = 'aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:shadow-none';
 
-export type WaitState = 'waiting' | 'refused' | 'expired' | 'left' | 'full';
+/** `in`: confirmed, while the way through the sign-in opens this Avibe. */
+export type WaitState = 'waiting' | 'in' | 'refused' | 'expired' | 'left' | 'full';
 
 /** Where the third way stands on the waiting page. `offered`: it can be pressed. `busy`: on the way to the page that
  *  asks for the key, or its answer is back and this Avibe is checking it. `failed`: the answer was not taken, it can be
@@ -262,12 +263,12 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, in
         <div className="w-full max-w-md">
           <div className="mb-6 grid size-12 place-items-center rounded-2xl border border-edge bg-field"><Icon className="size-5 text-muted" /></div>
           <h1 ref={said} tabIndex={-1} className="text-balance text-[15px] font-normal leading-relaxed text-foreground outline-none">
-            {t(state === 'refused' ? 'devices.guard.wait.refused' : state === 'left' ? 'devices.guard.wait.left' : state === 'full' ? 'devices.guard.wait.full' : 'devices.guard.wait.expired')}
+            {t(state === 'in' ? 'devices.guard.wait.opening' : state === 'refused' ? 'devices.guard.wait.refused' : state === 'left' ? 'devices.guard.wait.left' : state === 'full' ? 'devices.guard.wait.full' : 'devices.guard.wait.expired')}
           </h1>
           {failure}
           <div className="mt-7 flex flex-wrap items-center gap-4">
-            {state !== 'refused' && <Button variant="brand" onClick={onAgain}>{t('devices.guard.wait.again')}</Button>}
-            {state !== 'left' && state !== 'full' && signOut}
+            {state !== 'refused' && state !== 'in' && <Button variant="brand" onClick={onAgain}>{t('devices.guard.wait.again')}</Button>}
+            {state !== 'left' && state !== 'full' && state !== 'in' && signOut}
           </div>
         </div>
       </main>
