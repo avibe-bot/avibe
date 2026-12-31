@@ -216,12 +216,12 @@ def reworded(metadata: dict, *, by: str | None) -> None:
 
 
 def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str, str]:
-    """Who wrote the words of each Task that comes back, and when, said in its line: a note is nobody's consent.
+    """Who wrote the words of each Task or Watch that comes back, and when, said in its line: a note is nobody's consent.
 
     A small model took "delete the old drafts", which it had written itself, for the yes the user had not given yet
     (Product, 2026-12-27). The Session that set it is on record with it; one set at a terminal names nobody. The Run took a
     copy along with the words, so a change made since says nothing about these. What a Session waits for says so itself
-    (``storage.matters.whose``). Not a Watch: it brings what its command printed too, which can be the user's own yes.
+    (``storage.matters.whose``). What the command of a Watch printed stands below a line of its own (``core.watches.PRINTED``).
     """
     from storage.rooms import address_of
 
@@ -229,7 +229,7 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
     for run_id, metadata, created_at in conn.exec_driver_sql("""
         SELECT r.id, r.metadata_json, d.created_at
         FROM json_each(?) j CROSS JOIN agent_runs r ON r.id = j.value LEFT JOIN run_definitions d ON d.id = r.definition_id
-        WHERE r.run_type = 'scheduled' AND r.source_kind = 'scheduler'""", (json.dumps(run_ids),)):
+        WHERE (r.run_type, r.source_kind) IN (VALUES ('scheduled', 'scheduler'), ('watch', 'watch'))""", (json.dumps(run_ids),)):
         try:
             facts = json.loads(metadata)
             words = facts.get("words") or {"by": (facts.get("created_by") or {}).get("caller", {}).get("session_id"), "at": created_at}
@@ -238,7 +238,7 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
             when = ""
             with suppress(Exception):  # Without a time that can be read, the writer alone.
                 when = f" {datetime.fromisoformat(words['at'].replace('Z', '+00:00')).astimezone():%m-%d %H:%M}"
-            result[run_id] = f"written by {'you' if words['by'] == receiver else address_of(words['by'], conn=conn)}{when}, not by the user"
+            result[run_id] = f"noted by {'you' if words['by'] == receiver else address_of(words['by'], conn=conn)}{when}"
         except Exception:
             # What nobody can read must never keep a Task from starting.
             logging.getLogger(__name__).warning("The writer of Run=%s could not be read", run_id, exc_info=True)

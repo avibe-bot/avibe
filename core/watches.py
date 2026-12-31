@@ -4063,15 +4063,13 @@ def _end_retrying(watch: ManagedWatch) -> dict[str, Any] | None:
     return {RETRYING_SINCE_METADATA_KEY: None} if (watch.metadata or {}).get(RETRYING_SINCE_METADATA_KEY) else None
 
 
+#: Between the note of whoever set the Watch, whom its line names, and what anybody can have written.
+PRINTED = "[Printed by its command:]"
+
+
 def _build_prompt(prefix: Optional[str], body: Optional[str]) -> str:
-    parts = []
-    if prefix:
-        parts.append(prefix.strip())
-    if body:
-        body_text = body.strip()
-        if body_text:
-            parts.append(body_text)
-    return "\n\n".join(parts).strip()
+    note, printed = (prefix or "").strip(), (body or "").strip()
+    return "\n\n".join(filter(None, (note, f"{PRINTED}\n{printed}" if note and printed else printed)))
 
 
 def _is_quiet_cycle(result: "_CycleResult") -> bool:

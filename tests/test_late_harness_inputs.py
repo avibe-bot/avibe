@@ -347,7 +347,7 @@ def test_catch_up_stays_with_its_author_in_the_header_at_start_and_steer(manager
     })
     line = 'Scheduled for 2026-11-29T12:00:15+00:00. It did not run then and Avibe told nobody; this run replaces it, 10 minutes late'
     for rendered in (_render(first, [row]), _render(restarted, [row], steer=True)):
-        assert rendered.count(line) == 1 and rendered.splitlines()[0].endswith('not by the user, ' + line + ']')
+        assert rendered.count(line) == 1 and rendered.splitlines()[0].endswith('noted by you 11-29 17:45, ' + line + ']')
         assert LATE_HOW not in rendered and rendered.endswith('same event')
     second = _input(engine, 'second', 'scheduled', 'scheduler', '2026-11-29T12:10:14Z')
     for rows in ([row], [row, second], [second, row]):
