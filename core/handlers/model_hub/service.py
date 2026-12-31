@@ -10628,9 +10628,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             hop for hop in hops
             if supply_blocker_reason(hop) == "quota_exhausted" and not self._effort_refused(hop.source, hop.model_id, request)
         ), None)
-        if turn is None or hop is None:
+        if turn is None or hop is None or (opened_at := turn.opened_at()) is None:
             return None
-        question = PersonQuestion(hop.source_id, hop.model_id, turn.opened_at)
+        question = PersonQuestion(hop.source_id, hop.model_id, opened_at)
         return question if self.recovery.may_ask(question) and await turn.began_by_person() else None
 
     async def resolve_with_recovery(

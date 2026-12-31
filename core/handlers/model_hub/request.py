@@ -89,7 +89,8 @@ class VibeyStream:
 class OpeningTurn:
     """The exact Turn a gateway request belongs to, for the one question a person's message may put to a resting Source."""
 
-    opened_at: float  # ``provenance.turn_clock``
+    # Both are looked up only where a request would be turned away: an ordinary one pays nothing.
+    opened_at: Callable[[], float | None]  # ``provenance.turn_clock``
     began_by_person: Callable[[], Awaitable[bool]]
 
 

@@ -1217,8 +1217,7 @@ class ModelHubTurnGateway:
                     audit.emit()
 
     def _opening_turn(self, turn_id: str | None) -> OpeningTurn | None:
-        opened_at = self.correlation.turn_opened_at(turn_id)
-        if turn_id is None or opened_at is None or self.person_began_turn is None:
+        if turn_id is None or self.person_began_turn is None:
             return None
 
         async def began_by_person() -> bool:
@@ -1229,7 +1228,7 @@ class ModelHubTurnGateway:
                 logger.warning("Could not tell who began a Turn that waits for its quota", exc_info=True)
                 return False
 
-        return OpeningTurn(opened_at, began_by_person)
+        return OpeningTurn(functools.partial(self.correlation.turn_opened_at, turn_id), began_by_person)
 
     async def _run_request_turn(
         self,
