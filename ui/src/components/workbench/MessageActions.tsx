@@ -149,10 +149,7 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
   const hasBarActions = Boolean(onReact || onQuote || todoPlace || message?.text?.trim());
   // Once it has gone out, what the bar offered is over, and no other bar takes its place under his finger.
   const held = open?.held && message && onTakeBack?.ids.has(open.id) ? message : null;
-  const heldIsOver = Boolean(open?.held) && !held;
-  useEffect(() => {
-    if (heldIsOver) setOpen(null);
-  }, [heldIsOver]);
+  if (open?.held && !held) setOpen(null);
   const besideHeld = beside && onTakeBack?.ids.has(beside.id) ? beside : null;
   return (
     <>
