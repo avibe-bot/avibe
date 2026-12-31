@@ -410,7 +410,7 @@ async def test_codex_steers_expected_active_turn_without_starting_another_turn(n
 
 
 @pytest.mark.anyio
-async def test_codex_steer_reconciliation_uses_persisted_client_message_id() -> None:
+async def test_codex_steer_reconciliation_uses_persisted_client_message_id(monkeypatch) -> None:
     primary = _primary_request(backend="codex")
     gate_task = await _held_task()
     attempt_id = ATTEMPT_ID
@@ -462,9 +462,18 @@ async def test_codex_steer_reconciliation_uses_persisted_client_message_id() -> 
                 expected_native_turn_id="codex-turn",
                 text=STEER_TEXT,
                 attempt_id=attempt_id,
+                input_ids=("dlv_steered",),
             ),
         )
         assert receipt.outcome is SteerOutcome.ACCEPTED
+        from modules.agents.codex.event_handler import CodexEventHandler
+
+        taken = []
+        monkeypatch.setattr("modules.agents.codex.event_handler.taken_into_the_turn", lambda ids: taken.append(tuple(ids)))
+        handler = CodexEventHandler(agent)
+        for client_id in ("somebody else's", attempt_id, attempt_id):  # Its item is told once more when a Turn is read again.
+            await handler._on_item_completed({"threadId": "codex-thread", "item": {"type": "userMessage", "clientId": client_id}}, primary)
+        assert taken == [(), ("dlv_steered",), ()]
         assert transport.calls[0] == (
             "turn/steer",
             {

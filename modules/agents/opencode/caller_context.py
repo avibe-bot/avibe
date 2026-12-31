@@ -36,6 +36,7 @@ const bindingPath = process.env.AVIBE_OPENCODE_CALLER_CONTEXT_PATH
 const nativeSkillIntro = "Skills provide specialized instructions and workflows for specific tasks."
 const nativeSkillPrefix = "<available_skills>"
 const nativeSkillSuffix = "</available_skills>"
+const auxiliaryAgents = new Set(["title", "compaction", "summary"])
 
 function readBindings() {
   if (!bindingPath) return {}
@@ -47,6 +48,57 @@ function readBindings() {
   } catch {
     return {}
   }
+}
+
+function staticRouteIdFromHeader(raw) {
+  if (typeof raw !== "string" || !raw) return ""
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === "object" && typeof parsed.avibe_route_id === "string"
+      ? parsed.avibe_route_id
+      : ""
+  } catch {
+    return ""
+  }
+}
+
+function resolveHubTurnHeader(sessionID, req) {
+  if (process.env.AVIBE_OPENCODE_MODEL_HUB !== "1") return null
+  if (!sessionID || !req.providerID || !req.modelID) return null
+  if (typeof req.agent !== "string" || !req.agent || auxiliaryAgents.has(req.agent)) return null
+  if (typeof req.messageAgent === "string" && req.messageAgent && req.messageAgent !== req.agent) return null
+  const staticRouteId = staticRouteIdFromHeader(req.staticRouteHeader)
+  if (!staticRouteId) return null
+  const bindings = readBindings()
+  if (!Object.prototype.hasOwnProperty.call(bindings, sessionID)) return null
+  const binding = bindings[sessionID]
+  if (!binding || typeof binding !== "object") return null
+  const expectedGen = process.env.AVIBE_OPENCODE_GENERATION_ID || ""
+  if (!expectedGen || binding.generation_id !== expectedGen) return null
+  if (binding.released_at) return null
+  if (typeof binding.expires_at !== "string" || !binding.expires_at) return null
+  const expiresAt = Date.parse(binding.expires_at)
+  if (!Number.isFinite(expiresAt) || Date.now() >= expiresAt) return null
+  const ht = binding.hub_turn
+  if (!ht || typeof ht !== "object") return null
+  if (
+    typeof ht.route_id !== "string" || !ht.route_id ||
+    typeof ht.turn_id !== "string" || !ht.turn_id ||
+    ht.route_id !== staticRouteId ||
+    ht.provider_id !== req.providerID ||
+    ht.model_id !== req.modelID
+  ) return null
+  if (typeof ht.agent === "string" && ht.agent && ht.agent !== req.agent) return null
+  if (Array.isArray(ht.allowed_message_ids)) {
+    if (typeof req.messageID !== "string" || !req.messageID || !ht.allowed_message_ids.includes(req.messageID)) {
+      return null
+    }
+  } else if (Array.isArray(ht.baseline_user_message_ids)) {
+    if (typeof req.messageID === "string" && req.messageID && ht.baseline_user_message_ids.includes(req.messageID)) {
+      return null
+    }
+  }
+  return JSON.stringify({ avibe_route_id: ht.route_id, avibe_turn_id: ht.turn_id })
 }
 
 function applyEnv(output, env) {
@@ -84,6 +136,37 @@ export const AvibeCallerContextPlugin = async () => ({
     // OpenCode deep-merges native config, retaining unowned headers and model
     // transport fields. Replace each Hub provider after that merge instead.
     config.provider = { ...config.provider, ...structuredClone(overlay.provider) }
+  },
+  "chat.headers": async (input, output) => {
+    if (!input || !output) return
+    try {
+      const sessionID = typeof input.sessionID === "string" ? input.sessionID : ""
+      const agent = typeof input.agent === "string" ? input.agent : ""
+      const model = input.model && typeof input.model === "object" ? input.model : null
+      const providerID = model && typeof model.providerID === "string" ? model.providerID : ""
+      const modelID = model && typeof model.id === "string" ? model.id : ""
+      const modelHeaders = model && model.headers && typeof model.headers === "object" ? model.headers : null
+      const staticRouteHeader = modelHeaders && typeof modelHeaders["x-avibe-opencode-route"] === "string"
+        ? modelHeaders["x-avibe-opencode-route"]
+        : ""
+      const message = input.message && typeof input.message === "object" ? input.message : null
+      const messageAgent = message && typeof message.agent === "string" ? message.agent : ""
+      const messageID = message && typeof message.id === "string" ? message.id : ""
+      const routeHeader = resolveHubTurnHeader(sessionID, {
+        agent,
+        messageAgent,
+        messageID,
+        providerID,
+        modelID,
+        staticRouteHeader,
+      })
+      if (routeHeader) {
+        output.headers = output.headers || {}
+        output.headers["x-avibe-opencode-route"] = routeHeader
+      }
+    } catch {
+      // Fail closed: keep the static route header with an empty turn id.
+    }
   },
   "shell.env": async (input, output) => {
     const sessionID = input && typeof input.sessionID === "string" ? input.sessionID : ""
@@ -197,6 +280,33 @@ def _binding_lock(path: Path):
     return MigrationFileLock(path.with_suffix(path.suffix + ".lock"))
 
 
+def _normalize_hub_turn(hub_turn: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(hub_turn, Mapping):
+        return None
+    route_id = str(hub_turn.get("route_id") or "").strip()
+    turn_id = str(hub_turn.get("turn_id") or "").strip()
+    provider_id = str(hub_turn.get("provider_id") or "").strip()
+    model_id = str(hub_turn.get("model_id") or "").strip()
+    if not (route_id and turn_id and provider_id and model_id):
+        return None
+    normalized: dict[str, Any] = {
+        "route_id": route_id,
+        "turn_id": turn_id,
+        "provider_id": provider_id,
+        "model_id": model_id,
+    }
+    agent = str(hub_turn.get("agent") or "").strip()
+    if agent:
+        normalized["agent"] = agent
+    for list_key in ("allowed_message_ids", "baseline_user_message_ids"):
+        raw_ids = hub_turn.get(list_key)
+        if isinstance(raw_ids, (list, tuple, set)):
+            normalized[list_key] = [
+                mid for mid in (str(item or "").strip() for item in raw_ids) if mid
+            ]
+    return normalized
+
+
 def bind_session(
     opencode_session_id: str,
     platform_payload: Mapping[str, object] | None,
@@ -208,6 +318,7 @@ def bind_session(
     extra_env: Mapping[str, str] | None = None,
     binding_token: str | None = None,
     generation_id: str | None = None,
+    hub_turn: Mapping[str, Any] | None = None,
     replace_existing: bool = True,
     path: str | Path | None = None,
     message: object | None = None,
@@ -276,11 +387,48 @@ def bind_session(
         }
         if generation_id:
             entry["generation_id"] = str(generation_id)
+        normalized_hub_turn = _normalize_hub_turn(hub_turn)
+        if normalized_hub_turn is not None:
+            entry["hub_turn"] = normalized_hub_turn
         if caller is not None:
             entry["caller_context"] = caller.to_metadata()
         sessions[session_id] = entry
         data["sessions"] = sessions
         _write_bindings(path, data)
+    return True
+
+
+def add_allowed_message_id(
+    opencode_session_id: str,
+    message_id: str,
+    *,
+    binding_token: str,
+    path: str | Path | None = None,
+) -> bool:
+    """Append a steered user message ID to one live binding's hub_turn allowlist."""
+
+    session_id = str(opencode_session_id or "").strip()
+    mid = str(message_id or "").strip()
+    token = str(binding_token or "").strip()
+    if not (session_id and mid and token):
+        return False
+    path = Path(path) if path is not None else binding_path()
+    with _binding_lock(path):
+        if not path.is_file():
+            return False
+        data = _load_bindings(path)
+        sessions = data.get("sessions", {})
+        entry = sessions.get(session_id)
+        if not isinstance(entry, dict) or entry.get("binding_token") != token:
+            return False
+        ht = entry.get("hub_turn")
+        if not isinstance(ht, dict) or not isinstance(ht.get("allowed_message_ids"), list):
+            return False
+        if mid not in ht["allowed_message_ids"]:
+            ht["allowed_message_ids"].append(mid)
+            sessions[session_id] = entry
+            data["sessions"] = sessions
+            _write_bindings(path, data)
     return True
 
 

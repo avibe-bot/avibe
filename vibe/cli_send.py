@@ -13,7 +13,7 @@ from typing import Any, Mapping
 import unicodedata
 import uuid
 
-_HELP = """usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]
+_HELP = """usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--ask] [--when {now,next,later}] [--reopen] [--json]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
   ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), or product/50414 to answer that message
   --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words
@@ -25,7 +25,7 @@ Send a message to a Bot or a Session of this Avibe. The text comes from standard
   --done            strikes to-do N off that list, or N-1, one the user put there. The text says why, and they can read it
   --edit --todo LINE   gives to-do N-1 a clearer line; takes no text and changes no message
   --text-file FILE  read the text from a UTF-8 file instead
-  --no-reply        no answer wanted
+  --ask             you need an answer, and are told if the other sits idle without one
   --when now        joins the running Turn, or starts one (default)
   --when next       waits until the running Turn has ended
   --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody
@@ -46,10 +46,10 @@ _HELP_MAILBOX = _HELP.replace(
     "bound to you), or product/50414",
     "bound to you), qa@harbor (on another Avibe), or product/50414",
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe").replace(
-    "  --no-reply        no answer wanted\n",
+    "  --ask             you need an answer, and are told if the other sits idle without one\n",
     "  --from NAME       a letter goes out from this one of your own addresses, not from your default\n"
     "  --file PATH       a file for another Avibe, up to 100 and 2 GB together; give it once for each. The letter goes only when all of them are at avibe.bot\n"
-    "  --no-reply        no answer wanted\n",
+    "  --ask             you need an answer, and are told if the other sits idle without one\n",
 )
 
 _HELP_ORDINARY = _HELP_MAILBOX.replace(
@@ -60,7 +60,7 @@ _HELP_ORDINARY = _HELP_MAILBOX.replace(
     "  --file PATH       a file for another Avibe, up to 100 and 2 GB together; give it once for each. The letter goes only when all of them are at avibe.bot\n",
     "  --subject TEXT    what an ordinary mail is about; an answer has one already\n"
     "  --file PATH       a file that goes along; give it once for each: to another Avibe up to 100 and 2 GB\n"
-    "                    together, and the letter goes only when all of them are at avibe.bot; by ordinary mail\n                    up to 10 and 3 MB.\n"
+    "                    together, and the letter goes only when all of them are at avibe.bot; by ordinary mail\n                    up to 25 MB together.\n"
     "                    ![words](PATH) in the text of a mail shows that picture there\n",
 )
 
@@ -72,6 +72,7 @@ SENT_ECHO = "Sent as {address}/{number}{answering}."
 ROOM_REFUSALS = {
     "room_not_found": "there is no topic {address}.",
     "room_of_another": "{address} is a topic of {handle}, and only {handle} speaks there. To reach {handle}: vibe send {handle}",
+    "room_yourself": "{address} is you yourself, the letter would come back. Your chat with the user is {handle}.",
     "room_no_live_turn": "{handle} can speak only while a Turn of {handle} is running.",
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
@@ -196,7 +197,11 @@ def add_send_parser(subparsers: Any) -> None:
     parser.add_argument("--subject", metavar="TEXT")
     parser.add_argument("--file", dest="files", action="append", metavar="PATH")
     parser.add_argument("--from", dest="sends_as", metavar="NAME")
-    parser.add_argument("--no-reply", action="store_true")
+    asks = parser.add_mutually_exclusive_group()
+    asks.add_argument("--ask", action="store_true")
+    #: What nobody has to say any more: only a letter with ``--ask`` wants an answer. A script outside every Session still
+    #: says with it that it does not wait for the final message.
+    asks.add_argument("--no-reply", action="store_true")
     parser.add_argument("--when", choices=("now", "next", "later"), default="now")
     parser.add_argument("--reopen", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -282,6 +287,8 @@ def _room_refusal_text(
         return ROOM_REFUSALS["room_not_found"].format(address=addr)
     if code == "room_of_another":
         return ROOM_REFUSALS["room_of_another"].format(address=addr, handle=handle)
+    if code == "room_yourself":
+        return ROOM_REFUSALS[code].format(address=addr, handle=handle)
     if code in ("room_no_live_turn", "room_no_live_turn_generic"):
         if code == "room_no_live_turn" and handle:
             return ROOM_REFUSALS["room_no_live_turn"].format(handle=handle)
@@ -655,7 +662,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "too_many_waiting": f"{payload.get('limit')} letters and mails of yours already wait for your user to press Send. Let them look at those first.",
         "unproven_answer": f"nothing proves that {shown} wrote that mail, so it cannot be answered. To write to them anew: `vibe send {shown} --subject 'What it is about'`.",
         "too_many_files": f"at most {payload.get('limit')} files go with one mail.",
-        "files_too_large": "the files are larger than 3 MB together.",
+        "files_too_large": f"the files are larger than {(payload.get('limit') or 0) // 1_000_000} MB together.",
         "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",
         "file_is_ours": f"{_quote_subject(str(payload.get('name')))} is among Avibe's own data, which goes to nobody.",
         "no_room_here": "there is no room on this computer to keep the files beside the letter. Once there is, send it again.",
@@ -705,8 +712,8 @@ def _send_letter(args: argparse.Namespace) -> int:
 
     if args.extra:
         return _error("Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file.")
-    if args.when != "now" or args.no_reply:
-        return _error("Not sent: --when and --no-reply are for Bots and Sessions of this Avibe, not for letters.")
+    if args.when != "now" or args.ask or args.no_reply:
+        return _error("Not sent: --when and --ask are for Bots and Sessions of this Avibe, not for letters.")
     message, reason = _read_words(args.text_file)
     if reason:
         if not caller_has_mailbox():
@@ -851,10 +858,12 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     if message is None and isinstance(message := _read_text(args.text_file), int):
         return message
     later = args.when == "later"
+    if later and args.ask:
+        return _error("Not sent: --ask does not go with --when later. That one waits until they look, and nobody would tell you that no answer came. Take --when next, or leave --ask out.")
     arguments: dict[str, Any] = {
         "address": args.address,
         "message": message,
-        "no_reply": args.no_reply,
+        "no_reply": args.no_reply or (_has_caller() and not args.ask),
         **({"later": True} if later else {"queue": args.when == "next"}),
     }
     if speech_call:
@@ -1024,7 +1033,7 @@ def _react(args: argparse.Namespace) -> int:
 
     ref, refused = args.address.strip(), "No emoji put there"
     name, _, number = ref.partition("/")
-    if args.extra or args.no_reply or args.when != "now" or args.text_file or args.reopen or args.subject or args.files or args.sends_as is not None:
+    if args.extra or args.ask or args.no_reply or args.when != "now" or args.text_file or args.reopen or args.subject or args.files or args.sends_as is not None:
         return _error(f"{refused}: give the emoji and the message alone, as in vibe send --react 👍 product/50433.")
     own_room = _is_own_room(name)
     if not number:
@@ -1076,7 +1085,7 @@ def _change(args: argparse.Namespace) -> int:
             return _error(f"{refused}: a letter or a mail cannot be changed. Until it leaves, vibe send --withdraw {_safe(ref)} takes it back; then write it anew.")
         return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
                       f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
-    if args.extra or args.no_reply or args.when != "now" or args.subject or args.files or args.sends_as is not None or (args.withdraw and args.text_file):
+    if args.extra or args.ask or args.no_reply or args.when != "now" or args.subject or args.files or args.sends_as is not None or (args.withdraw and args.text_file):
         return _error(f"{refused}: give the message alone, as ADDRESS/NUMBER.")
     if not number:  # ``vibe outbox`` took a bare number, so that is what an older memory gives.
         example = f"ADDRESS/{name}" if name.isdecimal() else f"{name or 'product'}/50434"
@@ -1156,7 +1165,8 @@ def add_retired_room_parser(subparsers: Any) -> None:
 
 _NO_LINE = "say in one line what the user has to do, as in --todo 'choose A or B'."
 _LONG_LINE = "the line of --todo has {count} characters, and {limit} is the most. The rest belongs in the message."
-_NO_TODO = "{ref} is no to-do. `vibe topic` shows the open ones."
+_NO_TODO = "{ref} is no to-do."
+_SHOWS_TODOS = " `vibe topic` shows {what}."  # Only a partner has it.
 
 
 def _todo_of(args: argparse.Namespace) -> dict[str, str | None] | int | None:
@@ -1185,8 +1195,9 @@ def _change_todo(args: argparse.Namespace) -> int:
     from vibe import internal_client
 
     ref, strikes = args.address.strip(), args.done
+    lists = not ref.startswith("ses")
     refused = "Not struck" if strikes else "Not changed"
-    if args.extra or args.no_reply or args.when != "now" or args.reopen or args.urgent or args.no_rush or args.subject or args.files or args.sends_as is not None or (
+    if args.extra or args.ask or args.no_reply or args.when != "now" or args.reopen or args.urgent or args.no_rush or args.subject or args.files or args.sends_as is not None or (
             args.todo is not None) == strikes:
         return _error(f"{refused}: give the to-do alone, as in vibe send {'--done' if strikes else '--edit'} product/50414.")
     request = {"command": "room", "room_command": "strike" if strikes else "line", "ref": ref}
@@ -1207,7 +1218,8 @@ def _change_todo(args: argparse.Namespace) -> int:
     payload = response["payload"]
     code = str(payload.get("code") or "")
     if response["execution"] == "execution_unknown" or code == "execution_unknown":
-        return _error("Not certain: no clear answer came from the service. `vibe topic` shows how it stands.", code="execution_unknown")
+        return _error("Not certain: no clear answer came from the service." + (
+            _SHOWS_TODOS.format(what="how it stands") if lists else " The same command can be given again."), code="execution_unknown")
     if payload.get("ok"):
         line = f'"{_safe(str(payload.get("line") or ""))}"'
         said = (f"Struck: {_safe(ref)}, {line}." if payload.get("changed") else f"{_safe(ref)} is struck already.") if strikes else (
@@ -1215,7 +1227,7 @@ def _change_todo(args: argparse.Namespace) -> int:
         name, _, number = ref.partition("/")
         _success(name, int(number.partition("-")[0]), run_id=None, human=said)
         return 0
-    sentence = {"no_todo": _NO_TODO, "no_line": _NO_LINE, "line_too_long": _LONG_LINE,
+    sentence = {"no_todo": _NO_TODO + (_SHOWS_TODOS.format(what="the open ones") if lists else ""), "no_line": _NO_LINE, "line_too_long": _LONG_LINE,
                 "no_reason": "say in one sentence why, on standard input. The user can read it.",
                 "invalid_request": "say which to-do, as in product/50414 or product/50414-1."}.get(code) or _UNCHANGED.get(code)
     if sentence is None:
@@ -1242,7 +1254,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             return _react(args) if args.react is not None else _change(args)
         if _is_letter_address(args.address) and (args.todo is not None or args.urgent or args.no_rush):
             return _error("Not sent: " + ROOM_REFUSALS["todo_elsewhere"].format(address=_safe(args.address)))
-        if _is_letter_address(args.address) and (not (args.extra or args.when != "now" or args.no_reply) or caller_has_mailbox()):
+        if _is_letter_address(args.address) and (not (args.extra or args.when != "now" or args.ask or args.no_reply) or caller_has_mailbox()):
             return _send_letter(args)
         return _send_local(args)
     finally:

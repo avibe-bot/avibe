@@ -69,3 +69,43 @@ it('deduplicates a cleared observation and accepts a Bot without a title', async
   await act(async () => {});
   expect(call.mock.calls.map((args) => args[1])).toEqual([{ ...observation, sessionTitle: null }, { sessionId: null }]);
 });
+
+it('strips partner and avatar for v1 shells and sends them with deduplication for v2 shells', async () => {
+  const v1Call = shell({ lockScreenProgress: 1 });
+  const partnerObs = {
+    sessionId: 'top_abc',
+    agentName: '歪比',
+    sessionTitle: null,
+    running: true,
+    partner: true,
+    avatar: { kind: 'mascot' as const },
+  };
+  const v1View = renderHook((props: Parameters<typeof useLiveActivityObservation>[0]) => useLiveActivityObservation(props), {
+    initialProps: partnerObs,
+  });
+  expect(v1Call).toHaveBeenCalledExactlyOnceWith('liveActivity.observe', {
+    sessionId: 'top_abc',
+    agentName: '歪比',
+    sessionTitle: null,
+    running: true,
+  });
+  v1View.unmount();
+
+  const v2Call = shell({ lockScreenProgress: 2 });
+  const v2View = renderHook((props: Parameters<typeof useLiveActivityObservation>[0]) => useLiveActivityObservation(props), {
+    initialProps: partnerObs,
+  });
+  expect(v2Call).toHaveBeenCalledExactlyOnceWith('liveActivity.observe', partnerObs);
+  // Fresh avatar object with identical content does not trigger a duplicate bridge call.
+  v2View.rerender({ ...partnerObs, avatar: { kind: 'mascot' } });
+  expect(v2Call).toHaveBeenCalledTimes(1);
+  // Updating the avatar sends one updated observation.
+  v2View.rerender({ ...partnerObs, avatar: { kind: 'emoji', emoji: '🦊', hue: 24 } });
+  expect(v2Call).toHaveBeenCalledTimes(2);
+  expect(v2Call).toHaveBeenLastCalledWith('liveActivity.observe', {
+    ...partnerObs,
+    avatar: { kind: 'emoji', emoji: '🦊', hue: 24 },
+  });
+  v2View.unmount();
+  await act(async () => {});
+});

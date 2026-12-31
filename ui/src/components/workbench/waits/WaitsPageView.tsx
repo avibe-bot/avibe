@@ -94,6 +94,14 @@ function WaitsListSkeleton() {
   );
 }
 
+/** What a group with nothing in it says. Without problems its tab cannot be chosen. */
+const EMPTY_GROUP = {
+  waiting: 'waits.emptyWaiting',
+  problem: null,
+  paused: 'waits.emptyPaused',
+  finished: 'waits.emptyFinished',
+} as const satisfies Record<HarnessWaitGroup, string | null>;
+
 export function WaitsPageView({
   rows,
   counts,
@@ -303,9 +311,7 @@ export function WaitsPageView({
         >
           {isTrulyEmpty
             ? t('waits.emptyAll')
-            : group === 'waiting' && !hasActiveFilter
-              ? t('waits.emptyWaiting')
-              : t('harness.noTaskMatches')}
+            : t((!hasActiveFilter && EMPTY_GROUP[group]) || 'harness.noTaskMatches')}
         </div>
       )}
 

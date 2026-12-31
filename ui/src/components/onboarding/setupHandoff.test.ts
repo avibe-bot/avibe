@@ -54,6 +54,27 @@ it('matches flying cards by data-backend across screens with different lineups',
   stop();
   expect(target.querySelector('[data-handoff-target]')).toBeNull();
 });
+it('lands with a frame only on the sides where the row has a border', () => {
+  vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} })));
+  const animate = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);
+  HTMLElement.prototype.animate = animate;
+  const [source, target] = [screen('onboarding-collaboration-card'), screen('onboarding-assistant')];
+  source.querySelector<HTMLElement>('.onboarding-collaboration-card')!.style.border = '1px solid rgb(1, 2, 3)';
+  const row = target.querySelector<HTMLElement>('.onboarding-assistant')!;
+  const all = (color: string) => Array(4).fill(color).join(' ');
+  for (const [border, top, lands] of [
+    ['0 none rgb(8, 8, 18)', '', all('transparent')],
+    ['1px solid rgb(4, 5, 6)', '', all('rgb(4, 5, 6)')],
+    ['0 none rgb(8, 8, 18)', '1px solid rgb(4, 5, 6)', 'rgb(4, 5, 6) transparent transparent transparent'],
+  ]) {
+    row.style.border = border;
+    if (top) row.style.borderTop = top;
+    animate.mockClear();
+    playSetupHandoff(document.body, captureSetupCards(source, 'intro'), target, 'assistants', vi.fn())();
+    const flight = (animate.mock.calls as unknown as [Keyframe[]][]).find(([frames]) => 'borderColor' in frames[0])![0];
+    expect(flight.map((frame) => frame.borderColor)).toEqual([all('rgb(1, 2, 3)'), lands]);
+  }
+});
 it('bails out for explicit pause, hidden documents, and reduced motion', () => {
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
   expect(setupHandoffAllowed()).toBe(false);

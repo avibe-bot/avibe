@@ -92,6 +92,7 @@ def rollout(monkeypatch, tmp_path, engine, session_id, turn_id, case="final"):
         file.write_bytes(file.read_bytes()[:-5])
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("failures", [1, 99])
 def test_failed_final_delivery_releases_session(isolated_state, tmp_path, monkeypatch, failures):
     from core import agent_output
@@ -350,6 +351,7 @@ def test_completed_native_run_survives_restart(isolated_state, tmp_path, monkeyp
     assert not original.starts
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     "case",
     [

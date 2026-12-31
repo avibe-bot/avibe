@@ -130,7 +130,7 @@ def unopened(engine, session, tmp_path, monkeypatch):  # noqa: F811
             chat.starts.append(body)
             set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
             context.platform_specific = {**(context.platform_specific or {}), "agent_session_target": {
-                "id": SESSION, "agent_backend": name, "native_session_id": NATIVE}}
+                "id": SESSION, "agent_backend": name, "native_session_id": _bound(engine)}}
             await controller.agent_service.handle_message(name, AgentRequest(
                 context=context, message=body, user_message=body, working_path=str(tmp_path), base_session_id=SESSION,
                 composite_session_id=SESSION, session_key=f"avibe::{SESSION}", vibe_agent_model="some-model"))
@@ -171,8 +171,15 @@ def _bound(engine):  # noqa: F811
         return conn.scalar(select(agent_sessions.c.native_session_id).where(agent_sessions.c.id == SESSION))
 
 
+@pytest.fixture
+def no_way_on(monkeypatch):
+    """The chat cannot go on from Avibe's record (``test_go_on_from_record.py``), so it says what stands in its way."""
+    monkeypatch.setattr("storage.agent_session_rows.leave_lost_native", Mock(side_effect=OSError("the store is busy")))
+
+
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("name", PROGRAMS)
-def test_it_is_said_once_and_the_next_message_is_free(unopened, engine, name):  # noqa: F811
+def test_it_is_said_once_and_the_next_message_is_free(unopened, engine, no_way_on, name):  # noqa: F811
     """MESSAGE-DELIVERY-029."""
     chat = unopened(name)
     for count, words in enumerate(("first", "second"), start=1):
@@ -189,7 +196,7 @@ def test_it_is_said_once_and_the_next_message_is_free(unopened, engine, name):  
 
 
 @pytest.mark.parametrize("name", PROGRAMS)
-def test_a_letter_that_meets_it_fails_once_for_its_sender(unopened, engine, tmp_path, name):  # noqa: F811
+def test_a_letter_that_meets_it_fails_once_for_its_sender(unopened, engine, tmp_path, no_way_on, name):  # noqa: F811
     chat = unopened(name)
     requests = TaskExecutionStore()
     with engine.begin() as conn:

@@ -10,18 +10,28 @@ Most heavy lifting lives in:
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextvars
 from contextlib import asynccontextmanager, nullcontext
+import io
 import logging
 import os
+from pathlib import Path
 import re
 import secrets
 import time
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, Optional, Sequence
 from weakref import WeakSet
 
 import aiohttp
+from PIL import Image
+
+from core.agent_core.ai.image_limits import fit_image
+from core.agent_core.messages import IMAGE_MIME_TYPES
+from core.attachment_io import attachment_bytes
+from core.media_types import registered_image_formats
 
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.inbox_events import publish_runtime_activity
@@ -76,7 +86,9 @@ from core.system_prompt_injection import (
     native_prompt_folder,
     get_enabled_agents_for_prompt,
 )
-from modules.agents.base import AgentRequest, BaseAgent, message_with_files
+from modules.agents.base import AgentRequest, BaseAgent, NativeHistoryLost, message_with_files
+from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+from modules.im.base import FileAttachment
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
 from modules.agents.model_hub import (
     ModelHubLaunch,
@@ -94,10 +106,12 @@ from modules.agents.catalog import display_name_for_backend
 from vibe.i18n import t as i18n_t
 
 from .caller_context import (
+    add_allowed_message_id as add_caller_context_allowed_message_id,
     bind_session as bind_caller_context_session,
     refresh_session as refresh_caller_context_session,
     unbind_session as unbind_caller_context_session,
 )
+from .client import OpenCodeImageAttachment, writes_stable_v1_message_id
 from .client_manager import OpenCodeRuntime
 from .message_processor import OpenCodeMessageProcessorMixin
 from .poll_loop import (
@@ -141,9 +155,21 @@ from .v2_client import (
     V2_ATTEMPT_METADATA_KEY,
     match_pending_inbox_item_id,
 )
-from .utils import resolve_opencode_model_id, resolve_opencode_reasoning_effort
+from .utils import (
+    find_opencode_model_info,
+    opencode_model_supports_images,
+    resolve_opencode_model_id,
+    resolve_opencode_reasoning_effort,
+)
 
 logger = logging.getLogger(__name__)
+
+# Carries the FSM-owned Model Hub Turn id from handle_message() into the child
+# _process_message() task without changing _process_message's 1-arg signature.
+_DISPATCH_MODEL_HUB_TURN_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "avibe_opencode_dispatch_model_hub_turn_id",
+    default=None,
+)
 _STEERING_SNAPSHOT_KEY = "opencode_native_steering"
 _MODEL_HUB_DISPLAY_MODEL_KEY = "model_hub_display_model"
 _CALLER_CONTEXT_ENV_SNAPSHOT_KEY = "opencode_caller_context_env"
@@ -153,6 +179,17 @@ _GENERATION_SNAPSHOT_KEY = "opencode_generation_id"
 _PROTOCOL_SNAPSHOT_KEY = "opencode_protocol"
 _MANAGED_SKILL_PROJECT_BASE_SNAPSHOT_KEY = "opencode_managed_skill_project_base"
 _MANAGED_SKILL_BUILTIN_CATALOG_KEY = "opencode_managed_skill_builtin_catalog"
+# Match OpenCode's Image.normalize / Anthropic's per-image 5 MiB base64 cap so
+# versions without an internal resizer (e.g. 1.0.0-1.14.x) never send oversized images.
+_MAX_OPENCODE_BASE64_BYTES = 5 * 1024 * 1024
+_OPENCODE_DECODED_FORMATS: tuple[str, ...] = ("PNG", "JPEG", "MPO", "GIF", "WEBP")
+_OPENCODE_DECODED_MIME_BY_FORMAT: dict[str, str] = {
+    "PNG": "image/png",
+    "JPEG": "image/jpeg",
+    "MPO": "image/jpeg",
+    "GIF": "image/gif",
+    "WEBP": "image/webp",
+}
 _STATUS_RECONCILIATION_FAILURE_LIMIT = 3
 # A successful prompt_async response transfers ownership to a forked worker,
 # but does not prove that worker will publish its first message. Keep this
@@ -306,7 +343,11 @@ class _OpenCodeSteerState:
     reasoning_effort: Optional[str]
     system: Optional[str]
     baseline_message_ids: set[str]
+    supports_images: bool = False
     catalog_accepted: Any = None
+    # Serializes steer preparation + dispatch in arrival order without holding
+    # ``lock`` (which the poll loop needs) during disk read / Pillow fitting.
+    steer_order_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closing: bool = False
     awaiting_after_message_ids: set[str] | None = None
@@ -327,6 +368,9 @@ class _OpenCodeSteerState:
     steer_epoch: int = 0
     # The generation whose process runs this native turn.
     generation: Any = None
+    binding_token: str | None = None
+    binding_path: str | None = None
+    hub_turn_binding: dict[str, Any] | None = None
 
     @property
     def native_turn_id(self) -> str:
@@ -1199,6 +1243,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         extra_env: dict[str, str],
         initially_bound: bool,
         generation_id: str | None = None,
+        hub_turn: dict[str, Any] | None = None,
         message: Any = None,
         fallback_platform: str | None = None,
     ) -> None:
@@ -1243,6 +1288,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         extra_env=extra_env,
                         binding_token=binding_token,
                         generation_id=generation_id,
+                        hub_turn=hub_turn,
                         replace_existing=False,
                         **_binding_path_kwargs(binding_path),
                         message=message,
@@ -1713,9 +1759,19 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         # the exact task, even after Stop returns, without retaining old polls.
         return WeakSet()
 
+    def native_store(self) -> Path:
+        # The path alone. Whether its disk answers is asked off the loop (``remember_native_store``).
+        return OpenCodeNativeSessionProvider.default_db_path().parent
+
     async def handle_message(self, request: AgentRequest) -> None:
         lock = self._session_manager.get_session_lock(request.base_session_id)
         task: Optional[asyncio.Task] = None
+        # Resolve the FSM-owned Turn id inside the dispatch task; _process_message
+        # runs in a child task that session_turns.model_hub_turn_id_for_task()
+        # does not attribute.
+        session_turns = getattr(self.controller, "session_turns", None)
+        turn_lookup = getattr(session_turns, "model_hub_turn_id_for_task", None)
+        model_hub_turn_id = turn_lookup() if callable(turn_lookup) else None
 
         async with lock:
             existing_task = self._active_requests.get(request.base_session_id)
@@ -1745,7 +1801,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     request.base_session_id,
                 )
 
-            task = asyncio.create_task(self._process_message(request))
+            ctx_token = _DISPATCH_MODEL_HUB_TURN_ID.set(model_hub_turn_id)
+            try:
+                task = asyncio.create_task(self._process_message(request))
+            finally:
+                _DISPATCH_MODEL_HUB_TURN_ID.reset(ctx_token)
             self._active_requests[request.base_session_id] = task
 
         if not task:
@@ -1771,7 +1831,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # result emit during the poll. Defensive: tolerate controllers
                 # without streaming completion support.
                 _mark = getattr(self.controller, "mark_turn_complete", None)
-                if callable(_mark):
+                goes_on = task.done() and not task.cancelled() and isinstance(task.exception(), NativeHistoryLost)
+                if callable(_mark) and not goes_on:
                     # The first release wins, even if Stop's silent result is still pending.
                     if task.cancelled() and task in self._stopped_request_tasks:
                         _mark(request.context, settled_by=SETTLED_BY_STOPPED)
@@ -1798,6 +1859,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._release_binding(turn.binding)
 
     async def _run_turn(self, request: AgentRequest, turn: _TurnGeneration) -> None:
+        model_hub_turn_id = _DISPATCH_MODEL_HUB_TURN_ID.get()
         run_registered = False
         steer_state: _OpenCodeSteerState | None = None
         poll_server: _SteeringAwareOpenCodeServer | None = None
@@ -1843,10 +1905,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             caller_context_binding_path = _caller_context_path_for_server(server)
             activation_identity = getattr(server, "identity", None)
             await self._session_manager.ensure_working_dir(request.working_path)
-            # A healthy server may still be bootstrapping this directory (about
-            # a minute on a fresh host). Waiting here, before the ack is deleted,
-            # keeps the turn visibly in progress and leaves session creation to
-            # its ordinary request timeout.
+            # A healthy server may still be bootstrapping this directory (a few
+            # seconds on a fresh host, longer on a slow line). Waiting here,
+            # before the ack is deleted, keeps the turn visibly in progress and
+            # leaves session creation to its ordinary request timeout.
             await server.ensure_directory_ready(request.working_path)
         except asyncio.CancelledError:
             await self._finish_prestart_cancellation(request)
@@ -1882,6 +1944,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._finish_prestart_cancellation(request)
             raise
         except OpenCodeResumeUnavailableError as e:
+            try:
+                # An older OpenCode does not see what a newer one has written, and answers as if it were gone.
+                await asyncio.to_thread(
+                    verify_session_not_downgraded, self.sessions, _target_agent_session_id(request), e.session_id, server,
+                    backend=self.name,
+                )
+                gone = True
+            except OpenCodeHistoryContinuityError:
+                gone = False
+            if gone and await self.leave_lost_native(request, e.session_id):
+                raise NativeHistoryLost from e
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             # The previous session is gone server-side — surface it as a terminal
             # ERROR result (outbound chokepoint turns the dot red), don't silently
@@ -1995,6 +2068,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     model_hub_overlay,
                     context=request.context,
                     config=model_hub_config,
+                    turn_id=model_hub_turn_id,
                 )
                 bind_launch(request.context, model_hub_launch)
             model_str = opencode_model_for_overlay(
@@ -2023,6 +2097,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 reasoning_effort = server.get_agent_reasoning_effort_from_config(agent_to_use)
             if not reasoning_effort:
                 reasoning_effort = getattr(opencode_settings, "default_reasoning_effort", None)
+            model_catalog: Optional[Dict[str, Any]] = None
             if model_dict:
                 try:
                     model_catalog = (
@@ -2044,6 +2119,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     )
                 except Exception as err:
                     logger.debug("Failed to resolve OpenCode model variant support: %s", err)
+            model_supports_images = self._resolve_model_supports_images(
+                model_dict,
+                model_catalog,
+                model_hub_launch,
+            )
 
             baseline_message_ids: set[str] = set()
             target_agent_session_id = _target_agent_session_id(request)
@@ -2096,8 +2176,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     if message_id:
                         baseline_message_ids.add(message_id)
 
-            # Prepare message with file attachment info if present
-            prompt_text = self._prepare_message_with_files(request)
+            # Prepare message with file attachment info and fitted image parts if supported
+            prompt_text, prompt_images = await self._prepare_prompt_inputs(
+                request.message,
+                request.files,
+                supports_images=model_supports_images,
+            )
             platform = (
                 request.context.platform
                 or (request.context.platform_specific or {}).get("platform")
@@ -2118,6 +2202,45 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             binding_extra_env = {**caller_context_env, **managed_skills_env}
             binding_token = secrets.token_hex(16)
             binding_payload = request.context.platform_specific or {}
+            start_attempt_id = str(
+                binding_payload.get("delivery_start_attempt_id") or ""
+            ).strip()
+            hub_turn_binding: dict[str, Any] | None = None
+            if (
+                model_hub_launch is not None
+                and model_hub_launch.channel == "hub"
+                and isinstance(model_hub_launch.gateway_request_metadata, dict)
+                and model_dict
+            ):
+                route_id = str(model_hub_launch.gateway_request_metadata.get("avibe_route_id") or "").strip()
+                bound_turn_id = str(model_hub_launch.gateway_request_metadata.get("avibe_turn_id") or "").strip()
+                provider_id = str(model_dict.get("providerID") or "").strip()
+                model_id = str(model_dict.get("modelID") or "").strip()
+                if route_id and bound_turn_id and provider_id and model_id:
+                    hub_turn_binding = {
+                        "route_id": route_id,
+                        "turn_id": bound_turn_id,
+                        "provider_id": provider_id,
+                        "model_id": model_id,
+                        **({"agent": agent_to_use} if agent_to_use else {}),
+                    }
+                    if not is_v2_server:
+                        allowed_mid: str | None = None
+                        if start_attempt_id and writes_stable_v1_message_id(server):
+                            try:
+                                allowed_mid = native_message_id_for_attempt(start_attempt_id)
+                            except ValueError:
+                                allowed_mid = None
+                        if allowed_mid:
+                            hub_turn_binding["allowed_message_ids"] = [allowed_mid]
+                        elif baseline_messages is not None:
+                            hub_turn_binding["baseline_user_message_ids"] = [
+                                str(info["id"])
+                                for message in baseline_messages
+                                if isinstance((info := message.get("info")), dict)
+                                and info.get("role") == "user"
+                                and info.get("id")
+                            ]
             binding_bound = False
             try:
                 binding_bound = await _bind_caller_context(
@@ -2128,6 +2251,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     extra_env=binding_extra_env,
                     binding_token=binding_token,
                     generation_id=getattr(server, "generation_id", None),
+                    hub_turn=hub_turn_binding,
                     **_binding_path_kwargs(caller_context_binding_path),
                     # The creation origin travels with the identity: an OpenCode shell
                     # command running ``vibe task add`` sources this binding, and it is
@@ -2156,6 +2280,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     extra_env=binding_extra_env,
                     initially_bound=bool(binding_bound),
                     generation_id=getattr(server, "generation_id", None),
+                    hub_turn=hub_turn_binding,
                     message=request.context,
                     fallback_platform=platform,
                 )
@@ -2177,9 +2302,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             raw_settings_key = _raw_settings_key_from_session_key(request.session_key)
             platform_payload = request.context.platform_specific or {}
             logical_turn_id = str(platform_payload.get("turn_token") or "").strip()
-            start_attempt_id = str(
-                platform_payload.get("delivery_start_attempt_id") or ""
-            ).strip()
             processing_indicator = self.controller.processing_indicator.snapshot_request(
                 request
             )
@@ -2198,6 +2320,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     "logical_turn_id": logical_turn_id,
                     "agent": agent_to_use,
                     "system": system_prompt_injection,
+                    "supports_images": model_supports_images,
                 }
             if start_attempt_id:
                 processing_indicator["delivery_start_attempt_id"] = start_attempt_id
@@ -2268,17 +2391,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     dispatch_fence.dispatched = True
                 mark_backend_dispatch_attempted(request.context)
                 native_start_phase = "may_have_written"
-                await server.prompt_async(
-                    session_id=session_id,
-                    directory=request.working_path,
-                    text=prompt_text,
-                    attempt_id=start_attempt_id or None,
-                    agent=agent_to_use,
-                    model=model_dict,
-                    reasoning_effort=reasoning_effort,
-                    system=system_prompt_injection,
-                    tools={"question": False, "skill": False},
-                )
+                prompt_kwargs: Dict[str, Any] = {
+                    "session_id": session_id,
+                    "directory": request.working_path,
+                    "text": prompt_text,
+                    "attempt_id": start_attempt_id or None,
+                    "agent": agent_to_use,
+                    "model": model_dict,
+                    "reasoning_effort": reasoning_effort,
+                    "system": system_prompt_injection,
+                    "tools": {"question": False, "skill": False},
+                }
+                if prompt_images:
+                    prompt_kwargs["images"] = prompt_images
+                await server.prompt_async(**prompt_kwargs)
             from core.skill_observability import accept_catalog
 
             accept_catalog(self.controller, request.context, skill_catalog_sink[0] if skill_catalog_sink else None, backend="opencode")
@@ -2324,7 +2450,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 reasoning_effort=reasoning_effort,
                 system=system_prompt_injection,
                 baseline_message_ids=set(baseline_message_ids),
+                supports_images=model_supports_images,
                 generation=server,
+                binding_token=caller_context_binding_token,
+                binding_path=caller_context_binding_path,
+                hub_turn_binding=hub_turn_binding,
                 catalog_accepted=lambda: accept_catalog(
                     self.controller, request.context, skill_catalog_sink[0] if skill_catalog_sink else None,
                     backend="opencode",
@@ -2654,164 +2784,199 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         if server is None:
             return steer_result(SteerOutcome.REFUSED, reason="runtime_unavailable", backend=self.name)
 
-        try:
-            async with state.lock:
-                if (
-                    state.closing
-                    or state.task is not task
-                    or self._active_requests.get(base_session_id) is not task
-                    or _task_is_stopping(task)
-                    or self._session_manager.get_request_session(base_session_id) != request_session
-                ):
-                    return steer_result(
-                        SteerOutcome.NOT_ACTIVE,
-                        reason="no_active_native_run",
-                        backend=self.name,
-                    )
-                stop_at_ids = _steering_read_boundary(state)
-                try:
-                    messages = await list_session_messages(
-                        server,
-                        native_session_id,
-                        directory,
-                        stop_at_ids=stop_at_ids,
-                    )
-                    status = await server.get_session_status(native_session_id, directory)
-                except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
-                    return steer_result(
-                        SteerOutcome.REFUSED,
-                        reason="preflight_unavailable",
-                        backend=self.name,
-                        diagnostic=str(exc),
-                    )
-                except Exception as exc:  # noqa: BLE001 - no input write was attempted
-                    return steer_result(
-                        SteerOutcome.REFUSED,
-                        reason="preflight_failed",
-                        backend=self.name,
-                        diagnostic=str(exc),
-                    )
+        async with state.steer_order_lock:
+            steer_text, steer_images = await self._prepare_prompt_inputs(
+                request.text,
+                request.files,
+                supports_images=state.supports_images,
+            )
 
-                if status is None or status.get("type") not in {"busy", "retry"}:
-                    return steer_result(
-                        SteerOutcome.NOT_ACTIVE,
-                        reason="native_session_idle",
-                        backend=self.name,
+            try:
+                async with state.lock:
+                    if (
+                        state.closing
+                        or state.task is not task
+                        or self._active_requests.get(base_session_id) is not task
+                        or _task_is_stopping(task)
+                        or self._session_manager.get_request_session(base_session_id) != request_session
+                    ):
+                        return steer_result(
+                            SteerOutcome.NOT_ACTIVE,
+                            reason="no_active_native_run",
+                            backend=self.name,
+                        )
+                    stop_at_ids = _steering_read_boundary(state)
+                    try:
+                        messages = await list_session_messages(
+                            server,
+                            native_session_id,
+                            directory,
+                            stop_at_ids=stop_at_ids,
+                        )
+                        status = await server.get_session_status(native_session_id, directory)
+                    except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
+                        return steer_result(
+                            SteerOutcome.REFUSED,
+                            reason="preflight_unavailable",
+                            backend=self.name,
+                            diagnostic=str(exc),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - no input write was attempted
+                        return steer_result(
+                            SteerOutcome.REFUSED,
+                            reason="preflight_failed",
+                            backend=self.name,
+                            diagnostic=str(exc),
+                        )
+
+                    if status is None or status.get("type") not in {"busy", "retry"}:
+                        return steer_result(
+                            SteerOutcome.NOT_ACTIVE,
+                            reason="native_session_idle",
+                            backend=self.name,
+                        )
+                    before_insert = (
+                        set(state.baseline_message_ids)
+                        | set(state.awaiting_after_message_ids or ())
+                        | _SteeringAwareOpenCodeServer._message_ids(messages)
                     )
-                before_insert = (
-                    set(state.baseline_message_ids)
-                    | set(state.awaiting_after_message_ids or ())
-                    | _SteeringAwareOpenCodeServer._message_ids(messages)
-                )
-                prompt_text = self.render_input(message_with_files(request.text, request.files), request.input_metadata)
-                try:
-                    prompt_kwargs = {
-                        "session_id": native_session_id,
-                        "directory": directory,
-                        "text": prompt_text,
-                        "agent": state.agent,
-                        "model": state.model,
-                        "reasoning_effort": state.reasoning_effort,
-                        "system": state.system,
-                        "tools": {"question": False, "skill": False},
-                    }
-                    if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
-                        prompt_kwargs["is_steer"] = True
-                    if request.attempt_id:
-                        prompt_kwargs["attempt_id"] = request.attempt_id
-                    await server.prompt_async(
-                        **prompt_kwargs,
-                    )
-                except aiohttp.ClientConnectorError:
-                    raise
-                except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError):
+                    prompt_text = self.render_input(steer_text, request.input_metadata)
+                    try:
+                        prompt_kwargs = {
+                            "session_id": native_session_id,
+                            "directory": directory,
+                            "text": prompt_text,
+                            "agent": state.agent,
+                            "model": state.model,
+                            "reasoning_effort": state.reasoning_effort,
+                            "system": state.system,
+                            "tools": {"question": False, "skill": False},
+                        }
+                        if steer_images:
+                            prompt_kwargs["images"] = steer_images
+                        if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
+                            prompt_kwargs["is_steer"] = True
+                        if request.attempt_id:
+                            prompt_kwargs["attempt_id"] = request.attempt_id
+                            if state.binding_token and writes_stable_v1_message_id(server):
+                                try:
+                                    steered_mid = native_message_id_for_attempt(request.attempt_id)
+                                except ValueError:
+                                    steered_mid = None
+                                if steered_mid:
+                                    if (
+                                        isinstance(state.hub_turn_binding, dict)
+                                        and isinstance(state.hub_turn_binding.get("allowed_message_ids"), list)
+                                        and steered_mid not in state.hub_turn_binding["allowed_message_ids"]
+                                    ):
+                                        state.hub_turn_binding["allowed_message_ids"].append(steered_mid)
+                                    try:
+                                        await asyncio.to_thread(
+                                            add_caller_context_allowed_message_id,
+                                            native_session_id,
+                                            steered_mid,
+                                            binding_token=state.binding_token,
+                                            **_binding_path_kwargs(state.binding_path),
+                                        )
+                                    except Exception:
+                                        logger.debug(
+                                            "Failed to record steered OpenCode message id for %s",
+                                            native_session_id,
+                                            exc_info=True,
+                                        )
+                        await server.prompt_async(
+                            **prompt_kwargs,
+                        )
+                    except aiohttp.ClientConnectorError:
+                        raise
+                    except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError):
+                        state.steer_epoch += 1
+                        state.awaiting_after_message_ids = before_insert
+                        state.awaiting_user_text = prompt_text
+                        state.unacknowledged_attempt_id = request.attempt_id
+                        state.awaiting_prompt_accepted = False
+                        state.awaiting_prompt_activity_deadline = None
+                        state.awaiting_active_status_observed = False
+                        raise
                     state.steer_epoch += 1
                     state.awaiting_after_message_ids = before_insert
                     state.awaiting_user_text = prompt_text
-                    state.unacknowledged_attempt_id = request.attempt_id
-                    state.awaiting_prompt_accepted = False
-                    state.awaiting_prompt_activity_deadline = None
+                    state.unacknowledged_attempt_id = None
+                    state.awaiting_prompt_accepted = True
+                    if state.catalog_accepted:
+                        state.catalog_accepted()
+                    state.awaiting_prompt_activity_deadline = (
+                        time.monotonic()
+                        + _ASYNC_PROMPT_ACCEPTED_ACTIVITY_TIMEOUT_SECONDS
+                    )
                     state.awaiting_active_status_observed = False
-                    raise
-                state.steer_epoch += 1
-                state.awaiting_after_message_ids = before_insert
-                state.awaiting_user_text = prompt_text
-                state.unacknowledged_attempt_id = None
-                state.awaiting_prompt_accepted = True
-                if state.catalog_accepted:
-                    state.catalog_accepted()
-                state.awaiting_prompt_activity_deadline = (
-                    time.monotonic()
-                    + _ASYNC_PROMPT_ACCEPTED_ACTIVITY_TIMEOUT_SECONDS
+                    await asyncio.sleep(_STEER_POST_WRITE_STATUS_SETTLE_SECONDS)
+                    try:
+                        status_after_write = await server.get_session_status(
+                            native_session_id,
+                            directory,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
+                        # The native write may have been accepted, so leave the
+                        # reconciliation evidence armed for the poll owner.
+                        return steer_result(
+                            SteerOutcome.UNKNOWN,
+                            reason="post_write_status_unknown",
+                            backend=self.name,
+                            diagnostic=str(exc),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - write already happened
+                        return steer_result(
+                            SteerOutcome.UNKNOWN,
+                            reason="post_write_status_unknown",
+                            backend=self.name,
+                            diagnostic=str(exc),
+                        )
+                    if (
+                        status_after_write is None
+                        or status_after_write.get("type") not in {"busy", "retry"}
+                    ):
+                        # The prompt write is durable, but OpenCode can take longer
+                        # than this first status sample to register the continuation as
+                        # busy. Keep the five-second reconciliation evidence armed so
+                        # the poll owner can observe either start confirmation or the
+                        # exact native attempt before any retry is admitted.
+                        return steer_result(
+                            SteerOutcome.UNKNOWN,
+                            reason="native_turn_start_pending",
+                            backend=self.name,
+                        )
+            except OpenCodePromptRejectedError as exc:
+                outcome = SteerOutcome.NOT_ACTIVE if exc.status == 404 else SteerOutcome.REFUSED
+                reason = "native_session_missing" if exc.status == 404 else "backend_refused"
+                return steer_result(
+                    outcome,
+                    reason=reason,
+                    backend=self.name,
+                    status=exc.status,
+                    diagnostic=exc.response_text,
                 )
-                state.awaiting_active_status_observed = False
-                await asyncio.sleep(_STEER_POST_WRITE_STATUS_SETTLE_SECONDS)
-                try:
-                    status_after_write = await server.get_session_status(
-                        native_session_id,
-                        directory,
-                    )
-                except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
-                    # The native write may have been accepted, so leave the
-                    # reconciliation evidence armed for the poll owner.
-                    return steer_result(
-                        SteerOutcome.UNKNOWN,
-                        reason="post_write_status_unknown",
-                        backend=self.name,
-                        diagnostic=str(exc),
-                    )
-                except Exception as exc:  # noqa: BLE001 - write already happened
-                    return steer_result(
-                        SteerOutcome.UNKNOWN,
-                        reason="post_write_status_unknown",
-                        backend=self.name,
-                        diagnostic=str(exc),
-                    )
-                if (
-                    status_after_write is None
-                    or status_after_write.get("type") not in {"busy", "retry"}
-                ):
-                    # The prompt write is durable, but OpenCode can take longer
-                    # than this first status sample to register the continuation as
-                    # busy. Keep the five-second reconciliation evidence armed so
-                    # the poll owner can observe either start confirmation or the
-                    # exact native attempt before any retry is admitted.
-                    return steer_result(
-                        SteerOutcome.UNKNOWN,
-                        reason="native_turn_start_pending",
-                        backend=self.name,
-                    )
-        except OpenCodePromptRejectedError as exc:
-            outcome = SteerOutcome.NOT_ACTIVE if exc.status == 404 else SteerOutcome.REFUSED
-            reason = "native_session_missing" if exc.status == 404 else "backend_refused"
-            return steer_result(
-                outcome,
-                reason=reason,
-                backend=self.name,
-                status=exc.status,
-                diagnostic=exc.response_text,
-            )
-        except aiohttp.ClientConnectorError as exc:
-            return steer_result(
-                SteerOutcome.REFUSED,
-                reason="runtime_unavailable",
-                backend=self.name,
-                diagnostic=str(exc),
-            )
-        except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
-            return steer_result(
-                SteerOutcome.UNKNOWN,
-                reason="acknowledgement_ambiguous",
-                backend=self.name,
-                diagnostic=str(exc),
-            )
-        except Exception as exc:  # noqa: BLE001 - a response is a definitive rejection
-            return steer_result(
-                SteerOutcome.REFUSED,
-                reason="backend_refused",
-                backend=self.name,
-                diagnostic=str(exc),
-            )
+            except aiohttp.ClientConnectorError as exc:
+                return steer_result(
+                    SteerOutcome.REFUSED,
+                    reason="runtime_unavailable",
+                    backend=self.name,
+                    diagnostic=str(exc),
+                )
+            except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
+                return steer_result(
+                    SteerOutcome.UNKNOWN,
+                    reason="acknowledgement_ambiguous",
+                    backend=self.name,
+                    diagnostic=str(exc),
+                )
+            except Exception as exc:  # noqa: BLE001 - a response is a definitive rejection
+                return steer_result(
+                    SteerOutcome.REFUSED,
+                    reason="backend_refused",
+                    backend=self.name,
+                    diagnostic=str(exc),
+                )
 
         if self._active_requests.get(base_session_id) is not task or _task_is_stopping(task):
             return steer_result(
@@ -3954,6 +4119,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         else None
                     ),
                     baseline_message_ids=set(poll_info.baseline_message_ids),
+                    supports_images=bool(
+                        steering_snapshot.get("supports_images", False)
+                        if isinstance(steering_snapshot, dict)
+                        else False
+                    ),
                     awaiting_after_message_ids=(
                         set(reconcile_after_message_ids)
                         if reconcile_after_message_ids is not None
@@ -4463,3 +4633,113 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
     def _prepare_message_with_files(self, request: AgentRequest) -> str:
         return message_with_files(request.message, request.files)
+
+    @staticmethod
+    def _resolve_model_supports_images(
+        model_dict: Optional[Dict[str, str]],
+        model_catalog: Optional[Dict[str, Any]],
+        model_hub_launch: Optional[ModelHubLaunch],
+    ) -> bool:
+        if model_hub_launch is not None and model_hub_launch.supports_images is not None:
+            return model_hub_launch.supports_images
+        if not model_dict or not isinstance(model_catalog, dict):
+            return False
+        model_info = find_opencode_model_info(
+            model_catalog,
+            model_dict.get("providerID"),
+            model_dict.get("modelID"),
+        )
+        return opencode_model_supports_images(model_info) is True
+
+    @staticmethod
+    def _fit_and_verify_image(
+        raw: bytes,
+        mime: str,
+    ) -> tuple[Optional[tuple[str, str]], Optional[str]]:
+        """Fit via Vibey's ``fit_image`` and verify full pixel decode + true MIME.
+
+        Runs on a worker thread. OpenCode's photon resizer and upstream vision
+        providers reject truncated/corrupt bytes or MIME mismatches without
+        Vibey's image_recovery fallback, so unverified images fall back to
+        path-only text.
+        """
+        loaded = fit_image(raw, mime)
+        if loaded.data is None:
+            return None, loaded.note
+        if len(loaded.data) > _MAX_OPENCODE_BASE64_BYTES:
+            return None, None
+        fitted_bytes = base64.b64decode(loaded.data)
+        allowed_formats = registered_image_formats(_OPENCODE_DECODED_FORMATS)
+        with Image.open(io.BytesIO(fitted_bytes), formats=allowed_formats) as decoded:
+            decoded.load()
+            verified_mime = _OPENCODE_DECODED_MIME_BY_FORMAT.get((decoded.format or "").upper())
+        if verified_mime is None:
+            return None, None
+        return (verified_mime, loaded.data), loaded.note
+
+    async def _prepare_prompt_inputs(
+        self,
+        message: str,
+        files: Optional[Sequence[FileAttachment]],
+        *,
+        supports_images: bool,
+    ) -> tuple[str, list[OpenCodeImageAttachment]]:
+        text = message_with_files(message, files)
+        if not supports_images or not files:
+            return text, []
+
+        images: list[OpenCodeImageAttachment] = []
+        notes: list[str] = []
+        for attachment in files:
+            mime = (attachment.mimetype or "").split(";", 1)[0].strip().lower()
+            if mime == "image/jpg":
+                mime = "image/jpeg"
+            if mime not in IMAGE_MIME_TYPES:
+                continue
+
+            filename = attachment.name or (
+                Path(attachment.local_path).name if attachment.local_path else None
+            )
+            label = filename or attachment.local_path or "image"
+            try:
+                raw: bytes | None = None
+                if attachment.local_path:
+                    raw = await attachment_bytes(Path(attachment.local_path))
+                elif attachment.content:
+                    raw = attachment.content
+                if not raw:
+                    continue
+
+                verified, note = await asyncio.to_thread(self._fit_and_verify_image, raw, mime)
+            except Exception as exc:  # noqa: BLE001 - one bad file must never fail the Turn
+                logger.warning(
+                    "OpenCode could not prepare image attachment %s; keeping path only: %s",
+                    label,
+                    exc,
+                )
+                continue
+
+            if verified is None:
+                if note:
+                    notes.append(f"{filename}: {note}" if filename else note)
+                else:
+                    logger.warning(
+                        "OpenCode skipped unreadable or oversized image attachment %s; keeping path only",
+                        label,
+                    )
+                continue
+
+            verified_mime, data_base64 = verified
+            images.append(
+                OpenCodeImageAttachment(
+                    mime=verified_mime,
+                    data_base64=data_base64,
+                    filename=filename,
+                )
+            )
+            if note:
+                notes.append(f"{filename}: {note}" if filename else note)
+
+        if notes:
+            text = f"{text}\n" + "\n".join(notes) if text else "\n".join(notes)
+        return text, images

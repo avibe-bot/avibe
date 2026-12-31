@@ -127,6 +127,64 @@ async function resolveBinding(ctx, sessionID) {
   throw new Error(`Avibe blocked shell execution: no active caller context binding for ${sessionID}`)
 }
 
+function resolveExactHubTurnHeader(e, pid, mid, staticRouteHeader) {
+  if (!e || e.kind !== "primary") return ""
+  const sessionID = typeof e.sessionID === "string" ? e.sessionID : ""
+  if (!sessionID || !staticRouteHeader) return ""
+  const expectedGen = process.env.AVIBE_OPENCODE_GENERATION_ID || ""
+  const path = process.env.AVIBE_OPENCODE_CALLER_CONTEXT_PATH || ""
+  if (!expectedGen || !path) return ""
+  let staticRouteId = ""
+  try {
+    const parsed = JSON.parse(staticRouteHeader)
+    staticRouteId =
+      parsed && typeof parsed === "object" && typeof parsed.avibe_route_id === "string"
+        ? parsed.avibe_route_id
+        : ""
+  } catch {
+    return ""
+  }
+  if (!staticRouteId) return ""
+  let bindings
+  try {
+    bindings = readBindings(path)
+  } catch {
+    return ""
+  }
+  // Exact session only: never walk up parentID, so subagent child requests
+  // stay untracked (empty turn id) and cannot credit or cut the parent Turn.
+  if (!Object.prototype.hasOwnProperty.call(bindings, sessionID)) return ""
+  const entry = bindings[sessionID]
+  if (
+    !entry ||
+    typeof entry !== "object" ||
+    entry.released_at ||
+    typeof entry.generation_id !== "string" ||
+    entry.generation_id !== expectedGen ||
+    typeof entry.expires_at !== "string" ||
+    !entry.expires_at ||
+    isBindingExpired(entry)
+  ) {
+    return ""
+  }
+  const ht = entry.hub_turn
+  if (!ht || typeof ht !== "object") return ""
+  if (
+    typeof ht.route_id !== "string" ||
+    !ht.route_id ||
+    typeof ht.turn_id !== "string" ||
+    !ht.turn_id ||
+    ht.route_id !== staticRouteId ||
+    ht.provider_id !== pid ||
+    ht.model_id !== mid
+  ) {
+    return ""
+  }
+  const agent = typeof e.agent === "string" ? e.agent : ""
+  if (typeof ht.agent === "string" && ht.agent && ht.agent !== agent) return ""
+  return JSON.stringify({ avibe_route_id: ht.route_id, avibe_turn_id: ht.turn_id })
+}
+
 function scrubPasswords(env) {
   if (!env || typeof env !== "object") return
   for (const key of SCRUBBED_ENV_KEYS) delete env[key]
@@ -282,7 +340,8 @@ export default {
         } else {
           headers.set("authorization", `Bearer ${prov.apiKey}`)
         }
-        const routeHeader = prov.models[mid].routeHeader
+        const staticRouteHeader = prov.models[mid].routeHeader
+        const routeHeader = resolveExactHubTurnHeader(e, pid, mid, staticRouteHeader) || staticRouteHeader
         if (routeHeader) headers.set("x-avibe-opencode-route", routeHeader)
         const ctype = (req.headers.get("content-type") || "").toLowerCase()
         if (ctype.includes("application/json") && (req.method === "POST" || req.method === "PUT" || req.method === "PATCH")) {

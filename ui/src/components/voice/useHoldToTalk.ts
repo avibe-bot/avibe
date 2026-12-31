@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CS
 import { flushSync } from 'react-dom';
 
 import { apiFetch } from '../../lib/apiFetch';
+import { beginBackgroundWorkPause } from '../../lib/backgroundWorkPause';
 import { primeCloudToken } from '../../lib/avibeFetch';
 import { appHoldStartMs, appVoiceEnabled, HOLD_START_DEFAULT_MS, MOUSE_HOLD_START_DEFAULT_MS, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
@@ -747,8 +748,15 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   // Triggers finishing the take on the 5-minute locked cap from inside the clock interval.
   const finishTakeRef = useRef<(how: 'send' | 'edit' | 'cancel' | 'system' | 'cap') => void>(() => undefined);
 
+  const releaseBackgroundPause = useRef<(() => void) | null>(null);
   const toPhase = useCallback((next: HoldPhase) => {
     phaseRef.current = next;
+    if (next === 'idle') {
+      releaseBackgroundPause.current?.();
+      releaseBackgroundPause.current = null;
+    } else if (!releaseBackgroundPause.current) {
+      releaseBackgroundPause.current = beginBackgroundWorkPause();
+    }
     if (mounted.current) setPhase(next);
   }, []);
   const setOver = useCallback((next: HoldOver) => {
@@ -906,6 +914,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     return () => {
       alive = false;
       mounted.current = false;
+      releaseBackgroundPause.current?.();
+      releaseBackgroundPause.current = null;
       setAsideDictations.clear();
     };
   }, []);

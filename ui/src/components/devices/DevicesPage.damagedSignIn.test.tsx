@@ -499,6 +499,7 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
     await waitFor(() => expect(screen.queryByText('需要重新登录一次')).toBeNull());
 
     // Now the in-flight claim poll resolves with bound + health_reconnect: true -> must NOT be dropped.
+    await waitFor(() => expect(devicesApi.damagedSignInState).toHaveBeenCalled());
     await act(async () => {
       resolvePoll({ claimId: 'claim_race', state: 'bound', healthReconnect: true });
     });

@@ -168,7 +168,7 @@ const designFrames = frames([
   // Its dialogs.
   rebind('rebind-confirm', '重新绑定 · 确认：完成后旧的设备密钥作废，地址通常不变；数据被整个复制过的话该怎么办', MID, { state: 'ready' }, { rebindDialog: { kind: 'confirm' } }),
   rebind('rebind-confirm-phone', '重新绑定 · 确认 · 375 宽', PHONE, { state: 'ready' }, { rebindDialog: { kind: 'confirm' } }),
-  rebind('rebind-reset-done', '重置完成：不再绑定；怎样把原来的名字拿回来', MID, { state: 'unpaired' },
+  rebind('rebind-reset-done', '重置完成：不再绑定；怎样把原来的地址换回来', MID, { state: 'unpaired' },
     { host: undefined, address: null, rebindDialog: { kind: 'resetDone', oldHost: host } }),
   rebind('rebind-bound', '重新绑定完成：所有远程设备都要重新登录', MID, { state: 'ready' }, { rebindDialog: { kind: 'bound', disposition: 'existing', host } }),
   rebind('rebind-bound-new', '绑定成了一个新的 Avibe：说新地址', MID, { state: 'ready' },

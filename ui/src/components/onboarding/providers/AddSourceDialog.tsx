@@ -63,12 +63,12 @@ import {
 } from '@/components/settings/models/serverCopy';
 import { formatDownloadProgressMb } from '@/components/settings/models/runtimeLifecycle';
 import { SUBSCRIPTION_VENDORS, subscriptionChooser } from '@/components/settings/models/subscriptionOptions';
-import type { RuntimeDownloadProgress, Source } from '@/components/settings/models/types';
+import type { RuntimeDownloadFailureCause, RuntimeDownloadProgress, Source } from '@/components/settings/models/types';
 import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
 import { providerBrandLabel } from '@/components/settings/providers/providerIdentity';
 import type { TranslationKey } from '@/i18n/types';
 
-import { type ProviderSlot } from './providerStage';
+import { downloadFailureCopyKey, type ProviderSlot } from './providerStage';
 
 /** The subscriptions setup offers: the same list, in the same order, as
  *  Settings › Models. A subscription setup leaves out is one a new user concludes
@@ -164,6 +164,8 @@ export const AddSourceDialog: React.FC<{
    *  `stopped`: download stopped offline (reuses the card's stopped copy, no spinner).
    *  `starting`: downloaded engine is starting up. */
   engineWaiting?: 'downloading' | 'stopped' | 'starting' | null;
+  /** Closed-list cause shown when `engineWaiting === 'stopped'`. */
+  downloadFailureCause?: RuntimeDownloadFailureCause | null;
   /** Live archive download progress shown inside the Subscription waiting notice. */
   downloadProgress?: RuntimeDownloadProgress | null;
   sources: Source[];
@@ -185,6 +187,7 @@ export const AddSourceDialog: React.FC<{
   writable,
   apiKeyWritable,
   engineWaiting = null,
+  downloadFailureCause = null,
   downloadProgress = null,
   sources,
   sourceReads,
@@ -501,7 +504,7 @@ export const AddSourceDialog: React.FC<{
                     )}
                     <span {...(waitingMb === null ? { role: 'status', 'aria-live': 'polite' as const } : {})}>
                       {subscriptionWaiting === 'stopped'
-                        ? t('onboarding.providers.gatewayDownloadStopped')
+                        ? t(downloadFailureCopyKey(downloadFailureCause))
                         : subscriptionWaiting === 'starting'
                           ? t('onboarding.providers.gatewayStarting')
                           : waitingMb !== null
