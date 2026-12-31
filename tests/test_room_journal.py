@@ -114,7 +114,7 @@ def test_LSYNC_010_expired_prefix_preserves_the_floor_and_never_reuses_a_cursor(
         before = journal.position(conn)
         sql = conn.exec_driver_sql
         sql(_SESSION, ("a", "foreground"))
-        sql("UPDATE sync_changes SET changed_at=1")
+        sql("UPDATE sync_changes SET changed_at=?", (int(journal.time.time()) - 11 * 86400,))
         first = journal.position(conn)
         sql(_SESSION, ("b", "topic"))
     assert journal.prune(engine) == 1
