@@ -2367,6 +2367,12 @@ export const ChatPage: React.FC = () => {
         && !local.unverified
         && (saved.length >= OLDER_PAGE_SIZE || local.startReached),
       );
+      // Start the server read immediately once local is known to be incomplete or
+      // unverified — before waiting for scroll momentum to settle — to avoid an
+      // IDB + settle + network waterfall.
+      if (!painted && !serverRead && !localVerifiedComplete) {
+        serverRead = startServerRead();
+      }
       if (saved.length) {
         if (!(await settled())) return true;
         // While painted, they leave when its bootstrap lands.
@@ -2377,9 +2383,6 @@ export const ChatPage: React.FC = () => {
         setOlderCursor(local?.startReached ? null : (saved[0]?.id ?? null));
         setHistoryGap(false);
         return true;
-      }
-      if (!painted && !serverRead) {
-        serverRead = startServerRead();
       }
       // What the device can say when the server cannot: more saved rows to page
       // through, the start of history, or a gap the marker shows.
@@ -2920,6 +2923,9 @@ export const ChatPage: React.FC = () => {
       // Drop a response if the user switched chats or a newer bootstrap for
       // this route began while it was in flight.
       if (!requestIsCurrent()) return;
+      // Catch up older stored ranges of this room via `/changes` so subsequent
+      // scroll-up sees current edits/withdrawals (LSYNC-016 / Phase 2 §5.4).
+      if (isLocalStoreSyncActive()) void syncLocalStoreRoom(sessionId);
       // A write still in flight for this session outranks the row the bootstrap
       // answers with: opening this chat again is not a reason to show the route the
       // user has already clicked past. ``installServerSession`` re-applies it.

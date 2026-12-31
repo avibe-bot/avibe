@@ -78,7 +78,7 @@ async function withStore<T>(
     await transactionDone(tx);
     return result;
   } catch (error) {
-    if (isQuotaError(error)) await clearLocalSnapshots();
+    if (isQuotaError(error)) await clearLocalSnapshots({ reason: 'quota' });
     return null;
   }
 }
@@ -246,14 +246,17 @@ export function subscribeLocalSnapshotForget(listener: () => void): () => void {
   };
 }
 
+export type LocalSnapshotClearReason = 'clear' | 'quota';
+
 /** Delete every snapshot, and everything stored beside them for this reader
  *  (``registerLocalSnapshotClearHook``). Used when an authorization change voids
  *  what was cached, and when storage runs out of quota. Resolves once all of it
  *  is gone, so sign-out can wait for it before navigating away. */
-export async function clearLocalSnapshots(): Promise<void> {
+export async function clearLocalSnapshots(options?: { reason?: LocalSnapshotClearReason }): Promise<void> {
+  const reason: LocalSnapshotClearReason = options?.reason ?? 'clear';
   clearEpoch += 1;
   for (const listener of epochListeners) listener();
-  await Promise.all([clearSnapshotStore(), ...[...clearHooks].map((hook) => hook().catch(() => {}))]);
+  await Promise.all([clearSnapshotStore(), ...[...clearHooks].map((hook) => hook(reason).catch(() => {}))]);
 }
 
 async function clearSnapshotStore(): Promise<void> {
@@ -270,10 +273,10 @@ async function clearSnapshotStore(): Promise<void> {
 
 // Stores that keep the same reader's data elsewhere (the local message store)
 // and must be emptied whenever these snapshots are.
-const clearHooks = new Set<() => Promise<void>>();
+const clearHooks = new Set<(reason: LocalSnapshotClearReason) => Promise<void>>();
 
 /** Run ``hook`` on every whole-store clear, and wait for it. */
-export function registerLocalSnapshotClearHook(hook: () => Promise<void>): void {
+export function registerLocalSnapshotClearHook(hook: (reason: LocalSnapshotClearReason) => Promise<void>): void {
   clearHooks.add(hook);
 }
 

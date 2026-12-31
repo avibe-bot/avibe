@@ -250,6 +250,7 @@ describe('Phase 2 local store sync engine', () => {
   });
 
   it('LSYNC-010 & LSYNC-015 & LSYNC-016: marks pre-cursor ranges unverified, handles room reset & incarnation rotation without losing rows', async () => {
+    localStore.noteLocalStoreStreamState(true);
     // Store an older range WITHOUT a sync cursor (Phase 1 history).
     await localStore.recordLocalStorePage(
       localStore.beginLocalStoreRead('ses_hist'),
@@ -491,13 +492,190 @@ describe('Phase 2 local store sync engine', () => {
     expect((await localStore.readLocalStoreWindow('ses_keep'))?.messages).toHaveLength(1);
     expect((await localStore.readLocalStoreWindow('ses_revoke'))?.messages).toEqual([]);
 
-    // If a subsequent authorization.changed visibility check fails with 403, store wipes completely (unclaimed)!
+    // If a subsequent authorization.changed visibility check fails with 403, store wipes
+    // all held sessions while preserving the current reader claim (so later reads work).
     apiFetch.mockResolvedValue(new Response(null, { status: 403 }));
     await snapshots.clearLocalSnapshots();
     await vi.waitFor(async () => {
-      expect(await localStore.readLocalStoreSyncState()).toBeNull();
-      expect(await localStore.readLocalStoreWindow('ses_keep')).toBeNull();
+      const st = await localStore.readLocalStoreSyncState();
+      expect(st?.heldSessionIds).toEqual([]);
+      expect((await localStore.readLocalStoreWindow('ses_keep'))?.messages).toEqual([]);
     });
     stop();
+  });
+
+  it('R1-R10 security & correctness invariants: pre-change checks, in-flight pages, cross-tab hot clear, 429 retry without wipe, unpulled history, cold expiry, first-check baseline, local-patch race, pulled tail coverage, and visible 403 wipe', async () => {
+    const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+    const env = (o: Record<string, unknown> = {}) => ({
+      reader: 'remote:alice',
+      instance_role: 'member',
+      incarnation: 'i1',
+      access_digest: 'd1',
+      ...o,
+    });
+    const vis = (rooms: Record<string, { role: string; details_hidden: boolean }>, o: Record<string, unknown> = {}) =>
+      Response.json(env({ session_ids: Object.keys(rooms), room_access: rooms, ...o }));
+    const editor = { role: 'editor', details_hidden: false };
+
+    // R1: A visibility check started BEFORE authorization.changed cannot unhide the store.
+    await seedChat('ses_r1', [msgRow('r1m1', 'ses_r1', 1)], { cursor: 'c1', incarnation: 'i1' });
+    apiFetch.mockResolvedValueOnce(vis({ ses_r1: editor }));
+    await sync.runLocalStoreVisibilityCheck({ triggerSessionSyncOnDigestChange: false });
+    const stop1 = sync.startLocalStoreSync();
+    let resolveOldCheck!: (res: Response) => void;
+    let visiblePosts = 0;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/sync/visible') {
+        visiblePosts += 1;
+        if (visiblePosts === 1) return new Promise<Response>((r) => { resolveOldCheck = r; });
+        return vis({});
+      }
+      return Response.json(env({ has_more: false, next_cursor: 'sc1', changes: [] }));
+    });
+    const oldCheck = sync.runLocalStoreVisibilityCheck({ triggerSessionSyncOnDigestChange: false });
+    await vi.waitFor(() => expect(visiblePosts).toBe(1));
+    await snapshots.clearLocalSnapshots();
+    expect(localStore.isLocalStoreHidden('remote:alice')).toBe(true);
+    // Old check resolves with old rights -> epoch bumped on hide, so it must NOT unhide or keep ses_r1.
+    resolveOldCheck(vis({ ses_r1: editor }));
+    await oldCheck;
+    await vi.waitFor(() => expect(visiblePosts).toBe(2));
+    await vi.waitFor(() => expect(localStore.isLocalStoreHidden('remote:alice')).toBe(false));
+    expect((await localStore.readLocalStoreWindow('ses_r1'))?.messages).toEqual([]);
+    stop1();
+
+    // R2: A 429 on D8 visibility check stays hidden without wiping, and subsequent pages still work once recovered.
+    await seedChat('ses_r2', [msgRow('r2m1', 'ses_r2', 1)], { cursor: 'c2', incarnation: 'i1' });
+    apiFetch.mockResolvedValueOnce(vis({ ses_r2: editor }));
+    await sync.runLocalStoreVisibilityCheck({ triggerSessionSyncOnDigestChange: false });
+    const stop2 = sync.startLocalStoreSync();
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ code: 'busy' }), {
+      status: 429,
+      headers: { 'Retry-After': '1' },
+    }));
+    await snapshots.clearLocalSnapshots();
+    await tick(40);
+    expect(localStore.isLocalStoreHidden('remote:alice')).toBe(true);
+    // History is STILL preserved on disk (not wiped/unclaimed!) while hidden.
+    expect((await localStore.readLocalStoreSyncState())?.heldSessionIds).toContain('ses_r2');
+    // Next check succeeds -> unhides cleanly.
+    apiFetch.mockResolvedValueOnce(vis({ ses_r2: editor }));
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    expect(localStore.isLocalStoreHidden('remote:alice')).toBe(false);
+    expect((await localStore.readLocalStoreWindow('ses_r2'))?.messages.map((m) => m.id)).toEqual(['r2m1']);
+    stop2();
+
+    // R3 & R3b: In-flight page read across a room policy purge (purgedAt) or auth-change hide (epoch) cannot restore old rows.
+    const inflightPurge = localStore.beginLocalStoreRead('ses_r2');
+    const inflightLost = localStore.beginLocalStoreRead('ses_lost_r3b');
+    await tick(5);
+    apiFetch.mockResolvedValueOnce(vis({ ses_r2: { role: 'viewer', details_hidden: true } }));
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    expect((await localStore.readLocalStoreWindow('ses_r2'))?.messages).toEqual([]);
+    await localStore.recordLocalStorePage(
+      inflightPurge,
+      { kind: 'tail' },
+      { messages: [msgRow('r2old', 'ses_r2', 1, 'OLD DETAIL')], next_before_id: null, details_hidden: false, reader: 'remote:alice', incarnation: 'i1' },
+      sessionRow('ses_r2'),
+      chrome(false),
+    );
+    expect((await localStore.readLocalStoreWindow('ses_r2'))?.messages).toEqual([]);
+    // Auth change hides + bumps epoch -> in-flight page for an unheld room is dropped.
+    const stop3b = sync.startLocalStoreSync();
+    apiFetch.mockImplementation(async (p: string) =>
+      p === '/api/sync/visible' ? vis({ ses_r2: { role: 'viewer', details_hidden: true } }) : Response.json(env({ has_more: false, next_cursor: 'sc2', changes: [] })));
+    await snapshots.clearLocalSnapshots();
+    await vi.waitFor(() => expect(localStore.isLocalStoreHidden('remote:alice')).toBe(false));
+    await localStore.recordLocalStorePage(
+      inflightLost,
+      { kind: 'tail' },
+      { messages: [msgRow('z1', 'ses_lost_r3b', 1, 'OLD RIGHTS')], next_before_id: null, reader: 'remote:alice', incarnation: 'i1' },
+      sessionRow('ses_lost_r3b'),
+      chrome(false),
+    );
+    expect((await localStore.readLocalStoreWindow('ses_lost_r3b'))?.messages).toEqual([]);
+    stop3b();
+
+    // R4: Cross-tab hot invalidation — Tab B stops painting a room Tab A removed/demoted.
+    await seedChat('ses_tab_drop', [msgRow('t1', 'ses_tab_drop', 1)], { cursor: 'ct1', incarnation: 'i1' });
+    await seedChat('ses_tab_demote', [msgRow('t2', 'ses_tab_demote', 1)], { cursor: 'ct2', incarnation: 'i1' });
+    apiFetch.mockResolvedValueOnce(vis({ ses_tab_drop: editor, ses_tab_demote: editor }));
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    vi.resetModules();
+    const [snapB, storeB] = await Promise.all([import('../localSnapshots'), import('./index')]);
+    snapB.setLocalSnapshotPrincipal('remote:alice');
+    expect((await storeB.readLocalStoreChat('ses_tab_drop'))?.messages).toHaveLength(1);
+    expect((await storeB.readLocalStoreChat('ses_tab_demote'))?.messages).toHaveLength(1);
+    // Tab A removes ses_tab_drop and demotes ses_tab_demote.
+    apiFetch.mockResolvedValueOnce(vis({ ses_tab_demote: { role: 'viewer', details_hidden: true } }));
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    // Tab B's synchronous hot read immediately returns null for both!
+    expect(storeB.knownLocalStoreChat('ses_tab_drop')).toBeNull();
+    expect(storeB.knownLocalStoreChat('ses_tab_demote')).toBeNull();
+
+    // R5: History stored in an earlier document is unverified until `/changes` is pulled on the new stream.
+    await seedChat('ses_r5', [msgRow('r5a', 'ses_r5', 1), msgRow('r5b', 'ses_r5', 2), msgRow('r5c', 'ses_r5', 3)], {
+      cursor: 'cr5_1',
+      incarnation: 'i1',
+    });
+    vi.resetModules();
+    const [snap5, store5] = await Promise.all([import('../localSnapshots'), import('./index')]);
+    snap5.setLocalSnapshotPrincipal('remote:alice');
+    await store5.readLocalStoreWindow('ses_r5');
+    // Tail bootstrap without pulling /changes does NOT verify older range!
+    await store5.recordLocalStorePage(
+      store5.beginLocalStoreRead('ses_r5'),
+      { kind: 'tail' },
+      { messages: [msgRow('r5b', 'ses_r5', 2), msgRow('r5c', 'ses_r5', 3)], next_before_id: 'r5b', sync_cursor: 'cr5_2', incarnation: 'i1', reader: 'remote:alice' },
+      sessionRow('ses_r5'),
+      chrome(false),
+    );
+    const r5Older = await store5.readLocalStoreOlder('ses_r5', msgRow('r5b', 'ses_r5', 2));
+    expect(r5Older?.unverified).toBe(true);
+
+    // R6: Cold open after expiry (principal === null) hides instead of wiping when meta.syncEnabled is true.
+    vi.resetModules();
+    const [snap6, store6] = await Promise.all([import('../localSnapshots'), import('./index')]);
+    await store6.hideLocalStoreForExpiry();
+    snap6.setLocalSnapshotPrincipal('remote:alice');
+    expect(store6.isLocalStoreHidden('remote:alice')).toBe(true);
+    expect((await store6.readLocalStoreSyncState())?.heldSessionIds).toContain('ses_r5');
+    // Unhide cleanly for remaining assertions.
+    apiFetch.mockResolvedValueOnce(vis({ ses_r5: editor }));
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+
+    // R7: First visibility check uses chrome.details_hidden as baseline -> purges detail rows when flipped to true.
+    await seedChat('ses_r7', [msgRow('r7m1', 'ses_r7', 1, 'DETAIL')], { cursor: 'cr7', incarnation: 'i1', detailsHidden: false });
+    apiFetch.mockResolvedValueOnce(vis({ ses_r7: { role: 'viewer', details_hidden: true } }));
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    expect(await localStore.readLocalStoreChat('ses_r7')).toBeNull();
+
+    // R8: Local session patch (title update) during visibility check cannot defeat a server "not visible" forget.
+    await seedChat('ses_r8', [msgRow('r8m1', 'ses_r8', 1)], { cursor: 'cr8', incarnation: 'i1' });
+    apiFetch.mockImplementationOnce(async () => {
+      await tick(5);
+      localStore.applyLocalStoreSessionActivity({ session_id: 'ses_r8', event: 'updated', title: 'local rename' });
+      await tick(15);
+      return vis({});
+    });
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    expect((await localStore.readLocalStoreWindow('ses_r8'))?.messages).toEqual([]);
+
+    // R9: Pulled rows past the tail extend coverage so readLocalStoreChat stays paintable.
+    await seedChat('ses_r9', [msgRow('r9m1', 'ses_r9', 1)], { cursor: 'cr9', incarnation: 'i1' });
+    apiFetch.mockResolvedValueOnce(Response.json(env({
+      session_id: 'ses_r9',
+      details_hidden: false,
+      has_more: false,
+      next_cursor: 'cr9_next',
+      changes: [{ message_id: 'r9m2', op: 'upsert', message: msgRow('r9m2', 'ses_r9', 2) }],
+    })));
+    await sync.syncLocalStoreRoom('ses_r9');
+    expect((await localStore.readLocalStoreChat('ses_r9'))?.messages.map((m) => m.id)).toEqual(['r9m1', 'r9m2']);
+
+    // R10: Plain 403 on a visible store wipes immediately.
+    apiFetch.mockResolvedValueOnce(Response.json({ code: 'forbidden' }, { status: 403 }));
+    await sync.runLocalStoreVisibilityCheck({ forceFresh: true, triggerSessionSyncOnDigestChange: false });
+    expect((await localStore.readLocalStoreWindow('ses_r9'))?.messages).toEqual([]);
   });
 });

@@ -4,8 +4,13 @@
 
 import { getLocalSnapshotPrincipal } from '../localSnapshots';
 
-const STORE_HIDDEN_KEY = 'avibe.local-store.hidden.v1';
-const STORE_SYNC_ENABLED_KEY = 'avibe.local-store.sync-enabled.v1';
+export const STORE_HIDDEN_KEY = 'avibe.local-store.hidden.v1';
+export const STORE_SYNC_ENABLED_KEY = 'avibe.local-store.sync-enabled.v1';
+/** Monotonic token bumped on every forget, purge, hide, or wipe so every tab
+ *  (including same-window dual instances) invalidates its in-memory `hot` set. */
+export const STORE_HOT_EPOCH_KEY = 'avibe.local-store.hot-epoch.v1';
+
+let hotSeq = 0;
 
 function readStorageKey(key: string): string | null {
   try {
@@ -39,6 +44,17 @@ export function setLocalStoreSyncEnabledMirror(reader: string | null): void {
 
 export function isLocalStoreSyncEnabledMirrored(reader: string | null): boolean {
   return Boolean(reader && readStorageKey(STORE_SYNC_ENABLED_KEY) === reader);
+}
+
+export function readLocalStoreHotEpoch(): string {
+  return readStorageKey(STORE_HOT_EPOCH_KEY) ?? '';
+}
+
+export function bumpLocalStoreHotEpoch(): string {
+  hotSeq += 1;
+  const next = `${Date.now()}:${hotSeq}:${Math.random().toString(36).slice(2, 8)}`;
+  writeStorageKey(STORE_HOT_EPOCH_KEY, next);
+  return next;
 }
 
 let authCheckHook: (() => Promise<void>) | null = null;

@@ -103,12 +103,17 @@ describe('local store coverage ranges', () => {
     expect(isRangeVerified(withFirstCursor[0])).toBe(false);
     expect(isRangeVerified(withFirstCursor[1])).toBe(true);
 
-    // An overlapping older page that extends below an unverified range stays unverified until the lower part is covered.
-    const unverifiedAll = markRangesUnverified(mergePageCoverage([], tailPage(1, 100), opts));
+    // Splitting an unverified range lets a long chat re-verify page by page after a reset:
+    // verifying [51, 100] splits off [1, 51] as unverified and keeps [51, 100] verified;
+    // then verifying [1, 51] merges cleanly into one verified [1, 100] range.
+    const unverifiedAll = markRangesUnverified(mergePageCoverage([], tailPage(1, 100, true), opts));
     expect(isRangeVerified(unverifiedAll[0])).toBe(false);
     const partialRevalidate = mergePageCoverage(unverifiedAll, tailPage(51, 100), opts);
+    expect(partialRevalidate).toHaveLength(2);
     expect(isRangeVerified(partialRevalidate[0])).toBe(false);
-    const fullRevalidate = mergePageCoverage(unverifiedAll, tailPage(1, 100, true), opts);
-    expect(isRangeVerified(fullRevalidate[0])).toBe(true);
+    expect(isRangeVerified(partialRevalidate[1])).toBe(true);
+    const secondPageRevalidate = mergePageCoverage(partialRevalidate, olderPage(1, 51, true), opts);
+    expect(secondPageRevalidate).toHaveLength(1);
+    expect(isRangeVerified(secondPageRevalidate[0])).toBe(true);
   });
 });

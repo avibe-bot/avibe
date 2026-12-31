@@ -119,7 +119,6 @@ export function mergePageCoverage(
     streamToken: atTail && tailClaim ? streamToken : null,
     verifiedAt: now,
   };
-  let mergedUnverified = false;
   const kept: CoverageRange[] = [];
   for (const range of ranges) {
     if (!overlaps(range, reach.low, reach.high, streamToken)) {
@@ -135,8 +134,32 @@ export function mergePageCoverage(
       && (range.from === null || compareKeys(range.from, reach.low) < 0);
     const extendsAbove = reach.high !== null
       && (tailHolds(range, streamToken) || (range.to !== null && compareKeys(range.to, reach.high) > 0));
-    if ((range.unverified === true || markExistingUnverified) && (extendsBelow || extendsAbove)) {
-      mergedUnverified = true;
+    const rangeIsUnverified = range.unverified === true || markExistingUnverified;
+    if (rangeIsUnverified) {
+      // Split an unverified range at the fresh verified page's reach instead of
+      // tainting the verified page: scrolling through a long chat after a reset
+      // can then re-verify it page by page.
+      if (extendsBelow && reach.first !== null) {
+        kept.push({
+          from: range.from,
+          to: reach.first,
+          atTail: false,
+          streamToken: null,
+          verifiedAt: range.verifiedAt,
+          unverified: true,
+        });
+      }
+      if (extendsAbove && reach.last !== null) {
+        kept.push({
+          from: reach.last,
+          to: range.to,
+          atTail: false,
+          streamToken: null,
+          verifiedAt: range.verifiedAt,
+          unverified: true,
+        });
+      }
+      continue;
     }
     merged = {
       from: minFrom(merged.from, range.from),
@@ -146,8 +169,28 @@ export function mergePageCoverage(
       verifiedAt: Math.min(merged.verifiedAt, range.verifiedAt),
     };
   }
-  if (mergedUnverified) merged = { ...merged, unverified: true };
   return [...kept, merged].sort(compareRanges);
+}
+
+/** Extend the newest stored range's upper bound to cover rows pulled by
+ *  `/api/sessions/:id/changes` once a pull finishes (`has_more: false`). */
+export function extendPulledTailCoverage(
+  ranges: readonly CoverageRange[],
+  maxKey: OrderKey,
+  { streamToken, streamLive }: { streamToken: string; streamLive: boolean },
+): CoverageRange[] {
+  if (ranges.length === 0) return [...ranges];
+  const lastIndex = ranges.length - 1;
+  const last = ranges[lastIndex]!;
+  if (last.to !== null && compareKeys(maxKey, last.to) <= 0) return [...ranges];
+  const updated: CoverageRange = {
+    ...last,
+    to: maxKey,
+    ...(streamLive && last.atTail && last.streamToken === streamToken
+      ? { atTail: true, streamToken }
+      : {}),
+  };
+  return [...ranges.slice(0, lastIndex), updated];
 }
 
 /** The ranges after a streamed row arrived. It extends the range whose tail

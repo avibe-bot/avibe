@@ -722,7 +722,16 @@ Cursors are opaque strings of the form `<incarnation>.<seq>`.
 The client runs backfill when it is idle and visible, on a connection the
 Network Information API does not report as metered, and under the Web Locks
 lease. When the API is missing, as on Safari, the reader's setting decides
-(decision D6). The steps are:
+(decision D6).
+
+**Current iPhone prefetch limit:** iOS WebKit (Safari, Home Screen web apps,
+and `WKWebView`) does not expose `navigator.connection`, so Web code cannot
+detect cellular metering or iOS Low Data Mode until the native iOS shell
+exposes a network-metering signal. Until then, idle warming relies on
+concurrency 1, the 1 s inter-read pause, >2 s response backoff, and the
+per-open cap (200 chats on remote origins, 8 on loopback).
+
+The steps are:
 
 1. Sync the session list (`/api/sync/sessions`): finish the snapshot pages if
    one is in progress, then pull incremental pages until `has_more` is false.

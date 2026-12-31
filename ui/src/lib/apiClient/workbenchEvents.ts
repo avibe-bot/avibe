@@ -23,6 +23,7 @@ import {
   startLocalStoreSync,
   syncLocalStoreNow,
 } from '../localStore/sync';
+import { isLocalStoreHidden } from '../localStore/syncBridge';
 import {
   hasNativeDeviceLinkV1,
   nativeDirectBaselineState,
@@ -177,7 +178,7 @@ export function createWorkbenchEventsController(
     if (evictInFlight) invalidateInFlightGets();
     noteLocalStoreStreamGap();
     clearLiveSessionTitles();
-    if (isLocalStoreSyncActive()) {
+    if (isLocalStoreSyncActive() || isLocalStoreHidden()) {
       void syncLocalStoreNow();
     }
     if (remoteReader || getShownExperiments() !== null) {
