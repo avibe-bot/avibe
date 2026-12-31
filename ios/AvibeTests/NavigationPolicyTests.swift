@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 import UserNotifications
 import XCTest
@@ -6005,8 +6006,9 @@ extension NavigationPolicyTests {
             ("avibe.bot's auth domains", [login, try url("https://auth.avibe.bot/auth/v1/callback"), callback, home], 3, true),
             ("through a sign-in provider", [login, authorize, try url("https://accounts.google.com/o/oauth2/auth"), callback, home], 4, false),
             ("through another site", [login, try url("https://example.com/r"), home], 2, false),
-            ("from the device confirmation", [try url("https://confirm.avibe.bot/"), try url("https://alice-app.avibe.bot/new-device/passkey")], 0, false),
-            ("through the device confirmation", [login, try url("https://confirm.avibe.bot/"), home], 2, false),
+            // The page goes back by a navigation of its own, not a redirect.
+            ("back from the device confirmation", [try url("https://alice-app.avibe.bot/new-device/passkey")], 0, true),
+            ("redirected through the device confirmation", [login, try url("https://confirm.avibe.bot/"), home], 2, false),
             ("through another instance on avibe.bot", [login, try url("https://evil.avibe.bot/"), home], 2, false),
             ("through the instance over http", [try url("http://alice-app.avibe.bot/"), home], 1, false),
             ("through a browser page", [try url("about:blank"), home], 1, false),
@@ -6021,6 +6023,50 @@ extension NavigationPolicyTests {
                 row.live, row.name
             )
         }
+    }
+
+    /// The page for a new device's passkey cannot be reached: the page that
+    /// sent there stays as it is, with the person's other ways in, and no
+    /// failure is shown over it.
+    @MainActor
+    func testADeviceConfirmationThatCannotBeReachedLeavesThePageThatSentThere() async throws {
+        let server = try LocalHTTPServer { request in
+            request.path == "/" ? .html("<!doctype html><title>waiting</title>") : .status(404)
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        // Nothing listens there: the load fails before any document of it.
+        let store = WKWebsiteDataStore.nonPersistent()
+        var nowhere = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: 1))
+        nowhere.matchDomains = ["confirm.avibe.bot"]
+        nowhere.allowFailover = false
+        store.proxyConfigurations = [nowhere]
+        var events: [RuntimeNavigationEvent] = []
+        var failures = 0
+        let controller = WebViewController(
+            instanceOrigin: origin,
+            websiteDataStore: store,
+            runtimeNavigationChanged: { events.append($0) },
+            didStartLoading: {},
+            didFinishLoading: {},
+            didFailLoading: { failures += 1 }
+        )
+        let window = host(controller)
+        defer { window.isHidden = true }
+        try await waitUntil { events.contains { $0.stage == .finished } }
+        let webView = try primaryWebView(of: controller)
+        events.removeAll()
+
+        _ = try await webView.evaluateJavaScript("location.assign('https://confirm.avibe.bot/#do=prove'); 0")
+        try await waitUntil { events.contains { $0.stage != .started } }
+        XCTAssertEqual(events, [
+            RuntimeNavigationEvent(stage: .started, destination: .deviceConfirmation),
+            RuntimeNavigationEvent(stage: .cancelled, destination: .deviceConfirmation),
+        ])
+        XCTAssertEqual(failures, 0)
+        let title = try await webView.evaluateJavaScript("document.title") as? String
+        XCTAssertEqual(title, "waiting")
     }
 
     /// The first open after a fresh sign-in, end to end: the instance sends

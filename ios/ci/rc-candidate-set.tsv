@@ -160,6 +160,7 @@ AvibeTests	DirectPathAppTests	testPrimaryNavigationAwayRevokesPendingScheduleAut
 AvibeTests	DirectPathAppTests	testProvisionalNavigationRevokesScheduleAuthorityBeforeURLChanges	BOUNDARY_CONFIRMED	8.6	native authority revoked on navigation
 AvibeTests	DirectPathAppTests	testSameOriginPopupCannotUsePrimaryRuntimeScheduleAuthority	BOUNDARY_CONFIRMED	3.9	page cannot use native functions it was not granted
 AvibeTests	DirectPathAppTests	testSameOriginReturnDoesNotReviveARequestRevokedAtProvisionalStart	BOUNDARY_CONFIRMED	41.3	revoked request stays revoked (65 s)
+AvibeTests	DirectPathAppTests	testTheDeviceConfirmationKeepsTheOpenSettledThereAndBack	BOUNDARY_CONFIRMED	0.1	a person confirming a new device must not lose the page
 AvibeTests	DirectPathAppTests	testWithTheChannelOnTheOldBridgeNeedsAVerifiedLegacyDocument	BOUNDARY_CONFIRMED	12.7	device-link admission: with the channel on, the old bridge refuses a marked binding and a document that was never verified
 AvibeTests	DirectRendezvousFetcherTests	testAPageCannotAnswerInTheInstancesPlaceOrMoveTheRequest	RETAIN_NOT_AUTOMATIC	3.0	Page script (including a Show Page on the instance origin) cannot forge the dial instructions. A forged offer would steer the direct transport to a page-chosen endpoint, but it would still carry only TLS for the instance name, which WebKit validates; no session or credential is exposed. Defence in depth; reconsider if the owner counts page-steered native dialling as a native function not granted.
 AvibeTests	DirectRendezvousFetcherTests	testAServiceWorkerThatControlsTheDocumentAtAnyMomentIsRefused	RETAIN_NOT_AUTOMATIC	1.3	Same forgery guard against a service worker, with a stand-in worker (none can exist today, next test). Same reasoning: no credential loss.
@@ -422,6 +423,7 @@ AvibeTests	NativePushCoordinatorTests	testUnsubscribeRetriesThePersistedConcrete
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeRetryingAPendingRevokeKeepsItsReason	RETAIN_NOT_AUTOMATIC	0.0	Reason bookkeeping on unsubscribe retry.
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeScopesTheRecordToAccountAndInstanceOrigin	BOUNDARY_CONFIRMED	0.0	Turning notifications off on one instance revokes only that instance/account's registration, not another account's or instance's.
 AvibeTests	NavigationPolicyTests	testADepartedAddressIsRemovedOnlyAfterTwoAnswersADayApart	BOUNDARY_CONFIRMED	0.0	main path / document-trust boundary
+AvibeTests	NavigationPolicyTests	testADeviceConfirmationThatCannotBeReachedLeavesThePageThatSentThere	BOUNDARY_CONFIRMED	2.0	a person confirming a new device must not lose the page
 AvibeTests	NavigationPolicyTests	testALiveDocumentCountsOnlyOnPositiveEvidence	BOUNDARY_CONFIRMED	16.7	device-link admission: a document is live only on positive evidence (200 for a Workbench URL, no redirect, no service worker)
 AvibeTests	NavigationPolicyTests	testAccountCoversTheRuntimeUntilASwitchOrLogoutReleasesIt	BOUNDARY_CONFIRMED	31.8	main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testAuthenticationOriginsStayInWebViewWithoutBroadSubdomainMatching	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
@@ -431,6 +433,7 @@ AvibeTests	NavigationPolicyTests	testNativeBridgeIsDiscoverableOnlyInTheInstance
 AvibeTests	NavigationPolicyTests	testNativeBridgePolicyRequiresTheInstanceMainFrame	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	NavigationPolicyTests	testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive	BOUNDARY_CONFIRMED	13.5	device-link admission: only a live commit, or a cached page the instance served again with the same bytes, counts as live
 AvibeTests	NavigationPolicyTests	testOnlyTheDepartedAddressesStorageIsRemoved	BOUNDARY_CONFIRMED	12.3	main path / document-trust boundary
+AvibeTests	NavigationPolicyTests	testTheDeviceConfirmationStaysInTheViewAndIsNoSignIn	BOUNDARY_CONFIRMED	0.0	exact origin only, no bridge, no sign-in
 AvibeTests	NotificationCenterQueueTests	testAValueWaitsForEveryEarlierCall	RETAIN_NOT_AUTOMATIC	0.1	Functional check that NotificationCenterQueue.value runs off the main thread after earlier queued calls.
 AvibeTests	NotificationCenterQueueTests	testTheTestHostStartsNothingLive	BOUNDARY_CONFIRMED	0.0	Opus review: only check that the shipped App starts App Lock/Health sync at launch (AvibeApp.swift:31-33,117); regression = App Lock user opens unlocked
 AvibeTests	NotificationCenterQueueTests	testTheUnsentNoticeIsScheduledAndRemovedInCallOrderOffTheMainThread	RETAIN_NOT_AUTOMATIC	0.1	Functional check that VoiceCaptureFailureNotification schedules/removes notifications in FIFO order off the main thread without blocking UI.

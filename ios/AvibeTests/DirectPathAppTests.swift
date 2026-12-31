@@ -4156,7 +4156,14 @@ final class DirectPathAppTests: XCTestCase {
                     )
                 }
             }
-            go(before + there)
+            if name == "from a loaded page" {
+                // It could not be reached: the page that sent there stays.
+                go(before + [(.started, .deviceConfirmation), (.cancelled, .deviceConfirmation)])
+                XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded, name)
+                go(there)
+            } else {
+                go(before + there)
+            }
             timing.advance(by: .seconds(600))
             XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded, name)
             XCTAssertNil(app.runtimeOpenAttempt?.deadline, name)
@@ -7856,6 +7863,17 @@ final class DirectPathAppTests: XCTestCase {
     /// the instance again.
     @MainActor
     func testARevertOverASignInPageLeavesThePage() async throws {
+        try await revertLeavesThePage(at: .authentication)
+    }
+
+    /// The same for the page of a new device's passkey.
+    @MainActor
+    func testARevertOverTheDeviceConfirmationLeavesThePage() async throws {
+        try await revertLeavesThePage(at: .deviceConfirmation)
+    }
+
+    @MainActor
+    private func revertLeavesThePage(at page: NavigationDestination) async throws {
         let transport = StandInDirectTransport()
         let app = try await makeApp(directTransport: transport)
         let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
@@ -7868,7 +7886,7 @@ final class DirectPathAppTests: XCTestCase {
         let target = try XCTUnwrap(transport.selections.last)
         let opened = try XCTUnwrap(app.runtimeOpenAttempt).id
         app.handleRuntimeNavigation(
-            RuntimeNavigationEvent(stage: .committed, destination: .authentication),
+            RuntimeNavigationEvent(stage: .committed, destination: page),
             attemptID: opened,
             runtime: runtime
         )
@@ -7888,6 +7906,17 @@ final class DirectPathAppTests: XCTestCase {
     /// again only when the view is back on the instance.
     @MainActor
     func testADropOverASignInPageReopensOnlyWhenTheInstanceIsBack() async throws {
+        try await dropReopensWhenTheInstanceIsBack(from: .authentication)
+    }
+
+    /// The same for the page of a new device's passkey.
+    @MainActor
+    func testADropOverTheDeviceConfirmationReopensOnlyWhenTheInstanceIsBack() async throws {
+        try await dropReopensWhenTheInstanceIsBack(from: .deviceConfirmation)
+    }
+
+    @MainActor
+    private func dropReopensWhenTheInstanceIsBack(from page: NavigationDestination) async throws {
         let transport = StandInDirectTransport()
         let app = try await makeApp(directTransport: transport)
         let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
@@ -7903,14 +7932,14 @@ final class DirectPathAppTests: XCTestCase {
         try await Task.sleep(for: .seconds(1))
         let opened = try XCTUnwrap(app.runtimeOpenAttempt).id
         app.handleRuntimeNavigation(
-            RuntimeNavigationEvent(stage: .committed, destination: .authentication),
+            RuntimeNavigationEvent(stage: .committed, destination: page),
             attemptID: opened,
             runtime: runtime
         )
 
         transport.report(.lost(.idle), for: target)
         // Past the controller's own 10 s for the link to come back: the
-        // drop is counted, and nothing is opened over the sign-in page.
+        // drop is counted, and nothing is opened over that page.
         try await Task.sleep(for: .seconds(13))
         XCTAssertEqual(app.runtimeOpenAttempt?.id, opened)
         XCTAssertEqual(store.preference(accountID: "account-1", origin: instance.serialized).mode, .direct)

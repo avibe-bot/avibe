@@ -1187,8 +1187,11 @@ passkey, and remains manual.
 waits sends the view to `https://confirm.avibe.bot`, which goes back to the
 instance by itself. `NavigationPolicy` keeps that one origin in the main view as
 `.deviceConfirmation`: neither a sign-in of avibe.bot nor a page of the instance,
-without the bridge, and a way through it counts toward no live document. The page
-offers this way only where the shell says `capabilities.newDevicePasskey >= 1`.
+without the bridge. A redirect through it counts toward no live document; its own
+way back is a new navigation of the instance and counts like any. When it cannot
+be reached, the page that sent there stays, with the person's other ways in, and
+says so itself. That page offers this way only where the shell says
+`capabilities.newDevicePasskey >= 1`.
 The domain's `apple-app-site-association` has to be online before a build with
 this entry is installed: Apple's cache can hold its absence for a day.
 
