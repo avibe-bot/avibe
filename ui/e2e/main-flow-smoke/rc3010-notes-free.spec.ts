@@ -196,7 +196,7 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
     rows.push({ id: '首屏1', verdict: 'yes', evidence: 'Clicking + -> 歪比 opens a new partner topic and answers inside it', screenshot: sF1 });
 
     // 不同1: 「⋯」最下面红色「急停」
-    const convMenuBtn = page.locator('main button[aria-label*="对话"], main button[aria-label*="操作"], main button[aria-label*="更多"], main header button').last();
+    const convMenuBtn = page.locator('main button[aria-label*="对话操作"], main button[aria-label*="对话"], main button[aria-label*="更多"]').locator('visible=true').first();
     await convMenuBtn.click();
     const menuPop = page.locator('[data-radix-popper-content-wrapper]').last();
     const menuText = await menuPop.innerText().catch(() => '');
@@ -209,7 +209,7 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
     await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 15_000 });
     await sendMsg(page, 'FTM_MAIN_HELLO 主伙伴第一句用来测引用待办表情');
     await waitStandin(page, 'FTM_MAIN_HELLO');
-    const replyBubble = page.locator('main [data-message-bubble]').filter({ hasText: 'FTM_MAIN_HELLO' }).first();
+    const replyBubble = page.locator('main [data-message-bubble]').filter({ hasText: /FTM_(?:PARTNER_)?REPLY::[^\n]*FTM_MAIN_HELLO/ }).first();
     await expect(replyBubble).toBeVisible({ timeout: 15_000 });
     await replyBubble.click();
     const bar = page.locator('[data-message-bar][role="toolbar"]').first();
@@ -251,7 +251,7 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
     await sendMsg(page, 'FTM_PROMOTE_ORDINARY 这段普通对话马上要变成伙伴');
     await waitStandin(page, 'FTM_PROMOTE_ORDINARY');
     // Open conversation ⋯ menu -> click 变成伙伴
-    const ordMore = page.locator('main button[aria-label*="更多"], main button[aria-label*="操作"], main header button').last();
+    const ordMore = page.locator('main button[aria-label*="对话操作"], main button[aria-label*="对话"], main button[aria-label*="更多"]').locator('visible=true').first();
     await ordMore.click();
     const promoteMenu = page.locator('[data-radix-popper-content-wrapper] button, [role="menuitem"]').filter({ hasText: /变成伙伴/ }).first();
     const promoteOffered = (await promoteMenu.count()) > 0 && (await promoteMenu.isVisible());

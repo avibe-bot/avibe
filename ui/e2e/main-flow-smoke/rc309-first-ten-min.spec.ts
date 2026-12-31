@@ -306,19 +306,23 @@ async function fillCustomApiKeyInDialog(
   let heldWaitStatusText: string | undefined;
   let releaseReceipt: Record<string, unknown> | undefined;
   if (holdReleaseHook) {
-    // Release lead /53642 & sesqrvzyf36n7/53655 rule:
-    // Observe for a bounded 8s while engine download stays held (record whether dialog closed while held
-    // and what waiting wording is shown), THEN release engine download and verify dialog closes by itself!
-    await page.waitForTimeout(8_000);
-    closedWhileEngineHeld = (await urlInput.count()) === 0;
-    const heldSnap = await captureScreen(page, outDir, `${prefix}-while-engine-still-held`);
+    // Engine lead /53796 & release lead /53798 true #7239 / 新11 proof (WITHOUT VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH!):
+    // While the real engine download crawls at 20 KB/s via HTTPS_PROXY, the Add API Key form MUST close BY ITSELF
+    // (~0.4s) and show the saved key BEFORE we unthrottle the download!
+    await expect(
+      urlInput,
+      '#7239 / 新11: Add API Key dialog MUST close by itself while real engine download is still crawling at 20 KB/s',
+    ).toHaveCount(0, { timeout: 20_000 });
+    closedWhileEngineHeld = true;
+    const heldSnap = await captureScreen(page, outDir, `${prefix}-saved-while-engine-still-downloading`);
     heldWaitStatusText = heldSnap.text.slice(0, 800);
+    // Now unthrottle the live TCP download (RATE=0) so the real engine finishes at full speed!
     releaseReceipt = await holdReleaseHook();
   }
 
   // Wait for the Add API Key form itself (urlInput) to disappear — in Setup the dialog closes completely,
   // while in Settings -> Models it closes and immediately opens the new Provider Detail dialog!
-  await expect(urlInput, 'Add API Key form must close after saving valid standin key (and releasing held engine if held)').toHaveCount(0, { timeout: 120_000 });
+  await expect(urlInput, 'Add API Key form must close after saving valid standin key').toHaveCount(0, { timeout: 90_000 });
   await page.waitForTimeout(400);
   if ((await page.locator('[role="dialog"]').count()) > dialogsBefore) {
     await captureScreen(page, outDir, `${prefix}-post-save-detail-dialog`);

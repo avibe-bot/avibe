@@ -22,7 +22,7 @@ import re
 import shutil
 import signal
 import socket
-import ssl
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -81,120 +81,101 @@ def _extract_last_tool_result_text(body: dict[str, Any]) -> str | None:
     return None
 
 
-class EngineHoldProxy:
-    """Loopback HTTPS server holding the REAL Model Hub engine archive until released (proves #7239)."""
+class ThrottleLineProxy:
+    """Loopback HTTPS CONNECT proxy (modeled on row17/line.py) throttling ONLY engine download hosts.
 
-    def __init__(self, work_dir: Path, archive_path: Path, manifest_data: dict[str, Any], platform_key: str) -> None:
-        self.work_dir = work_dir
-        self.archive_path = archive_path
-        self.archive_bytes = archive_path.read_bytes()
-        self.port = _free_port()
+    Uses Avibe's 100% real production engine lifecycle road (ZERO VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH,
+    ZERO custom SSL_CERT_FILE!). While rate_bps > 0, engine hosts crawl at ~20 KB/s so the API key dialog
+    is submitted & closes BY ITSELF while the real engine download is genuinely still in flight (#7239 / 新11).
+    Calling release() sets rate_bps = 0 so the live download finishes at full speed!
+    """
+
+    SLOW_HOSTS = ("dl.avibe.bot", "github.com", "githubusercontent.com")
+
+    def __init__(self, initial_rate_bps: int = 20000) -> None:
+        self.rate_bps = initial_rate_bps
         self.released = threading.Event()
         self.request_seen = threading.Event()
         self.requests_count = 0
-        self.ca_bundle_path = work_dir / "engine_proxy_ca_bundle.pem"
-        self.cert_path = work_dir / "engine_proxy_cert.pem"
-        self.key_path = work_dir / "engine_proxy_key.pem"
-        self.manifest_path = work_dir / "cliproxyapi_hold_manifest.json"
-        self._httpd: ThreadingHTTPServer | None = None
+        self.passed: list[tuple[str, int, float]] = []
+        self._lock = threading.Lock()
+        self._server: socketserver.ThreadingTCPServer | None = None
         self._thread: threading.Thread | None = None
-
-        # Generate self-signed cert for 127.0.0.1 and build combined CA bundle (system CAs + our cert)
-        subprocess.run([
-            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", str(self.key_path), "-out", str(self.cert_path),
-            "-days", "1", "-subj", "/CN=127.0.0.1",
-            "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        sys_ca_parts: list[bytes] = []
-        for cand in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"):
-            if Path(cand).is_file():
-                sys_ca_parts.append(Path(cand).read_bytes())
-                break
-        try:
-            import certifi
-            sys_ca_parts.append(Path(certifi.where()).read_bytes())
-        except Exception:
-            pass
-        sys_ca_parts.append(self.cert_path.read_bytes())
-        self.ca_bundle_path.write_bytes(b"\n".join(sys_ca_parts) + b"\n")
-
-        # Rewrite ONLY the target platform's archive URL to https://127.0.0.1:<port>/engine.tar.gz (exact sha256/size preserved!)
-        m = json.loads(json.dumps(manifest_data))
-        assets = m.get("assets") or m.get("platforms") or []
-        if isinstance(assets, list):
-            matched = [a for a in assets if isinstance(a, dict) and a.get("platform") == platform_key]
-            if not matched:
-                raise RuntimeError(f"Platform {platform_key} not in engine manifest list: {[a.get('platform') for a in assets if isinstance(a, dict)]}")
-            matched[0]["url"] = f"https://127.0.0.1:{self.port}/engine.tar.gz"
-        elif isinstance(assets, dict) and platform_key in assets:
-            assets[platform_key]["url"] = f"https://127.0.0.1:{self.port}/engine.tar.gz"
-        else:
-            raise RuntimeError(f"Platform {platform_key} not in engine manifest")
-        self.manifest_path.write_text(json.dumps(m, indent=2), encoding="utf-8")
+        self.proxy_url = ""
 
     def start(self) -> None:
         proxy = self
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, fmt: str, *a: Any) -> None:
-                pass
-
-            def do_HEAD(self) -> None:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/gzip")
-                self.send_header("Content-Length", str(len(proxy.archive_bytes)))
-                self.end_headers()
-
-            def do_GET(self) -> None:
-                proxy.requests_count += 1
-                proxy.request_seen.set()
-                total = len(proxy.archive_bytes)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/gzip")
-                self.send_header("Content-Length", str(total))
-                self.end_headers()
-                # Trickle first 64 KiB immediately so progress UI enters active downloading state,
-                # then HOLD until Playwright calls /__control/release-engine (capped at 120s safety)!
-                head = min(65536, total)
+        class LineHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    piece = self.request.recv(4096)
+                    if not piece:
+                        return
+                    head += piece
+                first_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                parts = first_line.split()
+                if len(parts) < 2 or parts[0].upper() != "CONNECT":
+                    return
+                host, port_s = parts[1].rsplit(":", 1)
+                is_slow = host.endswith(proxy.SLOW_HOSTS)
+                if is_slow:
+                    with proxy._lock:
+                        proxy.requests_count += 1
+                    proxy.request_seen.set()
                 try:
-                    self.wfile.write(proxy.archive_bytes[:head])
-                    self.wfile.flush()
-                    off = head
-                    # Trickle 16 KiB every 4s while held so urllib's 60s socket read timeout never trips!
-                    hold_deadline = time.monotonic() + 120.0
-                    while not proxy.released.is_set() and time.monotonic() < hold_deadline and off < total - 262144:
-                        if proxy.released.wait(timeout=4.0):
-                            break
-                        nxt = min(off + 16384, total - 262144)
-                        self.wfile.write(proxy.archive_bytes[off:nxt])
-                        self.wfile.flush()
-                        off = nxt
-                    view = memoryview(proxy.archive_bytes)[off:]
-                    step = 262144
-                    for idx in range(0, len(view), step):
-                        self.wfile.write(view[idx : idx + step])
-                        self.wfile.flush()
-                except Exception:
+                    with socket.create_connection((host, int(port_s)), 30) as far:
+                        self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+
+                        def _up() -> None:
+                            try:
+                                while chunk := self.request.recv(65536):
+                                    far.sendall(chunk)
+                            except OSError:
+                                pass
+
+                        threading.Thread(target=_up, daemon=True).start()
+                        total, opened = 0, time.monotonic()
+                        while True:
+                            r_bps = proxy.rate_bps if is_slow else 0
+                            chunk_sz = 4096 if r_bps else 65536
+                            data = far.recv(chunk_sz)
+                            if not data:
+                                break
+                            self.request.sendall(data)
+                            total += len(data)
+                            if r_bps > 0:
+                                delay = len(data) / float(r_bps)
+                                proxy.released.wait(timeout=delay)
+                        with proxy._lock:
+                            proxy.passed.append((host, total, round(time.monotonic() - opened, 1)))
+                except OSError:
                     pass
 
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.key_path))
-        self._httpd.socket = ctx.wrap_socket(self._httpd.socket, server_side=True)
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        class ThreadedProxyServer(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+            def handle_error(self, *args: Any) -> None:
+                pass
+
+        self._server = ThreadedProxyServer(("127.0.0.1", 0), LineHandler)
+        port = int(self._server.server_address[1])
+        self.proxy_url = f"http://127.0.0.1:{port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
     def release(self) -> None:
+        self.rate_bps = 0
         self.released.set()
 
     def stop(self) -> None:
-        self.released.set()
-        if self._httpd is not None:
-            self._httpd.shutdown()
-            self._httpd.server_close()
-            self._httpd = None
+        self.release()
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
 
 
 class FirstTenMinStandin:
@@ -458,42 +439,11 @@ class FirstTenMinController:
         self.port = 5123
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.standin = FirstTenMinStandin(poison_reply=poison_reply)
-        self.engine_proxy: EngineHoldProxy | None = None
+        self.engine_proxy: ThrottleLineProxy | None = None
 
         if hold_engine:
-            self._setup_engine_hold_proxy(vibe_python=vibe_python, engine_cache_dir=engine_cache_dir)
-
-    def _setup_engine_hold_proxy(self, *, vibe_python: str | None, engine_cache_dir: str | None) -> None:
-        # Read cliproxyapi_manifest.json from the installed wheel (or checkout) and pre-fetch real archive!
-        py_exec = vibe_python or sys.executable
-        manifest_raw = subprocess.check_output(
-            [py_exec, "-c", "import importlib.resources as r; print(r.files('vibe.model_hub_runtime').joinpath('cliproxyapi_manifest.json').read_text('utf-8'))"],
-            cwd="/tmp", text=True, timeout=30,
-        )
-        manifest = json.loads(manifest_raw)
-        plat_key = "linux-amd64"
-        assets = manifest.get("assets") or manifest.get("platforms") or []
-        if isinstance(assets, list):
-            matched = [a for a in assets if isinstance(a, dict) and a.get("platform") == plat_key]
-            if not matched:
-                raise RuntimeError(f"Platform {plat_key} not in engine manifest list")
-            asset = matched[0]
-        else:
-            asset = assets[plat_key]
-        url = asset["url"]
-        sha = asset["sha256"]
-        size = int(asset.get("size_bytes") or asset.get("size"))
-
-        cache_dir = Path(engine_cache_dir) if engine_cache_dir else (self.work_dir / "engine_cache")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        arc = cache_dir / f"engine-{sha[:12]}.tar.gz"
-        if not (arc.is_file() and arc.stat().st_size == size and hashlib.sha256(arc.read_bytes()).hexdigest() == sha):
-            urllib.request.urlretrieve(url, arc)
-            if arc.stat().st_size != size or hashlib.sha256(arc.read_bytes()).hexdigest() != sha:
-                raise RuntimeError("Downloaded real engine archive failed sha256/size verification")
-
-        self.engine_proxy = EngineHoldProxy(self.work_dir, arc, manifest, plat_key)
-        self.engine_proxy.start()
+            self.engine_proxy = ThrottleLineProxy(initial_rate_bps=20000)
+            self.engine_proxy.start()
 
     def _vibe_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -503,9 +453,13 @@ class FirstTenMinController:
         env["HOME"] = str(self.home_dir)
         env["VIBE_UI_OPEN_BROWSER"] = "0"
         env["AVIBE_MODELS_DEV_URL"] = f"{self.standin.base_url}/models-dev.json"
+        env.pop("VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH", None)
+        env.pop("VIBE_MODEL_HUB_ENGINE_MANIFEST_URL", None)
         if self.engine_proxy is not None:
-            env["VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH"] = str(self.engine_proxy.manifest_path)
-            env["SSL_CERT_FILE"] = str(self.engine_proxy.ca_bundle_path)
+            env["HTTPS_PROXY"] = self.engine_proxy.proxy_url
+            env["https_proxy"] = self.engine_proxy.proxy_url
+            env["NO_PROXY"] = "127.0.0.1,localhost"
+            env["no_proxy"] = "127.0.0.1,localhost"
         env.pop("PYTHONPATH", None)
         return env
 
