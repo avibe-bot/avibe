@@ -2868,9 +2868,10 @@ class VibeyAgent(BaseAgent):
                 notice="" if prefix else f"[The folder {unavailable} does not answer. Its AGENTS.md and Skills could not be read.]",
             )
             # Defer the normal PATH check to the command's own folder read.
-            # A busy workspace cannot tell us whether Git is missing.
+            # A busy or silent workspace cannot tell us whether Git is missing,
+            # and it may answer again long before this Turn ends.
             return _FolderInputs(sections, None, (), self._turn_environment(request, None), False,
-                                 key if prefix else None, prefix, defer_command_path=saved_only)
+                                 key if prefix else None, prefix, defer_command_path=True)
 
         unavailable = cwd
         try:

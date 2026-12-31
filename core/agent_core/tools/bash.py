@@ -355,7 +355,7 @@ class BashTool:
             exists, accessible = os.path.isdir(ctx.cwd), os.access(ctx.cwd, os.X_OK)
             env = ctx.env
             if exists and accessible and ctx.defer_command_path:
-                # Reusing a prompt during writeback skipped the PATH check.
+                # A prompt made while the folder was busy or silent skipped the PATH check.
                 # Do it under this same folder deadline, before any launch.
                 from core.agent_path import prepend_managed_tools_to_path
                 env = dict(ctx.env)
