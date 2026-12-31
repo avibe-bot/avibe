@@ -17,6 +17,7 @@ import pytest
 
 from core.handlers.model_hub.classification import classify_outcome
 from core.handlers.model_hub.retry import quota_reset_evidence
+from core.speaking_texts import UNHEARD_LINE
 from tests.e2e.test_model_hub_engine_contract import _antigravity_grant, _await
 from tests.e2e.test_model_hub_refused_key import _ok
 from tests.e2e.test_model_hub_runtime import _engine_app, _install_engine, _isolated_engine_adapter
@@ -30,6 +31,7 @@ MODEL = "gemini-3-flash"
 # Longer than the shortest rest of a used-up Source (300 s), so Google's own time decides.
 RESET_SECONDS = 320
 CUT_FACT = "ran out before it finished"  # The continuation's own sentence (storage/quota_continuations.py).
+NOT_SAID = UNHEARD_LINE.partition("{")[0]  # What a Turn is asked once more that only wrote its answer (core/closing_slip.py).
 
 
 def _used_up(delay: str) -> dict:
@@ -178,6 +180,11 @@ class _GoogleChat:
         return [source["state"] for source in _ok(self.client.get("/api/models/sources"))["sources"]]
 
 
+def _asked_to_say_it(body):
+    """Whether this request is that second one. The line stays in the memory, so only the newest input tells."""
+    return NOT_SAID in json.dumps(json.loads(body)["contents"][-1], ensure_ascii=False)
+
+
 def _moment(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
@@ -251,7 +258,9 @@ def test_a_person_who_writes_in_the_waiting_chat_asks_google_once(tmp_path, mode
         # His own answer, and after it the cut work, by itself and long before the time Google had named.
         _await(lambda: len(chat.rows("result")) == 2, what="his answer and the cut work", seconds=120)
         time.sleep(5)
-        assert len(chat.rows("result")) == 2 and len(questions()) == 2, app.diagnostics()
-        his, cut_work = questions()
+        # The stand-in only writes its answers, so behind each comes the request to say it. Nothing else is asked twice.
+        assert [_asked_to_say_it(body) for body in questions()] == [False, True, False, True], app.diagnostics()
+        assert len(chat.rows("result")) == 2, app.diagnostics()
+        his, _, cut_work, _ = questions()
         assert "and now" in his and CUT_FACT not in his and CUT_FACT in cut_work, app.diagnostics()
         assert chat.session()["agent_status"] == "idle" and len(chat.rows("notify")) == 2, app.diagnostics()
