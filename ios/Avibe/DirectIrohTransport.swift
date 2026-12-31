@@ -932,7 +932,11 @@ final class DirectIrohTransport {
                     // name's own yes does that.
                     publicWord = .current
                     memoryBeganAt = nil
+                    wordTimer?.cancel()
+                    wordTimer = nil
                     dialSource = .answer
+                    // The link passes to the live path: it is held no more.
+                    held = nil
                     install(waiting.link, under: accepted, source: .answer)
                     scheduleFetch(after: max(
                         timing.refreshRetrySeconds,

@@ -3402,9 +3402,21 @@ final class DirectIrohTransportTests: XCTestCase {
         // The seven days and the quarter of an hour are the public name's: a rendezvous answer
         // moves neither.
         XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "remember boot:1"])
+        // Codex on ec5619f4: the link has passed to the live path and is held no more. The
+        // public name's yes installs nothing a second time: the stream opened before it lives on.
+        XCTAssertFalse(harness.transport.holdsPathForPublicWord)
+        let stream = try await harness.transport.openStream(for: harness.tag("boot:1"))
+        memory.asked[0].resolve(.current)
+        try await eventually("its yes is kept") { memory.events.last == "confirmed" }
+        XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+        let again = try await harness.transport.openStream(for: harness.tag("boot:1"))
+        again.cancel()
+        stream.cancel()
+        XCTAssertTrue(harness.scheduler.fire(300))
+        try await eventually("the public name is asked again") { memory.asked.count == 2 }
 
         // And it does not stand for the public name's word: its no still closes the path.
-        memory.asked[0].resolve(.another)
+        memory.asked[1].resolve(.another)
         try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
         XCTAssertEqual(memory.events.suffix(2), ["reject", "reload"])
     }
