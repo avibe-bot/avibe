@@ -1576,7 +1576,7 @@ AvibeTests	TurnActivityTests	testSelectionChangeWhileTurnFetchSuspendedCannotCre
 AvibeTests	TurnActivityTests	testSelectionSwitchClearsObservationAndEndsOldInstanceCard	GATING	0.0	instance switch boundary (promoted with shipsLockScreenProgress=true)
 AvibeTests	TurnActivityTests	testServiceUnavailablePreservesCardAndForegroundRetries	NIGHTLY	0.0	lock-screen progress is switched off
 AvibeTests	TurnActivityTests	testStalePrefetchCannotReplaceNewObservation	NIGHTLY	0.0	lock-screen progress is switched off
-AvibeTests	TurnActivityTests	testStartKeepsNamesLocalAndRegistersOnlyContractFields	NIGHTLY	0.0	lock-screen progress is switched off
+AvibeTests	TurnActivityTests	testStartKeepsNamesLocalAndRegistersOnlyContractFields	GATING	0.0	no chat title on new cards and local-only names boundary (promoted with shipsLockScreenProgress=true)
 AvibeTests	TurnActivityTests	testStoppedGetForOldTokenCannotRetireNewRegistration	NIGHTLY	0.0	lock-screen progress is switched off
 AvibeTests	TurnActivityTests	testStoppedPutForOldTokenCannotRetireQueuedReplacement	NIGHTLY	0.0	lock-screen progress is switched off
 AvibeTests	TurnActivityTests	testSwitchedOffTheCoordinatorEndsRunningCardsAtLaunchAndInTheForeground	NIGHTLY	0.0	lock-screen progress is switched off

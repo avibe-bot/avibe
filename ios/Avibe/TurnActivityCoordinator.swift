@@ -740,7 +740,13 @@ final class TurnActivityCoordinator {
         starting = true
         let generation = epoch
         let displaced = activities()
-        let oldRecords = Array(ledger.records.values)
+        let displacedIDs = Set(displaced.map(\.id))
+        // Leave already-missing partner rows (whether mid-GET or waiting to retry
+        // an offline/5xx swipe check) untouched so starting another partner never
+        // overwrites a pending swipe check with `DELETE replaced`.
+        let oldRecords = ledger.records.values.filter {
+            !($0.isPartner && (dismissalCheckingIDs.contains($0.id) || !displacedIDs.contains($0.id)))
+        }
         let activity: any TurnActivityHandle
         let requestedAt = Int(now().timeIntervalSince1970)
         // Authoritative partner mode requires the home to confirm `partner: true`
@@ -773,8 +779,11 @@ final class TurnActivityCoordinator {
         }
         // Persist retirement together with the replacement. Even if the process
         // exits before end(), an old card cannot register or accept a suspended
-        // GET; its captured row is only used for best-effort DELETE.
-        ledger.records.removeAll()
+        // GET; its captured row is only used for best-effort DELETE. Retained
+        // partner swipe-check rows stay in the ledger for their next retry.
+        for old in oldRecords {
+            ledger.records.removeValue(forKey: old.id)
+        }
         let record = Record(id: activity.id, target: observation.target, sessionID: observation.sessionID,
                             turnID: turn.id, registrationID: registrationID, requestedAt: requestedAt,
                             isPartner: isPartner)
@@ -1213,21 +1222,28 @@ final class TurnActivityCoordinator {
         // Always check with the home before treating a missing/dismissed partner
         // card as a user swipe, even when `registeredAt` is nil (a lost PUT
         // response or token rotation clears `registeredAt` while the home can
-        // still end the card via APNs). `tracking` or `404` (home never had a
-        // row) means the user swiped -> suppress for one hour; `ended`/`stopped`
-        // or no answer avoids suppression ("a card too many is the smaller harm").
+        // still end the card via APNs). Only a real answer (`404`, or `200` with
+        // `activity.status`) retires the ledger row: `tracking` or `404`
+        // suppresses for one hour; `ended`/`stopped` clears without suppressing.
+        // Thrown errors, WebKit status `0`, `401`, `5xx`/tunnel errors, or
+        // malformed answers keep the row so the next foreground retries (bounded
+        // by `reconcile`'s 8-hour ceiling).
         guard let response = try? await request(current.target, "GET", Self.base + "/" + current.id, nil) else {
             return
         }
-        ledger.records.removeValue(forKey: current.id)
         if response.status == 404 {
+            ledger.records.removeValue(forKey: current.id)
             ledger.dismissedPartners[key] = Int(now().timeIntervalSince1970)
             save()
             return
         }
         guard response.status == 200,
               let activity = response.json?["activity"] as? [String: Any],
-              activity["status"] as? String == "tracking" else {
+              let status = activity["status"] as? String else {
+            return
+        }
+        ledger.records.removeValue(forKey: current.id)
+        guard status == "tracking" else {
             save()
             return
         }

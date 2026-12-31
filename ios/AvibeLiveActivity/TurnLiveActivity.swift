@@ -119,7 +119,20 @@ struct TurnActivityFace: View {
 
     var body: some View {
         face
-            .modifier(CompactFaceAccessibility(name: accessibilityName))
+            .modifier(CompactFaceAccessibility(name: accessibilityName, identifier: faceAccessibilityIdentifier))
+    }
+
+    private var faceAccessibilityIdentifier: String {
+        guard attributes.isPartner, let avatar = attributes.partnerAvatar else {
+            return "TurnActivityFace.mark"
+        }
+        switch avatar {
+        case .mascot: return "TurnActivityFace.mascot"
+        case .emoji: return "TurnActivityFace.emoji"
+        case .initial: return "TurnActivityFace.initial"
+        case .image(let data):
+            return UIImage(data: data, scale: 3) != nil ? "TurnActivityFace.image" : "TurnActivityFace.mark"
+        }
     }
 
     @ViewBuilder
@@ -181,11 +194,13 @@ struct TurnActivityFace: View {
 
 private struct CompactFaceAccessibility: ViewModifier {
     let name: String?
+    let identifier: String
     func body(content: Content) -> some View {
         if let name {
             content
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(name))
+                .accessibilityIdentifier(identifier)
         } else {
             content
         }
