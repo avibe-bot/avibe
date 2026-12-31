@@ -1227,6 +1227,46 @@ async def test_silent_folder_reuses_its_last_prefix_and_later_reads_again(
 
 
 @pytest.mark.usefixtures("the_old_way")
+@pytest.mark.parametrize("error", ["timeout", "interrupted"])
+async def test_a_turn_begun_beside_a_silent_folder_has_its_tools_once_it_answers(
+    engine, session, tmp_path, published, monkeypatch, error,
+):
+    """It can go on for an hour after that, and its prompt says that rg is there."""
+    import os
+    import shutil
+    from core import git_runtime, ripgrep_runtime
+    from core.agent_core.tools.bash import BashTool
+    from core.folder_health import FolderTimeout
+    from modules.agents.vibey import agent as module
+
+    tools = tmp_path.parent / (tmp_path.name + "-managed")
+    tools.mkdir()
+    for name in ("git", "rg"):
+        (tools / (name + (".exe" if os.name == "nt" else ""))).touch(mode=0o755)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(git_runtime.GitRuntimeManager, "resolve_git_path", lambda self: tools / "git")
+    monkeypatch.setattr(ripgrep_runtime.RipgrepRuntimeManager, "resolve_binary", lambda self: tools / "rg")
+    call = ToolCallBlock(id="which", name="bash", arguments={"command": "rg --version"})
+    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("", calls=(call,)))], [Done(assistant("done"))]])
+    shell, paths = BashTool(h.jobs), []
+    assert shell.spec.name == call.name
+    h.tools[:] = [shell]
+
+    async def capture(command, *, env, **kwargs):
+        paths.append(env["PATH"])
+        raise OSError("stop at the job boundary")
+
+    async def silent(root, operation, **kwargs):
+        raise FolderTimeout(str(root), started=True) if error == "timeout" else InterruptedError
+
+    monkeypatch.setattr(h.jobs, "start", capture)
+    monkeypatch.setattr(module, "read_folder", silent)
+    await h.agent.handle_message(h.request("look"))
+    assert "does not answer" in h.provider.requests[0].system
+    assert [Path(shutil.which(name, path=paths[0])).parent for name in ("git", "rg")] == [tools, tools]
+
+
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize('case', ['saved', 'files', 'first', 'stop', 'silent'])
 async def test_turn_beside_a_tool_flush(engine, session, tmp_path, published, monkeypatch, case):
     """Only a matching snapshot lets a Turn skip a busy flush. Never invent a folder outage."""

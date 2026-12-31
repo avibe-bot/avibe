@@ -264,10 +264,11 @@ from .provenance import (
     no_candidate_decision,
     produce_turn_outcome,
     quota_cut_or_none,
+    supply_blocker_reason,
 )
 from .opaque_provenance import OpaqueProvenanceRegistry, compacted_pasts, filter_opaque_history, without_compacted_pasts
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
-from .request import ModelHubRequest, without_opaque_history
+from .request import ModelHubRequest, OpeningTurn, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
@@ -275,6 +276,7 @@ from .member_declarations import annotate_source, display_candidates, member_met
 from .relay_families import listed_by_subscriptions, offered_models, relay_families
 from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
+    ExactHopInspection,
     BackendName,
     ModelHubTurnResolution,
     SourceRecoveryAnnotation,
@@ -294,12 +296,14 @@ from .resolver import (
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
 from .retry import (
+    ENGINE_HAS_NO_ROOM,
     ENGINE_MISSING,
     ENGINE_MISSING_RETRY_SECONDS,
     ENGINE_SOON_SECONDS,
     RECOVERY_ADMISSION_MARGIN_SECONDS,
     RECOVERY_EXHAUSTED_CODE,
     RecoveryPolicy,
+    PersonQuestion,
     RecoveryRequest,
     RETRY_DELAYS,
     attempt_quota_cut,
@@ -347,6 +351,7 @@ from .service_usage_probe import (
     ENGINE_INSTALL_ALREADY_RUNNING,
     UserTestCall,
     _ACCOUNT_QUOTA_WINDOWS,
+    _is_disk_full_error,
     _ModelHubUsageAndProbeMixin,
     _QUOTA_PAUSE_REASONS,
     _background_discovery_period,
@@ -1162,6 +1167,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._engine_preparation_failure_cause: str | None = None
         self._engine_was_ready = False  # Once in this process. Sources can be synced before any engine is here.
         self._first_engine_task: asyncio.Task[None] | None = None
+        self._first_engine_has_no_room = False
         self._runtime_install_reconcile_lock = asyncio.Lock()
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
@@ -1174,6 +1180,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_resume_retry_requested = False
         self._runtime_resume_stopped = False
         self._runtime_resume_timer: asyncio.TimerHandle | None = None
+        self._takeover_task: asyncio.Task[None] | None = None
+        self._takeover_stopped = asyncio.Event()
         self._unoffered_until: dict[tuple[str, str | None], float] = {}
         self._runtime_fetch_failures = 0
         self._background_discovery_task: asyncio.Task[None] | None = None
@@ -2072,6 +2080,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 await await_owned_task(task)
             except Exception:
                 logger.warning("Native takeover remains pending during shutdown")
+        self._takeover_stopped.set()
+        later, self._takeover_task = self._takeover_task, None
+        if later is not None and not later.done():  # Ends at once, or after the attempt it is in.
+            await asyncio.gather(await_owned_task(later), return_exceptions=True)
         self._runtime_resume_stopped = True
         self._runtime_resume_failed = False
         self._runtime_resume_deferred = False
@@ -8576,6 +8588,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if (
             saved.status == "cooldown"
             and saved.retry_at is not None
+            and not self.recovery.outlived_on_disk(source, target_model_id)
             and parse_model_hub_timestamp(saved.retry_at) >= retry_at
         ):
             return False
@@ -9296,6 +9309,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         supply_channel: Literal["hub"] | None = None,
         *,
         request: Mapping[str, Any] | None = None,
+        asking: PersonQuestion | None = None,
     ) -> ModelHubTurnResolution:
         if config.agents[backend].mode != "hub":
             # Only Hub turns reach the gateway. One admitted before a switch to
@@ -9304,6 +9318,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             config = self._clone_config(config)
             config.agents[backend].mode = "hub"
         live_recovery = self.recovery_annotations(config)
+        if asking is not None and self.recovery.may_ask(asking):
+            # For this request alone the rest is over.
+            hop_key = asking.source_id, asking.model_id
+            live_recovery[hop_key] = replace(live_recovery[hop_key], retry_at=None)
         resolution = resolve_model_hub_turn(
             config,
             backend,
@@ -9365,8 +9383,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
             try:
                 config = self.store.load()
+                asking = recovery_request.asking if recovery_request is not None else None
                 resolution = self._invocation_resolution(
-                    config, backend, requested_model_id, supply_channel, request=request,
+                    config, backend, requested_model_id, supply_channel, request=request, asking=asking,
                 )
                 pinned_hop = _pinned_hop(request, backend)
                 candidates = [
@@ -9502,7 +9521,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if recovery_request is not None and recovery_request.expired:
                         raise _RecoveryWindowClosed
                     generation = self._reserve_settlement_generation(source.id, source=source, model_id=model_id)
-                    if not self.recovery.claim(source, model_id, generation):
+                    question = asking if asking and (asking.source_id, asking.model_id) == (source.id, model_id) else None
+                    if not self.recovery.claim(source, model_id, generation, question=question):
                         raise _InvocationPlanChanged
                     # Lock order matches config sync. The adapter hands exclusion
                     # back only after owning the transport that sync must drain.
@@ -9915,7 +9935,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise ModelHubError(
                 "hosted_content_unpinned", status=422, turn_outcome=REQUEST_NONFALLBACK_TURN_OUTCOME,
             )
-        fast_catalog = await self._fast_mode_catalog_for(request)
+        # A question goes out once: a fast tier that refuses would need a second call at the standard one.
+        asks = recovery_request is not None and recovery_request.asking is not None
+        fast_catalog = None if asks else await self._fast_mode_catalog_for(request)
         engine_prepared = False
         # An entirely unsupported Google request must not reconcile the engine
         # or custody. Supported hops drain the journal in demand preparation.
@@ -9932,6 +9954,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             config = self.store.load()
             resolution = self._invocation_resolution(
                 config, cast(BackendName, backend), model_id, supply_channel, request=request,
+                asking=recovery_request.asking if recovery_request is not None else None,
             )
         event_agent = cast(EventAgent, backend)
         candidate_hops = list(resolution.candidate_hops)
@@ -9962,7 +9985,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 last_upstream_failure=(
                     recovery_request.last_upstream_failure if recovery_request is not None else None
                 ),
-                quota_cut=recovery_request.quota_cut if recovery_request is not None else None,
+                quota_cut=self._request_quota_cut(
+                    recovery_request, projection_resolution,
+                    recovery_request.quota_cut if recovery_request is not None else None,
+                ),
             )
             facts = turn_outcome.supply_facts
             if facts is None:
@@ -10005,6 +10031,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 config = self.store.load()
                 resolution = self._invocation_resolution(
                     config, cast(BackendName, backend), model_id, supply_channel, request=request,
+                    asking=recovery_request.asking if recovery_request is not None else None,
                 )
                 inspection = next(
                     (
@@ -10061,6 +10088,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 settlement_generation = generation
                 inventory_member = listed
                 if recovery_request is not None:
+                    recovery_request.claim = source.id, target_model, generation
                     recovery_request.owed_hops.discard((source.id, target_model))
                     recovery_request.attempt_count += 1
                     recovery_request.source_id = source.id
@@ -10522,7 +10550,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # the still-runnable Source that refused only this request. That
             # refusal's exact HTTP diagnostic remains in attempt provenance.
             last_upstream_failure=None if failed_reason in {"request_refused", "model_unavailable"} else last_upstream_failure,
-            quota_cut=quota_cut,
+            quota_cut=self._request_quota_cut(recovery_request, final_resolution, quota_cut),
         )
         final_facts = turn_outcome.supply_facts
         if final_facts is None:
@@ -10563,13 +10591,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         while True:
             changed = self.recovery.changed
+            self._first_engine_has_no_room = False
             try:
                 return await self._prepare_engine_for_demand()
             except ModelHubError as exc:
-                if (
-                    exc.data.get("reason") not in {ENGINE_DOWNLOAD_FAILED, ENGINE_INSTALL_ALREADY_RUNNING}
-                    or self._runtime_resume_stopped or not self.store.load().enabled
-                ):
+                self._first_engine_has_no_room = _is_disk_full_error(exc)
+                passes = self._first_engine_has_no_room or (
+                    exc.data.get("reason") in {ENGINE_DOWNLOAD_FAILED, ENGINE_INSTALL_ALREADY_RUNNING}
+                )
+                if not passes or self._runtime_resume_stopped or not self.store.load().enabled:
                     raise
             await self.recovery.wait(ENGINE_MISSING_RETRY_SECONDS, changed)
             if self._runtime_resume_stopped or not self.store.load().enabled:
@@ -10587,16 +10617,49 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self._fetch_the_first_engine(), name="model-hub-first-engine",
             )
             fetching.add_done_callback(lambda task: task.cancelled() or task.exception())
-        waiting = RecoveryRequest(self.recovery, observer=observer, reason=ENGINE_MISSING)
+        waiting = RecoveryRequest(self.recovery, observer=observer)
         try:
-            await asyncio.wait({fetching}, timeout=ENGINE_SOON_SECONDS)
-            if not fetching.done() and (await self.adapter.status()).installed_version is None:
-                waiting.start()
-                waiting.publish("waiting")
+            while not (await asyncio.wait({fetching}, timeout=ENGINE_SOON_SECONDS))[0]:
+                if waiting.started is None and (await self.adapter.status()).installed_version is not None:
+                    continue
+                reason = ENGINE_HAS_NO_ROOM if self._first_engine_has_no_room else ENGINE_MISSING
+                if waiting.reason != reason:  # Room on the disk is the one thing only he can make.
+                    waiting.reason = reason
+                    waiting.start()
+                    waiting.publish("waiting")
             await asyncio.shield(fetching)
         finally:
             if waiting.started is not None:
                 waiting.clear()
+
+    def _request_quota_cut(
+        self, pending: RecoveryRequest | None, resolution: ModelHubTurnResolution, attempted: QuotaCutEvidence | None,
+    ) -> QuotaCutEvidence | None:
+        """What the request's own attempt proved, or after a person's question the wait that stands."""
+
+        if pending is None or not pending.asked:
+            return attempted
+        return quota_cut_or_none(
+            lambda: blocked_quota_cut(resolution, self.recovery),
+            context=f"backend={resolution.backend} model={resolution.requested_model}",
+        )
+
+    async def _person_may_ask(self, request: object, hops: tuple[ExactHopInspection, ...]) -> PersonQuestion | None:
+        """The resting Source a person's message asks once, before its known reset (docs/plans/quota-auto-continue.md).
+
+        The first one on the route that rests for its quota, and only while its refusal is older than the Turn:
+        a program's own retries, and everybody who waited for another chat's question, find a newer one.
+        """
+
+        turn: OpeningTurn | None = getattr(request, "opening_turn", None)
+        hop = next((
+            hop for hop in hops
+            if supply_blocker_reason(hop) == "quota_exhausted" and not self._effort_refused(hop.source, hop.model_id, request)
+        ), None)
+        if turn is None or hop is None or (opened_at := turn.opened_at()) is None:
+            return None
+        question = PersonQuestion(hop.source_id, hop.model_id, opened_at)
+        return question if self.recovery.may_ask(question) and await turn.began_by_person() else None
 
     async def resolve_with_recovery(
         self, *, recovery_observer: Callable[[dict | None], None] | None = None,
@@ -10619,15 +10682,17 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             while True:
                 try:
                     resolved = await self.resolve(**kwargs, recovery_request=pending)
+                    pending.claim = None  # The handle's owner settles it.
                     retry_outcome = await prepare_response(resolved) if prepare_response is not None else None
                     if retry_outcome is None:
                         return resolved
-                    if retry_outcome.responses_transport_failure:
+                    if retry_outcome.responses_transport_failure and pending.asking is None:
                         break
                     pending.start()
                     pending.reason = "server_error"
                     pending.quota = None
                     pending.quota_cut = None
+                    pending.asking = None
                     pending.last_upstream_failure = self._upstream_failure(
                         resolved.source_label, retry_outcome, source_id=resolved.source_id,
                         model_id=resolved.model_id, inventory_member=resolved.inventory_member,
@@ -10637,6 +10702,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         # hop. Its caller owns re-rendering the portable request.
                         raise _pin_unavailable()
                 except ModelHubError as exc:
+                    asking, pending.asking = pending.asking, None
+                    if asking is not None and exc.code in {"engine_down", "upstream_protocol_error"}:
+                        if pending.claim is not None:
+                            self.recovery.release(*pending.claim)
+                            pending.claim = None
+                        # Without the question this request would have met only the wait it asked about, so it still
+                        # does. Nothing is sent again: the call may have run. If that wait has ended or changed
+                        # meanwhile, the fault is shown as it is.
+                        if self.recovery.may_ask(asking):
+                            raise self._question_lost(asking, pending, **kwargs) from exc
                     projection = exc.turn_outcome
                     if (
                         projection is None or projection.outcome not in {"no_candidate", "exhausted"}
@@ -10693,6 +10768,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if delay >= pending.remaining - RECOVERY_ADMISSION_MARGIN_SECONDS:
                         # Another admitted owner can still wake this request early.
                         if not any(hop.recovery == "in_flight" for hop in waitable):
+                            # Asked in the walk that just ended: that was the one question.
+                            if asking is None and (question := await self._person_may_ask(request, waitable)):
+                                pending.asking, pending.asked = question, True
+                                if (stream_wait := getattr(request, "vibey_stream", None)) is not None:
+                                    stream_wait.patient = True  # One question, never cut short and sent again.
+                                continue
                             raise self._recovery_exhausted(exc, pending) from exc
                         delay = pending.remaining
                     changed = self.recovery.changed
@@ -10709,7 +10790,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if stream_wait is not None:
                 stream_wait.patient = True  # the exact replay has no further retry
             try:
-                return await self.resolve(**kwargs, recovery_request=pending, exact_replay=resolved)
+                replayed = await self.resolve(**kwargs, recovery_request=pending, exact_replay=resolved)
+                pending.claim = None
+                return replayed
             except _InvocationPlanChanged:
                 raise ModelHubError(
                     "stream_interrupted", status=502,
@@ -10724,7 +10807,24 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     ),
                 ) from None
         finally:
+            if pending.claim is not None:
+                self.recovery.release(*pending.claim)
             pending.clear()
+
+    def _question_lost(
+        self, asking: PersonQuestion, pending: RecoveryRequest, *, backend: BackendName, model_id: str,
+        request: Mapping[str, Any], **_kwargs: object,
+    ) -> ModelHubError:
+        config, resolution = self._inspect_terminal_chain(
+            backend=backend, model_id=model_id, reasoning_effort=_routing_effort(request),
+        )
+        pending.reason = "quota_exhausted"
+        pending.quota = self.recovery.waiting_quota(self._source(config, asking.source_id), asking.model_id)
+        outcome = self._produce_no_candidate_terminal_outcome(config=config, resolution=resolution)
+        return self._recovery_exhausted(ModelHubError(
+            "mapping_target_unavailable", status=409, turn_outcome=outcome, blockers=exact_hop_blockers(resolution),
+            supply_state=outcome.supply_facts.supply_state if outcome.supply_facts is not None else None,
+        ), pending)
 
     def _recovery_exhausted(self, error: ModelHubError, pending: RecoveryRequest) -> ModelHubError:
         # The walk's own failure is the most recent one; otherwise the reason the request was waiting out.

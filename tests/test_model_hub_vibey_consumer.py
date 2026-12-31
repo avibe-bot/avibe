@@ -1689,6 +1689,8 @@ async def test_terminal_response_origin_follows_its_carrier(
         headers = {"Authorization": f"Bearer {launch.gateway_token}"}
         if backend == "vibey":
             headers.update(launch.gateway_request_metadata)
+        elif backend == "opencode" and launch.gateway_request_metadata:
+            headers["x-avibe-opencode-route"] = json.dumps(launch.gateway_request_metadata)
         elif launch.gateway_request_metadata:
             headers["x-codex-turn-metadata"] = json.dumps(launch.gateway_request_metadata)
         async with aiohttp.ClientSession() as client:
@@ -1717,10 +1719,6 @@ async def test_terminal_response_origin_follows_its_carrier(
             ([sources[0].id] if fallback else []) + ([] if failure == "pre_admission" else [source.id])
         )
         record = service.provenance.get(turn_id)
-        if backend == "opencode":
-            # The native shared server has no exact turn discriminator.
-            assert record is None
-            return
         _validate("turn-provenance.schema.json", record)
         assert record["outcome"] == ("exhausted" if failure == "exhaustion" else "failed_terminal")
         if cause == "upstream":

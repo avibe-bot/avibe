@@ -312,7 +312,7 @@ def test_agent_prompt_audit_examples_parse_against_the_real_cli() -> None:
             raise AssertionError(f"agent-prompt-audit teaches an unparseable command: {example!r}") from exc
 
 
-def test_guidance_teaches_letters_and_no_reply_not_results_carried_back() -> None:
+def test_guidance_teaches_letters_that_ask_and_not_results_carried_back() -> None:
     """bots.md D4, changed 2026-12-28: a result is a letter; no callback, no receipt with the last reply, no waiting inline."""
     stale = (
         "return through callbacks",
@@ -341,7 +341,7 @@ def test_guidance_teaches_letters_and_no_reply_not_results_carried_back() -> Non
     assert "--callback" not in roster and "--no-callback" not in roster
     for path in ("core/prompts/harness-agents.md", "skills/use-avibe-harness/SKILL.md"):
         body = _read(path)
-        assert "--no-reply" in body
+        assert "--ask" in body and "--no-reply" not in body
 
 
 def test_built_in_shell_examples_single_quote_free_text() -> None:

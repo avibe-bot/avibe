@@ -695,7 +695,7 @@ async def test_remote_manager_ipc_guard_stays_off_controller_event_loop(engine, 
 
 
 async def test_what_a_return_to_a_save_point_left_behind_does_not_count(engine, session, manager):
-    from core.agent_input import NO_REPLY_HOW, VOICE_HOW
+    from core.agent_input import LATE_HOW, VOICE_HOW
     from storage import in_sight
     from storage.carry_members import RenderedInput
 
@@ -715,6 +715,6 @@ async def test_what_a_return_to_a_save_point_left_behind_does_not_count(engine, 
     await service._return_to_point(manager, session, point, save_present=True)
     with engine.connect() as conn:
         assert in_sight.said(conn, session) == ()
-    await turn("three", (NO_REPLY_HOW,))
+    await turn("three", (LATE_HOW,))
     with engine.connect() as conn:
-        assert in_sight.said(conn, session) == (NO_REPLY_HOW,)
+        assert in_sight.said(conn, session) == (LATE_HOW,)
