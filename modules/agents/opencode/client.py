@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import logging
@@ -13,7 +14,7 @@ from urllib.parse import quote as _url_quote
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import aiohttp
 
@@ -43,6 +44,35 @@ DIRECTORY_BOOTSTRAP_TIMEOUT = 300
 OPENCODE_LOG_TAIL_BYTES = 2_000_000
 _DURABLE_ATTEMPT_ID_RE = re.compile(r"^atm_([0-9a-f]{32})$")
 _UNSET = object()
+
+
+@dataclass(frozen=True)
+class OpenCodeImageAttachment:
+    """A fitted image attachment ready for OpenCode V1 file parts or V2 files entries."""
+
+    mime: str
+    data_base64: str
+    filename: Optional[str] = None
+
+    @property
+    def data_url(self) -> str:
+        return f"data:{self.mime};base64,{self.data_base64}"
+
+    def to_v1_part(self) -> Dict[str, Any]:
+        part: Dict[str, Any] = {
+            "type": "file",
+            "mime": self.mime,
+            "url": self.data_url,
+        }
+        if self.filename:
+            part["filename"] = self.filename
+        return part
+
+    def to_v2_file(self) -> Dict[str, Any]:
+        entry: Dict[str, Any] = {"uri": self.data_url}
+        if self.filename:
+            entry["name"] = self.filename
+        return entry
 
 
 def _percent_encode_path(path: str) -> str:
@@ -783,8 +813,12 @@ class OpenCodeServerClient:
         agent: Optional[str] = None,
         model: Optional[Dict[str, str]] = None,
         reasoning_effort: Optional[str] = None,
+        images: Optional[Sequence[OpenCodeImageAttachment]] = None,
     ) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"parts": [{"type": "text", "text": text}]}
+        parts: List[Dict[str, Any]] = [{"type": "text", "text": text}]
+        for image in images or ():
+            parts.append(image.to_v1_part())
+        body: Dict[str, Any] = {"parts": parts}
         if agent:
             body["agent"] = agent
         if model:
@@ -811,6 +845,7 @@ class OpenCodeServerClient:
         reasoning_effort: Optional[str] = None,
         system: Optional[str] = None,
         tools: Optional[Dict[str, bool]] = None,
+        images: Optional[Sequence[OpenCodeImageAttachment]] = None,
     ) -> None:
         started_at = time.time()
         async with self._request_scope():
@@ -819,7 +854,10 @@ class OpenCodeServerClient:
             text_part: Dict[str, Any] = {"type": "text", "text": text}
             if attempt_id:
                 text_part["id"] = native_part_id_for_attempt(attempt_id)
-            body: Dict[str, Any] = {"parts": [text_part]}
+            parts: List[Dict[str, Any]] = [text_part]
+            for image in images or ():
+                parts.append(image.to_v1_part())
+            body: Dict[str, Any] = {"parts": parts}
             if attempt_id and writes_stable_v1_message_id(self):
                 body["messageID"] = native_message_id_for_attempt(attempt_id)
             if agent:
