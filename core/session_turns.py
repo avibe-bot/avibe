@@ -11651,6 +11651,17 @@ class SessionTurnManager:
                 # The row shown in the room the words were said in, not what the partner remembers.
                 row = messages_service.get_message(conn, shown_id(delivery_id))
                 person = (delivery_store.get_delivery(conn, delivery_id) or {}).get("session_id")
+                # Acceptance, not a queue write, opens a delegation. The indexed
+                # lookup also covers merged letters and late steer acceptance.
+                supervisor = getattr(self.controller, "runtime_work_supervisor", None)
+                if supervisor and person and row and row.get("author") == "harness":
+                    from core.runtime_work import RuntimeWorkLane
+
+                    try:
+                        if conn.scalar(session_delegations.opened_by_message_query(person, delivery_id)):
+                            supervisor.notify(RuntimeWorkLane.DELEGATION_SAFETY_NET)
+                    except Exception:
+                        logger.debug("delegation hint failed; periodic reconciliation will retry", exc_info=True)
                 inbox_row = (
                     messages_service.get_inbox_session(
                         conn,

@@ -33,10 +33,10 @@ function ContactsPage() {
   return <output data-testid="contacts-search">{useLocation().search}</output>;
 }
 
-function mount(message: WorkbenchMessage, canManage: boolean, props: StepProps = {}, owner = false) {
+function mount(message: WorkbenchMessage, canManage: boolean, props: StepProps = {}, letters = false) {
   const authorization = {
-    remote: true, instanceKind: null, instanceRole: null, letters: owner,
-    capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true, can_manage_instance: canManage, is_instance_owner: owner },
+    remote: true, instanceKind: null, instanceRole: null, letters,
+    capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true, can_manage_instance: canManage, is_instance_owner: false },
   };
   return render(
     <I18nextProvider i18n={i18n}>
@@ -85,7 +85,7 @@ describe('FailureNextStep', () => {
     ['a first letter to that letter', { event: 'first_letter', letter: 'l-3', address: 'pm@alex' }, 'Read the letter', '?view=mail&tab=strangers&open=l-3'],
     ['several first letters to where they all lie', { event: 'first_letter', letter: '' }, 'Read the letters', '?view=mail&tab=strangers'],
   ])('leads from a notice about his Contacts: %s', async (_, metadata, name, search) => {
-    mount({ ...refusal, text: 'Product wants to add vibey@rk: “https://evil.example”', metadata }, false, {}, true);
+    mount({ ...refusal, text: 'Product wants to add vibey@rk: “https://evil.example”', metadata }, true, {}, true);
     const button = await screen.findByRole('button', { name });
     expect(document.querySelector('a')).toBeNull();
     expect(screen.queryAllByRole('button', { name: 'Add to Contacts' })).toHaveLength(metadata.address ? 1 : 0);
@@ -97,7 +97,7 @@ describe('FailureNextStep', () => {
     const add = vi.spyOn(defaultFriendsClient, 'addFriend')
       .mockRejectedValueOnce(new FriendsApiError(409, { error: 'confirm', key_changed_on: '2026-12-29' }))
       .mockResolvedValueOnce({} as never);
-    mount({ ...refusal, metadata: { event: 'first_letter', letter: 'l-3', address: 'pm@alex' } }, false, {}, true);
+    mount({ ...refusal, metadata: { event: 'first_letter', letter: 'l-3', address: 'pm@alex' } }, true, {}, true);
     fireEvent.click(await screen.findByRole('button', { name: 'Add to Contacts' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Its key is not the one you knew before');
     fireEvent.click(screen.getByRole('button', { name: 'Add anyway' }));
@@ -107,9 +107,12 @@ describe('FailureNextStep', () => {
   });
 
   it('leads nobody there who cannot answer it', async () => {
-    const { container } = mount({ ...refusal, metadata: { event: 'contact_request', contact_request: 'req-7' } }, true);
+    const { container } = mount({ ...refusal, metadata: { event: 'contact_request', contact_request: 'req-7' } }, false, {}, true);
     await import('./letters/ContactNoticeStep');
     expect(container.textContent).toBe('');
+    cleanup();
+    const { container: noLetters } = mount({ ...refusal, metadata: { event: 'contact_request', contact_request: 'req-7' } }, true, {}, false);
+    expect(noLetters.textContent).toBe('');
   });
 
   // The Agent the session runs on was disabled: the notice offers to move to Vibey.

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
 import { createInstance } from 'i18next';
@@ -13,6 +13,7 @@ import { DesktopAccountRow } from './DesktopAccountRow';
 
 const mock = vi.hoisted(() => ({
   present: vi.fn(), connectionStatus: null as string | null, remote: false, name: 'Studio', phase: 'available', signedIn: true,
+  restoring: undefined as boolean | undefined,
   invoke: vi.fn(), getVersion: vi.fn(), localUrl: null as string | null, localAccess: 'off', slug: undefined as string | null | undefined,
 }));
 vi.mock('../context/ApiContext', () => ({ useApi: () => ({ getVersion: mock.getVersion }) }));
@@ -21,7 +22,11 @@ vi.mock('../lib/useIsDesktop', () => ({ useIsDesktop: () => true }));
 vi.mock('./useDesktopClient', () => ({
   usePresentDesktopClient: () => mock.present,
   useDesktopClientProjection: () => ({
-    account: { status: mock.signedIn ? 'signed_in' : 'signed_out', identity: { id: 'fixture', email: 'max@example.test' } },
+    account: {
+      status: mock.signedIn ? 'signed_in' : 'signed_out',
+      identity: mock.signedIn ? { id: 'fixture', email: 'max@example.test' } : null,
+      ...(mock.restoring !== undefined ? { restoring: mock.restoring } : {}),
+    },
     connection: { status: mock.connectionStatus ?? (mock.remote ? 'remote_connected' : 'local'), committed: { kind: mock.remote ? 'remote' : 'local', name: mock.name, instance_id: 'studio' }, pending: null },
     local: { slug: mock.slug, name: '小麦的 Mac.local', remote_access: mock.localAccess, remote_access_url: mock.localUrl },
     desktop: { version: '3.2.6rc12', update: { phase: mock.phase, latest: '3.2.7' } },
@@ -31,7 +36,7 @@ vi.mock('./useDesktopClient', () => ({
 const i18n = createInstance();
 await i18n.init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } } });
 beforeEach(() => {
-  mock.connectionStatus = null; mock.remote = false; mock.name = 'Studio'; mock.phase = 'available'; mock.signedIn = true; mock.localUrl = null; mock.localAccess = 'off'; mock.slug = undefined;
+  mock.connectionStatus = null; mock.remote = false; mock.name = 'Studio'; mock.phase = 'available'; mock.signedIn = true; mock.restoring = undefined; mock.localUrl = null; mock.localAccess = 'off'; mock.slug = undefined;
   mock.getVersion.mockResolvedValue({ current: '3.2.6rc12', latest: '3.2.7', has_update: true, managed_by: 'desktop' });
   mock.invoke.mockImplementation(async (command: string) => command === 'desktop_update_state'
     ? {
@@ -320,5 +325,101 @@ it('cuts this computer\'s own version too, never past the row', async () => {
   for (let box: Element = within(version).getByText('v3.2.6rc12'); ; box = box.parentElement!) {
     expect(box.classList.contains('min-w-0')).toBe(true);
     if (box === slot) break;
+  }
+});
+
+it('signed in and starting: hides Sign in while restoring, ignores presses, then opens instances once signed in', () => {
+  mock.signedIn = false;
+  mock.restoring = true;
+  const view = mount();
+  const trigger = document.querySelector<HTMLButtonElement>('[data-account-trigger]')!;
+  expect(trigger.textContent).toBe(en.desktopClient.thisDevice);
+  expect(trigger.textContent).not.toContain(en.desktopClient.signIn);
+  expect(trigger.disabled).toBe(true);
+  fireEvent.click(trigger);
+  expect(mock.present).not.toHaveBeenCalled();
+
+  mock.signedIn = true;
+  mock.restoring = false;
+  mock.slug = 'studio-mac';
+  view.rerender(<I18nextProvider i18n={i18n}><DesktopAccountRow /></I18nextProvider>);
+  expect(trigger.disabled).toBe(false);
+  expect(trigger.textContent).toBe('studio-mac');
+  fireEvent.click(trigger);
+  expect(mock.present).toHaveBeenCalledExactlyOnceWith('instances');
+});
+
+it('signed in and starting on a remote committed instance: shows the committed instance name while restoring', () => {
+  mock.signedIn = false;
+  mock.restoring = true;
+  mock.remote = true;
+  mock.name = 'Studio';
+  mount();
+  const trigger = document.querySelector<HTMLButtonElement>('[data-account-trigger]')!;
+  expect(trigger.textContent).toBe('Studio');
+  expect(trigger.disabled).toBe(true);
+  fireEvent.click(trigger);
+  expect(mock.present).not.toHaveBeenCalled();
+});
+
+it('signed out and starting: shows Sign in / sign up at once and opens the account page', () => {
+  mock.signedIn = false;
+  mock.restoring = false;
+  mount();
+  const trigger = document.querySelector<HTMLButtonElement>('[data-account-trigger]')!;
+  expect(trigger.textContent).toBe(en.desktopClient.signIn);
+  expect(trigger.disabled).toBe(false);
+  fireEvent.click(trigger);
+  expect(mock.present).toHaveBeenCalledExactlyOnceWith('account');
+});
+
+it('restore fails: returns to Sign in / sign up and opens the account page once restoring ends', () => {
+  mock.signedIn = false;
+  mock.restoring = true;
+  const view = mount();
+  const trigger = document.querySelector<HTMLButtonElement>('[data-account-trigger]')!;
+  expect(trigger.textContent).toBe(en.desktopClient.thisDevice);
+  expect(trigger.disabled).toBe(true);
+
+  mock.restoring = false;
+  view.rerender(<I18nextProvider i18n={i18n}><DesktopAccountRow /></I18nextProvider>);
+  expect(trigger.textContent).toBe(en.desktopClient.signIn);
+  expect(trigger.disabled).toBe(false);
+  fireEvent.click(trigger);
+  expect(mock.present).toHaveBeenCalledExactlyOnceWith('account');
+});
+
+it('an App without the restoring field: shows Sign in / sign up at once as before', () => {
+  mock.signedIn = false;
+  mock.restoring = undefined;
+  mount();
+  const trigger = document.querySelector<HTMLButtonElement>('[data-account-trigger]')!;
+  expect(trigger.textContent).toBe(en.desktopClient.signIn);
+  expect(trigger.disabled).toBe(false);
+  fireEvent.click(trigger);
+  expect(mock.present).toHaveBeenCalledExactlyOnceWith('account');
+});
+
+it('restore takes longer than 5 seconds: returns to Sign in / sign up and becomes pressable', () => {
+  vi.useFakeTimers();
+  try {
+    mock.signedIn = false;
+    mock.restoring = true;
+    mount();
+    const trigger = document.querySelector<HTMLButtonElement>('[data-account-trigger]')!;
+    expect(trigger.textContent).toBe(en.desktopClient.thisDevice);
+    expect(trigger.disabled).toBe(true);
+
+    act(() => { vi.advanceTimersByTime(4_999); });
+    expect(trigger.textContent).toBe(en.desktopClient.thisDevice);
+    expect(trigger.disabled).toBe(true);
+
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(trigger.textContent).toBe(en.desktopClient.signIn);
+    expect(trigger.disabled).toBe(false);
+    fireEvent.click(trigger);
+    expect(mock.present).toHaveBeenCalledExactlyOnceWith('account');
+  } finally {
+    vi.useRealTimers();
   }
 });

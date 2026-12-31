@@ -11296,18 +11296,11 @@ def _managed_dependencies_doctor_items(*, language: str = "en", deep: bool = Fal
                 )
             continue
 
-        required = bool(dependency.get("required"))
-        severity = "fail" if required else "warn"
-        if dependency_id == "node":
-            _add_doctor_item(
-                items,
-                severity,
-                i18n_t("doctor.item.nodeNotReady", language, label=label),
-                i18n_t("doctor.action.nodeNotReady", language),
-                code="dependencies.node.not_ready",
-            )
+        if status == "not_required":
             continue
 
+        required = bool(dependency.get("required"))
+        severity = "fail" if required else "warn"
         dependency_reason = str(dependency.get("reason") or "")
         if status == "unsupported" or dependency_reason.endswith("_platform_unsupported"):
             _add_doctor_item(
@@ -11317,6 +11310,16 @@ def _managed_dependencies_doctor_items(*, language: str = "en", deep: bool = Fal
                 i18n_t("doctor.action.dependencyPlatformUnsupported", language),
                 code=f"dependencies.{dependency_id}.platform_unsupported",
                 dependency_status=None,
+            )
+            continue
+
+        if dependency_id == "node":
+            _add_doctor_item(
+                items,
+                severity,
+                i18n_t("doctor.item.nodeNotReady", language, label=label),
+                i18n_t("doctor.action.nodeNotReady", language),
+                code="dependencies.node.not_ready",
             )
             continue
 
@@ -11435,7 +11438,7 @@ def _show_runtime_install(payload: dict) -> dict:
 
 
 def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> list[dict]:
-    from core.show_runtime import ShowRuntimeManager
+    from core.show_runtime import ShowRuntimeManager, deferred_show_preparation
 
     items: list[dict] = []
     try:
@@ -11542,6 +11545,7 @@ def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> l
 
     node_available = bool(status.get("node_available"))
     node_supported = status.get("node_supported") is not False
+    node_ready_or_managed = (node_available and node_supported) or bool(status.get("node_managed_available"))
 
     manifest = status.get("manifest") if isinstance(status.get("manifest"), dict) else None
     archive = status.get("archive") if isinstance(status.get("archive"), dict) else None
@@ -11637,29 +11641,37 @@ def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> l
         )
         return items
 
-    show_runtime_repairable = provider_repairable and node_available and node_supported and archive_scheme_supported
+    show_runtime_repairable = provider_repairable and node_ready_or_managed and archive_scheme_supported
     show_runtime_retry_action = (
         i18n_t("doctor.action.showRuntimeRepair", language)
         if show_runtime_repairable
         else i18n_t("doctor.action.showRuntimeRetry", language)
     )
-    _add_doctor_item(
-        items,
-        "fail",
-        i18n_t(
-            "doctor.item.showRuntimeNotReady",
-            language,
-            platform=current_platform,
-        ),
-        (
-            i18n_t("doctor.action.showRuntimeRepair", language)
-            if show_runtime_repairable
-            else i18n_t("doctor.action.showRuntimeRetry", language)
-        ),
-        code="show_runtime.not_ready",
-        repair_target="show-runtime" if show_runtime_repairable else None,
-        repair_risk="low",
+    clean_deferred = (
+        provider_repairable
+        and archive_scheme_supported
+        and not status.get("reason")
+        and not status.get("download_error")
+        and deferred_show_preparation(status) is not None
     )
+    if not clean_deferred:
+        _add_doctor_item(
+            items,
+            "fail",
+            i18n_t(
+                "doctor.item.showRuntimeNotReady",
+                language,
+                platform=current_platform,
+            ),
+            (
+                i18n_t("doctor.action.showRuntimeRepair", language)
+                if show_runtime_repairable
+                else i18n_t("doctor.action.showRuntimeRetry", language)
+            ),
+            code="show_runtime.not_ready",
+            repair_target="show-runtime" if show_runtime_repairable else None,
+            repair_risk="low",
+        )
 
     if not archive:
         return items
@@ -13869,6 +13881,9 @@ def cmd_start(
             service_pid = resolved_pid
         if service_ready:
             runtime.write_status("running", "pid={}".format(service_pid), service_pid, ui_pid)
+            from core.program_layer import ProgramLayers
+
+            ProgramLayers().started()
         elif desktop_receipt:
             alive = runtime.pid_alive(service_pid)
             detail = (
@@ -14513,6 +14528,18 @@ def _execute_home_stop(
 
     _write_status("stopped")
     return 0
+
+
+def cmd_desktop_program(*, use: str | None, back: bool) -> int:
+    """Which program this desktop Runtime runs (docs/plans/program-layer.md), or a change of it as from the update panel."""
+    from vibe import api
+
+    if use is None and not back:
+        print(json.dumps(api.program_layer_status(), indent=2))
+        return 0
+    result = api.change_program("back" if back else str(use))
+    print(json.dumps(result, indent=2))
+    return 1 if result.get("ok") is False else 0
 
 
 def cmd_desktop_stop_home(expect_runtime_id: str) -> int:
@@ -16134,7 +16161,15 @@ def _print_runtime_status(payload: dict) -> None:
     print("Show Runtime:")
     print(f"  Provider: {payload.get('provider')}")
     print(f"  Platform: {payload.get('platform')}")
-    print(f"  Node: {'available' if payload.get('node_available') else 'missing'}")
+    node_usable = bool(payload.get("node_available")) and payload.get("node_supported") is not False
+    node_label = (
+        "available"
+        if node_usable
+        else "managed"
+        if payload.get("node_managed_available")
+        else "missing"
+    )
+    print(f"  Node: {node_label}")
     manifest = payload.get("manifest") or {}
     if manifest:
         print(f"  Manifest runtime: {manifest.get('runtime_version')}")
@@ -16177,9 +16212,17 @@ def cmd_runtime(args) -> int:
             _print_runtime_status(payload)
         return 0
     if command == "prepare":
+        from core.show_runtime import deferred_show_preparation
+        from vibe.upgrade import is_automatic_runtime_prepare
+
         offline = True if getattr(args, "offline", False) else None
-        payload = manager.prepare(force=getattr(args, "force", False), offline=offline)
         force = bool(getattr(args, "force", False))
+        deferred = (
+            deferred_show_preparation(manager.status(offline=True))
+            if not force and is_automatic_runtime_prepare()
+            else None
+        )
+        payload = deferred if deferred is not None else manager.prepare(force=force, offline=offline)
         askill = _ensure_askill_during_prepare(offline=bool(offline), force=force)
         tmux = _ensure_tmux_during_prepare(offline=bool(offline), force=force)
         git = _ensure_git_during_prepare(offline=offline, force=force)
@@ -16203,7 +16246,9 @@ def cmd_runtime(args) -> int:
         if getattr(args, "json", False):
             _print_cli_payload("runtime_prepare", **payload)
         else:
-            if runtime_prepared:
+            if payload.get("deferred"):
+                pass
+            elif runtime_prepared:
                 print(i18n_t("runtime.prepare.prepared"))
                 status = payload.get("status") or {}
                 status_install = _show_runtime_install(status)
@@ -16375,7 +16420,11 @@ def cmd_runtime(args) -> int:
 
 
 def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
-    from vibe.upgrade import get_safe_cwd, should_skip_show_runtime_prepare
+    from vibe.upgrade import (
+        RUNTIME_PREPARE_AUTOMATIC_ENV,
+        get_safe_cwd,
+        should_skip_show_runtime_prepare,
+    )
 
     if should_skip_show_runtime_prepare():
         print("\033[33mSkipping Show Runtime preparation because VIBE_INSTALL_SKIP_SHOW_RUNTIME is set.\033[0m")
@@ -16385,12 +16434,15 @@ def _prepare_show_runtime_after_install(vibe_path: str | None) -> None:
         print("\033[33mShow Runtime was not prepared because the vibe executable was not found.\033[0m")
         return
     safe_cwd = get_safe_cwd()
+    env = os.environ.copy()
+    env[RUNTIME_PREPARE_AUTOMATIC_ENV] = "1"
     try:
         result = subprocess.run(
             [executable, "runtime", "prepare", "--strict"],
             capture_output=True,
             text=True,
             cwd=safe_cwd,
+            env=env,
             # 600s (not 300s): prepare now refreshes both the Show Runtime AND
             # askill, so budget for two installers nested in this one call.
             timeout=600,
@@ -16919,6 +16971,10 @@ def build_parser(*, account_browser: bool = False):
     desktop_subparsers.add_parser("remove-backends")
     desktop_notifications_parser = desktop_subparsers.add_parser("notifications")
     desktop_notifications_parser.add_argument("--limit", type=_notification_limit, default=50)
+    desktop_program_parser = desktop_subparsers.add_parser("program")
+    desktop_program_change = desktop_program_parser.add_mutually_exclusive_group()
+    desktop_program_change.add_argument("--use", metavar="LAYER")
+    desktop_program_change.add_argument("--back", action="store_true")
     desktop_stop_home_parser = desktop_subparsers.add_parser("stop-home")
     desktop_stop_home_parser.add_argument("--expect-runtime-id", required=True, metavar="RUNTIME_ID")
     restart_parser = subparsers.add_parser("restart", help="Restart all services")
@@ -19764,6 +19820,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("desktop", "endpoint"): "member",
     ("desktop", "remove-backends"): "member",
     ("desktop", "notifications"): "member",
+    ("desktop", "program"): "member",
     ("desktop", "stop-home"): "owner",
     ("surface", "invite"): "owner",
     ("surface", "rotate"): "owner",
@@ -19860,12 +19917,11 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "remove"): "member",
     ("agent", "import"): "member",
     ("agent", "default"): "member",
-    # Bots are the instance Owner's (docs/plans/bots.md D1); ``vibe send`` asks the same of its address.
     # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
     ("topic",): None,
     **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "end", "archive", "restore")},
-    ("mail", "log"): "owner",
-    ("mail", "purge"): "owner",
+    ("mail", "log"): "member",
+    ("mail", "purge"): "member",
     ("room",): None,
     # What was said is changed and taken back, a to-do struck and worded anew, an emoji put, by whoever can send (``send``).
     **{("room", verb): "member" for verb in ("rewrite", "withdraw", "react", "strike", "line")},
@@ -19884,8 +19940,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("who",): "member",
     ("who", "set"): "member",
     ("who", "label"): "member",  # A Bot's, as its name. Of a contact, `request_friends` asks who may change his name and note.
-    ("who", "add"): "owner",
-    ("who", "remove"): "owner",
+    ("who", "add"): "member",
+    ("who", "remove"): "member",
     ("harness", "status"): "member",
     ("task", "add"): "member",
     ("task", "update"): "member",
@@ -20403,6 +20459,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         sys.exit(cmd_desktop_remove_backends())
     if args.command == "desktop" and args.desktop_command == "notifications":
         sys.exit(cmd_desktop_notifications(args.limit))
+    if args.command == "desktop" and args.desktop_command == "program":
+        sys.exit(cmd_desktop_program(use=args.use, back=args.back))
     if args.command == "desktop" and args.desktop_command == "stop-home":
         sys.exit(cmd_desktop_stop_home(args.expect_runtime_id))
     if args.command == "restart":

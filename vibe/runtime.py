@@ -44,6 +44,7 @@ from core.process_isolation import (
     processes_carrying_marker,
     stamp_process_home,
 )
+from vibe import switch_proof
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
 from vibe.service_prewarm import ACK_FD_ENV, GO_FD_ENV, ServicePrewarm
@@ -1998,14 +1999,23 @@ def _owned_python_options(argv, env):
         return {'env': env}
     if not (python.parent.parent / 'pyvenv.cfg').is_file():
         return {'env': env}
-    if os.path.normcase(str(python)) == os.path.normcase(sys.executable):
-        base = getattr(sys, '_base_executable', None)
-    else:
-        base = _windows_venv_base(python)
+    current = os.path.normcase(str(python)) == os.path.normcase(sys.executable)
+    base = getattr(sys, '_base_executable', None) if current else _windows_venv_base(python)
     if not base or not Path(base).is_absolute() or not Path(base).is_file():
         raise OSError('Cannot locate the selected virtual environment’s base Python')
     if python.samefile(base):
-        return {'env': env}
+        if not current or sys.prefix == sys.base_prefix:
+            return {'env': env}
+        # A directly launched service can report the redirector as its own base.
+        # Bypass it again so the worker sees the service as parent. Only this
+        # running generation already has a launcher to fall back to.
+        try:
+            base = _windows_venv_base(python)
+            if not base.is_file() or python.samefile(base):
+                raise OSError('No distinct base Python')
+        except OSError:
+            logger.warning('Cannot locate the Python behind %s; keeping the venv launcher', python)
+            return {'env': env}
     # As in multiprocessing on Windows: lpApplicationName is the base image,
     # argv[0] identifies the requested generation and CPython opens that venv.
     return {'executable': str(base), 'env': {**(os.environ if env is None else env), '__PYVENV_LAUNCHER__': str(python)}}
@@ -3483,6 +3493,7 @@ def service_environment(base: Mapping[str, str]) -> dict[str, str]:
     env = {**base, "VIBE_DISABLE_STDOUT_LOGGING": "1", SHUTDOWN_INTENT_ENV: "1"}
     env.pop(GO_FD_ENV, None)
     env.pop(ACK_FD_ENV, None)
+    env.pop(switch_proof.SECRET_ENV, None)  # Only the Web UI answers with it, and only it removes it.
     return env
 
 
@@ -4337,14 +4348,15 @@ def start_ui(
                 existing_pid = None
         if existing_pid and pid_alive(existing_pid):
             is_ui_server = _claim_recorded_ui(existing_pid)
-            if is_ui_server and ui_server_compatible(host, port):
+            foreign = is_ui_server and _ui_of_another_program(existing_pid)
+            if is_ui_server and not foreign and ui_server_compatible(host, port):
                 if start_info is not None:
                     start_info.capture(existing_pid, reused=True)
                 return existing_pid
             if is_ui_server:
                 # Let the original launcher finish binding. Take no admission lock
                 # here: the child needs it. Re-read and reclaim after every wait.
-                remaining = _ui_start_remaining(existing_pid) if record.start_token is not None else 0.0
+                remaining = _ui_start_remaining(existing_pid) if record.start_token is not None and not foreign else 0.0
                 now = time.monotonic()
                 deadline = min(deadline, now + remaining)
                 if now < deadline:
@@ -4967,6 +4979,26 @@ def _claim_recorded_ui(pid: int) -> bool:
     if is_ui_server:
         claim_desktop_runtime_process(pid, "ui")
     return is_ui_server
+
+
+def _ui_of_another_program(pid: int) -> bool:
+    """Whether this UI was started for a change of program that never came to its end.
+
+    Every program layer of one app has the same Runtime id. A change starts its
+    UI with the layer's name (`vibe/program_layer_switch.py`); one that was cut
+    off can leave that UI serving while the program before is started again.
+    """
+
+    from core.program_layer import SEALED, sealed_loader
+
+    loader = sealed_loader()
+    if loader is None:
+        return False
+    try:
+        started_for = psutil.Process(pid).environ().get(loader.TRY_ENV)
+    except (psutil.Error, OSError):
+        return False
+    return bool(started_for) and started_for != (os.environ.get(loader.TRY_ENV) or loader.active or SEALED)
 
 
 def claim_desktop_runtime_start(*, include_ui: bool = True) -> None:

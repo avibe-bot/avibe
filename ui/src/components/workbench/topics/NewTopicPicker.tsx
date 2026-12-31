@@ -51,8 +51,8 @@ export interface NewTopicPickerProps {
 /**
  * What a ＋ opens: with whom. The partners' faces, each at a place that never moves, then a
  * temporary Agent; one tap and he is in the topic. Nothing is preselected or remembered, and
- * nothing is left to choose on the page behind it. Where there is nobody to choose from (only
- * the owner opens topics with partners) the ＋ goes straight to the page.
+ * nothing is left to choose on the page behind it. Where there is nobody to choose from (only who
+ * manages the instance opens topics with partners) the ＋ goes straight to the page.
  */
 export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerProps>(function NewTopicPicker(
   { presentation, offerNewProject = false, onProjectCreated, onLeave, onOpenChange },

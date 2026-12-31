@@ -61,6 +61,7 @@ DEFAULT_RELEASE_INDEX_URL = "https://dl.avibe.bot/index/releases.json"
 RELEASE_INDEX_REPOSITORY = "avibe-bot/avibe"
 _PRERELEASE_TAG_RE = re.compile(r"gh-v(?P<version>\d+\.\d+\.\d+rc\d+)")
 SHOW_RUNTIME_SKIP_ENV = "VIBE_INSTALL_SKIP_SHOW_RUNTIME"
+RUNTIME_PREPARE_AUTOMATIC_ENV = "VIBE_RUNTIME_PREPARE_AUTOMATIC"
 DESKTOP_MANAGED_RUNTIME_ENV = "AVIBE_DESKTOP_MANAGED_RUNTIME"
 TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
 UV_FALLBACK_BIN_DIRS = (".local/bin", ".cargo/bin")
@@ -1597,6 +1598,11 @@ def get_known_uv_paths(base_env: Mapping[str, str] | None = None) -> list[str]:
 def should_skip_show_runtime_prepare(base_env: Mapping[str, str] | None = None) -> bool:
     env = base_env or os.environ
     return env.get(SHOW_RUNTIME_SKIP_ENV, "").strip().lower() in TRUTHY_ENV_VALUES
+
+
+def is_automatic_runtime_prepare(base_env: Mapping[str, str] | None = None) -> bool:
+    env = base_env or os.environ
+    return env.get(RUNTIME_PREPARE_AUTOMATIC_ENV, "").strip().lower() in TRUTHY_ENV_VALUES
 
 
 def find_uv_binary(uv_path: str | None = None, base_env: Mapping[str, str] | None = None) -> str | None:

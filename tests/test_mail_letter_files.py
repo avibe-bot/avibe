@@ -219,10 +219,11 @@ def test_only_a_picture_opens_everything_else_is_saved(management_http, monkeypa
     assert asked == [("file", {"id": url.rsplit("/", 1)[1]})] * 2
 
 
-@pytest.mark.parametrize("role", ["member", "viewer"])
-def test_nobody_but_the_owner(management_http, monkeypatch, folder, role):  # noqa: F811
+@pytest.mark.parametrize("role,source", [("viewer", None), ("owner", "organization_group")])
+def test_nobody_but_who_manages_the_instance(management_http, monkeypatch, folder, role, source):  # noqa: F811
     monkeypatch.setattr(mail_friends, "request_friends", lambda *a: ({"path": str(folder / "a.png")}, 200))
     url = "/api/media/letter_" + "0" * 26 + "_0"
     assert management_http("owner")("GET", url).status_code == 200
-    answer = management_http(role)("GET", url)
+    assert management_http("member")("GET", url).status_code == 200
+    answer = management_http(role, access_source=source)("GET", url)
     assert answer.status_code in (403, 404) and b"PNG" not in answer.content

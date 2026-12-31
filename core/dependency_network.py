@@ -67,6 +67,7 @@ RELEASE_MIRRORS = {
     "https://github.com/avibe-bot/avault/releases/download/": "https://dl.avibe.bot/avault/releases/",
     "https://github.com/tmux/tmux-builds/releases/download/": "https://dl.avibe.bot/tmux/releases/",
     "https://github.com/BurntSushi/ripgrep/releases/download/": "https://dl.avibe.bot/ripgrep/releases/",
+    "https://nodejs.org/dist/": "https://dl.avibe.bot/node/releases/",
     "https://github.com/cloudflare/cloudflared/releases/download/": "https://dl.avibe.bot/cloudflared/releases/",
 }
 # Index into download_sources() of the source that last completed a download.
@@ -190,7 +191,7 @@ def fetch_bytes(
 
 
 def download_sources(url: str) -> list[str]:
-    """Download order for a URL: the mirror, then GitHub, for mirrored release assets.
+    """Download order for a URL: the mirror, then upstream, for mirrored release assets.
 
     The mirror holds ``<tag>/<asset>`` only, so a URL with a query stays on its
     own host. The mirror URL substitutes the prefix alone, which keeps

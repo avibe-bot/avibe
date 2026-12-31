@@ -22,7 +22,7 @@ from storage import message_deliveries as deliveries
 from storage.models import agent_runs, agent_sessions, agents, messages, run_definitions, session_delegations, vault_requests
 from storage.session_delegations import (
     _canceled_delivery_query, _person_input_query, candidate_query, dispatch_origin_query, dispatch_return_query,
-    dispatched_turn_query, own_work_queries, pending_return_queries,
+    dispatched_turn_query, opened_by_message_query, own_work_queries, pending_return_queries,
 )
 
 NOW = "2026-11-08T00:00:00+00:00"
@@ -1748,20 +1748,127 @@ def test_notice_header_is_single_sanitized_harness_line(harness, recipient):
 
 
 @pytest.mark.asyncio
-async def test_supervisor_startup_recovers_idle_pair_without_turn_end_event(harness, monkeypatch):
-    monkeypatch.setattr("core.handlers.delegation_safety_net.WAITS_SECONDS", 0)
+@pytest.mark.parametrize("recovery", ["startup", "orphan", "turn_last", "lost_wake", "callback", "outgoing", "bridge"])
+async def test_supervisor_recovers_idle_pair(harness, monkeypatch, recovery):
+    """HFR-152/155: a dead worker wakes its sender now; a dropped hint takes one normal tick."""
+    from core import inbox_events
+    from core.session_turns import SessionTurnManager
+    from storage.background_turn_runs import _publish_run_rows_updated
+    from core.handlers import delegation_safety_net as net
+
+    now = [1000.0]
+    monkeypatch.setattr(net, "time", SimpleNamespace(monotonic=lambda: now[0]))
     h = harness
-    _accept(h, _send(h))
-    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
+    monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", True)
+    run = _send(h, armed=False)
+    tick = asyncio.Event()
+    intervals = []
+
+    async def wait(seconds):
+        intervals.append(seconds)
+        await tick.wait()
+        tick.clear()
+
+    supervisor = RuntimeWorkSupervisor(reconcile_wait=wait)
     h.service.controller.runtime_work_supervisor = supervisor
-    supervisor.register(RuntimeWorkLane.DELEGATION_SAFETY_NET, h.lane)
+    lane = RuntimeWorkLane.DELEGATION_SAFETY_NET
+    supervisor.register(lane, h.lane)
+    registration = supervisor._registrations[lane]
+    scans = []
+    scan = h.lane.scan
+
+    def observe(**kwargs):
+        items, more = scan(**kwargs)
+        scans.append([item.partition_key for item in items])
+        return items, more
+
+    monkeypatch.setattr(h.lane, "scan", observe)
+
+    async def drained():
+        # Flush call_soon_threadsafe before checking for an outstanding scan or notice.
+        await asyncio.sleep(0)
+        while registration.event.is_set() or registration.scan_started_at is not None or registration.workers:
+            await asyncio.sleep(0.001)
+
+    if recovery == "startup":
+        _accept(h, run)
     await supervisor.activate()
     try:
-        for _ in range(100):
-            if await asyncio.to_thread(_notices, h):
-                break
-            await asyncio.sleep(0.01)
-        assert len(_notices(h)) == 1
+        await asyncio.wait_for(drained(), 2)
+        if recovery != "startup":
+            if recovery == "bridge":
+                inbox_events.publish_run_updated(run_id="previous", session_id="sesD", status="canceled")
+                await asyncio.wait_for(drained(), 2)
+            assert scans == [[]]
+            turn = _accept(h, run, finish=False)
+            await SessionTurnManager(h.service.controller)._publish_materialized_delivery_async("msg_" + run.id)
+            await asyncio.wait_for(drained(), 2)
+            assert scans == [[], [run.id]] and not _notices(h)
+
+            # Neither an unrelated terminal Run nor queue or Watch traffic is a wake.
+            _publish_run_rows_updated([{
+                "id": "other", "session_id": "sesD", "run_type": "agent_run", "status": "succeeded",
+                "source_kind": "agent", "source_actor": "sesC",
+            }])
+            inbox_events.bus.publish("session.status", {"session_id": "sesD", "agent_status": "idle"})
+            inbox_events.bus.publish("queue.updated", {"session_id": "sesB"})
+            inbox_events.publish_definitions_updated(definition_type="watch")
+            await asyncio.wait_for(drained(), 2)
+            assert scans == [[], [run.id]]
+
+            if recovery == "orphan":
+                # The Turn ended, but the worker died before writing its Run result.
+                with h.engine.begin() as conn:
+                    deliveries.terminalize_turn(conn, turn, outcome="failed", settled_by="restart",
+                                                evidence_kind="restart")
+                    conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(
+                        started_at=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+                    ))
+                swept = h.requests.sweep_stale_runs(owned_run_ids=set(), error_texts={"orphaned": "gone"},
+                                                    orphan_grace_seconds=120, queued_ttl_seconds=60)
+                assert [s.run_id for s in swept] == [run.id]
+            elif recovery == "turn_last":
+                h.requests.complete(run, ok=True)
+                await asyncio.wait_for(drained(), 2)
+                assert not _notices(h)
+                with h.engine.begin() as conn:
+                    deliveries.terminalize_turn(conn, turn, outcome="completed", settled_by="terminal_result",
+                                                evidence_kind="terminal_result")
+                inbox_events.bus.publish("session.status", {"session_id": "sesB", "agent_status": "idle"})
+            elif recovery in ("outgoing", "bridge", "callback"):
+                # A pending return or outbound letter blocks the notice even
+                # though its Run belongs to another Session. Cancel before acceptance.
+                if recovery == "callback":
+                    pending = h.requests.enqueue_agent_run(
+                        message="Callback", session_id="sesA", session_policy="existing", agent_backend="vibey",
+                        source_kind="callback", parent_run_id=run.id, source_actor=run.id,
+                        metadata={"source_session_id": "sesB"},
+                    )
+                else:
+                    pending = _send(h, sender="sesB", recipient="sesC")
+                _finish(h, turn, [run])
+                inbox_events.bus.publish("session.status", {"session_id": "sesB", "agent_status": "idle"})
+                await asyncio.wait_for(drained(), 2)
+                assert scans[-1] == [run.id] and len(scans) == 3 and not _notices(h)
+                if recovery == "bridge":
+                    # The JSON bridge keeps the public payload, not the local subclass.
+                    publish = inbox_events.bus.publish
+                    monkeypatch.setattr(inbox_events.bus, "publish", lambda event, data: publish(event, dict(data)))
+                h.requests.cancel_run(pending.id)
+            else:
+                _finish(h, turn, [run])  # A durable commit with no event at all.
+                await asyncio.wait_for(drained(), 2)
+                assert not _notices(h) and intervals == [30]
+                tick.set()
+            await asyncio.wait_for(drained(), 2)
+        # The first eligible scan must start the existing answer grace period,
+        # not the next tick. At the deadline the real worker posts exactly once.
+        assert not _notices(h)
+        now[0] += net.WAITS_SECONDS
+        tick.set()
+        await asyncio.wait_for(drained(), 2)
+        assert [n["parent_run_id"] for n in _notices(h)] == [run.id]
+        assert _pair(h)["state"] == "notified"
     finally:
         await supervisor.stop()
 
@@ -1871,7 +1978,7 @@ def test_busy_dispatch_page_does_not_reprobe_every_pair(harness):
 
 def test_hot_queries_are_index_keyed_without_history_sort(harness):
     h = harness
-    queries = [candidate_query(limit=32, cursor="old"), *own_work_queries("sesB", NOW),
+    queries = [opened_by_message_query("sesB", "msg1"), candidate_query(limit=32, cursor="old"), *own_work_queries("sesB", NOW),
                *pending_return_queries("sesA", "sesB"),
                dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
                dispatch_return_query("run_x", prewrite=True),

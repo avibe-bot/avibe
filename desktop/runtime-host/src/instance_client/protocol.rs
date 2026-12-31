@@ -87,6 +87,9 @@ pub struct AccountState {
     pub email: Option<String>,
     pub gate: Option<SecondFactorGate>,
     pub methods: Vec<SecondFactorMethod>,
+    /// Native is checking a stored sign-in at launch; omitted when false so older pages ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restoring: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -234,6 +237,7 @@ impl ClientState {
                 email: None,
                 gate: None,
                 methods: vec![],
+                restoring: false,
             },
             connection: ConnectionState {
                 status: ConnectionStatus::Local,
@@ -271,9 +275,17 @@ impl ClientState {
     }
     /// Runtime pages receive no catalog, enrollment or consent transaction.
     pub fn runtime_projection(&self) -> serde_json::Value {
+        let mut account = serde_json::json!({
+            "status": self.account.status,
+            "identity": self.account.identity,
+            "email": self.account.email,
+        });
+        if self.account.restoring {
+            account["restoring"] = serde_json::json!(true);
+        }
         serde_json::json!({
             "version": self.version, "revision":self.revision, "generation":self.generation,
-            "account": {"status":self.account.status,"identity":self.account.identity,"email":self.account.email},
+            "account": account,
             "connection":self.connection,"local":self.local,"desktop":self.desktop,
             "remote_auxiliary":self.remote_auxiliary,
         })
