@@ -80,7 +80,22 @@ for words in (["create-keychain", "-p", word, keychain], ["set-keychain-settings
     done = subprocess.run(["/usr/bin/security", *map(str, words)], env=env, capture_output=True, text=True, timeout=30)
     must(done.returncode == 0, f"keychain: {words[0]} {done.stdout.strip()[-60:]} {done.stderr.strip()[-160:]}")
 env.update(HTTPS_PROXY=scene.line.open_line(), NO_PROXY="127.0.0.1,localhost")
+OFF = float(os.environ.get("OFF", "300"))
+
+
+def new_machine():
+    (avibe_home / "config/config.json").unlink()  # Nobody has been here before.
+    new = fetch(NEW_TAG)
+    scene.line.OFF_UNTIL[0] = time.monotonic() + OFF
+    process = start(NEW_TAG, new)
+    scene.first_day(scene.Service("http://127.0.0.1:5123"), WORK, must, lambda name, chat: look(name), lambda: look("setup"))
+    gate._quit_via_dialog(process.pid, "Quit and stop Runtime", "first", WORK, process)
+    raise StopIteration
+
+
 try:
+    if MODE == "new":
+        new_machine()
     process = start("v3.2.14", fetch("v3.2.14"))
     service = scene.Service("http://127.0.0.1:5123")
     chat = scene.prepare(service, WORK)
@@ -94,6 +109,8 @@ try:
     process = start(NEW_TAG, new)
     (scene.write_on if MODE == "serves" else scene.write_while_loading)(service, chat, must, look)
     gate._quit_via_dialog(process.pid, "Quit and stop Runtime", "second", WORK, process)
+except StopIteration:
+    pass
 except (SystemExit, Exception) as error:  # noqa: BLE001
     must(False, f"the walk did not come to its end: {type(error).__name__} {str(error)[:900]} {str(getattr(error, 'detail', ''))[:900]}")
     for path in sorted((avibe_home / "logs").glob("*.log"))[-3:]:
@@ -106,5 +123,5 @@ finally:
             elif any(w in each for w in ("odel_hub_runtime", "odel Hub engine", "model_hub_engine", "managed_runtime")) and "client.py" not in each:
                 print(f"ENGINE {each[:330]}", flush=True)
     gate._cleanup_case(WORK, home, [each["manifest"] for each in bundles], env, pids)
-    print("RESULT row 17a, Mac: " + ("GREEN" if not bad else f"RED {bad}"), flush=True)
+    print(f"RESULT {'a new machine' if MODE == 'new' else 'row 17a'}, Mac: " + ("GREEN" if not bad else f"RED {bad}"), flush=True)
 os._exit(1 if bad else 0)

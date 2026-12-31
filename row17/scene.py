@@ -182,3 +182,67 @@ def write_on(service, chat, must, look=None, seconds=600):
     must(not [t for t in texts if "of the tape" not in t], f"nothing else was said: {[t for t in texts if 'of the tape' not in t]}")
     must(len(seen) == 2, f"the engines that ran, and since when: {seen}")
     print("    through the line:", json.dumps(line.passed[-14:]), flush=True)
+
+
+def first_day(service, work, must, look=None, ready=None):
+    """avibe-bot/avibe#7234, #7236, #7239: a new machine and no net. A key, the end of the setup, a message; the net comes back, he is answered by itself."""
+    began = time.monotonic()
+    at = lambda: round(time.monotonic() - began, 1)  # noqa: E731
+    away = lambda: round(line.OFF_UNTIL[0] - time.monotonic(), 1)  # noqa: E731
+    tape.serve(PORT, Path(work) / "replay.jsonl")
+    end = time.monotonic() + 120
+    while "vibey" not in {each["backend"] for each in service.call("agents")["agents"]}:
+        if time.monotonic() > end:
+            raise SystemExit("no Vibey after 120 s")
+        time.sleep(1)
+    while (state := service.call("models/runtime/status")["runtime"]["status"]).get("error_reason") is None and at() < 90:
+        time.sleep(1)
+    print(f"  {at():6} s  the engine: {state.get('health')}, {state.get('error_reason')}; the net is away for {away()} s more", flush=True)
+    if ready:
+        ready()
+    asked = time.monotonic()
+    source = service.call("models/sources", dict(kind="api_key", vendor="custom", protocol="openai_responses", display_name="Tape", base_url=f"http://127.0.0.1:{PORT}/v1", key="inert-6972-fixture"))["source"]
+    must(health_or_none(service) != "ok" and away() > 0, f"without an engine and without a net the key is taken after {time.monotonic() - asked:.1f} s")
+    have = service.call("models/agents/vibey/models")["agent"].get("catalog_models") or []
+    print(f"    Vibey's models by itself: {[each.get('id') for each in have]}", flush=True)
+    if tape.MODEL not in {each.get("id") for each in have}:
+        service.call("models/agents/vibey/models", {"baseline": have, "models": [*have, {"id": tape.MODEL, "origin": "manual"}]}, "PUT")
+    service.call(f"models/agents/vibey/chain?model={tape.MODEL}", {"hops": [{"source_id": source["id"], "model_id": tape.MODEL}]}, "PUT")
+    service.call("config", {"setup_completed": True, "language": "zh"})
+    folder = Path(work) / "project"
+    folder.mkdir(exist_ok=True)
+    made = service.call("projects", {"folder_path": str(folder), "display_name": "First day"})
+    chat = service.call("sessions", {"project_id": made.get("project", made)["id"], "agent_name": "vibey", "model": tape.MODEL, "title": "First day"})["id"]
+    must(health_or_none(service) != "ok" and away() > 30, f"he writes with the engine {health_or_none(service)} and the net away for {away()} s more")
+    service.say(chat, 1)
+    done, others, shown, told, looked = None, [], set(), None, -99
+    while done is None and away() > -560:
+        try:
+            for r in service.rows(chat):
+                if r["id"] not in shown:
+                    shown.add(r["id"])
+                    print(f"  {at():6} s  [{r.get('type')} / {r['author']}] {str(r.get('text'))[:400]!r}", flush=True)
+                    if r["author"] != "user":
+                        if "Answer 1 of" in (r.get("text") or ""):
+                            done = -away()
+                        else:
+                            others.append(r.get("text"))
+            waits = service.call(f"sessions/{chat}/turn-state").get("model_recovery") or []
+            if told is None and any(each.get("reason") == "engine_missing" for each in waits):
+                told = at()
+            if look and at() - looked > 40:
+                looked = at()
+                print(f"  {at():6} s  THE PAGE SAYS: {(look(f'first-{int(looked):03}', chat) or '')[-500:]!r}", flush=True)
+        except (OSError, RuntimeError, KeyError) as error:
+            print(f"  {at():6} s  {str(error)[:200]}", flush=True)
+        time.sleep(1)
+    time.sleep(5)
+    if look:
+        print(f"  {at():6} s  THE PAGE SAYS: {(look('first-answered', chat) or '')[-500:]!r}", flush=True)
+    count = sum("Answer 1 of" in (r.get("text") or "") and r["author"] != "user" for r in service.rows(chat))
+    must(told is not None, f"the page was told that the engine is missing, after {told} s")
+    must(done is not None and count == 1, f"answered by itself {None if done is None else round(done, 1)} s after the net was back, {count} time(s)")
+    must(not others, f"nothing else was said: {others}")
+    took = answered(service, chat, 2, 60)
+    must(took is not None, f"and the next message after {took} s")
+    print("    through the line:", json.dumps(line.passed[-8:]), flush=True)
