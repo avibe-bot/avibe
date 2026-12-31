@@ -51,7 +51,11 @@ export function NewDeviceWaitPage() {
         if (body.state === 'in' || body.state === 'none') {
           over = true;
           if (leaving.current) setLeft(true);
-          else signIn();
+          else {
+            // The way through avibe.bot takes seconds, and this page stands until the next one is there.
+            if (body.state === 'in') setStand((stand) => stand && { ...stand, state: 'in' });
+            signIn();
+          }
           return;
         }
         const record = recordFromWire(body.device);
