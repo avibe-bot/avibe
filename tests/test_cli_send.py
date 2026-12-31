@@ -363,11 +363,20 @@ def test_refusal_text_helper_matches_without_prefix():
     assert refusal_text("unknown_custom", "product", None, "  ") is None
 
 
-def test_unreachable_is_not_a_timeout(invoke):
+def test_unreachable_is_not_a_timeout(invoke, monkeypatch):
     run, submit = invoke
+    monkeypatch.delenv("AVIBE_SESSION_ID")  # In a terminal.
     submit.side_effect = internal_client.InternalServerUnavailable
     assert run("product") == (1, "Not sent: the Avibe service is not running.\n")
     submit.assert_called_once()
+
+
+def test_an_agents_command_that_met_a_restart_is_told_to_send_again(invoke):
+    """By the time that is read the service is back; "is not running" was no longer true, and nobody said the words again."""
+    run, submit = invoke
+    submit.side_effect = internal_client.InternalServerUnavailable
+    assert run("product") == (1, "Not sent: Avibe was not there at that moment, it may have been restarting. Send it again.\n")
+    submit.assert_called_once()  # Not by itself: the token of its command died with the service.
 
 
 @pytest.mark.parametrize("address", ["sesame", "sesr3l8q5w2n7/14", "Product"])
@@ -811,7 +820,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     assert expected["empty"] == "Not sent: there is no text. Give it on standard input or with --text-file."
     assert expected["unreadable"] == "Not sent: the file cannot be read: No such file or directory."
     assert expected["non_utf8"] == "Not sent: the text is not UTF-8."
-    assert expected["service_away"] == "Not sent: the Avibe service is not running."
+    assert expected["service_away"] == "Not sent: Avibe was not there at that moment, it may have been restarting. Send it again."
     assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so."
     assert expected["uncertain_no_caller"] == "Not certain: no clear answer came from the service, so this may have been sent."
     assert expected["header_bot"] == "[Harness: message from product/50414]"

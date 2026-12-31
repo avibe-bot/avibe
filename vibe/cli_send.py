@@ -446,6 +446,13 @@ def _has_caller() -> bool:
     return caller_context_from_env() is not None
 
 
+def _nobody_there() -> int:
+    """The command of an Agent runs on while Avibe stops and starts. In a terminal the service is simply not running."""
+    from core.words_of_a_command import NOBODY_THERE
+
+    return _error(NOBODY_THERE if _has_caller() else "Not sent: the Avibe service is not running.")
+
+
 def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
     if room_address:
         return _error(ROOM_UNCERTAIN.format(address=room_address), code="execution_unknown")
@@ -745,7 +752,7 @@ def _send_letter(args: argparse.Namespace) -> int:
     try:
         response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS + wait)
     except internal_client.InternalServerUnavailable:
-        return _error("Not sent: the Avibe service is not running.")
+        return _nobody_there()
     except internal_client.InternalServerTimeout:
         return _uncertain()
     if response["execution"] == "execution_unknown":
@@ -889,7 +896,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         except internal_client.InternalServerUnavailable:
             if attempt > 0:
                 return _uncertain(later=later, room_address=room_target)
-            return _error("Not sent: the Avibe service is not running.")
+            return _nobody_there()
         except internal_client.InternalServerTimeout:
             if attempt + 1 < attempts:
                 continue
