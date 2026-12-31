@@ -4629,18 +4629,6 @@ final class AppModel: ObservableObject {
     /// is the runtime shown (or covered by Account). Otherwise `nil`, which
     /// the transport takes as a page that is not ready yet. Always `nil`
     /// without a transport.
-    /// The public name said the endpoint the App remembered for `selection`
-    /// is not the instance's (`DirectIrohMemory.notHome`): the path to it is
-    /// closed already, and the page, which may have been loaded over it, is
-    /// loaded again where it is. That load can only go by the public name.
-    /// Only for the runtime that is selected and shown, like the rendezvous.
-    func reloadPageAfterFormerEndpoint(for selection: DirectIrohSelection) {
-        guard directRendezvousWebView(for: selection) != nil else {
-            return
-        }
-        runtimeController?.reloadInstancePage(reason: .other)
-    }
-
     func directRendezvousWebView(for selection: DirectIrohSelection) -> WKWebView? {
         guard
             let target = directPathController?.selectedTarget,
@@ -4654,6 +4642,52 @@ final class AppModel: ObservableObject {
         }
         return runtimeController.livePrimaryWebView
     }
+
+    /// The public name said the endpoint the App remembered for `selection`
+    /// is not the instance's (`DirectIrohMemory.notHome`): the path to it is
+    /// closed already, and the page, which may have been loaded over it, is
+    /// loaded again where it is. That load can only go by the public name.
+    /// Only for the runtime that is selected and shown, like the rendezvous.
+    ///
+    /// Before that load, everything in the page's store that can hold code
+    /// goes (the HTTP caches, fetch caches, service workers): what answered
+    /// on the closed path may have left some. What he wrote stays: local
+    /// storage and databases are not touched.
+    func reloadPageAfterFormerEndpoint(for selection: DirectIrohSelection) {
+        guard directRendezvousWebView(for: selection) != nil else {
+            return
+        }
+        let store = websiteDataStore.dataStore
+        var reloaded = false
+        let reload: @MainActor () -> Void = { [weak self] in
+            guard !reloaded else {
+                return
+            }
+            reloaded = true
+            guard let self, self.directRendezvousWebView(for: selection) != nil else {
+                return
+            }
+            self.runtimeController?.reloadInstancePage(reason: .other)
+        }
+        store.removeData(ofTypes: Self.codeHoldingWebsiteData, modifiedSince: .distantPast) {
+            Task { @MainActor in reload() }
+        }
+        // A removal WebKit is slow to confirm does not keep him on the old page.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            reload()
+        }
+    }
+
+    /// The kinds of website data that can hold code or answers of the
+    /// instance's origin; never the page's own storage.
+    static let codeHoldingWebsiteData: Set<String> = [
+        WKWebsiteDataTypeDiskCache,
+        WKWebsiteDataTypeMemoryCache,
+        WKWebsiteDataTypeFetchCache,
+        WKWebsiteDataTypeOfflineWebApplicationCache,
+        WKWebsiteDataTypeServiceWorkerRegistrations,
+    ]
 
     /// Whether the shell's own reload of `runtime` (Retry) may be offered
     /// now. Synchronous and without side effects, for the view: only when

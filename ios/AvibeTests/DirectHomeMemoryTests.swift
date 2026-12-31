@@ -83,8 +83,9 @@ final class DirectHomeMemoryTests: XCTestCase {
         XCTAssertNil(keys.remembered(for: home, host: host))
         keys.confirmed(endpoint, for: home)
         let remembered = try XCTUnwrap(launch().remembered(for: home, host: host))
-        XCTAssertEqual(remembered, offer())
-        XCTAssertTrue(remembered.isLasting)
+        XCTAssertEqual(remembered.offer, offer())
+        XCTAssertTrue(remembered.offer.isLasting)
+        XCTAssertTrue(remembered.confirmedRecently)
         // The same answer again keeps the confirmation, and says so.
         XCTAssertFalse(keys.remember(offer(), for: home, host: host))
         XCTAssertNotNil(keys.remembered(for: home, host: host))
@@ -108,8 +109,13 @@ final class DirectHomeMemoryTests: XCTestCase {
     func testSevenDaysFromThePublicNamesLastYesAndAClockSetBackLengthensNothing() throws {
         let keys = remembering()
         let confirmed = clock
+        // A yes of the last quarter of an hour lets a path carry at once; an older one does not.
+        clock = confirmed.addingTimeInterval(DirectHomeKeys.recentYes - 1)
+        XCTAssertEqual(keys.remembered(for: home, host: host)?.confirmedRecently, true)
+        clock = confirmed.addingTimeInterval(DirectHomeKeys.recentYes)
+        XCTAssertEqual(keys.remembered(for: home, host: host)?.confirmedRecently, false)
         clock = confirmed.addingTimeInterval(6 * 24 * 3600)
-        XCTAssertNotNil(keys.remembered(for: home, host: host))
+        XCTAssertEqual(keys.remembered(for: home, host: host)?.confirmedRecently, false)
         // Day eight: not dialled. The record is kept; only a new yes makes it count again.
         clock = confirmed.addingTimeInterval(DirectHomeKeys.memoryLifetime)
         XCTAssertNil(keys.remembered(for: home, host: host))
@@ -118,12 +124,16 @@ final class DirectHomeMemoryTests: XCTestCase {
         // The clock is set back to before the yes: that must not make it young again.
         clock = confirmed.addingTimeInterval(-60)
         XCTAssertNil(keys.remembered(for: home, host: host))
-        // An answer that names it again does not move the seven days; the public name's yes does.
+        // An answer that names it again moves neither clock; the public name's yes moves both.
         clock = confirmed.addingTimeInterval(8 * 24 * 3600)
         XCTAssertFalse(keys.remember(offer(), for: home, host: host))
         XCTAssertNil(keys.remembered(for: home, host: host))
         keys.confirmed(endpoint, for: home)
-        XCTAssertNotNil(keys.remembered(for: home, host: host))
+        XCTAssertEqual(keys.remembered(for: home, host: host)?.confirmedRecently, true)
+        // The yes is kept with the record and ends with it.
+        keys.forget(home)
+        XCTAssertTrue(keys.remember(offer(), for: home, host: host))
+        XCTAssertNil(keys.remembered(for: home, host: host))
     }
 
     func testAnotherSignInOrAnotherEndpointIsUnconfirmedAgain() throws {
@@ -176,6 +186,18 @@ final class DirectHomeMemoryTests: XCTestCase {
             XCTAssertNil(launch().remembered(for: home, host: host))
             XCTAssertFalse(launch().isKept(key.endpointID, for: home) && launch().remembered(for: home, host: host) != nil)
         }
+        // The public name's no forgets only the endpoint it was asked about.
+        let rejecting = remembering()
+        rejecting.reject(DirectEndpointID(bytes: Data(repeating: 0xBB, count: 32))!, for: home)
+        XCTAssertNotNil(rejecting.remembered(for: home, host: host))
+        rejecting.reject(endpoint, for: home)
+        XCTAssertNil(launch().remembered(for: home, host: host))
+        // While the item cannot be read, what is remembered cannot have changed: the no is owed.
+        let unread = remembering()
+        keychain.status = errSecInteractionNotAllowed
+        unread.reject(endpoint, for: home)
+        keychain.status = nil
+        XCTAssertNil(launch().remembered(for: home, host: host))
         // Forgetting while the iPhone is locked (the Keychain can be neither read nor written) is
         // owed, and done before anything is read again, after a relaunch too.
         let locked = remembering()
@@ -209,37 +231,65 @@ final class DirectHomeMemoryTests: XCTestCase {
 
     // MARK: The public name's word
 
-    func testOnlyTheInstancesOwnTwoAnswersMeanAnything() {
+    func testOnlyTheInstancesOwnTwoAnswersAreAYesOrANo() {
         let json = "application/json"
-        XCTAssertEqual(DirectHomeConfirmer.read(status: 200, mimeType: json, body: Data(#"{"current":true}"#.utf8)), .current)
-        XCTAssertEqual(DirectHomeConfirmer.read(status: 200, mimeType: json, body: Data(#"{"current": false}"#.utf8)), .another)
-        XCTAssertEqual(
-            DirectHomeConfirmer.read(status: 200, mimeType: "application/json; charset=utf-8", body: Data(#"{"current":false}"#.utf8)),
-            .another
-        )
-        let silence: [(Int, String?, String)] = [
-            // Cloudflare's own page with the tunnel down: the very case this is for.
-            (530, "text/html", "<html>error code: 1033</html>"),
-            (200, "text/html", "<html>Sign in to the hotel network</html>"),
-            (200, "text/html", #"{"current":false}"#),
-            (200, nil, #"{"current":false}"#),
-            (503, json, #"{"ok":false,"error":"direct_not_published"}"#),
-            (404, json, #"{"ok":false,"error":"not_found"}"#),
-            (404, json, #"{"current":false}"#),
-            (429, "text/plain", "Too Many Requests"),
-            (302, "text/html", ""),
-            (200, json, #"{"current":"false"}"#),
-            (200, json, #"{"current":0}"#),
-            (200, json, #"{"current":false,"ok":true}"#),
-            (200, json, #"[false]"#),
-            (200, json, ""),
-            (200, json, String(repeating: " ", count: 300) + #"{"current":false}"#),
+        let read = { (status: Int, server: String?, mime: String?, body: String) in
+            DirectHomeConfirmer.read(status: status, server: server, mimeType: mime, body: Data(body.utf8))
+        }
+        XCTAssertEqual(read(200, "cloudflare", json, #"{"current":true}"#), .current)
+        XCTAssertEqual(read(200, "cloudflare", json, #"{"current": false}"#), .another)
+        XCTAssertEqual(read(200, nil, "application/json; charset=utf-8", #"{"current":false}"#), .another)
+        // The edge itself says that it cannot reach the instance: certain at once.
+        for status in [530, 502, 504, 521, 522, 523] {
+            XCTAssertEqual(read(status, "cloudflare", "text/html", "<html>error code: 1033</html>"), .unreachable, "\(status)")
+            XCTAssertEqual(read(status, "cloudflare", "text/plain", "error code: 1033"), .unreachable, "\(status)")
+        }
+        // Something alive at the public name that said neither yes nor no.
+        let alive: [(Int, String?, String?, String)] = [
+            // The instance's own answers, through the same edge.
+            (503, "cloudflare", json, #"{"ok":false,"error":"direct_not_published"}"#),
+            (404, "cloudflare", json, #"{"ok":false,"error":"not_found"}"#),
+            (429, "cloudflare", "text/plain", "Too Many Requests"),
+            (400, "cloudflare", json, #"{"ok":false,"error":"invalid_request"}"#),
+            (500, "cloudflare", "text/html", "<html>Internal Server Error</html>"),
+            (502, "cloudflare", json, #"{"ok":false}"#),
+            // Not the edge: the same status from anything else is no news of the public origin.
+            (530, "nginx", "text/html", "<html>error</html>"),
+            (502, nil, "text/html", "<html>Bad Gateway</html>"),
+            // A portal's page, and answers that only look like ours.
+            (200, "cloudflare", "text/html", "<html>Sign in to the hotel network</html>"),
+            (200, "cloudflare", "text/html", #"{"current":false}"#),
+            (200, "cloudflare", nil, #"{"current":false}"#),
+            (200, "cloudflare", "application/jsonp", #"{"current":false}"#),
+            (404, "cloudflare", json, #"{"current":false}"#),
+            (302, "cloudflare", "text/html", ""),
+            (200, "cloudflare", json, #"{"current":"false"}"#),
+            (200, "cloudflare", json, #"{"current":0}"#),
+            (200, "cloudflare", json, #"{"current":false,"ok":true}"#),
+            (200, "cloudflare", json, #"[false]"#),
+            (200, "cloudflare", json, ""),
+            (200, "cloudflare", json, String(repeating: " ", count: 300) + #"{"current":false}"#),
         ]
-        for (status, mime, body) in silence {
-            XCTAssertEqual(
-                DirectHomeConfirmer.read(status: status, mimeType: mime, body: Data(body.utf8)), .silence,
-                "\(status) \(mime ?? "nil") \(body.prefix(30))"
-            )
+        for (status, server, mime, body) in alive {
+            let word = read(status, server, mime, body)
+            XCTAssertEqual(word, .alive, "\(status) \(server ?? "nil") \(mime ?? "nil") \(body.prefix(30))")
+            XCTAssertTrue(word.isNoWord)
+        }
+    }
+
+    func testARequestWithoutAnAnswerIsUnreachableOnlyWhereThatIsCertain() {
+        let read = { (code: URLError.Code) in DirectHomeConfirmer.read(failure: URLError(code)) }
+        for code in [URLError.Code.cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet,
+                     .networkConnectionLost] {
+            XCTAssertEqual(read(code), .unreachable, "\(code.rawValue)")
+        }
+        // No answer whatever: the three seconds.
+        XCTAssertEqual(read(.timedOut), .silence)
+        XCTAssertEqual(DirectHomeConfirmer.read(failure: CancellationError()), .silence)
+        // Something stands at the name that is not the public origin as the App knows it.
+        for code in [URLError.Code.serverCertificateUntrusted, .secureConnectionFailed, .serverCertificateHasBadDate,
+                     .httpTooManyRedirects, .badServerResponse] {
+            XCTAssertEqual(read(code), .alive, "\(code.rawValue)")
         }
     }
 

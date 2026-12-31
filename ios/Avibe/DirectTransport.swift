@@ -917,10 +917,11 @@ protocol DirectTransporting: AnyObject, Sendable {
     /// that path is gone, and promptly when its task is cancelled.
     func openStream(for tag: DirectStreamTag) async throws -> any DirectByteStream
 
-    /// A path dialled from memory is up or on its way, and the public name
-    /// has not yet said whether it still leads to that endpoint: what the App
-    /// sends by itself waits (three seconds at most). What the page sends
-    /// does not.
+    /// A path dialled from memory is connected or on its way and carries
+    /// nothing yet, because the public name has not said whether it still
+    /// leads to that endpoint: what the App sends by itself waits for it
+    /// (three seconds and a half at most) rather than go by the public
+    /// origin, which may be the one that is down.
     @MainActor
     var awaitsPublicWord: Bool { get }
 

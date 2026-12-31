@@ -546,6 +546,9 @@ struct DirectIrohTiming: Sendable {
     /// How often the public name is asked about the endpoint of a path that
     /// stays open from memory or under a lasting admission.
     var confirmEverySeconds: TimeInterval = 300
+    /// The same question while a path from memory carries although the
+    /// public name has given no word for it yet.
+    var confirmWithoutWordSeconds: TimeInterval = 30
     var bindSeconds: TimeInterval = 2
     /// The handshake with the instance's endpoint, at every admitted
     /// address at once.

@@ -226,6 +226,11 @@ final class DirectHomeKeys {
     /// kept by the instance, and the one computer that will not keep them is
     /// one that is no longer the person's.
     static let memoryLifetime: TimeInterval = 7 * 24 * 3600
+    /// How long after the public name's yes a path to the remembered
+    /// endpoint carries at once, without waiting for the next yes. The App
+    /// asks every five minutes while a path is open, so this is a return
+    /// within about a quarter of an hour of the last use.
+    static let recentYes: TimeInterval = 15 * 60
 
     private static let installedKey = "bot.avibe.direct.home.installed"
     private static let owedEraseKey = "bot.avibe.direct.home.owedErase"
@@ -298,17 +303,28 @@ final class DirectHomeKeys {
     /// nothing remembered, another host, never confirmed by the public name,
     /// confirmed more than `memoryLifetime` ago, or confirmed "later than
     /// now" (the clock was set back, which must not lengthen anything).
-    func remembered(for binding: DirectHomeBinding, host: String) -> DirectRendezvousOffer? {
+    func remembered(for binding: DirectHomeBinding, host: String) -> DirectIrohRemembered? {
         guard hasDialledLocally, let record = settled()?.homes?[binding.name], record.host == host,
               let confirmedAt = record.confirmedAt
         else {
             return nil
         }
+        // A yes "from later than now" (the clock was set back) is no yes.
         let age = now().timeIntervalSince1970 - confirmedAt
-        guard age >= 0, age < Self.memoryLifetime else {
+        guard age >= 0, age < Self.memoryLifetime, let offer = record.offer else {
             return nil
         }
-        return record.offer
+        return DirectIrohRemembered(offer: offer, confirmedRecently: age < Self.recentYes)
+    }
+
+    /// The public name said no to `endpointID`: forgotten, if that is still
+    /// what is remembered for `binding`. While the item cannot be read, what
+    /// is remembered cannot have changed either: it is forgotten as it is.
+    func reject(_ endpointID: DirectEndpointID, for binding: DirectHomeBinding) {
+        if let state = settled(), state.homes?[binding.name]?.endpointID != endpointID.hex {
+            return
+        }
+        forget(binding)
     }
 
     /// An accepted answer said the key's admission is a lasting one. The
@@ -477,6 +493,7 @@ extension DirectIrohMemory {
             remembered: { keys.remembered(for: binding($0), host: $0.host) },
             remember: { keys.remember($1, for: binding($0), host: $0.host) },
             forget: { keys.forget(binding($0)) },
+            reject: { keys.reject($1, for: binding($0)) },
             confirm: { host, endpointID in await confirmer.confirm(host: host, endpointID: endpointID) },
             confirmed: { keys.confirmed($1, for: binding($0)) },
             dialledLocally: { keys.noteLocalDial() },
@@ -495,9 +512,21 @@ enum DirectHomeConfirmation: Equatable, Sendable {
     /// `200 {"current": false}`: the instance there publishes another. The
     /// only no.
     case another
-    /// Everything else: no answer, a timeout, any other status, a page that
-    /// is not the instance's JSON. Nothing is moved and nothing is forgotten.
+    /// The public origin cannot be reached, and that is certain at once:
+    /// the name does not resolve, nothing connects, or the edge in front of
+    /// the instance says itself that it cannot reach it.
+    case unreachable
+    /// No answer whatever within the three seconds.
     case silence
+    /// Something answered at the public name, and neither yes nor no: the
+    /// instance publishes nothing just now, refuses for being asked too
+    /// often, does not know the question, or another page stands there.
+    case alive
+
+    /// Neither yes nor no: nothing is moved and nothing is forgotten.
+    var isNoWord: Bool {
+        self != .current && self != .another
+    }
 }
 
 /// Asks the instance's public name, natively and without a cookie, whether
@@ -509,7 +538,7 @@ enum DirectHomeConfirmation: Equatable, Sendable {
 /// has no proxy (the App's listener is a proxy of the page's data store
 /// only), keeps no cookie and follows no redirect, so it goes where the
 /// system's DNS sends the instance's name.
-final class DirectHomeConfirmer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class DirectHomeConfirmer: Sendable {
     static let seconds: TimeInterval = 3
     private static let label = Data("avibe-direct-confirm/1".utf8) + Data([0])
 
@@ -530,20 +559,64 @@ final class DirectHomeConfirmer: NSObject, URLSessionTaskDelegate, @unchecked Se
         return components.url
     }
 
-    /// Reads an answer. Only the instance's own two answers mean anything.
-    static func read(status: Int, mimeType: String?, body: Data) -> DirectHomeConfirmation {
-        guard status == 200, body.count <= 256, (mimeType ?? "").lowercased().hasPrefix("application/json"),
-              let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              object.count == 1, let current = object["current"] as? NSNumber,
-              // The JSON `true` or `false` itself: a number bridges to Bool, and 0 is not a no.
-              CFGetTypeID(current) == CFBooleanGetTypeID()
-        else {
-            return .silence
+    /// Statuses with which the edge in front of the instance says that it
+    /// cannot reach the instance (a bad gateway, a gateway timeout, and the
+    /// edge's own 520 to 530).
+    private static let edgeFailures: Set<Int> = [502, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530]
+
+    /// Reads an answer. Only the instance's own two answers are a yes or a
+    /// no. The edge's own failure, by its status and its `Server` header and
+    /// with a body that is not the instance's JSON, is certain news that the
+    /// public origin is unreachable. Everything else that came back is
+    /// something alive at the public name that said neither.
+    static func read(status: Int, server: String?, mimeType: String?, body: Data) -> DirectHomeConfirmation {
+        let mime = (mimeType ?? "").lowercased()
+        let isJSON = mime == "application/json" || mime.hasPrefix("application/json;")
+        let object = isJSON && body.count <= 256
+            ? (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] : nil
+        if status == 200, let object, object.count == 1, let current = object["current"] as? NSNumber,
+           // The JSON `true` or `false` itself: a number bridges to Bool, and 0 is not a no.
+           CFGetTypeID(current) == CFBooleanGetTypeID()
+        {
+            return current.boolValue ? .current : .another
         }
-        return current.boolValue ? .current : .another
+        if edgeFailures.contains(status), object == nil, (server ?? "").lowercased() == "cloudflare" {
+            return .unreachable
+        }
+        return .alive
     }
 
-    private lazy var session: URLSession = {
+    /// Reads a request that got no answer.
+    static func read(failure error: Error) -> DirectHomeConfirmation {
+        switch (error as? URLError)?.code {
+        case .cannotFindHost?, .dnsLookupFailed?, .cannotConnectToHost?, .notConnectedToInternet?,
+             .networkConnectionLost?, .internationalRoamingOff?, .dataNotAllowed?:
+            return .unreachable
+        case .secureConnectionFailed?, .serverCertificateUntrusted?, .serverCertificateHasBadDate?,
+             .serverCertificateHasUnknownRoot?, .serverCertificateNotYetValid?, .httpTooManyRedirects?,
+             .redirectToNonExistentLocation?, .badServerResponse?, .cannotParseResponse?:
+            // Something stands at the name and is not the public origin as
+            // this App knows it (a portal, an interception).
+            return .alive
+        default:
+            return .silence
+        }
+    }
+
+    /// A redirect is not the instance's answer: none is followed.
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -552,10 +625,12 @@ final class DirectHomeConfirmer: NSObject, URLSessionTaskDelegate, @unchecked Se
         configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.waitsForConnectivity = false
-        configuration.timeoutIntervalForRequest = Self.seconds
-        configuration.timeoutIntervalForResource = Self.seconds
-        return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        configuration.timeoutIntervalForRequest = DirectHomeConfirmer.seconds
+        configuration.timeoutIntervalForResource = DirectHomeConfirmer.seconds
+        return URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
     }()
+
+    init() {}
 
     func confirm(host: String, endpointID: DirectEndpointID) async -> DirectHomeConfirmation {
         var nonce = Data(count: 32)
@@ -566,23 +641,20 @@ final class DirectHomeConfirmer: NSObject, URLSessionTaskDelegate, @unchecked Se
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (body, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse
-        else {
-            return .silence
+        do {
+            let (body, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return .alive
+            }
+            return Self.read(
+                status: http.statusCode,
+                server: http.value(forHTTPHeaderField: "Server"),
+                mimeType: http.mimeType,
+                body: body
+            )
+        } catch {
+            return Self.read(failure: error)
         }
-        return Self.read(status: http.statusCode, mimeType: http.mimeType, body: body)
-    }
-
-    /// A redirect is not the instance's answer.
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
     }
 }
 
