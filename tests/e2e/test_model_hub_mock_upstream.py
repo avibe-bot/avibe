@@ -517,6 +517,12 @@ def _send_through_opencode_gateway_engine(
                 break
             time.sleep(0.1)
         assert len(captured) == 1, app.diagnostics()
+        asked_again = [
+            request
+            for request in mock_llm_upstream.requests()
+            if "told nothing since their last message" in json.dumps(request["body"], sort_keys=True)
+        ]
+        assert len(asked_again) <= 1, app.diagnostics()
         if inventory_models is not None:
             assert captured[0]["body"]["model"] == stored_model
             current = app.client.get("/api/models/sources")
