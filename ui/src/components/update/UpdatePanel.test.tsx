@@ -709,6 +709,7 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     )).toBeTruthy();
     const backButton = screen.getByRole('button', { name: 'Back to 3.3.0rc11 · 7298' });
     expect(backButton.className).toContain('mr-auto');
+    expect(backButton.className).toContain('-ml-2');
     fireEvent.click(backButton);
     expect(back).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole('button', { name: en.update.action.update }));
@@ -744,7 +745,16 @@ it('renders all program layer states in en and zh, and changes nothing when prog
       <UpdatePanel model={readyFour} actions={{ update: { run: () => {} } }} />
     </I18nextProvider>);
     expect(screen.getByText(
-      '比现在多 4 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断；不满意可以换回来。这次动了数据库、登录，更新前会先备份数据库。',
+      '比现在多 4 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断；不满意可以换回来。这次改到了数据库和登录，更新前会先备份数据库。',
+    )).toBeTruthy();
+    cleanup();
+
+    // 3 touches in zh join the last two with 和.
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={readyOne} actions={{ update: { run: () => {} } }} />
+    </I18nextProvider>);
+    expect(screen.getByText(
+      '比现在多 1 处改动，已经下载好。更新时 Avibe 停几秒，正在进行的工作可能中断；不满意可以换回来。这次改到了数据库、保险库和登录，更新前会先备份数据库。',
     )).toBeTruthy();
     cleanup();
 
@@ -843,12 +853,12 @@ it('renders all program layer states in en and zh, and changes nothing when prog
     // Point 6: left failed and withdrawn with version and with version null in en and zh.
     const leftCases: Array<[ProgramLayerStatus['left'], 'en' | 'zh', string]> = [
       [{ version: '3.3.0rc11.post7303', why: 'failed' }, 'en', "Avibe 3.3.0rc11 · 7303 didn't start, so Avibe went back to this version. No data was deleted."],
-      [{ version: null, why: 'failed' }, 'en', "Avibe didn't start, so Avibe went back to this version. No data was deleted."],
+      [{ version: null, why: 'failed' }, 'en', "The new version didn't start, so Avibe went back to this version. No data was deleted."],
       [{ version: '3.3.0rc11.post7303', why: 'withdrawn' }, 'en', 'Avibe 3.3.0rc11 · 7303 was withdrawn, so Avibe went back to this version. No data was deleted.'],
-      [{ version: null, why: 'withdrawn' }, 'en', 'Avibe was withdrawn, so Avibe went back to this version. No data was deleted.'],
+      [{ version: null, why: 'withdrawn' }, 'en', 'The new version was withdrawn, so Avibe went back to this version. No data was deleted.'],
       [{ version: '3.3.0rc11.post7303', why: 'withdrawn' }, 'zh', 'Avibe 3.3.0rc11 · 7303 被撤回了，已自动换回现在这个版本，没有删除任何数据。'],
-      [{ version: null, why: 'withdrawn' }, 'zh', 'Avibe 被撤回了，已自动换回现在这个版本，没有删除任何数据。'],
-      [{ version: null, why: 'failed' }, 'zh', 'Avibe 没能启动，已自动换回现在这个版本，没有删除任何数据。'],
+      [{ version: null, why: 'withdrawn' }, 'zh', '新版本被撤回了，已自动换回现在这个版本，没有删除任何数据。'],
+      [{ version: null, why: 'failed' }, 'zh', '新版本没能启动，已自动换回现在这个版本，没有删除任何数据。'],
     ];
     for (const [left, lng, expected] of leftCases) {
       await i18n.changeLanguage(lng);

@@ -105,7 +105,7 @@ const designFrames = frames([
     title: '更新面板 · 程序层就绪',
     width: 384,
     height: 560,
-    status: 'proposed',
+    status: 'approved',
     render: () => <ProgramLayerFrame info={relay(readyLayer)} programLayer={readyLayer} />,
   },
   {
@@ -113,7 +113,7 @@ const designFrames = frames([
     title: '更新面板 · 程序层就绪（涉及数据库与登录）',
     width: 384,
     height: 600,
-    status: 'proposed',
+    status: 'approved',
     render: () => <ProgramLayerFrame info={relay(readyTouchesLayer)} programLayer={readyTouchesLayer} />,
   },
   {
@@ -121,7 +121,7 @@ const designFrames = frames([
     title: '更新面板 · 正在运行程序层（暂无更新）',
     width: 384,
     height: 480,
-    status: 'proposed',
+    status: 'approved',
     render: () => <ProgramLayerFrame info={relay(runningLayer, ACTIVE_VERSION)} programLayer={runningLayer} />,
   },
   {
@@ -129,7 +129,7 @@ const designFrames = frames([
     title: '更新面板 · 正在运行程序层且有更新就绪',
     width: 384,
     height: 580,
-    status: 'proposed',
+    status: 'approved',
     render: () => <ProgramLayerFrame info={relay(runningWithNewerReady, ACTIVE_VERSION)} programLayer={runningWithNewerReady} />,
   },
   {
@@ -137,7 +137,7 @@ const designFrames = frames([
     title: '更新面板 · 正在切换程序层',
     width: 384,
     height: 440,
-    status: 'proposed',
+    status: 'approved',
     render: () => <ProgramLayerFrame info={relay(restartingLayer, ACTIVE_VERSION)} programLayer={restartingLayer} />,
   },
   {
@@ -145,7 +145,7 @@ const designFrames = frames([
     title: '更新面板 · 程序层启动失败已自动换回',
     width: 384,
     height: 480,
-    status: 'proposed',
+    status: 'approved',
     render: () => <ProgramLayerFrame info={relay(failedLayer)} programLayer={failedLayer} />,
   },
   {
@@ -153,7 +153,7 @@ const designFrames = frames([
     title: '更新面板 · 程序层被撤回已自动换回',
     width: 384,
     height: 480,
-    status: 'proposed',
+    status: 'approved',
     render: () => <ProgramLayerFrame info={relay(withdrawnLayer)} programLayer={withdrawnLayer} />,
   },
   {
@@ -161,7 +161,7 @@ const designFrames = frames([
     title: '更新面板 · 正在运行程序层且有更新就绪 · 手机',
     width: IPHONE_17_PRO.width,
     height: 800,
-    status: 'proposed',
+    status: 'approved',
     render: () => <ProgramLayerFrame info={relay(runningWithNewerReady, ACTIVE_VERSION)} programLayer={runningWithNewerReady} phone />,
   },
 ] satisfies FrameSpec[]);

@@ -104,11 +104,14 @@ function formatTouchesList(
     const key = TOUCH_KEY[touch];
     if (key) items.push(t(key));
   }
-  if (items.length === 0) return '';
-  if (language.toLowerCase().startsWith('zh')) return items.join('、');
   const [first, second] = items;
   if (first === undefined) return '';
   if (second === undefined) return first;
+  if (language.toLowerCase().startsWith('zh')) {
+    if (items.length === 2) return `${first}和${second}`;
+    const last = items[items.length - 1] ?? '';
+    return `${items.slice(0, -1).join('、')}和${last}`;
+  }
   if (items.length === 2) return `${first} and ${second}`;
   const last = items[items.length - 1] ?? '';
   return `${items.slice(0, -1).join(', ')}, and ${last}`;
@@ -534,7 +537,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
             <Button
               variant="ghost"
               size="xs"
-              className="mr-auto max-w-full min-w-0 text-muted hover:text-foreground"
+              className="mr-auto -ml-2 max-w-full min-w-0 px-2 text-muted hover:text-foreground"
               onClick={back.run}
               disabled={back.disabled}
               title={back.label}
