@@ -363,21 +363,21 @@ def _script(command, home):
     process of that program. Its imports must be that program's too, whatever
     the pointer says by now: a script of one over the packages of another is
     neither. The directories are compared, not their names: a link, a relative
-    path or, on a Mac, other capitals lead to the same file.
+    path or, on a Mac, other capitals lead to the same file. Both the way as it
+    was given and where it leads count, so a link out of a layer is that layer's.
     """
     index = _script_index(command)
     if not index:
         return None, 0
-    path = os.path.realpath(command[index])
-    if _same(path, os.path.join(_SITE, _SERVICE)):
-        return SEALED, index
+    given = command[index]
     layers = os.path.join(home, "layers")
-    below, above = path, os.path.dirname(path)
-    while above != below:
-        if _same(above, layers):
-            return os.path.basename(below), index
-        below, above = above, os.path.dirname(above)
-    return None, 0
+    for below in (os.path.abspath(given), os.path.realpath(given)):
+        above = os.path.dirname(below)
+        while above != below:
+            if _same(above, layers):
+                return os.path.basename(below), index
+            below, above = above, os.path.dirname(above)
+    return (SEALED, index) if _same(given, os.path.join(_SITE, _SERVICE)) else (None, 0)
 
 
 def _leave_the_script(command, index, name):
