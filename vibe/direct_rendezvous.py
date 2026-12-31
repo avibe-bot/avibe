@@ -11,6 +11,8 @@ ordinary remote authentication. Nothing here holds or returns a key.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import logging
 import re
@@ -529,6 +531,26 @@ def log_slow_store_removals(durations: Any) -> None:
         logger.info("direct rendezvous slow_store_removal ms=%d", value)
 
 
+_CONFIRM_LABEL = b"avibe-direct-confirm/1\x00"
+_SIGN_IN_LABEL = b"avibe-direct-sign-in/1\x00"
+
+
+def confirm_proof(nonce: bytes, endpoint_id: str) -> str:
+    """What a client that remembers ``endpoint_id`` sends to ask whether it is still published."""
+    return hashlib.sha256(_CONFIRM_LABEL + nonce + bytes.fromhex(endpoint_id)).hexdigest()
+
+
+def sign_in_tag(session: tuple[str, str]) -> str:
+    """An opaque name for one sign-in, for the client that holds it to tell two apart.
+
+    A client that remembers an endpoint forgets it when another sign-in names
+    its key. The tag is a hash of the pairing binding and the session's ID,
+    never either of them.
+    """
+    binding, session_id = session
+    return hashlib.sha256(_SIGN_IN_LABEL + binding.encode() + b"\x00" + session_id.encode()).hexdigest()[:32]
+
+
 def is_endpoint_id(value: Any) -> bool:
     return isinstance(value, str) and _ENDPOINT_ID_RE.fullmatch(value) is not None
 
@@ -820,8 +842,26 @@ class DirectRendezvous:
             **base, "status": "ready", "generation": self._generation, "issued_at": now, "expires_at": expires_at,
             "alpn": DIRECT_ALPN,
             "endpoint": {"id": endpoint.endpoint_id, "addresses": [dict(c) for c in self._candidates], "relay": relay},
-            "client": {"endpoint_id": client_endpoint_id, "admitted_until": expires_at},
+            "client": {
+                "endpoint_id": client_endpoint_id, "admitted_until": expires_at,
+                **({"sign_in": sign_in_tag(session)} if session else {}),
+            },
         }
+
+    def confirms(self, nonce: bytes, proof: str) -> bool | None:
+        """Whether the published endpoint is the one the asker remembers.
+
+        The asker shows ``confirm_proof`` of the endpoint ID it remembers, so
+        it learns one bit about an ID it already has and nothing about any
+        other. ``None`` while nothing is published (starting, withdrawn,
+        direct off, past the key's limit): that is "not now", never a no.
+        """
+        with self._lock:
+            endpoint = self._endpoint
+            if endpoint is None or not key_limited_ttl(self._retire_at, 1):
+                return None
+            endpoint_id = endpoint.endpoint_id
+        return hmac.compare_digest(confirm_proof(nonce, endpoint_id), proof)
 
     def _name_lasting(self, key, subject, session, session_kind, identity) -> bool:
         """Record or refresh the request for a lasting admission; whether it is one now.

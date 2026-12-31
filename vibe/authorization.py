@@ -868,6 +868,8 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         # routes.
         ("GET", r"^/api/browse/favorites$"),
         ("GET", r"^/api/cloud/token$"),
+        # Asked without a session, through the public name only (the route says where).
+        ("GET", r"^/api/direct/confirm$"),
         ("GET", r"^/api/asr/status$"),
         ("PUT", r"^/api/asr/consent$"),
         ("GET", r"^/api/sessions/[^/]+/(?:archive-preview|queue|draft)$"),
