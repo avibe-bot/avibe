@@ -31,6 +31,7 @@ import { SUPPORT_EMAIL } from '@/lib/support';
 import { claimProblemText, rebindRefusalText, unbindNameKeptText } from './texts';
 import { sanitizeDeviceChannelWaitLabel } from './wire';
 import {
+  desktopTooOld,
   RECENT_ACTIVITY_LIMIT, TESTFLIGHT_INVITE_URL, activityText, functionControl, instanceUrl, lockedOutCount,
   newestFirst, othersSignedIn, remoteDevices,
 } from './rules';
@@ -229,10 +230,12 @@ const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | n
 };
 
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
-function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, guard, actions }: {
+function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, guard, desktopFirst, actions }: {
   reach: Reach;
   /** The second gate, under the first. */
   guard?: GuardState;
+  /** One of his Desktop apps has to be updated before it can come in while the switch for new devices is on. */
+  desktopFirst?: boolean;
   /** Under the switch while it is off. */
   ownStay?: string | null;
   thisDeviceRoute?: ThisDeviceRoute | null;
@@ -505,7 +508,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       )}
       {/* Who gets in is said in one place: remote access above, and under it whether a new device needs his yes. */}
-      {guard && !operate && !damaged && <GuardRow guard={guard} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} />}
+      {guard && !operate && !damaged && <GuardRow guard={guard} desktopFirst={desktopFirst} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} />}
       <button
         type="button"
         onClick={actions.onOpenConnection}
@@ -1086,7 +1089,7 @@ export function DevicesPageView({
           device shut itself out with 「只允许这台电脑」 nothing here can be asked of the instance any
           more, whatever was last read: the card and its 「开启远程访问」 are not offered. */}
       {/* While an unbinding runs, the notice above is all there is to say about remote access. */}
-      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} guard={guard} actions={actions} />}
+      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} guard={guard} desktopFirst={devices.some(desktopTooOld)} actions={actions} />}
       {operateReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} operate optimize={optimize} actions={actions} />}
       {showStandaloneBand && thisDeviceRoute && (
         <SettingsPanel>

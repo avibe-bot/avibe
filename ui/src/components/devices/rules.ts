@@ -10,6 +10,7 @@ import type { Device, DeviceActivity, DeviceFunction, RenameDevice, TunnelSettin
 /** The Avibe App's TestFlight invitation; TestFlight lists the App as 「Avibe OS」. */
 export const TESTFLIGHT_INVITE_URL = 'https://testflight.apple.com/join/HXqwMqeX';
 import { DOMAIN_SUFFIX } from '../DomainField';
+import { compareVersions } from '../update/versions';
 
 /** Every domain this Avibe can claim ends so (one source: DomainField). */
 export { DOMAIN_SUFFIX };
@@ -43,6 +44,10 @@ export const othersSignedIn = (devices: Device[]) =>
   devices.filter((each) => each.group === 'mine' && each.kind !== 'host' && !each.self && !each.waiting);
 
 /** Every remote device, mine or not (what the computer itself can sign out at once). */
+/** A Desktop app of another computer that keeps nothing this Avibe could know it by at its next start: it did not up to 3.3.0. */
+export const desktopTooOld = (device: Device) =>
+  device.kind === 'desktop' && !device.waiting && !((compareVersions(device.client.version ?? '', '3.3.0') ?? 0) > 0);
+
 export const remoteDevices = (devices: Device[]) => devices.filter((each) => each.kind !== 'host' && !each.waiting);
 
 /** How many of everyone's devices besides this one turning remote access off locks out: all but

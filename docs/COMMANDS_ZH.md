@@ -684,6 +684,12 @@ vibe remote pair vrp_abc123
 vibe remote rebind
 ```
 
+确认一台在等的新设备，在运行 Avibe 的电脑的终端里手动运行：
+
+```bash
+vibe remote allow
+```
+
 ### `vibe screenshot`
 
 ```bash

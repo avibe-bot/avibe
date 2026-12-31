@@ -10707,6 +10707,7 @@
     "guard": {
       "title": "New devices need my confirmation",
       "lead": "A device not seen before gets in only once you tap “It’s me”.",
+      "desktopFirst": "Avibe desktop apps on other computers have to be updated before they can open this one again.",
       "justOn_one": "The {{count}} device below is signed in now and counts as confirmed from this moment. Please check it: open one you do not know and sign it out.",
       "justOn_other": "The {{count}} devices below are signed in now and count as confirmed from this moment. Please check them: open one you do not know and sign it out.",
       "justOnDismiss": "OK",

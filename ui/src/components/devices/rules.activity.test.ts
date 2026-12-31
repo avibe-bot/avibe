@@ -34,6 +34,19 @@ describe('activityText · a device no longer listed', () => {
     expect(activityText(t, 'zh', entry('Safari · iPhone', { kind: 'signedOut', link: true }))).toBe('Safari · iPhone 已被退出 · 由邮件里的链接操作');
   });
 
+  it('says who asked, who answered and who turned the switch', async () => {
+    const t = await i18n.changeLanguage('zh');
+    const name = 'Safari · iPhone';
+    const said = (event: DeviceActivity['event']) => activityText(t, 'zh', entry(name, event));
+    expect(said({ kind: 'asked', country: 'CN', ip: '203.0.113.24' })).toBe('Safari · iPhone 等待确认 · 中国 · 203.0.113.24');
+    expect(said({ kind: 'letIn', actor: 'iPhone 15 Pro' })).toBe('Safari · iPhone 已确认 · 由 iPhone 15 Pro 操作');
+    expect(said({ kind: 'letIn', actor: null })).toBe('Safari · iPhone 已确认');
+    expect(said({ kind: 'keptOut', actor: 'iPhone 15 Pro' })).toBe('Safari · iPhone 已被拒绝 · 由 iPhone 15 Pro 操作');
+    expect(said({ kind: 'keptOut', link: true })).toBe('Safari · iPhone 已被拒绝 · 由邮件里的链接操作');
+    expect(said({ kind: 'guardOn', actor: 'iPhone 15 Pro' })).toBe('「新设备需要我确认」已打开 · 由 iPhone 15 Pro 操作');
+    expect(said({ kind: 'guardOff' })).toBe('「新设备需要我确认」已关闭');
+  });
+
   it('says the same in English', async () => {
     const t = await i18n.changeLanguage('en');
     expect(activityText(t, 'en', entry(null, { kind: 'signedOut', actor: 'Max’s MacBook Pro' })))

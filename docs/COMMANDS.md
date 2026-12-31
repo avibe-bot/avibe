@@ -766,6 +766,12 @@ To bind a computer again, by hand in a terminal on that computer:
 vibe remote rebind
 ```
 
+To let in a new device that waits to be confirmed, by hand in a terminal on that computer:
+
+```bash
+vibe remote allow
+```
+
 ### `vibe screenshot`
 
 ```bash
