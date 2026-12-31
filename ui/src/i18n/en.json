@@ -10935,6 +10935,7 @@
     "takenBack": "Taken back",
     "keptTabs": "The tabs stay with you.",
     "done": "Done",
+    "newDeviceWaits": "This browser is a new device. It connects by itself once it is confirmed in Avibe.",
     "identityFailed": "The instance’s identity could not be verified.",
     "instanceKeyChanged": "Instance security key changed.",
     "reconnectConfirmationTitle": "Confirm before reconnecting",

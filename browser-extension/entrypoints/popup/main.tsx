@@ -60,7 +60,7 @@ function Row({ row, toggle, action }: { row: InstanceRow; toggle?: { value: bool
   const Icon = personal ? UserRound : Building2;
   const status = {
     available: '', connected: t('connected'), unavailable: t('unavailable'), 'route-unavailable': t('unavailable'),
-    'identity-failed': t('identityFailed'),
+    waits: t('newDeviceWaits'), 'identity-failed': t('identityFailed'),
     'key-changed': t('instanceKeyChanged'),
   }[row.status];
   return (
@@ -144,8 +144,10 @@ function Popup() {
   const setup = state?.account && !state.confirmedSetup && rows.length > 0;
   const idle = !setup && !live && !staged && offers.length === 0 && !state?.ended;
   const reconnectHeading = needsReconnectHeading(state);
-  const showResult = idle && connectionResult && !reconnectHeading;
   const connected = rows.filter((row) => row.status === 'connected').length;
+  // Connected as far as he can: the rest is a yes somewhere else.
+  const waits = !connected && rows.some((row) => row.status === 'waits');
+  const showResult = idle && connectionResult && !reconnectHeading && !waits;
   const failed = rows.filter((row) => row.status === 'identity-failed').length;
   const action = (row: InstanceRow) => {
     if (row.status === 'key-changed' && row.confirmation && keyReview !== row.confirmation) {
@@ -205,7 +207,7 @@ function Popup() {
         {setup && <Title sub={t('consent')}>{t('setup')}</Title>}
         {showResult && <Title>{t(failed ? 'connectionResultPartial' : 'connectionResult', { connected, failed })}</Title>}
         {reconnectHeading && <Title>{t('reconnectConfirmationTitle')}</Title>}
-        {idle && !connectionResult && !reconnectHeading && <Title sub={connected ? t('requestWait') : t('noInstanceHelp')}>
+        {idle && !showResult && !reconnectHeading && <Title sub={connected ? t('requestWait') : waits ? undefined : t('noInstanceHelp')}>
           {connected ? t('noRequest') : t('noInstance')}
         </Title>}
         {state.ended && !live && <div className="flex flex-col items-center gap-2 text-center">

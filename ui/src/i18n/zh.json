@@ -10935,6 +10935,7 @@
     "takenBack": "已收回",
     "keptTabs": "标签页都还在你这里。",
     "done": "完成",
+    "newDeviceWaits": "这个浏览器是新设备，在 Avibe 里确认后会自动连上。",
     "identityFailed": "实例身份校验未通过。",
     "instanceKeyChanged": "实例安全密钥已变更。",
     "reconnectConfirmationTitle": "重新连接前请确认",
