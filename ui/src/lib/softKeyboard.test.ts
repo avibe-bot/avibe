@@ -216,6 +216,62 @@ describe('carried keyboard input handoff', () => {
     expect(document.querySelector('[data-keyboard-carrier-shield="true"]')).toBeNull();
   });
 
+  it('does not drop a waiting Chinese composition after 3 s, and delivers the words once when composition ends', async () => {
+    vi.useFakeTimers();
+    const { carrySoftKeyboard, takeCarriedKeyboard, isKeyboardCarried } = await load({ touch: false });
+    const destination = document.createElement('textarea');
+    document.body.append(destination);
+    const onAbandon = vi.fn();
+
+    carrySoftKeyboard({ targetKey: '__new_1', onAbandon });
+    const carrier = document.activeElement as HTMLTextAreaElement;
+    carrier.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+    carrier.value = 'woxiangxieyijuhua';
+
+    const handoff = vi.fn((text: string) => {
+      destination.value = text;
+      destination.focus();
+    });
+    const { taken } = takeCarriedKeyboard(handoff, { targetKey: '__new_1' });
+    expect(taken).toBe(true);
+
+    // 4 s pass while the user is still choosing a long Chinese phrase: timer must not discard it.
+    vi.advanceTimersByTime(4_000);
+    expect(isKeyboardCarried()).toBe(true);
+    expect(onAbandon).not.toHaveBeenCalled();
+    expect(handoff).not.toHaveBeenCalled();
+
+    carrier.value = '我想写一句话';
+    carrier.dispatchEvent(new CompositionEvent('compositionend', { data: '我想写一句话' }));
+    expect(handoff).toHaveBeenCalledTimes(1);
+    expect(handoff).toHaveBeenCalledWith('我想写一句话');
+    expect(destination.value).toBe('我想写一句话');
+    expect(document.activeElement).toBe(destination);
+    expect(onAbandon).not.toHaveBeenCalled();
+    expect(isKeyboardCarried()).toBe(false);
+    expect(document.querySelector('[data-keyboard-carrier-shield="true"]')).toBeNull();
+  });
+
+  it('preserves buffered text via onAbandon when leaving the page while a composition awaits hand-over', async () => {
+    const { carrySoftKeyboard, takeCarriedKeyboard, abandonCarriedKeyboard, isKeyboardCarried } = await load({ touch: false });
+    const onAbandon = vi.fn();
+    const handoff = vi.fn();
+
+    carrySoftKeyboard({ targetKey: '__new_1', onAbandon });
+    const carrier = document.activeElement as HTMLTextAreaElement;
+    carrier.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+    carrier.value = '草稿';
+    expect(takeCarriedKeyboard(handoff, { targetKey: '__new_1' }).taken).toBe(true);
+
+    abandonCarriedKeyboard();
+
+    expect(isKeyboardCarried()).toBe(false);
+    expect(document.querySelector('[data-keyboard-carrier-shield="true"]')).toBeNull();
+    expect(handoff).not.toHaveBeenCalled();
+    expect(onAbandon).toHaveBeenCalledTimes(1);
+    expect(onAbandon).toHaveBeenCalledWith('草稿');
+  });
+
   it('releases the shield on plain Escape, browser Back, and after 3 s without losing typed text', async () => {
     vi.useFakeTimers();
     const { carrySoftKeyboard, isKeyboardCarried } = await load({ touch: false });

@@ -227,7 +227,10 @@ export function carrySoftKeyboard(options?: CarrySoftKeyboardOptions): void {
   document.body.append(shield);
   carrier = active;
   field.focus({ preventScroll: true });
-  active.timer = setTimeout(() => { if (carrier === active) finishCarrier(active); }, CARRIER_TIMEOUT_MS);
+  active.timer = setTimeout(() => {
+    active.timer = null;
+    if (carrier === active && !active.pendingTake) finishCarrier(active);
+  }, CARRIER_TIMEOUT_MS);
 }
 
 /** Hand a carried keyboard and buffered text to the destination field while the carrier is still
@@ -246,7 +249,12 @@ export function takeCarriedKeyboard(
     active.pendingTake = handoff;
     return {
       taken: true,
-      cancel: () => { if (carrier === active && active.pendingTake === handoff) active.pendingTake = null; },
+      cancel: () => {
+        if (carrier === active && active.pendingTake === handoff) {
+          active.pendingTake = null;
+          if (active.timer === null) finishCarrier(active);
+        }
+      },
     };
   }
   finishCarrier(active, handoff);

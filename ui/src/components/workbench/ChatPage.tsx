@@ -3314,9 +3314,7 @@ export const ChatPage: React.FC = () => {
     carriedCancelRef.current = null;
     const result = takeCarriedKeyboard((text) => {
       carriedCancelRef.current = null;
-      const target = composerRef.current;
-      if (typeof target?.receiveCarriedText === 'function') target.receiveCarriedText(text);
-      else target?.focusInput();
+      composerRef.current?.receiveCarriedText(text);
     }, { targetKey: composerKey });
     if (result.cancel) carriedCancelRef.current = result.cancel;
     else if (hadCarrier && !result.taken && !isTouchCapableDevice()) composer.focusInput();
@@ -3332,8 +3330,7 @@ export const ChatPage: React.FC = () => {
     if (navigated) abandonCarriedKeyboard({ onlyIfOtherThan: composerKey });
     if (!isKeyboardCarried()) return;
     if (partnerGone || !canSend) { abandonCarriedKeyboard(); return; }
-    const composer = composerRef.current;
-    if (!carriedCancelRef.current && composer && (typeof composer.isInputReady !== 'function' || composer.isInputReady())) {
+    if (!carriedCancelRef.current && composerRef.current?.isInputReady()) {
       claimCarriedKeyboard();
     }
   }, [canSend, claimCarriedKeyboard, composerKey, isPendingCreate, location.key, partnerGone]);
