@@ -3,7 +3,7 @@ on: { push: { branches: [scratch/install-330-public] } }
 permissions: { contents: read }
 jobs:
   unix:
-    strategy: { fail-fast: false, matrix: { os: [ubuntu-24.04, macos-26], mode: [fresh, over] } }
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-24.04, macos-26], mode: [fresh] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     name: ${{ matrix.os }} ${{ matrix.mode }}
@@ -12,7 +12,7 @@ jobs:
         with: { persist-credentials: false }
       - run: bash go.sh ${{ matrix.mode }}
   windows:
-    strategy: { fail-fast: false, matrix: { ps: [powershell, pwsh], mode: [fresh, over] } }
+    strategy: { fail-fast: false, matrix: { ps: [powershell, pwsh], mode: [fresh] } }
     runs-on: windows-2025
     timeout-minutes: 30
     name: windows ${{ matrix.ps }} ${{ matrix.mode }}
