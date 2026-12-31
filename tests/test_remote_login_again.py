@@ -33,8 +33,9 @@ def test_the_same_avibe_comes_back_after_one_yes(damaged, terminal, capsys):
     assert damaged.peer.calls[0][1]["mode"] == "login" and remote_login.state() == "bound"
 
 
-@pytest.mark.parametrize("computer,named", [(None, False), ("Mac mini", True)])
-def test_another_computer_is_named_and_this_one_is_not(damaged, terminal, capsys, computer, named):
+@pytest.mark.parametrize("computer,said_so", [(None, "If\nthat is a different computer, it can no longer be opened remotely"), ("Mac mini", "This address opens Mac mini now.")])
+def test_the_computer_that_has_it_now_is_named_before_the_question(damaged, terminal, capsys, computer, said_so):
+    """Also one with the name of this computer: servers and cloned machines share theirs."""
     _grants(damaged.peer)
     for _, facts, _ in damaged.peer.outcomes:
         facts["replaces"] = {"computer": computer or socket.gethostname()}
@@ -43,7 +44,7 @@ def test_another_computer_is_named_and_this_one_is_not(damaged, terminal, capsys
     assert _login() == 1
 
     said = capsys.readouterr().out
-    assert ("This address opens " in said) is named and "Not bound" in said
+    assert said.index(said_so) < said.index("[y/N]") and (computer or socket.gethostname()) in said and "Not bound" in said
     _untouched(damaged)
 
 

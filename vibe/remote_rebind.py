@@ -218,6 +218,11 @@ TEXT = {
         "This address opens {computer} now. Once this computer is bound, {computer}\n"
         "can no longer be opened remotely. Its conversations and files stay on it.\n"
     ),
+    "link_replaces_perhaps": (
+        "This address opens a computer named {computer} now, and this one has the same name. If\n"
+        "that is a different computer, it can no longer be opened remotely once this one is\n"
+        "bound. Its conversations and files stay on it.\n"
+    ),
     "link_shared": (
         "Other people can already open this Avibe. They will be able to open this computer\n"
         "and see what is in it.\n"
@@ -1139,9 +1144,9 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     def confirm(email: str, hostname: str, organization: str = "", shared: bool = False, replaces: str = "") -> bool:
         nonlocal accepted
         print()
-        if damaged and replaces == socket.gethostname():
-            replaces = ""  # As far as anybody can say it is this very computer.
-        more = "".join((TEXT["link_replaces"].format(computer=replaces) if replaces else "",
+        # Names of servers repeat, and nobody here can tell whether one of the same name is this very computer.
+        leaves = "link_replaces_perhaps" if replaces == socket.gethostname() else "link_replaces"
+        more = "".join((TEXT[leaves].format(computer=replaces) if replaces else "",
                         TEXT["link_organization"].format(organization=organization) if organization else "",
                         TEXT["link_shared"] if shared else ""))
         _say("link_confirm", email=email, host=hostname, more=more)

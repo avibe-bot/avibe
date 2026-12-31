@@ -373,7 +373,8 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
     host, email = view["hostname"], view["account"]["email"]
     # From here on it is bound, also if it was withdrawn a moment too late.
     facts = {"id": mine, "claim": claim_id, "host": host, "email": email,
-             "organization": view.get("organization") or "", "replaces": view.get("replaces") or ""}
+             "organization": view.get("organization") or "", "replaces": view.get("replaces") or "",
+             "replaces_perhaps": view.get("replaces_perhaps") is True}
     starting = {"state": "starting", **facts, **_me()}
     try:
         with _record():  # Also if it was withdrawn a moment too late, or the record is gone. Nobody writes over this word.
