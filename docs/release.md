@@ -393,8 +393,9 @@ asset-complete publication gates remain mandatory.
   stays on screen until the next check, a newer announced offer, a channel
   change, or a version change, and Update installs exactly the version shown.
 - The marker also silences the desktop app: its automatic checks (the startup
-  check and the auto-update tick) skip a silent release, so they neither offer
-  nor install it, while still finding any newer announced release. An explicit
+  check, the auto-update tick, and the hourly look while automatic updates are
+  off, which only offers) skip a silent release, so they neither offer nor
+  install it, while still finding any newer announced release. An explicit
   check, a channel switch, or a remote check still finds and offers it, and a
   remote install request that names it installs it. The shell reads the
   marker from the mirror index's `update_notification` field, or from the
