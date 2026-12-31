@@ -1,9 +1,11 @@
 // Pure scene fixtures for the Friends slice of 通讯录 (Contacts), public cast only.
 // Kept separate from `contacts-friends.design.tsx` so react-refresh stays clean.
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
 import { EditFriendDialog } from '@/components/workbench/contacts/EditFriendDialog';
 import { useFriends } from '@/components/workbench/letters/useFriends';
+import { LabelsDialog } from '@/components/workbench/contacts/ContactLabels';
 import { Plus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -409,6 +411,124 @@ export function PartnerReadOnlyAddressesScene() {
           />
         }
       />
+    </div>
+  );
+}
+
+// ----- SCRATCH (labels on contacts), a proposal: never merged as it is -----
+// His own words for people and partners alike. Three are in use here; a tap in the pictures really gives,
+// takes and narrows, on a state the scene keeps for itself.
+
+/** `by`: the list narrowed by that label. `open`: whose card is open (beside the list on a desktop, in its
+ *  place on a phone). `sheet`: the labels' sheet of that card is open. */
+export function LabelsBookScene({ desktop = false, by = null, open = null, sheet = false }: {
+  desktop?: boolean;
+  by?: 'release' | 'customers' | null;
+  open?: 'friend' | 'partner' | null;
+  sheet?: boolean;
+}) {
+  const { t, i18n } = useTranslation();
+  const en = i18n.language.startsWith('en');
+  const bots = buildPublicBots(en);
+  const friends = buildFriends(en);
+  const words = { release: en ? 'Release' : '发版', customers: en ? 'Customers' : '客户', friends: en ? 'Friends' : '朋友' };
+  const [made, setMade] = useState<string[]>([words.release, words.customers, words.friends]);
+  const [of, setOf] = useState<Record<string, string[]>>({
+    release: [words.release],
+    'friend:fr_harbor': [words.release, words.customers],
+    'friend:fr_chen': [words.customers],
+    'friend:fr_lin': [words.customers],
+    'friend:fr_zhou': [words.friends],
+  });
+  const [selected, setSelected] = useState<string | null>(by ? words[by] : null);
+  const [sheetOpen, setSheetOpen] = useState(sheet);
+  // A label is only a word on somebody: one that nobody carries is not there any more.
+  const all = made.filter((word) => Object.values(of).some((list) => list.includes(word)));
+  const narrowedBy = selected && all.includes(selected) ? selected : null;
+
+  const resolveBotName = (h: string) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '');
+  const botForHandle = (h: string) => bots.find((b) => b.handle === h);
+  const friend = friends[0];
+  // The partner whose card is drawn has no label yet: the card of somebody new to them.
+  const partner = bots[2];
+  const openKey = open === 'friend' ? `friend:${friend.id}` : open === 'partner' ? partner.handle : null;
+  const given = openKey ? of[openKey] ?? [] : [];
+  const give = (label: string, on: boolean) => {
+    if (!openKey) return;
+    setOf((had) => ({ ...had, [openKey]: on ? [...(had[openKey] ?? []), label] : (had[openKey] ?? []).filter((each) => each !== label) }));
+  };
+
+  const card = open === 'friend' ? (
+    <FriendCardView
+      friend={friend}
+      now={NOW}
+      labels={given}
+      onEditLabels={() => setSheetOpen(true)}
+      resolveBotName={resolveBotName}
+      botForHandle={botForHandle}
+      onOpenAllLetters={() => {}}
+      onEditFriend={noopAsync}
+      onRemoveFriend={noopAsync}
+      onBlockFriend={noopAsync}
+      onBack={desktop ? undefined : () => {}}
+    />
+  ) : open === 'partner' ? (
+    <PartnerCardView
+      model={resolvePartnerCardModel({ partner, cardEntry: null, rosterReadOrder: 1, canEditSettings: true, canReadRole: true, canReadWaits: false, canReadRunning: false, t, now: NOW })}
+      labels={given}
+      onEditLabels={() => setSheetOpen(true)}
+      newTopicHref="/chat"
+      onOpenAllLetters={() => {}}
+      onBack={desktop ? undefined : () => {}}
+    />
+  ) : undefined;
+  const sheetOfCard = openKey ? (
+    <LabelsDialog
+      open={sheetOpen}
+      onOpenChange={setSheetOpen}
+      name={open === 'friend' ? friend.name ?? friend.address : partner.display_name}
+      all={all}
+      given={given}
+      note={open === 'friend' ? t('contacts.mailFriends.edit.footnote') : undefined}
+      onToggle={give}
+      onAdd={(label) => {
+        setMade((had) => (had.includes(label) ? had : [...had, label]));
+        if (!given.includes(label)) give(label, true);
+      }}
+    />
+  ) : null;
+
+  if (!desktop && card) {
+    return (
+      <div className="px-4 py-3">
+        {card}
+        {sheetOfCard}
+      </div>
+    );
+  }
+  return (
+    <div className={desktop ? 'min-h-screen bg-background px-6 py-4' : 'px-4 py-2'}>
+      <ContactsPageView
+        topStrip={desktop ? undefined : <CapabilityTabs />}
+        headerState={resolveContactsHeaderState(0, true, t)}
+        headerActions={
+          <Button type="button" variant="secondary" size="xs">
+            <Plus aria-hidden="true" className="size-3.5" />
+            {t('contacts.mailFriends.addButton')}
+          </Button>
+        }
+        labels={{ of, all, selected: narrowedBy, onSelect: setSelected }}
+        partners={buildPartnerListRows(bots, t, NOW, { includeRole: true })}
+        outsideFriends={buildFriendRows(friends, t, NOW, resolveBotName)}
+        blocked={buildBlockedRows(buildBlockedEntries(en), t)}
+        waitsRow={resolveWaitsRowSummary({ waiting: 8, problem: 2 }, true, t)}
+        mailRow={{ onOpen: () => {} }}
+        selectedHandle={desktop && open === 'partner' ? partner.handle : null}
+        selectedOutsideKey={desktop && open === 'friend' ? `friend:${friend.id}` : null}
+        detailOpen={false}
+        detail={card}
+      />
+      {sheetOfCard}
     </div>
   );
 }

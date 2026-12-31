@@ -18,6 +18,7 @@ import type { Bot } from '@/lib/bots';
 import { cn } from '@/lib/utils';
 
 import { ContactAvatar } from './ContactAvatar';
+import { CardLabels } from './ContactLabels';
 import { formatRelativeTimestamp } from './contactsModel';
 import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
@@ -39,6 +40,9 @@ function canRemoveOwnAvibeFriend(friend: LetterFriend): boolean {
 }
 
 export interface FriendCardViewProps {
+  /** SCRATCH (labels): his labels for this one, under the name; `onEditLabels` opens their sheet. */
+  labels?: readonly string[];
+  onEditLabels?: () => void;
   friend: LetterFriend | null;
   pending?: boolean;
   /** True while the first friends read is still in flight. */
@@ -80,6 +84,8 @@ export interface FriendCardViewProps {
 }
 
 export function FriendCardView({
+  labels = [],
+  onEditLabels,
   friend,
   pending = false,
   loading = false,
@@ -299,6 +305,7 @@ export function FriendCardView({
             {displayName}
           </h2>
           <span className="truncate text-sm text-muted md:text-xs">{kindLine}</span>
+          <CardLabels labels={labels} onEdit={onEditLabels} />
         </div>
         {removeInMenu || canBlockFriend ? (
           // The rare acts: behind ⋯ at the right end of the head, the menu a chat's head has. Under the head
