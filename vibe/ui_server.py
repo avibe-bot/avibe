@@ -12116,8 +12116,9 @@ def new_device_passkey():
             return _new_device_link_answer({'state': 'ask', 'go': _passkey_page(passkeys.PROVE, name, ask)})
         state, ended = passkeys.prove(conn, binding=binding, browser=browser, credential=credential, now=now)
     _tell_devices_waiting()
+    # The name is a stranger's text on a page that warns: it is printable already (`device_metadata`), and here it is short.
     return _new_device_link_answer({'state': state, **({'device': {
-        'name': ended['display_name'], 'kind': ended['kind'], 'account': ended['email'], 'at': ended['first_at'],
+        'name': said if len(said := ended['display_name'] or '') <= 40 else f'{said[:39]}…', 'kind': ended['kind'], 'account': ended['email'], 'at': ended['first_at'],
         'country': ended['country'], 'via': ended['via']}} if ended else {})})
 
 
@@ -12130,6 +12131,7 @@ def devices_passkeys(key=None):
     from storage import device_guard, device_passkeys as passkeys
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
+    from vibe import new_device_notices
     from vibe.device_metadata import describe
 
     viewer, config, reads = _device_viewer(), _load_remote_access_config(), request.method == 'GET'
@@ -12157,7 +12159,8 @@ def devices_passkeys(key=None):
                       'offered': name is not None and config.remote_access.vibe_cloud.instance_kind != 'organization' and (device_guard.is_on(conn) or bool(held)),
                       'here': not viewer[3], 'full': len(held) >= passkeys.MOST}
         elif not makes:
-            answer = {'state': 'gone'} if passkeys.remove(conn, binding=binding, key=key) else {'state': 'none'}
+            gone = passkeys.remove(conn, binding=binding, key=key, actor=_caller_device(conn, viewer)[0], actor_subject=viewer[1], now=now)
+            answer = {'state': 'gone' if gone else 'none'}
         elif asks:
             if len(held) >= passkeys.MOST:
                 return jsonify({'error': 'too_many_passkeys'}), 409
@@ -12165,7 +12168,10 @@ def devices_passkeys(key=None):
             port = urlsplit(f'//{request.host}').port or 80
             answer = {'go': _passkey_page(passkeys.MAKE, name, ask, user=ask.user, port=port, **({'have': ','.join(each['credential_id'] for each in held)} if held else {}))}
         else:
-            answer = {'state': passkeys.make(conn, binding=binding, credential=credential, made_on=describe(request.headers)['display_name'], now=now)}
+            answer = {'state': passkeys.make(conn, binding=binding, credential=credential, made_on=describe(request.headers)['display_name'], now=now,
+                                             epoch=_device_issuer_scope(viewer))}
+    if answer.get('state') == 'made':
+        new_device_notices.notify_committed()
     response = jsonify(answer)
     response.headers['Cache-Control'] = 'no-store'
     return response

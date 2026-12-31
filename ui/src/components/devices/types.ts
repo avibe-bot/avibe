@@ -98,6 +98,12 @@ export type DeviceRecord = {
 /** 「新设备需要我确认」 as the page shows it. `justOn`: turned on a moment ago here, with how many devices count as
  *  confirmed from now. Absent for whoever may not turn it. */
 export type GuardState = { on: boolean; justOn?: { known: number }; busy?: boolean; failed?: boolean };
+/** PROPOSED (the passkey as third way): a key made for confirming new devices, as the list names it. `name`: what
+ *  the key says of itself (its keeper: 「iCloud 钥匙串」), or where it was made (「Safari · macOS」) for a keeper this
+ *  Avibe does not know: good for a name, no proof. `at`: the day it was made. `fresh`: made a moment ago, here. */
+export type PasskeyEntry = { id: string; name: string; at: string; fresh?: boolean };
+/** The keys and what the viewer may do with them. `canCreate`: the person at the computer that runs Avibe. */
+export type PasskeysState = { keys: PasskeyEntry[]; canCreate?: boolean; open?: boolean; asking?: string | null; busy?: boolean; failed?: boolean };
 /** A device that was answered in its detail: refused, it stays open there until what to do next is read. */
 export type WaitingAnswer = { device: Device; answer: 'busy' | 'no' };
 

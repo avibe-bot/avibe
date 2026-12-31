@@ -23,7 +23,7 @@ import { KeptTail } from '../ui/kept-tail';
 import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, recordSeen, signedInText, timeParts, unrecognized, upperFirst } from './format';
-import { AfterNo, GuardRow, KnockAnswers } from './NewDevice';
+import { AfterNo, GuardRow, KnockAnswers, PasskeyDoor, PasskeysDialog } from './NewDevice';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
 import { ClaimDoneDialog } from './ClaimDoneDialog';
 import { RebindDialogs } from './RebindViews';
@@ -39,7 +39,7 @@ import {
 import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
-  AddKind, ClaimDone, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, GuardState, OptimizeState, ProxyAccess, Reach, RebindDialog,
+  AddKind, ClaimDone, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, GuardState, PasskeysState, OptimizeState, ProxyAccess, Reach, RebindDialog,
   ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth, WaitingAnswer,
 } from './types';
 
@@ -103,6 +103,11 @@ export type DevicesPageActions = {
   /** 「新设备需要我确认」, the lines after turning it on, and the answer to a device that waits. */
   onGuardChange?: (on: boolean) => void;
   onDismissGuardNote?: () => void;
+  /** PROPOSED (the passkey as third way): the sheet of keys, making one (only at the computer), taking one away. */
+  onOpenPasskeys?: (open: boolean) => void;
+  onCreatePasskey?: () => void;
+  onAskRemovePasskey?: (id: string | null) => void;
+  onRemovePasskey?: (id: string) => void;
   onAnswerWaiting?: (deviceId: string, yes: boolean) => void;
 };
 
@@ -192,6 +197,9 @@ export type DevicesPageViewProps = DevicesPageActions & {
   guard?: GuardState;
   /** Whether it is on, for everybody: what signing a device out means follows from it. */
   guardOn?: boolean;
+  /** PROPOSED (the passkey as third way): the keys made for confirming, for the owner of an Avibe under avibe.bot.
+   *  Absent where there is no such way (an organisation's Avibe, one under a domain of its own). */
+  passkeys?: PasskeysState;
   /** The waiting device answered in its detail a moment ago. */
   answering?: WaitingAnswer;
 };
@@ -236,10 +244,12 @@ const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | n
 };
 
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
-function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, guard, desktopFirst, actions }: {
+function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, guard, passkeys, desktopFirst, actions }: {
   reach: Reach;
   /** The second gate, under the first. */
   guard?: GuardState;
+  /** The keys that confirm a new device where nothing else is at hand: a line under the second gate. */
+  passkeys?: PasskeysState;
   /** One of his Desktop apps has to be updated before it can come in while the switch for new devices is on. */
   desktopFirst?: boolean;
   /** Under the switch while it is off. */
@@ -514,7 +524,9 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       )}
       {/* Who gets in is said in one place: remote access above, and under it whether a new device needs his yes. */}
-      {guard && !operate && !damaged && <GuardRow guard={guard} desktopFirst={desktopFirst} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} />}
+      {guard && !operate && !damaged && <GuardRow guard={guard} desktopFirst={desktopFirst} passkey={Boolean(passkeys?.keys.length)} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} />}
+      {/* The third way belongs to that gate: there while the gate is on, and for as long as a key exists. */}
+      {guard && passkeys && !operate && !damaged && (guard.on || passkeys.keys.length > 0) && <PasskeyDoor count={passkeys.keys.length} onOpen={() => actions.onOpenPasskeys?.(true)} />}
       <button
         type="button"
         onClick={actions.onOpenConnection}
@@ -937,7 +949,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 
 export function DevicesPageView({
   reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, claimDone, view = 'page', add, proposal, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, passkeys, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, claimDone, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -1107,7 +1119,7 @@ export function DevicesPageView({
           device shut itself out with 「只允许这台电脑」 nothing here can be asked of the instance any
           more, whatever was last read: the card and its 「开启远程访问」 are not offered. */}
       {/* While an unbinding runs, the notice above is all there is to say about remote access. */}
-      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} guard={guard} desktopFirst={devices.some(desktopTooOld)} actions={actions} />}
+      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} guard={guard} passkeys={passkeys} desktopFirst={devices.some(desktopTooOld)} actions={actions} />}
       {operateReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} operate optimize={optimize} actions={actions} />}
       {showStandaloneBand && thisDeviceRoute && (
         <SettingsPanel>
@@ -1277,6 +1289,13 @@ export function DevicesPageView({
       )}
 
       {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />}
+      {passkeys && (
+        <PasskeysDialog
+          open={Boolean(passkeys.open)} onOpenChange={(open) => actions.onOpenPasskeys?.(open)} keys={passkeys.keys} canCreate={passkeys.canCreate}
+          asking={passkeys.asking} busy={passkeys.busy} failed={passkeys.failed}
+          onCreate={actions.onCreatePasskey} onAskRemove={actions.onAskRemovePasskey} onRemove={actions.onRemovePasskey}
+        />
+      )}
       {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />

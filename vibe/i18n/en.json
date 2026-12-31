@@ -213,7 +213,15 @@
     "signedIn": "A new device signed in",
     "line": "{device}, {country}, {time}",
     "linePlain": "{device}, {time}",
-    "unknown": "Unknown device"
+    "unknown": "Unknown device",
+    "passkey": "A passkey was added",
+    "key": "Passkey",
+    "keepers": {
+      "apple_passwords": "Apple Passwords",
+      "google_password_manager": "Google Password Manager",
+      "chrome_mac": "Chrome",
+      "security_key": "Security key"
+    }
   },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",

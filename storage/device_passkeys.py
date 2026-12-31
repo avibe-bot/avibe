@@ -17,16 +17,18 @@ from typing import Any, Mapping, NamedTuple
 from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from storage import device_guard
+from storage import device_activity, device_guard, known_devices
 from storage.models import remote_device_passkey_asks as asks
 from storage.models import remote_device_passkeys as keys
 from storage.models import remote_known_devices as known
+from storage.models import remote_new_device_mails as mails
 from storage.vault_webauthn import WebAuthnVerificationError, b64decode, challenge_hash, passkey_provider, verify_assertion, verify_registration
 
 PAGE, NAME = "https://confirm.avibe.bot", "confirm.avibe.bot"
 MOST, MOST_WRONG = 5, 5
 ASK_SECONDS = 120
 MAKE, PROVE = "make", "prove"
+OWED = "passkey"  # The mail and the notice about a new key, among those about new devices.
 _ADDRESS = re.compile(r"https://([a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?-app\.avibe\.bot)")  # As the page has it, too.
 
 
@@ -89,8 +91,8 @@ def _spend(conn, about: str, *, wrong: bool = False) -> None:
     conn.execute(asks.update().where(asks.c.about == about).values(challenge=None, wrong=asks.c.wrong + wrong))
 
 
-def make(conn, *, binding: str, credential: Any, made_on: str | None, now: int) -> str:
-    """Keep a new key. Returns ``made``, ``late`` (its question is gone or too old), ``full`` or ``wrong``."""
+def make(conn, *, binding: str, credential: Any, made_on: str | None, now: int, epoch: str | None = None) -> str:
+    """Keep a new key, and owe its owner the word of it: the one sign of a key that he did not make. Returns ``made``, ``late`` (its question is gone or too old), ``full`` or ``wrong``."""
     asked = _asked(conn, binding, credential)
     if asked is None or asked["about"] != MAKE:
         return "late"
@@ -108,17 +110,29 @@ def make(conn, *, binding: str, credential: Any, made_on: str | None, now: int) 
         return "wrong"
     ways = credential["response"].get("transports")
     keeper = passkey_provider(new, [each for each in ways if isinstance(each, str)] if isinstance(ways, list) else [])
+    key, keeper = secrets.token_hex(16), None if keeper == "unknown" else keeper
     conn.execute(keys.insert().values(
-        key=secrets.token_hex(16), binding=binding, credential_id=new.credential_id, public_key=new.public_key, alg=new.alg,
-        sign_count=new.sign_count, user_handle=asked["user_handle"], keeper=None if keeper == "unknown" else keeper, made_on=made_on, made_at=now))
+        key=key, binding=binding, credential_id=new.credential_id, public_key=new.public_key, alg=new.alg,
+        sign_count=new.sign_count, user_handle=asked["user_handle"], keeper=keeper, made_on=made_on, made_at=now))
+    device_activity.record(conn, kind="passkeyMade", binding=binding, subject=None, device="host", now=now, name=keeper or made_on)
+    if epoch:
+        known_devices.owe(conn, device_key=key, epoch=epoch, kind=OWED, token="", now=now)
     return "made"
 
 
-def remove(conn, *, binding: str, key: str) -> bool:
-    return bool(conn.execute(keys.delete().where(keys.c.binding == binding, keys.c.key == key)).rowcount)
+def remove(conn, *, binding: str, key: str, actor: str | None, actor_subject: str | None, now: int) -> bool:
+    row = conn.execute(select(keys).where(keys.c.binding == binding, keys.c.key == key)).mappings().first()
+    if row is None:
+        return False
+    conn.execute(keys.delete().where(keys.c.key == key))
+    conn.execute(mails.delete().where(mails.c.device_key == key))
+    device_activity.record(conn, kind="passkeyRemoved", binding=binding, subject=None, device="host", now=now, actor=actor,
+                           actor_subject=actor_subject, name=row["keeper"] or row["made_on"])
+    return True
 
 
 def retire(conn, binding: str) -> None:
+    conn.execute(mails.delete().where(mails.c.device_key.in_(select(keys.c.key).where(keys.c.binding == binding))))
     conn.execute(asks.delete().where(asks.c.binding == binding))
     conn.execute(keys.delete().where(keys.c.binding == binding))
 

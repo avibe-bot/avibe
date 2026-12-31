@@ -1,7 +1,9 @@
 """The owner's passkey as third way in. Every signature is a real one; what a page of somebody else could try is tried."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
+import threading
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
@@ -11,13 +13,14 @@ from sqlalchemy import select
 
 from storage import device_guard, device_passkeys as passkeys
 from storage.db import get_cached_sqlite_engine
-from storage.models import remote_device_passkey_asks as asks, remote_known_devices as known
+from storage.models import remote_device_passkey_asks as asks, remote_known_devices as known, remote_new_device_mails as mails
 from tests.helpers.passkey import Passkey, raw
 from tests.test_device_guard import HERE, his as his, is_in, knock, sign_in, stands
 from tests.test_instance_device_registry import ORIGIN, install as install, listing
-from tests.test_known_devices import fresh as fresh, kinds, new_browser, rows
+from tests.test_known_devices import DAY, fresh as fresh, kinds, new_browser, owed, rows, run_notices
 from tests.ui_server_test_helpers import csrf_headers
-from vibe import remote_access
+from vibe import new_device_notices, remote_access
+from vibe.device_metadata import self_description
 
 NAME = "alex.avibe.bot"
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -208,8 +211,8 @@ def test_making_one(db):
     assert db.make(keys[0], flags=0x41) == "wrong", "nobody was verified"
     assert [db.make(key) for key in keys] == ["made"] * 5 + ["full"]
     first = next(each for each in db(lambda conn, binding, now: passkeys.listed(conn, binding)) if raw(each["credential_id"]) == keys[0].id)
-    assert db(lambda conn, binding, now: passkeys.remove(conn, binding=binding, key=first["key"]))
-    assert not db(lambda conn, binding, now: passkeys.remove(conn, binding=binding, key=first["key"])) and db.make(keys[1]) == "wrong", "it has it already"
+    assert db(passkeys.remove, key=first["key"], actor="host", actor_subject=None)
+    assert not db(passkeys.remove, key=first["key"], actor="host", actor_subject=None) and db.make(keys[1]) == "wrong", "it has it already"
     ask = db(passkeys.ask, about=passkeys.MAKE, name=NAME, browser=None)
     late = keys[5].made(passkeys.signs(passkeys.MAKE, NAME, raw(ask.bytes)), raw(ask.user))
     assert db(passkeys.make, credential=late, made_on=None, now=int(time.time()) + 130) == "late" == db(passkeys.make, credential=late, made_on=None)
@@ -251,6 +254,23 @@ def test_what_a_real_browser_brings_back_from_the_page_is_good(install, monkeypa
     monkeypatch.setattr(passkeys, "secrets", SimpleNamespace(token_bytes=lambda count: drawn[count].pop(0)))
     db.ask(about, browser, name=kept["at"])
     assert db.prove(browser, kept["prove"]["answer"]) == ("yes", None)
+
+
+def test_the_same_answer_twice_at_once_counts_once(install, monkeypatch, db):  # noqa: F811
+    key = Passkey()
+    db.make(key)
+
+    def twice(who):
+        about, browser = db.waits()
+        answer, start = signed(key, db.ask(about, browser)), threading.Barrier(2)
+        with ThreadPoolExecutor(2) as both:
+            return list(both.map(lambda one: (start.wait(), db.prove(one, answer))[1], [who or browser] * 2))
+
+    knock(install, monkeypatch)
+    assert [state for state, _ in twice(None)] == ["yes", "yes"] and kinds().count("letIn") == 1, "the second reads what became of it"
+    knock(install, monkeypatch)
+    said = twice("nobody")
+    assert [state for state, _ in said] == ["stray", "stray"] and sum(row is not None for _, row in said) == 1, "the facts are said once"
 
 
 def test_nobody_new_is_made_the_owner_by_it(install, monkeypatch, db):  # noqa: F811
@@ -348,6 +368,56 @@ def test_a_key_is_made_and_kept_by_the_person_at_this_computer(install, monkeypa
     here()
     assert post(his, f"/api/devices/passkeys/{key['id']}", method="delete").get_json() == {"state": "gone"}
     assert post(his, f"/api/devices/passkeys/{key['id']}", method="delete").get_json() == {"state": "none"}
+
+
+def test_the_name_of_who_was_refused_is_short_text(install, monkeypatch, his, here):  # noqa: F811
+    for name in ("a\u202eb", "x\x00", "a\nb", "\u200b"):
+        with pytest.raises(ValueError):
+            self_description({"kind": "desktop_app", "display_name": name, "installation_id": "i", "aliases": [], "app_version": "1", "system_version": "1"})
+    key = Passkey()
+    make_here(here(), key)
+    stranger = knock(install, monkeypatch)
+    given = handed(post(stranger, "/auth/new-device/passkey/ask").get_json()["go"])
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(known.update().where(known.c.standing == "waiting").values(display_name="<a href=//evil.example>" + "x" * 90))
+    answer = key.touched(passkeys.signs("prove", NAME, raw(given["n"])))
+    said = post(new_browser(), "/auth/new-device/passkey", {"answer": answer})
+    assert said.headers["Content-Type"].startswith("application/json") and len(said.get_json()["device"]["name"]) == 40
+
+
+def test_a_new_key_is_told_at_once_and_its_mail_is_not_lost(install, monkeypatch, his, here):  # noqa: F811
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(mails.delete())
+    calls, rung = run_notices(monkeypatch, None, (400, None), (429, "7200"), (204, None))
+    make_here(here(), Passkey())
+    row = owed()
+    for age in (0, 0, 20 * DAY, 0):
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(mails.update().values(next_at=0, created_at=int(time.time()) - age))
+        new_device_notices.run_once(lambda: install)
+    assert not rows(mails) and len(rung) == 1 and rung[0][0] in ("A passkey was added", "新增了一把通行密钥")
+    (suffix, body), *more = calls
+    assert suffix == "/new-device" and len(more) == 3 and all(each == calls[0] for each in more)
+    assert set(body) == {"id", "kind", "locale", "device", "at", "utc_offset_minutes"} and (body["id"], body["kind"]) == (row["id"], "passkey")
+    made = {"keeper": "apple_passwords", "made_on": "Safari · macOS"}
+    names = [new_device_notices._keeper({**made, **more}, language) for more, language in
+             (({}, "zh"), ({}, "en"), ({"keeper": "1password"}, "zh"), ({"keeper": None}, "en"), ({"keeper": None, "made_on": None}, "zh"))]
+    assert names == ["苹果「密码」", "Apple Passwords", "1Password", "Safari · macOS", "通行密钥"]
+
+
+def test_a_key_that_is_gone_again_is_told_no_more_and_stands_in_the_activity(install, monkeypatch, his, here):  # noqa: F811
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(mails.delete())
+    calls, rung = run_notices(monkeypatch)
+    make_here(here(), Passkey())
+    key, = his.get("/api/devices/passkeys", base_url=ORIGIN).get_json()["keys"]
+    post(his, f"/api/devices/passkeys/{key['id']}", method="delete")
+    new_device_notices.run_once(lambda: install)
+    assert not rows(mails) and not calls and not rung
+    gone, made = his.get("/api/devices/activity?limit=2", base_url=ORIGIN).get_json()["items"]
+    assert [(each["kind"], each["name"]) for each in (made, gone)] == [("passkeyMade", "apple_passwords"), ("passkeyRemoved", "apple_passwords")]
+    mine = next(row["id"] for row in listing(his)["mine"] if row["current"])
+    assert gone["actor_device_id"] == mine and "actor_device_id" not in made
 
 
 def test_nobody_else_reads_or_takes_them(install, monkeypatch, his, here):  # noqa: F811

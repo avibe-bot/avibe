@@ -213,7 +213,15 @@
     "signedIn": "一台新设备登录了",
     "line": "{device}，{country}，{time}",
     "linePlain": "{device}，{time}",
-    "unknown": "未知设备"
+    "unknown": "未知设备",
+    "passkey": "新增了一把通行密钥",
+    "key": "通行密钥",
+    "keepers": {
+      "apple_passwords": "苹果「密码」",
+      "google_password_manager": "Google 密码管理工具",
+      "chrome_mac": "Chrome",
+      "security_key": "硬件安全密钥"
+    }
   },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",

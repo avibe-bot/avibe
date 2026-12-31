@@ -10730,6 +10730,7 @@
       "title": "新设备需要我确认",
       "lead": "没见过的设备登录后，需要你点「是我」才能进入。",
       "lastWay": "其他设备都用不了时，只能在运行 Avibe 的电脑上确认新设备。",
+      "lastWayPasskey": "其他设备都用不了时，可以在运行 Avibe 的电脑上确认，或者用通行密钥。",
       "desktopFirst": "其他电脑上的 Avibe 桌面应用要先更新，才能再打开这台。",
       "justOn_one": "下面 {{count}} 台设备现在已登录，从这一刻起视为已确认。请检查一下：有不认识的，点开并退出它。",
       "justOn_other": "下面 {{count}} 台设备现在已登录，从这一刻起视为已确认。请检查一下：有不认识的，点开并退出它。",
@@ -10784,6 +10785,12 @@
         "knownNone": "还没有",
         "host": "运行 Avibe 的电脑",
         "hostHow": "打开 Avibe，点「是我」",
+        "passkey": "通行密钥",
+        "passkeyHow": "在这台设备上验证",
+        "passkeyAction": "使用通行密钥",
+        "passkeyChecking": "正在确认…",
+        "passkeyFailed": "验证没有通过，请再试一次。",
+        "passkeyEnded": "这次不能再用通行密钥。",
         "noScreen": "那台电脑没有屏幕的话，在它的终端里运行 <command>vibe remote allow</command>。",
         "listening": "在等你确认",
         "listeningOwner": "在等所有者允许",
@@ -10834,6 +10841,26 @@
         "signOutPlain": "这台设备会退出，不能再打开这个 Avibe；它再登录时，需要重新确认。",
         "signOutPerson": "只结束这台设备的访问。{{person}} 仍在访问名单里；这台设备再登录时，需要重新确认。",
         "signOutPersonPlain": "只结束这台设备的访问。对方仍在访问名单里；这台设备再登录时，需要重新确认。"
+      },
+      "stray": {
+        "title": "这次确认不是这个浏览器要的，已经拒绝。",
+        "lead": "可能有人在用你的账号登录。去 avibe.bot 的「<go>账号安全</go>」，退出其他设备，再改掉登录方式。",
+        "refused": "被拒绝的请求",
+        "devices": "查看所有设备"
+      },
+      "passkey": {
+        "title": "通行密钥",
+        "none": "未创建",
+        "count_one": "{{count}} 把",
+        "count_other": "{{count}} 把",
+        "lead": "常用设备不在身边、也不在电脑旁时，在新设备上用它确认。",
+        "made": "{{date}} 创建",
+        "fresh": "刚刚创建",
+        "remove": "删除",
+        "removeAsk": "删除后，不能再用它确认新设备。",
+        "create": "创建通行密钥",
+        "full": "最多 {{count}} 把。删除一把后才能再创建。",
+        "onlyAtHost": "只能在运行 Avibe 的电脑上创建。"
       }
     }
   },
