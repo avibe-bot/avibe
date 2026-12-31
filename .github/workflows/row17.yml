@@ -78,7 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        line: [off300]
+        line: [off300, off1500, "1000"]
         how: [api]
     env:
       GH_TOKEN: ${{ github.token }}
@@ -114,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: 5d7a8b28e0dd9de243bab9cd50fcedc7758752c5
+          ref: 64639265ce87a711f2c8c2b8f640dd6d753967aa
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
