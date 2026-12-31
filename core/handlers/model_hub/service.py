@@ -10486,11 +10486,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             except ModelHubError as exc:
                 if (
                     exc.data.get("reason") not in {ENGINE_DOWNLOAD_FAILED, ENGINE_INSTALL_ALREADY_RUNNING}
-                    or self._startup_wait_stopped.is_set() or not self.store.load().enabled
+                    or self._runtime_resume_stopped or not self.store.load().enabled
                 ):
                     raise
             await self.recovery.wait(ENGINE_MISSING_RETRY_SECONDS, changed)
-            if self._startup_wait_stopped.is_set() or not self.store.load().enabled:
+            if self._runtime_resume_stopped or not self.store.load().enabled:
                 raise ModelHubError("engine_down", status=503)
 
     async def _wait_for_the_first_engine(self, observer: Callable[[dict | None], None] | None) -> None:
