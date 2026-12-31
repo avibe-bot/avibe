@@ -144,6 +144,15 @@ def codex_config_paths(home: Path | None, projects: tuple[Path, ...]) -> tuple[P
     return tuple(dict.fromkeys([config_path.absolute(), *(root / ".codex/config.toml" for root in projects)]))
 
 
+def is_project_config(path: Path, home: Path | None) -> bool:
+    """Whether a project owns this file. Never a login, a shell file or a file of the home folder, also where that folder
+    is a project itself. Told by its name, so it holds for a project he has removed from Avibe meanwhile."""
+    return any(
+        path in listed(home, tuple(path.parents)[:2]) and path not in listed(home, ())
+        for listed in (claude_settings_paths, codex_config_paths, opencode_config_paths)
+    )
+
+
 def read_native_toml(path: Path) -> dict | None:
     content = _read_regular(path)
     if content is None:
