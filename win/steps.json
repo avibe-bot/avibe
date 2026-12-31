@@ -1,0 +1,107 @@
+{
+ "vibey": [
+  [
+   {
+    "type": "tool_use",
+    "id": "toolu_gem1_0",
+    "name": "powershell",
+    "input": {
+     "command": "$OutputEncoding = [Text.UTF8Encoding]::new()\n@'\n你好！我是运行在你本机 Avibe 里的 AI 助手，可以帮你写代码、处理文件、跑命令，也能做资料调研、整理信息和安排后台定时任务。无论是日常开发还是繁琐的自动化工作，你都可以直接交给我来推进。\n\n冷笑话时间：程序员去买西瓜，老婆交代「买一个西瓜，如果看到西红柿，就买两个」。结果他拎了两个西瓜回家，还认真解释说「因为真的看到了西红柿」。\n\n---\n[💻 看看当前项目] | [🔧 介绍常用功能] | [❄️ 再来一个冷笑话]\n'@ | vibe send sesatuab4r4fs/1\nvibe session update --title '自我介绍与冷笑话' --if-untitled"
+    }
+   }
+  ],
+  [
+   {
+    "type": "text",
+    "text": "{}"
+   }
+  ]
+ ],
+ "codex": [
+  [
+   {
+    "type": "tool_use",
+    "id": "call_380316591fe94cd0811952ffb171aa4d",
+    "name": "exec_command",
+    "input": {
+     "cmd": "$OutputEncoding = [Text.UTF8Encoding]::new(); @'\n你好！我能帮你写代码、查错、跑测试，也能陪你把一个点子做成小应用。平时写文章、翻译、整理资料，也可以找我。\n\n问号问引号「你俩天天站那么远，感情还好吗？」\n引号说「挺好的，我们之间有说不完的话。」\n---\n[再来个更冷的] | [讲个程序员笑话]\n'@ | vibe send sesp6j6bnqwsu/1\nvibe session update --title '自我介绍和引号冷笑话' --if-untitled"
+    }
+   }
+  ],
+  [
+   {
+    "type": "text",
+    "text": "{\"doing\":{\"自我介绍和冷笑话\":{\"done\":\"已用两句话介绍能力，并讲了一个关于引号的冷笑话。\"}}}"
+   }
+  ]
+ ],
+ "opencode": [
+  [
+   {
+    "type": "tool_use",
+    "id": "call_a072fed0ce864fa593bcdfe579c6f35f",
+    "name": "webfetch",
+    "input": {
+     "url": "https://opencode.ai/docs"
+    }
+   },
+   {
+    "type": "tool_use",
+    "id": "call_f32c14eebb974b308987f13f9dd9a659",
+    "name": "bash",
+    "input": {
+     "command": "vibe session update --title '自我介绍与引号冷笑话' --if-untitled"
+    }
+   }
+  ],
+  [
+   {
+    "type": "tool_use",
+    "id": "call_4f4e20d1187f4e9981736e13675397ca",
+    "name": "bash",
+    "input": {
+     "command": "$OutputEncoding = [Text.UTF8Encoding]::new(); @'\n你好！我可以帮你写代码、排查报错，也能把复杂的概念讲明白。你有个模糊的点子，也可以和我一起把它做成能用的小工具。\n\n问号问引号：「你俩天天在一起，怎么还总隔着那么远？」\n引号说：「唉，说来话长。」\n---\n[再来个更冷的] | [讲个程序员笑话]\n'@ | vibe send sesazf7wyfgam/1"
+    }
+   }
+  ]
+ ],
+ "claude": [
+  [
+   {
+    "type": "thinking",
+    "thinking": "",
+    "signature": "CAQS/gYKEAgkGAI4AUIIdGhpbmtpbmcSDKHxOFvTAqBQ3OvnDBoM7VNhuncbBL32VLF0IjDpnkhRBYrW9JQcyRuybWZmfdfl+tyvX0klpBWGhu4tRWKPFCf4Wp061MzVZGYH6vkqmwbKXnZPlQKVvCc/DgmFxcjAz+j6AGTPdGMj1zd0v4DzK08GKpDit8FYnGxUNELaMev8oiEvd9VFAPGBc5Y0qtDbgaV72IIo94awNxXcOVvxIo5QtAcOouFx+exXSGocosCos3Z6AlKBsrnYmkPy3PNnmXY52z3Bj244qo0Np6YmnKXREbySWifu4VNZNUedxz7Eh+uVGY6TZckRM6q1Q2KkWZlvQAdXPZSNC57Y88vi0IgRxmfv9DKRnRQt39QShmDFtWbKmZ6e3x3qqGvgkLU+Y2ziHsHkuMpxKPlYapK613s3sk88kLXVzsE84sM9iHoYE2KnfRGwlO0dLv3oAe3FIjvyfGbUeNeBAHhCt3z7KSsNPT143Tcgj4vpROnda9LuU9idyvpfHQs0y8W2IKwlRIAubICUdmtoz1NpvI/g8zWFblS59h8Xls2empeRrxVzDzpqV4572Tn/UyVVaKCAYpssSP99brC/Laq3xUYxf/xOg57pRRkj2moe7yQ8ZaGyIoZDet1u51gfswI8E+dyo7uNg7wvKvzD/MAjrsJo3W0twMS6+X/hG9BiF4JJuA9wXZkWA2pkrhW4mx21Tv/evfqpLpI4sp9LCQOgdHc/8ieQlXSnUoxDFwJkbxTJsFnZ/wJybAsk5BQzvAlbHFlAslNGqCvi4dgRf/BghA7KqtwaYfZYQF4NrjLHgsTerzQzY0wFtSjw3Ja0QPBC/EWwiPsbSKQjfytPUQYdJQH3Fr0SO+KkabUEHu73DrH6XjVSecGsPq4eBrtrH0Y2zYOQBFp/2sHyWyHeUDkjWEdwHyOvk6ISC527rKyMzLLXGZX9f3LDdZKoQjVOMhnjUzK+aapPvRJU6LiM4JCoZ51xmyxbfArgWvYuIP2jZlxG7AgES5NxHbGQbPoPEl9NQIJA/nLieLwT5YcbAcX35aDS3q4t7tvoxmCIavlNbkZg12r90Cd094r82YiIkKzz4xGzy21DdlJ3rohkubHsJUrULu80gBvjU80klIImMf//uN3kB1Sf/EGqY+U6wrrc6T5GZxtZONwLYVd2UQcYAQ=="
+   },
+   {
+    "type": "tool_use",
+    "id": "toolu_01WCf4yM6aeW9acUppMdN5zm",
+    "name": "Bash",
+    "input": {
+     "command": "vibe send sesdqypdb3men/1 <<'MSG_END'\n你好！我可以帮你写代码、查 bug、重构和跑测试，也能查资料、做可视化页面，或者设置定时任务和后台监控，到点自动接着干。需要分工时，我还能叫上其他 Agent 一起做。\n\n冷笑话：\n句号问引号：「你怎么总是成双成对的？」\n引号说：「没办法，我一个人的时候，话都收不了尾。\n\n……你看，这句就没收住。\n\n---\n[📂 看看这个项目] | [⏰ 设个定时任务] | [🧊 再来一个冷笑话]\nMSG_END",
+     "description": "Send the reply to the user"
+    },
+    "caller": {
+     "type": "direct"
+    }
+   },
+   {
+    "type": "tool_use",
+    "id": "toolu_01Mi2gkt6bG2Ugm3rFTTKTH6",
+    "name": "Bash",
+    "input": {
+     "command": "vibe session update --title '打招呼与冷笑话' --if-untitled",
+     "description": "Set the session title if untitled"
+    },
+    "caller": {
+     "type": "direct"
+    }
+   }
+  ],
+  [
+   {
+    "type": "text",
+    "text": "{\"doing\": {\"打招呼\": {\"done\": \"已回复自我介绍和冷笑话\"}}}"
+   }
+  ]
+ ]
+}

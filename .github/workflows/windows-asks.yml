@@ -1,0 +1,82 @@
+name: A real answer on Windows
+
+on:
+  push:
+    branches: [check/windows-asks]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-asks
+  cancel-in-progress: true
+
+jobs:
+  whole:
+    name: ${{ matrix.program }} ${{ matrix.shells }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [vibey, codex, opencode, claude]
+        shells: [only-5.1, all]
+        exclude:
+          - { program: vibey, shells: all }
+          - { program: codex, shells: only-5.1 }
+          - { program: claude, shells: all }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 3cd7560ad76395222d4e8d7fbd718b6c319ade52
+          path: target
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install Avibe and the program
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          New-Item -ItemType Directory -Force target\ui\dist | Out-Null
+          Set-Content target\ui\dist\index.html '<!doctype html><html><body></body></html>'
+          cd target
+          uv venv "$env:RUNNER_TEMP\venv" --python 3.12
+          uv pip install --python "$env:RUNNER_TEMP\venv\Scripts\python.exe" -c vibe/dependency_constraints.txt -e . requests
+          if ($LASTEXITCODE) { exit 1 }
+          $p = @{ codex = '@openai/codex@0.180.0'; opencode = 'opencode-ai@1.19.6' }['${{ matrix.program }}']
+          if ($p) { npm install --global $p }
+          # Most people's Windows has no PowerShell 7, and many no Git: then a program falls back to Windows PowerShell 5.1.
+          if ('${{ matrix.shells }}' -eq 'only-5.1') {
+            $keep = $env:Path -split ';' | Where-Object { $_ -and $_ -notmatch 'PowerShell\\7|\\Git\\|\\Git$' }
+            if ('${{ matrix.program }}' -eq 'claude') { $keep = $env:Path -split ';' | Where-Object { $_ -and $_ -notmatch 'PowerShell\\7' } }
+            "PATH_NOW=$($keep -join ';')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          } else { "PATH_NOW=$env:Path" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
+      - if: matrix.shells == 'only-5.1'
+        shell: powershell
+        run: |
+          foreach ($d in "$env:ProgramFiles\PowerShell\7", "${env:ProgramFiles(x86)}\PowerShell\7") { if (Test-Path $d) { Rename-Item $d '7-away' } }
+      - name: Speak
+        shell: cmd
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+          REQUESTS: ${{ runner.temp }}\requests
+          QUESTION: "你好！用两三句话说说你能帮我做什么，再讲一个冷笑话，笑话里用上「引号」。"
+        run: |
+          "%RUNNER_TEMP%\venv\Scripts\python.exe" -uB win\asks.py "%RUNNER_TEMP%\work" ${{ matrix.program }}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: requests-${{ matrix.program }}-${{ matrix.shells }}
+          path: ${{ runner.temp }}/requests
+          retention-days: 5
+      - if: failure()
+        shell: cmd
+        run: |
+          "%RUNNER_TEMP%\venv\Scripts\python.exe" -c "import glob,os,sys; sys.stdout.reconfigure(encoding='utf-8',errors='replace'); [print('#####',p,'\n'+'\n'.join(open(p,encoding='utf-8',errors='replace').read().splitlines()[-120:])) for p in glob.glob(os.environ['RUNNER_TEMP']+r'\work\avibe\logs\*.log')]"
