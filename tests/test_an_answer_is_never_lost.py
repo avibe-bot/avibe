@@ -150,6 +150,8 @@ UNIX = "vibe send --todo 'pick one' main/{n} <<'MSG_END'\nIt is $42.\nMSG_END"
     # They ran, and Avibe was not there to take them in, as in a restart. Said again, he has it already.
     ([HELLO, None], ['away'], ['你好！我是 Vibey。']), ([HELLO, AGAIN, None, LOOKS], ['away'], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']), ([HELLO, True], ['away'], []),
     ([HELLO, None, True], ['away'], []), ([HELLO, None, AGAIN], [2, 'away'], []), ([DEPLOYED, None], ['away'], []), ([HELLO.replace('main/{n}', 'product'), None], ['away'], []),
+    # Two in one command: that line can be about the first, and the second was refused.
+    ([f'{HELLO}\n{AGAIN}', None], ['away'], []), ([f'{HELLO}\n{AGAIN}', None], [], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']),
     # One of them did tell him: ``True`` is a word that got there, and a script of its own can say one too.
     ([HELLO, None, './tell.sh'], [], []), ([HELLO, True], [], []), ([HELLO, None, True], [], []), ([True, HELLO], [], []),
 ])
