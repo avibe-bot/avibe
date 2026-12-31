@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from aiohttp import web
 import pytest
 
+from config import paths
 from core import read_aloud, speech_stream
 from core.handlers.device_voice import speech_prose
 from storage.models import messages
@@ -167,16 +168,20 @@ def test_the_answer_to_the_regular_report_says_whether_it_is_offered(tmp_path, m
 async def cloud(monkeypatch):
     """avibe.bot, as far as speech goes. ``answers`` are the statuses it gives, the last one again and again; ``sounds`` what it
     sends to whoever asks for a stream, and between them what it waits for."""
-    here = SimpleNamespace(asked=[], answers=[200], slow=0, spoken=(audio(), "audio/wav"), accepts=set(), sounds=[], left=0)
+    here = SimpleNamespace(asked=[], answers=[200], slow=0, spoken=(audio(), "audio/wav"), accepts=set(),
+                           validators=[], sounds=[], left=0)
     asked, answers = here.asked, here.answers
 
     async def speech(request):
         asked.append((await request.json(), request.headers.get("X-Avibe-Speech-Use")))
+        here.validators.append(request.headers.get("X-Avibe-Speech-Config"))
         await asyncio.sleep(here.slow)
         status = answers.pop(0) if len(answers) > 1 else answers[0]
         here.accepts.add(request.headers.get("Accept"))
         body, kind = here.spoken
-        if status == 200 and here.sounds and request.headers.get("X-Avibe-Speech-Stream") == "1":
+        if status != 200:
+            return web.Response(status=status)
+        if here.sounds and request.headers.get("X-Avibe-Speech-Stream") == "1":
             answer = web.StreamResponse(headers={"Content-Type": "text/event-stream; profile=avibe-speech-v1"})
             await answer.prepare(request)
             for each in here.sounds:
@@ -189,7 +194,7 @@ async def cloud(monkeypatch):
                         here.left += 1
                         return answer
             return answer
-        return web.Response(body=body, content_type=kind) if status == 200 else web.Response(status=status)
+        return web.Response(body=body, content_type=kind, headers={"X-Avibe-Speech-Config": "v1:" + "a" * 64})
 
     app = web.Application()
     app.router.add_post("/v1/audio/speech", speech)
@@ -249,6 +254,8 @@ async def test_a_piece_comes_as_mp3_where_the_cloud_can_give_it(talk, here, publ
     if answered[0] == 200:
         assert piece.content == body
     assert cloud.accepts == {"audio/mpeg"}
+    assert cloud.validators == [None]
+    assert not (paths.get_state_dir() / "device-prompt-cache").exists()
 
 
 async def test_a_mark_without_a_name_is_not_said_and_the_voice_box_asks_as_before(talk, cloud):  # noqa: F811
