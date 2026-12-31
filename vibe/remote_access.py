@@ -1283,15 +1283,15 @@ def _pending_tail_rollback() -> dict[str, Any] | None:
     return pending
 
 
-def _connector_lane_reserved_locked() -> bool:
-    """Return whether recovery or connector lifecycle state owns the candidate lane.
+def _connector_lane_reserved_locked(*, owner: threading.Thread | None = None) -> bool:
+    """Check the candidate lane, optionally rechecking an existing reservation.
 
     Callers must hold ``_RECOVERY_LOCK``. Connector state and the candidate PID
     file are checked under ``_CONNECTOR_LOCK`` so settings and recovery observe
     one ownership boundary.
     """
 
-    if _RECOVERY_THREAD is not None:
+    if _RECOVERY_THREAD is not owner:
         return True
     with _CONNECTOR_LOCK:
         return any(
@@ -5175,7 +5175,7 @@ def _reconcile_orphan_candidate_when_free(*, before_listen: bool = False) -> boo
         with _connector_lifecycle(timeout=0):
             with _RECOVERY_LOCK:
                 recovery_running = _RECOVERY_THREAD is not None
-            if recovery_running:
+            if recovery_running or (tunnel_renewal.ENABLED and tunnel_renewal.attempt_busy()):
                 return False
             if before_listen and (_state_connector('candidate') or {}).get('pin_attempt'):
                 # A registered comparison may carry streams. Preserve the full

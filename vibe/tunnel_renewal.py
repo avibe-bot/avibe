@@ -20,6 +20,7 @@ import time
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
+from config import paths
 from config.atomic_io import write_atomic
 from config.credential_fields import valid_generation
 from config.v2_config import V2Config, try_config_file_lock
@@ -33,6 +34,8 @@ _OPERATION = 'sys.remote.vibe_cloud.default.renewal'
 _TOKEN = 'sys.remote.vibe_cloud.default.tunnel_token'
 _HASH = 'tunnel_token_sha256'
 _CALL_SECONDS = 30
+_SEND_MARGIN = 10
+_LEASE_SECONDS = 20
 _RESTORE_SECONDS = 5
 _PROOF_SECONDS = 30
 _HOUR = 3600
@@ -52,6 +55,17 @@ class _Deadline(_Retry):
 
 def _path():
     return system.remote_key_home() / 'renewal.json'
+
+
+def _attempt_path():
+    # Like the connector lifecycle lock, never unlink this inode, even on reset.
+    return paths.get_runtime_dir() / 'remote-access-renewal.lock'
+
+
+def attempt_busy() -> bool:
+    """Under L, another UI may own a trial or a completion in flight."""
+    from storage.lock import probe_lock_holder
+    return probe_lock_holder(_attempt_path()) == 'held'
 
 
 def retire() -> None:
@@ -303,19 +317,29 @@ def _commit(config, doc, request, token):
 
 
 def _validated_token(raw, previous):
+    from vibe import remote_access as remote
+
     def decode(value):
-        return json.loads(base64.b64decode(value, validate=True))
+        if not isinstance(value, str) or len(value) > 8192:
+            raise ValueError
+        data = json.loads(base64.b64decode(value, validate=True), object_pairs_hook=remote._unique_pairing_object)
+        if (not isinstance(data, dict) or data.keys() != {'a', 't', 's'}
+                or not all(isinstance(v, str) and v for v in data.values())):
+            raise ValueError
+        secret = base64.b64decode(data['s'], validate=True)
+        if len(secret) != 32:
+            raise ValueError
+        return (data['a'], data['t']), secret
+
     try:
-        if not isinstance(raw, str) or len(raw) > 8192:
-            return False
-        old, new = decode(previous), decode(raw)
-        return (all(new[k] and new[k] == old[k] for k in ('a', 't')) and new['s'] != old['s']
-                and len(base64.b64decode(new['s'], validate=True)) == 32)
-    except (ValueError, KeyError, TypeError, RecursionError):
+        old, before = decode(previous)
+        new, after = decode(raw)
+        return old == new and not hmac.compare_digest(before, after)
+    except (ValueError, TypeError, RecursionError):
         return False
 
 
-def _exchange(config, operation, survivor, end, check):
+def _exchange(config, operation, survivor, end, check, *, replay=False):
     """One POST on the validated issuer connection. No redirects or reflected errors."""
     from vibe import remote_access as remote
     cloud = system.require_remote_access(config)
@@ -341,7 +365,8 @@ def _exchange(config, operation, survivor, end, check):
             # A slow DNS lookup or handshake can span Stop, a pairing, or
             # replacement of the named survivor. Recheck before sending bytes.
             check()
-            if time.monotonic() >= end:
+            remaining = end - time.monotonic()
+            if remaining <= 0 or ((survivor or not replay) and remaining < _SEND_MARGIN):
                 raise _Retry
             conn.request('POST', path, body=json.dumps(body).encode(), headers={
                 'Host': target.host_header, 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
@@ -373,7 +398,7 @@ def _exchange(config, operation, survivor, end, check):
     raise _Retry
 
 
-def _bounded(seconds, work):
+def _bounded(seconds, work, *, lease=0):
     # DNS and response streaming need a wall limit in addition to socket
     # timeouts. Only the caller can publish; a late result has no effect.
     end = time.monotonic() + seconds
@@ -388,6 +413,10 @@ def _bounded(seconds, work):
     worker.start()
     worker.join(max(0, end - time.monotonic()))
     if worker.is_alive() or time.monotonic() > end:
+        # A sent completion can still affect the named survivor. Keep the
+        # lane until the worker exits, at most one issuer lease beyond end.
+        if lease:
+            worker.join(max(0, end + lease - time.monotonic()))
         raise _Deadline
     if not result:
         raise _Retry
@@ -477,9 +506,14 @@ def candidate_hash(config, *, renewal: bool) -> str:
     live = V2Config.load()
     if live.remote_access.vibe_cloud.tunnel_token_generation != config.remote_access.vibe_cloud.tunnel_token_generation:
         raise RuntimeError('remote_access_settings_changed')
+    if not renewal and attempt_busy():
+        raise RuntimeError('remote_access_busy')
     digest = _token_hash(config)
-    if not renewal and _path().is_file() and (remote._read_state() or {}).get(_HASH) != digest:
-        doc = _read(pairing_epoch(live))
+    if not renewal and (remote._read_state() or {}).get(_HASH) != digest:
+        try:
+            doc = _read(pairing_epoch(live)) if _path().is_file() else None
+        except OSError:
+            return digest  # The optional journal cannot block use of the stored generation.
         if _step(doc, live) == _AFTER and 0 <= time.time() - doc['step']['at'] < _HOUR:
             raise RuntimeError('remote_access_busy')
     return digest
@@ -499,7 +533,8 @@ def promoted(state, signature=None) -> None:
 
 def keep_running(config, signature, desired, *, explicit: bool) -> bool:
     from vibe import remote_access as remote
-    if not signature or signature.get(_HASH) == desired.get(_HASH):
+    if (not signature or signature.get(_HASH) == desired.get(_HASH)
+            or {**signature, _HASH: desired.get(_HASH)} != desired):
         return False
     try:
         epoch = pairing_epoch(config)
@@ -555,19 +590,25 @@ def _candidate(config, doc, request, active):
     with _lane(config, doc, request):
         pid = None
         try:
-            with _admit(config, doc['epoch'], doc, request), remote._CONNECTOR_LOCK:
-                if remote._state_connector('active') != active:
-                    raise _Retry
-                try:
-                    pid, url = remote._start_candidate_connector(config, binary, remote._initial_connector_protocol(config), renewal=True)
-                except Exception:
-                    # spawn_background published a PID before the slot write.
-                    # L and our empty-lane admission identify it even on ENOSPC.
-                    orphan = remote._read_pid_file(remote._candidate_pid_path())
-                    if orphan and orphan != remote._read_pid():
-                        remote._discard_candidate_connector(orphan)
-                    raise
-                record = remote._state_connector('candidate')
+            with _admit(config, doc['epoch'], doc, request):
+                from vibe.connection_settings import journal
+                # Another process can publish a slot between reservation and L.
+                with remote._RECOVERY_LOCK:
+                    if (remote._connector_lane_reserved_locked(owner=threading.current_thread())
+                            or journal.owns_connector_lane()):
+                        raise _Retry
+                with remote._CONNECTOR_LOCK:
+                    if remote._state_connector('active') != active:
+                        raise _Retry
+                    try:
+                        pid, url = remote._start_candidate_connector(config, binary, remote._initial_connector_protocol(config), renewal=True)
+                    except Exception:
+                        # Only our spawn could have published a PID in the empty lane under L.
+                        orphan = remote._read_pid_file(remote._candidate_pid_path())
+                        if orphan and orphan != remote._read_pid():
+                            remote._discard_candidate_connector(orphan)
+                        raise
+                    record = remote._state_connector('candidate')
             survivor, proved = _trial(config, active, record)
             with _admit(config, doc['epoch'], doc, request), remote._CONNECTOR_LOCK:
                 if remote._state_connector('active') != active or remote._state_connector('candidate') != record:
@@ -705,6 +746,12 @@ class Monitor:
         return min(60, 5 * 2 ** min(4, self.attempt - 1))
 
     def _advance(self, config, epoch, doc):
+        # UI processes overlap at restart. Own one attempt, never the backoff.
+        from storage.lock import MigrationFileLock
+        with MigrationFileLock(_attempt_path(), timeout_seconds=0):
+            return self._attempt(config, epoch, doc)
+
+    def _attempt(self, config, epoch, doc):
         from vibe import remote_access as remote
         request = _request()
         new = doc is None
@@ -725,7 +772,7 @@ class Monitor:
             raise _Retry
         survivor = _ready(active) if after else None
         operation = _id(doc)
-        budget = _RESTORE_SECONDS if self.first and not new and not after else _CALL_SECONDS
+        replay = self.first and not new and not after
         self.first = False
 
         def check():
@@ -734,7 +781,12 @@ class Monitor:
                     raise _Retry
 
         with _lane(config, doc, request):
-            answer, token = _bounded(budget, lambda end: _exchange(config, operation, survivor, end, check))
+            # Startup replay is only a five-second head start for renew, never done.
+            answer, token = _bounded(
+                _RESTORE_SECONDS if replay else _CALL_SECONDS,
+                lambda end: _exchange(config, operation, survivor, end, check, replay=replay),
+                lease=0 if replay else _LEASE_SECONDS,
+            )
         if self.stop.is_set():
             raise _Retry
         if answer == 'token':

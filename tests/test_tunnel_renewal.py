@@ -7,10 +7,12 @@ tests/fixtures/tunnel-token-renewal (only the captured placeholder is filled).
 """
 import asyncio
 import base64
+from contextlib import contextmanager
 import hashlib
 import http.client
 import http.server
 import json
+import multiprocessing
 from pathlib import Path
 import secrets
 import shutil
@@ -33,6 +35,8 @@ from vibe import tunnel_renewal as renew
 from vibe.account_session_revoke import pairing_epoch
 
 FIXTURES = Path(__file__).parent / 'fixtures'
+
+
 class _Peer(SimpleNamespace):
     def __repr__(self):
         return '<loopback issuer>'
@@ -105,6 +109,8 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
                 return
             data = json.loads((FIXTURES / 'tunnel-token-renewal' / (name + '.json')).read_bytes())
             payload = json.dumps(data['body']).replace('<tunnel_token>', new).encode()
+            if peer.corrupt:
+                payload = peer.corrupt(data, payload)
             self.send_response(data['status'])
             for k, v in data['headers'].items():
                 self.send_header(k, v)
@@ -125,6 +131,7 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
             return get(peer.visit, '/visit')
 
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Peer)
+    peer.address, peer.corrupt = server.server_address, None
     thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
     thread.start()
     monkeypatch.setattr(remote, '_validated_backend_connection', lambda *a: http.client.HTTPConnection(*server.server_address, timeout=2))
@@ -165,6 +172,53 @@ def advance(peer, *answers):
 
 def status():
     return renew.status(V2Config.load())['renewal']
+
+
+def test_validated_token_requires_one_new_secret_for_the_same_identity():
+    old, new = token(), token()
+    before, after = (json.loads(base64.b64decode(value)) for value in (old, new))
+    assert renew._validated_token(new, old)
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    secret = before['s']
+    alias = secret[:-2] + alphabet[alphabet.index(secret[-2]) + 1] + '='
+    assert base64.b64decode(alias) == base64.b64decode(secret)
+    for change in ({'a': 'other'}, {'t': 'other'}, {'s': secret}, {'s': 'AAAA'}, {'s': '?'},
+                   {'s': alias}, {'extra': True}):
+        raw = base64.b64encode(json.dumps({**after, **change}).encode()).decode()
+        if renew._validated_token(raw, old):
+            pytest.fail('accepted invalid token field: ' + next(iter(change)))
+    raw = json.dumps(after)
+    doubled = base64.b64encode((raw[:-1] + ',' + raw[1:]).encode()).decode()
+    for invalid in (None, [], '!', 'A' * 8193, doubled):
+        if renew._validated_token(invalid, old) or renew._validated_token(new, invalid):
+            pytest.fail('accepted malformed token')
+
+
+@pytest.mark.parametrize('defect', ['type', 'age', 'redirect', 'size', 'duplicate', 'extra', 'value_type'])
+def test_exchange_rejects_damaged_token_answer_and_replays(live, defect):
+    def corrupt(data, payload):
+        if defect == 'type':
+            data['headers']['content-type'] = 'text/plain'
+        elif defect == 'age':
+            data['headers']['age'] = '1'
+        elif defect == 'redirect':
+            data['status'] = 307
+            data['headers']['location'] = '/elsewhere'
+        elif defect == 'size':
+            return payload.ljust(9217)
+        elif defect == 'duplicate':
+            return payload[:-1] + b',' + payload[1:]
+        elif defect == 'extra':
+            return payload[:-1] + b',"unexpected":true}'
+        elif defect == 'value_type':
+            return payload.replace(json.dumps(live.new).encode(), b'false')
+        return payload
+    live.corrupt = corrupt
+    with pytest.raises(renew._Retry):
+        advance(live, 'token')
+    assert status() == 'open_before_token' and len(live.requests) == 1
+    live.corrupt = None
+    assert advance(live, 'token') == 0 and live.requests[0] == live.requests[1]
 
 
 def test_two_live_children_then_only_the_verified_one_and_repeated_done(live):
@@ -224,6 +278,38 @@ def test_monitor_off_does_not_enter_the_worker_or_touch_the_journal(home, monkey
     assert original() == quality and remote._read_pid() == home.pid
     assert not home.requests and not renew._path().exists() and before == paths.get_config_path().read_bytes()
     assert not any('renewal' in name for name in started)
+    assert not (paths.get_runtime_dir() / 'remote-access-renewal.lock').exists()
+
+
+def test_quality_monitor_renews_from_real_samples(live, monkeypatch):
+    live.responses.extend(['token', 'finished'])
+    quality = remote._quality_state_path()
+    end = time.monotonic() + 10
+
+    def path():
+        if time.monotonic() >= end or status() == 'renewed':
+            return quality.with_suffix('.ended')
+        return quality
+
+    # Only disable the unrelated background probes. The metric scrape, tick,
+    # renewal worker, public proof through Probe, and shutdown are real.
+    monkeypatch.setattr(remote.tunnel_quality.BackgroundRequestPathProbe, 'poll', lambda *a, **kw: None)
+    monkeypatch.setattr(remote, '_QUALITY_EVALUATOR', remote.tunnel_quality.QualityEvaluator())
+    monkeypatch.setattr(remote, '_QUALITY_CONTEXT', None)
+    monkeypatch.setattr(remote, '_QUALITY_MONITOR_STARTED', True)
+    monkeypatch.setattr(remote, '_quality_state_path', path)
+    monkeypatch.setattr(renew, 'Monitor', lambda: live.monitor)
+    assert status() == 'none'
+    try:
+        remote._quality_monitor_loop(.2, quality)
+    finally:
+        if live.monitor.worker:
+            live.monitor.worker.join(5)
+    assert live.monitor.stop.is_set() and not live.monitor.worker.is_alive()
+    assert status() == 'renewed' and live.probes == 1 and not runtime.pid_alive(live.pid)
+    assert [r['step'] for r in live.requests] == ['renew', 'done']
+    assert live.requests[-1]['connector_id'] == get('active', '/ready').json()['connectorId']
+    assert get('active', '/digest').text == digest(live.new)
 
 
 def test_no_sealing_on_windows_even_with_a_moved_home(paired, monkeypatch):
@@ -431,8 +517,25 @@ def test_unreadable_journal_does_not_override_connector_health(live, monkeypatch
         with pytest.raises(PermissionError):
             advance(live)
         assert remote.start()['started'] is False and runtime.pid_alive(live.pid)
+        config = V2Config.load()
+        with remote._connector_lifecycle():
+            pid, url = remote._start_candidate_connector(config, remote._resolve_binary(config), 'auto')
+        try:
+            wait_for(lambda: remote._connector_ready_now(pid, url))
+            assert get('candidate', '/digest').text == digest(live.new)
+        finally:
+            remote._discard_candidate_connector(pid, expected_url=url)
         live.lines.write_text('0')
         assert remote.start()['started'] and get('active', '/digest').text == digest(live.new)
+
+
+def test_changed_protocol_is_not_mistaken_for_a_token_only_start(live):
+    from config.v2_config import update_config_fields
+    advance(live, 'token')
+    update_config_fields(lambda cfg: setattr(cfg.remote_access.vibe_cloud, 'transport_protocol', 'http2'))
+    assert remote.start()['started'] and not runtime.pid_alive(live.pid)
+    assert remote._running_signature(remote._read_pid())['transport_protocol'] == 'http2'
+    assert get('active', '/digest').text == digest(live.new)
 
 
 def test_explicit_start_can_replace_a_silent_bridge(live):
@@ -535,6 +638,35 @@ def test_failed_publication_retains_the_whole_old_binding_and_replays(live, monk
     assert len({r['operation_id'] for r in live.requests}) == 1
 
 
+def test_settings_lock_at_commit_leaves_the_same_operation_replayable(live):
+    from config.v2_config import _config_file_lock
+    held, release = threading.Event(), threading.Event()
+
+    def writer():
+        with _config_file_lock(paths.get_config_path(), timeout_seconds=1):
+            held.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=writer)
+    before = paths.get_config_path().read_bytes()
+    def start_writer():
+        thread.start()
+        assert held.wait(2)
+    live.callback = start_writer  # after dispatch, before publication
+    try:
+        with pytest.raises(TimeoutError):
+            advance(live, 'token')
+        assert held.is_set() and thread.is_alive()
+    finally:
+        release.set()
+        if thread.ident:
+            thread.join(2)
+    assert status() == 'open_before_token' and paths.get_config_path().read_bytes() == before
+    assert get('active', '/digest').text == digest(live.old)
+    live.callback = None
+    assert advance(live, 'token') == 0 and live.requests[0] == live.requests[1]
+
+
 def test_stored_token_survives_another_save_torn_settings_and_an_ordinary_start(live, monkeypatch):
     from config.v2_config import update_config_fields
     config = V2Config.load()
@@ -566,8 +698,11 @@ def test_waits_release_the_lane_without_accepting_a_late_token(live, monkeypatch
             assert remote._RECOVERY_THREAD is not None
         release.wait(2)
         returned.set()
+    with pytest.raises(renew._Retry):
+        advance(live, 'lost')
+    live.monitor = renew.Monitor()  # startup replay must fit inside the short restore budget
     live.callback = stall
-    monkeypatch.setattr(renew, '_CALL_SECONDS', .25)
+    monkeypatch.setattr(renew, '_RESTORE_SECONDS', .25)
     try:
         with pytest.raises(renew._Retry):
             advance(live, 'token')
@@ -578,6 +713,116 @@ def test_waits_release_the_lane_without_accepting_a_late_token(live, monkeypatch
     live.callback = None
     advance(live, 'token')
     assert status() == 'open_after_token'
+
+
+def test_no_done_sent_if_final_check_leaves_less_than_ten_seconds(live, monkeypatch):
+    advance(live, 'token')
+    advance(live)
+    config = V2Config.load()
+    operation = renew._id(renew._read(pairing_epoch(config)))
+    survivor = get('active', '/ready').json()['connectorId']
+    live.responses.append('finished')
+    clock = SimpleNamespace(monotonic=lambda: 0)
+    monkeypatch.setattr(renew, 'time', clock)
+
+    def slow_check():
+        clock.monotonic = lambda: 21
+    with pytest.raises(renew._Retry):
+        renew._exchange(config, operation, survivor, 30, slow_check)
+    assert len(live.requests) == 1 and clock.monotonic() == 21
+
+
+@pytest.mark.parametrize('lease_expires', [False, True])
+def test_late_done_holds_lane_until_worker_exit_or_lease(live, monkeypatch, lease_expires):
+    advance(live, 'token')
+    advance(live)
+    sent, release, returned = threading.Event(), threading.Event(), threading.Event()
+    expired = []
+
+    def stall():
+        sent.set()
+        release.wait(4)
+        returned.set()
+
+    def attempt():
+        try:
+            advance(live, 'finished')
+        except renew._Deadline:
+            expired.append(True)
+
+    live.callback = stall
+    monkeypatch.setattr(renew, '_CALL_SECONDS', .4)
+    monkeypatch.setattr(renew, '_SEND_MARGIN', .05)
+    monkeypatch.setattr(renew, '_LEASE_SECONDS', .8 if lease_expires else 10)
+    thread = threading.Thread(target=attempt)
+    thread.start()
+    try:
+        assert sent.wait(2)
+        thread.join(.5)
+        with remote._connector_lifecycle(timeout=0):
+            refusal = remote._reserve_recovery(threading.current_thread(), manual=True, emergency=False, now=time.time())
+        assert refusal == 'route_optimization_evaluating' and thread.is_alive()
+        if not lease_expires:
+            release.set()
+        thread.join(1)
+        assert expired == [True] and remote._RECOVERY_THREAD is None
+        assert returned.is_set() != lease_expires
+    finally:
+        release.set()
+        thread.join(3)
+    assert returned.wait(2) and status() == 'open_after_token'
+    live.callback = None
+    advance(live, 'finished')
+    assert status() == 'renewed'
+
+
+def _other_ui(home, address, values):
+    # Fresh interpreter, not a fork of a threaded issuer or its in-memory locks.
+    from vibe import api
+    assert paths.get_config_path().is_relative_to(home) and address[0] == '127.0.0.1'
+    system.REMOTE_ACCESS_SEALING_ENABLED = renew.ENABLED = True
+    api.avault_supports_system_secrets = lambda: True
+    api.avault_system_unseal = lambda key, *a, **kw: values[key]
+    remote._validated_backend_proxy_url = lambda *_: None
+    remote._resolve_pairing_backend_addresses = lambda *_: ()
+    remote._validated_backend_connections = lambda *_: [http.client.HTTPConnection(*address, timeout=8)]
+    config = V2Config.load()
+    epoch = pairing_epoch(config)
+    assert renew.Monitor()._advance(config, epoch, renew._read(epoch)) == 60
+
+
+def test_overlapping_ui_processes_have_only_one_owner(live, tmp_path):
+    advance(live, 'token')
+    advance(live)
+    config = V2Config.load()
+    cloud = system.require_remote_access(config)
+    values = {item.key: getattr(cloud, item.field).encode() for item in system.REMOTE_FIELDS}
+    values[renew._OPERATION] = renew._opened(renew._read(pairing_epoch(config))['operation'])
+    sent, release = threading.Event(), threading.Event()
+
+    def stall_first():
+        if not sent.is_set():
+            sent.set()
+            release.wait(6)
+    live.callback = stall_first
+    live.responses.extend(['not_finished', 'not_finished'])
+    other = multiprocessing.get_context('spawn').Process(target=_other_ui, args=(tmp_path, live.address, values))
+    other.start()
+    try:
+        assert sent.wait(10)
+        with pytest.raises((renew._Retry, TimeoutError)):
+            advance(live)
+        assert other.is_alive() and [r['step'] for r in live.requests] == ['renew', 'done']
+        assert not remote._reconcile_orphan_candidate_when_free(before_listen=True)
+        with remote._connector_lifecycle(), pytest.raises(RuntimeError, match='remote_access_busy'):
+            remote._start_candidate_connector(config, remote._resolve_binary(config), 'auto')
+    finally:
+        release.set()
+        other.join(5)
+        if other.is_alive():
+            other.terminate()
+            other.join(2)
+    assert other.exitcode == 0 and advance(live) == 60
 
 
 @pytest.mark.parametrize('changed', ['generation', 'journal'])
@@ -647,6 +892,66 @@ def test_interrupted_pid_publication_never_stops_the_promoted_child(live, monkey
     assert status() == 'renewed'
 
 
+def test_full_disk_at_both_pid_writes_leaves_stale_primary_pid(live, monkeypatch):
+    advance(live, 'token')
+    failed = []
+
+    def refuse(write):
+        def fail(path, *args, **kw):
+            if path == remote._pid_path():
+                failed.append(int(args[0]))
+                raise OSError('disk full')
+            return write(path, *args, **kw)
+        return fail
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, 'write_text', refuse(Path.write_text))
+            patch.setattr(renew, 'write_atomic', refuse(renew.write_atomic))
+            with pytest.raises(OSError):
+                advance(live)
+        promoted = remote._state_connector('active')['pid']
+        assert failed == [promoted, promoted] and promoted != live.pid
+        remote._reconcile_connector_lifecycle()
+        assert remote._read_pid() == live.pid and not runtime.pid_alive(live.pid)
+        assert runtime.pid_alive(promoted) and get('active', '/digest').text == digest(live.new)
+        # An ordinary Start after the disk recovers trusts the stale primary PID.
+        assert remote.start()['started']
+        assert remote._read_pid() != promoted and runtime.pid_alive(promoted)
+        assert all((remote._state_connector(slot) or {}).get('pid') != promoted for slot in ('active', 'candidate', 'draining'))
+    finally:
+        for pid in set(failed):
+            if runtime.pid_alive(pid):
+                runtime.stop_pid(pid, timeout=2)
+
+
+def test_recheck_before_spawn_preserves_a_competing_child(live, monkeypatch):
+    advance(live, 'token')
+    lane = renew._lane
+    children = []
+
+    @contextmanager
+    def race(config, doc, request):
+        with lane(config, doc, request):
+            # A different process published between the reservation and taking L again.
+            with remote._connector_lifecycle():
+                children.append(remote._start_candidate_connector(config, remote._resolve_binary(config), 'auto', renewal=True))
+            yield
+    monkeypatch.setattr(renew, '_lane', race)
+    try:
+        with pytest.raises(renew._Retry):
+            advance(live)
+        pid, url = children[0]
+        wait_for(lambda: remote._connector_ready_now(pid, url))
+        assert remote._state_connector('candidate')['pid'] == pid and remote._read_pid() == live.pid
+        assert live.probes == 0
+    finally:
+        for pid, url in children:
+            if runtime.pid_alive(pid):
+                runtime.stop_pid(pid, timeout=2)
+            remote._discard_candidate_connector(pid, expected_url=url)
+
+
 def test_other_lane_owner_is_never_displaced_while_the_operation_is_open(live, monkeypatch):
     advance(live, 'token')
     with monkeypatch.context() as patch:
@@ -707,7 +1012,8 @@ def test_backup_does_not_copy_the_operation_or_its_envelope(live):
     assert all(operation not in item.read_bytes() for item in files)
 
 
-def test_competing_starts_use_the_stored_generation_after_the_bounded_reservation(live):
+@pytest.mark.parametrize('skew', [-604800, 604800])
+def test_competing_starts_use_the_stored_generation_after_clock_jump(live, monkeypatch, skew):
     old = V2Config.load()
     binary = remote._resolve_binary(old)
     advance(live, 'token')
@@ -715,9 +1021,7 @@ def test_competing_starts_use_the_stored_generation_after_the_bounded_reservatio
     with remote._connector_lifecycle():
         with pytest.raises(RuntimeError, match='remote_access_busy'):
             remote._start_candidate_connector(config, binary, 'auto')
-        doc = json.loads(renew._path().read_bytes())
-        doc['step']['at'] -= 3601
-        renew._path().write_text(json.dumps(doc))
+        monkeypatch.setattr(renew, 'time', SimpleNamespace(time=lambda: time.time() + skew, monotonic=time.monotonic))
         with pytest.raises(RuntimeError, match='remote_access_settings_changed'):
             remote._start_candidate_connector(old, binary, 'auto')
         pid, url = remote._start_candidate_connector(config, binary, 'auto')
@@ -767,21 +1071,33 @@ def test_restore_only_waits_for_the_monitors_replay_then_uses_what_is_stored(liv
 
 
 def test_service_update_wait_is_bounded_and_ends_at_commit(live, monkeypatch):
+    from config.v2_config import UpdateConfig
+    from core.update_checker import UpdateChecker
+    from vibe import api
+
     with pytest.raises(renew._Retry):
         advance(live, 'lost')
     elapsed = 0
+    installs = []
 
     async def sleep(seconds):
         nonlocal elapsed
         elapsed += seconds
         assert elapsed <= 600
+
+    def install(*a, **kw):
+        installs.append(elapsed)
+        return {'ok': True, 'message': 'test', 'restarting': False}
+
     monkeypatch.setattr(renew, 'time', SimpleNamespace(time=time.time, monotonic=lambda: elapsed))
     monkeypatch.setattr(renew, 'asyncio', SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
-    asyncio.run(renew.wait_before_update())
-    assert elapsed == 600
+    monkeypatch.setattr(api, 'do_upgrade', install)
+    checker = UpdateChecker(SimpleNamespace(), UpdateConfig())
+    asyncio.run(checker._perform_update('test'))
+    assert installs == [600]
     advance(live, 'token')
-    asyncio.run(renew.wait_before_update())
-    assert elapsed == 600
+    asyncio.run(checker._perform_update('test'))
+    assert installs == [600, 600]
 
 
 def test_backoff_and_reporting_use_awake_time_not_lid_closed_time(live, monkeypatch):
