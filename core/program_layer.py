@@ -105,6 +105,15 @@ def sealed_loader() -> Any | None:
     return loader if loader.program_home and loader.PROTOCOL == 1 else None
 
 
+def takes_prereleases() -> bool:
+    """Whether this desktop app is on the pre-release channel, the only one that brings layers."""
+
+    from vibe.desktop_update_status import read_desktop_update_status
+
+    status = read_desktop_update_status()
+    return bool(status and status["prereleases"])
+
+
 def _fetch(url: str, limit: int) -> bytes:
     import urllib.request
 
@@ -283,8 +292,14 @@ class ProgramLayers:
             raise LayerError("layer_refused", str(exc)) from exc
 
     def ready(self) -> dict[str, Any] | None:
-        """The newer layer that is installed and waiting, with what it touches."""
+        """The newer layer that is installed and waiting, with what it touches.
 
+        None once pre-releases are switched off: the index is not read any more
+        then, so nobody would hear that the waiting layer was withdrawn.
+        """
+
+        if not takes_prereleases():
+            return None
         offer, withdrawn = self.index()
         if offer is None or not self._fits(offer, withdrawn) or not (self.home / "layers" / f"{offer.name}.json").is_file():
             return None

@@ -18,7 +18,7 @@ from datetime import date
 from typing import Any, Callable
 
 from core.dependency_network import DependencyNetworkError
-from core.program_layer import LayerError, ProgramLayers
+from core.program_layer import LayerError, ProgramLayers, takes_prereleases
 
 logger = logging.getLogger(__name__)
 
@@ -28,13 +28,6 @@ _RETRY_SECONDS = 15 * 60.0
 #: After a restart that leaves a withdrawn layer was asked for, and after it was refused.
 _LEAVING_SECONDS = 10 * 60.0
 _LEAVE_AGAIN_SECONDS = 2 * 60.0
-
-
-def takes_prereleases() -> bool:
-    from vibe.desktop_update_status import read_desktop_update_status
-
-    status = read_desktop_update_status()
-    return bool(status and status["prereleases"])
 
 
 class ProgramLayerService:
