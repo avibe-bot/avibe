@@ -17727,6 +17727,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
             changed = True
+        if data.pop('unanswered', None) is not None:
+            # It leads to another chat; not everybody who reads this one may open that.
+            from storage import unanswered
+
+            with _projects_engine().connect() as conn:
+                unanswered.attach(conn, [data], context)
+            changed = True
         if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.
             with _projects_engine().connect() as conn:
