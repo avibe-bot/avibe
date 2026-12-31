@@ -1342,22 +1342,24 @@ class BotService:
                          )""",
                     (bot.session_id,),
                 )
-                # Fence any queued partner-topic deliveries before the chat returns to a
-                # Viewer-readable Project so they cannot later drain without speaks_by_send.
+                # Fence any pending partner-topic deliveries (queued or interrupt_waiting)
+                # before the chat returns to a Project so they cannot start in the ordinary chat.
                 from storage import message_deliveries as md_store
 
-                queued_topic_ids = [
-                    str(row[0])
-                    for row in conn.exec_driver_sql(
-                        """SELECT id FROM message_deliveries
-                           WHERE session_id = ?
-                             AND state = 'queued'
-                             AND (room_id IS NOT NULL OR id LIKE 'topic:%')""",
-                        (bot.session_id,),
-                    ).all()
-                ]
-                for queued_did in queued_topic_ids:
-                    md_store.retire_queued_with_run(conn, bot.session_id, queued_did)
+                pending_topic_rows = conn.exec_driver_sql(
+                    """SELECT id, state FROM message_deliveries
+                       WHERE session_id = ?
+                         AND state IN ('queued', 'interrupt_waiting')
+                         AND (room_id IS NOT NULL OR id LIKE 'topic:%')""",
+                    (bot.session_id,),
+                ).all()
+                for pending_did, pending_state in pending_topic_rows:
+                    if pending_state == "interrupt_waiting":
+                        md_store.retire_waiting_successor(
+                            conn, bot.session_id, str(pending_did), reason="partner_removed",
+                        )
+                    else:
+                        md_store.retire_queued_with_run(conn, bot.session_id, str(pending_did))
                 conn.exec_driver_sql(
                     """UPDATE run_definitions
                        SET metadata_json = json_set(

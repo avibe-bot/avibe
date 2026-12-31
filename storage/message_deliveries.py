@@ -4506,6 +4506,112 @@ def retire_queued_with_run(
     return retire_queued(conn, session_id, delivery_id)
 
 
+def retire_waiting_successor(
+    conn: Connection,
+    session_id: str,
+    delivery_id: str,
+    *,
+    reason: str,
+) -> bool:
+    """Retire an ``interrupt_waiting`` replacement Delivery, its ``waiting`` Turn, and the predecessor link."""
+    delivery = get_delivery(conn, delivery_id)
+    if (
+        delivery is None
+        or delivery["session_id"] != session_id
+        or delivery["state"] != "interrupt_waiting"
+        or is_quota_row(delivery)
+    ):
+        return False
+    successor_turn_id = str(delivery.get("turn_id") or "")
+    successor = get_turn(conn, successor_turn_id) if successor_turn_id else None
+    if successor_turn_id:
+        if (
+            successor is None
+            or successor["session_id"] != session_id
+            or successor["initial_delivery_id"] != delivery_id
+            or delivery.get("turn_role") != "initial"
+            or successor["state"] != "waiting"
+        ):
+            return False
+    run_ids = agent_run_ids_for_delivery(conn, delivery)
+    if run_ids:
+        from storage.background import cancel_queued_agent_run_delivery_in_connection
+
+        if len(run_ids) != 1:
+            return False
+        if not cancel_queued_agent_run_delivery_in_connection(
+            conn,
+            run_ids[0],
+            session_id=session_id,
+            delivery_id=delivery_id,
+        ):
+            return False
+    if successor is not None:
+        settled = terminalize_turn(
+            conn,
+            successor_turn_id,
+            outcome="not_written",
+            settled_by=reason,
+            evidence_kind=reason,
+        )
+        if not settled.get("changed"):
+            return False
+    retired = cas_delivery(
+        conn,
+        delivery_id,
+        expected_version=int(delivery["version"]),
+        expected_states=("interrupt_waiting",),
+        values={
+            "state": "retired",
+            "retired_at": utc_now_iso(),
+            "turn_id": None,
+            "turn_role": None,
+            "turn_position": None,
+        },
+        history_event={"kind": "retire", "reason": reason},
+    )
+    if retired is None:
+        raise RuntimeError(f"retire_waiting_successor lost delivery {delivery_id}")
+    if successor_turn_id:
+        predecessor = _one(
+            conn,
+            select(session_turns)
+            .where(session_turns.c.session_id == session_id)
+            .where(session_turns.c.control_successor_delivery_id == delivery_id)
+            .where(session_turns.c.control_successor_turn_id == successor_turn_id)
+            .order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc())
+            .limit(1),
+        )
+        if predecessor is not None:
+            predecessor_values: dict[str, Any] = {
+                "control_successor_delivery_id": None,
+                "control_successor_turn_id": None,
+            }
+            if predecessor["state"] == "terminal":
+                predecessor_values["control_mode"] = None
+            elif predecessor.get("control_state") == "pending":
+                predecessor_values.update(
+                    control_state=None,
+                    control_mode=None,
+                    control_attempt_id=None,
+                    control_expected_native_turn_id=None,
+                    control_receipt_outcome=None,
+                    control_receipt_json="{}",
+                )
+            else:
+                predecessor_values["control_mode"] = "stop_only"
+            unlinked = cas_turn(
+                conn,
+                str(predecessor["id"]),
+                expected_version=int(predecessor["version"]),
+                expected_states=(str(predecessor["state"]),),
+                values=predecessor_values,
+            )
+            if unlinked is None:
+                raise RuntimeError(f"retire_waiting_successor lost predecessor unlink on {predecessor['id']}")
+    return True
+
+
 def recoverable_terminal_turn_agent_run_owners(
     conn: Connection,
     session_id: str | None = None,
