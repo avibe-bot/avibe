@@ -731,12 +731,16 @@ type OnePasswordFieldValue =
   /** It holds something this reader cannot take: an attachment, or a kind of value it does not know. */
   | { kind: 'unread' };
 
-/** Whether an unknown value object holds anything at all, however deep. */
-function holdsContent(value: unknown): boolean {
+/**
+ * Whether an unknown value holds anything at all. Nesting deeper than any export goes is taken to hold
+ * something rather than followed: the field is then reported, and no file can exhaust the stack here.
+ */
+function holdsContent(value: unknown, depth = 0): boolean {
   if (value == null || value === '') return false;
-  if (Array.isArray(value)) return value.some(holdsContent);
-  if (isRecord(value)) return Object.values(value).some(holdsContent);
-  return true;
+  if (typeof value !== 'object') return true;
+  if (depth >= 16) return true;
+  const children: unknown[] = Array.isArray(value) ? value : Object.values(value);
+  return children.some((child) => holdsContent(child, depth + 1));
 }
 
 /**
@@ -804,7 +808,7 @@ function extractOnePasswordSectionFieldValue(rawValue: unknown): OnePasswordFiel
 
   // A kind this reader does not know by name. One plain value is kept as it stands; anything else that
   // holds something is reported, so that it is not lost without a word.
-  const filled = Object.values(rawValue).filter(holdsContent);
+  const filled = Object.values(rawValue).filter((entry) => holdsContent(entry));
   if (filled.length === 0) return { kind: 'skip' };
   const [only] = filled;
   if (filled.length === 1 && (typeof only === 'string' || typeof only === 'number' || typeof only === 'boolean')) {

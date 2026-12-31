@@ -30,6 +30,13 @@ const SYNTHETIC_PUBLIC_KEY = 'ssh-ed25519 AAAASYNTHETICNOTAKEY deploy@example.te
 // The card networks' published test number.
 const SYNTHETIC_CARD_NUMBER = '4111111111111111';
 
+/** `depth` empty arrays inside one another: it holds nothing, but deeper than the reader follows. */
+function bottomless(depth: number): unknown {
+  let value: unknown = [];
+  for (let i = 0; i < depth; i += 1) value = [value];
+  return value;
+}
+
 function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (let i = 0; i < bytes.byteLength; i += 1) {
@@ -454,6 +461,8 @@ describe('1Password .1pux parser', () => {
                           { title: 'Empty', id: 'f9', value: { string: '' } },
                           { title: 'Empty email', id: 'f10', value: { email: { email_address: '', provider: null } } },
                           { title: 'Born', id: 'f11', value: { date: 946728000 } },
+                          { title: 'Bottomless', id: 'f12', value: { somethingNested: bottomless(200) } },
+                          { title: 'Hollow', id: 'f13', value: { somethingNested: { a: [null, '', { b: null }] } } },
                         ],
                       },
                     ],
@@ -488,7 +497,9 @@ describe('1Password .1pux parser', () => {
     ]);
     // An attachment and a kind that is no plain value are named, not dropped; a pointer to another item
     // and empty fields are passed over. Labels only: nothing of their content.
-    expect(item.unreadFields).toEqual(['Sign in with', 'Contract']);
+    // What is nested deeper than any export goes is named too, and followed no further; what holds
+    // nothing at any depth is passed over like any empty field.
+    expect(item.unreadFields).toEqual(['Sign in with', 'Contract', 'Bottomless']);
     expect(item.warnings).toContain('fields_unread');
 
     expect(parsed.items[1].unreadFields).toEqual([]);
