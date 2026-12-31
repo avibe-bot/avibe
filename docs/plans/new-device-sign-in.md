@@ -29,6 +29,9 @@ a new device each time. Nothing avibe.bot says, no name, address or user agent, 
   the session: no session without its device, and the mail that is owed is written in the same step.
 - Devices signed in before this version are taken over at their next request, silently (`recorded = 0`).
 - One whose sign-in had already run out is new at its next sign-in: nothing at home proves it was here.
+- The Desktop app up to 3.3.0 keeps nothing of its sign-in to another computer's Avibe between two runs, so each run comes
+  without its cookie. It says right after the sign-in, by its installation, which computer it is: what was written down
+  about that one goes on (`known_devices.continues`), and the mail about a Desktop app waits 90 seconds for this word.
 - One browser holds one session here. A sign-in of a known browser takes over the session it had, also when it no longer
   shows that cookie, so nothing stays signed in beside the device that the list and the link name.
 - The origin is what this Avibe itself was told: the address and country Cloudflare reports, or `direct`, which names
