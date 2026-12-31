@@ -18,10 +18,15 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any, AsyncIterator, Dict, Optional
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, Optional, Sequence
 from weakref import WeakSet
 
 import aiohttp
+
+from core.agent_core.ai.image_limits import fit_image
+from core.agent_core.messages import IMAGE_MIME_TYPES
+from core.attachment_io import attachment_bytes
 
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.inbox_events import publish_runtime_activity
@@ -77,6 +82,7 @@ from core.system_prompt_injection import (
     get_enabled_agents_for_prompt,
 )
 from modules.agents.base import AgentRequest, BaseAgent, message_with_files
+from modules.im.base import FileAttachment
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
 from modules.agents.model_hub import (
     ModelHubLaunch,
@@ -98,6 +104,7 @@ from .caller_context import (
     refresh_session as refresh_caller_context_session,
     unbind_session as unbind_caller_context_session,
 )
+from .client import OpenCodeImageAttachment
 from .client_manager import OpenCodeRuntime
 from .message_processor import OpenCodeMessageProcessorMixin
 from .poll_loop import (
@@ -141,7 +148,12 @@ from .v2_client import (
     V2_ATTEMPT_METADATA_KEY,
     match_pending_inbox_item_id,
 )
-from .utils import resolve_opencode_model_id, resolve_opencode_reasoning_effort
+from .utils import (
+    find_opencode_model_info,
+    opencode_model_supports_images,
+    resolve_opencode_model_id,
+    resolve_opencode_reasoning_effort,
+)
 
 logger = logging.getLogger(__name__)
 _STEERING_SNAPSHOT_KEY = "opencode_native_steering"
@@ -153,6 +165,7 @@ _GENERATION_SNAPSHOT_KEY = "opencode_generation_id"
 _PROTOCOL_SNAPSHOT_KEY = "opencode_protocol"
 _MANAGED_SKILL_PROJECT_BASE_SNAPSHOT_KEY = "opencode_managed_skill_project_base"
 _MANAGED_SKILL_BUILTIN_CATALOG_KEY = "opencode_managed_skill_builtin_catalog"
+_MAX_OPENCODE_IMAGE_BYTES = 20 * 1024 * 1024
 _STATUS_RECONCILIATION_FAILURE_LIMIT = 3
 # A successful prompt_async response transfers ownership to a forked worker,
 # but does not prove that worker will publish its first message. Keep this
@@ -306,6 +319,7 @@ class _OpenCodeSteerState:
     reasoning_effort: Optional[str]
     system: Optional[str]
     baseline_message_ids: set[str]
+    supports_images: bool = False
     catalog_accepted: Any = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closing: bool = False
@@ -2023,6 +2037,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 reasoning_effort = server.get_agent_reasoning_effort_from_config(agent_to_use)
             if not reasoning_effort:
                 reasoning_effort = getattr(opencode_settings, "default_reasoning_effort", None)
+            model_catalog: Optional[Dict[str, Any]] = None
             if model_dict:
                 try:
                     model_catalog = (
@@ -2044,6 +2059,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     )
                 except Exception as err:
                     logger.debug("Failed to resolve OpenCode model variant support: %s", err)
+            model_supports_images = self._resolve_model_supports_images(
+                model_dict,
+                model_catalog,
+                model_hub_launch,
+            )
 
             baseline_message_ids: set[str] = set()
             target_agent_session_id = _target_agent_session_id(request)
@@ -2096,8 +2116,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     if message_id:
                         baseline_message_ids.add(message_id)
 
-            # Prepare message with file attachment info if present
-            prompt_text = self._prepare_message_with_files(request)
+            # Prepare message with file attachment info and fitted image parts if supported
+            prompt_text, prompt_images = await self._prepare_prompt_inputs(
+                request.message,
+                request.files,
+                supports_images=model_supports_images,
+            )
             platform = (
                 request.context.platform
                 or (request.context.platform_specific or {}).get("platform")
@@ -2198,6 +2222,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     "logical_turn_id": logical_turn_id,
                     "agent": agent_to_use,
                     "system": system_prompt_injection,
+                    "supports_images": model_supports_images,
                 }
             if start_attempt_id:
                 processing_indicator["delivery_start_attempt_id"] = start_attempt_id
@@ -2268,17 +2293,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     dispatch_fence.dispatched = True
                 mark_backend_dispatch_attempted(request.context)
                 native_start_phase = "may_have_written"
-                await server.prompt_async(
-                    session_id=session_id,
-                    directory=request.working_path,
-                    text=prompt_text,
-                    attempt_id=start_attempt_id or None,
-                    agent=agent_to_use,
-                    model=model_dict,
-                    reasoning_effort=reasoning_effort,
-                    system=system_prompt_injection,
-                    tools={"question": False, "skill": False},
-                )
+                prompt_kwargs: Dict[str, Any] = {
+                    "session_id": session_id,
+                    "directory": request.working_path,
+                    "text": prompt_text,
+                    "attempt_id": start_attempt_id or None,
+                    "agent": agent_to_use,
+                    "model": model_dict,
+                    "reasoning_effort": reasoning_effort,
+                    "system": system_prompt_injection,
+                    "tools": {"question": False, "skill": False},
+                }
+                if prompt_images:
+                    prompt_kwargs["images"] = prompt_images
+                await server.prompt_async(**prompt_kwargs)
             from core.skill_observability import accept_catalog
 
             accept_catalog(self.controller, request.context, skill_catalog_sink[0] if skill_catalog_sink else None, backend="opencode")
@@ -2324,6 +2352,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 reasoning_effort=reasoning_effort,
                 system=system_prompt_injection,
                 baseline_message_ids=set(baseline_message_ids),
+                supports_images=model_supports_images,
                 generation=server,
                 catalog_accepted=lambda: accept_catalog(
                     self.controller, request.context, skill_catalog_sink[0] if skill_catalog_sink else None,
@@ -2654,6 +2683,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         if server is None:
             return steer_result(SteerOutcome.REFUSED, reason="runtime_unavailable", backend=self.name)
 
+        steer_text, steer_images = await self._prepare_prompt_inputs(
+            request.text,
+            request.files,
+            supports_images=state.supports_images,
+        )
+
         try:
             async with state.lock:
                 if (
@@ -2703,7 +2738,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     | set(state.awaiting_after_message_ids or ())
                     | _SteeringAwareOpenCodeServer._message_ids(messages)
                 )
-                prompt_text = self.render_input(message_with_files(request.text, request.files), request.input_metadata)
+                prompt_text = self.render_input(steer_text, request.input_metadata)
                 try:
                     prompt_kwargs = {
                         "session_id": native_session_id,
@@ -2715,6 +2750,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         "system": state.system,
                         "tools": {"question": False, "skill": False},
                     }
+                    if steer_images:
+                        prompt_kwargs["images"] = steer_images
                     if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
                         prompt_kwargs["is_steer"] = True
                     if request.attempt_id:
@@ -3954,6 +3991,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         else None
                     ),
                     baseline_message_ids=set(poll_info.baseline_message_ids),
+                    supports_images=bool(
+                        steering_snapshot.get("supports_images", False)
+                        if isinstance(steering_snapshot, dict)
+                        else False
+                    ),
                     awaiting_after_message_ids=(
                         set(reconcile_after_message_ids)
                         if reconcile_after_message_ids is not None
@@ -4463,3 +4505,87 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
     def _prepare_message_with_files(self, request: AgentRequest) -> str:
         return message_with_files(request.message, request.files)
+
+    @staticmethod
+    def _resolve_model_supports_images(
+        model_dict: Optional[Dict[str, str]],
+        model_catalog: Optional[Dict[str, Any]],
+        model_hub_launch: Optional[ModelHubLaunch],
+    ) -> bool:
+        if model_hub_launch is not None and model_hub_launch.supports_images is not None:
+            return model_hub_launch.supports_images
+        if not model_dict or not isinstance(model_catalog, dict):
+            return False
+        model_info = find_opencode_model_info(
+            model_catalog,
+            model_dict.get("providerID"),
+            model_dict.get("modelID"),
+        )
+        return opencode_model_supports_images(model_info) is True
+
+    async def _prepare_prompt_inputs(
+        self,
+        message: str,
+        files: Optional[Sequence[FileAttachment]],
+        *,
+        supports_images: bool,
+    ) -> tuple[str, list[OpenCodeImageAttachment]]:
+        text = message_with_files(message, files)
+        if not supports_images or not files:
+            return text, []
+
+        images: list[OpenCodeImageAttachment] = []
+        notes: list[str] = []
+        for attachment in files:
+            mime = (attachment.mimetype or "").split(";", 1)[0].strip().lower()
+            if mime == "image/jpg":
+                mime = "image/jpeg"
+            if mime not in IMAGE_MIME_TYPES:
+                continue
+
+            raw: bytes | None = None
+            if attachment.local_path:
+                try:
+                    raw = await attachment_bytes(Path(attachment.local_path))
+                except (OSError, FolderTimeout) as exc:
+                    logger.warning(
+                        "OpenCode could not read image attachment %s; keeping path only: %s",
+                        attachment.local_path,
+                        exc,
+                    )
+                    continue
+            elif attachment.content:
+                raw = attachment.content
+            if not raw:
+                continue
+
+            loaded = await asyncio.to_thread(fit_image, raw, mime)
+            if loaded.data is None:
+                if loaded.note:
+                    notes.append(loaded.note)
+                continue
+            decoded_size = len(loaded.data) * 3 // 4
+            if decoded_size > _MAX_OPENCODE_IMAGE_BYTES:
+                logger.warning(
+                    "OpenCode image attachment %s exceeds %d bytes after fitting (%d bytes); keeping path only",
+                    attachment.local_path or attachment.name or "image",
+                    _MAX_OPENCODE_IMAGE_BYTES,
+                    decoded_size,
+                )
+                continue
+            filename = attachment.name or (
+                Path(attachment.local_path).name if attachment.local_path else None
+            )
+            images.append(
+                OpenCodeImageAttachment(
+                    mime=loaded.mime_type,
+                    data_base64=loaded.data,
+                    filename=filename,
+                )
+            )
+            if loaded.note:
+                notes.append(loaded.note)
+
+        if notes:
+            text = f"{text}\n" + "\n".join(notes) if text else "\n".join(notes)
+        return text, images
