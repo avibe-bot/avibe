@@ -485,7 +485,7 @@ class CodexCitationResolutionTests(IsolatedCodexHome, unittest.IsolatedAsyncioTe
         await self.handler._on_item_completed(
             agent_message("thread-a", f"Cited.{marker('turn0view0')}"), self.request
         )
-        self.handler._drawn = lambda text, params, request: Drawn(text, "![img](a.png)", "")
+        self.handler._drawn = AsyncMock(side_effect=lambda text, params, request: Drawn(text, "![img](a.png)", ""))
 
         await self.handler._on_turn_completed(turn_completed("thread-a"), self.request)
 
