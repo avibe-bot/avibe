@@ -972,13 +972,14 @@ vibe outbox --all
 vibe outbox product --q 'report'
 ```
 
-- 默认 `vibe outbox [ADDRESS]` 显示等待中的消息，以及最近 7 天内投递失败（`not delivered`）
+- 默认 `vibe outbox [ADDRESS]` 显示等待中的消息和还在路上的信，以及最近 7 天内投递失败（`not delivered`）
   和结果不明确（`not certain`）的消息。`--all` 列出最近 30 天的全部已发消息（状态包括
-  `waiting`、`delivered`、`answered`、`withdrawn`、`not delivered`、`not certain`）；
+  `waiting`、`on its way`、`delivered`、`answered`、`withdrawn`、`not delivered`、`not certain`）；
   `--q WORDS` 在最近 30 天发出的消息中查找包含任意词的消息，不加 `--all` 同样生效。所有列表最多
   显示最新 50 行，超出时在末行提示未显示的条数。
 - 撤回消息请用 [`vibe send --withdraw`](#vibe-send)。对于有信件的伙伴，发出的信件也在同一列表中
-  （`not delivered` 与 `not certain` 下方会缩进显示原因）。
+  （`not delivered` 与 `not certain` 下方会缩进显示原因）。信还没离开时是 `waiting`；到了 avibe.bot、
+  对方的 Avibe 还没收到时是 `on its way`。
 
 ### `vibe agent run`
 

@@ -1487,17 +1487,18 @@ vibe outbox --all
 vibe outbox product --q 'report'
 ```
 
-- Default `vibe outbox [ADDRESS]` shows waiting messages plus failed
+- Default `vibe outbox [ADDRESS]` shows waiting messages and letters on their way, plus failed
   (`not delivered`) and uncertain (`not certain`) ones from the last 7 days.
-  `--all` lists the last 30 days (`waiting`, `delivered`, `answered`,
+  `--all` lists the last 30 days (`waiting`, `on its way`, `delivered`, `answered`,
   `withdrawn`, `not delivered`, `not certain`); `--q WORDS` finds messages with
   any of the words among what you sent in the last 30 days even without `--all`.
   Lists show up to the newest 50 rows and report omitted older rows on the last
   line.
 - To take one back, use [`vibe send --withdraw`](#vibe-send). For a Bot with
   letters, outgoing letters share the same list, with an indented reason line
-  under `not delivered` and `not certain`, and under `waiting` and `delivered` where there is
-  something to say of its files. A letter to another Avibe
+  under `not delivered` and `not certain`, and under `waiting`, `on its way` and `delivered` where there is
+  something to say of its files. A letter is `waiting` until it leaves, and `on its way` while it
+  lies at avibe.bot and the other Avibe does not have it yet. A letter to another Avibe
   ends as `left` (at avibe.bot) unless each side has the other in its contacts:
   whether it was taken is never told, and only an answer shows it (`answered`).
 
