@@ -12,7 +12,7 @@ final class TurnLiveActivityLayoutUITests: XCTestCase {
     private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
     private let title = "修复登录页的验证码"
     private let partnerName = "奶酪包"
-    private let partnerWorkingStatuses: Set<String> = ["Working", "正在忙"]
+    private let partnerWorkingStatuses: Set<String> = ["At work", "正在忙"]
     /// The card's clock past one hour, its widest value (1:02:03 at start).
     private let clockPattern = #"^\d+:\d\d:\d\d$"#
 
