@@ -247,7 +247,7 @@ def _wire_prepare_stubs(
     )
 
     def fake_artifact_for_job(_repo, _run_id, _sha, name, _job):
-        target = next(t for t in release.TARGETS if name == f"avibe-connector-{t}-{SOURCE}")
+        target = next(t for t in release.TARGETS if name == release.artifact_name(t, SOURCE, 1))
         art_id = 100 + release.TARGETS.index(target)
         return {
             "id": art_id,
@@ -308,37 +308,221 @@ def test_prepare_emits_pinned_outputs_and_enforces_tag_and_confirmation_guards(m
         release.prepare(TAG, SOURCE, RUN, 1, tmp_path / "t4" / "out" / "assets")
 
 
-def test_fetch_unsigned_verifies_artifact_identity_and_digest(monkeypatch, tmp_path):
+def test_fetch_unsigned_verifies_attempt_job_window_artifact_identity_and_digest(monkeypatch, tmp_path):
     staged = _wire_prepare_stubs(monkeypatch, tmp_path)
     win_id = 100 + release.TARGETS.index("win32-x64")
     expected_sha = hashlib.sha256(fake_binary_bytes("win32-x64")).hexdigest()
 
-    monkeypatch.setattr(
-        release,
-        "api",
-        lambda path, **_kw: {
-            "id": win_id,
-            "name": f"avibe-connector-win32-x64-{SOURCE}",
-            "expired": False,
-            "digest": "sha256:" + ("2" * 64),
-            "workflow_run": {"id": int(RUN), "head_sha": SOURCE},
-        },
-    )
     dest = tmp_path / "unsigned" / "cloudflared-win32-x64.exe"
     release.fetch_unsigned(
-        source=SOURCE, run_id=RUN, artifact_id=win_id, target="win32-x64", expected_sha256=expected_sha, output_path=dest
+        source=SOURCE,
+        run_id=RUN,
+        attempt=1,
+        artifact_id=win_id,
+        target="win32-x64",
+        expected_sha256=expected_sha,
+        output_path=dest,
     )
     assert dest.read_bytes() == (staged[win_id] / "cloudflared-win32-x64.exe").read_bytes()
+
+    with pytest.raises(ValueError, match="artifact ID does not match"):
+        release.fetch_unsigned(
+            source=SOURCE,
+            run_id=RUN,
+            attempt=1,
+            artifact_id=win_id + 1,
+            target="win32-x64",
+            expected_sha256=expected_sha,
+            output_path=tmp_path / "unsigned-id" / "cloudflared-win32-x64.exe",
+        )
 
     with pytest.raises(ValueError, match="prepared SHA-256"):
         release.fetch_unsigned(
             source=SOURCE,
             run_id=RUN,
+            attempt=1,
             artifact_id=win_id,
             target="win32-x64",
             expected_sha256="0" * 64,
             output_path=tmp_path / "unsigned2" / "cloudflared-win32-x64.exe",
         )
+
+    # Stale/wrong attempt metadata inside the artifact fails closed even if outer API mocks pass.
+    write_artifact_dir(staged[win_id], "win32-x64", attempt=2)
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        release.fetch_unsigned(
+            source=SOURCE,
+            run_id=RUN,
+            attempt=1,
+            artifact_id=win_id,
+            target="win32-x64",
+            expected_sha256=expected_sha,
+            output_path=tmp_path / "unsigned3" / "cloudflared-win32-x64.exe",
+        )
+
+
+def test_producer_provenance_handles_two_wave_max_parallel_reruns_and_rejects_inherited_jobs(monkeypatch, tmp_path):
+    """Exercise real release_workflow_artifacts.check_run/successful_job/artifact_for_job
+    with staggered max-parallel: 2 wave timestamps and attempt 1 vs attempt 2 artifacts."""
+    from scripts import ci_release_backstop as real_backstop
+    from scripts import release_workflow_artifacts as rwa
+
+    source_dir = tmp_path / "repo"
+    (source_dir / "packaging" / "connector").mkdir(parents=True)
+    (source_dir / "packaging" / "connector" / "source.json").write_text(json.dumps(SOURCE_CFG), encoding="utf-8")
+    monkeypatch.setattr(release, "ROOT", source_dir)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_REPOSITORY", release.REPO)
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/master")
+    monkeypatch.setenv("GITHUB_SHA", SOURCE)
+    monkeypatch.setenv("GH_TOKEN", "fixture-token")
+    monkeypatch.setattr(release, "checkout_source_inputs", lambda _gh, _src: None)
+
+    class FakeBackstop:
+        GitHubApi = staticmethod(lambda repo, token: object())
+        prove_backstop_sha = staticmethod(
+            lambda _gh, source_sha: real_backstop.BackstopProof(
+                run_id=555, source_sha=source_sha, event="push", run_attempt=1
+            )
+        )
+
+    monkeypatch.setattr(release, "backstop", FakeBackstop)
+    monkeypatch.setattr(release, "require_tag_absent", lambda _tag: None)
+
+    def make_zip(target: str, attempt: int) -> bytes:
+        d = tmp_path / f"z-{target}-a{attempt}"
+        write_artifact_dir(d, target, attempt=attempt)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for item in sorted(d.iterdir()):
+                zf.writestr(item.name, item.read_bytes())
+        return buf.getvalue()
+
+    # Wave 1 (linux-arm64, linux-x64), wave 2 (darwin-arm64, darwin-x64), wave 3 (win32-x64).
+    wave_windows = {
+        "linux-arm64": ("2026-12-31T01:01:00Z", "2026-12-31T01:04:00Z", "2026-12-31T01:03:50Z"),
+        "linux-x64": ("2026-12-31T01:01:05Z", "2026-12-31T01:04:10Z", "2026-12-31T01:04:00Z"),
+        "darwin-arm64": ("2026-12-31T01:04:15Z", "2026-12-31T01:09:00Z", "2026-12-31T01:08:50Z"),
+        "darwin-x64": ("2026-12-31T01:04:20Z", "2026-12-31T01:10:00Z", "2026-12-31T01:09:50Z"),
+        "win32-x64": ("2026-12-31T01:09:10Z", "2026-12-31T01:14:00Z", "2026-12-31T01:13:50Z"),
+    }
+    zips: dict[int, bytes] = {}
+    artifacts_list: list[dict] = []
+    jobs_attempt2: list[dict] = []
+
+    # Leftover wave-1 artifact from failed attempt 1 (same run, earlier timestamp, attempt-1 suffix).
+    old_zip = make_zip("linux-arm64", attempt=1)
+    zips[50] = old_zip
+    artifacts_list.append(
+        {
+            "id": 50,
+            "name": release.artifact_name("linux-arm64", SOURCE, 1),
+            "expired": False,
+            "digest": "sha256:" + hashlib.sha256(old_zip).hexdigest(),
+            "created_at": "2026-12-31T00:03:50Z",
+            "updated_at": "2026-12-31T00:03:51Z",
+            "workflow_run": {"id": int(RUN), "head_sha": SOURCE},
+        }
+    )
+
+    for idx, target in enumerate(release.TARGETS, start=200):
+        started, completed, uploaded = wave_windows[target]
+        jobs_attempt2.append(
+            {
+                "id": 2000 + idx,
+                "name": target,
+                "run_id": int(RUN),
+                "run_attempt": 2,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": started,
+                "completed_at": completed,
+            }
+        )
+        raw_zip = make_zip(target, attempt=2)
+        zips[idx] = raw_zip
+        artifacts_list.append(
+            {
+                "id": idx,
+                "name": release.artifact_name(target, SOURCE, 2),
+                "expired": False,
+                "digest": "sha256:" + hashlib.sha256(raw_zip).hexdigest(),
+                "created_at": uploaded,
+                "updated_at": uploaded,
+                "workflow_run": {"id": int(RUN), "head_sha": SOURCE},
+            }
+        )
+
+    run_state = {
+        "id": int(RUN),
+        "run_attempt": 2,
+        "head_sha": SOURCE,
+        "path": release.BUILD_WORKFLOW,
+        "status": "completed",
+        "conclusion": "success",
+        "event": "push",
+        "head_branch": "master",
+        "head_repository": {"full_name": release.REPO},
+        "run_started_at": "2026-12-31T01:00:00Z",
+    }
+
+    def fake_gh_json(repository: str, path: str):
+        assert repository == release.REPO
+        if path == f"actions/runs/{RUN}":
+            return dict(run_state)
+        if path == f"actions/runs/{RUN}/attempts/2/jobs?per_page=100&page=1":
+            return {"jobs": [dict(j) for j in jobs_attempt2]}
+        if path == f"actions/runs/{RUN}/artifacts?per_page=100&page=1":
+            return {"artifacts": [dict(a) for a in artifacts_list]}
+        raise AssertionError(path)
+
+    def fake_zip_download(cmd, **kw):
+        m = re.fullmatch(r"repos/avibe-bot/avibe/actions/artifacts/(\d+)/zip", cmd[2])
+        assert m, cmd
+        kw["stdout"].write(zips[int(m.group(1))])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(rwa, "gh_json", fake_gh_json)
+    monkeypatch.setattr(rwa.subprocess, "run", fake_zip_download)
+
+    out = tmp_path / "prepared" / "assets"
+    record = release.prepare(TAG, SOURCE, RUN, 2, out)
+    assert record["build_attempt"] == 2
+    assert set(record["artifacts"]) == set(release.TARGETS)
+    # fetch_unsigned succeeds against exact attempt 2 + artifact ID.
+    win_id = 200 + release.TARGETS.index("win32-x64")
+    release.fetch_unsigned(
+        source=SOURCE,
+        run_id=RUN,
+        attempt=2,
+        artifact_id=win_id,
+        target="win32-x64",
+        expected_sha256=record["artifacts"]["win32-x64"]["metadata"]["binary_sha256"],
+        output_path=tmp_path / "fetch-a2" / "cloudflared-win32-x64.exe",
+    )
+
+    # Reject a partial rerun that inherited a wave-1 job from attempt 1 (started_at < run_started_at).
+    jobs_attempt2[0]["started_at"] = "2026-12-31T00:01:00Z"
+    with pytest.raises(rwa.ArtifactError, match="inherited"):
+        release.prepare(TAG, SOURCE, RUN, 2, tmp_path / "prepared-inherited" / "assets")
+    with pytest.raises(rwa.ArtifactError, match="inherited"):
+        release.fetch_unsigned(
+            source=SOURCE,
+            run_id=RUN,
+            attempt=2,
+            artifact_id=200,
+            target="linux-arm64",
+            expected_sha256=record["artifacts"]["linux-arm64"]["metadata"]["binary_sha256"],
+            output_path=tmp_path / "fetch-inherited" / "cloudflared-linux-arm64",
+        )
+
+
+def test_parse_positive_int_rejects_noncanonical_run_and_attempt_values():
+    assert release.parse_positive_int("1", "attempt") == 1
+    assert release.parse_positive_int("98765", "run-id") == 98765
+    for bad in ("", "0", "01", "-1", "+1", "1 ", "1a", "²"):
+        with pytest.raises(ValueError):
+            release.parse_positive_int(bad, "attempt")
 
 
 def test_verify_smoke_checks_digest_format_and_exact_version_output(monkeypatch, tmp_path):
@@ -734,6 +918,8 @@ def test_connector_build_workflow_is_secret_free_hosted_and_pinned():
     assert "github.event.pull_request.number" in wf["concurrency"]["group"]
 
     job = wf["jobs"]["build-test"]
+    assert job["strategy"]["fail-fast"] is False
+    assert job["strategy"]["max-parallel"] == 2
     matrix_rows = job["strategy"]["matrix"]["include"]
     assert {(row["target"], row["os"]) for row in matrix_rows} == {
         ("linux-arm64", "ubuntu-24.04-arm"),
@@ -742,6 +928,13 @@ def test_connector_build_workflow_is_secret_free_hosted_and_pinned():
         ("darwin-x64", "macos-26-intel"),
         ("win32-x64", "windows-latest"),
     }
+    checkout_step = next(s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout_step["with"]["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}"
+    assert checkout_step["with"]["persist-credentials"] is False
+    upload_step = next(s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert upload_step["with"]["name"] == (
+        "avibe-connector-${{ matrix.target }}-${{ github.event.pull_request.head.sha || github.sha }}-attempt-${{ github.run_attempt }}"
+    )
     for step in job["steps"]:
         uses = step.get("uses", "")
         if uses:
@@ -813,6 +1006,9 @@ def test_connector_release_workflow_enforces_release_security_boundaries():
     assert _secret_refs(mac) == set(macos_sign.APPLE_BINARY_SECRETS)
     assert "TAURI_" not in json.dumps(mac) and "APPLE_PROVISIONING_PROFILE" not in json.dumps(mac)
     assert "verify-smoke" not in json.dumps(mac) and "--version" not in json.dumps(mac)
+    mac_fetch = next(s for s in mac["steps"] if "fetch-unsigned" in s.get("run", ""))
+    assert mac_fetch["env"]["ATTEMPT"] == "${{ inputs.build_attempt }}"
+    assert '--attempt "$ATTEMPT"' in mac_fetch["run"]
 
     # Windows signer: existing windows-signing, calls shared ./.github/actions/certum-sign, never executes binary.
     win = jobs["sign-windows"]
@@ -822,6 +1018,9 @@ def test_connector_release_workflow_enforces_release_security_boundaries():
     assert _secret_refs(win) == {"CERTUM_USERNAME", "CERTUM_TOTP_SEED"}
     assert any(s.get("uses") == "./.github/actions/certum-sign" for s in win["steps"])
     assert "verify-smoke" not in json.dumps(win) and "--version" not in json.dumps(win)
+    win_fetch = next(s for s in win["steps"] if "fetch-unsigned" in s.get("run", ""))
+    assert win_fetch["env"]["ATTEMPT"] == "${{ inputs.build_attempt }}"
+    assert '--attempt "$env:ATTEMPT"' in win_fetch["run"]
 
     # publish uses connector-release, needs BOTH signing jobs and EVERY smoke job, and has no always()/cancelled()/failure() bypass.
     pub = jobs["publish"]
@@ -922,3 +1121,140 @@ def test_connector_scripts_support_isolated_python_mode():
             check=False,
         )
         assert res.returncode == 0, (script, res.stderr)
+
+
+@pytest.mark.parametrize(
+    ("job_id", "script_invocations"),
+    [
+        (
+            "sign-macos",
+            [
+                ("scripts/connector_release.py", "fetch-unsigned", "--help"),
+                ("scripts/connector_macos_signing.py", "import-identity", "--help"),
+                ("scripts/connector_macos_signing.py", "sign-pair", "--help"),
+                ("scripts/connector_macos_signing.py", "cleanup", "--help"),
+            ],
+        ),
+        (
+            "sign-windows",
+            [
+                ("scripts/connector_release.py", "fetch-unsigned", "--help"),
+                ("scripts/certum_signing.py", "download", "--help"),
+                ("scripts/certum_signing.py", "sign-binary", "--help"),
+            ],
+        ),
+        (
+            "smoke-signed-darwin-arm64",
+            [
+                ("scripts/connector_macos_signing.py", "verify-signed", "--help"),
+                ("scripts/connector_release.py", "verify-smoke", "--help"),
+            ],
+        ),
+        (
+            "smoke-signed-darwin-x64",
+            [
+                ("scripts/connector_macos_signing.py", "verify-signed", "--help"),
+                ("scripts/connector_release.py", "verify-smoke", "--help"),
+            ],
+        ),
+        (
+            "smoke-signed-win32-x64",
+            [
+                ("scripts/connector_release.py", "verify-smoke", "--help"),
+            ],
+        ),
+    ],
+)
+def test_sparse_checkout_jobs_have_all_required_helper_dependencies(tmp_path, job_id, script_invocations):
+    """Materialize each job's declared sparse-checkout tree alone (no ios/, vibe/,
+    or full repo) and verify every helper runs cleanly under python -I."""
+    wf = _load_yaml(".github/workflows/connector-release.yml")
+    job = wf["jobs"][job_id]
+    checkout = next(s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
+    sparse = [line.strip() for line in str(checkout["with"]["sparse-checkout"]).splitlines() if line.strip()]
+    assert sparse, job_id
+
+    sparse_root = tmp_path / job_id
+    sparse_root.mkdir()
+    for rel in sparse:
+        src = ROOT / rel
+        dst = sparse_root / rel
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+
+    # Confirm ios/ is absent so lazy backstop import is genuinely exercised.
+    assert not (sparse_root / "ios").exists()
+    for args in script_invocations:
+        res = subprocess.run(
+            [sys.executable, "-I", *args],
+            cwd=sparse_root,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res.returncode == 0, (job_id, args, res.stdout, res.stderr)
+
+    if job_id == "sign-windows":
+        assert (sparse_root / ".github/actions/certum-sign/action.yml").is_file()
+        assert (sparse_root / "scripts/verify-certum.ps1").is_file()
+    if job_id == "smoke-signed-win32-x64":
+        assert (sparse_root / "scripts/verify-certum.ps1").is_file()
+
+
+def test_pr_only_connector_build_workflow_and_source_contract(tmp_path):
+    """Verify connector-build.yml path triggers, Go-version extraction, and
+    check-output CLI on a PR-only workflow + packaging/connector change."""
+    wf = _load_yaml(".github/workflows/connector-build.yml")
+    triggers = wf.get("on", wf.get(True))
+    pr_paths = set(triggers["pull_request"]["paths"])
+    assert {"packaging/connector/**", "scripts/connector_release.py", ".github/workflows/connector-build.yml"} <= pr_paths
+
+    # Run the workflow's exact Go-version extraction step against a synthetic PR checkout.
+    job = wf["jobs"]["build-test"]
+    go_step = next(s for s in job["steps"] if s.get("id") == "source")
+    pr_tree = tmp_path / "pr-tree"
+    (pr_tree / "packaging" / "connector").mkdir(parents=True)
+    (pr_tree / "packaging" / "connector" / "source.json").write_text(json.dumps(SOURCE_CFG), encoding="utf-8")
+    shutil.copytree(ROOT / "scripts", pr_tree / "scripts")
+    gh_out = tmp_path / "gh_output"
+    gh_out.touch()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python").symlink_to(sys.executable)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "GITHUB_OUTPUT": str(gh_out)}
+    res = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", go_step["run"]],
+        cwd=pr_tree,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    assert gh_out.read_text().strip() == f"go_version={SOURCE_CFG['go_version']}"
+
+    # Run the workflow's check-output CLI on a PR-head artifact produced in RUNNER_TEMP.
+    runner_temp = tmp_path / "runner-temp"
+    art_dir = runner_temp / "connector-artifact"
+    write_artifact_dir(art_dir, "linux-x64", source_sha=SOURCE, run_id=RUN, attempt=1)
+    check_step = next(s for s in job["steps"] if s.get("name") == "Verify build output contract")
+    check_res = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", check_step["run"]],
+        cwd=pr_tree,
+        env={
+            **env,
+            "RUNNER_TEMP": str(runner_temp),
+            "TARGET": "linux-x64",
+            "SOURCE_SHA": SOURCE,
+            "GITHUB_RUN_ID": RUN,
+            "GITHUB_RUN_ATTEMPT": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert check_res.returncode == 0, check_res.stderr

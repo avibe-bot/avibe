@@ -125,6 +125,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE: ${{ inputs.source_sha }}
           RUN_ID: ${{ inputs.build_run_id }}
+          ATTEMPT: ${{ inputs.build_attempt }}
           ARM64_ARTIFACT_ID: ${{ needs.prepare.outputs.darwin_arm64_artifact_id }}
           ARM64_SHA256: ${{ needs.prepare.outputs.darwin_arm64_sha256 }}
           X64_ARTIFACT_ID: ${{ needs.prepare.outputs.darwin_x64_artifact_id }}
@@ -132,11 +133,11 @@ jobs:
         run: |
           set -euo pipefail
           python -I scripts/connector_release.py fetch-unsigned \
-            --source "$SOURCE" --run-id "$RUN_ID" --artifact-id "$ARM64_ARTIFACT_ID" \
+            --source "$SOURCE" --run-id "$RUN_ID" --attempt "$ATTEMPT" --artifact-id "$ARM64_ARTIFACT_ID" \
             --target darwin-arm64 --expected-sha256 "$ARM64_SHA256" \
             --output "$RUNNER_TEMP/unsigned-macos/cloudflared-darwin-arm64"
           python -I scripts/connector_release.py fetch-unsigned \
-            --source "$SOURCE" --run-id "$RUN_ID" --artifact-id "$X64_ARTIFACT_ID" \
+            --source "$SOURCE" --run-id "$RUN_ID" --attempt "$ATTEMPT" --artifact-id "$X64_ARTIFACT_ID" \
             --target darwin-x64 --expected-sha256 "$X64_SHA256" \
             --output "$RUNNER_TEMP/unsigned-macos/cloudflared-darwin-x64"
 
@@ -221,6 +222,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE: ${{ inputs.source_sha }}
           RUN_ID: ${{ inputs.build_run_id }}
+          ATTEMPT: ${{ inputs.build_attempt }}
           ARTIFACT_ID: ${{ needs.prepare.outputs.win32_x64_artifact_id }}
           EXPECTED_SHA256: ${{ needs.prepare.outputs.win32_x64_sha256 }}
         run: |
@@ -228,6 +230,7 @@ jobs:
           python -I scripts/connector_release.py fetch-unsigned `
             --source "$env:SOURCE" `
             --run-id "$env:RUN_ID" `
+            --attempt "$env:ATTEMPT" `
             --artifact-id "$env:ARTIFACT_ID" `
             --target win32-x64 `
             --expected-sha256 "$env:EXPECTED_SHA256" `

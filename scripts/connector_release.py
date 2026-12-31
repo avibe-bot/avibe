@@ -83,8 +83,18 @@ MAX_BINARY = 128 * 1024 * 1024
 MAX_NOTICES = 8 * 1024 * 1024
 _VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 _GO_VERSION_RE = re.compile(r"[1-9][0-9]*\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?")
+_POSITIVE_INT_RE = re.compile(r"[1-9][0-9]*")
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
 _SHA64_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def artifact_name(target: str, source_sha: str, attempt: int) -> str:
+    return f"avibe-connector-{target}-{source_sha}-attempt-{attempt}"
+
+
+def parse_positive_int(raw: str, label: str) -> int:
+    require(isinstance(raw, str) and bool(_POSITIVE_INT_RE.fullmatch(raw)), f"invalid {label}")
+    return int(raw)
 _KNOWN_METADATA_KEYS = frozenset(
     {
         "schema_version",
@@ -393,7 +403,11 @@ def prepare(
     confirmation: str = "",
     github_output: Path | None = None,
 ) -> dict[str, Any]:
-    require(attempt > 0 and str(run_id).isdigit() and int(run_id) > 0, "invalid run/attempt")
+    require(
+        isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0
+        and isinstance(run_id, str) and bool(_POSITIVE_INT_RE.fullmatch(run_id)),
+        "invalid run/attempt",
+    )
     bs = _backstop()
     gh = bs.GitHubApi(REPO, os.environ.get("GH_TOKEN", ""))
     checkout_source_inputs(gh, source)
@@ -428,7 +442,7 @@ def prepare(
         for target in TARGETS:
             job = artifacts.successful_job(REPO, run_id, attempt, target, run_started_at=run["run_started_at"])
             require(job is not None, f"missing qualified target job: {target}")
-            artifact = artifacts.artifact_for_job(REPO, run_id, source, f"avibe-connector-{target}-{source}", job)
+            artifact = artifacts.artifact_for_job(REPO, run_id, source, artifact_name(target, source, attempt), job)
             directory = Path(temp) / target
             artifacts.download_verified(REPO, artifact, directory)
             metadata = verify_artifact_dir(directory, target, source_cfg, source, run_id, attempt)
@@ -469,33 +483,28 @@ def fetch_unsigned(
     *,
     source: str,
     run_id: str,
+    attempt: int,
     artifact_id: int,
     target: str,
     expected_sha256: str,
     output_path: Path,
 ) -> None:
-    """Download one exact unsigned binary by immutable artifact ID before signing."""
+    """Download one exact unsigned binary by immutable artifact ID and attempt before signing."""
     require_master_dispatch()
     require(target in TARGETS, f"unsupported target: {target!r}")
     require(bool(_SHA40_RE.fullmatch(source)), "invalid source SHA")
-    require(str(run_id).isdigit() and int(run_id) > 0, "invalid build run ID")
-    require(artifact_id > 0, "invalid artifact ID")
+    require(isinstance(run_id, str) and bool(_POSITIVE_INT_RE.fullmatch(run_id)), "invalid build run ID")
+    require(isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0, "invalid build attempt")
+    require(isinstance(artifact_id, int) and not isinstance(artifact_id, bool) and artifact_id > 0, "invalid artifact ID")
     require(bool(_SHA64_RE.fullmatch(expected_sha256)), "invalid expected SHA-256")
     require(output_path.name == BINARY_NAMES[target], f"output filename must be {BINARY_NAMES[target]}")
     require(not output_path.exists(), "unsigned output destination already exists")
 
-    artifact = api(f"actions/artifacts/{artifact_id}")
-    require(isinstance(artifact, dict), "invalid artifact metadata")
-    expected_name = f"avibe-connector-{target}-{source}"
-    producer = artifact.get("workflow_run") or {}
-    require(
-        artifact.get("id") == artifact_id
-        and not artifact.get("expired")
-        and artifact.get("name") == expected_name
-        and str(producer.get("id")) == str(run_id)
-        and producer.get("head_sha") == source,
-        "artifact metadata does not match admitted producer run and source",
-    )
+    run = qualified_run(source, run_id, attempt)
+    job = artifacts.successful_job(REPO, run_id, attempt, target, run_started_at=run["run_started_at"])
+    require(job is not None, f"missing qualified target job: {target}")
+    artifact = artifacts.artifact_for_job(REPO, run_id, source, artifact_name(target, source, attempt), job)
+    require(artifact.get("id") == artifact_id, "artifact ID does not match admitted producer attempt job")
 
     with tempfile.TemporaryDirectory(prefix="connector-unsigned-") as temp:
         unpacked = Path(temp) / "artifact"
@@ -517,9 +526,12 @@ def fetch_unsigned(
             and metadata.get("binary") == binary_name
             and metadata.get("binary_sha256") == actual_sha
             and metadata.get("source_sha") == source
-            and metadata.get("workflow_run_id") == str(run_id),
+            and metadata.get("workflow_run_id") == str(run_id)
+            and metadata.get("workflow_run_attempt") == attempt
+            and metadata.get("tests_passed") is True,
             "unsigned artifact metadata mismatch",
         )
+        qualified_run(source, run_id, attempt)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(binary_path, output_path)
         require(file_hash(output_path) == expected_sha256, "copied unsigned binary digest mismatch")
@@ -919,13 +931,13 @@ def main() -> int:
     check.add_argument("--target", choices=TARGETS, required=True)
     check.add_argument("--source-sha", required=True)
     check.add_argument("--run-id", required=True)
-    check.add_argument("--attempt", type=int, required=True)
+    check.add_argument("--attempt", required=True)
 
     prep = sub.add_parser("prepare")
     prep.add_argument("--tag", required=True)
     prep.add_argument("--source", required=True)
     prep.add_argument("--run-id", required=True)
-    prep.add_argument("--attempt", type=int, required=True)
+    prep.add_argument("--attempt", required=True)
     prep.add_argument("--output", type=Path, required=True)
     prep.add_argument("--publish", default="false")
     prep.add_argument("--confirmation", default="")
@@ -934,7 +946,8 @@ def main() -> int:
     fetch = sub.add_parser("fetch-unsigned")
     fetch.add_argument("--source", required=True)
     fetch.add_argument("--run-id", required=True)
-    fetch.add_argument("--artifact-id", type=int, required=True)
+    fetch.add_argument("--attempt", required=True)
+    fetch.add_argument("--artifact-id", required=True)
     fetch.add_argument("--target", choices=TARGETS, required=True)
     fetch.add_argument("--expected-sha256", required=True)
     fetch.add_argument("--output", type=Path, required=True)
@@ -950,7 +963,7 @@ def main() -> int:
     pub.add_argument("--tag", required=True)
     pub.add_argument("--source", required=True)
     pub.add_argument("--run-id", required=True)
-    pub.add_argument("--attempt", type=int, required=True)
+    pub.add_argument("--attempt", required=True)
     pub.add_argument("--confirmation", required=True)
     pub.add_argument("--output", type=Path, required=True)
     pub.add_argument("--macos-signed-dir", type=Path, required=True)
@@ -966,24 +979,32 @@ def main() -> int:
     try:
         if args.command == "check-output":
             source_cfg = load_source_config()
-            verify_artifact_dir(args.directory, args.target, source_cfg, args.source_sha, args.run_id, args.attempt)
+            parse_positive_int(args.run_id, "run-id")
+            attempt = parse_positive_int(args.attempt, "attempt")
+            verify_artifact_dir(args.directory, args.target, source_cfg, args.source_sha, args.run_id, attempt)
         elif args.command == "prepare":
             require(args.publish in {"true", "false"}, "--publish must be 'true' or 'false'")
+            parse_positive_int(args.run_id, "run-id")
+            attempt = parse_positive_int(args.attempt, "attempt")
             prepare(
                 args.tag,
                 args.source,
                 args.run_id,
-                args.attempt,
+                attempt,
                 args.output,
                 publish_requested=(args.publish == "true"),
                 confirmation=args.confirmation,
                 github_output=args.github_output,
             )
         elif args.command == "fetch-unsigned":
+            parse_positive_int(args.run_id, "run-id")
+            attempt = parse_positive_int(args.attempt, "attempt")
+            artifact_id = parse_positive_int(args.artifact_id, "artifact-id")
             fetch_unsigned(
                 source=args.source,
                 run_id=args.run_id,
-                artifact_id=args.artifact_id,
+                attempt=attempt,
+                artifact_id=artifact_id,
                 target=args.target,
                 expected_sha256=args.expected_sha256,
                 output_path=args.output,
@@ -997,11 +1018,13 @@ def main() -> int:
                 github_output=args.github_output,
             )
         else:
+            parse_positive_int(args.run_id, "run-id")
+            attempt = parse_positive_int(args.attempt, "attempt")
             receipt = publish(
                 tag=args.tag,
                 source=args.source,
                 run_id=args.run_id,
-                attempt=args.attempt,
+                attempt=attempt,
                 confirmation=args.confirmation,
                 output=args.output,
                 macos_signed_dir=args.macos_signed_dir,
