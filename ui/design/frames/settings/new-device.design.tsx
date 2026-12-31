@@ -66,6 +66,7 @@ const designFrames = frames([
   card('card-no-other', '卡片 · 别人的账号，点了「不允许」', { other: true, answer: 'no' }),
   card('card-no', '卡片 · 点了「不是我」', { answer: 'no' }),
   waits('wait-phone', '手机 · 新设备登录后停在这一页', 'waiting'),
+  waits('wait-in-phone', '手机 · 刚被确认，正在打开', 'in'),
   waits('wait-alone-phone', '手机 · 还没有别的设备能确认', 'waiting', { known: false }),
   waits('wait-offline-phone', '手机 · 断网了', 'waiting', { offline: true }),
   waits('wait-invited-phone', '手机 · 别人的账号，第一台设备：由所有者允许', 'waiting', { known: false, invited: true }),

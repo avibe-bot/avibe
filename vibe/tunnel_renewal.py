@@ -67,10 +67,11 @@ def _lane_path():
     return paths.get_runtime_dir() / 'remote-access-renewal-lane.lock'
 
 
-def lane_busy() -> bool:
+def lane_busy(*, unknown_is_busy: bool = False) -> bool:
     """Under L, another UI may own a trial or a completion in flight."""
     from storage.lock import probe_lock_holder
-    return probe_lock_holder(_lane_path()) == 'held'
+    state = probe_lock_holder(_lane_path())
+    return state == 'held' or (unknown_is_busy and state == 'unknown')
 
 
 def retire() -> None:

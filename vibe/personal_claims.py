@@ -948,6 +948,33 @@ class SignInClaims(RedirectClaims):
         return view if view["state"] not in ended else None
 
 
+def tunnel_renewed_elsewhere(config) -> bool:
+    """True only when this computer's current binding was refused renewal as renewed elsewhere.
+
+    Local and read-only: never raises and never asks the network.
+    """
+    if config is None:
+        return False
+    try:
+        from vibe import binding_health, tunnel_renewal
+        from vibe.binding_admission import reset_in_progress
+
+        if reset_in_progress():
+            return False
+        pending = local._pending()
+        if pending is not None and not remote_access._issuer_replay_refused(pending):
+            return False
+        cloud = config.remote_access.vibe_cloud
+        if not (cloud.instance_id and cloud.has_credential('instance_secret') and cloud.backend_url):
+            return False
+        if binding_health.rejected_at(config) is not None:
+            return False
+        status = tunnel_renewal.status(config)
+        return status.get('renewal') == 'refused' and status.get('renewal_reason') == 'renewed_elsewhere'
+    except Exception:
+        return False
+
+
 class RebindClaims(RedirectClaims):
     flow_type = _RebindFlow
 
@@ -1077,6 +1104,7 @@ class RebindClaims(RedirectClaims):
             if not bound and any((cloud.instance_id, cloud.client_id, cloud.has_any_credential())):
                 raise ClaimError("local_binding_unavailable")
             local._installation_id()  # A damaged correlation file is not an unpaired computer.
+            renewed_elsewhere = state == "bound" and tunnel_renewed_elsewhere(cfg)
         with self._lock:
             flow = self._flow
             claim_id = flow.ticket.id if flow and flow.ticket else None
@@ -1089,7 +1117,8 @@ class RebindClaims(RedirectClaims):
         return {"binding_state": state, "connector_still_running": remote_access._is_cloudflared_pid(remote_access._read_pid()),
                 "can_start": unavailable is None, "unavailable_reason": unavailable, "attempt": attempt,
                 "next_action": "confirm_as_new" if eligible else "rebind" if unavailable is None else None,
-                "reason_code": (attempt or {}).get("reason_code") or ('issuer_replay_refused' if refused else None)}
+                "reason_code": (attempt or {}).get("reason_code") or ('issuer_replay_refused' if refused else None),
+                **({"tunnel_renewed_elsewhere": True} if renewed_elsewhere else {})}
 
 
 redirect_claims = RedirectClaims()

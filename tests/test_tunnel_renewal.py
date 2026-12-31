@@ -332,21 +332,106 @@ def test_no_sealing_on_windows_even_with_a_moved_home(paired, monkeypatch):
     assert monitor.worker is None and not renew._path().exists()
 
 
+@pytest.mark.parametrize('path', ['renewal', 'availability'])
+def test_first_candidate_survives_initially_empty_command_line(live, monkeypatch, path):
+    # RA-TQ-004: the child is alive but its argv is not yet visible after exec.
+    command = runtime.get_process_command
+    hidden = []
+
+    def during_exec(pid):
+        if pid == remote._read_pid_file(remote._candidate_pid_path()) and len(hidden) < 3:
+            hidden.append(pid)
+            return None
+        return command(pid)
+
+    def measure(url, **kwargs):
+        # One real sample instead of the whole comparison window.
+        sample = remote.tunnel_quality.scrape_metrics(url)
+        return remote.tunnel_quality.QualityEvaluator().update(sample, connector_count=2)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, 'get_process_command', during_exec)
+        if path == 'renewal':
+            advance(live, 'token')
+            advance(live)
+            advance(live, 'finished')
+            assert status() == 'renewed' and get('active', '/digest').text == digest(live.new)
+        else:
+            live.lines.write_text('0')
+            patch.setattr(remote, '_candidate_average_snapshot', measure)
+            remote._run_route_optimization(V2Config.load(), 'availability', {'ha_connections': 0})
+            assert get('active', '/ready').json()['readyConnections'] == 4
+    assert hidden == [remote._read_pid()] * 3 and not runtime.pid_alive(live.pid)
+    assert not remote._state_connector('candidate') and not remote._candidate_pid_path().exists()
+
+
+def test_candidate_dead_at_spawn_does_not_wait_or_keep_the_slot(live, monkeypatch):
+    # RA-TQ-034: reap an immediately exiting child before handing its PID back.
+    spawn = runtime.spawn_background
+    spawned = []
+
+    def exited(args, *a, **kw):
+        pid = spawn([args[0], '-c', 'pass'], *a, **kw)
+        spawned.append(pid)
+        wait_for(lambda: not runtime.pid_alive(pid))
+        return pid
+
+    advance(live, 'token')
+    monkeypatch.setattr(runtime, 'spawn_background', exited)
+    clock = SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=lambda _: pytest.fail('waited for a dead child'))
+    monkeypatch.setattr(remote, 'time', clock)
+    with pytest.raises(renew._Retry):
+        advance(live)
+    assert len(spawned) == 1 and not runtime.pid_alive(spawned[0]) and remote._read_pid() == live.pid
+    assert not remote._state_connector('candidate') and not remote._candidate_pid_path().exists()
+
+
+def test_unknown_child_is_not_assumed_to_be_ours_at_the_deadline(live, monkeypatch):
+    elapsed = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        assert seconds > 0
+        elapsed += seconds
+        assert elapsed <= 2
+
+    with monkeypatch.context() as patch:
+        patch.setattr(remote, 'time', SimpleNamespace(monotonic=lambda: elapsed, time=time.time, sleep=sleep))
+        patch.setattr(runtime, 'get_process_command', lambda pid: None)
+        config = V2Config.load()
+        with remote._connector_lifecycle():
+            pid, url = remote._start_candidate_connector(config, remote._resolve_binary(config), 'auto')
+        remote._discard_candidate_connector(pid, expected_url=url)
+        assert elapsed == 2 and runtime.pid_alive(pid) and remote._state_connector('candidate')['pid'] == pid
+    # Virtual time can run out before the real exec finishes. Let teardown identify the child.
+    wait_for(lambda: remote._is_cloudflared_pid(pid))
+
+
 def test_monitor_owns_attempts_and_a_lost_reply_never_changes_the_id(live, monkeypatch):
     sample = SimpleNamespace(ready=True, registered_connections=4)
     live.responses.extend(['lost', 'token', 'finished'])
     monitor = live.monitor
+    paused = threading.Event()
+    wait = monitor.wake.wait
+
+    def between_attempts(delay):
+        if delay:
+            paused.set()
+        return wait(delay)
+
+    monkeypatch.setattr(monitor.wake, 'wait', between_attempts)
     try:
         monkeypatch.setenv('AVIBE_REMOTE_RENEWAL', 'off')
         monitor.tick(V2Config.load(), live.active, sample)
         assert monitor.worker is None and not live.requests and not renew._path().exists()
         monkeypatch.delenv('AVIBE_REMOTE_RENEWAL')
         monitor.tick(V2Config.load(), live.active, sample)
-        wait_for(lambda: monitor.attempt == 1)
+        assert paused.wait(5) and monitor.attempt == 1
         assert status() == 'open_before_token' and remote._RECOVERY_THREAD is None
         assert 0 < monitor.due - time.monotonic() <= 5
+        paused.clear()
         monitor.wake.set()
-        wait_for(lambda: status() == 'renewed')
+        assert paused.wait(10) and status() == 'renewed'
         assert len(live.requests) == 3 and len({r['operation_id'] for r in live.requests}) == 1
     finally:
         monitor.close()

@@ -1659,6 +1659,7 @@ class ManagedWatchService:
         self._runtime_work_token: RuntimeWorkRegistrationToken | None = None
         self._runtime_work_unregistration_task: asyncio.Task[None] | None = None
         self._legacy_probe_task: asyncio.Task[None] | None = None
+        self._late_job_host = None
         self._legacy_watch_signature: tuple[int, int, int] | None = None
 
     def _t(self, key: str, **kwargs: Any) -> str:
@@ -1738,6 +1739,11 @@ class ManagedWatchService:
         try:
             while self._running:
                 await asyncio.sleep(WATCH_RECONCILE_INTERVAL_SECONDS)
+                if self.store.sqlite_backend is not None:
+                    # Isolated wrappers can outlive the service. They publish
+                    # files, not SQLite change events, just like legacy writers.
+                    await self._report_late_limits()
+                    continue
                 signature = await self._run_runtime_sync(_path_signature, self.store.path)
                 if signature == self._legacy_watch_signature:
                     continue
@@ -1772,10 +1778,9 @@ class ManagedWatchService:
                 self._wake_runtime_work()
                 if self.store.sqlite_backend is None:
                     self._legacy_watch_signature = _path_signature(self.store.path)
-                    self._legacy_probe_task = asyncio.create_task(
-                        self._legacy_runtime_work_probe(),
-                        name="watch-runtime-work-legacy-probe",
-                    )
+                self._legacy_probe_task = asyncio.create_task(
+                    self._legacy_runtime_work_probe(), name="watch-external-writers"
+                )
             elif self._running and self._owns_service_instance():
                 self._reconcile_task = asyncio.create_task(self._watch_store())
         finally:
@@ -2002,6 +2007,7 @@ class ManagedWatchService:
                         self._write_runtime_state()
                     self._note_store_reconcile_ok()
                     await self._settle_unowned_jobs()
+                    await self._report_late_limits()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2723,6 +2729,71 @@ class ManagedWatchService:
         )
         self._back_off_watch_after_store_error("hold an unmanageable job", exc, watch_id=watch.id)
         return False
+
+    async def _report_late_limits(self) -> None:
+        """Only the wrapper's late-stop outbox. No Watch per background process."""
+        if not self._running or not self._owns_service_instance():
+            return
+        try:
+            if await self._run_runtime_sync(self._drain_late_limits):
+                notify = getattr(getattr(self.controller, 'runtime_work_supervisor', None), 'notify', None)
+                if callable(notify):
+                    notify(RuntimeWorkLane.REQUESTS)
+        except Exception:
+            logger.warning('Cannot check late job stops; will retry', exc_info=True)
+
+    def _drain_late_limits(self) -> bool:
+        from core.agent_core.tools.jobs import LocalJobHost
+
+        root = agent_jobs_dir()
+        if not (root / 'limits').is_dir():
+            return False
+        if self._late_job_host is None:
+            self._late_job_host = LocalJobHost(str(root))
+        queued = False
+        for path, (job, line) in self._late_job_host.late_stops().items():
+            try:
+                queued |= self._queue_late_limit(job, line)
+                # A crash between enqueue and unlink replays the same Run id.
+                path.unlink(missing_ok=True)
+            except Exception:
+                logger.warning('Cannot deliver late stop for %s; will retry', path.name, exc_info=True)
+        return queued
+
+    def _queue_late_limit(self, job: dict[str, Any], line: str) -> bool:
+        from core.scheduled_tasks_models import UnresolvableSessionTarget, resolve_session_id_target
+        from core.vibe_agents import VibeAgentAccessError, ensure_agent_name_access
+        from modules.agents.vibey.agent import VibeyAgent
+        from storage.resource_access_service import ResourceAccessError, ensure_harness_definition_write, metadata_allows_harness_runtime
+
+        backend = self.request_store.sqlite_backend
+        if backend is None:
+            raise RuntimeError('Job follow-ups require the Session ledger')
+        job_id, session_id = job['job_id'], job['session_id']
+        run_id = hashlib.sha256(f'job-limit:{job_id}'.encode()).hexdigest()[:32]
+        if self.request_store.get_run(run_id) is not None:
+            return False
+        try:
+            target = resolve_session_id_target(session_id)
+            # Never take authority from the writable job directory. Use the
+            # original Turn and the same access checks as a job Watch.
+            route = VibeyAgent.job_route_for(backend.engine, job)
+            if route.get('unverifiable_remote'):
+                return False
+            context = route.get('user_context')
+            ensure_harness_definition_write(context)
+            ensure_agent_name_access(target.agent_name, user_context=context)
+            metadata = _with_job_watch_authority(None, context)
+            if not metadata_allows_harness_runtime(metadata):
+                return False
+        except (UnresolvableSessionTarget, ResourceAccessError, VibeAgentAccessError):
+            return False
+        self.request_store.enqueue_agent_run(
+            run_id=run_id, session_policy='existing', session_id=session_id, session_key=target.session_key.to_key(),
+            agent_name=target.agent_name, agent_id=target.agent_id, source_kind='job_limit',
+            source_actor=job_id, metadata=metadata, delivery_intent='steer', message=line,
+        )
+        return True
 
     async def _settle_unowned_jobs(self) -> None:
         """Stop the job of every job Watch that no longer owns it, then release that Watch.
@@ -3724,8 +3795,10 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     output = JobOutput(host, job_id)
     output.finish()
     text, truncation = output.render("(no output)")
+    reason = host.stop_reason(job_id)
     line, error_key, error_args, timed_out = _job_status(
-        watch, status, host.stop_reason(job_id), meta.get("timeout_s")
+        watch, status, reason, meta.get("timeout_s"),
+        uncertain=status.state == "gone" and host.unconfirmed_stop(job_id, reason),
     )
     elapsed = _job_elapsed_seconds(meta, str(target["state_dir"]))
     header = f"Watch {watch.id} finished" + (f" after {_format_elapsed(elapsed)}." if elapsed is not None else ".")
@@ -3797,6 +3870,8 @@ def _job_status(
     status: Any,
     stop_reason: Optional[str],
     timeout_s: Any,
+    *,
+    uncertain: bool = False,
 ) -> tuple[str, Optional[str], dict[str, Any], bool]:
     """How the job ended: the report's last line, the error's i18n key and arguments, and
     whether the job's own timeout ended it.
@@ -3808,13 +3883,19 @@ def _job_status(
     """
 
     from core.agent_core.tools.args import format_number
-    from core.agent_core.tools.jobs import STOP_TIMEOUT
+    from core.agent_core.tools.job_limit_copy import limit_line
+    from core.agent_core.tools.jobs import STOP_TIMEOUT, resource_stop
 
     if status.state == "exited":
         line = f"Command exited with code {status.exit_code}"
         if status.exit_code == 0:
             return line, None, {}, False
         return line, "harness.watch.jobExitedWithCode", {"code": status.exit_code}, False
+    if breach := resource_stop(stop_reason):
+        if uncertain:
+            return limit_line(*breach, uncertain=True), 'harness.watch.jobLimitUnconfirmed', {}, False
+        key = 'jobProcessLimit' if breach[0] == 'processes' else 'jobMemoryLimit'
+        return limit_line(*breach), f'harness.watch.{key}', {}, False
     if stop_reason == STOP_TIMEOUT:
         if isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool):
             return f"Command timed out after {format_number(timeout_s)} seconds", "harness.watch.jobTimedOut", {}, True

@@ -10147,6 +10147,7 @@
       "optimizing": "已连接，正在优化线路",
       "connecting": "正在连接…",
       "connected": "已连接",
+      "refused": "远程访问没有连上：这台电脑的绑定已经失效。重新绑定就能恢复。",
       "held": {
         "statusDamaged": "已停止，绑定信息读不出来",
         "damagedLead": "需要重新绑定这台电脑",
@@ -10422,7 +10423,7 @@
       "changeDomain": "更改域名",
       "unavailable": "现在读不准连接方式的状态，先不显示这些设置。稍后再试。",
       "stateUnknown": "未知",
-      "notConnected": "没连上",
+      "notConnected": "未连接",
       "directOffWarning": "关掉直连后，只能靠直连连上的手机会断开，换到能连 Cloudflare 的网络才恢复。",
       "refusedDirect": "没有改：现在确认不了 Cloudflare 隧道是通的，关掉可能让你断开。稍后再试。",
       "refusedRelay": "没有改：现在确认不了 Cloudflare 隧道是通的，改了可能让你断开。稍后再试。",
@@ -10642,6 +10643,14 @@
       "action": "去重新绑定",
       "bodySupport": "现在的 {{host}} 不是在这台电脑上改的，可能有人拿到了它的设备密钥。请联系 <mail>{{email}}</mail>。"
     },
+    "renewedElsewhere": {
+      "title": "这里的远程访问钥匙已经过时",
+      "body": "这个 Avibe 的钥匙已经换过新的，这里还是旧的。常见的原因有两种：这里恢复过以前的备份，或者同一个 Avibe 还在另一台电脑上。远程访问只要断开一次，这里就连不回来了。",
+      "atComputer": "要继续用这一台，请在这里重新绑定。如果另一台电脑上的那一份不是你自己拷过去的，也请马上重新绑定，它的远程访问就会停止。",
+      "fromElsewhere": "要继续用这一台，请到运行它的电脑上打开「设备」里的「连接方式」，重新绑定。如果另一台电脑上的那一份不是你自己拷过去的，也请马上这样做，它的远程访问就会停止。",
+      "organization": "要继续用这一台，请这个 Avibe 的所有者在它所在的电脑上打开终端，运行 vibe remote login，重新绑定。如果另一台电脑上的那一份不是你自己拷过去的，也请马上这样做，它的远程访问就会停止。",
+      "rebindLine": "这里的远程访问钥匙已经过时，断开一次就连不回来。重新绑定就好；别处如果还有一份，它的远程访问会停止。"
+    },
     "rebind": {
       "title": "重新绑定远程访问",
       "hint": "怀疑有人动过这台电脑的远程访问时用：旧的设备密钥会作废。",
@@ -10803,6 +10812,7 @@
         "noScreen": "那台电脑没有屏幕的话，在它的终端里运行 <command>vibe remote allow</command>。",
         "listening": "在等你确认",
         "listeningOwner": "在等所有者允许",
+        "opening": "已确认，正在打开…",
         "until": "{{time}} 前有效",
         "signOut": "退出登录",
         "refused": "这台设备没有获准进入这个 Avibe。",

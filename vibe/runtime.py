@@ -2524,6 +2524,20 @@ def recorded_pid_matches(path: Path, pid: int, *, timeout_seconds: float = 0.5, 
     return token == record.start_token
 
 
+def recorded_pid_reused(path: Path, pid: int, *, timeout_seconds: float = 0.05) -> bool:
+    """Whether another program has this number by now: both starts are known, and they differ. What cannot be compared is not."""
+    from storage.lock import MigrationLockTimeout
+
+    try:
+        record = _RuntimePidRecord.read(path, timeout_seconds=timeout_seconds)
+    except (MigrationLockTimeout, OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return False
+    if record is None or record.pid != pid or not isinstance(record.start_token, str):
+        return False
+    token = process_start_token(pid)
+    return token is not None and token != record.start_token
+
+
 def _verified_service_stop_lock(pid: int) -> bool:
     # A failed probe is not contention, and a stale PID in a contended file
     # is not a lease for a later execution. Older records can use the env proof.

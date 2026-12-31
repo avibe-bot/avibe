@@ -746,7 +746,7 @@ def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
 
 
 def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, candidate: bool = False) -> int:
-    return runtime.spawn_background(
+    pid = runtime.spawn_background(
         command,
         _candidate_pid_path() if candidate else _pid_path(),
         _candidate_cloudflared_stdout_path().name if candidate else "remote_access_cloudflared_stdout.log",
@@ -754,6 +754,15 @@ def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, can
         env=_connector_environment(config, protocol),
         bind_process_home=True,
     )
+    # Linux can briefly expose an empty command line after exec. Give only
+    # this new child time to become identifiable before its first readiness check.
+    deadline = time.monotonic() + 2.0
+    while _cloudflared_pid_state(pid) == "unknown":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.02, remaining))
+    return pid
 
 
 def _connector_command(binary: str, metrics_url: str) -> list[str]:
@@ -5200,11 +5209,42 @@ def _reconcile_pending_tail_rollback() -> None:
     _finish_reconciled_recovery("failed", result_protocol=previous_protocol)
 
 
+def _reconcile_exited_candidate() -> None:
+    """Release a candidate left behind when its cleanup couldn't take the lock.
+
+    A settings change can be testing a live child outside the lock with no
+    recovery thread. Unlike startup reconciliation, never stop or adopt it.
+    """
+    candidate = _state_connector('candidate')
+    if not candidate or 'pin_attempt' in candidate:
+        return
+    pid = candidate.get('pid')
+    if type(pid) is not int or pid <= 0 or _cloudflared_pid_state(pid) not in {'dead', 'other'}:
+        return
+
+    from vibe.connection_settings import journal
+    with _connector_lifecycle(timeout=0, required=True), _RECOVERY_LOCK, _CONNECTOR_LOCK:
+        if _RECOVERY_THREAD is not None or (tunnel_renewal.ENABLED and tunnel_renewal.lane_busy(unknown_is_busy=True)):
+            return
+        if journal.owns_connector_lane():
+            return
+        state = _read_state()
+        if not state or state.get('candidate') != candidate or _cloudflared_pid_state(pid) not in {'dead', 'other'}:
+            return
+        path = _candidate_pid_path()
+        if _read_pid_file(path) == pid:
+            path.unlink(missing_ok=True)
+        state['candidate'] = None
+        runtime.write_json(_state_path(), state)
+
+
 def _reconcile_connector_lifecycle() -> None:
     try:
         _reconcile_pending_tail_rollback()
         if _pending_tail_rollback() is None:
             _reconcile_draining_connector()
+        # Only this step requires the shared lock even when opening it fails.
+        _reconcile_exited_candidate()
     except _ConnectorLifecycleBusy:
         logger.debug("Tunnel connector lifecycle is busy; reconciling on a later tick")
     except Exception:

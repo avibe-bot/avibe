@@ -24,6 +24,7 @@ from storage.settings_service import upsert_scope
 from tests.test_model_hub_l3 import _source
 from tests.test_model_hub_vibey_consumer import _vibey_service
 from tests.test_vibey_agent import NOW, _context, _insert_session, engine  # noqa: F401
+from vibe.model_hub_runtime import supervisor as supervisor_module
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineConnection
 from vibe.model_hub_runtime.state import EngineStateStore
@@ -96,6 +97,7 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, prot
                       relay=False):
     frames = []
     connections = []
+    monkeypatch.setattr(supervisor_module, "SEND_ONLY_WHAT_IS_NEW", True)
     store = EngineStateStore(tmp / "engine-state")
     source = _source("src_native001", "Fixture")
     source.credential_ref = store.store_api_key("synthetic-only", vendor="openai", protocol="openai_responses")

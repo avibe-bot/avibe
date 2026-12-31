@@ -139,6 +139,40 @@ async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine,
             await adapter.aclose()
 
 
+@pytest.mark.asyncio
+async def test_a_turn_compacted_in_the_middle_is_finished_while_this_road_is_off(engine, tmp_path, monkeypatch):
+    """The summary is written in requests of the same Session on the hop its step had resolved before."""
+    from core.handlers.model_hub.adapter import RawOutcomeKind
+    from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
+    from vibe.model_hub_runtime import supervisor as supervisor_module
+
+    asked = []
+    async with fixture_hub(tmp_path, monkeypatch, mode="consumer") as hub:
+        monkeypatch.setattr(supervisor_module, "SEND_ONLY_WHAT_IS_NEW", False)  # As released.
+
+        async def ordinary(source_id, model_id, request, stream, origin, *, on_admitted=None):
+            if on_admitted:
+                on_admitted()
+            asked.append([item["content"][0]["text"] for item in request["input"]])
+            return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source_id), (
+                b'data: {"type":"response.completed","response":{"id":"resp_http","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"full answer"}]}],"usage":{"input_tokens":2,"output_tokens":2}}}\n\n',
+            ))
+
+        monkeypatch.setattr(hub.service.adapter, "invoke", ordinary)
+        adapter = OpenAIResponsesAdapter(gateway=True)
+        try:
+            hop = await launch(hub, claim(engine, "ses_compacted", "turn_compacted"))
+            accept(engine, "turn_compacted")
+            assert "native_responses_grant" not in hop
+            request = replace(_request("openai_responses"), endpoint=selection_from_hop(hop).endpoint)
+            for words, observation in (("write the summary", None), ("go on", ThreadObservation("ses_compacted"))):
+                asking = replace(request, messages=(UserMessage((TextBlock(words),)),), thread_observation=observation)
+                assert isinstance((await _events(adapter, asking))[-1], Done)
+        finally:
+            await adapter.aclose()
+        assert asked == [["write the summary"], ["go on"]] and not hub.sockets and not hub.frames
+
+
 @pytest.mark.parametrize(('mode', 'engine_creates'), [('v1-only', 0), ('invalid_ready', 0), ('reject', 1)])
 async def test_unproven_first_route_replays_only_a_proved_unwritten_full_seed(engine, tmp_path, monkeypatch, mode, engine_creates):
     from core.handlers.model_hub.adapter import RawOutcomeKind
