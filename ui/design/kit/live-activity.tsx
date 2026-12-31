@@ -38,6 +38,10 @@ export interface TurnActivity {
   staleSince?: string;
   /** A partner's conversation: no clock, no total, and no card once the partner has stopped working. */
   partner?: boolean;
+  /** The partner's own picture at the size asked, where the card shows it in the Avibe mark's place. */
+  face?: (size: number) => ReactNode;
+  /** The state alone: nothing is said after it. */
+  bare?: boolean;
 }
 
 function Mark({ size = 'size-7' }: { size?: string }) {
@@ -123,7 +127,7 @@ function Heading({ activity, onBlack = false }: { activity: TurnActivity; onBlac
         <Glyph phase={activity.phase} stale={Boolean(activity.staleSince)} className={clsx('mt-0.5 size-3.5 shrink-0', onBlack && activity.staleSince && 'text-island-foreground/60')} />
         <span className="min-w-0 truncate">
           <span className={clsx('font-semibold', tone)}>{copy.status}</span>
-          <span className={muted}>{' · '}{copy.detail}</span>
+          {!activity.bare && <span className={muted}>{' · '}{copy.detail}</span>}
         </span>
       </div>
     </div>
@@ -135,7 +139,7 @@ export function LiveActivityCard({ activity }: { activity: TurnActivity }) {
   const running = activity.phase === 'working' || activity.phase === 'needsYou';
   return (
     <div className="flex items-start gap-3 rounded-3xl bg-card/90 p-4 text-card-foreground shadow-elevation-1 backdrop-blur">
-      <Mark size="size-9" />
+      {activity.face ? activity.face(36) : <Mark size="size-9" />}
       <Heading activity={activity} />
       {running && !activity.staleSince && !activity.partner && (
         <div className="pt-0.5 font-mono text-xl font-semibold tabular-nums leading-none">{activity.elapsed}</div>
@@ -153,6 +157,33 @@ export function LockScreen({ children, time = '10:24' }: { children: ReactNode; 
       <div className="mt-6 text-center text-lg font-semibold text-foreground/80">{t('11月20日 星期四', 'Thursday, November 20')}</div>
       <div className="text-center font-display text-8xl font-semibold leading-none tracking-tight">{time}</div>
       <div className="mt-auto flex flex-col gap-2 px-3 pb-24">{children}</div>
+      <div className="absolute inset-x-0 bottom-2 mx-auto h-1 w-32 rounded-full bg-foreground/80" />
+    </div>
+  );
+}
+
+/** A Home Screen with the island at its top: the wallpaper, the status bar's time, rows of apps and the
+ *  dock. The apps are blank tiles; only Avibe's is its own. */
+export function HomeScreen({ children, time = '10:24' }: { children: ReactNode; time?: string }) {
+  const tile = 'size-14 rounded-2xl bg-card/70 shadow-elevation-0';
+  return (
+    <div className="relative flex h-full flex-col overflow-hidden text-foreground" style={{ background: 'var(--gradient-wizard-platforms)' }}>
+      <div className="relative mt-3 flex h-9 items-center justify-center">
+        <span className="absolute left-5 text-sm font-semibold tabular-nums">{time}</span>
+        {children}
+        <span className="absolute right-5 h-3 w-6 rounded-sm border border-foreground/60 p-px"><span className="block h-full w-3/4 rounded-sm bg-foreground/70" /></span>
+      </div>
+      <div className="mt-10 grid grid-cols-4 gap-y-7 px-5">
+        {Array.from({ length: 16 }, (_, k) => (
+          <div key={k} className="flex flex-col items-center gap-2">
+            {k === 5 ? <img src={logo} alt="" className="size-14 rounded-2xl" /> : <span className={tile} />}
+            <span className="h-1.5 w-9 rounded-full bg-foreground/15" />
+          </div>
+        ))}
+      </div>
+      <div className="mx-3 mt-auto mb-7 flex justify-around rounded-4xl bg-card/50 px-2 py-3 backdrop-blur">
+        {Array.from({ length: 4 }, (_, k) => <span key={k} className={tile} />)}
+      </div>
       <div className="absolute inset-x-0 bottom-2 mx-auto h-1 w-32 rounded-full bg-foreground/80" />
     </div>
   );
@@ -182,7 +213,7 @@ export function IslandCompact({ activity }: { activity: TurnActivity }) {
   const running = activity.phase === 'working' && !activity.staleSince && !activity.partner;
   return (
     <div className="flex h-9 w-64 items-center justify-between rounded-full bg-island pr-3 pl-1.5">
-      <Mark size="size-6" />
+      {activity.face ? activity.face(24) : <Mark size="size-6" />}
       {running ? (
         <span className="font-mono text-sm font-semibold tabular-nums text-mint">{activity.elapsed}</span>
       ) : (
@@ -206,7 +237,7 @@ export function IslandExpanded({ activity }: { activity: TurnActivity }) {
   const running = activity.phase === 'working' || activity.phase === 'needsYou';
   return (
     <div className="flex w-full items-start gap-3 rounded-4xl bg-island px-5 pt-4 pb-5 text-island-foreground">
-      <Mark size="size-9" />
+      {activity.face ? activity.face(36) : <Mark size="size-9" />}
       <Heading activity={activity} onBlack />
       {running && !activity.staleSince && !activity.partner && <div className="pt-0.5 font-mono text-lg font-semibold tabular-nums">{activity.elapsed}</div>}
     </div>

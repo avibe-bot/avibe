@@ -1,4 +1,6 @@
 // The Live Activity states the I5 frames draw (ui/design: ios/live-activity/*), in the frame's language.
+import { BotAvatar } from '@/components/ui/bot-avatar';
+
 import { useDraft } from '../../kit/draft';
 import { IslandCompact, IslandExpanded, IslandMinimal, LiveActivityCard, type TurnActivity } from '../../kit/live-activity';
 
@@ -23,6 +25,11 @@ function useActivities() {
     partnerInterrupted: { ...partner, phase: 'failed' },
     partnerStopped: { ...partner, phase: 'stopped' },
     partnerStale: { ...partner, phase: 'working', staleSince: '17:20' },
+    // The partner's own picture in the mark's place, its name, and the state alone (shown 2026-12-31).
+    partnerFaceWorking: {
+      agent: t('歪比', 'Vibey'), elapsed: '', partner: true, phase: 'working', bare: true,
+      face: (size: number) => <BotAvatar avatar={{ kind: 'mascot' }} name="Vibey" size={size} />,
+    },
     // The same partner's card as it is today, for the comparison: a clock, and a last card when it ends.
     partnerTodayWorking: { phase: 'working', agent: partner.agent, elapsed: '42:10' },
     partnerTodayDone: { phase: 'done', agent: partner.agent, elapsed: '', took: t('47 分钟', '47 min') },

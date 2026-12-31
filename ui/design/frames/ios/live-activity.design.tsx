@@ -15,7 +15,7 @@
 // 等你处理, 中断了 and 已停止 stay as cards. A temporary Agent's card is unchanged: the frames above them.
 import { frames } from '../../frame';
 import { IOS_APP_CAPABILITIES, IPHONE_17_PRO } from '../../shell/fixtures';
-import { LockScreen, Specimen, SpecimenSheet } from '../../kit/live-activity';
+import { HomeScreen, LockScreen, Specimen, SpecimenSheet } from '../../kit/live-activity';
 import { Card, Compact, Expanded, Minimal, type StateName } from './fixtures';
 import { chatFixtures, chatSession, runningTurn, userSays } from '../chat/fixtures';
 
@@ -90,6 +90,17 @@ const designFrames = frames([
     ),
   },
   { ...lock('partner-lock-working', '锁屏 · 伙伴正在忙：只有伙伴的名字和这一句，没有计时', 'partnerWorking'), fixtures: partnerChat },
+  // The same moment with the partner's own picture in the mark's place and the state alone; and the island
+  // over a Home Screen, in both forms.
+  { ...lock('partner-face-lock', '锁屏 · 伙伴正在忙：它的头像、名字、一句「正在忙」；没有计时，没有按钮', 'partnerFaceWorking'), fixtures: partnerChat },
+  {
+    name: 'partner-face-island', title: '主屏幕 · 灵动岛 · 同一刻：它的头像和绿点', width: IPHONE_17_PRO.width, height: IPHONE_17_PRO.height,
+    status: 'proposed', fixtures: partnerChat, render: () => <HomeScreen><Compact state="partnerFaceWorking" /></HomeScreen>,
+  },
+  {
+    name: 'partner-island-home', title: '主屏幕 · 灵动岛 · 同一刻：Avibe 的标记和绿点', width: IPHONE_17_PRO.width, height: IPHONE_17_PRO.height,
+    status: 'proposed', fixtures: partnerChat, render: () => <HomeScreen><Compact state="partnerWorking" /></HomeScreen>,
+  },
   {
     name: 'partner-lock-states',
     title: '锁屏卡片 · 伙伴 · 状态对照：正在忙 / 等你处理 / 中断了 / 已停止 / 可能不是最新；它停下来，卡片消失',
