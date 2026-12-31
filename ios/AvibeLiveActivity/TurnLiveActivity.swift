@@ -205,18 +205,13 @@ struct TurnActivityCard: View {
     let isStale: Bool
     var body: some View {
         let shown = TurnActivityShown(state: state, isStale: isStale, isPartner: attributes.isPartner)
-        let title = attributes.isPartner ? nil : attributes.sessionTitle
         let detail = shown.detail(locale: locale)
         HStack(alignment: .top, spacing: 12) {
             TurnActivityFace(attributes: attributes, size: 36)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(title ?? attributes.agentName)
+                Text(attributes.agentName)
                     .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                if title != nil {
-                    Text(attributes.agentName).font(.system(size: 13)).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.tail)
-                }
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     // One width for every state's symbol, so the words start
                     // at the same place after a dot, a tick or a hand.

@@ -738,7 +738,7 @@ final class TurnActivityCoordinator {
         let avatar = isPartner ? resolvedPartnerAvatar(for: observation) : nil
         var attributes = TurnActivityAttributes(
             agentName: TurnActivityAttributes.displayName(observation.agentName, limit: 40),
-            sessionTitle: isPartner ? nil : TurnActivityAttributes.displayTitle(observation.sessionTitle, agentName: observation.agentName),
+            sessionTitle: nil,
             accountID: observation.target.accountID, instanceOrigin: observation.target.instanceOrigin,
             sessionID: observation.sessionID, turnID: turn.id,
             isPartner: isPartner, partnerAvatar: avatar

@@ -82,7 +82,13 @@ final class TurnActivityTests: XCTestCase {
         await start(owner)
         let card = try XCTUnwrap(cards.first)
         XCTAssertEqual(card.attributes.agentName, "首席安全官")
-        XCTAssertEqual(card.attributes.sessionTitle, "依赖审计 · avault 🔒")
+        // Chat titles never enter new Live Activity cards, locked or unlocked.
+        XCTAssertNil(card.attributes.sessionTitle)
+        // A card encoded by an older App carrying sessionTitle still decodes cleanly.
+        let legacyJSON = #"{"agentName":"首席安全官","sessionTitle":"依赖审计 · avault 🔒","accountID":"a","instanceOrigin":"https://one.example","sessionID":"s","turnID":"t"}"#
+        let decodedLegacy = try JSONDecoder().decode(TurnActivityAttributes.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.agentName, "首席安全官")
+        XCTAssertEqual(decodedLegacy.sessionTitle, "依赖审计 · avault 🔒")
         let put = try XCTUnwrap(calls.first { $0.0 == "PUT" }?.2)
         XCTAssertEqual(Set(put.keys), ["session_id", "turn_id", "push_registration_id", "activity_token", "requested_at"])
         XCTAssertEqual(put["activity_token"] as? String, "0102ff")

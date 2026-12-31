@@ -50,14 +50,18 @@ final class TurnLiveActivityLayoutUITests: XCTestCase {
 
         springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.035)).press(forDuration: 1.5)
         requireOnScreen("expanded island", timeout: 30) { elements in
-            elements.contains { $0.label == self.title } && elements.contains { $0.isClock }
+            elements.contains { $0.label == self.partnerName }
+                && !elements.contains { $0.label == self.title }
+                && elements.contains { $0.isClock }
         }
 
         springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)).tap()
         XCUIDevice.shared.perform(NSSelectorFromString("pressLockButton"))
         XCUIDevice.shared.press(.home)
         requireOnScreen("Lock Screen", timeout: 30) { elements in
-            elements.contains { $0.label == self.title } && elements.contains { $0.isClock }
+            elements.contains { $0.label == self.partnerName }
+                && !elements.contains { $0.label == self.title }
+                && elements.contains { $0.isClock }
         }
     }
 
