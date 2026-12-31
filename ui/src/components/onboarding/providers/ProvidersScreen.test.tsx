@@ -2900,7 +2900,7 @@ describe('ProvidersScreen — the engine', () => {
 
     // Own providers render and Continue unlocks while scanMigration is still hanging.
     await waitFor(() => expect(cardFor('openai').dataset.state).toBe('connected'));
-    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+    await waitFor(() => expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false }));
     expect(summary()?.dataset.tone).toBeUndefined();
 
     // Pressing + opens AddSourceDialog immediately while the scan is still in flight.
@@ -3028,6 +3028,129 @@ describe('ProvidersScreen — the engine', () => {
       });
       expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(2);
       expect(document.querySelector('.setup-scan-notice')).toBeNull();
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves ticks and restores the import offer across whole -> silent (partial or 409) -> whole, while keeping cards and summary consistent', async () => {
+    vi.useFakeTimers();
+    try {
+      const silentRows: MigrationItem[] = (['claude', 'codex', 'opencode'] as const).map((backend) => ({
+        id: `mig_${backend}_silent`,
+        backend,
+        kind: 'api_key',
+        masked_detail: `~/.${backend}/config`,
+        proposed_action: 'reauth',
+        selected: false,
+        config_blocker: true,
+        notes_key: 'settings.models.migration.blocked.silent',
+        source_paths: [`/Volumes/SilentDisk/project/.${backend}/config`],
+      }));
+      const conflict409 = new ApiCallError('migration_item_conflict', undefined, true, [], [], [], 409);
+      const pendingAutoRetry = deferred<MigrationScan>();
+      serve({ sources: [] });
+      vi.mocked(modelsApi.scanMigration)
+        .mockResolvedValueOnce({ items: [CODEX_KEY] })
+        .mockResolvedValueOnce({ items: [CODEX_KEY, ...silentRows] })
+        .mockReturnValueOnce(pendingAutoRetry.promise)
+        .mockRejectedValueOnce(conflict409)
+        .mockResolvedValueOnce({ items: [CODEX_KEY] });
+
+      const { show } = renderScreen({ runtimeRead: readyRegion(runtimeOf('ok')) });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 1. Initial whole scan: OpenAI detected card is ticked, summary names it, CTA offers Migrate 1 key.
+      expect(cardFor('openai').dataset.state).toBe('detected');
+      expect(cardFor('openai').getAttribute('aria-pressed')).toBe('true');
+      expect(summary()?.textContent).toContain('1 provider selected: OpenAI');
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+
+      // 2. A second scan (new runtime observation) returns a partial silent scan:
+      //    cards, summary, and CTA all agree (no stale ticked card), quiet notice stands.
+      await show({
+        runtimeRead: readyRegion(runtimeOf('ok', {
+          status: { verified: true, health: 'ok', installed_version: '2.0.0' },
+        })),
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+      expect(cardFor('openai').dataset.state).toBe('empty');
+      expect(summary()?.textContent).toContain('No provider selected');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
+
+      // 3. 30s automatic retry starts: Retry button stays enabled (not dimmed) during automatic scan,
+      //    and pressing Retry while it is in flight joins it and turns busy until it settles.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(3);
+      const retryBtn = within(document.querySelector<HTMLElement>('.setup-scan-notice')!)
+        .getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+      expect(retryBtn.disabled).toBe(false);
+
+      fireEvent.click(retryBtn);
+      expect(retryBtn.disabled).toBe(true);
+      expect(vi.mocked(modelsApi.scanMigration)).toHaveBeenCalledTimes(3);
+
+      // Resolve joined scan as whole: notice clears, OpenAI card is ticked again, import CTA returns!
+      await act(async () => {
+        pendingAutoRetry.resolve({ items: [CODEX_KEY] });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeNull();
+      expect(cardFor('openai').dataset.state).toBe('detected');
+      expect(cardFor('openai').getAttribute('aria-pressed')).toBe('true');
+      expect(summary()?.textContent).toContain('1 provider selected: OpenAI');
+      expect(lastAction()).toMatchObject({
+        labelKey: 'onboarding.providers.actionImport',
+        labelArgs: { count: 1 },
+        disabled: false,
+      });
+
+      // 4. Whole -> 409 -> whole: cards drop to empty while 409 silent, then ticks and import CTA return on recovery.
+      await show({
+        runtimeRead: readyRegion(runtimeOf('ok', {
+          status: { verified: true, health: 'ok', installed_version: '2.1.0' },
+        })),
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+      expect(cardFor('openai').dataset.state).toBe('empty');
+      expect(summary()?.textContent).toContain('No provider selected');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeNull();
+      expect(cardFor('openai').dataset.state).toBe('detected');
+      expect(cardFor('openai').getAttribute('aria-pressed')).toBe('true');
       expect(lastAction()).toMatchObject({
         labelKey: 'onboarding.providers.actionImport',
         labelArgs: { count: 1 },

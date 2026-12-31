@@ -811,12 +811,12 @@
     display: block;
     margin-top: -4px;
     padding: 0 4px 12px;
-    line-height: 1.5;
+    line-height: 1.65;
   }
   .setup-scan-notice .setup-summary-retry {
     display: inline-flex;
-    vertical-align: -1px;
-    margin-inline-start: 6px;
+    vertical-align: middle;
+    margin: 2px 3px 0;
   }
   .setup-provider-summary[data-later] {
     display: flex;
