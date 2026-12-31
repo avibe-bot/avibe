@@ -169,6 +169,46 @@ async def test_folder_watch_resumes_same_activation_without_failure(start, tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('silent_look', [1, 2])
+async def test_watch_waits_while_its_folder_does_not_answer(tmp_path, monkeypatch, silent_look):
+    """The first look before the start, or the second one after a start that failed: neither ends the Watch."""
+    from core import watches
+    from core.folder_health import FolderTimeout
+    from core.task_execution_store import TaskExecutionStore
+
+    store = watches.ManagedWatchStore(tmp_path / 'watches.json')
+    watch = store.add_watch(name='wait', session_key='', session_id='ses-linked', command=['waiter'],
+                            shell_command=None, prefix=None, message='event', cwd=str(tmp_path), mode='once',
+                            timeout_seconds=5, lifetime_timeout_seconds=0, retry_exit_codes=[75],
+                            retry_delay_seconds=.01, post_to=None, deliver_key=None)
+    looks, starts = [], []
+
+    async def look(root, operation):
+        looks.append(1)
+        if len(looks) == silent_look:
+            raise FolderTimeout(str(root), started=False)
+        return operation()
+
+    async def cycle(*args, **kwargs):
+        starts.append(1)
+        if len(starts) == 1 and silent_look == 2:
+            raise RuntimeError('did not start')
+        return watches._CycleResult(exit_code=0, stdout='event', stderr='', timed_out=False)
+
+    monkeypatch.setattr(watches, 'read_folder', look)
+    monkeypatch.setattr(watches, 'FOLDER_SILENT_RETRY_SECONDS', .01, raising=False)
+    ledger = TaskExecutionStore(tmp_path / 'runs')
+    service = watches.ManagedWatchService(SimpleNamespace(), store=store, request_store=ledger,
+                                          runtime_store=watches.WatchRuntimeStateStore(tmp_path / 'state'))
+    monkeypatch.setattr(service, '_run_cycle', cycle)
+    service._running = True
+    await asyncio.wait_for(service._run_watch(watch.id), 5)
+    assert len(starts) == silent_look
+    assert store.get_watch(watch.id).last_exit_code == 0 and not store.get_watch(watch.id).last_error
+    assert len(ledger.list_pending()) == 1
+
+
+@pytest.mark.asyncio
 async def test_task_defers_without_alert_while_a_write_flushes(start, tmp_path):
     """Do not occupy a shared start lane for the duration of a healthy flush."""
     import threading
@@ -348,3 +388,41 @@ async def test_folder_report_alone_cannot_authorize_a_push(start, tmp_path, monk
             assert not attempts and not service.alerted
         finally:
             fm.bus.unsubscribe(sub)
+
+
+def test_folder_in_use_uses_live_turn_partial_indexes(tmp_path, monkeypatch):
+    from storage.db import create_sqlite_engine
+    from storage.models import metadata
+
+    db_path = tmp_path / 'vibe.sqlite'
+    engine = create_sqlite_engine(db_path)
+    metadata.create_all(engine)
+    try:
+        monkeypatch.setattr(fm, 'get_cached_sqlite_engine', lambda: engine)
+        plans = []
+        with engine.connect() as conn:
+            # Capture the exact SQL _in_use runs by intercepting exec_driver_sql
+            orig_connect = engine.connect
+
+            class _Wrap:
+                def __enter__(self):
+                    self._c = orig_connect()
+                    orig_exec = self._c.exec_driver_sql
+
+                    def _exec(sql, *args, **kwargs):
+                        plans.append([r[3] for r in orig_exec('EXPLAIN QUERY PLAN ' + sql, *args, **kwargs)])
+                        return orig_exec(sql, *args, **kwargs)
+
+                    self._c.exec_driver_sql = _exec
+                    return self._c
+
+                def __exit__(self, *exc):
+                    return self._c.__exit__(*exc)
+
+            monkeypatch.setattr(engine, 'connect', lambda: _Wrap())
+            assert fm._in_use() == set()
+        assert plans and any('uq_session_turns_live_session' in step for step in plans[0]), plans
+        assert any('uq_session_turns_waiting_successor' in step for step in plans[0]), plans
+        assert not any('ix_session_turns_vibey_interrupted' in step for step in plans[0]), plans
+    finally:
+        engine.dispose()

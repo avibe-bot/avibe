@@ -396,21 +396,6 @@ async def test_an_emoji_and_a_strike_are_told_in_an_input_each(talk, here, turn,
     assert sorted(len(each) for each in told) == [1, 1] and [f'The user struck your to-do {ref}: "choose A or B".'] in told
 
 
-async def test_a_chat_that_is_only_called_like_a_partner_has_no_list(talk, vibe, monkeypatch):  # noqa: F811
-    from core.speech import RoomRefused, speak
-    from storage.background import run_update_event_transaction
-
-    monkeypatch.setattr("core.speech.is_bot_session", lambda *_: False)
-    engine, owner, wakes = talk
-    _say(owner, PERSON, "Well?", "well")
-    tid = await begin(engine, wakes[-1], "turn_named")
-    block = ToolCallBlock("named", "bash", {"command": "true"})
-    entry = await SQLiteTranscriptStore(engine).append_response(PERSON, assistant("", calls=(block,)), final=False, turn_id=tid)
-    call = CallInstance(PERSON, entry.row_id, entry.context_seq, block.id)
-    with shell_call({}, tid, call), run_update_event_transaction(engine) as conn, pytest.raises(RoomRefused, match="todo_elsewhere"):
-        speak(conn, call, "main", None, "A or B?", "k" * 32, todo={"line": "choose", "hurry": None})
-
-
 async def test_what_another_person_undoes_leaves_its_neighbour_to_who_did_it(talk, turn, clock, teller):  # noqa: F811
     """Two strikes of one person wait in one input. Another one undoes the first: the second is still told, in the name and with the rights of who did it."""
     from core import todos
@@ -437,12 +422,12 @@ async def test_what_another_person_undoes_leaves_its_neighbour_to_who_did_it(tal
     assert await lines(engine, wakes[-1]) == [f'The user struck your to-do {ref}: "choose A or B".']
 
 
-async def test_a_session_whose_words_are_not_its_own_strikes_nothing(talk, turn, monkeypatch):  # noqa: F811
+async def test_a_session_that_has_no_chat_of_the_web_strikes_nothing(talk, turn, monkeypatch):  # noqa: F811
     engine, owner, _ = talk
     row, ref = await _one(talk, PERSON, turn)
     async with turn(PERSON) as vibe:  # noqa: F811
         with monkeypatch.context() as other:
-            other.setattr("core.handlers.room_revisions.revisions.author_session", lambda *_: None)
+            other.setattr("storage.turn_speech.in_web_chat", lambda *_: False)
             assert (await vibe("send", "--done", ref, words="Settled.")).startswith("Not struck: ")
     assert todo(engine, row)["state"] == "waits"
 
@@ -561,3 +546,15 @@ def test_a_fault_of_the_waits_costs_no_strike(talk, monkeypatch):  # noqa: F811
     with talk[0].begin() as conn:
         message_todos.put(conn, PERSON, 'msg', 0, by=message_reactions.AGENT, line='choose')
         assert message_todos.strike(conn, 'msg', 0, by=message_reactions.AGENT)
+
+
+async def test_a_word_whose_number_once_failed_gets_the_partners_with_its_mark(talk, here, turn):  # noqa: F811
+    engine, owner, _ = talk
+    row, _ = await _one(talk, here, turn)
+    sender = "SELECT sender_session_id FROM agent_messages WHERE room_message_id=?"
+    with engine.begin() as conn:
+        before = conn.exec_driver_sql(sender, (row["id"],)).scalar_one()
+        conn.exec_driver_sql("DELETE FROM agent_messages WHERE room_message_id=?", (row["id"],))
+    change(owner, here, row, waits=True)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql(sender, (row["id"],)).scalar_one() == before == PERSON

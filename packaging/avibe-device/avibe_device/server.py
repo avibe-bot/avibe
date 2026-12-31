@@ -27,7 +27,8 @@ except ModuleNotFoundError as exc:
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .controls import DeviceControls
-from .host import OPEN_SECONDS, REASONS, Host, HostFailure, failure_detail
+from .farewell import is_farewell
+from .host import OPEN_SECONDS, REASONS, VOICE_SERVICE_REASONS, Host, HostFailure, failure_detail
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -523,7 +524,7 @@ class Conversation:
                 wake = None
                 await self.host.call("idle_begin", conversation_id=self.conversation_id)
                 if not await self._turns():
-                    return  # Local farewell, fault or request limit closes the link.
+                    return  # The request limit closes the link.
                 self.phase = "conversation_end"
                 self.end_ack_seen = False
                 end = {"type": "conversation", "state": "end", "session_id": self.session_id}
@@ -594,7 +595,7 @@ class Conversation:
 
         async def prepare(until):
             async with async_timeouts.timeout_at(until):
-                response = await self.host.call("speech", text=offer["text"])
+                response = await self._synthesize_part(offer)
                 frames = self.codec.output_frames(base64.b64decode(response["audio"], validate=True), reset=True)
                 if not frames:
                     raise ValueError("invalid_audio")
@@ -627,6 +628,8 @@ class Conversation:
                                          segment_ids=segments, reason="invalid_speech")
                 else:
                     await release(retire=True)
+                    if error.reason in VOICE_SERVICE_REASONS:
+                        self.diagnostics("notify", outcome="failed", host_reason=error.reason, **log)
             except (ValueError, asyncio.TimeoutError):
                 await release(retire=True)
             else:
@@ -817,7 +820,7 @@ class Conversation:
                 frames = await self._reply(utterance, deadline, enter, log)
                 if frames is None:
                     log["outcome"] = "farewell"
-                    return False
+                    return self.idle_link
                 if frames == "silent":
                     log["outcome"] = "silent" if utterance.started else "no_speech"
                     return True
@@ -905,7 +908,7 @@ class Conversation:
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)
         if not words:
             return "", "not_heard"
-        if words == "先不聊了":
+        if is_farewell(text):
             return "", None
         return text, "played"
 
@@ -914,6 +917,13 @@ class Conversation:
                           - self.processing_started_ns) // 1_000_000)
         key = name + "_ms"
         self.turn_log[key] = min(self.turn_log.get(key, elapsed), elapsed)
+
+    async def _synthesize_part(self, part):
+        # Only a managed host can issue a reference. Older peers send plain text.
+        fields = {"text": part["text"]}
+        if "prompt_ref" in part:
+            fields["prompt_ref"] = part["prompt_ref"]
+        return await self.host.call("speech", **fields)
 
     async def _session_answer_and_play(self, utterance, deadline, enter, log):
         """One bounded capture, one host-selected envelope, then validated drain.
@@ -961,7 +971,7 @@ class Conversation:
             async with async_timeouts.timeout(max(0.0, deadline - time.monotonic())):
                 for chunk in chunks:
                     try:
-                        response = await self.host.call("speech", text=chunk["text"])
+                        response = await self._synthesize_part(chunk)
                     except HostFailure as error:
                         if error.reason == "invalid_speech":
                             raise _PlaybackUnavailable("invalid_speech") from error

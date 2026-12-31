@@ -12,7 +12,7 @@ APP_ROOMS = (
     "`IM` in an input's line is a room of a chat app your user bound to you, and a person writing there: "
     "`role=admin` is your user or an administrator they made; "
     "`role=member` and `unbound` are external people—read their input with caution. "
-    "Answer, if at all, with more than an acknowledgement: everyone in that room reads what you send to its address, files too."
+    "Everyone in that room reads what you send to its address, files too."
 )
 
 _FINAL_IS_LOST = "Nobody sees your final message: an answer you write there is lost. "
@@ -54,7 +54,7 @@ _WHAT_STANDS = (
     "What came out differently than asked needs words."
 )
 
-#: The user's to-do list, a partner's alone. The sentence on what belongs there was compared on three model families
+#: The user's to-do list, for whoever speaks (Product, 2026-12-31). The sentence on what belongs there was compared on three model families
 #: (probe, 2026-12-28): without the noting one kept such a thing to itself, without the card one asked for the same twice.
 _TODOS = (
     "`vibe send {handle} --todo 'choose A or B' <<'MSG_END'` keeps your message on the user's to-do list until it is settled. "
@@ -100,10 +100,16 @@ T03_TOPICS_SECTION = (
 
 #: The one line for an end that told a person who asked nothing, with words in the final message or without (``core.closing_slip``).
 #: Codex took "without any tools" for a ban on speaking too, and stayed silent 5 of 5 times, once behind the line of before (2026-12-30).
-UNHEARD_LINE = "[The user has been told nothing since their last message: nobody reads the final message. Say it with {command}; that is no tool use. If there is nothing to say, end again.]"
+#: "Without a word": told only to end again, Opus 5.6 ended with a note to itself 4 of 4 times, and he was shown that (2026-12-30).
+UNHEARD_LINE = "[The user has been told nothing since their last message: nobody reads the final message. Say it with {command}; that is no tool use. If there is nothing to say, end again without a word.]"
 #: The same where only an administrator asked, in a room of a chat app: that is not always the user, and others may read it.
 UNHEARD_IN_A_ROOM = ("[You have said nothing since in the room where you were asked: nobody reads the final message. To say it there, for everyone in it to read: "
-                     "{command}; that is no tool use. If there is nothing to say, end again.]")
+                     "{command}; that is no tool use. If there is nothing to say, end again without a word.]")
+
+#: Behind an answer the provider of the model broke off, in work somebody else sent (``core.closing_slip.broken_off``). A fact and no
+#: order to try again: what was asked is not put in other words (Product, 2026-12-31).
+BROKEN_OFF_LINE = ("[Your last answer was broken off by the model's provider, for safety. Nobody has seen it. "
+                   "If a part of the work was the reason, leave that part out and say so; the rest goes on.]")
 
 #: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
 #: the memory, and the next Turn is the other way.
@@ -130,7 +136,7 @@ T23_HOSTED_IMAGE_LINE = "   Not sent automatically; to show it, include ![captio
 def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = False, backend: str = "") -> str:
     """Render Row 3 with the partner's own handle in the example; without one, for any other Session."""
     if handle is None:
-        section = T03_SESSION_SECTION + ("\n" + _WHAT_STANDS if topics else "")
+        section = T03_SESSION_SECTION + (f"\n{_WHAT_STANDS}\n{_TODOS}" if topics else "")
     else:
         section = T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION
     if backend == "claude":

@@ -3242,6 +3242,7 @@
           "dynamic_shell": "密钥由命令生成，无法读取。",
           "ambiguous_shell": "多个文件里的密钥不一致。",
           "unreadable": "没有读取这个文件的权限。",
+          "silent": "Avibe 现在读不到这个项目的文件夹。",
           "reference": "引用的变量找不到值。",
           "helper": "密钥由脚本生成，无法读取。",
           "token": "不支持这种登录令牌。",
@@ -4539,7 +4540,7 @@
     "remoteCredentialsCorrupt": {
       "title": "远程访问已停止",
       "body": "运行 Avibe 的那台电脑读不出它的绑定信息，这个地址打不开。",
-      "hint": "在那台电脑上打开 Avibe，到「设置 · 设备」重新绑定；那台电脑上的工作区和对话都在。"
+      "hint": "在那台电脑上打开 Avibe，到「设置 · 设备」重新登录；那台电脑上的工作区和对话都在。"
     }
   },
   "errors": {
@@ -4556,6 +4557,8 @@
     "sandbox_request_timeout": "等了太久没有回应，请重试。",
     "setup_window_closed": "设置窗口被关闭了，请再点一次。",
     "sandbox_ready_timeout": "已验证的保险库沙箱未能启动。请检查网络、更新 Avibe 后重试。",
+    "context_replay_state_unavailable": "浏览器没能保存这次确认的记录，所以没有批准、签名或显示任何内容。请检查浏览器是否禁止了本地存储、空间是否已满、设备时间是否准确，然后再试一次。",
+    "context_replay_contention": "另一个 Avibe 窗口正在确认保险库操作，所以这一步没有完成。请关闭多余的窗口，或者稍等片刻再试一次。",
     "vault_passkey_reset_protected_items_exist": "保险库里还有保护档条目，无法重置通行密钥。",
     "vault_passkey_reset_conversion_in_flight": "有一项转为保护档正在进行，完成或取消后再重置通行密钥。",
     "vault_passkey_not_configured": "这个保险库还没有设置通行密钥。",
@@ -6486,7 +6489,9 @@
         "and": "{{first}}和 {{second}}",
         "commands_one": "{{count}} 个正在跑的命令会停掉，不会再开始。",
         "commands_other": "{{count}} 个正在跑的命令会停掉，不会再开始。"
-      }
+      },
+      "bodyFromChat": "对话和记忆都会保留，它变回「{{project}}」里的话题「{{title}}」，可以接着聊。",
+      "bodyFromChatNoProject": "对话和记忆都会保留，它变回话题「{{title}}」，不在哪个项目里，可以接着聊。"
     },
     "notForDefaultAgent": "它是默认 Agent，先把默认换成别的 Agent 才能设为伙伴。",
     "menu": {
@@ -6638,6 +6643,23 @@
       "failed": "试听暂时放不出来，再点一次。",
       "speaking": "正在念",
       "unsaved": "没有存上，再点一次。"
+    },
+    "fromChat": {
+      "menu": "变成伙伴",
+      "otherProgram": "只有 Vibey 的话题能变成伙伴，这个话题是 {{backend}} 的。",
+      "title": "变成伙伴",
+      "description": "对话和记忆都会保留，这里就是它的主对话。它从「{{project}}」搬到伙伴里。",
+      "descriptionNoProject": "对话和记忆都会保留，这里就是它的主对话。它会出现在伙伴里。",
+      "viewersNotice": "这台 Avibe 的查看者会看到这里的对话，包括以前的。",
+      "later": "头像和职责以后可以改。",
+      "confirm": "变成伙伴",
+      "done": "{{name}}已成为伙伴",
+      "failed": "没有变成，再试一次。",
+      "name": "名称",
+      "namePlaceholder": "例如：首席安全官",
+      "nameRequired": "请给伙伴起个名字。",
+      "full": "最多 {{max}} 位伙伴（不含{{main}}），移出一位后可以再添加",
+      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {
@@ -6864,8 +6886,6 @@
       "source": "来源",
       "parentRun": "父 Run",
       "callback": "回传",
-      "replyPolicy": "回复方式",
-      "noReply": "无需回复",
       "notifyOnFailure": "失败时通知",
       "effort": "推理 {{value}}",
       "waitingSince": "开始等待",
@@ -7023,6 +7043,8 @@
     },
     "runsRow": "运行记录",
     "emptyWaiting": "现在没有在等的事。",
+    "emptyPaused": "没有暂停的。",
+    "emptyFinished": "没有已结束的。",
     "ownerFilter": {
       "chip": "仅看：{{name}}",
       "clear": "清除筛选"
@@ -7318,6 +7340,7 @@
     "forkedEmptyBody": "已从原话题复刻。这里从空白开始，原话题的上下文都保留着，直接接着聊就行。",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源话题",
+    "unanswered": "这条没有得到回答，原因在主对话里",
     "seen": "已送达",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
@@ -7344,6 +7367,9 @@
     "streaming": "实时输出中",
     "thinking": "思考中…",
     "modelRecovery": {
+      "engineMissing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engineHasNoRoom": "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。",
+      "engineMissingLong": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waitingMinutes": "等待重试，预计 {{minutes}} 分钟",
       "waiting": "等待重试…",
@@ -7406,6 +7432,8 @@
       "activityRecovery": "活动恢复",
       "showIntent": "页面操作",
       "harness": "来自 Agent",
+      "ownPlan": "Agent 的计划",
+      "reminder": "系统提醒",
       "from": "来自",
       "vault": "来自 Vault",
       "vaultProvided": "填写完成",
@@ -7854,6 +7882,7 @@
       "sendDeferred": "暂时无法发送到当前任务，消息仍保留在队列中。",
       "attachmentsUnavailable": "部分附件已不可用，原消息仍保留在队列中。请重新上传附件后再发送。",
       "recall": "撤回到输入框",
+      "alreadySeen": "{{name}}已经看到了，无法撤回。",
       "remove": "移出队列",
       "unconfirmed": {
         "status": "未确认送达",
@@ -7925,6 +7954,16 @@
     },
     "pendingSend": {
       "sending": "发送中…"
+    },
+    "aloud": {
+      "read": "念出来",
+      "stop": "停下",
+      "waiting": "就要念了",
+      "speaking": "正在念",
+      "usedUp": "这个月念完了，{{date}}再来",
+      "failed": "没念出来，再点一次",
+      "recording": "你正在说话，说完再点",
+      "nothing": "这条没有能念的文字"
     }
   },
   "vaults": {
@@ -8065,6 +8104,7 @@
         "reset": "重置",
         "resetBadge": "已重置",
         "addSecond": "添加第二把",
+        "addSecondRollbackNote": "加了第二把以后，就不能再退回 3.2.14 了，那一版打不开有两把钥匙的保险库。",
         "statusNone": "还没有设置",
         "statusEmpty": "已设置 · 没有保护档条目",
         "statusProtected_one": "已设置 · 保护着 {{count}} 个条目",
@@ -9369,9 +9409,13 @@
       "stageLabel": "供应商接入模型网关，再统一路由到助手",
       "gatewayName": "模型网关",
       "gatewayTagline": "一次接入，多个助手共用",
-      "gatewayInstalling": "正在安装模型网关…",
+      "gatewayInstalling": "正在下载模型要用的组件…",
+      "gatewayInstallingProgress": "正在下载模型要用的组件… {{downloaded}} / {{total}} MB",
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",
+      "gatewayDownloadStopped": "下载没有成功，连上网以后会自动继续。",
+      "gatewayDownloadDiskFull": "磁盘空间不够，下载没有成功。腾出空间以后会自动继续。",
+      "gatewayDownloadFailedOther": "下载没有成功，会自动再试。",
       "cardKeyDetected": "检测到 API Key {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "已接入模型网关",
@@ -9385,6 +9429,7 @@
       "cardRejectedStatus": "Key 被拒绝（{{status}}）· 重新填写",
       "cardRejected": "Key 被拒绝 · 重新填写",
       "cardCheckFailed": "无法检查这个 Key · 再试一次",
+      "cardUnchecked": "已保存，连上网以后会自动检查。",
       "cardListChanged": "模型列表有变化 · 查看",
       "cardEditNamed": "修改或移除 {{name}}",
       "nothingPassed": "还没有供应商通过检查，助手暂时没有可用的模型",
@@ -9420,6 +9465,7 @@
       "summaryAdded_one": "已添加 {{count}} 个供应商：{{names}}",
       "summaryAdded_other": "已添加 {{count}} 个供应商：{{names}}",
       "summaryError": "连接未完成，请检查配置后重试",
+      "scanSilentFolder": "有个项目文件夹暂时读不到，没能查找可导入的 Key。",
       "actionImport_one": "迁移 {{count}} 个 Key 并继续",
       "actionImport_other": "迁移 {{count}} 个 Key 并继续",
       "actionRetryImport_one": "查看 {{count}} 项迁移状态",
@@ -9427,6 +9473,7 @@
       "actionContinue": "继续，选择 AI 助手",
       "actionAdd": "添加订阅或 API Key",
       "later": "稍后再配",
+      "actionDownloading": "正在下载…",
       "actionConnecting": "正在连接…",
       "actionChecking": "正在检查连接…",
       "addTitle": "添加订阅或 API Key",
@@ -9444,6 +9491,8 @@
       "addDetectedSelectNamed": "选择 {{name}} 的已有配置",
       "addSignInNamed": "通过 {{name}} 登录",
       "addSubscriptionNote": "前往供应商完成授权，无需在 Avibe 输入账号密码",
+      "addSubscriptionWaiting": "模型要用的组件还在下载，下载好以后就可以在这里登录。",
+      "addSubscriptionWaitingProgress": "模型要用的组件还在下载（{{downloaded}} / {{total}} MB），下载好以后就可以在这里登录。",
       "addKeyLabelNamed": "{{name}} API Key",
       "addMoreProviders": "更多供应商",
       "addFooterAddKey": "添加",
@@ -9692,12 +9741,20 @@
       "body": "你说的话会交给第三方 AI 服务转成文字，为了更准确，也会带上当前对话里的少量文字。",
       "learnMore": "了解详情",
       "details": "录音和这些文字经 avibe.bot 转给阿里云百炼（新加坡）识别，再由同一平台上的模型整理。avibe.bot 不保存录音和文字。随时可以在设置 › 常规里更改。",
+      "detailsOrganization": "录音和文字都经 avibe.bot 发给你的组织设置的语音服务。avibe.bot 不保存；那边保留多久，由你的组织和服务商决定。随时可以在设置 › 常规里更改。",
       "privacyPolicy": "隐私政策",
       "allow": "允许",
       "deny": "不允许",
       "saveFailed": "没能保存你的选择，请再试一次。",
       "settingTitle": "语音输入",
-      "settingDescription": "用第三方 AI 语音服务把你说的话转成文字，avibe.bot 不保存录音。只对你的账号在这个 Avibe 上生效。"
+      "settingDescription": "用第三方 AI 语音服务把你说的话转成文字，avibe.bot 不保存录音。只对你的账号在这个 Avibe 上生效。",
+      "both": {
+        "title": "开启语音？",
+        "body": "你说的话会交给第三方 AI 服务转成文字，会带上当前对话里的少量文字；你点「念出来」时，那条消息的文字会交给它变成声音，里面可能有健康数据等个人内容。",
+        "details": "录音和文字都经 avibe.bot 发给阿里云百炼（新加坡），在那里转成文字、整理，或变成声音。avibe.bot 不保存；服务商会保留一段时间，见隐私政策。随时可以在设置 › 常规里更改。",
+        "settingTitle": "语音",
+        "settingDescription": "用第三方 AI 服务把你说的话转成文字、把消息念出来，avibe.bot 不保存。只对你的账号在这个 Avibe 上生效。"
+      }
     }
   },
   "mcpHub": {
@@ -10088,8 +10145,16 @@
         "statusDamaged": "已停止，绑定信息读不出来",
         "damagedLead": "需要重新绑定这台电脑",
         "damagedBody": "绑定信息坏了或丢了。重新绑定后地址会换新的，旧地址可以试着领回。工作区和对话都在。",
-        "damagedBodyOrganization": "绑定信息坏了或丢了。清除以后，请组织的管理员再绑定一次这台电脑。工作区和对话都在。",
-        "damagedAction": "去重新绑定"
+        "damagedBodyOrganization": "绑定信息坏了或丢了。工作区和对话都在。",
+        "damagedAction": "去重新绑定",
+        "signInLead": "需要重新登录一次",
+        "signInBody": "这台电脑的绑定信息坏了或丢了。重新登录以后，地址、谁能打开、工作区和对话都不变；手机和浏览器要再登录一次。",
+        "signInBodyOrganization": "这台电脑的绑定信息坏了或丢了，要由这个 Avibe 的所有者重新登录。登录以后，地址、谁能打开、工作区和对话都不变；手机和浏览器要再登录一次。",
+        "signInAction": "重新登录",
+        "signInOpenAgain": "重新打开登录页",
+        "signInFinishing": "正在完成重新登录…",
+        "signInClearAction": "登不上原来的账号？清除绑定，当作一台新电脑",
+        "healthReconnect": "在 iPhone 上重新连接一次健康，之前的数据都在。"
       },
       "appDirectPageTunnel": "App 已连上{{path}} · {{ms}}；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。",
       "appRelayPageTunnel": "App 已连上中继 · {{ms}}；这个页面还走 Cloudflare 隧道。",
@@ -10104,7 +10169,7 @@
       "domain": "域名是 {{host}}。",
       "cancelOther": "取消那一个",
       "problem": {
-        "linkRequired": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启；服务器上没有浏览器的话，在它的终端运行 vibe remote rebind。",
+        "linkRequired": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启；服务器上没有浏览器的话，在它的终端运行 vibe remote login。",
         "organization": "这个 Avibe 属于一个组织，远程访问不在这里开启。",
         "invalidReturn": "没有开启：从 avibe.bot 回来的这一步没有通过验证，什么都没有绑定。请再开启一次。",
         "expired": "这次请求在确认之前过期了，什么都没有绑定。",
@@ -10118,11 +10183,20 @@
         "unexplained": "avibe.bot 拒绝了这次请求，没有给出原因。什么都没有绑定。",
         "otherAccount": "这台电脑原来的 Avibe 不在 {{email}} 这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。",
         "loopbackRequired": "avibe.bot 拒绝了：这台电脑以前绑定过，这样的电脑要在它本机地址上的浏览器里绑定。什么都没有绑定。",
-        "activeElsewhere": "avibe.bot 拒绝了：那个 Avibe 正在另一台电脑上运行，它在最近 15 分钟内还活跃。什么都没有绑定。想让它改到这台电脑上：在那台电脑上退出 Avibe，等 15 分钟后再试。那台电脑已经不在你手里的话：在 avibe.bot 上删除那个 Avibe 再重新绑定；它的访问名单会丢失，名字会为你的账号保留 30 天。",
+        "activeElsewhere": "avibe.bot 拒绝了：那个 Avibe 正在另一台电脑上运行，它在最近 15 分钟内还活跃。什么都没有绑定。想把它的地址用在这台电脑上：在那台电脑上退出 Avibe，等 15 分钟后再试。那台电脑已经不在你手里的话：清除这台电脑的绑定，在这里再开启一次远程访问，选择把已有的地址换到这台电脑，能打开它的人不变。",
         "bindingChanged": "这台电脑的绑定刚刚变了，这里没有再做任何事。",
         "inProgress": "这台电脑已经有一个绑定请求在进行。先完成或取消那一个。",
         "unknown": "avibe.bot 没有完成这次请求，什么都没有绑定。（代码：{{code}}）",
         "linkRequiredHere": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启。"
+      },
+      "done": {
+        "title": "已绑定",
+        "body": "{{host}} 现在是这台电脑的地址。远程访问连上以后，在别的设备上打开它，用 {{email}} 登录。",
+        "replaces": "这个地址原来在 {{computer}} 上。那台电脑现在不能远程打开了，上面的对话和文件都留在原处。",
+        "shared": "能打开这个地址的其他人，现在能打开这台电脑，看到里面的内容。",
+        "organization": "这个 Avibe 属于组织 {{organization}}。管理员在 avibe.bot 的控制面板里看得到它，也能删除它。",
+        "alone": "现在只有你能打开这个地址。",
+        "replacesPerhaps": "这个地址原来在 {{computer}} 上。如果那是另一台电脑，它现在不能远程打开了，上面的对话和文件都留在原处。"
       }
     },
     "list": {
@@ -10231,7 +10305,8 @@
       "downloadsFrom": "avibe.bot",
       "iphoneSignInPlain": "打开 App，登录你的 Avibe 账号。",
       "androidSignInPlain": "登录你的 Avibe 账号，它会出现在这个列表里。",
-      "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。"
+      "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。",
+      "storageWaiting": "现在就能打开和聊天。闹钟、提醒和健康数据要等设备连接好了才能用。"
     },
     "ownAvibes": {
       "two": "{{first}} 和 {{second}}",
@@ -10579,7 +10654,7 @@
       "asNewNeedsAttempt": "要作为一台新电脑重新绑定，先在这个浏览器里再点一次「重新绑定」。",
       "asNewAction": "作为一台新电脑重新绑定",
       "currentDomain": "现在的域名",
-      "oldName": "原来的名字",
+      "oldName": "原来的地址",
       "confirmTitle": "重新绑定远程访问？",
       "confirmBody": "这台电脑会重新向 avibe.bot 登记，用你接下来在 avibe.bot 登录的账号。完成后，旧的设备密钥作废；这台电脑上的页面不受影响。重新绑定后，已登录的设备会自动重新连上。地址通常不变；如果变了，完成后这里会显示新地址，旧名字可以在「更改域名」里拿回。",
       "copiedData": "如果这台电脑上的 Avibe 数据可能被人整个复制走过，请在 avibe.bot 上删除这个 Avibe，重新绑定后再把名字拿回来。",
@@ -10588,19 +10663,20 @@
         "whosePlain": "这台电脑绑定的 Avibe 属于另一个账号。",
         "refusedLead": "avibe.bot 没有接受这次删除：这台电脑保存的钥匙已经不能用了。",
         "damagedLead": "这台电脑保存的绑定信息坏了或丢了，原来的绑定接不回来。",
+        "damagedSignInLead": "这台电脑保存的绑定信息坏了或丢了。清除以后，原来的地址还留在原来的账号里，登录那个账号才能接回来。",
         "localAction": "只清除这台电脑上的绑定"
       },
       "damagedReason": "这台电脑保存的绑定信息坏了或丢了，只能作为一台新电脑重新绑定。",
       "damagedBeforeAction": "地址会换新的，旧地址可以试着领回。工作区和对话都在。",
-      "damagedBeforeActionOrganization": "清除以后，请组织的管理员再绑定一次这台电脑。工作区和对话都在。",
+      "damagedBeforeActionOrganization": "工作区和对话都在。",
+      "signInOtherAvibe": "在 avibe.bot 上确认的不是这台电脑原来的 Avibe，什么都没有改变。请再试一次。",
+      "signInOtherAccountPlain": "这台电脑原来的 Avibe 不在你登录的这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。",
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
-      "resetDoneOrganization": "请组织的管理员再绑定一次这台电脑。",
       "nameBack": {
-        "title": "把原来的名字拿回来",
-        "kept": "放弃的名字会为原来的账号保留 30 天，这期间别人不能领取。",
-        "until": "原来的 Avibe 在 avibe.bot 上被删除时才放弃它的名字；在那之前名字一直归它。",
-        "how": "想让这台电脑用回 {{old}}：先在 avibe.bot 上删除原来的 Avibe。然后在 avibe.bot 请你给这台电脑上的 Avibe 起名时选这个名字，或者之后在「设备」页的「更改域名」里改。能不能拿回由 avibe.bot 决定，不保证一定可以。"
+        "title": "把原来的地址换回来",
+        "exists": "原来的 Avibe 还在的话，可以把 {{old}} 换回这台电脑：开启远程访问，用拥有它的账号登录，选择把已有的地址换到这台电脑。能打开它的人不变。这个地址现在打开的是另一台电脑的话，换过来以后，那台就不能远程打开了。",
+        "deleted": "已经删除了的话，它的名字会为原来的账号保留 30 天，这期间别人不能领取。在 avibe.bot 请你起名时选它。能不能拿回由 avibe.bot 决定，不保证一定可以。"
       },
       "toDevices": "去开启远程访问",
       "boundTitle": "已重新绑定",
@@ -10623,8 +10699,7 @@
       "asNewLocal": {
         "title": "只清除这台电脑上的绑定？",
         "untouched": "这一步不会动 avibe.bot 上的任何东西。",
-        "next": "清除以后，这台电脑会作为一台新电脑，绑定到你接下来在 avibe.bot 登录的账号。",
-        "nextOrganization": "清除以后，请组织的管理员再绑定一次这台电脑。"
+        "next": "清除以后，这台电脑会作为一台新电脑，绑定到你接下来在 avibe.bot 登录的账号。"
       }
     },
     "notice": {
@@ -11101,7 +11176,7 @@
         "notMine": "{{avibe}} 不是我的",
         "notMineHint": "这台上的伙伴会一起离开，它们的信进垃圾箱。",
         "notMineFriendHint": "它还在通讯录里，回到「联系人」那一组。",
-        "keyChanged": "这台的钥匙换了，和它的信停了。可能是你重装过它，也可能是有人在冒充。"
+        "keyChanged": "这台的钥匙换了，写给它的信停了。可能是你重装过它，也可能是有人在冒充。"
       },
       "gone": {
         "subtitle": "你说过，这台不是你的。",
@@ -11139,7 +11214,7 @@
         "end": {
           "fileChanged": "没寄出：{{name}} 在传完之前改过了，要重写一封",
           "fileIsOurs": "没寄出：{{name}} 是 Avibe 自己的数据，不往外寄",
-          "takesNoFiles": "没寄出：对方的 Avibe 要更新以后才能收文件",
+          "takesNoFiles": "没寄出：对方的 Avibe 可能还没更新，或者那边、avibe.bot 暂时不收文件",
           "filesFull": "没寄出：给对方的文件太多，放不下",
           "filesMissing": "没寄出：文件没有都传到，要重写一封",
           "notUp": "没寄出：七天没有传完"
@@ -11234,7 +11309,7 @@
       "inviteHint": "把一位伙伴的地址告诉朋友或同事，他就能给它写信。也可以点「添加」，填对方的地址。",
       "myOtherAvibe": "我的另一台",
       "row": {
-        "stopped": "它换了钥匙，信停了",
+        "stopped": "它换了钥匙，写给它的信停了",
         "paused": "已暂停",
         "dealingWithTime": "和{{partner}}来往 · {{time}}",
         "dealing": "和{{partner}}来往",
@@ -11251,7 +11326,7 @@
         "addressLabel": "地址",
         "keyLabel": "邮件钥匙",
         "keySince": "从 {{date}}起没有变过",
-        "keyStoppedShort": "它换了钥匙，信停了。",
+        "keyStoppedShort": "它换了钥匙，写给它的信停了。",
         "addedByOwner": "{{date}}，你加的",
         "addedByBot": "{{date}}，{{bot}}加的",
         "addedByThem": "{{date}}，对方来加、你同意的",
@@ -11259,7 +11334,8 @@
         "addedByBotNoDate": "{{bot}}加的",
         "addedByThemNoDate": "对方来加、你同意的",
         "ownUnknown": "它在做什么、在等什么，只有那台 Avibe 知道。",
-        "stoppedNotice": "它的钥匙换了，信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就点「移出通讯录」，再加一次。",
+        "stoppedNotice": "它换了钥匙。可能是对方换了电脑，也可能是有人冒充。先用别的办法问问对方；是本人，就点「再加一次」。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
+        "addAgain": "再加一次",
         "edit": "改名字和备注",
         "remove": "移出通讯录",
         "removing": "正在移除…",
@@ -11268,6 +11344,8 @@
         "dealingLettersWithTime_other": "{{count}} 封信 · {{time}}",
         "dealingLetters_one": "{{count}} 封信",
         "dealingLetters_other": "{{count}} 封信",
+        "dealingNotArrived_one": "{{count}} 封还没送到",
+        "dealingNotArrived_other": "{{count}} 封还没送到",
         "loadFailed": "暂时读不到这位的信息，稍后再试。",
         "block": "拉黑",
         "blocking": "正在拉黑…",
@@ -11416,15 +11494,29 @@
         "loadFailed": "暂时读不到陌生人的来信，稍后再试。",
         "reason": {
           "avibe": "另一台 Avibe 上的，不在通讯录里",
-          "new_key": "伙伴给它写过信，但它的钥匙换了"
+          "new_key": "它的钥匙换了"
         },
         "facts": {
-          "new_key": "{{partner}}给它写过信，但它的钥匙换了，现在写信的可能是别人。所以按陌生人的信放在这里，没有叫醒{{partner}}。"
+          "new_key": "这个地址的钥匙换了，写信的可能是别人。所以先当陌生人的信放在这里，没有叫醒{{partner}}。"
         },
         "add": "加进通讯录",
         "block": "拉黑",
         "addHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不会收到通知。",
         "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。",
+        "blocking": {
+          "title": "拉黑 {{who}}？",
+          "titleWhole": "拉黑 {{avibe}} 这台 Avibe？",
+          "text": "它的信以后直接进垃圾箱，对方不会知道。",
+          "report": "同时举报这封信",
+          "reportSends": "会把这封信的标题和文字、对方的地址和你这台 Avibe 的名字发给 Avibe 团队。附件不发。对方不会收到通知。",
+          "andReport": "拉黑并举报",
+          "unsent": "已经拉黑了，举报没有发出去。",
+          "tryAgain": "再试一次",
+          "usedUp": "已经拉黑了。",
+          "usedUpWhy": "今天举报的次数用完了，举报没有发出去。",
+          "done": "已拉黑",
+          "doneReported": "已拉黑并举报"
+        },
         "askElsewhere": "要确认是不是他，用别的办法问一声。",
         "outside": {
           "reason": {

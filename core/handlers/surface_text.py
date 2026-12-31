@@ -196,9 +196,16 @@ class TextConversation:
                 # Hand off once to the bounded Controller Delivery dispatcher.
                 # This callback never waits for a backend steer. Exact retries
                 # deduplicate there while an attempt is queued or in progress.
-                from core.bots import bot_session_id
+                from storage.agent_session_rows import bot_session_id_for_handle
+                from storage.db import get_cached_sqlite_engine
+
+                def _resolve_sid() -> str:
+                    with get_cached_sqlite_engine().connect() as conn:
+                        return bot_session_id_for_handle(conn, self.connection.link.bot)
+
                 try:
-                    response = await self.dispatch({"session_id": bot_session_id(self.connection.link.bot),
+                    sid = await asyncio.to_thread(_resolve_sid)
+                    response = await self.dispatch({"session_id": sid,
                                                     "user_message_id": state["delivery_id"]})
                     wake_failed = getattr(response, "status_code", 200) >= 400
                 except Exception:

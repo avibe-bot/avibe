@@ -101,7 +101,8 @@ test('a file that is gone ends in the card without a loop, and its button loads 
   await go(page, `/chat/${SESSION}`);
   await expect(card(page)).toBeVisible();
   await settled(page, chat);
-  expect(chat.failures).toBeLessThanOrEqual(3);
+  // Two tries, each at most the preload, the fetch that undoes its failure, and the import.
+  expect(chat.failures).toBeLessThanOrEqual(6);
 
   chat.broken = false;
   const document = page.waitForRequest((request) => request.resourceType() === 'document');
@@ -128,6 +129,27 @@ test('a reload while files are still on their way asks for none of them from the
   await page.reload();
   await expect(composer(page)).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test('a page pressed while a reload hangs opens once that reload is given up, without the card', async ({ page, browserName }) => {
+  test.skip(browserName !== 'webkit', 'only WebKit refuses a page its files while the next document is on its way');
+  await serveChat(page);
+  await noPrefetch(page);
+  await open(page, '/inbox');
+  await expect(page.getByRole('heading', { name: en.workbench.inbox.title })).toBeVisible();
+  let asked = 0;
+  await page.route((url) => url.pathname === '/', () => { asked += 1; });
+  await page.evaluate(() => { setTimeout(() => window.location.assign('/'), 0); });
+  await expect.poll(() => asked).toBe(1);
+
+  // While the next document is on its way WebKit fails every import at once.
+  await go(page, `/chat/${SESSION}`);
+  await page.waitForTimeout(2_500);
+  // Locators wait for the navigation to end; evaluate reads the page that is still here.
+  expect(await page.evaluate(() => document.body.innerText)).not.toContain(en.errorBoundary.chunkLoadTitle);
+  await page.evaluate(() => window.stop());
+  await expect(composer(page)).toBeVisible();
+  await expect(card(page)).toHaveCount(0);
 });
 
 test('Settings over a page opens again after its file failed once', async ({ page }) => {

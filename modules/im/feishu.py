@@ -1170,6 +1170,9 @@ class FeishuBot(BaseIMClient):
             logger.error("Error uploading markdown to Feishu: %s", exc)
             raise
 
+    def shows_title(self, title: str, file_path: str, *, is_image: bool) -> bool:
+        return not is_image  # A picture goes without any name.
+
     async def upload_file_from_path(
         self,
         context: MessageContext,
@@ -1215,7 +1218,7 @@ class FeishuBot(BaseIMClient):
 
             if not response.success():
                 raise SendRejected(f"Feishu file message failed: {response.msg}")
-            return response.data.get("message_id")
+            return (response.data or {}).get("message_id") or ""
         except Exception as exc:
             logger.error("Error uploading file to Feishu: %s", exc)
             raise
@@ -1264,7 +1267,7 @@ class FeishuBot(BaseIMClient):
 
             if not response.success():
                 raise SendRejected(f"Feishu image message failed: {response.msg}")
-            return response.data.get("message_id")
+            return (response.data or {}).get("message_id") or ""
         except Exception as exc:
             logger.error("Error uploading image to Feishu: %s", exc)
             raise

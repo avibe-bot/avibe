@@ -59,6 +59,8 @@ const answer = (status: number, body: object) => new Response(
 );
 /** The provider listed the key's models. */
 const listed = { [check]: answer(200, { source: { ...anthropicKey, state: savedKey.state, verification_pending: 'vp_anthropic' }, removed_hops: [], interrupted: [] }) };
+/** Offline/unreachable check: transport error without upstream status keeps the key unchecked. */
+const offlineUnchecked = { [check]: answer(502, { error: 'discovery_failed' }) };
 /** The provider refused the key itself. */
 const refused = { [check]: answer(502, { error: 'discovery_failed', detail: 'modelHub.errors.authentication_failed', upstream_status: 401 }) };
 /** The key works, but its new list drops a model Vibey routes to. */
@@ -88,6 +90,42 @@ const designFrames = frames([
     hover: undefined,
   }),
   screen('gateway-failed', '设置向导 · 模型供应商 · 模型网关未能启动', { health: 'down' }),
+  screen('gateway-downloading', '设置向导 · 模型供应商 · 正在下载组件（含进度）', {
+    sources: [],
+    health: 'not_installed',
+    verified: false,
+    downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+  }),
+  screen('gateway-downloading-phone', '设置向导 · 模型供应商 · 正在下载组件（手机，含进度）', {
+    sources: [],
+    health: 'not_installed',
+    verified: false,
+    downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+  }, { width: 390, height: 844 }),
+  screen('gateway-downloading-unknown', '设置向导 · 模型供应商 · 正在下载组件（未知大小）', {
+    sources: [],
+    health: 'installing',
+    verified: false,
+    downloadProgress: null,
+  }),
+  screen('gateway-downloading-unknown-phone', '设置向导 · 模型供应商 · 正在下载组件（手机，未知大小）', {
+    sources: [],
+    health: 'installing',
+    verified: false,
+    downloadProgress: null,
+  }, { width: 390, height: 844 }),
+  screen('gateway-download-stopped', '设置向导 · 模型供应商 · 组件下载中断', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+  }),
+  screen('gateway-download-stopped-phone', '设置向导 · 模型供应商 · 组件下载中断（手机）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+  }, { width: 390, height: 844 }),
   screen('phone', '设置向导 · 模型供应商 · 手机（一屏放下，操作栏固定在底部）', {}, { width: 390, height: 844 }),
   screen('empty-phone', '设置向导 · 模型供应商 · 还没有供应商（手机，可稍后再配）', { sources: [] }, { width: 390, height: 844 }),
   screen('key-checking', '设置向导 · 模型供应商 · 刚保存的 Key 正在检查', saved({ [check]: UNANSWERED })),
@@ -107,6 +145,136 @@ const designFrames = frames([
     hover: undefined,
   }),
   screen('key-rejected-phone', '设置向导 · 模型供应商 · Key 被拒绝（手机）', saved(refused), { width: 390, height: 844 }),
+  screen('add-waiting-subscription', '设置向导 · 模型供应商 · 下载中打开窗口（订阅页等待提示，含进度）', {
+    sources: [],
+    health: 'not_installed',
+    verified: false,
+    downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+  }, {
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
+  screen('add-waiting-subscription-phone', '设置向导 · 模型供应商 · 下载中打开窗口（订阅页等待提示，手机）', {
+    sources: [],
+    health: 'not_installed',
+    verified: false,
+    downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+  }, {
+    width: 390,
+    height: 844,
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
+  screen('add-waiting-subscription-unknown', '设置向导 · 模型供应商 · 下载中打开窗口（订阅页等待提示，无大小）', {
+    sources: [],
+    health: 'installing',
+    verified: false,
+    downloadProgress: null,
+  }, {
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
+  screen('add-waiting-subscription-stopped', '设置向导 · 模型供应商 · 下载中断打开窗口（订阅页离线提示，无转圈）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+  }, {
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
+  screen('add-waiting-subscription-stopped-phone', '设置向导 · 模型供应商 · 下载中断打开窗口（订阅页离线提示，手机）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+  }, {
+    width: 390,
+    height: 844,
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
+  screen('add-waiting-apikey', '设置向导 · 模型供应商 · 下载中打开窗口（API Key 可立即填写）', {
+    sources: [],
+    health: 'not_installed',
+    verified: false,
+    downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+  }, {
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]', '.setup-add-method:nth-child(2)'],
+    hover: undefined,
+  }),
+  screen('add-waiting-apikey-phone', '设置向导 · 模型供应商 · 下载中打开窗口（API Key 可立即填写，手机）', {
+    sources: [],
+    health: 'not_installed',
+    verified: false,
+    downloadProgress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+  }, {
+    width: 390,
+    height: 844,
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]', '.setup-add-method:nth-child(2)'],
+    hover: undefined,
+  }),
+  screen('key-unchecked', '设置向导 · 模型供应商 · 离线保存的 Key 待联网检查', {
+    sources: [savedKey],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    api: offlineUnchecked,
+  }),
+  screen('key-unchecked-phone', '设置向导 · 模型供应商 · 离线保存的 Key 待联网检查（手机）', {
+    sources: [savedKey],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    api: offlineUnchecked,
+  }, { width: 390, height: 844 }),
+  screen('gateway-download-disk-full', '设置向导 · 模型供应商 · 磁盘空间不够导致下载中断', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'disk_full',
+  }),
+  screen('gateway-download-disk-full-phone', '设置向导 · 模型供应商 · 磁盘空间不够导致下载中断（手机）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'disk_full',
+  }, { width: 390, height: 844 }),
+  screen('gateway-download-other', '设置向导 · 模型供应商 · 其他原因导致下载中断', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'other',
+  }),
+  screen('add-waiting-subscription-other', '设置向导 · 模型供应商 · 其他原因中断打开窗口（订阅页提示）', {
+    sources: [],
+    health: 'down',
+    verified: false,
+    errorReason: 'model_hub_engine_archive_download_failed',
+    downloadFailureCause: 'other',
+  }, {
+    click: [...toProviders, '.setup-provider-card[data-provider="openai"]'],
+    hover: undefined,
+  }),
+  screen('scan-silent-folder', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（已有供应商）', {
+    sources: [anthropicKey],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }),
+  screen('scan-silent-folder-phone', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（已有供应商，手机）', {
+    sources: [anthropicKey],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }, { width: 390, height: 844 }),
+  screen('scan-silent-folder-empty', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（未添加供应商）', {
+    sources: [],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }),
+  screen('scan-silent-folder-empty-phone', '设置向导 · 模型供应商 · 项目文件夹暂时读不到（未添加供应商，手机）', {
+    sources: [],
+    api: { '/api/models/migration/scan': answer(409, { error: 'migration_item_conflict' }) },
+  }, { width: 390, height: 844 }),
 ]);
 
 export default designFrames;

@@ -5,7 +5,7 @@ import { readHealthRequest } from '../../lib/healthRequests';
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, ChevronRight, Clock, GitFork, Info } from 'lucide-react';
 import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
@@ -273,6 +273,10 @@ export type MessageRowProps = {
   onOpenQuote?: (messageId: string, quotedId: string, words?: string, exact?: Passage) => void;
   /** The eyes on the reader's last message, once the instance has it; `live`: they have just been put there. */
   seen?: 'live' | 'still';
+  /** Somebody is at work in this chat, as far as the page can tell. Told only to the row with the eyes. */
+  seenAtWork?: boolean;
+  /** Nobody has answered it, for the work on it failed: the card that says why. */
+  unanswered?: WorkbenchMessage['unanswered'];
   // How the row enters: the handover fade when it replaces a skeleton.
   enterClassName?: string;
   // Told as a sending row goes without the server's row taking its place (the
@@ -322,6 +326,22 @@ function UnsentMark() {
       <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
       {t('chat.queue.unconfirmed.unsent')}
     </span>
+  );
+}
+
+/** Under his words in a topic when the work on them failed. The reason and "try again" stand once, in the main chat. */
+function UnansweredMark({ card }: { card: NonNullable<WorkbenchMessage['unanswered']> }) {
+  const { t } = useTranslation();
+  return (
+    <Link
+      data-unanswered=""
+      to={`/chat/${encodeURIComponent(card.session_id)}?msg=${encodeURIComponent(card.message_id)}`}
+      className="flex items-center justify-end gap-1.5 rounded text-right text-[12.5px] text-gold-ink hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:-my-3 max-md:min-h-11 md:text-[11.5px]"
+    >
+      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
+      {t('chat.unanswered')}
+      <ChevronRight aria-hidden className="-ml-1 size-3.5 shrink-0" />
+    </Link>
   );
 }
 
@@ -434,6 +454,8 @@ const MessageRowInner = memo(function MessageRowInner({
   onOpenQuote,
   onReact,
   seen,
+  seenAtWork,
+  unanswered,
   enterClassName,
   visitRevisions,
   onRevisionShown,
@@ -979,7 +1001,7 @@ const MessageRowInner = memo(function MessageRowInner({
           {quoteNode}
           {bodyNode}
           {attachmentsNode}
-          <MessageMarks own reactions={message.reactions} seen={seen} read={message.seen_read === true} onReact={reactHere} />
+          <MessageMarks own reactions={message.reactions} seen={seen} taken={Boolean(message.seen_at) && !message.seen_waits} atWork={seenAtWork} onReact={reactHere} />
         </div>
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
@@ -991,7 +1013,8 @@ const MessageRowInner = memo(function MessageRowInner({
           </div>
         ) : <WithTodoMarks messageId={message.id}>{senderHead ? null : time}</WithTodoMarks>}
         {message.unsent ? <UnsentMark />
-          : pending ? <UndeliveredMark /> : null}
+          : pending ? <UndeliveredMark />
+            : unanswered ? <UnansweredMark card={unanswered} /> : null}
       </div>
     );
     if (omitOuterWrapper) return userInner;
@@ -1182,7 +1205,7 @@ const MessageRowInner = memo(function MessageRowInner({
               onRevisionShown={onRevisionShown}
             />
           )}
-          <MessageMarks own={false} reactions={message.reactions} onReact={reactHere} />
+          <MessageMarks own={false} messageId={message.id} reactions={message.reactions} onReact={reactHere} />
           {isAgent && <WordMarks message={message} canReact={Boolean(onReact)} />}
         </div>
       ) : null}

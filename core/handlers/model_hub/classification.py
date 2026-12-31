@@ -91,11 +91,31 @@ _SURFACE_PATTERNS = re.compile(
 _MODEL_SURFACE_PATTERNS = re.compile(
     r"(?:model[_ -]?(?:(?:is[_ -]?)?not[_ -]?(?:found|available|accessible)|"
     r"does[_ -]?not[_ -]?exist)|"
-    r"unknown[_ -]?model|no[_ -]?such[_ -]?model)",
+    r"unknown[_ -]?model|no[_ -]?such[_ -]?model|^invalid[_ -]?model(?:[_ -]?(?:id|name))?$)",
     re.IGNORECASE,
 )
 MODEL_UNAVAILABLE_CODES = frozenset({"model_not_found", "unknown_model"})
-_MODEL_NOT_FOUND_ERROR_CODES = frozenset({"not_found_error"})
+# The kind of a 404, as providers and relays spell it. It does not say what was not found.
+_NOT_FOUND_KIND = re.compile(r"(?:resource[_ -]?)?not[_ -]?found(?:[_ -]?error)?")
+
+# Providers and gateways that call a model they do not serve a bad request say so only in words. These are statements
+# about the requested model (``\0``, its quotes taken off) that open the answer: neither a word such as "unsupported"
+# near its name nor the person's own text, which a provider may quote further on.
+_MODEL_MISSING_WORDS = re.compile(
+    r"(?:(?:the )?(?:requested )?model:? |the )?\0(?: model)? (?:is |was )?(?:(?:not found|not exist|does not exist|cannot be resolved|"
+    r"not supported (?:by any configured account|when using codex with a chatgpt account))\b|not a valid model(?: id)?\W*$)"
+    r"|(?:no such|unknown|invalid|not found the|no available (?:channel|account)s? for) model:? \0(?:\W*$|[.,;(]| (?:or|under) )"
+    r"|no endpoints found for \0\W*$"  # Not "... that support tool use": there the model is served.
+)
+# The whole answer of DeepSeek and Alibaba, SiliconFlow and Zhipu, which do not repeat the name.
+_MODEL_MISSING_ANSWER = re.compile(
+    r"model not exist\.?|model does not exist\. please check it carefully\.?|"
+    r"(?:\[1211\]\[)?模型不存在，请检查模型代码。?(?:\](?:\[\w+\])?)?"
+)
+
+# Google's whole answer when its own server loses a request for a moment: it names nothing, and the same request is
+# served seconds later. What is really missing there is named: "models/... is not found for API version ...".
+_PASSING_NOT_FOUND = "requested entity was not found."
 
 
 @dataclass(frozen=True)
@@ -284,14 +304,52 @@ def names_model_refusal(outcome: RawCallOutcome) -> bool:
 
     return machine_codes_name_model(outcome) or (
         outcome.http_status == 404
-        and any(code in _MODEL_NOT_FOUND_ERROR_CODES for code in machine_error_codes(outcome))
+        and any(_NOT_FOUND_KIND.fullmatch(code) for code in machine_error_codes(outcome))
+    )
+
+
+def _words_say_the_model_is_missing(outcome: RawCallOutcome) -> bool:
+    """Whether a request error states in words that this very model is not served, and no code of it says otherwise."""
+
+    if outcome.http_status not in (400, 404, 422) or not all(
+        code in ("invalid_request_error", "invalidparameter") or code.isdigit() or _NOT_FOUND_KIND.fullmatch(code)
+        for code in machine_error_codes(outcome)
+    ):
+        return False
+    said = " ".join(re.sub("[\"'`“”‘’\0]", "", outcome.upstream_detail or "").casefold().split())
+    if _MODEL_MISSING_ANSWER.fullmatch(said):
+        return True
+    model = re.escape((outcome.model_id or "").casefold())
+    # The name as a whole: not the "gpt-5" in "gpt-5.2", nor the free variant "...:free" of it.
+    return bool(model) and bool(_MODEL_MISSING_WORDS.match(re.sub(rf"(?<![\w./:-]){model}(?![\w/:-]|\.\w)", "\0", said)))
+
+
+def _model_is_what_was_not_found(outcome: RawCallOutcome) -> bool:
+    """A 404 can also mean a file, a container, a thread or an earlier response, and says so in a code of its own or
+    only in its text. It means the model when nothing but "not found" is coded and the text names this very model."""
+
+    codes = machine_error_codes(outcome)
+    return (
+        outcome.http_status == 404 and bool(codes) and all(_NOT_FOUND_KIND.fullmatch(code) for code in codes)
+        and bool(outcome.model_id) and outcome.model_id.casefold() in (outcome.upstream_detail or "").casefold()
+    )
+
+
+def _is_passing_not_found(outcome: RawCallOutcome) -> bool:
+    return (
+        outcome.kind is RawOutcomeKind.HTTP_ERROR and outcome.http_status == 404 and not outcome.stream_started
+        and all(
+            code in ("404", "invalid_request_error") or _NOT_FOUND_KIND.fullmatch(code)
+            for code in machine_error_codes(outcome)
+        )
+        and (outcome.upstream_detail or "").strip().casefold() == _PASSING_NOT_FOUND
     )
 
 
 def machine_codes_name_model(outcome: RawCallOutcome) -> bool:
     """Whether a machine code itself names the model as not served (``model_not_found``, ``unknown_model``)."""
 
-    return bool(_MODEL_SURFACE_PATTERNS.search(_error_text(outcome)))
+    return any(_MODEL_SURFACE_PATTERNS.search(code) for code in machine_error_codes(outcome))
 
 
 def _status_clears_request(http_status: int | None) -> bool:
@@ -353,13 +411,16 @@ def _classify_unstreamed(
     # Signed machine-code rows precede every transport and status heuristic,
     # except that a status clearing the request outranks the request family.
     before_output = outcome.kind is RawOutcomeKind.HTTP_ERROR and not outcome.stream_started
+    unoffered = before_output and (
+        machine_codes_name_model(outcome) or _model_is_what_was_not_found(outcome) or _words_say_the_model_is_missing(outcome)
+    )
     for code in machine_error_codes(outcome):
         machine_row = _MACHINE_ERROR_TAXONOMY.get(code)
         if machine_row is None:
             continue
         # A typed refusal names this model on this hop even behind a relay's
         # generic status/type. Prose and a generic not_found_error do not.
-        if before_output and code in MODEL_UNAVAILABLE_CODES:
+        if (before_output and code in MODEL_UNAVAILABLE_CODES) or (unoffered and machine_row.family == "request"):
             return ResolutionDecision("fallback", reason="model_unavailable", downstream_status=400)
         if code == "unknown_model" and outcome.stream_started:
             # This spelling previously used the model-pattern terminal path.
@@ -397,6 +458,9 @@ def _classify_unstreamed(
     # above can establish a Source-wide cause from a provider 403.
     if outcome.http_status == 403:
         return ResolutionDecision("fallback", reason="request_refused", downstream_status=400)
+
+    if unoffered:
+        return ResolutionDecision("fallback", reason="model_unavailable", downstream_status=400)
 
     error_text = _error_text(outcome)
     if not clears_request and (_SURFACE_PATTERNS.search(error_text) or names_model_refusal(outcome)):
@@ -464,6 +528,15 @@ def classify_outcome(
         # relay encodes a model refusal as a server error. Named auth/quota
         # failures retain their taxonomy; actual transport failures do too.
         return ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
+    if inventory_member and decision.action == "surface" and _is_passing_not_found(outcome):
+        # The Source lists the model, so this is a fault of the moment and says nothing about the Source.
+        return ResolutionDecision(
+            "fallback",
+            reason="server_error",
+            cooldown_seconds=_DROPPED_STREAM_RETRY_DELAYS[0],
+            retry_delays=_DROPPED_STREAM_RETRY_DELAYS,
+            write_health=False,
+        )
     if decision.reason == "server_error" and outcome.dropped_stream:
         # A dropped connection is not a provider outage: rest the Source only as after any other lost
         # connection, briefly before output and not at all after it (``_settle_fallback_source``).

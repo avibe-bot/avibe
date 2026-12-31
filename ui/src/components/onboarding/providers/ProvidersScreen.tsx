@@ -31,16 +31,29 @@ import { isImportableKey } from '@/components/settings/models/migrationScan';
 import type { GuardPlan } from '@/components/settings/models/GuardImpact';
 import { confirmGuardPlan, sendAgreed, unansweredRefusal } from '@/components/settings/models/guardedWrite';
 import { apiFailure, modelsApi, type SourceCreated } from '@/components/settings/models/modelsApi';
-import { foldRegionRead } from '@/components/settings/models/regionRead';
+import { foldRegionRead, readyRegion } from '@/components/settings/models/regionRead';
 import {
   installAndStartStep,
+  pollRuntimeStatus,
   resumeInstallAndStartRuntime,
+  runtimeDownloadFailureCause,
+  runtimeIsRunning,
+  runtimeNeedsDownload,
 } from '@/components/settings/models/runtimeLifecycle';
-import type { AgentBackend, AgentSupply, RuntimeDependency, Source } from '@/components/settings/models/types';
+import type {
+  AgentBackend,
+  AgentSupply,
+  RuntimeDependency,
+  RuntimeDownloadFailureCause,
+  RuntimeDownloadProgress,
+  Source,
+} from '@/components/settings/models/types';
 
 import { useOnboardingMotion } from '../motion';
 import {
   setupCanAttemptInstall,
+  setupHubAdmitsApiKey,
+  setupHubPendingInstall,
   setupNavigationReady,
   type SetupScreenHandle,
   type SetupScreenProps,
@@ -59,6 +72,7 @@ import {
   offeredImportKeys,
   gatewayEvidenceSettled,
   gatewayIntent,
+  isSilentFolderScanError,
   nothingPassed,
   pendingImportRows,
   providerAction,
@@ -66,6 +80,7 @@ import {
   providerSlots,
   providerSummary,
   reconcileSelection,
+  scanHasSilentFolder,
   slotSelected,
   sourceCheckFailure,
   sourceCheckKey,
@@ -74,6 +89,7 @@ import {
   suppliedModelCount,
   toggleSlotSelection,
   unlistedDetected,
+  usableSource,
   type ProviderSlot,
   type SourceCheck,
 } from './providerStage';
@@ -93,7 +109,7 @@ type GatewayRun =
   /** Nothing outstanding: either nothing has been attempted for the current
    *  authorization, or one is about to be armed for it. */
   | { kind: 'idle' }
-  | { kind: 'running'; step: 'install' | 'start' }
+  | { kind: 'running'; step: 'install' | 'start'; downloadProgress: RuntimeDownloadProgress | null }
   /**
    * Every step reported success, and the read this screen asked for on the strength
    * of that is outstanding. Kept apart from `idle` because success is not a claim
@@ -107,7 +123,7 @@ type GatewayRun =
    *  did, and is `null` where none did — every step reported success and the machine
    *  the shell then read still asks to be resumed. There is nothing to name there,
    *  and naming one would be a report of a failure that did not happen. */
-  | { kind: 'failed'; step: GatewayAdoptionFailure['step'] | null };
+  | { kind: 'failed'; step: GatewayAdoptionFailure['step'] | null; downloadFailureCause: RuntimeDownloadFailureCause | null };
 
 /** Everything the shell hands down that decides whether an attempt is authorized at
  *  all: the runtime read and the two configuration facts beside it. A retry holds the
@@ -165,6 +181,9 @@ const formatNames = (names: readonly string[], separator: string): string =>
  */
 export type ProvidersScreenProps = SetupScreenProps & {
   agentReads?: CollectionReadAuthority<AgentSupply[]>;
+  /** Publish a fresh runtime snapshot observed by background status polling back to
+   *  the shell so the shared runtime region updates without reloading `/api/config`. */
+  onRuntimeObserved?: (runtime: RuntimeDependency) => void;
   /**
    * Finish setup now, without a provider: the way out for someone who has no
    * subscription or key yet. The Wizard owns what finishing means; absent, the
@@ -182,6 +201,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     gatewayEnabled,
     runtimeRead,
     onRetrySetup,
+    onRuntimeObserved,
     flowState,
     setFlowState,
     onActionChange,
@@ -215,11 +235,31 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // exists, and only this read can answer that.
     const [sourceRead, setSourceRead] = React.useState<'reading' | 'unreadable' | 'read'>('reading');
     const [scanFailed, setScanFailed] = React.useState(false);
+    const [scanSilent, setScanSilent] = React.useState(false);
+    const [manualScanBusy, setManualScanBusy] = React.useState(false);
     // The sentence is about the picture, which either read can leave incomplete.
+    // A temporarily silent project folder wears its own quiet line and retry, not the red error.
     const supplyFailed = sourceRead === 'unreadable' || scanFailed;
     const [supplyToken, setSupplyToken] = React.useState(0);
+    const [scanToken, setScanToken] = React.useState(0);
+    const scanInFlightRef = React.useRef(false);
+    const scanSilentRef = React.useRef(false);
+    scanSilentRef.current = scanSilent;
     const [gatewayRun, setGatewayRun] = React.useState<GatewayRun>({ kind: 'idle' });
     const [gatewayToken, setGatewayToken] = React.useState(0);
+    // Latest runtime snapshot observed via passive status polling while waiting for
+    // a background fetch or retry to bring the engine up. Cleared whenever the shell
+    // hands down a new `runtimeRead` prop so the shell remains authoritative.
+    const [observedRuntime, setObservedRuntime] = React.useState<{
+      forRead: SetupScreenProps['runtimeRead'];
+      runtime: RuntimeDependency;
+    } | null>(null);
+    const activeObservedRuntime = observedRuntime?.forRead === runtimeRead
+      ? observedRuntime.runtime
+      : null;
+    const effectiveRuntimeRead = activeObservedRuntime !== null
+      ? readyRegion(activeObservedRuntime)
+      : runtimeRead;
     const [addDialog, setAddDialog] = React.useState<{ more: boolean; vendor: string | null } | null>(null);
     const [importOpen, setImportOpen] = React.useState(false);
     const [importFailed, setImportFailed] = React.useState(false);
@@ -235,22 +275,32 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
 
     const selection = flowState.providerSelection;
     const ready = setupNavigationReady(capability, gatewayEnabled);
-    const intent = gatewayIntent({ capability, gatewayEnabled, runtimeRead });
+    const intent = gatewayIntent({ capability, gatewayEnabled, runtimeRead: effectiveRuntimeRead });
+
+    // One scan view across slots, the Add dialog's Detected list, pending import
+    // rows, and the summary: while a project folder is silent, the server refuses
+    // every import (409), so the stage shows no stale detected offers while keeping
+    // the last whole scan's selection intact in `flowState` to restore on recovery.
+    const shownScan = scanSilent ? null : selection.scan;
+    const shownSelected = scanSilent ? [] : selection.selectedBackends;
 
     // One card per provider, and every key behind it is checked: the card stands for
     // the key that needs the person, so pressing it opens that key.
     const slots = React.useMemo(
-      () => providerSlots({ sources: byCheckAttention(sources, checks), scan: selection.scan }),
-      [sources, checks, selection.scan],
+      () => providerSlots({ sources: byCheckAttention(sources, checks), scan: shownScan }),
+      [sources, checks, shownScan],
     );
     const detected = React.useMemo(
-      () => unlistedDetected({ sources, scan: selection.scan }),
-      [sources, selection.scan],
+      () => unlistedDetected({ sources, scan: shownScan }),
+      [sources, shownScan],
     );
     // Against the Hub's own inventory: a key it is already supplying is not a batch
     // this screen should ask for, and the action continues instead of opening a review
     // of work that is done.
-    const pending = React.useMemo(() => pendingImportRows(selection), [selection]);
+    const pending = React.useMemo(
+      () => (scanSilent ? [] : pendingImportRows(selection)),
+      [scanSilent, selection],
+    );
     // ── Supply ──────────────────────────────────────────────────────────────
 
     // Whether the server's own row defaults have been honoured yet. A scan is nulled
@@ -301,12 +351,15 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
      * standing. That is also how coming back to this screen brings current server facts
      * rather than the ones it left behind.
      */
-    const observation = observationOf(foldRegionRead(runtimeRead, {
+    const currentRuntime = foldRegionRead(effectiveRuntimeRead, {
       loading: () => null,
       ready: (runtime) => runtime,
       unread: () => null,
       degraded: (stale) => stale,
-    }));
+    });
+    const observation = observationOf(currentRuntime);
+    // Own providers load independently of migration scan: a project folder that
+    // hangs for 10s (409) must never delay showing the person's own keys or `+` / Continue.
     React.useEffect(() => {
       if (!active || !ready) return;
       let cancelled = false;
@@ -316,61 +369,149 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       // `answeredRef`.
       if (answeredRef.current !== supplyToken) setSourceRead('reading');
       void (async () => {
-        // Settled independently, because they answer different questions. A scan that
-        // fails says nothing about the sources, and discarding a source list that did
-        // arrive would report providers that exist as providers that do not — leaving
-        // the action offering 「添加」 on a machine that already has credentials.
-        const [read, scan] = await Promise.allSettled([
-          sourceReads.refresh(),
-          modelsApi.scanMigration(),
-        ]);
-        if (cancelled) return;
-        // A stale source read is neither an answer nor a failure: a newer generation
-        // superseded it, and that newer one is what will settle this.
-        if (read.status === 'rejected') {
+        try {
+          const read = await sourceReads.refresh();
+          if (cancelled) return;
+          // A stale source read is neither an answer nor a failure: a newer generation
+          // superseded it, and that newer one is what will settle this.
+          if (read.kind === 'current') {
+            setSources(read.value);
+            setSourceRead('read');
+            answeredRef.current = supplyToken;
+          }
+        } catch {
+          if (cancelled) return;
           // Nothing is held now, so the next refresh is a read with no answer behind
           // it again and says so.
           answeredRef.current = null;
           setSourceRead('unreadable');
-        } else if (read.value.kind === 'current') {
-          setSources(read.value.value);
-          setSourceRead('read');
-          answeredRef.current = supplyToken;
         }
-        // Either failure is still a failure for the sentence: what the screen cannot
-        // report is exactly what it and its retry exist to say.
-        setScanFailed(scan.status === 'rejected');
-        if (scan.status === 'rejected') return;
-        const scanned = scan.value;
-        // Read outside the updater and written after it: an updater has to be pure,
-        // and one that flips this on its first call answers its own question
-        // differently on the second.
-        const first = !seededSelectionRef.current;
-        setFlowState((previous) => {
-          // The first scan has no prior consent to carry, so it opens on the
-          // server's own defaults — the same rows the shipped dialog opens ticked.
-          // Afterwards the selection is the person's, and survives only where this
-          // scan asks the same question the last one did.
-          const offer = offeredImportKeys({ scan: scanned, selectedBackends: [] });
-          const priorDismissed = isMigrationDismissed(offeredImportKeys(previous.providerSelection));
-          const dismissed = isMigrationDismissed(offer);
-          const defaults = defaultSelection(scanned).filter((backend) =>
-            !offer.some((item) => requiredBackends(scanned.items, [backend]).has(item.backend)
-              && isMigrationDismissed([item])));
-          const selectedBackends = first && previous.providerSelection.scan === null
-            ? defaults
-            : priorDismissed && !dismissed && previous.providerSelection.selectedBackends.length === 0
-              ? defaults
-              : reconcileSelection(
-                { scan: scanned, selectedBackends: previous.providerSelection.selectedBackends },
-                previous.providerSelection.scan,
-              );
-          return { ...previous, providerSelection: { scan: scanned, selectedBackends } };
-        });
-        seededSelectionRef.current = true;
       })();
       return () => { cancelled = true; };
-    }, [active, ready, observation, supplyToken, setFlowState, sourceReads]);
+    }, [active, ready, observation, supplyToken, sourceReads]);
+
+    // Migration scan runs beside the source list so a slow or silent project folder
+    // never blocks the user's own providers. A silent folder (409 or `.blocked.silent`)
+    // leaves `providerSelection` intact so a later whole scan restores prior ticks,
+    // shows a quiet non-red line, and retries automatically every 30s while visible.
+    React.useEffect(() => {
+      if (!active || !ready) return;
+      let cancelled = false;
+      scanInFlightRef.current = true;
+      void (async () => {
+        try {
+          const scanned = await modelsApi.scanMigration();
+          if (cancelled) return;
+          if (scanHasSilentFolder(scanned)) {
+            setScanFailed(false);
+            setScanSilent(true);
+            return;
+          }
+          setScanFailed(false);
+          setScanSilent(false);
+          // Read outside the updater and written after it: an updater has to be pure,
+          // and one that flips this on its first call answers its own question
+          // differently on the second.
+          const first = !seededSelectionRef.current;
+          setFlowState((previous) => {
+            // The first whole scan has no prior consent to carry, so it opens on the
+            // server's own defaults — the same rows the shipped dialog opens ticked.
+            // Afterwards the selection is the person's, and survives only where this
+            // scan asks the same question the last one did.
+            const offer = offeredImportKeys({ scan: scanned, selectedBackends: [] });
+            const priorDismissed = isMigrationDismissed(offeredImportKeys(previous.providerSelection));
+            const dismissed = isMigrationDismissed(offer);
+            const defaults = defaultSelection(scanned).filter((backend) =>
+              !offer.some((item) => requiredBackends(scanned.items, [backend]).has(item.backend)
+                && isMigrationDismissed([item])));
+            const selectedBackends = first && previous.providerSelection.scan === null
+              ? defaults
+              : priorDismissed && !dismissed && previous.providerSelection.selectedBackends.length === 0
+                ? defaults
+                : reconcileSelection(
+                  { scan: scanned, selectedBackends: previous.providerSelection.selectedBackends },
+                  previous.providerSelection.scan,
+                );
+            return { ...previous, providerSelection: { scan: scanned, selectedBackends } };
+          });
+          seededSelectionRef.current = true;
+        } catch (error) {
+          if (cancelled) return;
+          if (isSilentFolderScanError(error) || scanSilentRef.current) {
+            // Once a folder has gone silent, preserve suppression and the 30s
+            // recovery cadence across transient errors until a whole scan succeeds.
+            setScanFailed(false);
+            setScanSilent(true);
+          } else {
+            setScanFailed(true);
+          }
+        } finally {
+          if (!cancelled) {
+            scanInFlightRef.current = false;
+            setManualScanBusy(false);
+          }
+        }
+      })();
+      return () => {
+        cancelled = true;
+        scanInFlightRef.current = false;
+      };
+    }, [active, ready, observation, supplyToken, scanToken, setFlowState]);
+
+    // While a project folder is temporarily unreadable, re-scan calmly every 30s
+    // while the page is open and in the foreground, so the quiet line clears by
+    // itself once the disk or folder answers again.
+    React.useEffect(() => {
+      if (!active || !ready || !scanSilent) return;
+      const SCAN_RETRY_INTERVAL_MS = 30_000;
+      let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+      let hiddenSince: number | null = null;
+      const isHidden = (): boolean =>
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const clearTimer = () => {
+        if (timer !== undefined) {
+          globalThis.clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      const triggerScan = () => {
+        if (!scanInFlightRef.current) {
+          setScanToken((token) => token + 1);
+        }
+      };
+      const schedule = () => {
+        clearTimer();
+        if (isHidden()) return;
+        timer = globalThis.setTimeout(() => {
+          timer = undefined;
+          triggerScan();
+          schedule();
+        }, SCAN_RETRY_INTERVAL_MS);
+      };
+      const onVisibilityChange = () => {
+        if (isHidden()) {
+          hiddenSince = Date.now();
+          clearTimer();
+        } else {
+          const elapsed = hiddenSince !== null ? Date.now() - hiddenSince : 0;
+          hiddenSince = null;
+          if (elapsed >= SCAN_RETRY_INTERVAL_MS) {
+            triggerScan();
+          }
+          schedule();
+        }
+      };
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
+      if (isHidden()) {
+        hiddenSince = Date.now();
+      } else {
+        schedule();
+      }
+      return () => {
+        clearTimer();
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
+      };
+    }, [active, ready, scanSilent]);
 
     // ── Gateway ─────────────────────────────────────────────────────────────
 
@@ -398,6 +539,14 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // attempt that is still in flight.
     const refreshRuntimeRef = React.useRef(onRetrySetup);
     refreshRuntimeRef.current = onRetrySetup;
+    const runtimeObservedRef = React.useRef(onRuntimeObserved);
+    runtimeObservedRef.current = onRuntimeObserved;
+    const currentRuntimeRef = React.useRef<RuntimeDependency | null>(currentRuntime);
+    currentRuntimeRef.current = currentRuntime;
+    const runtimeReadRef = React.useRef(runtimeRead);
+    runtimeReadRef.current = runtimeRead;
+    const gatewayRunRef = React.useRef(gatewayRun);
+    gatewayRunRef.current = gatewayRun;
 
     const resumeStep = intent.kind === 'resume' ? intent.step : null;
     // The snapshot the step was read from, held for the same reason the callbacks are:
@@ -418,7 +567,11 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       if (runtime === null) return;
       attemptedRef.current = gatewayToken;
       const superseded = () => attemptedRef.current !== gatewayToken;
-      setGatewayRun({ kind: 'running', step: resumeStep });
+      setGatewayRun({
+        kind: 'running',
+        step: resumeStep === 'install' || runtimeNeedsDownload(runtime) ? 'install' : 'start',
+        downloadProgress: runtime.status.download_progress ?? null,
+      });
       void (async () => {
         try {
           // The engine first, and on its own. `resumeGatewayAdoption` is named for
@@ -432,11 +585,21 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             // Install and start are one press and two waits; the helper reports the
             // crossing, so the card can say which one it is in.
             const step = installAndStartStep(value);
-            if (!superseded() && step !== 'complete') setGatewayRun({ kind: 'running', step });
+            if (!superseded() && step !== 'complete') {
+              setGatewayRun({
+                kind: 'running',
+                step: runtimeNeedsDownload(value) ? 'install' : step,
+                downloadProgress: value.status.download_progress ?? null,
+              });
+            }
           });
           if (superseded()) return;
           if (started.failedStep !== null) {
-            setGatewayRun({ kind: 'failed', step: started.failedStep });
+            setGatewayRun({
+              kind: 'failed',
+              step: started.failedStep,
+              downloadFailureCause: runtimeDownloadFailureCause(started.runtime, started.error),
+            });
             // A failed install or start changed supervisor health; the shell's read
             // still describes the health it had before the attempt.
             refreshRuntimeRef.current();
@@ -456,7 +619,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             // ends the attempt: the refresh below is this screen asking a question,
             // and the read it is asking about is by definition the next one.
             ? { kind: 'settled', against: evidenceRef.current }
-            : { kind: 'failed', step: outcome.failure.step });
+            : { kind: 'failed', step: outcome.failure.step, downloadFailureCause: null });
           // The engine moved; the shell's read still describes where it was. Asking
           // for that read again is what turns the card from 「正在启动」 to 「运行中」
           // and unblocks Continue — without it the attempt succeeds and the screen
@@ -465,7 +628,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           // And an engine that just came up can answer reads that failed before it did.
           if (outcome.ok) setSupplyToken((token) => token + 1);
         } catch {
-          if (!superseded()) setGatewayRun({ kind: 'failed', step: 'read' });
+          if (!superseded()) setGatewayRun({ kind: 'failed', step: 'read', downloadFailureCause: null });
         }
       })();
     }, [active, resumeStep, gatewayToken, agentReads]);
@@ -476,11 +639,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // the same snapshot, ahead of the shell and on evidence already known to be stale.
     const [resumeRequested, setResumeRequested] = React.useState(false);
     const requestedAgainstRef = React.useRef<GatewayEvidence | null>(null);
+    const autoStartAttemptedRef = React.useRef(false);
 
     const retryGateway = React.useCallback(() => {
       // One owner at a time: an attempt that has not reported still owns the engine, and
       // a second press over it is a second install or start on the same machine.
       if (gatewayRun.kind === 'running') return;
+      autoStartAttemptedRef.current = false;
       requestedAgainstRef.current = { runtimeRead, gatewayEnabled, capability };
       setResumeRequested(true);
       // The shell owns the authoritative read. Asking for it is all this does.
@@ -517,7 +682,9 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     React.useEffect(() => {
       if (gatewayRun.kind !== 'settled') return;
       if (!gatewayReadAnswered(gatewayRun.against, { runtimeRead, gatewayEnabled, capability })) return;
-      setGatewayRun(resumeStep === null ? { kind: 'idle' } : { kind: 'failed', step: null });
+      setGatewayRun(resumeStep === null
+        ? { kind: 'idle' }
+        : { kind: 'failed', step: null, downloadFailureCause: runtimeDownloadFailureCause(currentRuntimeRef.current) });
     }, [gatewayRun, runtimeRead, gatewayEnabled, capability, resumeStep]);
 
     // Supply recovers on its own, because its failures are reads: a source list or a
@@ -525,24 +692,94 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // neither caused that nor can fix it. Rearming an install from it would be a server
     // mutation nobody asked for.
     const retrySupply = React.useCallback(() => setSupplyToken((token) => token + 1), []);
+    const retryScan = React.useCallback(() => {
+      // Pressing Retry while an automatic background scan is already running joins
+      // that in-flight scan and shows busy until it settles, rather than ignoring the press.
+      setManualScanBusy(true);
+      if (!scanInFlightRef.current) setScanToken((token) => token + 1);
+    }, []);
 
-    const gatewayBusy = gatewayRun.kind === 'running';
-    const gatewayPhase: GatewayPhase = gatewayBusy
-      ? (gatewayRun.step === 'install' ? 'installing' : 'starting')
-      : intent.kind === 'running'
-        ? 'running'
-        : gatewayRun.kind === 'failed'
-          ? 'failed'
-          : intent.kind === 'unsupported'
-            ? 'unsupported'
-            // A read this screen could not make wears the same not-ready line and the
-            // same retry as an attempt that failed. The contract asks for exactly
-            // that — the runtime-unread copy with retry, never the unsupported
-            // notice — and the alternative is the idle card, which says the engine is
-            // fine while Continue stays disabled for a reason nothing on screen gives.
-            : intent.kind === 'unreadable'
-              ? 'failed'
-              : 'idle';
+    const liveDownloadProgress = gatewayRun.kind === 'running'
+      ? gatewayRun.downloadProgress
+      : (currentRuntime?.status.download_progress ?? null);
+    // A non-null `download_progress` means a fetch is running on the server right now,
+    // whatever `status.health` says (the startup fetch keeps `health` unchanged so turns
+    // and updates do not stall on `installing`).
+    const gatewayBusy = gatewayRun.kind === 'running' || liveDownloadProgress !== null;
+    const gatewayPhase: GatewayPhase = liveDownloadProgress !== null
+      ? 'installing'
+      : gatewayRun.kind === 'running'
+        ? (gatewayRun.step === 'install' ? 'installing' : 'starting')
+        : intent.kind === 'running'
+          ? 'running'
+          : gatewayRun.kind === 'failed'
+            ? 'failed'
+            : intent.kind === 'unsupported'
+              ? 'unsupported'
+              // A read this screen could not make wears the same not-ready line and the
+              // same retry as an attempt that failed. The contract asks for exactly
+              // that — the runtime-unread copy with retry, never the unsupported
+              // notice — and the alternative is the idle card, which says the engine is
+              // fine while Continue stays disabled for a reason nothing on screen gives.
+              : intent.kind === 'unreadable'
+                ? 'failed'
+                : 'idle';
+    const gatewayDownloadFailureCause: RuntimeDownloadFailureCause | null = gatewayPhase === 'failed'
+      ? ((gatewayRun.kind === 'failed' ? gatewayRun.downloadFailureCause : null)
+        ?? runtimeDownloadFailureCause(currentRuntime))
+      : null;
+    const gatewayDownloadStopped = gatewayDownloadFailureCause !== null;
+
+    // Passive recovery polling: when the card is waiting or red (for example after an
+    // offline download stopped while the server keeps retrying in the background),
+    // reuse `pollRuntimeStatus` (paused when hidden) so the card follows live progress
+    // and turns ready with the primary action enabled as soon as the engine is up,
+    // without a click or a reload.
+    const shouldPollRuntime = active
+      && ready
+      && !resumeRequested
+      && gatewayRun.kind !== 'running'
+      && intent.kind !== 'running'
+      && intent.kind !== 'unsupported'
+      && currentRuntime?.enabled !== false;
+    const pollIntervalMs = liveDownloadProgress !== null ? 2_000 : 5_000;
+    React.useEffect(() => {
+      if (!shouldPollRuntime) return undefined;
+      return pollRuntimeStatus(modelsApi, (nextRuntime) => {
+        setObservedRuntime({ forRead: runtimeReadRef.current, runtime: nextRuntime });
+        runtimeObservedRef.current?.(nextRuntime);
+        if (nextRuntime.status.download_progress != null) {
+          autoStartAttemptedRef.current = false;
+        }
+        if (runtimeIsRunning(nextRuntime)) {
+          autoStartAttemptedRef.current = false;
+          setGatewayRun({ kind: 'idle' });
+        } else if (
+          nextRuntime.status.download_progress == null
+          && nextRuntime.status.verified
+          && (
+            nextRuntime.status.health === 'not_started'
+            || (
+              nextRuntime.status.health === 'down'
+              && gatewayRunRef.current.kind === 'failed'
+              && gatewayRunRef.current.downloadFailureCause !== null
+            )
+          )
+          && !autoStartAttemptedRef.current
+        ) {
+          autoStartAttemptedRef.current = true;
+          setGatewayRun((previous) => (previous.kind === 'failed' ? { kind: 'idle' } : previous));
+          setGatewayToken((token) => token + 1);
+        } else if (nextRuntime.status.download_progress == null) {
+          const nextCause = runtimeDownloadFailureCause(nextRuntime);
+          if (nextCause !== null) {
+            setGatewayRun((previous) => (previous.kind === 'failed' && previous.downloadFailureCause !== nextCause
+              ? { ...previous, downloadFailureCause: nextCause }
+              : previous));
+          }
+        }
+      }, pollIntervalMs, { pauseWhenHidden: true });
+    }, [shouldPollRuntime, pollIntervalMs]);
 
     // ── Write admission ─────────────────────────────────────────────────────
 
@@ -567,7 +804,14 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // engine, and with the configuration enabled, writing to it is fine. That
     // boundary is about installing, not about writing.
     const hubAdmitted = ready && intent.kind === 'running';
+    const enginePendingInstall = ready && !hubAdmitted && setupHubPendingInstall(effectiveRuntimeRead);
+    const apiKeyPendingInstall = ready && !hubAdmitted && setupHubAdmitsApiKey(effectiveRuntimeRead);
     const writeAdmitted = active && hubAdmitted && !gatewayBusy && !verifying;
+    // API keys do not need the engine to save, edit, remove, or list models:
+    // `+` and `Add more` always open while a supported engine is downloading or
+    // waiting to retry a stopped download (including disk full, while Continue
+    // stays gated on `enginePendingInstall`).
+    const apiKeyAdmitted = active && ready && (hubAdmitted || apiKeyPendingInstall) && !verifying;
 
     // The one write on this screen that installs. `apply_native_migration` ensures the
     // runtime dependency before it touches a credential, and it does so unconditionally
@@ -581,12 +825,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // boundary is about installing one, and this is the only button behind which an
     // install is still waiting to happen.
     const migrationAdmitted = writeAdmitted
-      && setupCanAttemptInstall(capability, gatewayEnabled, runtimeRead);
+      && !scanSilent
+      && setupCanAttemptInstall(capability, gatewayEnabled, effectiveRuntimeRead);
 
     const openAdd = React.useCallback((more: boolean, vendor: string | null) => {
-      if (!writeAdmitted || sourceRead !== 'read') return;
+      if (!apiKeyAdmitted || sourceRead !== 'read') return;
       setAddDialog({ more, vendor });
-    }, [writeAdmitted, sourceRead]);
+    }, [apiKeyAdmitted, sourceRead]);
 
     // The takeover reads the machine for itself, and can take over a credential an
     // unreadable inventory knows nothing about; an unread source list is no reason to
@@ -624,6 +869,17 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       }
     }, [sourceReads]);
 
+    const dialogOpenRef = React.useRef(false);
+    dialogOpenRef.current = addDialog !== null || importOpen || editing !== null;
+    const activeRef = React.useRef(active);
+    activeRef.current = active;
+    const offlineSuspected = gatewayDownloadFailureCause === 'offline'
+      || (enginePendingInstall && liveDownloadProgress === null)
+      || (typeof navigator !== 'undefined' && navigator.onLine === false);
+    const offlineSuspectedRef = React.useRef(offlineSuspected);
+    offlineSuspectedRef.current = offlineSuspected;
+    const lateRetryInFlightRef = React.useRef(new Set<string>());
+
     // Saving a key does not ask the provider about it, so a refused key would look
     // exactly like a working one until the next screen came up empty. Listing its
     // models is free and answers that, so every staged key nothing has answered for
@@ -631,10 +887,19 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     //
     // `agreed` is a list change the person confirmed from the card: the listing is
     // sent again with that plan, and a refusal the plan does not cover is asked again.
-    const runCheck = React.useCallback(async (source: Source, agreed: GuardPlan | null = null) => {
+    const runCheck = React.useCallback(async (
+      source: Source,
+      agreed: GuardPlan | null = null,
+      options?: { fromLateRetry?: boolean },
+    ) => {
       const key = sourceCheckKey(source);
-      checkedRef.current.add(key);
-      setChecks((previous) => new Map(previous).set(key, { kind: 'checking' }));
+      if (options?.fromLateRetry) {
+        if (lateRetryInFlightRef.current.has(key)) return;
+        lateRetryInFlightRef.current.add(key);
+      } else {
+        checkedRef.current.add(key);
+        setChecks((previous) => new Map(previous).set(key, { kind: 'checking' }));
+      }
       let result: SourceCheck;
       try {
         const refreshed = await sendAgreed(agreed !== null, agreed, (plan) =>
@@ -642,45 +907,157 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
         result = { kind: 'connected', models: suppliedModelCount(refreshed.source) };
       } catch (error) {
         const plan = unansweredRefusal(error, agreed !== null, agreed);
-        result = plan ? { kind: 'changed', plan } : sourceCheckFailure(apiFailure(error));
+        result = plan
+          ? { kind: 'changed', plan }
+          : sourceCheckFailure(apiFailure(error), {
+            unverifiedApiKey: source.kind === 'api_key' && Boolean(source.verification_pending),
+            offlineSuspected: offlineSuspectedRef.current,
+          });
+      } finally {
+        if (options?.fromLateRetry) {
+          lateRetryInFlightRef.current.delete(key);
+        }
       }
       setChecks((previous) => new Map(previous).set(key, result));
       // The listing rewrote the source's state either way; the stage reads it back.
       await readBack();
+      // If a late automatic check finds a previously unchecked key was rejected, tell
+      // the person at once with the key field open to type it again.
+      if (
+        options?.fromLateRetry
+        && result.kind === 'rejected'
+        && activeRef.current
+        && !dialogOpenRef.current
+      ) {
+        setEditing(source.id);
+      }
     }, [readBack]);
 
-    const checkable = active && hubAdmitted && sourceRead === 'read' && !verifying;
+    const sourceCanCheck = React.useCallback((source: Source): boolean => (
+      source.kind === 'api_key' ? (hubAdmitted || apiKeyPendingInstall) : hubAdmitted
+    ), [hubAdmitted, apiKeyPendingInstall]);
+
+    const checkable = active && sourceRead === 'read' && !verifying;
     React.useEffect(() => {
       if (!checkable) return;
       for (const source of sources) {
-        if (!stagedSource(source) || !sourceNeedsCheck(source)) continue;
+        if (!stagedSource(source) || !sourceNeedsCheck(source) || !sourceCanCheck(source)) continue;
         if (checkedRef.current.has(sourceCheckKey(source))) continue;
         void runCheck(source);
       }
-    }, [checkable, sources, runCheck]);
+    }, [checkable, sources, sourceCanCheck, runCheck]);
 
     /** The check a card shows: its own answer, or 「checking」 for one about to start. */
     const checkFor = (source: Source | undefined): SourceCheck | undefined => {
       if (!source) return undefined;
       const held = checks.get(sourceCheckKey(source));
       if (held) return held;
-      return hubAdmitted && sourceNeedsCheck(source) ? { kind: 'checking' } : undefined;
+      return sourceCanCheck(source) && sourceNeedsCheck(source) ? { kind: 'checking' } : undefined;
     };
-    const checking = hubAdmitted && sources.some((source) =>
+    const checking = sources.some((source) =>
       stagedSource(source) && checkFor(source)?.kind === 'checking');
+    const uncheckedSources = React.useMemo(() => sources.filter((source) => (
+      stagedSource(source)
+      && source.kind === 'api_key'
+      && sourceCanCheck(source)
+      && checks.get(sourceCheckKey(source))?.kind === 'unchecked'
+    )), [sources, checks, sourceCanCheck]);
+    const uncheckedSourcesRef = React.useRef(uncheckedSources);
+    uncheckedSourcesRef.current = uncheckedSources;
+
+    // Automatic late check for keys saved without a net: every 30 s while the page
+    // is active and visible, and at once when the browser reports it is back online.
+    // Never polls while hidden in the background.
+    const hasUnchecked = active && sourceRead === 'read' && !verifying && uncheckedSources.length > 0;
+    React.useEffect(() => {
+      if (!hasUnchecked) return undefined;
+      const CHECK_INTERVAL_MS = 30_000;
+      let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+      let pendingVisibleCheck = false;
+      const isHidden = (): boolean =>
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const clearTimer = () => {
+        if (timer !== undefined) {
+          globalThis.clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      const triggerCheck = () => {
+        if (isHidden()) {
+          pendingVisibleCheck = true;
+          return;
+        }
+        pendingVisibleCheck = false;
+        for (const source of uncheckedSourcesRef.current) {
+          void runCheck(source, null, { fromLateRetry: true });
+        }
+      };
+      const schedule = () => {
+        clearTimer();
+        if (isHidden()) return;
+        timer = globalThis.setTimeout(() => {
+          timer = undefined;
+          triggerCheck();
+          schedule();
+        }, CHECK_INTERVAL_MS);
+      };
+      const onOnline = () => {
+        clearTimer();
+        triggerCheck();
+        schedule();
+      };
+      const onVisibilityChange = () => {
+        if (isHidden()) {
+          clearTimer();
+        } else if (pendingVisibleCheck) {
+          triggerCheck();
+          schedule();
+        } else {
+          schedule();
+        }
+      };
+      if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
+      schedule();
+      return () => {
+        clearTimer();
+        if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
+      };
+    }, [hasUnchecked, runCheck]);
+
+    const hasCheckedSource = sourceRead === 'read' && sources.some((source) => {
+      if (!stagedSource(source) || !usableSource(source)) return false;
+      const check = checkFor(source);
+      if (check?.kind === 'connected') return check.models > 0;
+      if (check?.kind === 'changed') return suppliedModelCount(source) > 0;
+      if (check?.kind === 'checking' || check?.kind === 'unchecked' || check?.kind === 'rejected' || check?.kind === 'failed') {
+        return false;
+      }
+      return !sourceNeedsCheck(source);
+    });
+    const hasUncheckedOnly = hasSource
+      && !hasCheckedSource
+      && sources.some((source) => stagedSource(source) && checkFor(source)?.kind === 'unchecked');
+
     const editingSource = editing === null ? null : sources.find((source) => source.id === editing) ?? null;
     const openEdit = React.useCallback((id: string) => {
-      if (!writeAdmitted || sourceRead !== 'read') return;
+      const target = sources.find((source) => source.id === id);
+      const allowed = target?.kind === 'api_key' ? apiKeyAdmitted : writeAdmitted;
+      if (!allowed || sourceRead !== 'read') return;
       setEditing(id);
-    }, [writeAdmitted, sourceRead]);
+    }, [apiKeyAdmitted, writeAdmitted, sourceRead, sources]);
 
     const action = providerAction({
       pendingCount: pending.length,
       importFailed,
       supply: sourceRead === 'read'
-        ? { kind: 'read', hasSource }
+        ? { kind: 'read', hasSource, hasCheckedSource, hasUncheckedOnly }
         : { kind: sourceRead },
       gatewayBusy,
+      gatewayDownloading: gatewayPhase === 'installing',
+      enginePendingInstall,
+      apiKeyAdmitted: hubAdmitted || apiKeyPendingInstall,
       // The same admission the dialogs are opened and submitted against, so the footer
       // cannot reach a write the rest of the screen refuses. `gatewayBusy` and
       // `verifying` are answered earlier in that ordering and stay separate facts.
@@ -778,19 +1155,34 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // ── Sentence ────────────────────────────────────────────────────────────
 
     const summary = providerSummary({
-      scan: selection.scan,
+      scan: shownScan,
       sources,
-      selected: selection.selectedBackends,
+      selected: shownSelected,
       failed: supplyFailed,
       reading: sourceRead === 'reading',
     });
+    const showSilentScanNotice = scanSilent && sourceRead !== 'unreadable' && summary.kind !== 'error';
     // Said beside Continue rather than discovered on the next screen: every key on the
     // stage has been asked, and none of them can supply a model.
     // A picture the screen could not read keeps its own error and Retry instead.
-    const warnNothingPassed = summary.kind !== 'error' && sourceRead === 'read' && hubAdmitted
+    const warnNothingPassed = summary.kind !== 'error' && sourceRead === 'read' && (hubAdmitted || apiKeyPendingInstall)
       && nothingPassed(sources, checks);
     const summaryTone = summary.kind === 'error' || warnNothingPassed ? 'error' : null;
-    const offerLater = onLater !== undefined && !hasSource;
+    // 「稍后再配」 stays open whenever the person cannot yet continue (no provider,
+    // downloading/stopped engine, or an unchecked offline key), without blinking in
+    // during an ordinary sub-second online key check.
+    const offerLater = onLater !== undefined
+      && !(action.kind === 'continue' && !action.blocked)
+      && !(action.kind === 'checking' && hasSource && !hasUncheckedOnly && hubAdmitted);
+    const dialogEngineWaiting: 'downloading' | 'stopped' | 'starting' | null = writeAdmitted
+      ? null
+      : gatewayPhase === 'installing'
+        ? 'downloading'
+        : gatewayPhase === 'starting'
+          ? 'starting'
+          : gatewayDownloadStopped
+            ? 'stopped'
+            : null;
     const summaryText = warnNothingPassed
       ? t('onboarding.providers.nothingPassed')
       : summary.kind === 'pending'
@@ -858,6 +1250,9 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             <GatewayCard
               phase={gatewayPhase}
               failedStep={gatewayRun.kind === 'failed' ? gatewayRun.step : null}
+              downloadProgress={liveDownloadProgress}
+              downloadStopped={gatewayDownloadStopped}
+              downloadFailureCause={gatewayDownloadFailureCause}
               onRetry={gatewayPhase === 'failed' || gatewayPhase === 'unsupported' ? retryGateway : null}
             />
 
@@ -886,9 +1281,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
                       {t('common.retry')}
                     </Button>
                   )}
-                  {/* The way out for someone with nothing to add yet: quiet, in the
-                      sentence above the action rather than a second control beside it,
-                      the way the assistants step offers its rescan. */}
+                  {/* Quiet way out whenever the person cannot yet continue (no provider,
+                      engine still downloading/stopped, or an offline unchecked key). */}
                   {offerLater && (
                     <Button type="button" variant="link" size="xs" className="setup-summary-later h-auto p-0"
                       disabled={!active || laterPending} onClick={onLater}>
@@ -898,6 +1292,21 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
                 </span>
               )}
             </p>
+            {showSilentScanNotice && (
+              <p className="setup-scan-notice" role="status" aria-live="polite">
+                <span>{t('onboarding.providers.scanSilentFolder')}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="setup-summary-retry"
+                  disabled={manualScanBusy}
+                  onClick={retryScan}
+                >
+                  {t('common.retry')}
+                </Button>
+              </p>
+            )}
           </div>
         </div>
 
@@ -914,6 +1323,10 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             // instead would take down a flow that is mid-authorization and lose the
             // report of what it landed, which is worse than the press it prevents.
             writable={writeAdmitted}
+            apiKeyWritable={apiKeyAdmitted}
+            engineWaiting={dialogEngineWaiting}
+            downloadFailureCause={gatewayDownloadFailureCause}
+            downloadProgress={liveDownloadProgress}
             isSelected={(slot) => slotSelected(slot, selection.selectedBackends)}
             onToggleDetected={toggleSlot}
             onReviewDetected={() => { setAddDialog(null); openImport(); }}
@@ -927,7 +1340,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             source={editingSource}
             label={slots.find((slot) => slot.source?.id === editingSource.id)?.label ?? editingSource.display_name}
             check={checkFor(editingSource)}
-            writable={writeAdmitted}
+            writable={editingSource.kind === 'api_key' ? apiKeyAdmitted : writeAdmitted}
+            offlineSuspected={offlineSuspected}
             onReplaced={async (replaced, check) => {
               // The replacement listed the provider's models before it committed, so
               // the card can say what that found without asking a second time.
@@ -939,7 +1353,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             onChanged={() => landSource(null, false)}
             onRecheck={(agreed) => {
               // A check is a write: it rewrites the source's state.
-              if (!writeAdmitted) return;
+              const allowed = editingSource.kind === 'api_key' ? apiKeyAdmitted : writeAdmitted;
+              if (!allowed) return;
               checkedRef.current.delete(sourceCheckKey(editingSource));
               void runCheck(editingSource, agreed);
             }}

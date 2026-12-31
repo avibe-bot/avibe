@@ -241,7 +241,7 @@ def test_every_reason_for_a_rest_has_its_words(up, shell, small):
     from core import mail_goes_up_lane as lane
     from vibe import cli_box
 
-    assert cli_box._RESTS.keys() == lane.FULL | {"too_slow", "store_refuses", "store_unknown", "not_now"}
+    assert cli_box._RESTS.keys() == lane.FULL | {"too_slow", "store_refuses", "store_unknown", "not_now", "files_off"}
     up.write(("a.pdf", _data(small)))
     up.no["begin"] = 409, {"error": "receiver_full"}
     up.run()
@@ -264,7 +264,8 @@ def test_what_is_said_of_its_files_fits_what_became_of_the_letter():
 
     of = lambda state, reason=None: _letter_reason(dict(letter=True, address="bob@two", state=state, reason=reason, unfetched=["a.pdf"])) or ""  # noqa: E731
     assert "has not heard" in of("delivered") and "not confirmed" not in of("delivered")
-    assert "The letter itself is not confirmed yet either. Ask whether they have it" in of("waiting")
+    for state in ("waiting", "on_its_way"):
+        assert "The letter itself is not confirmed yet either. Ask whether they have it" in of(state)
     assert of("not_delivered", "refused").startswith("Not delivered: bob@two") and "has not heard" not in of("not_delivered", "refused")
 
 

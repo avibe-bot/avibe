@@ -19,7 +19,8 @@ from sqlalchemy.exc import OperationalError
 
 from config.v2_config import V2Config
 from core import mail_failures, mail_names
-from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
+from core.bots import BOT_BACKEND, is_valid_handle, list_bots_in
+from storage.agent_session_rows import bot_handle_for_session
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.db import _is_sqlite_busy
 from storage.models import mail_friend_work, mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, mail_sending, runtime_records, session_turns
@@ -166,8 +167,10 @@ def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = Fal
     rows = select(c.row_id).where(where, changed)
     end = case(ends, value=mail_numbers.c.row_id, else_=stamp) if ends else stamp
     conn.execute(mail_numbers.update().where(mail_numbers.c.row_id.in_(rows)).values(ended_at=end))
-    conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, sealed=None,
-                                                         sealed_for=None, sealed_at=None, **values))
+    updated = conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, sealed=None,
+                                                                    sealed_for=None, sealed_at=None, **values))
+    if updated.rowcount:
+        conn.execution_options(mail_friends_changed=True)
 
 
 @dataclass(frozen=True)
@@ -281,10 +284,12 @@ def _has_unread(conn: Connection, bot: str) -> bool:
 
 def strangers_at_start(engine: Engine, session_id: str, turn: str, attempt: str) -> int:
     """How many letters of strangers wait as this Turn starts. They woke nobody."""
-    bot = bot_handle_for_session_id(session_id)
-    if not bot:
+    if not session_id:
         return 0
     with engine.connect() as conn:
+        bot = bot_handle_for_session(conn, session_id)
+        if not bot:
+            return 0
         t = session_turns.c
         if not mail_names.strangers_released(conn) or not conn.scalar(select(t.id).filter_by(
                 id=turn, session_id=session_id, start_attempt_id=attempt)):
@@ -338,7 +343,7 @@ def _check_rates(conn: Connection, sender: str, recipient: str, now: datetime, *
 
 
 def _sender(conn: Connection, session_id: str) -> str:
-    handle = bot_handle_for_session_id(session_id)
+    handle = bot_handle_for_session(conn, session_id)
     if not handle or not visible_bot_session_agent_id(conn, session_id):
         raise MailError("not_a_bot")
     return handle

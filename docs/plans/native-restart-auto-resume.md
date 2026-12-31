@@ -24,10 +24,74 @@ send with no local acknowledgement cannot be distinguished from a lost send.
 Never ask the model to recover an answer. No new schema or state file is needed;
 an older service retains its existing interruption policy.
 
-This step does not infer a Claude Code final from assistant JSONL text, an
-Antigravity final from ACP session metadata, or an OpenCode final from an idle
-server. Those lack a proven independent association with the exact interrupted
-Turn here. OpenCode's existing live poll owner remains responsible.
+## Claude Code: bind the original input before accepting its answer
+
+In two cuts after a successful SDK result but before Avibe consumed it, Claude
+Code left a primary `end_turn` answer and Avibe recorded failure. In three
+other cuts an assistant tail was an API error. The runtime receiver id does
+not identify a JSONL user message. Assign a fresh UUID on the existing human
+input frame and keep it in the accepted route. Never match by prompt text,
+wall time, or the most recent assistant alone. Read a bounded project tail
+off the loop. Require that exact user entry in the original session and
+folder, a single primary chain, paired tools and a clean final. No matching
+UUID, later input, accepted or unresolved steer, ambiguous fork, incomplete file,
+synthetic error or ambiguous response: retain the existing interruption
+path. Claude cannot reconcile a missing steer receipt on restart. End the
+Turn so the unconfirmed input can leave the queue after its usual grace
+period, without replaying it. Use the same terminal dispatcher and Run
+handling as Codex, with no model call.
+
+A tool that reported an error still closes its own call. It is not an API
+failure and does not invalidate the answer Claude wrote next. Require one
+matching result per call, including parallel calls. Accept results together
+or on separate links of the same chain. Claude Code 2.1.358 also writes a
+single response as consecutive calls with one result hanging from each.
+Require the same request and assistant message, each result's parent and
+source pointing to its own call, and the whole batch closed before following
+the last result. Do not choose between competing answers. Check a successful
+read, a missing file and two simultaneous reads against real finished files.
+
+Check both service shutdown and loss, the exact outgoing frame, old receipts,
+repeated prompts, a held final and a real error tail. Synthetic fixtures cannot
+prove that an installed CLI preserves the supplied UUID: verify that on the
+changed build before shipping. Older builds ignore this extra route field.
+
+A recovered final uses the Turn's original speech snapshot, not today's
+switches. A private closing slip must not become a chat answer. A person
+who received nothing is asked about once, not once per startup. Exercise
+that boundary through restart recovery as well as the live dispatcher:
+the latter alone cannot catch a lost mark when rebuilding the context.
+Keep the normal script-readable result and the existing Stop boundary.
+
+Do not infer an Antigravity final from ACP session metadata or an OpenCode
+final from an idle server. OpenCode's existing live poll owner remains responsible.
+
+## Codex: continue the interrupted Turn
+
+A stored final wins. Otherwise require the exact bound thread, latest native
+Turn start, its input and a positive abort, not merely a missing process.
+Never infer rollback from an abort. Reject a live owner, a yielded command,
+ambiguous answer, missing identity, changed authority or uncertain dispatch.
+Stop, cancellation, replacement and an intervening human message win over a
+continuation. Explicit next-Turn inputs retain their place. Leave the existing
+notice and free the queue if the original conversation cannot be reopened.
+
+Rotate only the runtime generation. Use the existing durable dispatch claim
+and recheck the original Agent, thread, model, folder, channel, source and
+cancellation at the native write. Require a matching provider on read and
+resume. An automatic reopen cannot fork, unarchive or rewrite the Session's
+binding. A shutdown error or silent stream release must leave an accepted
+Turn open for startup, not fail its Runs or drain queued work.
+Do not replay an uncertain write. Keep the accepted Deliveries,
+Run, letters and original speech marks, including anything already told. Bound
+reopening, not execution. Count consecutive cuts as for Vibey. Older records
+without a route stay on the interruption path; no new scheduler or migration.
+
+The missing-runtime and completed-answer tests cannot catch a second native
+input after an abort. Exercise real startup with an indexed interrupted rollout,
+including repeated recovery, refusal, cancellation and a changed route. Verify
+one effect separately from one answer with a real command across each of a
+managed restart and controller loss.
 
 ## Remaining seams
 
@@ -36,8 +100,8 @@ Turn here. OpenCode's existing live poll owner remains responsible.
    refusal. The accepted Turn stays in place, subject to the same restart limit
    as [Vibey](vibey-restart-auto-resume.md). No prompt for a final, a live owner,
    an uncertain identity, a Stop, a replacement or a cancellation.
-2. Reconcile accepted but unanswered inputs; one immediate new user input can
-   carry the interruption facts. Preserve explicit next-Turn ordering. Verify
+2. Reconcile accepted but unanswered inputs. An immediate new human input
+   supersedes continuation. Preserve explicit next-Turn ordering. Verify
    completed work and external effects separately from answer delivery.
 3. Cover Codex continuation, then Antigravity, Claude Code and OpenCode, retaining
    OpenCode's poll-first recovery. Verify a refused or hung reopen and interruption

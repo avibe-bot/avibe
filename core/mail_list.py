@@ -177,15 +177,12 @@ def _like(conn, scope, box, uid, strangers):
 
 def _names_shown(conn, scope, names):
     """Everything that a row can be called by, and for whom it stands there. As `_row` says it: what no row shows finds nothing."""
-    f = friends.c
-    own = [(row.instance_id, row.nickname or row.display_name) for row in conn.execute(
-        select(f.instance_id, f.nickname, f.display_name).where(*_of(friends, scope), _live(f), f.added_by == mail_own.OWN))]
     mates = [(who, one.shown) for who, one in grants.contacts(conn, scope).items() if one.shown]
     people = [(row.slot, data.get("nickname") or data.get("name")) for row in conn.execute(select(work).where(*_of(work, scope), work.c.kind == mail_people.KIND))
               if (data := json.loads(row.payload_json))]
     # The page calls the main partner by its name in his language, as long as nobody has given it another.
     main = [("main", t("error.bots.mainBotDefaultName", language)) for language in get_supported_languages()] if not names.get("main") else []
-    return dict(own=own, friends=mates, people=people, partners=mail_own.partners(conn, scope), bots=main + [(bot, name or bot) for bot, name in names.items() if name or bot != "main"])
+    return dict(friends=mates, people=people, partners=mail_own.partners(conn, scope), bots=main + [(bot, name or bot) for bot, name in names.items() if name or bot != "main"])
 
 
 def _short(address):
@@ -218,8 +215,7 @@ def _saying(c, word, shown):
             has(ours) & ~among(ours, [bot for bot, _ in shown["bots"]]),  # One that is gone goes by its handle.
             ~mine & (c.to_bot == "") & has(_short(c.to_addr)),  # Nobody has this name here: the row shows it as it was written.
             # A partner on his other Avibe stands under the name it has there, not under what he once called that Avibe.
-            ~abroad & among(case((mine, c.to_bot), else_=c.from_bot), called),
-            ~abroad & c.stranger.is_not(None) & among(c.peer_instance_id, [instance for instance, name in shown["own"] if low in (name or "").lower()]),
+            ~abroad & c.stranger.is_(None) & among(case((mine, c.to_bot), else_=c.from_bot), called),
             ~abroad & c.stranger.is_(None) & among(func.substr(other, 1, func.instr(other, "@")).concat(c.peer_instance_id), there),
             # His own name for somebody, before what the writer calls himself; neither where the mail only uses the address.
             c.outside.is_not(None) & sound & among(person, named := [slot for slot, name in shown["people"] if low in (name or "").lower()]),
@@ -336,7 +332,7 @@ _TOLD = frozenset({"too_large_there", "file_refused_there", "day_full", "address
 
 def page_state(sent, state, reason) -> str:
     """How far a letter of ours to an ordinary address is. That it arrived is known to nobody, so it is never said."""
-    if state == "waiting":
+    if state in ("waiting", "files"):
         return sent if sent in ("asks", "uncertain") else "sending"
     if state == "accepted":
         return "sent"
@@ -363,7 +359,7 @@ def _row(row, names, his, people, first=_FIRST) -> dict:
     own, one = row.entry_id in his, grants.of(people, f"{who['address'].partition('@')[0]}@{row.peer_instance_id}")
     entry = row.entry_id if own else one.id if one else None
     if not facts and not row.sent and (mine or not own):
-        who["name"] = one.shown if one else None
+        who["name"] = one.shown if one and not row.stranger else None  # As in `mail_quiet._sender`.
     ordinary = bool(facts or row.sent)
     abroad = place == "letters" and not ordinary and (row.other_road and not row.in_his_threads if mine else row.abroad)
     if own and not row.stranger and not abroad:
@@ -382,7 +378,7 @@ def _row(row, names, his, people, first=_FIRST) -> dict:
         who["kind"] = "address" if facts else "friend" if entry and not row.stranger else "stranger"
         # As on its page: a blocked friend has his own card, a blocked stranger that of the block.
         blocked = row.blocked_at or not row.block_id
-        who["id"] = entry if who["kind"] == "friend" and (row.quiet != "blocked" or blocked) else row.block_id
+        who["id"] = entry if (row.blocked_at if row.quiet == "blocked" and row.stranger else who["kind"] == "friend") and (row.quiet != "blocked" or blocked) else row.block_id
         if facts and row.contact and facts["proof"] not in mail_people.SOUND:
             # His own name for somebody is never lent to a mail that only uses the address. The warning says it, as `known`.
             who["known"], who["name"] = who["name"] or who["address"], None

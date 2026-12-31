@@ -522,6 +522,7 @@ class VibeAgent:
         payload["archived"] = self.archived_at is not None
         payload["display_name"] = archived_agent_original_name(self) or self.name
         payload["bot"] = agent_bot_summary(self)
+        payload["former_bot"] = agent_former_bot_summary(self)
         return payload
 
 
@@ -543,6 +544,22 @@ def agent_bot_summary(agent: VibeAgent) -> Optional[dict[str, Any]]:
         "handle": str(record["handle"]),
         "display_name": str(record.get("display_name") or ""),
         "builtin": is_main_bot_agent(agent),
+    }
+
+
+def agent_former_bot_summary(agent: VibeAgent) -> Optional[dict[str, Any]]:
+    """The Bot an Agent was until its role was removed, or None. Setting it again brings this Bot back; an archived Agent cannot be one."""
+    if agent.archived_at is not None:
+        return None
+    record = _agent_metadata(agent).get(BOT_METADATA_KEY)
+    if not isinstance(record, dict) or not record.get("removed_at") or not str(record.get("handle") or "").strip():
+        return None
+    avatar = record.get("avatar")
+    return {
+        "handle": str(record["handle"]),
+        "display_name": str(record.get("display_name") or ""),
+        # A picture is served for current Bots only; it is there again once this one is.
+        "avatar": avatar if isinstance(avatar, dict) and avatar.get("kind") == "emoji" else None,
     }
 
 
@@ -1142,9 +1159,10 @@ class VibeAgentStore:
         user_context: Any = None,
         store_metadata: Optional[dict[str, Any]] = None,
         before_insert: Any = None,
+        after_insert: Any = None,
     ) -> VibeAgent:
         """``create``, plus the catalog's own writes: ``store_metadata`` (store-owned keys, such as a Bot's fields)
-        and ``before_insert(conn, agent)``, a check run under the write lock in the inserting transaction."""
+        and ``before_insert``/``after_insert`` callbacks run under the write lock in the inserting transaction."""
         from storage import resource_access_service
 
         raw_name, normalized = _validated_public_agent_name(name)
@@ -1194,6 +1212,8 @@ class VibeAgentStore:
                         created_by_user_id=context.subject,
                         updated_by_user_id=context.subject,
                     )
+                if after_insert is not None:
+                    after_insert(conn, agent)
         except IntegrityError as exc:
             raise ValueError(f"agent '{name}' already exists") from exc
         return agent
@@ -1256,8 +1276,13 @@ class VibeAgentStore:
                 changes = {key: values[key] for key in ("model", "reasoning_effort") if key in values}
                 if speed is not _UNSET:
                     changes["speed"] = speed
-                route_changed = sync_bot_route(conn, bot_session_id(record["handle"]), agent_id=existing.id,
-                                               seed=only_if_model_unset, **changes)
+                route_changed = sync_bot_route(
+                    conn,
+                    str(record.get("session_id") or "").strip() or bot_session_id(record["handle"]),
+                    agent_id=existing.id,
+                    seed=only_if_model_unset,
+                    **changes,
+                )
                 if route_changed is not None:
                     values.pop("reasoning_effort", None)
                 elif speed is not _UNSET:

@@ -82,7 +82,7 @@ def _revision(config: V2Config, installation_id: str | None, pending: Mapping | 
     # Hash the complete binding, including its private credential generation.
     # This comparison value is neither a credential nor an ownership claim.
     binding = remote_access._pairing_identity_fingerprint(
-        remote_access._pairing_identity_from_cloud(config.remote_access.vibe_cloud)
+        remote_access._source_identity(config.remote_access.vibe_cloud)
     )
     return hashlib.sha256(json.dumps([
         binding, installation_id, pending.get("operation_id") if pending else None,

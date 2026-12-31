@@ -1321,6 +1321,21 @@ body {
   }
 }
 
+/* Desktop inner-scroll routes (/agents, /skills, /vaults, /inbox): lock html/body/#root
+   to the shell height so window has maxY=0 and <main id="app-shell-scroll"> owns the
+   scroll layer cleanly (avoids WKWebView root-document Metal stalls and prevents Safari
+   landscape/iPad 100vh vs 100dvh document drift behind <main>). Scoped to min-width: 768px
+   so phones and phone widths stay untouched. */
+@media (min-width: 768px) {
+  html[data-desktop-shell-scroll],
+  html[data-desktop-shell-scroll] body,
+  html[data-desktop-shell-scroll] #root {
+    height: var(--app-shell-h);
+    min-height: 0;
+    overflow: hidden;
+  }
+}
+
 h1,
 h2,
 h3,

@@ -11,12 +11,14 @@ import os
 import re
 import tempfile
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Collection, Mapping
+from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping
 
 from vibe.i18n import t as i18n_t
 from core.agent_output import Narration, Reply, ToolActivity, emit_output
 from core.backend_failure import emit_backend_failure
+from core.closing_slip import DRAWN, Drawn
 from core.message_output import MessageOutput
 from core.citations import (
     CitationBundle,
@@ -29,6 +31,7 @@ from core.citations import (
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.run_settlement import SETTLED_BY_STOPPED
 from core.reply_enhancer import add_reply_attachments, strip_silent_blocks
+from core.seen import taken_into_the_turn
 from modules.agents.codex.search_history import (
     SAFE_THREAD_ID_RE,
     HistoryFingerprint,
@@ -157,6 +160,10 @@ class CodexEventHandler:
     async def _on_thread_started(self, params: dict[str, Any], request: AgentRequest) -> None:
         thread_obj = params.get("thread", {})
         thread_id = thread_obj.get("id", "") if isinstance(thread_obj, dict) else ""
+        if (getattr(getattr(request, "context", None), "platform_specific", None) or {}).get("native_restart"):
+            # Reopen only reads the binding. A notification must not undo a
+            # concurrent Session move before the last ownership check.
+            return
         is_fork_correction_pending = getattr(self._agent, "is_fork_correction_pending", None)
         if callable(is_fork_correction_pending) and is_fork_correction_pending(request.base_session_id):
             logger.debug(
@@ -277,7 +284,12 @@ class CodexEventHandler:
         pending_text, citations = await self._register_citations(
             pending_text, params, tracked_request
         )
-        result_text = self._append_generated_images(pending_text, params, tracked_request)
+        drawn = self._drawn(pending_text, params, tracked_request)
+        result_text = drawn.below(drawn.said) if drawn else pending_text
+        if drawn and (getattr(tracked_request.context, "platform_specific", None) or {}).get("speaks_by_send") is True:
+            # Nobody reads that text there. What was drawn is shown all the same (``core.closing_slip``).
+            output = tracked_request.output
+            tracked_request.output = replace(output, metadata={**output.metadata, DRAWN: drawn})
         self._agent._turn_registry.pop_turn(turn_id)
         if pending and (pending[0] or "").strip():
             _, pending_parse_mode = pending
@@ -338,6 +350,9 @@ class CodexEventHandler:
                     turn_state.pending_assistant = (text, "markdown")
                     turn_state.pending_assistant_phase = phase
                     turn_state.pending_assistant_id = str(item.get("id") or "") or None
+
+        elif item_type == "userMessage":
+            taken_into_the_turn(getattr(self._agent, "_steered_inputs", {}).pop(str(item.get("clientId") or ""), ()))
 
         elif item_type == "commandExecution":
             command = item.get("command", "")
@@ -776,20 +791,16 @@ class CodexEventHandler:
             return error.get("message", "Unknown error")
         return str(error)
 
-    def _append_generated_images(
-        self,
-        text: str | None,
-        params: dict[str, Any],
-        request: AgentRequest,
-    ) -> str | None:
+    def _drawn(self, text: str | None, params: dict[str, Any], request: AgentRequest) -> Drawn | None:
+        """What this Turn has drawn, the oldest first, and its last message."""
         self._claim_generated_image_snapshot(params, request)
         turn_id = self._extract_turn_id(params)
         if not turn_id:
-            return text
+            return None
 
         snapshot = self._image_snapshots_by_turn.pop(turn_id, None)
         if snapshot is None:
-            return text
+            return None
         thread_id, before = snapshot
 
         current = self._list_generated_images(thread_id)
@@ -798,7 +809,7 @@ class CodexEventHandler:
             key=lambda path: current[path][0],
         )
         if not generated:
-            return text
+            return None
 
         remaining = iter(generated)
         consumed: set[Path] = set()
@@ -811,15 +822,15 @@ class CodexEventHandler:
             return f"![{match.group(1)}]({path.as_uri()})"
 
         rendered_text = _ATTACHMENT_IMAGE_RE.sub(replace_attachment, text or "")
-        links = "\n".join(
-            f"![generated image]({path.as_uri()})"
-            for path in generated
-            if path not in consumed and path.as_uri() not in rendered_text
+
+        def links(paths: Iterable[Path]) -> str:
+            return "\n".join(f"![generated image]({path.as_uri()})" for path in paths)
+
+        return Drawn(
+            rendered_text,
+            links(path for path in generated if path not in consumed and path.as_uri() not in rendered_text),
+            add_reply_attachments(self._t("info.generatedImagesFallback", request), links(generated)),
         )
-        if not links:
-            return rendered_text
-        body = rendered_text if rendered_text.strip() else self._t("info.generatedImagesFallback", request)
-        return add_reply_attachments(body, links)
 
     def _persist_generated_image(self, params: dict[str, Any], item: dict[str, Any]) -> None:
         if item.get("status") != "completed":
@@ -830,6 +841,14 @@ class CodexEventHandler:
         thread_dir = self._generated_images_dir(self._extract_thread_id(params))
         if thread_dir is None:
             return
+        # Codex keeps the picture there itself and says so. A second file of it would be a second picture for the user.
+        # Its own counts only where it is one that is shown (``_list_generated_images``).
+        try:
+            saved = Path(item.get("savedPath") or "")
+            if saved.suffix.lower() in _GENERATED_IMAGE_EXTENSIONS and saved.stat().st_size and saved.parent.samefile(thread_dir):
+                return
+        except (OSError, TypeError, ValueError):
+            pass
 
         try:
             image = base64.b64decode(encoded, validate=True)
@@ -907,7 +926,8 @@ class CodexEventHandler:
                 except OSError as exc:
                     logger.warning("Failed to stat Codex generated image %s: %s", resolved, exc)
                     continue
-                images[resolved] = (stat.st_mtime_ns, stat.st_size)
+                if stat.st_size:
+                    images[resolved] = (stat.st_mtime_ns, stat.st_size)
         return images
 
     def _generated_images_dir(self, thread_id: str) -> Path | None:

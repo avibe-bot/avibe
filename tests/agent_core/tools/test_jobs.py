@@ -190,6 +190,10 @@ async def test_a_wrapper_left_without_a_decision_abandons_and_a_late_host_cannot
     assert not host.started(job_id)
     assert _counter(tmp_path) == 0
 
+    from core.agent_core.tools.bash import settle_bash_call
+
+    assert await settle_bash_call(LocalJobHost(str(tmp_path / "jobs")), instance()) is None
+
 
 async def test_find_job_matches_the_whole_call_instance_whatever_the_clock_says(tmp_path, monkeypatch):
     """Two responses reuse one call id, and the wall clock steps back an hour between their jobs."""

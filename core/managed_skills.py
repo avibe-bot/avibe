@@ -1083,15 +1083,15 @@ def _has_mailbox(session: str, path: Path | None) -> bool:
     if not session or path is None:
         return False
     try:
-        from core.bots import bot_handle_for_session_id
         from core.mail_names import advertises_mail
+        from storage.agent_session_rows import bot_handle_for_session
         from storage.db import get_cached_sqlite_engine
 
-        bot = bot_handle_for_session_id(session)
-        if not bot or not path.is_file():
+        if not session or not path.is_file():
             return False
         with get_cached_sqlite_engine(path, read_only=True).connect() as conn:
-            return advertises_mail(conn, bot)
+            bot = bot_handle_for_session(conn, session)
+            return bool(bot) and advertises_mail(conn, bot)
     except Exception:
         return False
 
@@ -1210,7 +1210,8 @@ def catalog_page_of(
 def catalog_page(skills: Sequence[ManagedSkill], page: int) -> tuple[Sequence[ManagedSkill], int | None]:
     listed = sorted(
         (skill for skill in skills if not skill.disable_model_invocation),
-        key=lambda item: (item.name.casefold(), item.name, item.description, str(item.directory)),
+        # Avibe's own come first: by the alphabet ``use-*`` leaves the first page, and with it the prompt, once somebody has 25 others.
+        key=lambda item: (item.priority[:1] != (0,), item.name.casefold(), item.name, item.description, str(item.directory)),
     )
     return catalog_page_of(listed, lambda skill: f"- {skill.name}: {skill.description}", page)
 

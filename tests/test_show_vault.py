@@ -359,7 +359,7 @@ async def test_cancelled_snapshot_preparation_lands_cleanup_and_preserves_cancel
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
     monkeypatch.setattr(manager, "_sweep_orphan_runtime_servers", lambda: None)
     monkeypatch.setattr("core.show_vault.ShowVaultSnapshot", prepare)
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", lambda *a, **kw: pytest.fail("cancelled startup spawned a child"))
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", lambda *a, **kw: pytest.fail("cancelled startup spawned a child"))
     task = asyncio.create_task(manager.ensure())
     try:
         assert await asyncio.to_thread(entered.wait, 5)

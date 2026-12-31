@@ -24,9 +24,9 @@ def one_line(text: str) -> str:
     return " ".join(text.split())
 
 
-def named(chat: str, number: int | None, n: int) -> str:
+def named(chat: str, number: int | None, n: int, *, conn=None) -> str:
     """product/50414 is the partner's, product/50414-1 the first one the user put on that message."""
-    return address_of(chat) + (f"/{number}" if number else "") + (f"-{n}" if n else "")
+    return address_of(chat, conn=conn) + (f"/{number}" if number else "") + (f"-{n}" if n else "")
 
 
 def state(todo: dict | None, n: int) -> str | None:
@@ -53,9 +53,9 @@ def line(conn: Connection, chat: str, row: dict, n: int, now: str | None, heard:
     """One fact above an input. ``heard``: what the partner believes so far."""
     number = number_for(conn, chat, row["id"])
     todo = message_todos.of(conn, row["id"], n) or {}
-    it, words = named(chat, number, n), f': "{_quoted(todo.get("line"))}"' if todo.get("line") else ""
+    it, words = named(chat, number, n, conn=conn), f': "{_quoted(todo.get("line"))}"' if todo.get("line") else ""
     if now in ("ended", "goes on"):  # ``core.topic_ending``
-        return f"The user {'ended the topic' if now == 'ended' else 'wants to go on with the topic'} {named(row['session_id'], None, 0)}."
+        return f"The user {'ended the topic' if now == 'ended' else 'wants to go on with the topic'} {named(row['session_id'], None, 0, conn=conn)}."
     if now in ("struck", None):
         return f"The user struck {'their' if n else 'your'} to-do {it}{words}."
     hurry = now.partition("/")[2]
@@ -64,7 +64,7 @@ def line(conn: Connection, chat: str, row: dict, n: int, now: str | None, heard:
         return f"The user put your to-do {it} back on their list{how}."
     if heard is not None:
         return f"The user marked the to-do {it} as {_HURRY.get(hurry, hurry)}."
-    whose = ("your" if row["author"] == "agent" else "the user's") + " message " + named(chat, number, 0)
+    whose = ("your" if row["author"] == "agent" else "the user's") + " message " + named(chat, number, 0, conn=conn)
     what = f'"{_quoted(todo["words"]["text"])}" in {whose}' if todo.get("words") else whose
     return (f"The user put {what} on their to-do list, as {it}{how}. "
             f"Settled: `vibe send --done {it}`, why on stdin. A clearer line: `vibe send --edit {it} --todo '...'`.")
@@ -79,7 +79,7 @@ def answers(conn: Connection, delivery_ids: list[str]) -> tuple[str, ...]:
     lines = []
     for message_id in message_todos.answered_in(conn, delivery_ids):
         todo = message_todos.of(conn, message_id, 0)
-        it = named(todo["room"], number_for(conn, todo["room"], message_id), 0)
+        it = named(todo["room"], number_for(conn, todo["room"], message_id), 0, conn=conn)
         lines.append(f"[This answers your to-do {it}, which stands until you strike it: `vibe send --done {it}`, why on stdin. "
                      f"Not settled yet: ask on with `vibe send {it} --todo '...'`.]")
     return tuple(lines)
@@ -117,26 +117,29 @@ def _refused(code: str, **fields) -> dict:
 
 def _locked(conn: Connection, sid: str, args) -> dict:
     from core import reactions
-    from core.handlers.room_revisions import _scope
     from core.send_address import AddressError, parse_todo
     from core.speech import stopped
     from core.vibe_agents import VibeAgentAccessError
     from storage import message_deliveries
-    from storage.agent_session_rows import is_bot_session
     from storage.rooms import as_called, person_of, spoken_in
-    from vibe.authorization import InstanceAuthorizationError
+    from storage.turn_speech import in_web_chat
+    from storage.workbench_sessions_service import is_session_archived, require_session_turn_authority
+    from vibe.authorization import InstanceAuthorizationError, default_authorization_context, require_instance_role
 
+    authority = default_authorization_context()
     try:
-        own = _scope(conn, sid)
+        require_instance_role(authority, "member")
+        # Also in a chat whose final message is still its answer: the user marks messages there, and only this settles them.
+        if not in_web_chat(conn, sid) or is_session_archived(conn, sid):
+            return _refused("no_todo")
+        require_session_turn_authority(conn, sid, authorization_context=authority)
     except (LookupError, InstanceAuthorizationError, VibeAgentAccessError):
         return _refused("not_owner")
-    if not own:
-        return _refused("no_todo")
     try:
         address, n = parse_todo(args.ref)
     except AddressError:
         return _refused("invalid_request")
-    chat = spoken_in(sid, as_called(conn, sid, address.name)) if is_bot_session(conn, sid) else None
+    chat = spoken_in(sid, as_called(conn, sid, address.name), conn=conn)
     if not chat or (chat != sid and person_of(conn, chat) != sid):
         return _refused("no_todo")
     turn = message_deliveries.active_turn(conn, sid)

@@ -152,8 +152,8 @@ async def test_done_and_nobody_waits_is_told_to_whoever_asked(h, wrote):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('at_once', [False, True])
-@pytest.mark.parametrize('letter,asked', [('{"no_reply": false}', True), ('{"no_reply": true}', False), ('{"answers": 7}', False)])
-async def test_who_wrote_news_or_an_answer_never_asked_for_what_was_named_then(h, letter, asked, at_once):
+@pytest.mark.parametrize('letter,asked', [('{"no_reply": false}', True), ('{"no_reply": true}', False), ('{"answers": 7}', True), ('{"answers": 7, "no_reply": true}', False)])
+async def test_who_wrote_news_never_asked_for_what_was_named_then(h, letter, asked, at_once):
     """The first slip of a Session names all it has had in hand for days, whatever letter that Turn began with (2026-12-30)."""
     with h.engine.begin() as conn:
         turn(conn, LEAD, 'first', began=WRITER, letter=letter)
@@ -186,7 +186,11 @@ async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, a
     with h.engine.begin() as conn:
         for n in range(ended):
             turn(conn, LEAD, f'later_{n}', at=NOW + timedelta(minutes=n + 1))
-    assert [(sid, above) for sid, above, _ in await told(h)] == ([(LEAD, '1 is waiting for your rc36, which still says "signing"')] if asks else [])
+    asked = await told(h)
+    assert [(sid, above) for sid, above, _ in asked] == ([(LEAD, '1 is waiting for your rc36, which still says "signing"')] if asks else [])
+    for _, _, words in asked:
+        assert words == ('Where does it stand? Write it in your closing slip: {"doing": {"rc36": "…"}} while you are at it, '
+                         '{"doing": {"rc36": {"done": "…"}}} once it is over, or "dropped" for "done" if you gave it up.')
     with h.engine.begin() as conn:
         conn.exec_driver_sql("UPDATE agent_runs SET status = 'succeeded'")
         for n in range(20, 40):

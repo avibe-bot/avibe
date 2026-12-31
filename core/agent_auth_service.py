@@ -4251,6 +4251,9 @@ class AgentAuthService:
                 # the provider until an explicit code reaches this waiter.
                 code = await flow.submitted_code
                 flow.submitted_code = None
+                # On 3.10 wait_for can resume this child before the cancelled waiter.
+                if flow.cancel_requested:
+                    raise asyncio.CancelledError
             lease = flow.opencode_lease
             if lease is None:
                 raise RuntimeError("opencode_server_unavailable")

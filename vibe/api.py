@@ -2370,15 +2370,17 @@ def set_workbench_prefs(
 
 def _catalog_agent_payloads(store, agents, *, brief=False, connection=None):
     """Project human labels after the caller has filtered the exact Agent rows."""
+    from core.bots import bot_from_agent
     from storage.agent_session_rows import SYSTEM_BOT_HANDLES, decode_metadata_object, session_speed
     from storage.models import agent_sessions
 
     rows = [_vibe_agent_payload(agent, brief=brief) for agent in agents]
     bots = {}
-    for row in rows:
+    for agent, row in zip(agents, rows, strict=True):
         if row["bot"] and row["bot"]["handle"] not in SYSTEM_BOT_HANDLES:
             row["speed"] = None
-            bots["ses_" + row["bot"]["handle"]] = row
+            bot_obj = bot_from_agent(agent)
+            bots[bot_obj.session_id if bot_obj is not None else ("ses_" + row["bot"]["handle"])] = row
     if bots:
         c = agent_sessions.c
         with contextlib.nullcontext(connection) if connection is not None else store.engine.connect() as conn:
@@ -2426,6 +2428,7 @@ def _vibe_agent_payload(agent, *, brief: bool = False, remote_safe: bool = False
             "updated_at": payload["updated_at"],
             # The Bot this Agent is, if any (``docs/plans/bots.md`` D1): handle and display name.
             "bot": payload["bot"],
+            "former_bot": payload["former_bot"],
         }
         if remote_safe:
             projected.update(

@@ -66,6 +66,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -112,6 +113,16 @@ def _extract_user_text(message: dict) -> str:
                 parts.append(str(item.get("text", "")))
         return "\\n".join(parts)
     return str(content)
+
+
+def _say(words: str) -> str:
+    """As a real Claude speaks: with the command, from its own shell. What is left for the final message is an empty closing slip."""
+    sent = subprocess.run(
+        [sys.executable, "-m", "vibe", "send", os.environ["AVIBE_SESSION_ID"]],
+        input=words, capture_output=True, text=True, timeout=60, check=False,
+    )
+    (STATE_DIR / "send.log").write_text(f"{{sent.returncode}}\\n{{sent.stdout}}\\n{{sent.stderr}}", encoding="utf-8")
+    return "{{}}"
 
 
 def main() -> int:
@@ -194,14 +205,14 @@ def main() -> int:
             probe_match = re.search(r"SMOKE_PROBE_[A-Za-z0-9_:-]+", user_text)
             digest_input = probe_match.group(0) if probe_match else user_text.strip()
             digest = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:8]
-            reply_text = f"SMOKE_AGENT_REPLY::turn-{{seq}}::{{digest}}"
+            final_text = _say(f"SMOKE_AGENT_REPLY::turn-{{seq}}::{{digest}}")
             _emit({{
                 "type": "assistant",
                 "message": {{
                     "id": f"msg_{{uuid.uuid4().hex[:12]}}",
                     "role": "assistant",
                     "model": "claude-smoke",
-                    "content": [{{"type": "text", "text": reply_text}}],
+                    "content": [{{"type": "text", "text": final_text}}],
                 }},
                 "session_id": session_id,
                 "uuid": f"ast-{{uuid.uuid4().hex[:12]}}",
@@ -214,7 +225,7 @@ def main() -> int:
                 "duration_api_ms": 5,
                 "num_turns": 1,
                 "session_id": session_id,
-                "result": reply_text,
+                "result": final_text,
                 "uuid": f"res-{{uuid.uuid4().hex[:12]}}",
             }})
     return 0

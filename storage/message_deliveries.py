@@ -708,24 +708,48 @@ def person_input(conn: Connection, row: dict[str, Any], *, snapshot: Mapping[str
     return (human or _owner_topic(row)) and not agent_run_ids_for_delivery(conn, row)
 
 
-def _partner_admission(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
+def sent_by_person(conn: Connection, row: dict[str, Any], *, payload: Mapping[str, Any] | None = None) -> bool:
+    """Whether a person sent this input, in Avibe, on one of its pages or in a room of a chat app."""
+    from core.show_session_events import SHOW_TRIGGER_KIND
+
+    payload = payload or execution_delivery_payload(conn, row)
+    provenance = scheduled_delivery_provenance(payload)
+    if provenance and provenance["platform_specific"].get("im_origin"):
+        return True
+    page = payload["source"] == payload["author"] == "harness" and payload["author_name"] in SHOW_TRIGGER_KIND.values()
+    return page or person_input(conn, row, snapshot=payload)
+
+
+def person_began_turn(conn: Connection, turn_id: str) -> bool:
+    """Whether a person's own new message is among those that opened this Turn: no retry, carry, trial or emoji."""
+    for row in initial_deliveries_for_turn(conn, turn_id):
+        payload = execution_delivery_payload(conn, row)
+        if (sent_by_person(conn, row, payload=payload) and failure_retry_binding(row) is None and turn_carry(row) is None
+                and not is_outage_trial(row, turn_id) and not (payload.get("metadata") or {}).get("reaction")):
+            return True
+    return False
+
+
+def _partner_admission(row: Mapping[str, Any], conn: Connection | None = None) -> Mapping[str, Any] | None:
     # Bot IM carries its origin in a Harness-shaped snapshot. The admission
     # decision, not the author's name or supplied metadata, identifies it.
-    from storage.agent_session_rows import is_bot_session_id
+    from storage.agent_session_rows import is_bot_session, is_bot_session_id
 
     event = initial_delivery_event(row)
     policy = event.get("policy")
     reason = policy.get("reason") if isinstance(policy, dict) else None
+    sid = row["session_id"]
     if reason in ("bot_conversation", OWNER_TOPIC_REASON) or (
-        reason == "source:im" and is_bot_session_id(row["session_id"])
+        reason == "source:im"
+        and (is_bot_session_id(sid) or (conn is not None and is_bot_session(conn, sid)))
     ):
         return event
     return None
 
 
-def holds_partner_input(row: Mapping[str, Any]) -> bool:
+def holds_partner_input(row: Mapping[str, Any], conn: Connection | None = None) -> bool:
     """A lost wake must not cost each later sender a fresh wait budget."""
-    admission = _partner_admission(row)
+    admission = _partner_admission(row, conn=conn)
     if not admission:
         return False
     if row["state"] != "reserved":
@@ -740,13 +764,13 @@ def holds_partner_input(row: Mapping[str, Any]) -> bool:
 def first_partner_slot(conn: Connection, candidates: Select[Any], first: dict[str, Any]) -> dict[str, Any]:
     """Only replace a partner P1 slot, among live candidates for this Session or Turn."""
     delivery = get_delivery(conn, first["delivery_id"]) if "delivery_id" in first else first
-    if not delivery or delivery["priority"] != "p1" or not _partner_admission(delivery):
+    if not delivery or delivery["priority"] != "p1" or not _partner_admission(delivery, conn=conn):
         return first
     query = candidates.order_by(None).where(message_deliveries.c.priority == "p1").add_columns(
         literal_column("message_deliveries.rowid").label("seq")
     )
     rows = conn.execute(query).mappings()
-    earliest = min((r for r in rows if _partner_admission(r)), key=lambda r: r["seq"], default=None)
+    earliest = min((r for r in rows if _partner_admission(r, conn=conn)), key=lambda r: r["seq"], default=None)
     return {k: earliest[k] for k in first} if earliest else first
 
 
@@ -757,7 +781,7 @@ def earlier_partner_input(conn: Connection, row: dict[str, Any], turn_id: str | 
     save one as an identity. IM timestamps can have whole-second precision and
     delivery IDs can be allocated before the reserving transaction starts.
     """
-    if row["priority"] != "p1" or not _partner_admission(row):
+    if row["priority"] != "p1" or not _partner_admission(row, conn=conn):
         return None
     rows = conn.execute(text(
         "SELECT rowid AS seq, id, session_id, state, delivery_history_json FROM message_deliveries "
@@ -765,7 +789,7 @@ def earlier_partner_input(conn: Connection, row: dict[str, Any], turn_id: str | 
         "AND CASE WHEN state = 'reserved' THEN 1 ELSE current_target_turn_id = :turn END "
         "AND rowid < (SELECT rowid FROM message_deliveries WHERE id = :did)"
     ), {"sid": row["session_id"], "turn": turn_id, "did": row["id"]})
-    previous = max((r for r in rows.mappings() if holds_partner_input(r)), key=lambda r: r["seq"], default=None)
+    previous = max((r for r in rows.mappings() if holds_partner_input(r, conn=conn)), key=lambda r: r["seq"], default=None)
     return previous["id"] if previous else None
 
 
@@ -2033,6 +2057,7 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
+RESTART_BACKENDS = frozenset({"vibey", "codex"})
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
 
@@ -2051,9 +2076,8 @@ def restart_receipt(turn: dict[str, Any]) -> dict[str, Any]:
 
 
 def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
-    """The request a Vibey Turn's native start recorded (its Agent, model, effort, and
-    instructions), or ``{}``."""
-    execution = _start_receipt(turn).get("vibey_execution")
+    """Selection at acceptance; Vibey records its full request, native adapters their route."""
+    execution = _start_receipt(turn).get("vibey_execution" if turn.get("backend", "vibey") == "vibey" else "run_route")
     return dict(execution) if isinstance(execution, dict) else {}
 
 
@@ -2922,6 +2946,8 @@ def quiet_end(turn: dict, evidence: dict) -> None:
     if facts.get('speaks_by_send') is True:
         # And what its slip was, which the next input is told of (``core.closing_slip``).
         evidence.update({key: facts[key] for key in ('slip', 'closing') if key in facts}, speaks_by_send=True, result_text='')
+    if facts.get('partner_private') is True:
+        evidence['partner_private'] = True
 
 
 def terminalize_turn(
@@ -3767,6 +3793,30 @@ def _carry_context(conn, turn, row, prior, snapshot, metadata):
     return [mid, seq] if seq else None
 
 
+def native_restart_superseded(conn: Connection, turn: dict[str, Any]) -> bool:
+    """An immediate human input wins. Never claim it on behalf of a lost runner."""
+    if any(row["state"] in ("pending_steer", "steering", "reconciling_steer")
+           or (row["state"] == "accepted" and row["turn_role"] == "steer")
+           for row in deliveries_for_turn(conn, turn["id"])):
+        return True
+    return conn.execute(select(message_deliveries.c.id).where(
+        text(_LIVE_DELIVERY_INDEX_PREDICATE),
+        message_deliveries.c.session_id == turn["session_id"],
+        message_deliveries.c.state.in_(("reserved", "queued", "pending_steer", "steering", "reconciling_steer")),
+        message_deliveries.c.priority.in_(("p0", "p1")),
+    ).limit(1)).first() is not None
+
+
+def native_response_count(conn: Connection, turn: dict[str, Any]) -> int:
+    # Native answers have no transcript sequence. Count only committed, attached replies of this Turn.
+    return conn.scalar(text(
+        'SELECT count(*) FROM messages INDEXED BY ix_messages_turn_id '
+        f'WHERE ({MESSAGE_TURN_ID_SQL}) = :turn AND session_id = :session '
+        "AND author = 'agent' AND type IN ('assistant','output','result') AND length(content_text) > 0 "
+        "AND json_extract(metadata_json, '$.detached') IS NOT 1"
+    ), {'turn': turn['id'], 'session': turn['session_id']})
+
+
 def _last_carry_response(conn: Connection, turn: dict[str, Any]) -> int:
     # A tool call is part of its assistant response. Its result alone may
     # follow a later steer that the model never saw. Seek the Turn once;
@@ -4153,7 +4203,7 @@ def recoverable_reservations(
     for row in conn.execute(query.order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)).mappings():
         delivery = dict(row)
         seq = delivery.pop("seq")
-        if delivery["priority"] == "p1" and _partner_admission(delivery):
+        if delivery["priority"] == "p1" and _partner_admission(delivery, conn=conn):
             slots.setdefault(delivery["session_id"], []).append((seq, len(reservations)))
         reservations.append(delivery)
     for group in slots.values():
@@ -4501,6 +4551,105 @@ def retire_queued_with_run(
         ):
             return False
     return retire_queued(conn, session_id, delivery_id)
+
+
+def retire_waiting_successor(
+    conn: Connection,
+    session_id: str,
+    delivery_id: str,
+    *,
+    reason: str,
+) -> bool:
+    """Retire an ``interrupt_waiting`` replacement Delivery and unlink its predecessor after its Turn is terminal."""
+    delivery = get_delivery(conn, delivery_id)
+    if (
+        delivery is None
+        or delivery["session_id"] != session_id
+        or delivery["state"] != "interrupt_waiting"
+        or is_quota_row(delivery)
+    ):
+        return False
+    successor_turn_id = str(delivery.get("turn_id") or "")
+    if successor_turn_id:
+        successor = get_turn(conn, successor_turn_id)
+        if (
+            successor is None
+            or successor["session_id"] != session_id
+            or successor["initial_delivery_id"] != delivery_id
+            or delivery.get("turn_role") != "initial"
+            or successor["state"] != "terminal"
+            or successor["terminal_outcome"] != "not_written"
+            or successor["settled_by"] != reason
+            or successor["terminal_evidence_kind"] != reason
+        ):
+            return False
+    run_ids = agent_run_ids_for_delivery(conn, delivery)
+    if run_ids:
+        from storage.background import cancel_queued_agent_run_delivery_in_connection
+
+        if len(run_ids) != 1:
+            return False
+        if not cancel_queued_agent_run_delivery_in_connection(
+            conn,
+            run_ids[0],
+            session_id=session_id,
+            delivery_id=delivery_id,
+        ):
+            return False
+    retired = cas_delivery(
+        conn,
+        delivery_id,
+        expected_version=int(delivery["version"]),
+        expected_states=("interrupt_waiting",),
+        values={
+            "state": "retired",
+            "retired_at": utc_now_iso(),
+            "turn_id": None,
+            "turn_role": None,
+            "turn_position": None,
+        },
+        history_event={"kind": "retire", "reason": reason},
+    )
+    if retired is None:
+        raise RuntimeError(f"retire_waiting_successor lost delivery {delivery_id}")
+    if successor_turn_id:
+        predecessor = _one(
+            conn,
+            select(session_turns)
+            .where(session_turns.c.session_id == session_id)
+            .where(session_turns.c.control_successor_delivery_id == delivery_id)
+            .where(session_turns.c.control_successor_turn_id == successor_turn_id)
+            .order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc())
+            .limit(1),
+        )
+        if predecessor is not None:
+            predecessor_values: dict[str, Any] = {
+                "control_successor_delivery_id": None,
+                "control_successor_turn_id": None,
+            }
+            if predecessor["state"] == "terminal":
+                predecessor_values["control_mode"] = None
+            elif predecessor.get("control_state") == "pending":
+                predecessor_values.update(
+                    control_state=None,
+                    control_mode=None,
+                    control_attempt_id=None,
+                    control_expected_native_turn_id=None,
+                    control_receipt_outcome=None,
+                    control_receipt_json="{}",
+                )
+            else:
+                predecessor_values["control_mode"] = "stop_only"
+            unlinked = cas_turn(
+                conn,
+                str(predecessor["id"]),
+                expected_version=int(predecessor["version"]),
+                expected_states=(str(predecessor["state"]),),
+                values=predecessor_values,
+            )
+            if unlinked is None:
+                raise RuntimeError(f"retire_waiting_successor lost predecessor unlink on {predecessor['id']}")
+    return True
 
 
 def recoverable_terminal_turn_agent_run_owners(

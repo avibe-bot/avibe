@@ -302,10 +302,10 @@ def test_project_priority_cap_recent_windows_and_history_query_plans(db):
         if not sql.lstrip().upper().startswith("SELECT"):
             continue
         plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
-        if "FROM session_turns WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
+        if "FROM session_turns" in sql and "WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
             index = "uq_session_turns_waiting_successor" if "'waiting'" in sql else "uq_session_turns_live_session"
             assert any(index in step for step in plan), (sql, plan)
-        elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
+        elif sql.startswith("SELECT DISTINCT") and "FROM agent_runs" in sql:
             assert any("SEARCH" in step and "status=?" in step for step in plan), (sql, plan)
         elif "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
             seeks = [step for step in plan if "SEARCH messages" in step]
@@ -669,16 +669,20 @@ def test_a_queued_dispatch_is_a_real_wait_until_any_word_comes_back(db):
     assert senders() == ["lead"]
     assert view().detail("lead")["waits"] == ["#<child>"]
     run(db, "ask", "lead", "agent_run", "succeeded", "child")
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='ask'", ('{"no_reply":true}',))
     accept("ask", "lead", "m2")
     assert view().detail("child")["waits"] == view().detail("lead")["waits"] == []
-    # Between two who have asked each other before, a new request counts like the first; a letter that answers does not.
+    # Between two who have asked each other before, a new request counts like the first; a letter that asks for nothing does not.
     run(db, "question", "lead", "agent_run", "succeeded", "child")
     accept("question", "lead", "m3")
     run(db, "reply", "child", "agent_run", "succeeded", "lead")
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='reply'", ('{"no_reply":true}',))
     accept("reply", "child", "m4")
     run(db, "next", "child", "agent_run", "queued", "lead")
     assert view().detail("lead")["waits"] == ["#<child>"]
     db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='next'", ('{"answers":1}',))
+    assert view().detail("lead")["waits"] == ["#<child>"]  # An answer can ask something itself.
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='next'", ('{"answers":1,"no_reply":true}',))
     assert view().detail("lead")["waits"] == []
 
 
@@ -1063,10 +1067,10 @@ def test_roster_snapshot_batches_sql_in_constant_queries_across_sessions(db):
         if not sql.lstrip().upper().startswith("SELECT"):
             continue
         plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
-        if "FROM session_turns WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
+        if "FROM session_turns" in sql and "WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
             index = "uq_session_turns_waiting_successor" if "'waiting'" in sql else "uq_session_turns_live_session"
             assert any(index in step for step in plan), (sql, plan)
-        elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
+        elif sql.startswith("SELECT DISTINCT") and "FROM agent_runs" in sql:
             assert any("SEARCH" in step and "status=?" in step for step in plan), (sql, plan)
         elif "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
             seeks = [step for step in plan if "SEARCH messages" in step]
@@ -1653,3 +1657,109 @@ def test_prefetch_assignments_stays_bounded_with_sparse_delegation_and_deep_harn
     assert ticks_3300 < ticks_300 * 2 + 200, (
         f"tied delivered_at scan grew unexpectedly: {ticks_300} -> {ticks_3300}"
     )
+
+
+def test_busy_coordinator_dispatch_peers_and_live_turns_stay_index_bounded(db):
+    """Coordinators with >32 historical delegations intersect recent/live indexes instead of scanning dead peers."""
+    session(db, "coord")
+    old_ts = "2026-11-01T00:00:00Z"
+    recent_ts = "2026-11-29T10:00:00Z"
+    for i in range(45):
+        sid = f"dead_{i:02d}"
+        session(db, sid, at=old_ts)
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES('coord',?,?,?, 'answered', NULL, ?)",
+            (sid, f"m_{sid}", f"r_{sid}", old_ts),
+        )
+    # Four edge peers that MUST still surface from dispatch_peers(active_since=cutoff):
+    # 1) recent active peer, 2) >24h peer with active turn, 3) >24h peer with live run, 4) >24h peer with quota wait.
+    for sid, ts in (("peer_recent", recent_ts), ("peer_turn", old_ts), ("peer_run", old_ts), ("peer_quota", old_ts)):
+        session(db, sid, at=ts)
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES('coord',?,?,?, 'answered', NULL, ?)",
+            (sid, f"m_{sid}", f"r_{sid}", ts),
+        )
+    # Archived peer with recent timestamp must remain excluded.
+    session(db, "peer_archived", at=recent_ts)
+    db.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='peer_archived'")
+    db.exec_driver_sql(
+        "INSERT INTO session_delegations VALUES('coord','peer_archived','m_arch','r_arch','answered',NULL,?)",
+        (recent_ts,),
+    )
+    db.exec_driver_sql(
+        "INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,"
+        "start_attempt_id,dispatch_text,dispatch_sha256,start_receipt_outcome,created_at,updated_at,started_at) "
+        "VALUES('t_live','peer_turn','d_turn','active','vibey','a_turn','go','hash','accepted',?,?,?)",
+        (old_ts, old_ts, old_ts),
+    )
+    run(db, "run_live", "peer_run", "agent_run", "running", "coord")
+    from storage.message_deliveries import insert_delivery
+
+    insert_delivery(
+        db,
+        delivery_id="d_quota",
+        session_id="peer_quota",
+        priority="p3",
+        state="queued",
+        snapshot={"session_id": "peer_quota"},
+        dispatch_text="quota wait",
+        dedupe_key="quota:peer_quota",
+        now=old_ts,
+    )
+    # Also test delivered_at tie-breaking without temp B-tree on ix_who_messages_legacy
+    message(db, "peer_recent", "msg_tie_1", "result", "first tie", recent_ts)
+    message(db, "peer_recent", "msg_tie_2", "result", "second tie", recent_ts)
+    db.exec_driver_sql(
+        "UPDATE messages SET delivered_at=? WHERE id IN ('msg_tie_1','msg_tie_2')",
+        (recent_ts,),
+    )
+
+    stmts = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: stmts.append((s, p)))
+    roster = Roster(db, "coord", NOW)
+    snap = roster.snapshot(all_rows=True)
+    peer_ids = {row["session_id"] for row in snap["dispatched"] + snap["recent_dispatched"]}
+    assert peer_ids == {"peer_recent", "peer_turn", "peer_run", "peer_quota"}
+    recent_row = next(r for r in snap["recent_dispatched"] if r["session_id"] == "peer_recent")
+    assert recent_row["last"] == "second tie"
+
+    for sql, params in list(stmts):
+        if not sql.lstrip().upper().startswith("SELECT"):
+            continue
+        plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        if "FROM session_turns" in sql and "WHERE state" in sql:
+            assert not any("ix_session_turns_vibey_interrupted" in step for step in plan), (sql, plan)
+            assert any("uq_session_turns_live_session" in step or "uq_session_turns_waiting_successor" in step for step in plan), (sql, plan)
+        if "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
+            assert not any("TEMP B-TREE" in step for step in plan), (sql, plan)
+
+
+def test_direct_roster_calls_do_not_cache_across_mutations_and_warn_once_on_quota_fault(db, monkeypatch, caplog):
+    """Direct Roster calls outside snapshot() stay live across DB mutations, and >32-peer quota faults log once."""
+    session(db, "coord_live")
+    old_ts = "2026-11-01T00:00:00Z"
+    for i in range(40):
+        sid = f"old_{i:02d}"
+        session(db, sid, at=old_ts)
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES('coord_live',?,?,?, 'answered', NULL, ?)",
+            (sid, f"m_{sid}", f"r_{sid}", old_ts),
+        )
+    run(db, "run_live_mut", "old_00", "agent_run", "running", "coord_live")
+    cutoff = "2026-11-28T00:00:00Z"
+    roster = Roster(db, "coord_live", NOW)
+    assert [r["id"] for r in roster.dispatch_peers("coord_live", active_since=cutoff)] == ["old_00"]
+    db.exec_driver_sql("UPDATE agent_runs SET status='succeeded' WHERE id='run_live_mut'")
+    assert roster.dispatch_peers("coord_live", active_since=cutoff) == []
+
+    run(db, "run_live_fault", "old_01", "agent_run", "running", "coord_live")
+    orig_query = roster.query
+
+    def fail_quota(sql, *args):
+        if "dedupe_key" in sql:
+            raise RuntimeError("private quota fault")
+        return orig_query(sql, *args)
+
+    monkeypatch.setattr(roster, "query", fail_quota)
+    assert [r["id"] for r in roster.dispatch_peers("coord_live", active_since=cutoff)] == ["old_01"]
+    assert caplog.text.count("Quota wait view unavailable") == 1 and "private quota fault" not in caplog.text

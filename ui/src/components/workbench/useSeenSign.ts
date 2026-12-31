@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { hasFace, seenChats } from '../../lib/seenChats';
+import { turnsOnAs } from '../../lib/emojiMotion';
 import { canAnimate, prefersReducedMotion } from '../../lib/motion';
 import { HEAD_ATTRIBUTE, WORKING_ATTRIBUTE } from '../../lib/transcriptMotion';
 import { timestampOrderTimeMs } from '../../lib/transcriptOrder';
@@ -46,21 +47,23 @@ function placeIn(el: HTMLElement, home: HTMLElement): { x: number; y: number } |
 }
 
 /** The eyes as they were, on their own inside the column. */
-function ghostOf(sign: HTMLElement, from: { x: number; y: number }): HTMLElement {
+function ghostOf(column: HTMLElement, sign: HTMLElement, from: { x: number; y: number }): HTMLElement {
   const ghost = document.createElement('span');
   ghost.className = cn('pointer-events-none absolute z-20', SEEN_PLACE, SEEN_CAPSULE);
   ghost.setAttribute('aria-hidden', 'true');
   ghost.style.left = `${from.x - SIZE / 2}px`;
   ghost.style.top = `${from.y - SIZE / 2}px`;
   ghost.append(...Array.from(sign.childNodes, (node) => node.cloneNode(true)));
+  column.appendChild(ghost);
+  const [eyes, stood] = [ghost, sign].map((each) => each.querySelector<HTMLElement>('[data-drawing]'));
+  if (eyes && stood) turnsOnAs(eyes, stood);
   return ghost;
 }
 
 /** Nothing came of the message: they blink once and are gone. Beside an emoji of his they just go. */
 function leave(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement, bubble: HTMLElement): () => void {
   if (!canAnimate(column) || prefersReducedMotion() || bubble.querySelector('[data-reaction]')) return () => undefined;
-  const ghost = ghostOf(sign, from);
-  column.appendChild(ghost);
+  const ghost = ghostOf(column, sign, from);
   const eyes = ghost.firstElementChild;
   eyes?.animate([{ transform: 'none' }, { transform: 'scaleY(0.08)' }, { transform: 'none' }], { duration: 170, easing: 'ease-in-out' });
   const run = ghost.animate([{ opacity: 1 }, { opacity: 1, offset: 0.5 }, { opacity: 0 }], { duration: LEAVE_MS, fill: 'forwards' });
@@ -74,8 +77,7 @@ function leave(column: HTMLElement, from: { x: number; y: number }, sign: HTMLEl
 function slide(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement, face: HTMLElement, there: boolean): () => void {
   const to = placeIn(face, column);
   if (!to || !canAnimate(face) || prefersReducedMotion()) return () => undefined;
-  const ghost = ghostOf(sign, from);
-  column.appendChild(ghost);
+  const ghost = ghostOf(column, sign, from);
   const arrived = `translate(${to.x - from.x}px, ${to.y - from.y}px) scale(${face.offsetWidth / SIZE || 1})`;
   // The face comes as the eyes arrive, and so does the name beside it, whose place they cross.
   if (!there) {

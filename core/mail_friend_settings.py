@@ -16,6 +16,11 @@ from core.mail_pins import Peer
 from core.vibe_agents import BOT_METADATA_KEY
 from storage.models import agents, mail_known, mail_letters, mail_outbox, mail_peer_refs, mail_pins as pins
 
+#: An outgoing letter is called late on the contact's card once it has waited this long without arriving.
+LATE_AFTER = timedelta(minutes=10)
+#: Accepted letters without a receipt expire at avibe.bot after this long.
+_ACCEPTED_EXPIRE = timedelta(days=14)
+
 
 def _address(text, local):
     if not isinstance(text, str) or not text.isascii() or "@" not in text:
@@ -39,12 +44,13 @@ def _line(text, limit, error="invalid_request"):
     return text
 
 
-def _check_label(conn, book, label, name=None):
-    """``name``: whom he wants there. Another partner of a friend's Avibe is not yet one of his."""
+def _check_label(conn, book, label, name=None, *, his=False):
+    """``name``: whom he wants there. Another partner of a friend's Avibe is not yet one of his. ``his``: he adds it himself, and may take the new
+    key of one that stands there. A partner does not propose that."""
     if grants._owner(conn, book.scope, label) == book.binding.local_instance_id:
         raise MailError("self")
     known = grants.resolve(conn, book.binding, label)
-    if known and not (name and (grants.beside(conn, book.binding, label, name) or grants.anew(conn, book.binding, label, name))):
+    if known and not (name and (grants.beside(conn, book.binding, label, name) or grants.anew(conn, book.binding, label, name, standing=his))):
         raise MailError("already_friend", avibe=label, state="blocked" if known.blocked_at else known.state)
 
 
@@ -133,6 +139,51 @@ def _abroad(scope, route, *columns):
         c.route == route, c.quiet.is_(None), ~blocked, *where, *(seal.c[k] == v for k, v in scope.items()))
 
 
+def _late_query(book, instances, now):
+    """Open outgoing receipts past LATE_AFTER, read from the few open receipts rather than all letters."""
+    c, o = mail_letters.c, mail_outbox.c
+    late_cutoff = (now - LATE_AFTER).isoformat()
+    expired_cutoff = (now - _ACCEPTED_EXPIRE).isoformat()
+    name = func.substr(c.to_addr, 1, func.instr(c.to_addr, "@") - 1).label("name")
+    scoped = [o[k] == v for k, v in book.scope.items()]
+    cols = (c.peer_instance_id.label("peer"), name, c.from_bot.label("bot"))
+    letter_where = (c.route == "outgoing", c.quiet.is_(None), c.peer_instance_id.in_(instances), c.from_bot != "")
+    joined = mail_outbox.join(mail_letters, c.id == o.row_id)
+
+    # Local open states (waiting, held, files) that have never been sent over the wire: hits ix_mail_outbox_accepted.
+    # A row with attempted_at set may already have arrived (the letter page says "uncertain"), so never call it unsent.
+    local_open = select(*cols).select_from(joined).where(
+        *scoped,
+        o.state.in_(("waiting", "held", "files")),
+        o.attempted_at.is_(None),
+        o.queued_at <= late_cutoff,
+        o.reason.is_(None) | ~o.reason.startswith("asks_", autoescape=True),
+        o.stranger.is_not(True) | in_his_threads(o.row_id),
+        *letter_where,
+    )
+    # Accepted at avibe.bot but not yet taken (excluding stranger receipts, whose arrival is never told):
+    # hits ix_mail_outbox_accepted.
+    relay_open = select(*cols).select_from(joined).where(
+        *scoped,
+        o.state == "accepted",
+        o.accepted_at > expired_cutoff,
+        o.stranger.is_not(True),
+        o.queued_at <= late_cutoff,
+        *letter_where,
+    )
+    pending = union_all(local_open, relay_open).subquery().c
+    return select(pending.peer, pending.name, pending.bot, func.count()).group_by(pending.peer, pending.name, pending.bot)
+
+
+def _late(conn, book, instances) -> dict[tuple[str, str, str], int]:
+    if not instances:
+        return {}
+    return {
+        (peer, name, bot): count
+        for peer, name, bot, count in conn.execute(_late_query(book, instances, mail._now()))
+    }
+
+
 def _dealings(conn, book, names, instances) -> dict:
     """How many letters went to and fro, for each partner of these Avibes by its name there: (instance, name) -> with whom here."""
     c, result = mail_letters.c, {}
@@ -145,8 +196,10 @@ def _dealings(conn, book, names, instances) -> dict:
 
     both = union_all(direction("incoming", c.to_bot, c.from_addr), direction("outgoing", c.from_bot, c.to_addr)).subquery().c
     last = func.max(both.at)
+    late = _late(conn, book, instances)
     for peer, name, bot, count, at in conn.execute(select(both.peer, both.name, both.bot, func.count(), last).group_by(both.peer, both.name, both.bot).order_by(last.desc())):
-        result.setdefault((peer, name), []).append(dict(**_bot(names, bot), letters=count, last=at))
+        delayed = late.get((peer, name, bot), 0)
+        result.setdefault((peer, name), []).append(dict(**_bot(names, bot), letters=count, last=at, **({"late": delayed} if delayed else {})))
     return result
 
 
@@ -162,7 +215,7 @@ def sent_state(row, *, stranger=False) -> dict:
     state, reason = row.state or "unknown", row.reason
     if stranger and state == "accepted":
         return dict(state="left", reason="not_added" if row.not_added else None, uncertain=False)  # Whether it came is never told, so no day ends the waiting.
-    if state == "accepted" and row.accepted_at and row.accepted_at <= (mail._now() - timedelta(days=14)).isoformat():
+    if state == "accepted" and row.accepted_at and row.accepted_at <= (mail._now() - _ACCEPTED_EXPIRE).isoformat():
         state, reason = "failed", "expired"  # Gone from avibe.bot, also before the exchange has swept it.
     return dict(state=state, reason=reason, uncertain=bool(state == "waiting" and row.attempted_at))
 
@@ -235,8 +288,9 @@ def _whoever(history, instance):
     """Of a friendship from before 12-24, which names nobody: everybody there."""
     found = {}
     for each in (each for (peer, _), some in history.items() if peer == instance for each in some):
-        one = found.setdefault(each["bot"], dict(each, letters=0))
-        one.update(letters=one["letters"] + each["letters"], last=max(one["last"], each["last"]))
+        one = found.setdefault(each["bot"], {k: v for k, v in each.items() if k != "late"} | {"letters": 0})
+        late = one.get("late", 0) + each.get("late", 0)
+        one.update(letters=one["letters"] + each["letters"], last=max(one["last"], each["last"]), **({"late": late} if late else {}))
     return sorted(found.values(), key=lambda each: each["last"], reverse=True)
 
 
@@ -380,6 +434,8 @@ def find(conn, book, label, name, instance=None):
     if row and row.state != "ended":
         kind = "blocked" if row.blocked_at else "friend"
         if kind == "friend" and (one := grants.of(grants.contacts(conn, book.scope, row.instance_id), f"{name}@{row.instance_id}")):
+            if grants._again(row):  # It has another key: he may take that one, from its letter or by adding the address again.
+                return dict(result="found", avibe=row.label, same_owner=row.same_owner)
             return dict(result="known", kind=kind, id=one.id, name=one.shown)
         if held := grants._entry(conn, book.scope, "blocked", f"{name}@{row.instance_id}"):
             return dict(result="known", kind="blocked", id=held.id, name=json.loads(held.payload_json).get("name"))
@@ -420,7 +476,7 @@ def target(conn, book, action, data) -> Target | None:
         result = Target(*_address(json.loads(_work(conn, book, data["id"]).payload_json)["address"], book.label))
     else:
         return None
-    _check_label(conn, book, result.label, result.name)
+    _check_label(conn, book, result.label, result.name, his=action == "add")
     if grants.beside(conn, book.binding, result.label, result.name):
         return None  # Another one there stands in Contacts: the pair of keys is known, and avibe.bot need not be asked.
     if not mail_names.open_generation(conn):

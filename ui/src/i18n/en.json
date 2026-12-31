@@ -3242,6 +3242,7 @@
           "dynamic_shell": "The key comes from a command and can't be read.",
           "ambiguous_shell": "The key differs between files.",
           "unreadable": "No permission to read this file.",
+          "silent": "Avibe can't read this project's folder right now.",
           "reference": "The referenced variable has no value.",
           "helper": "The key comes from a script and can't be read.",
           "token": "This login token isn't supported.",
@@ -4539,7 +4540,7 @@
     "remoteCredentialsCorrupt": {
       "title": "Remote access has stopped",
       "body": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
-      "hint": "On that computer, open Avibe and bind it again under Settings · Devices; its workspace and chats stay."
+      "hint": "On that computer, open Avibe and sign in again under Settings · Devices; its workspace and chats stay."
     }
   },
   "errors": {
@@ -4556,6 +4557,8 @@
     "sandbox_request_timeout": "There was no answer in time. Please try again.",
     "setup_window_closed": "The setup window closed. Please try again.",
     "sandbox_ready_timeout": "The verified Vault sandbox did not start. Check your connection, update Avibe, and retry.",
+    "context_replay_state_unavailable": "This browser couldn't save a record of this confirmation, so nothing was approved, signed or shown. Check that site storage isn't blocked or full and your device clock is right, then try again.",
+    "context_replay_contention": "Another Avibe window was confirming a Vault step at the same time, so this step didn't finish. Close extra windows or wait a moment, then try again.",
     "vault_passkey_reset_protected_items_exist": "This vault still has Protected items, so the passkey can't be reset.",
     "vault_passkey_reset_conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
     "vault_passkey_not_configured": "No passkey is set up for this vault.",
@@ -6486,7 +6489,9 @@
         "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
-      }
+      },
+      "bodyFromChat": "Its conversation and memory are kept. It goes back to “{{project}}” as the topic “{{title}}”, and you can go on there.",
+      "bodyFromChatNoProject": "Its conversation and memory are kept. It goes back to being the topic “{{title}}”, in no Project, and you can go on there."
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",
     "menu": {
@@ -6638,6 +6643,23 @@
       "failed": "The sample did not play. Tap again.",
       "speaking": "Speaking",
       "unsaved": "It was not saved. Tap again."
+    },
+    "fromChat": {
+      "menu": "Turn into a Bot",
+      "otherProgram": "Only a Vibey topic can become a Bot. This one runs on {{backend}}.",
+      "title": "Turn into a Bot",
+      "description": "Its conversation and memory are kept; this becomes its main chat. It moves from “{{project}}” to your Bots.",
+      "descriptionNoProject": "Its conversation and memory are kept; this becomes its main chat. It appears among your Bots.",
+      "viewersNotice": "Viewers of this Avibe will see this conversation, including what was said before.",
+      "later": "Face and role can be changed later.",
+      "confirm": "Turn into a Bot",
+      "done": "{{name}} is a Bot now",
+      "failed": "It did not work. Try again.",
+      "name": "Name",
+      "namePlaceholder": "e.g. Chief Security Officer",
+      "nameRequired": "Give the Bot a name.",
+      "full": "Up to {{max}} Bots, not counting {{main}}. Remove one to add another.",
+      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {
@@ -6864,8 +6886,6 @@
       "source": "Source",
       "parentRun": "Parent run",
       "callback": "Callback",
-      "replyPolicy": "Reply policy",
-      "noReply": "No reply needed",
       "notifyOnFailure": "Notify on failure",
       "effort": "effort {{value}}",
       "waitingSince": "Waiting since",
@@ -7023,6 +7043,8 @@
     },
     "runsRow": "Run history",
     "emptyWaiting": "Nothing is waiting right now.",
+    "emptyPaused": "Nothing is paused.",
+    "emptyFinished": "Nothing has ended yet.",
     "ownerFilter": {
       "chip": "Only: {{name}}",
       "clear": "Clear filter"
@@ -7318,6 +7340,7 @@
     "forkedEmptyBody": "This topic has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source topic",
+    "unanswered": "This got no answer. See why in the main chat.",
     "seen": "Delivered",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
@@ -7344,6 +7367,9 @@
     "streaming": "Streaming",
     "thinking": "Thinking…",
     "modelRecovery": {
+      "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engineHasNoRoom": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
+      "engineMissingLong": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
       "waiting": "Waiting to retry…",
@@ -7406,6 +7432,8 @@
       "activityRecovery": "Recovered activity",
       "showIntent": "Page action",
       "harness": "From agent",
+      "ownPlan": "The agent's plan",
+      "reminder": "System reminder",
       "from": "From",
       "vault": "From Vault",
       "vaultProvided": "Secret provided",
@@ -7854,6 +7882,7 @@
       "sendDeferred": "Couldn't send into the current turn. Your message is still queued.",
       "attachmentsUnavailable": "An attachment is no longer available. Your message is still queued; upload the attachment again to resend it.",
       "recall": "Recall to input",
+      "alreadySeen": "{{name}} has already seen it. It can't be taken back.",
       "remove": "Remove from queue",
       "unconfirmed": {
         "status": "Delivery not confirmed",
@@ -7925,6 +7954,16 @@
     },
     "pendingSend": {
       "sending": "Sending…"
+    },
+    "aloud": {
+      "read": "Read aloud",
+      "stop": "Stop",
+      "waiting": "About to read",
+      "speaking": "Reading aloud",
+      "usedUp": "Used up for this month. Back on {{date}}",
+      "failed": "It was not read. Tap again",
+      "recording": "You are recording. Tap again after",
+      "nothing": "Nothing here to read aloud"
     }
   },
   "vaults": {
@@ -8065,6 +8104,7 @@
         "reset": "Reset",
         "resetBadge": "Reset",
         "addSecond": "Add a second one",
+        "addSecondRollbackNote": "Once you add a second passkey, you can no longer go back to 3.2.14: that version cannot open a Vault with two.",
         "statusNone": "Not set up yet",
         "statusEmpty": "Set up · No Protected items",
         "statusProtected_one": "Set up · Protecting {{count}} item",
@@ -9369,9 +9409,13 @@
       "stageLabel": "Providers connect to Model Hub, which routes to assistants",
       "gatewayName": "Model Hub",
       "gatewayTagline": "Connect once, share across assistants",
-      "gatewayInstalling": "Installing Model Hub…",
+      "gatewayInstalling": "Downloading what the models need…",
+      "gatewayInstallingProgress": "Downloading what the models need… {{downloaded}} of {{total}} MB",
       "gatewayStarting": "Starting Model Hub…",
       "gatewayNotReady": "Model Hub is not ready. Try again.",
+      "gatewayDownloadStopped": "The download did not finish. It continues by itself once you are online.",
+      "gatewayDownloadDiskFull": "There is not enough disk space for the download. It continues by itself once there is room.",
+      "gatewayDownloadFailedOther": "The download did not finish. It is tried again by itself.",
       "cardKeyDetected": "API key detected {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "In Model Hub",
@@ -9385,6 +9429,7 @@
       "cardRejectedStatus": "Key rejected ({{status}}) · re-enter",
       "cardRejected": "Key rejected · re-enter",
       "cardCheckFailed": "Could not check the key · try again",
+      "cardUnchecked": "Saved. It is checked once you are online.",
       "cardListChanged": "Model list changed · review",
       "cardEditNamed": "Change or remove {{name}}",
       "nothingPassed": "No provider passed the check, so assistants have no model yet.",
@@ -9420,6 +9465,7 @@
       "summaryAdded_one": "{{count}} provider added: {{names}}",
       "summaryAdded_other": "{{count}} providers added: {{names}}",
       "summaryError": "Connection failed. Check your configuration and retry.",
+      "scanSilentFolder": "A project folder cannot be read right now, so keys to import were not looked for.",
       "actionImport_one": "Migrate {{count}} key and continue",
       "actionImport_other": "Migrate {{count}} keys and continue",
       "actionRetryImport_one": "Review migration status for {{count}}",
@@ -9427,6 +9473,7 @@
       "actionContinue": "Continue to assistants",
       "actionAdd": "Add subscription or API Key",
       "later": "Set up later",
+      "actionDownloading": "Downloading…",
       "actionConnecting": "Connecting…",
       "actionChecking": "Checking connection…",
       "addTitle": "Add subscription or API Key",
@@ -9444,6 +9491,8 @@
       "addDetectedSelectNamed": "Select existing {{name}} configuration",
       "addSignInNamed": "Sign in with {{name}}",
       "addSubscriptionNote": "Authorize with the provider. You do not enter your password in Avibe.",
+      "addSubscriptionWaiting": "What the models need is still downloading. You can sign in here afterwards.",
+      "addSubscriptionWaitingProgress": "What the models need is still downloading ({{downloaded}} of {{total}} MB). You can sign in here afterwards.",
       "addKeyLabelNamed": "{{name}} API Key",
       "addMoreProviders": "More providers",
       "addFooterAddKey": "Add",
@@ -9692,12 +9741,20 @@
       "body": "What you say goes to a third-party AI service to be turned into text, with a little of the current conversation for accuracy.",
       "learnMore": "Learn more",
       "details": "They pass through avibe.bot to Alibaba Cloud Model Studio (Singapore), which transcribes the recording, and a model on the same platform tidies the text. avibe.bot keeps neither. You can change this anytime in Settings › General.",
+      "detailsOrganization": "Recordings and text go through avibe.bot to the speech service your organization has set up. avibe.bot keeps neither; how long that service keeps them is up to your organization and the provider. You can change this anytime in Settings › General.",
       "privacyPolicy": "Privacy policy",
       "allow": "Allow",
       "deny": "Don't allow",
       "saveFailed": "Couldn't save your choice. Try again.",
       "settingTitle": "Voice input",
-      "settingDescription": "A third-party AI speech service turns what you say into text; avibe.bot doesn't keep your recordings. Applies to your account on this Avibe."
+      "settingDescription": "A third-party AI speech service turns what you say into text; avibe.bot doesn't keep your recordings. Applies to your account on this Avibe.",
+      "both": {
+        "title": "Turn on voice?",
+        "body": "What you say goes to a third-party AI service to be turned into text, with a little of the current conversation. When you tap “Read aloud”, that message’s text goes to the same service to be turned into speech; it can contain personal content such as health data.",
+        "details": "Recordings and text go through avibe.bot to Alibaba Cloud Model Studio (Singapore), where they are turned into text and tidied, or turned into speech. avibe.bot keeps neither. The provider keeps them for a while; see the privacy policy. You can change this anytime in Settings › General.",
+        "settingTitle": "Voice",
+        "settingDescription": "A third-party AI service turns what you say into text and reads messages aloud; avibe.bot keeps neither. Applies to your account on this Avibe."
+      }
     }
   },
   "mcpHub": {
@@ -10088,8 +10145,16 @@
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",
         "damagedBody": "The saved binding is damaged or missing. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
-        "damagedBodyOrganization": "The saved binding is damaged or missing. After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
-        "damagedAction": "Go to Bind again"
+        "damagedBodyOrganization": "The saved binding is damaged or missing. Your workspace and chats stay.",
+        "damagedAction": "Go to Bind again",
+        "signInLead": "You need to sign in again",
+        "signInBody": "This computer's saved binding is damaged or missing. After you sign in again, the address, who can open it, and your workspace and chats stay as they are; phones and browsers need to sign in once more.",
+        "signInBodyOrganization": "This computer's saved binding is damaged or missing, and the owner of this Avibe needs to sign in again. After signing in, the address, who can open it, and your workspace and chats stay as they are; phones and browsers need to sign in once more.",
+        "signInAction": "Sign in again",
+        "signInOpenAgain": "Open sign-in page again",
+        "signInFinishing": "Finishing sign-in…",
+        "signInClearAction": "Can't sign in to the original account? Clear the binding and start as a new computer",
+        "healthReconnect": "Reconnect Health on your iPhone once; your previous data stays."
       },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
       "appRelayPageTunnel": "The App is connected over the relay ({{ms}}); this page is still on the Cloudflare tunnel.",
@@ -10104,7 +10169,7 @@
       "domain": "The domain is {{host}}.",
       "cancelOther": "Cancel that one",
       "problem": {
-        "linkRequired": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there; on a server with no browser, run vibe remote rebind in its terminal.",
+        "linkRequired": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there; on a server with no browser, run vibe remote login in its terminal.",
         "organization": "This Avibe belongs to an organization; remote access is not turned on here.",
         "invalidReturn": "Not turned on: the return from avibe.bot did not pass verification, so nothing was bound. Turn it on again.",
         "expired": "The request expired before it was approved. Nothing was bound.",
@@ -10118,11 +10183,20 @@
         "unexplained": "avibe.bot refused this request and gave no reason. Nothing was bound.",
         "otherAccount": "The Avibe this computer used is not under {{email}}. Sign in to avibe.bot with the account that owns it, then try again.",
         "loopbackRequired": "avibe.bot refused: this computer has been bound before, and a computer like that is bound from a browser at its own address. Nothing was bound.",
-        "activeElsewhere": "avibe.bot refused: that Avibe is running on another computer that was active in the last 15 minutes. Nothing was bound. To move it to this computer: quit Avibe on that computer, wait 15 minutes and try again. If that computer is no longer yours to reach: delete that Avibe on avibe.bot and bind again; its access list is lost, and its name is kept for your account for 30 days.",
+        "activeElsewhere": "avibe.bot refused: that Avibe is running on another computer that was active in the last 15 minutes. Nothing was bound. To use its address on this computer: quit Avibe on that computer, wait 15 minutes and try again. If you cannot reach that computer: clear this computer's binding, turn on remote access again here and choose to use an address you already have. The people with access keep it.",
         "bindingChanged": "This computer's binding has just changed. Nothing more was done here.",
         "inProgress": "Another request to bind this computer is already open. Finish or cancel that one first.",
         "unknown": "avibe.bot did not complete this request. Nothing was bound. (code: {{code}})",
         "linkRequiredHere": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there."
+      },
+      "done": {
+        "title": "This computer is bound",
+        "body": "{{host}} is now this computer's address. Once remote access is connected, open it on another device and sign in as {{email}}.",
+        "replaces": "This address was on {{computer}}. That computer can no longer be opened remotely. Its conversations and files stay on it.",
+        "shared": "Everyone else with access to this address can now open this computer and see what is in it.",
+        "organization": "This Avibe belongs to the organization {{organization}}. Its administrators see it in the Console at avibe.bot and can delete it.",
+        "alone": "For now, only you can open this address.",
+        "replacesPerhaps": "This address was on {{computer}}. If that was a different computer, it can no longer be opened remotely. Its conversations and files stay on it."
       }
     },
     "list": {
@@ -10231,7 +10305,8 @@
       "downloadsFrom": "avibe.bot",
       "iphoneSignInPlain": "Open the App and sign in with your Avibe account.",
       "androidSignInPlain": "Sign in with your Avibe account; it appears in this list.",
-      "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances."
+      "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances.",
+      "storageWaiting": "You can open Avibe and chat right away. Alarms, reminders and Health data work once the device link is ready."
     },
     "ownAvibes": {
       "two": "{{first}} and {{second}}",
@@ -10579,7 +10654,7 @@
       "asNewNeedsAttempt": "To bind as a new computer, press Bind again once more in this browser.",
       "asNewAction": "Bind as a new computer",
       "currentDomain": "the current domain",
-      "oldName": "the old name",
+      "oldName": "the old address",
       "confirmTitle": "Bind remote access again?",
       "confirmBody": "This computer registers with avibe.bot again, under the account you sign in with at avibe.bot next. When it is done, the old device key stops working; pages on this computer are not affected. After binding again, devices that are signed in reconnect by themselves. The address usually stays; if it changes, the new address is shown here when it is done, and the old name can be taken back under Change the domain.",
       "copiedData": "If someone may have copied this computer's Avibe data as a whole, delete this Avibe at avibe.bot, bind it again, then take your name back.",
@@ -10588,19 +10663,20 @@
         "whosePlain": "The Avibe this computer is bound to belongs to another account.",
         "refusedLead": "avibe.bot did not accept this deletion: the key this computer keeps no longer works.",
         "damagedLead": "The saved binding on this computer is damaged or missing, so it can't be restored.",
+        "damagedSignInLead": "The saved binding on this computer is damaged or missing. After clearing, the old address stays with the original account; signing in to that account brings it back.",
         "localAction": "Clear this computer's binding only"
       },
       "damagedReason": "The saved binding on this computer is damaged or missing, so this computer can only be bound again as a new one.",
       "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
-      "damagedBeforeActionOrganization": "After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
+      "damagedBeforeActionOrganization": "Your workspace and chats stay.",
+      "signInOtherAvibe": "A different Avibe was confirmed on avibe.bot, so nothing changed. Try again.",
+      "signInOtherAccountPlain": "The Avibe this computer used is not under the account you signed in with. Sign in to avibe.bot with the account that owns it, then try again.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
-      "resetDoneOrganization": "Ask your organization's administrator to bind this computer again.",
       "nameBack": {
-        "title": "Taking the old name back",
-        "kept": "A name that is given up is kept for the account that had it for 30 days; during that time nobody else can claim it.",
-        "until": "The old Avibe gives up its name when it is deleted on avibe.bot. Until then the name stays with it.",
-        "how": "To use {{old}} for this computer: delete the old Avibe on avibe.bot first. Then choose the name when avibe.bot asks you to name this computer's Avibe, or afterwards in Devices, under Change the domain. avibe.bot decides whether the name can be taken; it is not guaranteed."
+        "title": "Taking the old address back",
+        "exists": "If the old Avibe still exists, you can use {{old}} on this computer again: turn on remote access, sign in with the account that owns it, and choose to use an address you already have. The people with access keep it. If the address opens another computer now, that computer can no longer be opened remotely afterwards.",
+        "deleted": "If it was deleted, its name is kept for 30 days for the account that had it, and nobody else can claim it during that time. Choose it when avibe.bot asks for a name. avibe.bot decides whether the name can be taken; it is not guaranteed."
       },
       "toDevices": "Go and turn on remote access",
       "boundTitle": "Bound again",
@@ -10623,8 +10699,7 @@
       "asNewLocal": {
         "title": "Clear this computer's binding only?",
         "untouched": "This step changes nothing at avibe.bot.",
-        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot.",
-        "nextOrganization": "After clearing it, ask your organization's administrator to bind this computer again."
+        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot."
       }
     },
     "notice": {
@@ -11031,7 +11106,7 @@
     "searchCount_one": "{{count}} ended matching",
     "searchCount_other": "{{count}} ended matching",
     "searchLabel": "Search ended topics",
-    "searchPlaceholder": "Search by title, partner, or project…",
+    "searchPlaceholder": "Search by title, Bot, or project…",
     "searchEmpty": "No matching ended topics.",
     "searchClear": "Clear search",
     "refreshFailed": "Couldn't refresh the list.",
@@ -11088,8 +11163,8 @@
         "appeared": "A new Avibe in your account",
         "saidElsewhere": "On {{avibe}} you said that this one is not yours.",
         "newKey": "This one was yours before and now has another key. You may have reinstalled it, or somebody may be posing as it.",
-        "question": "Is it yours? If it is, its partners and the ones here can write to each other.",
-        "until": "Until you answer it counts as a stranger: its letters wake no partner.",
+        "question": "Is it yours? If it is, its Bots and the ones here can write to each other.",
+        "until": "Until you answer it counts as a stranger: its letters wake no Bot.",
         "friendAppeared": "A contact of yours, also in your account",
         "friendQuestion": "Is it yours? If it is, it moves to My other Avibes.",
         "friendUntil": "Until you answer it stays your contact.",
@@ -11099,13 +11174,13 @@
         "kind": "On another Avibe of yours · {{avibe}}",
         "sinceLabel": "Added",
         "notMine": "{{avibe}} is not mine",
-        "notMineHint": "All partners of that Avibe leave, and their letters go to Junk.",
+        "notMineHint": "All Bots of that Avibe leave, and their letters go to Junk.",
         "notMineFriendHint": "It stays in your contacts, among the others you added.",
-        "keyChanged": "This Avibe has another key, and letters with it have stopped. You may have reinstalled it, or somebody may be posing as it."
+        "keyChanged": "This Avibe has another key, and letters to it have stopped. You may have reinstalled it, or somebody may be posing as it."
       },
       "gone": {
         "subtitle": "You said that this one is not yours.",
-        "what": "Its letters are in Junk, and it can no longer write to partners here. Partners that had read one were told that it was not from an Avibe of yours.",
+        "what": "Its letters are in Junk, and it can no longer write to Bots here. Bots that had read one were told that it was not from an Avibe of yours.",
         "warning": "It is in your account, so somebody else may be signed in to your account.",
         "seeAccount": "See the Avibes in your account",
         "fromNowOn": "From now on every new Avibe is asked about first.",
@@ -11139,7 +11214,7 @@
         "end": {
           "fileChanged": "Not sent: {{name}} was changed before it was all sent. The letter has to be written again",
           "fileIsOurs": "Not sent: {{name}} is Avibe’s own data, which goes to nobody",
-          "takesNoFiles": "Not sent: the other Avibe has to be updated before it can take files",
+          "takesNoFiles": "Not sent: the other Avibe may not be updated yet, or files are switched off there or at avibe.bot",
           "filesFull": "Not sent: there are too many files for the other side",
           "filesMissing": "Not sent: not all files got through. The letter has to be written again",
           "notUp": "Not sent: the files did not get through in seven days"
@@ -11234,7 +11309,7 @@
       "inviteHint": "Give a friend or colleague one of your Bots' addresses, and they can write to it. You can also tap \"Add\" and enter their address.",
       "myOtherAvibe": "My other Avibe",
       "row": {
-        "stopped": "Its key changed; letters have stopped",
+        "stopped": "Its key changed; letters to it have stopped",
         "paused": "Paused",
         "dealingWithTime": "Writing with {{partner}} · {{time}}",
         "dealing": "Writing with {{partner}}",
@@ -11252,10 +11327,12 @@
         "dealingLettersWithTime_other": "{{count}} letters · {{time}}",
         "dealingLetters_one": "{{count}} letter",
         "dealingLetters_other": "{{count}} letters",
+        "dealingNotArrived_one": "{{count}} letter has not arrived yet",
+        "dealingNotArrived_other": "{{count}} letters have not arrived yet",
         "addressLabel": "Address",
         "keyLabel": "Mail key",
         "keySince": "Unchanged since {{date}}",
-        "keyStoppedShort": "Its key changed; letters have stopped.",
+        "keyStoppedShort": "Its key changed; letters to it have stopped.",
         "addedByOwner": "{{date}}, added by you",
         "addedByBot": "{{date}}, added by {{bot}}",
         "addedByThem": "{{date}}, requested by them, approved by you",
@@ -11263,7 +11340,8 @@
         "addedByBotNoDate": "Added by {{bot}}",
         "addedByThemNoDate": "Requested by them, approved by you",
         "ownUnknown": "Only that Avibe knows what it is doing or waiting on.",
-        "stoppedNotice": "Its key changed, so letters have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"Remove from Contacts\" and add it again.",
+        "stoppedNotice": "It has a new key. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"Add again\". Until then, letters to it are stopped, and letters from it are kept under Strangers.",
+        "addAgain": "Add again",
         "edit": "Edit name and note",
         "remove": "Remove from Contacts",
         "removing": "Removing…",
@@ -11329,7 +11407,7 @@
         "formerAvibe": "This is not the {{avibe}} you knew before; it is another Avibe now using that name."
       },
       "block": {
-        "wholeAvibe": "Block the Avibe {{avibe}}? Letters from all its partners stop appearing, and it is not told.",
+        "wholeAvibe": "Block the Avibe {{avibe}}? Letters from all its Bots stop appearing, and it is not told.",
         "oneAddress": "Block {{target}}? Its letters stop appearing, and it is not told. {{others}}: not affected."
       },
       "refusal": {
@@ -11416,15 +11494,29 @@
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
           "avibe": "From another Avibe, not in Contacts",
-          "new_key": "A Bot wrote to it before, but its key has changed"
+          "new_key": "Its key has changed"
         },
         "facts": {
-          "new_key": "{{partner}} wrote to it before, but its key has changed, so somebody else may be writing now. So it lies here like a stranger’s letter, and {{partner}} was not woken."
+          "new_key": "The key of this address has changed, and somebody else may be writing. So for now it is kept here like a stranger’s letter, and {{partner}} was not woken."
         },
         "add": "Add to Contacts",
         "block": "Block",
         "addHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side gets no notice.",
         "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
+        "blocking": {
+          "title": "Block {{who}}?",
+          "titleWhole": "Block the Avibe {{avibe}}?",
+          "text": "Its letters go straight to Junk from now on. The other side is not told.",
+          "report": "Also report this letter",
+          "reportSends": "Sends this letter’s subject and text, the sender’s address and your Avibe’s name to the Avibe team. Attachments are not sent. The other side gets no notice.",
+          "andReport": "Block and report",
+          "unsent": "Blocked, but the report was not sent.",
+          "tryAgain": "Try again",
+          "usedUp": "Blocked.",
+          "usedUpWhy": "You have used up today’s reports, so this one was not sent.",
+          "done": "Blocked",
+          "doneReported": "Blocked and reported"
+        },
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {
           "reason": {

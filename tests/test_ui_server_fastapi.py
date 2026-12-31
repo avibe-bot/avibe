@@ -778,7 +778,7 @@ def test_status_endpoint_uses_fast_runtime_status(monkeypatch):
 
     calls = []
 
-    def fake_render_status(*, detect_extra_processes=True):
+    def fake_render_status(*, detect_extra_processes=True, language="en"):
         calls.append(detect_extra_processes)
         return json.dumps({"state": "running", "running": True, "service_pid": 12345})
 

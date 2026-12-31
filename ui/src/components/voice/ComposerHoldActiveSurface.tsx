@@ -2,6 +2,7 @@ import { Mic, Send, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 
+import { UNSELECTABLE_CONTROLS } from '@/lib/fingerHold';
 import type { VoiceLevelSource } from '@/lib/voiceLevel';
 import { LOCKED_WARN_SECONDS, useHoldLive, type HoldLiveStore, type HoldOver } from './useHoldToTalk';
 import type { ComposerHoldView } from './ComposerHold';
@@ -40,6 +41,7 @@ export function ComposerHoldActiveSurface({
       <div
         className={clsx(
           'pointer-events-auto absolute -inset-px z-10 flex items-center gap-2.5 rounded-2xl border-2 bg-surface pl-3.5 pr-1.5 transition-colors',
+          UNSELECTABLE_CONTROLS,
           cut
             ? 'border-gold text-gold-ink'
             : nearCap

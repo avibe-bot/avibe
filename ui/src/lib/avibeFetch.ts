@@ -70,6 +70,10 @@ const MIN_REFRESH_DELAY_MS = 30_000;
 // Token minting is a local control-plane request. Bound the shared request
 // independently so one hung prewarm cannot poison every later caller.
 export const CLOUD_TOKEN_MINT_TIMEOUT_MS = 4_000;
+// Idle connections to avibe.bot are closed by iOS/NAT after ~30 s in the
+// background; refresh `<link rel="preconnect">` on foreground return or
+// touch-down once this much time has passed since the last preconnect hint.
+export const CLOUD_PRECONNECT_REFRESH_IDLE_MS = 30_000;
 
 let current: CloudToken | null = null;
 let inflight: Promise<CloudToken | null> | null = null;
@@ -78,8 +82,22 @@ let listenersBound = false;
 // Bumped when the held token is dropped, so a mint already on its way is not kept.
 let generation = 0;
 const preconnectedLinks = new Map<string, HTMLLinkElement>();
+const preconnectedAt = new Map<string, number>();
 
-const preconnectCloudOrigin = (baseUrl: string): void => {
+const removePreconnectNode = (node: HTMLLinkElement): boolean => {
+  if (typeof node.remove === 'function') {
+    node.remove();
+    return true;
+  }
+  const parent = node.parentNode as { removeChild?: (child: Node) => Node } | null;
+  if (parent && typeof parent.removeChild === 'function') {
+    parent.removeChild(node);
+    return true;
+  }
+  return false;
+};
+
+const preconnectCloudOrigin = (baseUrl: string, refreshIfStale = false): void => {
   if (typeof document === 'undefined' || !document.head) return;
   let origin: string;
   try {
@@ -89,12 +107,20 @@ const preconnectCloudOrigin = (baseUrl: string): void => {
   } catch {
     return;
   }
+  const now = Date.now();
   const cached = preconnectedLinks.get(origin);
-  if (cached?.isConnected && cached.parentNode === document.head) return;
-  for (const node of document.head.querySelectorAll<HTMLLinkElement>('link[rel="preconnect"]')) {
-    if (node.getAttribute('href') === origin) {
-      preconnectedLinks.set(origin, node);
-      return;
+  if (cached?.isConnected && cached.parentNode === document.head) {
+    const ageMs = now - (preconnectedAt.get(origin) ?? 0);
+    if (!refreshIfStale || ageMs < CLOUD_PRECONNECT_REFRESH_IDLE_MS) return;
+    if (!removePreconnectNode(cached)) return;
+    preconnectedLinks.delete(origin);
+  } else if (!cached) {
+    for (const node of document.head.querySelectorAll<HTMLLinkElement>('link[rel="preconnect"]')) {
+      if (node.getAttribute('href') === origin) {
+        preconnectedLinks.set(origin, node);
+        preconnectedAt.set(origin, now);
+        return;
+      }
     }
   }
   const link = document.createElement('link');
@@ -102,6 +128,7 @@ const preconnectCloudOrigin = (baseUrl: string): void => {
   link.href = origin;
   document.head.appendChild(link);
   preconnectedLinks.set(origin, link);
+  preconnectedAt.set(origin, now);
 };
 
 
@@ -121,13 +148,29 @@ const scheduleRefresh = (token: CloudToken): void => {
 const bindActivityListeners = (): void => {
   if (listenersBound || typeof window === 'undefined') return;
   listenersBound = true;
-  // Background tabs don't fire timers reliably; top the token up when the user
-  // returns or the network comes back so it's warm on the next action.
+  // Background tabs (and iOS WKWebView after background return, where `document.hasFocus()` can
+  // stay false until the first tap) do not fire timers or `onPageReactivated` reliably. Top up an
+  // expired token and refresh a stale preconnect hint on visibility/pageshow/online so cold-start
+  // voice takes find both token and TLS warm before hold recognition completes.
   const topUp = (): void => {
-    if (!isFresh(current) && voiceSendAllowed()) void mint().catch(() => undefined);
+    if (!voiceSendAllowed()) return;
+    if (!isFresh(current)) {
+      void mint().catch(() => undefined);
+      return;
+    }
+    preconnectCloudOrigin(current.baseUrl, true);
+  };
+  const onVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') topUp();
   };
   onPageReactivated(topUp);
-  window.addEventListener('online', topUp);
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('online', topUp);
+    window.addEventListener('pageshow', topUp);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
 };
 
 // Single-flight: concurrent callers share one in-flight /api/cloud/token request.
@@ -182,7 +225,7 @@ const mint = (): Promise<CloudToken | null> => {
           ? data.capabilities.filter((value): value is string => typeof value === 'string')
           : [],
       };
-      preconnectCloudOrigin(current.baseUrl);
+      preconnectCloudOrigin(current.baseUrl, true);
       scheduleRefresh(current);
       bindActivityListeners();
       return current;
@@ -272,14 +315,21 @@ subscribeLocalSnapshotPrincipal(() => forgetCloudToken());
 export const forgetCloudToken = (): void => {
   generation += 1;
   current = null;
+  preconnectedAt.clear();
   if (refreshTimer != null) clearTimeout(refreshTimer);
   refreshTimer = null;
 };
 
-// Prewarm at app load (fire-and-forget): get a token before the first real use
-// so recording never waits on a mint.
+// Prewarm at app load, foreground return, or touch-down (fire-and-forget): keep
+// a fresh token and a recent TLS preconnect hint in hand before recording starts.
 export const primeCloudToken = (): void => {
-  void ensureToken().catch(() => undefined);
+  if (!voiceSendAllowed()) return;
+  bindActivityListeners();
+  if (isFresh(current)) {
+    preconnectCloudOrigin(current.baseUrl, true);
+    return;
+  }
+  void mint().catch(() => undefined);
 };
 
 // Fetch a path on the avibe.bot cloud surface with the short-lived user token.

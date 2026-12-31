@@ -18,7 +18,16 @@ import json
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, MAIN_BOT_SESSION_ID, PARTNER_TOPIC_GLOB, is_bot_session, is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import (
+    BOT_SESSION_ID_PREFIX,
+    MAIN_BOT_SESSION_ID,
+    PARTNER_TOPIC_GLOB,
+    bot_handle_for_session,
+    is_bot_session,
+    is_bot_session_id,
+    is_partner_topic,
+    visible_bot_session_agent_id,
+)
 from storage.models import agent_sessions, message_deliveries, messages
 
 TOPIC_INPUT = "topic:"
@@ -27,12 +36,21 @@ TOPIC_PAGES = """SELECT t.id FROM agent_sessions t
     WHERE t.status = 'active' AND t.visibility = 'topic' AND json_extract(t.metadata_json, '$.partner_agent_id') = ?
     AND EXISTS (SELECT 1 FROM show_pages p WHERE p.session_id = t.id) ORDER BY t.id"""
 
-_HANDLE = "json_extract(CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END, '$.bot.handle')"
+_VALID_META = "CASE WHEN json_valid(a.metadata_json) THEN a.metadata_json END"
+_HANDLE = f"json_extract({_VALID_META}, '$.bot.handle')"
+_EXPLICIT_SID = f"json_extract({_VALID_META}, '$.bot.session_id')"
+_FROM_CHAT_SID = f"json_extract({_VALID_META}, '$.bot.from_chat.session_id')"
+_BOT_SID = f"coalesce(nullif({_EXPLICIT_SID}, ''), '{BOT_SESSION_ID_PREFIX}' || {_HANDLE})"
+_BOT_OR_GONE_SID = f"coalesce(nullif({_EXPLICIT_SID}, ''), nullif({_FROM_CHAT_SID}, ''), '{BOT_SESSION_ID_PREFIX}' || {_HANDLE})"
 #: For a read over the rooms of many partners, removed ones too. One room is resolved by ``place`` and ``person_of``.
-MAIN_CHATS_SQL = f"SELECT '{MAIN_BOT_SESSION_ID}' AS person UNION SELECT 'ses_' || {_HANDLE} FROM agents a WHERE {_HANDLE} IS NOT NULL"
+MAIN_CHATS_SQL = f"SELECT '{MAIN_BOT_SESSION_ID}' AS person UNION SELECT {_BOT_SID} FROM agents a WHERE {_HANDLE} IS NOT NULL"
+MAIN_CHATS_HANDLES_SQL = (
+    f"SELECT '{MAIN_BOT_SESSION_ID}' AS person, 'main' AS handle UNION "
+    f"SELECT {_BOT_SID} AS person, CAST({_HANDLE} AS TEXT) AS handle FROM agents a WHERE {_HANDLE} IS NOT NULL"
+)
 _PARTNER_OF = "json_extract(CASE WHEN json_valid(t.metadata_json) THEN t.metadata_json END, '$.partner_agent_id')"
 #: The few partners first, so that who is none pays nothing for all the topics there are.
-TOPICS_SQL = f"""SELECT t.id AS topic, CAST('ses_' || {_HANDLE} AS TEXT) AS person FROM agents a CROSS JOIN agent_sessions t
+TOPICS_SQL = f"""SELECT t.id AS topic, CAST({_BOT_OR_GONE_SID} AS TEXT) AS person FROM agents a CROSS JOIN agent_sessions t
     ON t.visibility = 'topic' AND {_PARTNER_OF} = a.id WHERE {_HANDLE} IS NOT NULL
     UNION ALL SELECT t.id, t.id FROM agent_sessions t WHERE t.visibility = 'topic'
     AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = {_PARTNER_OF} AND {_HANDLE} IS NOT NULL)"""
@@ -64,27 +82,32 @@ def place(conn: Connection, address: str) -> Place:
 def person_of(conn: Connection, topic: str, *, gone: bool = False) -> str | None:
     """The permanent Session of the partner who answers here, under its present handle. ``gone``: also when removed."""
     row = conn.exec_driver_sql(
-        """SELECT a.id, 'ses_' || json_extract(a.metadata_json, '$.bot.handle') FROM agent_sessions t
+        f"""SELECT a.id, {_BOT_SID}, {_BOT_OR_GONE_SID} FROM agent_sessions t
            JOIN agents a ON a.id = json_extract(t.metadata_json, '$.partner_agent_id')
            WHERE t.id = ? AND t.visibility = 'topic'""", (topic,)).first()
-    if not row or not row[1]:
+    if not row:
         return None
-    return row[1] if gone or visible_bot_session_agent_id(conn, row[1]) == row[0] else None
+    if gone:
+        return row[2] or None
+    return row[1] if row[1] and visible_bot_session_agent_id(conn, row[1]) == row[0] else None
 
 
-def address_of(session_id: str) -> str:
+def address_of(session_id: str, *, conn: Connection | None = None) -> str:
     """How a Session's main topic is called: a partner's by its handle, any other's by its own id."""
+    if conn is not None:
+        return bot_handle_for_session(conn, session_id) or session_id
     return session_id.removeprefix(BOT_SESSION_ID_PREFIX) if is_bot_session_id(session_id) else session_id
 
 
 def as_called(conn: Connection, session_id: str, address: str) -> str:
     """``ses_vibey`` can be an ordinary chat of the Agent vibey, and goes by its own id too. A partner's is a letter to itself."""
-    if address == session_id != address_of(session_id) and not is_bot_session(conn, session_id):
-        return address_of(session_id)
+    called = address_of(session_id, conn=conn)
+    if address == session_id != called and not is_bot_session(conn, session_id):
+        return called
     return address
 
 
-def spoken_in(session_id: str | None, address: str) -> str | None:
+def spoken_in(session_id: str | None, address: str, *, conn: Connection | None = None) -> str | None:
     """WHO MAY SPEAK WHERE: a Session speaks to a person only in its own topic, a partner also in its further ones.
 
     The room an address of this Session names, or None: then it names somebody else, whom words reach as a letter.
@@ -92,9 +115,10 @@ def spoken_in(session_id: str | None, address: str) -> str | None:
     """
     if not session_id:
         return None
-    if address == address_of(session_id):
+    if address == address_of(session_id, conn=conn):
         return session_id
-    return address if is_bot_session_id(session_id) and is_partner_topic(address) else None
+    partner = is_bot_session(conn, session_id) if conn is not None else is_bot_session_id(session_id)
+    return address if partner and is_partner_topic(address) else None
 
 
 def open_topic(conn: Connection, person: str | None, topic: object) -> str | None:
@@ -138,7 +162,7 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, resource_user_context_from_metadata
     from vibe.authorization import instance_owner_context, same_person
 
-    if not is_bot_session_id(person) or not project_access_service.can_read_partner_topic(conn, reader):
+    if not is_bot_session(conn, person) or not project_access_service.can_read_partner_topic(conn, reader):
         return None
     d, m = message_deliveries.c, messages.c
     if begun:
@@ -165,12 +189,11 @@ def card_topic_unnamed(conn: Connection, reader, person: str | None, begun: str 
 
 def card_stands_in(conn: Connection, reader, person: str | None, topic: object) -> str | None:
     """What a partner is told: the topic its card stands in, or its handle. None where the reader has no topics to tell of."""
-    from core.bots import bot_handle_for_session_id
     from storage import project_access_service
 
-    if not is_bot_session_id(person) or not project_access_service.can_read_partner_topic(conn, reader):
+    if not is_bot_session(conn, person) or not project_access_service.can_read_partner_topic(conn, reader):
         return None
-    return card_topic(conn, reader, person, topic) or bot_handle_for_session_id(person)
+    return card_topic(conn, reader, person, topic) or bot_handle_for_session(conn, person)
 
 
 def queue_of(conn: Connection, room: str) -> str | None:

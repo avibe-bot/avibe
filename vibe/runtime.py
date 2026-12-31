@@ -73,6 +73,7 @@ SERVICE_PHASE_RUNNING = "running"
 #: knows. The service records it just before exiting; whoever started it, and
 #: ``vibe status``, report this sentence instead of "the process exited".
 SERVICE_START_FAILURE_DATABASE_DISK_FULL = "database_disk_full"
+SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE = "native_lease_unsafe"
 SERVICE_START_FAILURE_INTERRUPTED_FIRST_START = "interrupted_first_start"
 #: ``vibe status`` while the service backs up, migrates or validates the database.
 DATABASE_MIGRATING_DETAIL = (
@@ -323,7 +324,27 @@ def space_refusal_detail(refusal: dict, language: str = "en") -> str:
     return t(key, language, need=f"{tenths // 10}.{tenths % 10} GB", path=refusal["path"])
 
 
-def service_start_failure(pid: int | None = None, *, since: float | None = None) -> dict | None:
+def native_lease_unsafe_detail(path: str, language: str = "en") -> str:
+    from vibe.i18n import t
+
+    if os.name == "nt":
+        clean = path.rstrip("\\/")
+        escaped = re.sub(r"['\u2018\u2019\u201a\u201b]", lambda match: match.group(0) * 2, clean)
+        inspect_cmd = f"Get-Item -LiteralPath '{escaped}' -Force"
+        key = "storage.startup.nativeLeaseUnsafeWindows"
+    else:
+        clean = path.rstrip("/")
+        inspect_cmd = f"ls -ld {shlex.quote(clean)}"
+        key = "storage.startup.nativeLeaseUnsafe"
+    return t(key, language, inspect_cmd=inspect_cmd)
+
+
+def service_start_failure(
+    pid: int | None = None,
+    *,
+    since: float | None = None,
+    language: str = "en",
+) -> dict | None:
     """The recorded failure with its user-facing ``detail``.
 
     ``pid`` limits it to that service process; ``since`` to a start made at or
@@ -347,7 +368,20 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
         unchanged = refusal.get("nothing_changed")
         if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
             return None
-        return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
+        return {**record, "detail": space_refusal_detail(refusal, language), "receipt_reason": "runtime_not_ready"}
+    if record.get("code") == SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE:
+        path = record.get("path")
+        directory = paths.get_state_dir() / "native-takeover"
+        if not isinstance(path, str) or not path.isprintable():
+            return None
+        candidate = Path(path)
+        if candidate != directory and not (candidate.parent == directory and re.fullmatch(r"[a-z0-9_-]+\.lock", candidate.name)):
+            return None
+        return {
+            **record,
+            "detail": native_lease_unsafe_detail(path, language),
+            "receipt_reason": "runtime_not_ready",
+        }
     if record.get("code") == SERVICE_START_FAILURE_INTERRUPTED_FIRST_START:
         path = record.get("path")
         if not isinstance(path, str) or not path:
@@ -611,12 +645,30 @@ def _open_service_instance_lock():
         holder_pid = _lock_file_pid(lock_file)
         lock_file.close()
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
+    if not _last_service_read_moved_credentials(lock_file):
+        from vibe.system_secrets import begin_move_wait_anew
+
+        begin_move_wait_anew()
     _write_service_instance_lock_record(lock_file, SERVICE_PHASE_STARTING)
     _write_runtime_pid(paths.get_runtime_pid_path(), os.getpid())
     lock_file.lease_lost = threading.Event()
     threading.Thread(target=_monitor_service_lock, args=(lock_file,), name='service-lock', daemon=True).start()
     paths.pin_service_home(lock_path.parent.parent)
     return lock_file
+
+
+# Said of a home by the last version that ran in it, in the lock's record and after a clean stop in its place. An older
+# version overwrites it with its own record and leaves an empty file.
+_READS_MOVED_CREDENTIALS = {"reads_moved_remote_access": True}
+
+
+def _last_service_read_moved_credentials(lock_file) -> bool:
+    try:
+        lock_file.seek(0)
+        record = json.loads(lock_file.read() or "{}")
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and record.get("reads_moved_remote_access") is True
 
 
 def _write_service_instance_lock_record(lock_file, phase: str) -> None:
@@ -635,6 +687,7 @@ def _write_service_instance_lock_record(lock_file, phase: str) -> None:
                 "avibe_version": __version__,
                 "phase": phase,
                 "command": get_process_command(os.getpid()),
+                **_READS_MOVED_CREDENTIALS,
             },
             indent=2,
         )
@@ -1020,9 +1073,10 @@ def release_service_instance_lock(*, verify_owner: bool = False) -> None:
         try:
             lock_file.seek(0)
             lock_file.truncate()
+            lock_file.write(json.dumps(_READS_MOVED_CREDENTIALS))
             lock_file.flush()
         except OSError:
-            logger.debug("Failed to truncate service instance lock", exc_info=True)
+            logger.debug("Failed to clear service instance lock", exc_info=True)
         _unlock_file(lock_file)
     finally:
         paths.pin_service_home(None)
@@ -2672,6 +2726,17 @@ def _stop_runtime_pid(
         stopped = True  # The intended execution is already gone.
     except (psutil.Error, OSError):
         stopped = False  # Unverifiable is not stale: keep the record for retry.
+    if not stopped and os.name == "nt" and role in {"service-owner", "service-extra"}:
+        # After restart both the venv launcher and its child can be selected.
+        # Stopping one can end the other during home verification or before
+        # stop_pid's liveness check. Observe exit only; never retry a signal.
+        try:
+            psutil.Process(pid).wait(timeout=min(timeout, 0.5))
+            stopped = True
+        except psutil.NoSuchProcess:
+            stopped = True
+        except (psutil.Error, OSError):
+            return False  # Still alive or unverifiable: keep the record.
     if stopped and record:
         record.forget()
     return stopped
@@ -2984,7 +3049,7 @@ def _starting_record_outlived_its_start(status: dict) -> bool:
     return time.time() - written_at > SERVICE_SLOW_START_TIMEOUT_SECONDS
 
 
-def render_status(*, detect_extra_processes: bool = True):
+def render_status(*, detect_extra_processes: bool = True, language: str = "en"):
     status = read_status()
     resolved = resolve_service_state(detect_extra_processes=detect_extra_processes)
     owner_pid = resolved.owner_pid
@@ -3002,7 +3067,7 @@ def render_status(*, detect_extra_processes: bool = True):
         status["state"] = resolved.state
         status["detail"] = resolved.detail
         status["service_pid"] = resolved.service_pid
-    failure = service_start_failure() if not running else None
+    failure = service_start_failure(language=language) if not running else None
     if failure is not None:
         # The last start ended for a reason the service recorded; nothing has
         # started since (a start that did clears the record).
@@ -3975,6 +4040,36 @@ def ui_start_exclusion(*, timeout_seconds: float | None = None):
         yield
 
 
+def _recorded_ui_redirector(pid: int | None) -> bool:
+    """A Windows updater can publish the waiting venv launcher instead of its worker."""
+    if sys.platform != 'win32' or not pid:
+        return False
+    try:
+        worker = psutil.Process()
+        parent = worker.parent()
+        if parent is None or parent.pid != pid:
+            return False
+        # The redirector replaces argv[0] with the base interpreter, forwarding
+        # the UI payload and listener arguments unchanged. A running UI that
+        # spawned another UI is not a redirector, even with the same arguments.
+        argv = parent.cmdline()
+        if not _is_ui_server_argv(argv) or argv[1:] != worker.cmdline()[1:]:
+            return False
+        # Process.exe() can guess argv[0] on denial, which for an ordinary
+        # worker is often the venv path too. Require the actual Windows images.
+        launcher = Path(parent._proc.exe())
+        image = Path(worker._proc.exe())
+        return (
+            launcher.name.lower() in ('python.exe', 'pythonw.exe')
+            and launcher.samefile(sys.executable)
+            and not launcher.samefile(image)
+            and _windows_venv_base(launcher).samefile(image)
+            and recorded_ui_matches(pid)
+        )
+    except (psutil.Error, OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
 def register_ui_start() -> None:
     """Make direct, container and reload entries visible before accessing state.
 
@@ -3989,7 +4084,11 @@ def register_ui_start() -> None:
         # A launcher/reload already published this child under the same gate.
         # A separate direct entry must not steal a live owner's record before
         # it binds: a failed duplicate would otherwise leave that UI unowned.
-        if recorded_pid != current_pid and not recorded_ui_is_gone(pid_path):
+        if (
+            recorded_pid != current_pid
+            and not recorded_ui_is_gone(pid_path)
+            and not _recorded_ui_redirector(recorded_pid)
+        ):
             raise RuntimeError(
                 f"Avibe Web UI is already running or starting (pid={recorded_pid}); refusing duplicate startup"
             )

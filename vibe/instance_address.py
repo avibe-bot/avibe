@@ -224,6 +224,21 @@ def _load_config() -> Any:
 # --- durable state (display values, journal, receipt key; never authority) ------
 
 
+def damaged_instance() -> str | None:
+    """The Avibe this computer still names while the credentials of its binding are gone; ``None`` in every other case.
+
+    ``current_binding`` cannot say it: a binding is told apart by its credentials.
+    """
+    from core.services import settings as settings_service
+    from vibe.system_secrets import resolve_remote_access
+
+    try:
+        cloud = settings_service.load_config().remote_access.vibe_cloud
+        return cloud.instance_id or None if resolve_remote_access(cloud)[1].state == "needs_reentry" else None
+    except Exception:
+        return None
+
+
 def _state_path() -> Path:
     return paths.get_state_dir() / "instance-address.json"
 

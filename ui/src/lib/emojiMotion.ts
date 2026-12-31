@@ -29,6 +29,8 @@ type Motion = {
   /** The pupils of the eyes, in the size of the eyes. */
   pupils?: (t: number) => { x: number; y: number };
 };
+/** What stands there already sets off after this long. */
+const SETS_OFF_MS = 130;
 
 /** How much larger it plays than it stands: a little more than it had under the finger. */
 const PLAYS = 1.5;
@@ -198,6 +200,8 @@ export const MOTIONS = {
     bits: () => rays([-180, -144, -108, -72, -36, 0], { x: 0, y: -0.12, near: 0.5, far: 0.8, from: 225, ms: 460, ink: 'var(--emoji-gold)', h: 0.2 }) },
 } satisfies Record<string, Motion>;
 export type MotionName = keyof typeof MOTIONS;
+/** How long it takes the pupils of standing eyes to go round once. */
+export const TURNS_MS = SETS_OFF_MS + MOTIONS.roll.ms;
 
 /** Which emoji has which. The ones of their own first, then the families. */
 const TABLE: Partial<Record<MotionName, string>> = {
@@ -330,6 +334,21 @@ const playing = new WeakMap<HTMLElement, () => void>();
 /** It stands still at once, and what flew for it is gone. */
 export const stopEmoji = (home: HTMLElement): void => playing.get(home)?.();
 
+/** When the pupils in a `Drawing` last began to go round, by the clock of the page. */
+const wentRound = new WeakMap<HTMLElement, number>();
+function goRound(home: HTMLElement, at: number): Animation | undefined {
+  const { ms, pupils } = MOTIONS.roll;
+  return home.querySelector('[data-pupils]')?.animate(
+    frames(ms, (t) => { const { x, y } = pupils(t); return { transform: `translate(${pair([x, y], DRAWN)})` }; }),
+    { duration: ms, delay: at - performance.now() },
+  );
+}
+/** `copy` is on its way with what stood in `home`: a turn the pupils were in the middle of is finished there. */
+export function turnsOnAs(copy: HTMLElement, home: HTMLElement): void {
+  const at = wentRound.get(home);
+  if (at !== undefined && performance.now() < at + MOTIONS.roll.ms) goRound(copy, at);
+}
+
 /** It just comes, and is at rest. */
 const COMES: Motion = { ms: 60, at: () => ({ s: 1 }) };
 
@@ -340,6 +359,7 @@ export function playEmoji(home: HTMLElement, emoji: string, { on, fresh = false,
   const start = tapped && tapped.emoji === bare(emoji) && performance.now() - tapped.at < 500 ? tapped : null;
   if (start) tapped = null;
   stopEmoji(home);
+  wentRound.delete(home);
   const glyph = home.querySelector<HTMLElement>('[data-glyph]');
   const size = home.offsetWidth;
   // Nor where nobody looks: in another tab, or in a chat that something else covers.
@@ -375,9 +395,9 @@ export function playEmoji(home: HTMLElement, emoji: string, { on, fresh = false,
   } else {
     runs.push(glyph.animate(
       [{ transform: drawn(before, size, motion.pivot), opacity: only === 'moves' ? 1 : 0 }, { transform: drawn(first, size, motion.pivot), opacity: first.o ?? 1 }],
-      { duration: 130, delay: wait, easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)', fill: 'backwards' },
+      { duration: SETS_OFF_MS, delay: wait, easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)', fill: 'backwards' },
     ));
-    arrives = wait + 130;
+    arrives = wait + SETS_OFF_MS;
   }
   const timing = { duration: motion.ms, delay: arrives, fill: 'backwards' as const };
   const main = glyph.animate(frames(motion.ms, (t) => { const pose = motion.at(t); return { transform: drawn(pose, size, motion.pivot), opacity: n(pose.o ?? 1) }; }), start ? timing : { ...timing, fill: 'none' });
@@ -404,9 +424,11 @@ export function playEmoji(home: HTMLElement, emoji: string, { on, fresh = false,
     for (const each of whole) each.style.visibility = 'hidden';
     undo.push(() => { for (const each of whole) each.style.removeProperty('visibility'); });
   }
-  const turning = pupils && glyph.querySelector('[data-pupils]');
-  if (turning) {
-    runs.push(turning.animate(frames(motion.ms, (t) => { const { x, y } = pupils(t); return { transform: `translate(${pair([x, y], DRAWN)})` }; }), { duration: motion.ms, delay: arrives }));
+  if (pupils) {
+    const at = performance.now() + arrives;
+    wentRound.set(home, at);
+    const turning = goRound(home, at);
+    if (turning) runs.push(turning);
   }
   let over: Promise<unknown>[] = [main.finished];
   if (bits) {

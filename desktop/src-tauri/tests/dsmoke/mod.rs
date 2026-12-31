@@ -1234,6 +1234,25 @@ async fn run_all_cases(
         }
     }
 
+    // Mark the pre-sign-in Workbench document before opening the account view
+    // so the post-sign-in ReturnHome wait can verify a new document actually
+    // loaded rather than clicking `+` inside the unloading old document.
+    let pre_signin_doc_marked = if instance_client::active_webview(&app)
+        .is_some_and(|v| instance_client::is_current_runtime(&v))
+    {
+        eval_js(
+            &app,
+            &hub,
+            "window.__dsmokePreSignInDoc = true; return window.__dsmokePreSignInDoc === true;",
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+            == Some(true)
+    } else {
+        false
+    };
+
     // -----------------------------------------------------------------------
     // DSMOKE-002-neg: Open real bundled U1 login window (incognito), prove
     // live navigation guard refuses unauthorized origin, request OTP, submit
@@ -1596,18 +1615,46 @@ async fn run_all_cases(
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
         if auto_returned {
+            if !pre_signin_doc_marked {
+                return Err("pre-sign-in home document mark was not set before opening account view".to_owned());
+            }
             // AccountApp's ReturnHome navigates the runtime WebView back to
-            // the local Workbench root; wait for that load to finish so
-            // eval_js never fires mid-navigation on WebView2.
+            // the local Workbench root. Wait passively for that load first so
+            // eval_js (which routes through window.location) does not race an
+            // in-flight navigation, then confirm the pre-sign-in document mark
+            // is gone before clicking `+`. Never reload the page in the test.
+            let reload_deadline = Instant::now() + Duration::from_secs(30);
             if let Err(err) = wait_for_pair(
                 &mut load_rx,
-                Duration::from_secs(6),
+                Duration::from_secs(30),
                 "Workbench home reload after sign-in",
-                |_, url| url.starts_with(&local_origin_str),
+                |label, url| {
+                    instance_client::active_webview(&app).is_some_and(|v| v.label() == label)
+                        && url.starts_with(&local_origin_str)
+                },
             )
             .await
             {
                 eprintln!("dsmoke: post-sign-in home reload wait did not settle: {err}");
+            }
+            let remaining = reload_deadline.saturating_duration_since(Instant::now());
+            if poll_js_until(
+                &app,
+                &hub,
+                "return { \
+                   origin: location.origin, \
+                   preSignInMark: Boolean(window.__dsmokePreSignInDoc) \
+                 };",
+                remaining.max(Duration::from_secs(3)),
+                |v| {
+                    v["origin"].as_str() == Some(local_origin_str.as_str())
+                        && v["preSignInMark"].as_bool() == Some(false)
+                },
+            )
+            .await
+            .is_err()
+            {
+                return Err("the home did not load again after the sign-in".to_owned());
             }
         }
         // On Windows, a replacement `main-runtime-*` child created while the

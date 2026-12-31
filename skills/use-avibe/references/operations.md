@@ -71,8 +71,8 @@ Updates:
 
 Remote access:
 
-- `vibe remote` — guided Avibe Cloud binding
-- `vibe remote pair <key>` — bind using an existing one-time key
+- `vibe remote login` — bind this computer to an avibe.bot account by signing in at a link; no key. The user runs it by hand in a terminal on that computer; it refuses whatever Avibe started: a Session, a Task, a Watch. `vibe remote` alone does the same on an unbound computer. See [Remote access](remote-access.md).
+- `vibe remote pair <key>` — only for a key avibe.bot already gave the user; otherwise `vibe remote login`
 - `vibe remote status [--json]` — show tunnel + OIDC state
 - `vibe remote start` / `vibe remote stop` — manage the cloudflared tunnel after binding
 - `vibe remote rebind` — bind this computer again. The user runs it by hand in a terminal on that computer; it refuses an Agent, a Task, a script or a pipe. See [Remote access](remote-access.md).
@@ -99,7 +99,7 @@ Watches:
 
 - `vibe watch add`, `vibe watch update <id>`, `vibe watch list [--session-id <id> | --global] [--include-finished] [--page N] [--limit N]`, `vibe watch show <id>`, `vibe watch pause <id>`, `vibe watch resume <id>`, `vibe watch remove <id>`
 
-For any subcommand, prefer `<command> --help` before composing a new invocation. Harness commands default to this Agent Session inside an Avibe-injected Agent shell. Use `vibe send` to message a Bot or an existing Session (steer by default; `--when next` waits), `--same-scope` or `--scope-id` when creating a Session in a visible scope, and `--no-reply` when no answer is wanted. Failures notify the sender. `vibe send` reads its text from standard input or `--text-file`; `vibe agent run`, `vibe task add` and `vibe watch add` take `--message` / `--message-file`. `vibe task add` and `vibe watch add` take `--name`; only `vibe task add` takes `--cron` / `--at` / `--timezone`; and `vibe watch add` takes its own waiter options (`--shell` or a positional command after `--`, `--cwd`, `--timeout`, `--forever`, `--lifetime-timeout`, `--retry-exit-code`, `--retry-delay`). `vibe task add` also accepts `--shell` or a command after `--`, plus `--on-failure {none,agent}` and a per-run `--timeout`; a pure command task takes no session, scope, or agent flags. Do not copy flags between task, watch, and agent-run commands without checking help.
+For any subcommand, prefer `<command> --help` before composing a new invocation. Harness commands default to this Agent Session inside an Avibe-injected Agent shell. Use `vibe send` to message a Bot or an existing Session (steer by default; `--when next` waits), `--same-scope` or `--scope-id` when creating a Session in a visible scope, and `--ask` when you need an answer. Failures notify the sender. `vibe send` reads its text from standard input or `--text-file`; `vibe agent run`, `vibe task add` and `vibe watch add` take `--message` / `--message-file`. `vibe task add` and `vibe watch add` take `--name`; only `vibe task add` takes `--cron` / `--at` / `--timezone`; and `vibe watch add` takes its own waiter options (`--shell` or a positional command after `--`, `--cwd`, `--timeout`, `--forever`, `--lifetime-timeout`, `--retry-exit-code`, `--retry-delay`). `vibe task add` also accepts `--shell` or a command after `--`, plus `--on-failure {none,agent}` and a per-run `--timeout`; a pure command task takes no session, scope, or agent flags. Do not copy flags between task, watch, and agent-run commands without checking help.
 
 ## macOS login session
 

@@ -10,7 +10,8 @@ import re
 
 from sqlalchemy import func, select
 
-from core.bots import bot_handle_for_session_id, bot_session_id, is_valid_handle
+from core.bots import is_valid_handle
+from storage.agent_session_rows import bot_handle_for_session, bot_session_id_for_handle
 from core.caller_context import caller_context_from_env
 from core.im_reply import Refused, parse_room
 from core.message_mirror import _publish_event
@@ -76,7 +77,8 @@ def topic_operation(operation: str, args: Namespace, invocation):
     engine = invocation.stores.session_engine
     with engine.connect() as conn:
         partner = bool(sid) and visible_bot_session_agent_id(conn, sid) is not None
-    caller = _Caller(authority, sid, bot_handle_for_session_id(sid) if partner else None)
+        caller_handle = bot_handle_for_session(conn, sid) if partner else None
+    caller = _Caller(authority, sid, caller_handle)
     if not partner and operation not in ('topic.list', 'topic.read'):
         return {'ok': False, 'code': 'not_partner'}
     try:
@@ -89,9 +91,11 @@ def _place(conn, caller, address) -> tuple[str, str, str]:
     """(room, its partner, the address to print) of ADDRESS or ADDRESS/NUMBER, as the first line of an input shows it."""
     name = address.strip().partition('/')[0]
     if person := rooms.person_of(conn, name, gone=True):
-        return name, bot_handle_for_session_id(person), name
-    if is_valid_handle(name) and visible_bot_session_agent_id(conn, bot_session_id(name)):
-        return bot_session_id(name), name, name
+        return name, bot_handle_for_session(conn, person), name
+    if is_valid_handle(name):
+        target_sid = bot_session_id_for_handle(conn, name)
+        if visible_bot_session_agent_id(conn, target_sid):
+            return target_sid, name, name
     try:
         parse_room(name)
     except Refused:
@@ -132,7 +136,7 @@ def _list(engine, caller, args, invocation) -> dict:
         raise TopicRefused('name_a_bot')
     with engine.connect() as conn:
         conn.exec_driver_sql('BEGIN')
-        main = bot_session_id(handle)
+        main = bot_session_id_for_handle(conn, handle)
         agent = visible_bot_session_agent_id(conn, main) if is_valid_handle(handle) else None
         if not agent:
             raise TopicRefused('no_bot', handle=handle)
@@ -174,7 +178,7 @@ def _todos(conn, rooms_: list[str]) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for todo in message_todos.open_in(conn, rooms_):
         out.setdefault(todo['room'], []).append({
-            'ref': named(todo['room'], number_for(conn, todo['room'], todo['message_id']), todo['n']), 'line': todo['line'],
+            'ref': named(todo['room'], number_for(conn, todo['room'], todo['message_id']), todo['n'], conn=conn), 'line': todo['line'],
             'hurry': todo.get('hurry'), 'answered_at': todo.get('answered_at'), 'theirs': todo['by'] != message_reactions.AGENT})
     return out
 
@@ -188,11 +192,12 @@ def _read(engine, caller, args, invocation) -> dict:
             mid = conn.exec_driver_sql('SELECT room_message_id FROM agent_messages WHERE number=? AND receiver_session_id=?',
                                        (int(upto), room)).scalar() if re.fullmatch('[1-9][0-9]{0,17}', upto) else upto
             rows = _words(conn, caller, room, around_id=mid, limit=MESSAGES) if mid else []
-            rows = rows[:next((n for n, row in enumerate(rows, 1) if row['id'] == mid), 0)]
-            if not rows:
+            end = next((n for n, row in enumerate(rows, 1) if row['id'] == mid), 0)
+            if not end:
                 raise TopicRefused('no_message', address=address, number=upto)
+            rows, newer = rows[:end], len(rows) - end  # At most ``MESSAGES``.
         else:
-            rows = _words(conn, caller, room, limit=MESSAGES + 1, tail=True)
+            rows, newer = _words(conn, caller, room, limit=MESSAGES + 1, tail=True), 0
         own, size, kept = handle == caller.handle, 0, []
         for row in reversed(rows):
             size += len(row['text'] or '')
@@ -203,12 +208,13 @@ def _read(engine, caller, args, invocation) -> dict:
             f"SELECT number, answers FROM agent_messages WHERE number IN ({','.join('?' * len(kept))}) AND receiver_session_id=?",
             (*[row.get('number') for row in kept], room)).all())
         older = rows[-len(kept) - 1] if len(rows) > len(kept) else None
-        place = {'address': address, 'main': True} if room == bot_session_id(handle) else _facts(
+        place = {'address': address, 'main': True} if room == bot_session_id_for_handle(conn, handle) else _facts(
             conn, sessions.get_session(conn, room, authorization_context=caller.authority))
-    return {**place, 'handle': handle, 'own': own, 'older': older and (older.get('number') or older['id']), 'messages': [{
+    return {**place, 'handle': handle, 'own': own, 'older': older and (older.get('number') or older['id']),
+            'newer': f'{newer} or more' if newer == MESSAGES else newer, 'messages': [{
         'number': row.get('number'), 'who': _who(row, own, handle), 'at': row['created_at'], 'text': row['text'] or '',
         'quotes': (row.get('quote') or {}).get('number') or answers.get(row.get('number')),
-        'quoted': message_quotes.line(room, row['quote']) if row.get('quote') and not row['quote'].get('answers') else None,
+        'quoted': message_quotes.line(address, row['quote']) if row.get('quote') and not row['quote'].get('answers') else None,
         'withdrawn': row['content'].get('withdrawn') is True,
         'files': [str(item.get('name') or item.get('kind') or 'file') for item in row['content'].get('attachments') or ()],
     } for row in kept]}

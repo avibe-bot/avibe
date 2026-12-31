@@ -46,10 +46,28 @@ locations.get_scheme = scheme
     ([], {}, "system"), (["--user"], {}, "user"), ([], {"WRITABLE": "no"}, "user"),
     ([], {"PIP_USER": "1"}, "user"), ([], {"PIP_TARGET": "other"}, None),
 ])
-def test_installer_selects_destination(pip_machine, tmp_path, args, settings, expected):
+def test_installer_selects_destination(pip_machine, tmp_path, args, settings, expected, monkeypatch):
     env, _, _ = pip_machine
     plan = upgrade.UpgradePlan([sys.executable, "-m", "pip", "install", *args, "avibe-os"], env | settings, "pip")
-    assert upgrade._pip_destination(plan, str(tmp_path)) == (tmp_path / expected if expected else None)
+    # Importing pip from ensurepip's compressed wheel can take longer than the
+    # live probe's budget. Test pip's selection, not the speed of the runner.
+    run = subprocess.run
+    replies = []
+
+    def run_probe(command, *, timeout, **kwargs):
+        result = run(command, timeout=30, **kwargs)
+        replies.append(result.stdout)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", run_probe)
+        destination = upgrade._pip_destination(plan, str(tmp_path))
+
+    # A failed probe must not pass the custom-target (None) case.
+    assert len(replies) == 1
+    if expected is None:
+        assert json.loads(replies[0]) is None
+    assert destination == (tmp_path / expected if expected else None)
 
 
 @pytest.mark.parametrize("destination_short", [False, True])

@@ -35,6 +35,7 @@ from config.v2_settings import _split_scoped_key
 from storage import assistant_history, loop_writers, matters, message_revisions, opencode_owner
 from storage import message_deliveries as delivery_store
 from storage.agent_session_rows import (
+    not_left_behind,
     SUPERSEDED_ANCHOR_INFIX,
     UNOWNED_SESSION_BACKENDS,
     create_agent_session_row,
@@ -1206,6 +1207,7 @@ class SQLiteSessionsService:
                     .where(agent_sessions.c.id == row_id)
                     .where(agent_sessions.c.status != "archived")
                     .where(func.coalesce(agent_sessions.c.native_session_id, "") == "")
+                    .where(not_left_behind(encoded_session_id))
                     .where(opencode_owner.reusable(encoded_session_id))
                     .values(**values, native_session_id=encoded_session_id)
                 )
@@ -1340,13 +1342,13 @@ class SQLiteSessionsService:
 
     @staticmethod
     def _sync_turn_bot(conn, session_id, changed):
-        if changed and is_bot_session_id(session_id):
-            from core.bots import bot_handle_for_session_id
+        if changed:
+            from storage.agent_session_rows import bot_handle_for_session
             from storage.workbench_sessions_service import sync_bot_route
 
             # The turn already wrote the Session, even if its Agent needed no update.
             if sync_bot_route(conn, session_id) is not None:
-                return bot_handle_for_session_id(session_id)
+                return bot_handle_for_session(conn, session_id)
 
     def succeed_retired_session_route(
         self,
@@ -1612,6 +1614,7 @@ class SQLiteSessionsService:
                     .where(agent_sessions.c.id == str(session_id))
                     .where(agent_sessions.c.status != "archived")
                     .where(func.coalesce(agent_sessions.c.native_session_id, "") == "")
+                    .where(not_left_behind(encoded_session_id))
                     .where(opencode_owner.reusable(encoded_session_id))
                     .values(**values, native_session_id=encoded_session_id)
                 )
@@ -2952,7 +2955,23 @@ def _delete_agent_session_rows(
     # A damaged Bot may match a scoped clear. Leave it and its dependents alone,
     # without blocking cleanup of ordinary rows selected by the same sweep.
     session_ids = [sid for sid in session_ids if not is_partner_topic(sid)]
-    if any(is_bot_session_id(sid) for sid in session_ids):
+    has_bot_candidate = any(is_bot_session_id(sid) for sid in session_ids) or (
+        bool(session_ids)
+        and conn.scalar(
+            select(agent_sessions.c.id)
+            .where(
+                agent_sessions.c.id.in_(session_ids),
+                func.json_extract(
+                    case((func.json_valid(agent_sessions.c.metadata_json) == 1, agent_sessions.c.metadata_json), else_="{}"),
+                    "$.kind",
+                )
+                == "bot",
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    if has_bot_candidate:
         reserve_write_lock(conn)
         session_ids = [sid for sid in session_ids if not _skip_reserved_bot_teardown(conn, sid)]
     deleted = 0

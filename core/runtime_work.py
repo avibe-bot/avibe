@@ -21,6 +21,7 @@ from core.inbox_events import (
     QUEUE_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
     VAULTS_UPDATED_EVENT,
+    RunUpdateHint,
     WatchBookkeeping,
     bus,
 )
@@ -211,6 +212,72 @@ _EVENT_LANES = {
         RuntimeWorkLane.DELEGATION_SAFETY_NET,
     ),
 }
+
+
+_QUEUED_RUN_STATUSES = frozenset({"queued", "pending"})
+_RUNNING_RUN_STATUSES = frozenset({"running", "processing"})
+_TERMINAL_RUN_STATUSES = frozenset(
+    {"succeeded", "failed", "canceled", "completed", "cancelled", "timeout", "interrupted", "skipped"}
+)
+
+
+def _lanes_for_run_event(
+    default_lanes: tuple[RuntimeWorkLane, ...],
+    payload: Any,
+) -> tuple[RuntimeWorkLane, ...]:
+    """Wake only the durable lanes that can have new work from this Run event.
+
+    Fail open to ``default_lanes`` when the payload is not a dict or omits/uses an
+    unrecognized ``status`` (such as synthetic status-free wake hints).
+    """
+    if not isinstance(payload, dict):
+        return default_lanes
+    status = str(payload.get("status") or "").strip().lower()
+    if not status:
+        return default_lanes
+    cancel_requested = bool(payload.get("cancel_requested"))
+    if status in _QUEUED_RUN_STATUSES:
+        return (
+            (RuntimeWorkLane.REQUESTS, RuntimeWorkLane.STALE_RUNS)
+            if cancel_requested
+            else (RuntimeWorkLane.REQUESTS,)
+        )
+    if status in _RUNNING_RUN_STATUSES:
+        return (
+            (RuntimeWorkLane.REQUESTS, RuntimeWorkLane.STALE_RUNS)
+            if cancel_requested
+            else ()
+        )
+    if status not in _TERMINAL_RUN_STATUSES:
+        return default_lanes
+
+    is_hint = isinstance(payload, RunUpdateHint)
+    selected: list[RuntimeWorkLane] = [RuntimeWorkLane.REQUESTS]
+    if not is_hint or payload.has_pending_callback:
+        selected.append(RuntimeWorkLane.RUN_CALLBACKS)
+    if not is_hint or payload.has_owed_failure_notice:
+        selected.append(RuntimeWorkLane.FAILURE_NOTICES)
+    if cancel_requested:
+        selected.append(RuntimeWorkLane.STALE_RUNS)
+    if str(payload.get("run_type") or "").strip().lower() != "watch_runtime":
+        selected.append(RuntimeWorkLane.DELEGATION_SAFETY_NET)
+        selected.append(RuntimeWorkLane.MATTER_NEWS)
+    return tuple(selected)
+
+
+def _lanes_for_definition_event(
+    default_lanes: tuple[RuntimeWorkLane, ...],
+    payload: Any,
+) -> tuple[RuntimeWorkLane, ...]:
+    """Route definition commits to the owning store lane plus delegation safety net."""
+    if not isinstance(payload, dict):
+        return default_lanes
+    def_type = str(payload.get("definition_type") or "").strip().lower()
+    if def_type == "watch":
+        return (RuntimeWorkLane.WATCH_DEFINITIONS, RuntimeWorkLane.DELEGATION_SAFETY_NET)
+    if def_type == "task":
+        return (RuntimeWorkLane.TASK_DEFINITIONS, RuntimeWorkLane.DELEGATION_SAFETY_NET)
+    return default_lanes
 
 
 class RuntimeWorkSupervisor:
@@ -685,17 +752,12 @@ class RuntimeWorkSupervisor:
         if event_type == DEFINITIONS_UPDATED_EVENT and type(_payload) is WatchBookkeeping:
             return
         lanes = _EVENT_LANES.get(event_type)
-        if (
-            event_type == RUNS_UPDATED_EVENT
-            and lanes
-            and isinstance(_payload, dict)
-            and str(_payload.get("status") or "").strip().lower() in ("queued", "pending", "running", "processing")
-        ):
-            # A non-terminal Run update cannot release an idle delegation debt;
-            # only terminal transitions (or status-free hints) can clear live work.
-            lanes = tuple(lane for lane in lanes if lane is not RuntimeWorkLane.DELEGATION_SAFETY_NET)
+        if event_type == RUNS_UPDATED_EVENT and lanes:
+            lanes = _lanes_for_run_event(lanes, _payload)
+        elif event_type == DEFINITIONS_UPDATED_EVENT and lanes:
+            lanes = _lanes_for_definition_event(lanes, _payload)
         if (event_type == "session.status" and isinstance(_payload, dict)
-                and _payload.get("agent_status") in ("idle", "failed") and str(_payload.get("session_id")).startswith("ses_")):
+                and _payload.get("agent_status") in ("idle", "failed") and _payload.get("session_id")):
             lanes = (RuntimeWorkLane.MAIL_NOTICES,)
         if not lanes:
             return

@@ -101,7 +101,7 @@ export const PROJECT_SCOPE_PREFIX = 'avibe::project::';
 export const isSessionRestorableAfterArchive = (session: WorkbenchSession | null): boolean => {
   if (!session) return false;
   if (session.restorable === false) return false;
-  if (session.id === WORKSPACE_NOTICE_SESSION_ID || isBotSessionId(session.id)) return false;
+  if (session.id === WORKSPACE_NOTICE_SESSION_ID || isBotSessionId(session.id) || session.metadata?.kind === 'bot') return false;
   if (
     session.visibility !== undefined &&
     session.visibility !== 'foreground' &&
@@ -183,7 +183,7 @@ export const transcriptSelectionActions = (
   quote: !readOnly,
   // "New session" forks an ordinary chat. With a partner it begins a new topic
   // instead, never a copy of it (owner, 2026-12-25); ChatPage offers that where topics are on.
-  askInNew: !readOnly && (Boolean(session.native_session_id) || isBotSessionId(session.id) || session.visibility === 'topic'),
+  askInNew: !readOnly && (Boolean(session.native_session_id) || isBotSessionId(session.id) || session.metadata?.kind === 'bot' || session.visibility === 'topic'),
 });
 
 /** Whether the chat surface is replaced by the session's framed Show Page.

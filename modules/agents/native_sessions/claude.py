@@ -34,6 +34,124 @@ def _legacy_project_path(working_path: str) -> str:
     return working_path.replace("/", "-")
 
 
+def completed_answer(session_id: str, route: dict) -> str | None:
+    """Read only the primary chain rooted at this write, not another receiver phase."""
+    cwd, anchor = route.get("cwd"), route.get("claude_input")
+    if not (cwd and anchor and re.fullmatch(r"[0-9a-fA-F-]{36}", session_id)):
+        return None
+    try:
+        home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        path = home / "projects" / encode_project_path(cwd) / f"{session_id}.jsonl"
+        if not path.is_file() or path.is_symlink():
+            return None
+        with path.open("rb") as stream:
+            limit = 4 * 1024 * 1024
+            start = max(0, stream.seek(0, os.SEEK_END) - limit)
+            stream.seek(start)
+            data = stream.read(limit + 1)
+        if len(data) > limit or not data.endswith(b"\n"):
+            return None
+        rows = data.splitlines()[int(bool(start)):]
+        return _primary_answer(rows, anchor, session_id, cwd)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+
+
+def _primary_answer(rows, anchor, session_id, cwd):
+    parent, answer = None, None
+    seen, opened, calls = set(), set(), set()
+    batch, batch_key, split = {}, None, False
+    for raw in rows:
+        row = json.loads(raw)
+        uid, kind = row.get("uuid"), row.get("type")
+        if parent is None:
+            if uid != anchor:
+                continue
+            if kind != "user":
+                return None
+        if row.get("isApiErrorMessage") or row.get("error") is not None or row.get("isSidechain") or row.get("agentId"):
+            return None
+        if not uid and kind not in ("user", "assistant", "attachment"):
+            continue
+        if not uid or uid in seen:
+            return None
+        if parent and row.get("parentUuid") != parent and not split:
+            # Claude Code can write one assistant row per parallel call, then
+            # hang each result off its call instead of the preceding row.
+            if len(batch) < 2 or len(batch) != len(opened):
+                return None
+            split = True
+        if split and kind != "user":
+            return None
+        seen.add(uid)
+        parent = uid
+        # Bookkeeping links may omit location but cannot contradict the chain.
+        if kind not in ("user", "assistant"):
+            batch.clear()
+            if kind == "attachment" and "sessionId" not in row:
+                return None
+            if row.get("sessionId", session_id) != session_id or row.get("cwd", cwd) != cwd:
+                return None
+            continue
+        msg = row["message"]
+        if (answer is not None or row.get("isMeta") or row.get("sessionId") != session_id
+                or row.get("cwd") != cwd or msg.get("role") != kind or msg.get("model") == "<synthetic>"
+                or msg.get("error") is not None or row.get("parentToolUseID")):
+            return None
+        parts = msg["content"]
+        if uid == anchor:
+            if not parts or (not isinstance(parts, str) and any(p["type"] != "text" for p in parts)):
+                return None
+            continue
+        if not isinstance(parts, list) or not parts:
+            return None
+        if kind == "user":
+            if split:
+                source = row.get("parentUuid")
+                if (len(parts) != 1 or source not in batch or row.get("sourceToolAssistantUUID") != source
+                        or batch[source] != parts[0].get("tool_use_id")):
+                    return None
+                del batch[source]
+                split = bool(batch)
+            else:
+                batch.clear()
+            for part in parts:
+                # A failed tool still returned. Only a later clean end_turn proves the answer.
+                if part["type"] != "tool_result" or not isinstance(part.get("is_error", False), bool):
+                    return None
+                opened.remove(part["tool_use_id"])
+            continue
+        # Only consecutive single calls from one identified response can
+        # form a batch. All other histories still require a linear chain.
+        key = (row.get("requestRef"), msg.get("id"))
+        if key != batch_key:
+            batch.clear()
+            batch_key = key
+        if (msg.get("stop_reason") == "tool_use" and len(parts) == 1 and parts[0]["type"] == "tool_use"
+                and all(isinstance(value, str) and value.strip() for value in (*key, uid, parts[0]["id"]))):
+            batch[uid] = parts[0]["id"]
+        else:
+            batch.clear()
+        if msg.get("stop_reason") == "end_turn":
+            if opened or len(parts) != 1 or parts[0]["type"] != "text":
+                return None
+            answer = parts[0]["text"]
+        elif msg.get("stop_reason") in (None, "tool_use"):
+            if msg.get("stop_reason") == "tool_use" and not any(p["type"] == "tool_use" for p in parts):
+                return None
+            for part in parts:
+                if part["type"] not in ("tool_use", "thinking", "redacted_thinking", "text"):
+                    return None
+                if part["type"] == "tool_use":
+                    if not part["id"] or part["id"] in calls:
+                        return None
+                    calls.add(part["id"])
+                    opened.add(part["id"])
+        else:
+            return None
+    return answer if isinstance(answer, str) and answer.strip() else None
+
+
 class ClaudeNativeSessionProvider(NativeSessionProvider):
     agent_name = "claude"
 

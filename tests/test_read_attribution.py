@@ -305,3 +305,36 @@ def test_ui_read_stats_requires_direct_loopback_and_local_proof(monkeypatch, tmp
     assert response.status_code == 200
     assert "operations" in response.get_json()
     assert "operations" not in client.get("/health").get_json()
+
+
+def test_background_maintenance_and_folder_monitor_reads_are_attributed(monkeypatch, tmp_path):
+    from itertools import count
+    from threading import Event
+    from types import SimpleNamespace
+    from core import folder_monitor
+    from storage import migrations, sqlite_slimming, tool_result_compaction
+    from storage.db import create_sqlite_engine
+
+    db_path = tmp_path / "maint.sqlite"
+    migrations.run_migrations(db_path)
+    engine = create_sqlite_engine(db_path)
+    try:
+        monkeypatch.setattr(folder_monitor, "get_cached_sqlite_engine", lambda: engine)
+        monkeypatch.setattr(reads, "_reader", ((i * 1024, i * 512) for i in count(1)).__next__)
+        folder_monitor._in_use()
+        tool_result_compaction.run_pass(engine, active_session_ids=set, cancel_event=Event())
+        sqlite_slimming.run_scheduled_online_slim(
+            engine,
+            policy=SimpleNamespace(enabled=True, recovered=False, days=30),
+            cancel_event=Event(),
+        )
+        with reads.track_read_op("agent_events_retention"), reads.track_read_op("db_commit"):
+            assert _conserved()["active"] == {"db_commit": 1}
+        snapshot = reads.read_stats_snapshot()
+        for op in ("folder_monitor_in_use", "tool_result_compaction", "sqlite_slimming", "agent_events_retention"):
+            assert op in reads._WORKERS
+            assert snapshot["operations"][op]["calls"] >= 1
+        assert not any(snapshot["partition"]["overlap_multi"].values())
+        _conserved()
+    finally:
+        engine.dispose()

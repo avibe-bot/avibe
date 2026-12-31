@@ -200,14 +200,12 @@ _TURN_RUN = """run_type in ('agent_run','scheduled','task_run','watch','hook_sen
 AND NOT (run_type in ('scheduled','task_run') AND CASE WHEN json_valid(metadata_json)
  THEN coalesce(json_type(metadata_json,'$.command')='object',0) ELSE 0 END)"""
 # Read the same wait edge from either end: a request that is still on its way. Once it is
-# accepted the pair says so; an ordinary reply or informational send is not a new delegation.
+# accepted the pair says so. Only one that asks for an answer is waited for.
 _DISPATCH_WAIT = """r.source_kind='agent' AND r.run_type='agent_run' AND r.session_id!=r.source_actor
  AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted')
- AND NOT EXISTS (SELECT 1 FROM session_delegations p WHERE p.sender_session_id=r.session_id
- AND p.recipient_session_id=r.source_actor AND p.state IN ('open','notified')) AND NOT EXISTS (SELECT 1 FROM session_delegations p
+ AND NOT EXISTS (SELECT 1 FROM session_delegations p
  WHERE p.sender_session_id=r.source_actor AND p.recipient_session_id=r.session_id AND p.run_id=r.id)
- AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0
- AND json_extract(r.metadata_json,'$.answers') IS NULL ELSE 1 END"""
+ AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0 ELSE 1 END"""
 _PROVENANCE = """CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
  '$.merged_harness_sources[0].task_execution_id')) END run_id"""
@@ -243,6 +241,11 @@ class Roster:
         self._bodies: dict[str, dict] = {}
         self._hidden_bots = None
         self._hidden_empty: set[str] | None = None
+        self._dispatch_peers_cache: dict[tuple[str, str | None], list] = {}
+        self._recent_active_cache: dict[str, dict[str, object]] = {}
+        self._live_ids_cache: set[str] | None = None
+        self._activity_sets_cache: dict[str, tuple[dict, set, set]] = {}
+        self._children_cache: dict[str, tuple[list[str], bool]] = {}
 
     @staticmethod
     def _viewer_empty_key() -> str:
@@ -285,7 +288,8 @@ class Roster:
         if sid in self._hidden_empty:
             return True
         # A retained Bot conversation is hidden, not an ordinary background lane.
-        # Only Bot-namespace candidates outside the current catalog need this lookup.
+        # Only Bot-namespace candidates outside the current catalog need this lookup;
+        # promoted chats are in self.bots while active and return to ordinary visible chats on removal.
         if not is_bot_session_id(sid) or sid in self.bots:
             return False
         if self._hidden_bots is None:
@@ -443,13 +447,24 @@ class Roster:
             return
         # Two plain-column covering-index seeks per (session, author, type) implement
         # transcript coalesce(delivered_at,created_at) order without scanning history.
+        # For delivered_at IS NOT NULL, ix_who_messages_legacy is keyed on
+        # (author, session_id, type, delivered_at, created_at, id): seek the winning
+        # delivered_at in one leaf first so SQLite never temp-sorts the whole history
+        # to break ties by id.
         order = "ASC" if first else "DESC"
+        agg_id = "MIN(id)" if first else "MAX(id)"
         arm = (
             "SELECT * FROM (SELECT session_id,author,type,id,coalesce(delivered_at,created_at) at "
             f"FROM messages WHERE session_id=? AND type=? AND author=? AND id NOT LIKE '{TOPIC_INPUT}%' "
         )
         sub_null = arm + f"AND delivered_at IS NULL ORDER BY created_at {order}, id {order} LIMIT 1)"
-        sub_not_null = arm + f"AND delivered_at IS NOT NULL ORDER BY delivered_at {order}, id {order} LIMIT 1)"
+        sub_not_null = (
+            f"SELECT * FROM (SELECT session_id,author,type,{agg_id} id,delivered_at at "
+            f"FROM messages WHERE session_id=? AND type=? AND author=? AND id NOT LIKE '{TOPIC_INPUT}%' "
+            "AND delivered_at=(SELECT delivered_at FROM messages "
+            f"WHERE session_id=? AND type=? AND author=? AND id NOT LIKE '{TOPIC_INPUT}%' AND delivered_at IS NOT NULL "
+            f"ORDER BY delivered_at {order} LIMIT 1) HAVING {agg_id} IS NOT NULL)"
+        )
         choose = min if first else max
         for chunk in _chunks(requests, _SCALAR_SUBQUERY_BATCH_SIZE // 2):
             subqueries = []
@@ -458,7 +473,7 @@ class Roster:
                 subqueries.append(sub_null)
                 params.extend((sid, kind, author))
                 subqueries.append(sub_not_null)
-                params.extend((sid, kind, author))
+                params.extend((sid, kind, author, sid, kind, author))
             grouped: dict[tuple[str, str, str], list] = defaultdict(list)
             for row in self.query(" UNION ALL ".join(subqueries), *params):
                 grouped[(row["session_id"], row["type"], row["author"])].append(row)
@@ -1109,9 +1124,15 @@ class Roster:
         if target is None and _batch is not None and sid in _batch.children:
             return _batch.children[sid]
         if target is None:
+            if self._shared_snapshot and sid in self._children_cache:
+                kids, more = self._children_cache[sid]
+                return list(kids), more
             temp = _DetailBatch()
             self._prefetch_children([sid], temp)
-            return temp.children[sid]
+            kids, more = temp.children[sid]
+            if self._shared_snapshot:
+                self._children_cache[sid] = (list(kids), more)
+            return list(kids), more
         ids = dict.fromkeys(
             r["recipient_session_id"]
             for r in self.query(
@@ -1233,15 +1254,94 @@ class Roster:
             batch.in_hand[sid] = [dict(name=row["name"], line=row["line"], waiting=row["waiting"])
                                   for row in sorted((row for row in rows if row["session_id"] == sid), key=lambda row: (row["begun_at"], row["name"]))]
 
+    def _recent_active_sessions(self, active_since: str) -> dict[str, object]:
+        """Active Sessions with ``coalesce(last_active_at, created_at) >= active_since`` via status+activity index."""
+        if self._shared_snapshot and (cached := self._recent_active_cache.get(active_since)) is not None:
+            return cached
+        rows = {
+            r["id"]: r
+            for r in self.query(
+                "SELECT id, last_active_at, created_at FROM agent_sessions "
+                "INDEXED BY ix_agent_sessions_status_activity "
+                "WHERE status='active' AND last_active_at>=? "
+                "UNION ALL "
+                "SELECT id, last_active_at, created_at FROM agent_sessions "
+                "INDEXED BY ix_agent_sessions_status_activity "
+                "WHERE status='active' AND last_active_at IS NULL AND created_at>=?",
+                active_since,
+                active_since,
+            )
+        }
+        if self._shared_snapshot:
+            self._recent_active_cache[active_since] = rows
+        return rows
+
+    def _dispatch_live_ids(self) -> set[str]:
+        """Every Session that satisfies ``dispatch_peers``'s live-work predicates via partial/status indexes."""
+        if self._shared_snapshot and self._live_ids_cache is not None:
+            return self._live_ids_cache
+        live = self._all_live_turn_and_run_ids()
+        try:
+            for r in self.query(
+                "SELECT dedupe_key FROM message_deliveries "
+                "WHERE dedupe_key >= 'quota:' AND dedupe_key < 'quota;'"
+            ):
+                key = r["dedupe_key"]
+                if isinstance(key, str) and key.startswith("quota:"):
+                    live.add(key[6:])
+        except Exception:
+            logging.getLogger(__name__).warning("Quota wait view unavailable for peers")
+        if self._shared_snapshot:
+            self._live_ids_cache = live
+        return live
+
     def dispatch_peers(self, sender, *, active_since=None):
+        cache_key = (sender, active_since)
+        if self._shared_snapshot and cache_key in self._dispatch_peers_cache:
+            return list(self._dispatch_peers_cache[cache_key])
         # One accepted dispatch per distinct peer, not one row per historical Run.
+        if active_since is not None:
+            peer_ids = [
+                r["recipient_session_id"]
+                for r in self.query(
+                    "SELECT recipient_session_id FROM session_delegations WHERE sender_session_id=?",
+                    sender,
+                )
+            ]
+            if not peer_ids:
+                if self._shared_snapshot:
+                    self._dispatch_peers_cache[cache_key] = []
+                return []
+            # For busy coordinators with hundreds/thousands of historical delegations,
+            # intersect covering-index scans instead of chasing dead agent_sessions heap rows.
+            if len(peer_ids) > 32:
+                recent = self._recent_active_sessions(active_since)
+                out = [recent[sid] for sid in peer_ids if sid in recent]
+                old_ids = [sid for sid in peer_ids if sid not in recent]
+                if old_ids:
+                    live_ids = self._dispatch_live_ids()
+                    live_old = [sid for sid in old_ids if sid in live_ids]
+                    for chunk in _chunks(live_old, _IN_BATCH_SIZE):
+                        out.extend(
+                            self.query(
+                                "SELECT id,last_active_at,created_at FROM agent_sessions "
+                                f"WHERE id IN ({_placeholders(len(chunk))}) AND status='active'",
+                                *chunk,
+                            )
+                        )
+                if self._shared_snapshot:
+                    self._dispatch_peers_cache[cache_key] = out
+                return list(out)
         sql = (
             "SELECT s.id,s.last_active_at,s.created_at FROM session_delegations d "
             "CROSS JOIN agent_sessions s WHERE d.sender_session_id=? "
             "AND s.id=d.recipient_session_id AND s.status='active'"
         )
         if active_since is None:
-            return self.query(sql, sender)
+            out = list(self.query(sql, sender))
+            if self._shared_snapshot:
+                self._dispatch_peers_cache[cache_key] = out
+            return list(out)
         # Old activity timestamps do not rule out a Turn still in progress. Probe
         # the same Session-keyed live indexes as live_state, without hydrating rows.
         filtered = (
@@ -1252,13 +1352,19 @@ class Roster:
         )
         try:
             # Consume the cursor here: even a later row can fail the optional subquery.
-            return list(self.query(
+            out = list(self.query(
                 filtered + " OR EXISTS (SELECT 1 FROM message_deliveries WHERE dedupe_key='quota:' || s.id))",
                 sender, active_since,
             ))
+            if self._shared_snapshot:
+                self._dispatch_peers_cache[cache_key] = out
+            return list(out)
         except Exception:
             logging.getLogger(__name__).warning("Quota wait view unavailable for peers")
-        return self.query(filtered + ")", sender, active_since)
+        out = list(self.query(filtered + ")", sender, active_since))
+        if self._shared_snapshot:
+            self._dispatch_peers_cache[cache_key] = out
+        return list(out)
 
     def bot(self, bot, *, detail, all_rows, _batch: _DetailBatch | None = None):
         sid = bot.session_id
@@ -1318,6 +1424,8 @@ class Roster:
 
     def _activity_sets(self, cutoff: str):
         """``(activity, recent, live)``: lightweight ids only, never a history scan."""
+        if self._shared_snapshot and (cached := self._activity_sets_cache.get(cutoff)) is not None:
+            return dict(cached[0]), set(cached[1]), set(cached[2])
         from storage import empty_topic
         from vibe.authorization import default_authorization_context
 
@@ -1344,11 +1452,15 @@ class Roster:
             logging.getLogger(__name__).warning("Quota wait view unavailable for roster candidates")
             live = set()
         # Match the live-only partial indexes; terminal history is never visited.
-        for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
+        for index, predicate in (
+            ("uq_session_turns_live_session", "state in ('starting', 'active')"),
+            ("uq_session_turns_waiting_successor", "state = 'waiting'"),
+        ):
             live.update(
                 r["session_id"]
                 for r in self.query(
-                    f"SELECT session_id FROM session_turns WHERE {predicate} ORDER BY created_at DESC LIMIT ?",
+                    f"SELECT session_id FROM session_turns INDEXED BY {index} "
+                    f"WHERE {predicate} ORDER BY created_at DESC LIMIT ?",
                     ALL_LIMIT + len(self.bots) + 1,
                 )
             )
@@ -1356,12 +1468,14 @@ class Roster:
             live.update(
                 r["session_id"]
                 for r in self.query(
-                    "SELECT DISTINCT session_id FROM agent_runs WHERE status=? "
-                    f"AND session_id IS NOT NULL AND {_TURN_RUN} LIMIT ?",
+                    "SELECT DISTINCT +session_id AS session_id FROM agent_runs WHERE unlikely(status=?) "
+                    f"AND +session_id IS NOT NULL AND {_TURN_RUN} LIMIT ?",
                     state,
                     ALL_LIMIT + len(self.bots) + 1,
                 )
             )
+        if self._shared_snapshot:
+            self._activity_sets_cache[cutoff] = (dict(activity), set(recent), set(live))
         return activity, recent, live
 
     @track_read_op("who_snapshot")
@@ -1377,6 +1491,11 @@ class Roster:
             self._shared_snapshot = False
             self._task_owners = None
             self._bodies.clear()
+            self._dispatch_peers_cache.clear()
+            self._recent_active_cache.clear()
+            self._live_ids_cache = None
+            self._activity_sets_cache.clear()
+            self._children_cache.clear()
 
     def _with_when(self, detail, sid):
         line = self.conn.exec_driver_sql('SELECT line FROM session_message_when WHERE session_id=?', (sid,)).scalar()
@@ -1440,6 +1559,26 @@ class Roster:
             return out
         return self.everyone(all_rows=all_rows)
 
+    def _all_live_turn_and_run_ids(self) -> set[str]:
+        """All Session ids with live Turns or live turn-bearing Agent Runs via live/type+status indexes."""
+        live: set[str] = set()
+        for index, predicate in (
+            ("uq_session_turns_live_session", "state in ('starting', 'active')"),
+            ("uq_session_turns_waiting_successor", "state = 'waiting'"),
+        ):
+            live.update(
+                r["session_id"]
+                for r in self.query(f"SELECT session_id FROM session_turns INDEXED BY {index} WHERE {predicate}")
+            )
+        live.update(
+            r["session_id"]
+            for r in self.query(
+                "SELECT DISTINCT +session_id AS session_id FROM agent_runs "
+                f"WHERE unlikely(status IN ({_LIVE_STATUSES_SQL})) AND +session_id IS NOT NULL AND {_TURN_RUN}"
+            )
+        )
+        return live
+
     def _all_live_ids(self) -> set[str]:
         """All live Session ids from live-only partial indexes, uncapped for search."""
         try:
@@ -1447,19 +1586,7 @@ class Roster:
         except Exception:
             logging.getLogger(__name__).warning("Quota wait view unavailable for search candidates")
             live = set()
-        for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
-            live.update(
-                r["session_id"]
-                for r in self.query(f"SELECT session_id FROM session_turns WHERE {predicate}")
-            )
-        for state in ("queued", "pending", "running", "processing"):
-            live.update(
-                r["session_id"]
-                for r in self.query(
-                    f"SELECT DISTINCT session_id FROM agent_runs WHERE status=? AND session_id IS NOT NULL AND {_TURN_RUN}",
-                    state,
-                )
-            )
+        live.update(self._all_live_turn_and_run_ids())
         return live
 
     def search(self, query: str, *, all_rows: bool = False) -> dict:
@@ -1722,9 +1849,10 @@ class Roster:
             children, _ = self.children(self.caller)
             yours.update(children)
             # Lead with this caller's distinct peers, not a sample of the entire
-            # machine or the time a receipt last touched the pair. Each peer costs
-            # one Session PK lookup, irrespective of the number of dispatches.
-            for r in self.dispatch_peers(self.caller):
+            # machine or the time a receipt last touched the pair. Filter by the
+            # same cutoff/live window we display so coordinators never scan dead
+            # historical peers only to discard them below.
+            for r in self.dispatch_peers(self.caller, active_since=cutoff):
                 sid = r["id"]
                 activity[sid] = r["last_active_at"] or r["created_at"]
                 yours.add(sid)

@@ -655,13 +655,18 @@ async def _launch_environment(
     env[DESKTOP_ROLE_ENV] = DESKTOP_OPENCODE_ROLE
     env["OPENCODE_ENABLE_EXA"] = "1"
     env["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1"
+    # OpenCode installs its plugin package before the first answer on a machine and waits for npm's security check of
+    # it: 59 to 89 seconds on hosted Linux, 5 without (2026-12-31). What the person has set himself stays; npm reads
+    # these names in any case.
+    if not any(name.lower() == "npm_config_audit" for name in env):
+        env["npm_config_audit"] = "false"
     env.update(server_environment())
     stamp_process_home(env)
     hub = spec.overlay_inline_content is not None
     env["AVIBE_OPENCODE_MODEL_HUB"] = "1" if hub else "0"
+    if generation_id:
+        env["AVIBE_OPENCODE_GENERATION_ID"] = generation_id
     if spec.protocol == PROTOCOL_V2:
-        if generation_id:
-            env["AVIBE_OPENCODE_GENERATION_ID"] = generation_id
         if auth_secret:
             env["OPENCODE_PASSWORD"] = auth_secret
             env["OPENCODE_SERVER_PASSWORD"] = auth_secret

@@ -439,7 +439,9 @@ def _state(row, now):
         return "not_certain", "expired"
     if row.state in ("waiting", "asks") and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
         return "waiting_for_your_user", row.reason
-    if row.state in ("waiting", "files", "accepted"):
+    if row.state == "accepted":
+        return "on_its_way", None  # It lies at avibe.bot, and the other Avibe has not said that it is there.
+    if row.state in ("waiting", "files"):
         return "waiting", None
     if row.state == "failed" and row.reason == "taken_back":
         return "withdrawn", None
@@ -524,7 +526,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         else:
             notice = row.id in unseen
             state, reason = _state(row, now)
-            if not history and not notice and state != "waiting" and reason != "unconfirmed":
+            if not history and not notice and state not in ("waiting", "on_its_way") and reason != "unconfirmed":
                 end = datetime.fromisoformat(row.ended_at or row.accepted_at or row.queued_at)
                 if row.state == "accepted":
                     end += timedelta(days=14)
@@ -552,9 +554,11 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         for n, uid, body, enclosed in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
             if body := mail_enclosed.beginning(body, enclosed):
                 shown[n]["text"] = next((line.strip()[:80] for line in body.splitlines() if line.strip()), "")
+            if not incoming:
+                shown[n].update(mail_comes_down.way(conn, uid))
             if enclosed and not incoming:  # How far its files are and what they wait for, or which of them nobody fetched.
                 facts = json.loads(enclosed)
-                shown[n].update(mail_comes_down.way(conn, uid), **(dict(unfetched=[facts["files"][at]["name"] for at in facts["unfetched"]]) if "unfetched" in facts else {}))
+                shown[n].update(**(dict(unfetched=[facts["files"][at]["name"] for at in facts["unfetched"]]) if "unfetched" in facts else {}))
     return _ordered(result)
 
 
@@ -737,6 +741,7 @@ def withdraw(conn, bot, number, *, address=None):
             state="failed", reason="taken_back", sealed=None, sealed_at=None, sealed_for=None))
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")
+        conn.execution_options(mail_friends_changed=True)
         conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
         from core.mail_sending import forget_page
 

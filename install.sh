@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Avibe Installation Script
 # Usage: bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'
+# On a server without a screen, omit --launch and run 'vibe remote login' afterwards.
 # Uninstall, keeping your data:
 #   bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --uninstall'
 # Add --purge to also delete your data; without a terminal to confirm on, a purge also needs --yes.
@@ -1189,6 +1190,8 @@ prepare_show_runtime() {
     fi
 }
 
+# Kept for scripts that already pass AVIBE_PAIRING_KEY. Interactive setup uses
+# 'vibe remote login'.
 pair_remote_access() {
     local pairing_key="${REMOTE_ACCESS_PAIRING_KEY:-}"
     local backend_url="${AVIBE_PAIRING_BACKEND_URL:-https://avibe.bot}"
@@ -1199,13 +1202,13 @@ pair_remote_access() {
     fi
 
     if [ -z "$vibe_cmd" ] || [ ! -x "$vibe_cmd" ]; then
-        error "Cannot pair remote access because the vibe command is not available."
+        error "Cannot bind remote access because the vibe command is not available."
     fi
 
-    info "Pairing this Avibe with avibe.bot..."
+    info "Binding this Avibe with avibe.bot..."
     "$vibe_cmd" remote pair "$pairing_key" --backend-url "$backend_url"
     REMOTE_ACCESS_PAIRED="1"
-    success "Remote access paired"
+    success "Remote access bound"
 
     info "Starting Avibe service..."
     "$vibe_cmd" start
@@ -2117,6 +2120,17 @@ avibe_service_is_running() {
     ) >/dev/null 2>&1 </dev/null
 }
 
+# Detect a session without a local desktop browser (SSH or headless Linux).
+is_headless_session() {
+    if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_CLIENT:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+        return 0
+    fi
+    if [ "$(uname -s)" = "Linux" ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        return 0
+    fi
+    return 1
+}
+
 # Print next steps
 print_next_steps() {
     local vibe_dir
@@ -2160,11 +2174,11 @@ print_next_steps() {
         fi
         echo ""
         echo -e "${BLUE}Quick commands:${NC}"
-        echo "  vibe          - Start Avibe (service + web UI)"
-        echo "  vibe status   - Check service status"
-        echo "  vibe remote   - Manage remote Web UI access"
-        echo "  vibe stop     - Stop all services"
-        echo "  vibe doctor   - Run diagnostics"
+        echo "  vibe                - Start Avibe (service + web UI)"
+        echo "  vibe status         - Check service status"
+        echo "  vibe remote status  - Check remote Web UI access"
+        echo "  vibe stop           - Stop all services"
+        echo "  vibe doctor         - Run diagnostics"
         echo ""
         echo -e "${BLUE}Uninstall:${NC}"
         print_uninstall_commands
@@ -2183,39 +2197,61 @@ print_next_steps() {
     if [ "$service_running" -eq 0 ]; then
         echo ""
         echo -e "${BLUE}Next steps:${NC}"
-        if [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
+        if is_headless_session; then
+            if [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
+                if is_vibe_immediately_available; then
+                    echo "  1. Run 'vibe remote login' to bind this computer and turn on remote access"
+                    echo "  2. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+                    echo "  3. Open the avibe.bot address it prints to finish setup in the browser"
+                else
+                    echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
+                    echo "  2. Run 'vibe remote login' to bind this computer and turn on remote access"
+                    echo "  3. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+                    echo "  4. Open the avibe.bot address it prints to finish setup in the browser"
+                fi
+            elif is_vibe_immediately_available; then
+                echo "  1. Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe"
+                echo "  2. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+                echo "  3. Open the avibe.bot address it prints to finish the setup wizard"
+            else
+                echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
+                echo "  2. Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe"
+                echo "  3. Open the link it prints on your phone or another computer, sign in, and confirm in this terminal"
+                echo "  4. Open the avibe.bot address it prints to finish the setup wizard"
+            fi
+        elif [ "${AVIBE_LAUNCHED:-}" = "1" ]; then
             if is_vibe_immediately_available; then
                 echo "  1. Finish setup in the browser"
                 echo "  2. Choose your chat platform and agent backend"
                 echo "  3. Enable a channel or DM and send your first task"
-                echo "  4. Optional: run 'vibe remote' to open the Web UI from another device"
+                echo "  4. Optional: run 'vibe remote login' to open the Web UI from another device"
             else
                 echo "  1. Finish setup in the browser"
                 echo "  2. Run 'export PATH=\"${vibe_dir}:\$PATH\"' for future terminal commands"
                 echo "  3. Choose your chat platform and agent backend"
                 echo "  4. Enable a channel or DM and send your first task"
-                echo "  5. Optional: run 'vibe remote' to open the Web UI from another device"
+                echo "  5. Optional: run 'vibe remote login' to open the Web UI from another device"
             fi
         elif is_vibe_immediately_available; then
             echo "  1. Run 'vibe' to open the setup wizard"
             echo "  2. Choose your chat platform and agent backend"
             echo "  3. Enable a channel or DM and send your first task"
-            echo "  4. Optional: run 'vibe remote' to open the Web UI from another device"
+            echo "  4. Optional: run 'vibe remote login' to open the Web UI from another device"
         else
             echo "  1. Run 'export PATH=\"${vibe_dir}:\$PATH\"' in your shell"
             echo "  2. Run 'vibe' to open the setup wizard"
             echo "  3. Choose your chat platform and agent backend"
             echo "  4. Enable a channel or DM and send your first task"
-            echo "  5. Optional: run 'vibe remote' to open the Web UI from another device"
+            echo "  5. Optional: run 'vibe remote login' to open the Web UI from another device"
         fi
     fi
     echo ""
     echo -e "${BLUE}Quick commands:${NC}"
-    echo "  vibe          - Start Avibe (service + web UI)"
-    echo "  vibe remote   - Set up remote Web UI access"
-    echo "  vibe status   - Check service status"
-    echo "  vibe stop     - Stop all services"
-    echo "  vibe doctor   - Run diagnostics"
+    echo "  vibe               - Start Avibe (service + web UI)"
+    echo "  vibe remote login  - Bind this computer and turn on remote access"
+    echo "  vibe status        - Check service status"
+    echo "  vibe stop          - Stop all services"
+    echo "  vibe doctor        - Run diagnostics"
     echo ""
     echo -e "${BLUE}Uninstall:${NC}"
     print_uninstall_commands
@@ -2311,9 +2347,9 @@ main() {
         AVIBE_PREEXISTING_SERVICE_RUNNING="1"
     fi
 
-    # Optional avibe.bot one-step install + pair flow. This runs through the
-    # verified absolute vibe path, not PATH, so it works even when the installer
-    # put the command into a fallback tool bin directory.
+    # Compatibility for scripts that pass AVIBE_PAIRING_KEY. This runs through
+    # the verified absolute vibe path, not PATH, so it works even when the
+    # installer put the command into a fallback tool bin directory.
     pair_remote_access
 
     # The public pipe-to-shell flow cannot update its parent shell's PATH.

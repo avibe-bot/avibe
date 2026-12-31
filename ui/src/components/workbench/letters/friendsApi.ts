@@ -46,6 +46,8 @@ export interface FriendDealing {
   name: string | null;
   letters: number;
   last: string | null;
+  /** Outgoing letters to this contact that have waited past the late threshold without arriving. */
+  late?: number;
 }
 
 /** One letter between a friend and a partner, as the owner reads it (`GET /api/mail/friends/read`). */
@@ -249,11 +251,13 @@ export function parseFriendDealing(raw: unknown): FriendDealing | null {
   const letters = wholeNonNegInt(raw.letters);
   if (letters === null) return null;
   const name = ref.name ?? nullableStr(raw.name);
+  const late = wholeNonNegInt(raw.late);
   return {
     bot: ref.bot,
     name,
     letters,
     last: nullableStr(raw.last),
+    ...(late !== null && late > 0 ? { late } : {}),
   };
 }
 
@@ -578,6 +582,10 @@ export function createFriendsClient() {
     },
     blockFriend: async (id: string) => {
       await postParsed('/api/mail/friends/block', { id }, (raw) => (isRecord(raw) ? true : null));
+    },
+    /** A stranger's letter, shown to the Avibe team. Before or after its writer is blocked; the same letter again is the same report. */
+    reportLetter: async (id: string) => {
+      await postParsed('/api/mail/friends/report', { id }, (raw) => (isRecord(raw) && raw.reported === true ? true : null));
     },
     unblockFriend: async (id: string) => {
       await postParsed('/api/mail/friends/unblock', { id }, (raw) => (isRecord(raw) ? true : null));

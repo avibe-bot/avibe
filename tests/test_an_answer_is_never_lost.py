@@ -16,7 +16,7 @@ from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
 from storage import message_deliveries as store, turn_speech
 from core.show_session_events import SHOW_TRIGGER_KIND
-from tests.agent_core.fakes import assistant
+from tests.agent_core.fakes import FakeTool, assistant
 from tests.test_app_rooms import bind
 from tests.test_closing_slip import ASKED, FROM_A_TASK, _Held, _in_a_room, _joins, _sent, slip  # noqa: F401
 from tests.test_one_slip_for_all import world  # noqa: F401
@@ -105,8 +105,70 @@ async def test_a_command_it_wrote_as_its_text_is_shown_as_what_it_says(engine, s
     assert buttons == (['再算一遍', '剩料怎么用', '换成别的尺寸'] if seen == GROK else [])
 
 
-async def test_where_the_first_had_no_words_the_later_ones_count(engine, slip, tmp_path):  # noqa: F811
-    assert _shown(await _ends(engine, tmp_path, '{}', 'It is 42.')) == ['It is 42.']
+#: Word for word what Gemini 4 Neon wrote behind the line, after a goodbye (2026-12-31).
+NOTE = 'User prompt represents an isolated farewell, matching the condition to withhold output.\n{}'
+
+
+@pytest.mark.parametrize('looks_first', [True, False])
+@pytest.mark.parametrize('again, seen', [(NOTE, []), (NOTE[:-3], []), ('{}', []), ("vibe send main/3 <<'MSG_END'\nBye!\nMSG_END", ['Bye!'])])
+async def test_an_end_without_a_word_is_believed(engine, slip, tmp_path, looks_first, again, seen):  # noqa: F811
+    """Silence was its answer, and what it writes behind the line are its reasons; but not words it wanted to send."""
+    ends = [[Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))]] if looks_first else []
+    harness = _Harness(engine, tmp_path, 'avibe', [*ends, *([Done(assistant(each))] for each in ('{}', again))], session_id=SID)
+    await asyncio.wait_for(harness.agent.handle_message(harness.request('Say bye to him', **ASKED)), 20)
+    assert _shown(harness) == seen and len(harness.provider.requests) == 2 + looks_first
+
+
+#: Word for word what Opus 5.6 and GPT-6.3 wrote on a Windows where no command starts (2026-12-31).
+HELLO = "@'\n你好！我是 Vibey。\n\n---\n[🚀 我有个任务] | [💡 你能做什么？]\n'@ | vibe send main/{n}"
+AGAIN = "@'\n你好！刚才我这边的命令一时启动不了，所以回复晚了。\n'@ | vibe send main/{n}"
+LOOKS = 'Get-Command vibe -ErrorAction SilentlyContinue'
+QUOTED = '"你好呀！`n[随便聊聊]" | vibe send main/{n}'
+SHORT = "'《店规》写的是：下午 6 点（18:00）关门，周日休息。' | vibe send main/{n}"
+BEHIND = "vibe send main/{n} @'\n店规里写的是 18:00 关门，周日休息。\n'@"
+DEPLOYED = "npm run deploy && vibe send main/{n} <<'M'\nDeployed, it is live.\nM"
+UNIX = "vibe send --todo 'pick one' main/{n} <<'MSG_END'\nIt is $42.\nMSG_END"
+
+
+@pytest.mark.parametrize('commands, ran, seen', [
+    ([HELLO, LOOKS, None, AGAIN], [], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']), ([HELLO, None, LOOKS], [], ['你好！我是 Vibey。']),
+    # The last one that can be read: in double quotes a shell may put something else in its place.
+    ([HELLO, None, QUOTED], [], ['你好！我是 Vibey。']), ([QUOTED, None, QUOTED], [], []), ([UNIX, None], [], ['It is $42.']),
+    ([SHORT, None], [], ['《店规》写的是：下午 6 点（18:00）关门，周日休息。']), ([BEHIND, None], [], ['店规里写的是 18:00 关门，周日休息。']),
+    # Behind work that never ran the words can be a claim about it. Asked again, it writes them alone.
+    ([DEPLOYED, None], [], []), ([DEPLOYED, HELLO, None], [], ['你好！我是 Vibey。']), ([HELLO, None, DEPLOYED], [], ['你好！我是 Vibey。']),
+    # Its own name, which stands in every command's environment.
+    ([HELLO.replace('main/{n}', 'ses_main'), None], [], ['你好！我是 Vibey。']),
+    # For somebody else, or no words at all.
+    ([HELLO.replace('main/{n}', 'product'), None], [], []), (['vibe send --react 👍 main/{n}', None], [], []), ([HELLO.replace('vibe send', 'vibe send --edit'), None], [], []),
+    # One ran and was refused: Avibe has said why, and the end is what it chose. Whether one that nobody can read did so, neither.
+    ([HELLO, None, AGAIN], [2], []), ([HELLO, None, QUOTED], [2], []), ([HELLO, None, LOOKS], [2], ['你好！我是 Vibey。']),
+    ([HELLO, None, AGAIN.replace('vibe send', 'vibe  send')], [2], []),
+    # The second response gives its call the id of the first one. That one ran.
+    ([HELLO, None, AGAIN], [2, 'one id'], []), ([HELLO, None, AGAIN], ['one id'], ['你好！刚才我这边的命令一时启动不了，所以回复晚了。']),
+    ([LOOKS, None], [], []),
+    # One of them did tell him: ``True`` is a word that got there, and a script of its own can say one too.
+    ([HELLO, None, './tell.sh'], [], []), ([HELLO, True], [], []), ([HELLO, None, True], [], []), ([True, HELLO], [], []),
+])
+async def test_where_no_command_starts_he_is_shown_what_the_last_one_was_to_say(engine, slip, tmp_path, commands, ran, seen):  # noqa: F811
+    """``None``: it ends on its slip, and the line comes. Behind that it ends so again."""
+    from core.agent_core.tools.args import error_result, text_result
+    from core.agent_core.tools.bash import NEVER_RAN
+
+    async def shell(arguments, _ctx):
+        at = int(arguments['description'])
+        if commands[at] in (True, './tell.sh'):
+            _sent(engine, _turn(request.context), room=True)
+            return text_result('Sent as main/2.')
+        return error_result('Not sent: there is no such address.' if at in ran else 'The command did not start.', details=None if at in ran else NEVER_RAN)
+
+    harness = _Harness(engine, tmp_path, 'avibe', [], tools=[FakeTool('powershell', execute=shell)], session_id=SID)
+    request = harness.request('你好', **ASKED)
+    harness.provider.scripts.extend([Done(assistant('{"doing": {"你好": "还没发出去"}}'))] if command is None else [Done(assistant('', calls=(
+        ToolCallBlock('c' if 'one id' in ran else f'c{at}', 'powershell', {'command': (HELLO if command is True else command).format(n=1), 'description': str(at)}),)))] for at, command in enumerate([*commands, None]))
+    await asyncio.wait_for(harness.agent.handle_message(request), 20)
+    assert _shown(harness) == seen and len(harness.provider.requests) == len(commands) + 1
+    assert not harness.controller.terminals[-1]['is_error'] and not harness.rows('notify')
 
 
 @pytest.mark.parametrize('ends', ['server', 'quota_exceeded', 'length', 'a command first'])
@@ -190,6 +252,7 @@ async def test_what_he_asked_in_a_chat_app_goes_to_him_alone(engine, slip, tmp_p
     if dm:
         [call] = carried.await_args_list
         assert (call.args[2]['text'], call.args[4].to_key(), call.args[5]) == ('It is 42.', room, '7')
+        assert call.kwargs == {'heard': False}  # No command waits to hear what became of a file.
     else:
         assert not carried.await_count
 
@@ -380,6 +443,20 @@ async def test_the_other_programs_too(world, first, again, seen):  # noqa: F811
         with world.chat.engine.connect() as conn:
             [word] = speech.spoken(conn, 'turn_two')
         assert word.answers == his['number']
+
+
+async def test_there_the_line_comes_without_the_news_of_the_slip(world):  # noqa: F811
+    """An old chat of Claude Code answered as ever, and read in one input that its last message is a slip and that he saw nothing:
+    it wrote its answer into the slip (test machine, 2026-12-31). The news waits for the input behind the line."""
+    def news():
+        with world.chat.engine.connect() as conn:
+            return [json.loads(told or '[]') for told, in conn.exec_driver_sql(
+                "SELECT json_extract(terminal_evidence_json,'$.closing.told') FROM session_turns WHERE session_id=? ORDER BY created_at, id", (world.chat.sid,))]
+
+    await world.ending(world.turn(told=False), 'It is 42.')
+    assert len(world.lines()) == 1 and news() == [[]]
+    await _next_turn(world, 'It is 42.')
+    assert _on_the_page(world) == ['It is 42.'] and news() == [[], [closing_slip.NEWS]]
 
 
 @pytest.mark.parametrize('scene', ['told in the second', 'he spoke in the second', 'a task'])

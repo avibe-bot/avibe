@@ -106,7 +106,7 @@ def test_the_person_is_told_once_even_if_the_service_stops_in_between(monkeypatc
     asyncio.run(work.process(None))
     text, = told()
     assert mail_key_notices.owed(engine, BINDING) is work._key_notice is None
-    assert f"{BOB.label} 的钥匙换了，和它的信停了。" in text and "「移出通讯录」" in text
+    assert f"{BOB.label} 换了钥匙。" in text and "就把这个地址再加一次。" in text and "「陌生人」" in text
 
     # The main partner goes by its name in his language, as long as nobody has given it another.
     now = mail._now()

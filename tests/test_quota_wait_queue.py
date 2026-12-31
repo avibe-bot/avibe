@@ -248,6 +248,7 @@ async def blocked(queue, monkeypatch):
     return queue
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 async def test_trials_do_not_consume_tasks_queued_behind_a_wait(blocked, clock):
     q = blocked
@@ -275,6 +276,7 @@ async def test_trials_do_not_consume_tasks_queued_behind_a_wait(blocked, clock):
     q.queued()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 async def test_queued_dispatch_is_not_itself_cut_or_reported_to_its_caller(blocked):
     q = blocked

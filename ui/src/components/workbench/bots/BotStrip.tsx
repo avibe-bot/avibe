@@ -308,7 +308,7 @@ export const BotStrip = memo(function BotStrip({
             if (!open) setRemoving(null);
           }}
           onRemoved={() => {
-            if (location.pathname === botSessionPath(removing)) navigate('/');
+            if (!removing.from_chat && location.pathname === botSessionPath(removing)) navigate('/');
           }}
         />
       )}

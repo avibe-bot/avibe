@@ -91,17 +91,19 @@ TurnMode = Literal["direct", "hub"]
 _TURN_MODE_WRITER = OrderedWorker("model-hub-turn-mode")
 
 
-def _replayed_reasoning(source: ModelHubSourceConfig) -> Literal["part", "parts"] | None:
+def _replayed_reasoning(source: ModelHubSourceConfig, *, to_relays: bool) -> Literal["part", "parts"] | None:
     """How a Responses key gets its own clear thoughts back: as its vendor declares, a relay as a list.
 
     A relay passes on what the model behind it said. DeepSeek and GLM return their thoughts
     as ``reasoning_text`` and can refuse the next step of a tool loop without them. Nothing is
     sent to a relay that returned none, and never another Source's or model's thoughts.
+    The engine of an Avibe before this one refuses the list: ``to_relays`` is false while it still serves.
     """
     declared = responses_reasoning_shape(source.vendor, source.base_url)
     if declared:
         return declared
-    return "parts" if HopOrigin.classify_source(source.kind, source.vendor, source.base_url) == "relay_key" else None
+    relay = to_relays and HopOrigin.classify_source(source.kind, source.vendor, source.base_url) == "relay_key"
+    return "parts" if relay else None
 
 
 def _log_turn_mode_failure(stamp: Future[None]) -> None:
@@ -487,13 +489,22 @@ async def resolve_opencode_overlay_launch(
     *,
     context: Any = None,
     config: Any = None,
+    turn_id: Optional[str] = None,
 ) -> ModelHubLaunch:
     router = getattr(controller, "model_hub_runtime", None)
     resolver = getattr(router, "resolve_opencode_overlay_launch", None)
+    if turn_id is None:
+        manager = getattr(controller, "session_turns", None)
+        turn_lookup = getattr(manager, "model_hub_turn_id_for_task", None)
+        turn_id = turn_lookup() if callable(turn_lookup) else None
     if overlay is not None and callable(resolver):
-        snapshot = {"config": config} if config is not None else {}
+        kwargs: dict[str, Any] = {}
+        if config is not None:
+            kwargs["config"] = config
+        if turn_id is not None and isinstance(router, ModelHubRuntimeRouter):
+            kwargs["turn_id"] = turn_id
         try:
-            return await resolver(overlay, requested_model, **snapshot)
+            return await resolver(overlay, requested_model, **kwargs)
         except ModelHubError as exc:
             failure = _localized_launch_error(
                 controller,
@@ -504,7 +515,7 @@ async def resolve_opencode_overlay_launch(
             _hold_unrunnable_input(context, failure)
             raise failure from None
     return await resolve_model_hub_launch(
-        controller, "opencode", requested_model, context=context, config=config,
+        controller, "opencode", requested_model, context=context, config=config, turn_id=turn_id,
     )
 
 
@@ -1540,7 +1551,7 @@ class ModelHubRuntimeRouter:
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
             developer_instructions_wire=resolution.developer_instructions_wire if hub else False,
             responses_reasoning=(
-                _replayed_reasoning(source)
+                _replayed_reasoning(source, to_relays=not getattr(self.service.adapter, "predecessor_serves", False))
                 if backend == "vibey" and source.kind == "api_key" and source.protocol == "openai_responses" else None
             ),
             supports_images=(
@@ -1714,10 +1725,11 @@ class ModelHubRuntimeRouter:
             gateway_base_url, gateway_token = await self._gateway_credentials(
                 backend,
                 process_scope=str(process_scope or "").strip() or f"{backend}:untracked",
-                # OpenCode's shared server has no exact turn discriminator. Its
-                # route handle still carries Source identity, but must not create
-                # persisted turn provenance from a caller-supplied turn token.
-                turn_id=None if backend == "opencode" else turn_id,
+                # OpenCode's request-scoped plugin carries per-request
+                # {"avibe_route_id", "avibe_turn_id"} on primary turns only; the
+                # registry verifies credential ownership, active turn membership,
+                # and exact prepared route equality before crediting any attempt.
+                turn_id=turn_id,
                 requested_model_id=requested_model,
                 resolved_model_id=target_model,
                 source_id=source.id,
@@ -1738,7 +1750,7 @@ class ModelHubRuntimeRouter:
                 request_metadata = self.turn_gateway.correlation.gateway_request_metadata(
                     backend=backend,
                     token=gateway_token,
-                    turn_id=None if backend == "opencode" else turn_id,
+                    turn_id=turn_id,
                     route=PreparedGatewayRoute(
                         requested_model_id=requested_model,
                         resolved_model_id=target_model,
@@ -1782,9 +1794,11 @@ class ModelHubRuntimeRouter:
         requested_model: str,
         *,
         config: ModelHubConfig | None = None,
+        turn_id: Optional[str] = None,
     ) -> ModelHubLaunch:
         """Activate the exact source snapshot used to build an overlay."""
 
+        normalized_turn_id = str(turn_id or "").strip() or None
         snapshot = config
         launch = next(
             (item for item in overlay.launches if item.requested_model == requested_model),
@@ -1798,7 +1812,7 @@ class ModelHubRuntimeRouter:
                     backend="opencode",
                     requested_model=requested_model,
                     process_scope="opencode:shared-server",
-                    turn_id=None,
+                    turn_id=normalized_turn_id,
                     listed_only=True,
                 )
             config, resolution = await self._resolve_turn(
@@ -1813,9 +1827,54 @@ class ModelHubRuntimeRouter:
                     backend="opencode",
                     requested_model=requested_model,
                     process_scope="opencode:shared-server",
-                    turn_id=None,
+                    turn_id=normalized_turn_id,
                 )
             raise ModelHubError("mapping_target_unavailable", status=409)
+        if (
+            normalized_turn_id is not None
+            and self.turn_gateway is not None
+            and launch.gateway_token
+            and launch.source_id
+        ):
+            correlation = getattr(self.turn_gateway, "correlation", None)
+            if (
+                correlation is not None
+                and correlation.authenticates("opencode", launch.gateway_token)
+                and correlation.credential_scope("opencode", launch.gateway_token) == "opencode:shared-server"
+            ):
+                token = correlation.credentials(
+                    "opencode",
+                    "opencode:shared-server",
+                    normalized_turn_id,
+                    request_scoped=True,
+                )
+                if token == launch.gateway_token:
+                    route = PreparedGatewayRoute(
+                        requested_model_id=launch.requested_model,
+                        resolved_model_id=launch.target_model,
+                        source_id=launch.source_id,
+                        gateway_request_model_id=launch.runtime_model,
+                        primary_identity=launch.source_identity,
+                    )
+                    correlation.prepare_gateway_turn(
+                        backend="opencode",
+                        token=token,
+                        turn_id=normalized_turn_id,
+                        requested_model_id=launch.requested_model,
+                        resolved_model_id=launch.target_model,
+                        source_id=launch.source_id,
+                        via_mapping=False,
+                        gateway_request_model_id=launch.runtime_model,
+                        primary_identity=launch.source_identity,
+                    )
+                    request_metadata = correlation.gateway_request_metadata(
+                        backend="opencode",
+                        token=token,
+                        turn_id=normalized_turn_id,
+                        route=route,
+                    )
+                    if request_metadata:
+                        launch = replace(launch, gateway_request_metadata=request_metadata)
         config = snapshot if snapshot is not None else self.service.store.load()
         self._emit_transition(launch, config)
         return launch

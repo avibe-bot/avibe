@@ -123,6 +123,7 @@
    back to the plain surface until it is. A key the provider refused wears the same
    denial edge the gateway card does when it fails. */
 .setup-provider-card[data-state='connected'][data-check='checking'],
+.setup-provider-card[data-state='connected'][data-check='unchecked'],
 .setup-provider-card[data-state='connected'][data-check='failed'],
 .setup-provider-card[data-state='connected'][data-check='changed'],
 .setup-provider-card[data-state='connected'][data-check='rejected'] {
@@ -327,13 +328,17 @@
   transition: border-color 150ms, box-shadow 150ms;
 }
 /* The one place the band's fixed height gives way, because what replaces the tagline
-   is two sentences and a way out of them. The wires re-measure on the stage's resize,
-   so the diagram follows the card rather than detaching from it. */
+   is a progress line or two sentences with a way out. The wires re-measure on the
+   stage's resize, so the diagram follows the card rather than detaching from it. */
+.setup-gateway[data-state='installing'],
 .setup-gateway[data-state='failed'],
 .setup-gateway[data-state='unsupported'] {
   height: auto;
   min-height: var(--obp-gateway-h);
   padding: calc(10 * var(--ob-u)) var(--obp-card-ph);
+}
+.setup-gateway[data-state='failed'],
+.setup-gateway[data-state='unsupported'] {
   border-color: var(--destructive-ink);
 }
 /* Both places a read can fail offer the same way out, at a size that fits the band it
@@ -368,9 +373,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.setup-gateway[data-state='installing'] .setup-gateway-tagline {
+  white-space: normal;
+  text-wrap: balance;
+  font-variant-numeric: tabular-nums;
+}
 .setup-gateway-tagline[data-tone='error'] {
   color: var(--destructive-ink);
   white-space: normal;
+  text-wrap: balance;
 }
 /* Spinning is Tailwind's `motion-safe:animate-spin` on the icon itself, the same way
    every other busy control in this surface does it; only the size is ours. */
@@ -448,6 +459,30 @@
 .setup-provider-summary[data-later] > .setup-summary-actions { grid-column: 3; justify-self: start; }
 .setup-provider-summary[data-later] .setup-summary-retry { margin-inline-start: 0; }
 .setup-summary-later { font-size: var(--ob-cap-fs); }
+/* When the quiet silent-folder note sits directly beneath the summary, tighten
+   the fixed single-line height so both lines read as one compact status block
+   and stay above the phone's sticky action bar. */
+.setup-provider-summary:has(+ .setup-scan-notice) {
+  height: auto;
+  min-height: 0;
+  padding-top: calc(8 * var(--ob-u));
+  padding-bottom: 2px;
+}
+/* Quiet note when a project folder did not answer the import scan: stays muted,
+   never red, and wraps cleanly beside Retry on narrow screens. */
+.setup-scan-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 8px;
+  padding: 2px var(--obp-card-ph) 0;
+  font-size: var(--ob-cap-fs);
+  line-height: 1.45;
+  color: var(--muted);
+  text-align: center;
+}
+.setup-scan-notice .setup-summary-retry { margin-inline-start: 0; }
 /* The summary rests on the stage's floor, the line the welcome's return wire and the
    assistants hint share, even at a tier where another screen is the tallest and this
    diagram is shorter than its stage. The stage fills that room and splits the slack
@@ -577,6 +612,34 @@
   font-size: 12px;
   line-height: 1.55;
   color: var(--muted);
+}
+
+.setup-add-wait {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--obs-row-radius);
+  background: var(--card-wash);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.setup-add-wait[data-state='stopped'] {
+  border-color: var(--border-strong);
+  background: transparent;
+  color: var(--muted);
+}
+
+.setup-add-wait-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  color: var(--mint-ink);
 }
 
 .setup-add-group {
@@ -731,7 +794,35 @@
   }
   .setup-wires { display: none; }
   .setup-gateway { height: calc(64 * var(--ob-u)); }
+  .setup-gateway[data-state='installing'],
+  .setup-gateway[data-state='failed'],
+  .setup-gateway[data-state='unsupported'] {
+    height: auto;
+    min-height: calc(64 * var(--ob-u));
+    padding: calc(10 * var(--ob-u)) var(--obp-card-ph);
+  }
   .setup-provider-summary { height: auto; min-height: var(--obp-summary-h); }
+  .setup-provider-summary:has(+ .setup-scan-notice) {
+    min-height: 0;
+    padding-top: 2px;
+    padding-bottom: 0;
+  }
+  .setup-scan-notice {
+    display: block;
+    margin-top: -4px;
+    padding: 0 4px 12px;
+    line-height: 1.5;
+  }
+  .setup-scan-notice .setup-summary-retry {
+    display: inline-flex;
+    vertical-align: middle;
+    margin: 2px 3px 0;
+  }
+  .setup-provider-summary[data-later] {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
 
   /* Tighter insets and the phone's full width. The height stays one value and
      stays independent of the method — clamped harder against a short viewport,

@@ -16,7 +16,10 @@ from core.agent_core.messages import AssistantMessage
 from core.handlers.model_hub.native_content import classify, pin_headers
 from core.handlers.model_hub.native_error import ReceivedUpstreamError
 
-from ._common import CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_network, _unique_json_object, close_opening, resolve_served_origin, upload_receipt
+from ._common import (
+    CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_network, _partial_with_error, _unique_json_object, close_opening,
+    resolve_served_origin, upload_receipt,
+)
 from .provider import Done, ProviderError
 from .responses_history import HistoryWitness, RecoveryWindow, DeltaOutcome
 from .sse import SSEEvent, DEFAULT_MAX_PENDING_LINE_SIZE
@@ -32,7 +35,8 @@ class Parent:
 
 # Across short-lived per-run adapters. Claim atomically, compare-and-swap on terminal. No sockets or grants retained.
 _parents: OrderedDict = OrderedDict()
-_HTTP_NEXT = object()  # Denial only: a committed result the gateway could not make a reusable parent.
+# Denial only: a committed result the gateway could not make a reusable parent, or an answer that was lost.
+_HTTP_NEXT = object()
 
 
 def claim(session):
@@ -290,15 +294,20 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                         yield e
                 raise ValueError
             except UpstreamAnswered as received:
+                # As after an error inside an ordinary stream: its kind decides whether the Turn asks again, over HTTP.
                 error = received.error
-                classified = assembler.error(error.message, code=error.code, status=error.status or None)
-                # Even a 429 or 503 is evidence of a write, not permission to replay or resume it.
-                yield replace(classified, message=error.message, retryable=False, continuable=False)
+                if _parents.get(session) is owner:
+                    _parents[session] = _HTTP_NEXT
+                # What an incomplete answer means (its length, a filter) only the ordinary road tells.
+                kind = "network" if error.code == "incomplete" else None
+                yield _partial_with_error(replace(
+                    assembler.error(error.message, kind=kind, code=error.code, status=error.status or None),
+                    message=error.message,
+                ))
                 return
             except FullHTTPHandback as handback:
-                # HTTP is the last send. After a full rebuild only an answer that never began still earns it.
-                if (not cancel.cancelled and _parents.get(session) is owner
-                        and (reason != "parent_rejected" or handback.reason == "not_begun")):
+                # HTTP is the last send. No answer has begun, whether the parent was forgotten before or not.
+                if not cancel.cancelled and _parents.get(session) is owner:
                     raise
                 yield (assembler.aborted(cancel.reason) if cancel.cancelled else
                        assembler.error("Native Responses request was not admitted", kind="invalid_request"))
@@ -319,11 +328,14 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
     except FullHTTPHandback:
         raise
     except Exception:
-        # No automatic replay, even if a disconnect ordinarily looks transient. No peer text or IDs in receipts.
+        # A lost answer is what a dropped ordinary stream is: no tool of it has run, and the Turn asks again, over
+        # HTTP. No peer text or IDs in receipts.
+        if not cancel.cancelled and _parents.get(session) is owner:
+            _parents[session] = _HTTP_NEXT
         yield (
             assembler.aborted(cancel.reason)
             if cancel.cancelled
-            else assembler.error("Native Responses delivery could not be confirmed", kind="invalid_request")
+            else _partial_with_error(assembler.error("Native Responses delivery could not be confirmed", kind="network"))
         )
     finally:
         if _parents.get(session) is owner:

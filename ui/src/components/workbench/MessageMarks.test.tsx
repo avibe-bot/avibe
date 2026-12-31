@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MessageReaction } from '../../context/ApiContext';
 import type { Passage } from '../../lib/letters';
 import { afterMyTap, counted, withTapped } from '../../lib/reactions';
+import { TURNS_MS } from '../../lib/emojiMotion';
 import { stillOf } from '../../lib/emojiStills';
 import { systemDraws } from '../../lib/systemEmoji';
 import { MessageMarks } from './MessageMarks';
@@ -57,11 +58,11 @@ describe('what stands on the corner', () => {
     Reflect.deleteProperty(Element.prototype, 'animate');
     vi.unstubAllGlobals();
   });
-  const open = (reactions?: MessageReaction[], seen?: 'live' | 'still', read = true) => {
-    const view = render(<MessageMarks own reactions={reactions} seen={seen} read={read} />);
+  const open = (reactions?: MessageReaction[], seen?: 'live' | 'still', taken = true) => {
+    const view = render(<MessageMarks own reactions={reactions} seen={seen} taken={taken} />);
     return {
       text: () => Array.from(view.container.querySelectorAll('[data-drawing], .tabular-nums'), (each) => each.getAttribute('data-drawing') ?? each.textContent).join(''),
-      now: (next?: MessageReaction[], eyes?: 'live' | 'still', nowRead = true) => view.rerender(<MessageMarks own reactions={next} seen={eyes} read={nowRead} />),
+      now: (next?: MessageReaction[], eyes?: 'live' | 'still', nowTaken = true) => view.rerender(<MessageMarks own reactions={next} seen={eyes} taken={nowTaken} />),
     };
   };
 
@@ -69,7 +70,7 @@ describe('what stands on the corner', () => {
     expect(open().text()).toBe('');
   });
 
-  it('comes at rest, and its pupils go once round when the message is read', () => {
+  it('comes at rest, and its pupils go round when the message is taken in', () => {
     const page = open(undefined, 'live', false);
     expect(drawn).toEqual(['👀 comes']);
     page.now([his], 'live', false);
@@ -78,7 +79,7 @@ describe('what stands on the corner', () => {
     expect(drawn).toEqual(['👀 comes', '👍', '👀 moves']);
   });
 
-  it('does not move for a message that was read before he came', () => {
+  it('does not move for a message that was taken in before he came', () => {
     open(undefined, 'still', true);
     expect(drawn).toEqual([]);
   });
@@ -113,6 +114,112 @@ describe('what stands on the corner', () => {
     view.rerender(<MessageMarks own={false} reactions={[his]} />);
     fireEvent.click(view.getByRole('button'));
     expect(tap.mock.calls).toEqual([['👍']]);
+  });
+});
+
+describe('while the partner is at the message', () => {
+  let views: ((inView: boolean) => void)[] = [];
+  let hidden = false;
+  beforeEach(() => {
+    [drawn.length, views, hidden] = [0, [], false];
+    vi.useFakeTimers();
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+  const eyes = (over: Partial<Parameters<typeof MessageMarks>[0]> = {}) => <MessageMarks own seen="still" taken atWork {...over} />;
+  /** How long it takes until the pupils go round. */
+  const next = () => {
+    const [from, had] = [Date.now(), drawn.length];
+    vi.advanceTimersToNextTimer();
+    expect(drawn.slice(had)).toEqual(['👀 moves']);
+    return Date.now() - from;
+  };
+  const show = (now: boolean) => {
+    hidden = !now;
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+
+  it('they go round again and again, each time after 3 to 10 seconds of their own', () => {
+    vi.spyOn(Math, 'random').mockReturnValueOnce(0).mockReturnValueOnce(1).mockReturnValueOnce(0.5).mockReturnValue(0.1);
+    render(eyes());
+    expect([next(), next(), next(), next()]).toEqual([3000, 10_000, 6500, 3700]);
+  });
+
+  it('rest that long after a turn, not from when it began', () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const view = render(eyes({ atWork: false }));
+    view.container.querySelector<HTMLElement>('[data-drawing]')!.dataset.playing = '';
+    view.rerender(eyes());
+    expect(next()).toBe(3000 + TURNS_MS);
+  });
+
+  it('do not start over because the row is drawn again', () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const view = render(eyes());
+    vi.advanceTimersByTime(2000);
+    view.rerender(eyes({ onReact: () => undefined }));
+    view.rerender(eyes({ seen: 'live', reactions: [his] }));
+    vi.advanceTimersByTime(999);
+    expect(drawn).toEqual(['👍']);
+    vi.advanceTimersByTime(1);
+    expect(drawn).toEqual(['👍', '👀 moves']);
+  });
+
+  it.each<[string, Partial<Parameters<typeof MessageMarks>[0]>]>([
+    ['it waits', { taken: false }],
+    ['nobody is at work', { atWork: false }],
+    ['the eyes are gone', { seen: undefined, reactions: [his] }],
+    ['an emoji of the partner has their place', { reactions: [its] }],
+  ])('rest where %s, and also when that comes later', (_, over) => {
+    const view = render(eyes(over));
+    expect(vi.getTimerCount()).toBe(0);
+    view.rerender(eyes());
+    expect(vi.getTimerCount()).toBe(1);
+    view.rerender(eyes(over));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('leave nothing behind when the row goes', () => {
+    render(eyes()).unmount();
+    show(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rest with Reduce Motion', () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+    render(eyes());
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rest while the page is hidden or they are scrolled away, and begin with a new pause when he sees them again', () => {
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(tell: (entries: { isIntersecting: boolean }[]) => void) { views.push((inView) => tell([{ isIntersecting: inView }])); }
+      observe() {}
+      disconnect() { views = []; }
+    });
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const view = render(eyes());
+    const [scroll] = views;
+    expect(vi.getTimerCount()).toBe(0); // Not known yet.
+    scroll(true);
+    vi.advanceTimersByTime(2000);
+    scroll(false);
+    show(false);
+    show(true);
+    expect(vi.getTimerCount()).toBe(0);
+    scroll(true);
+    vi.advanceTimersByTime(2000);
+    show(false);
+    expect(vi.getTimerCount()).toBe(0);
+    show(true);
+    expect(next()).toBe(3000);
+    view.unmount();
+    expect([views, vi.getTimerCount()]).toEqual([[], 0]);
   });
 });
 

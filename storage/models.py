@@ -2847,6 +2847,9 @@ live_activity_trackings = Table(
         "owner_user_key", "session_id", "turn_id", "push_registration_id",
         "activity_token", "status", "last_phase",
     )],
+    Column("scope", String, nullable=False, server_default="turn"),
+    Column("last_busy_at", Integer),
+    Column("last_turn_id", String),
     Column("stop_reason", String),
     *[Column(name, Integer, nullable=False) for name in (
         "last_timestamp", "confirmed_at", "requested_at", "created_at", "updated_at", "expires_at", "started_at",

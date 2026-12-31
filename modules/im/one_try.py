@@ -38,6 +38,8 @@ class OneTry:
     sent: list[str] = field(default_factory=list)
     #: The app has refused a form of it, in its own words.
     refused: str | None = None
+    #: Whether somebody hears what became of it. Else a file's name stays in the words: nobody would know of one that is lost.
+    heard: bool = True
     #: Files of it that did not get there.
     lost_files: list[LostFile] = field(default_factory=list)
     #: Asked before every part: raises where it may not go there any more.
@@ -63,6 +65,10 @@ ONE_TRY: ContextVar[OneTry | None] = ContextVar("one_try", default=None)
 
 class NotConfirmed(RuntimeError):
     """Something of this word may be there already, so nothing more of it is sent."""
+
+
+class NoId(NotConfirmed):
+    """The app has taken it without an error, and only named no message."""
 
 
 #: A file is read whole before any app hears of it. The first one: larger than the app takes (``attachment_io``).
@@ -127,8 +133,13 @@ class Once:
                 raise
             if not sent:  # Without an id it has said nothing.
                 self._word.silent = True
-                raise NotConfirmed("the app named no message")
+                raise NoId("the app named no message")
             self._word.sent.append(str(sent))
             return sent
 
         return once
+
+
+def beside(client: Any) -> Any:
+    """The adapter for a line about such a word. It goes only where the word may go, but what became of the line is not the word's."""
+    return Once(client._client, OneTry(may_go=client._word.may_go)) if isinstance(client, Once) else client

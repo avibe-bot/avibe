@@ -59,6 +59,8 @@ export interface BotsState {
   /** Turn a Bot's "Hide details" on or off, optimistically; resolves false when
    *  the server refused it. Every device follows through `bots.changed`. */
   setHideDetails: (handle: string, hideDetails: boolean) => Promise<boolean>;
+  /** Turn an ordinary active Vibey chat into a partner in place, keeping its Session id. */
+  promoteChat?: (sessionId: string, displayName: string) => Promise<Bot>;
   /** Open the one add/edit dialog: the strip's Add slot, a Bot's Edit profile, and
    *  the Agents page's "Set as Bot" all land here. */
   openProfile: (request: BotProfileRequest) => void;

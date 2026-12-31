@@ -51,6 +51,12 @@ first-token latency; `realtime_fallback=1` marks a fallback attempt. Phase inter
 overlap work: `answer_ms` ends when the first sentence is available,
 `tts_ms` when its audio is ready, and `playback_ms` includes later sentence waits.
 
+For managed voice failures, look at `host_reason` in a `turn` or `notify` record.
+`voice_not_configured` means recognition or synthesis is not set up for this Avibe.
+`voice_quota_exhausted` means the voice quota for this month is used up. Other
+upstream failures stay generic. These are host diagnostics, not messages on the
+board. A failed background announcement does not mark the result as heard.
+
 ## Managed local controls
 
 Managed Session mode also supports the negotiated local controls described
@@ -346,11 +352,17 @@ Only matching `playback/drained` with the negotiated boundary and tail guard
 allows the next capture, after an additional 200 ms settling interval.
 This is half duplex. It does not support spoken barge-in.
 
-“先不聊了”, configured inactivity (default 20 seconds, maximum 25), a socket
-loss, malformed control, overflow, failed dependency or mismatched receipt
-closes the connection and discards pending speech. A new connection begins
-idle with new identities; there is no replay. The initial VAD threshold and
-settling interval require later acoustic validation on a real device.
+A recognized whole-utterance farewell (such as “先不聊了”) ends the conversation.
+If transcription comes first, the farewell produces no reply. A negotiated
+idle link returns to standby on the same connection after the matching
+`conversation/end` acknowledgment; other links close.
+Legacy realtime recognizes it only at final transcription, after audio may
+already have played. Configured inactivity (default 20 seconds, maximum 25),
+a socket loss, malformed control, overflow, failed dependency or mismatched
+receipt also closes the connection and discards pending speech. A new
+connection begins idle with new identities; there is no replay. The initial
+VAD threshold and settling interval require later acoustic validation on a
+real device.
 
 ## Validation
 

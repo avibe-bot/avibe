@@ -4,7 +4,7 @@ import clsx from 'clsx';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { useBots } from '../../context/BotsContext';
-import { chatTriggerLink, harnessChipLabelKey } from '../../lib/chatTrigger';
+import { chatTriggerLink, harnessChipLabelKey, matterLabelKey } from '../../lib/chatTrigger';
 import { useLiveSessionTitle } from '../../lib/liveSessionTitles';
 import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { ITEM_KEY_ATTRIBUTE, REVEAL_ATTRIBUTE } from '../../lib/transcriptMotion';
@@ -51,7 +51,7 @@ export function HarnessGroup({
       : (latestSourceBot ? botDisplayName(latestSourceBot) : latest.source_session_title?.trim() || '');
   const latestLabelKey = harnessChipLabelKey(latest);
   // A Retry row has no label: its preview ("Retried") stands alone.
-  const latestSource = link?.kind === 'source'
+  const latestSource = link?.kind === 'source' && !matterLabelKey(latest)
     ? (resolvedSourceTitle || t('workbench.untitledSession'))
     : latestLabelKey && t(latestLabelKey);
   const latestRefs = (latest.content as { references?: MentionReference[] } | null)?.references;

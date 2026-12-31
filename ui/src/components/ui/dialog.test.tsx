@@ -2,9 +2,13 @@
 
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { createInstance } from 'i18next';
+import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
 
+import en from '../../i18n/en.json';
+import zh from '../../i18n/zh.json';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './dialog';
 
@@ -190,5 +194,35 @@ describe('DialogContent mobile sheet', () => {
       </RouteSurfaceActiveContext.Provider>,
     );
     expect(screen.getByRole('dialog')).toBeTruthy();
+  });
+});
+
+describe('DialogContent close button localization', () => {
+  it.each([
+    { lng: 'zh' as const, expected: zh.common.close },
+    { lng: 'en' as const, expected: en.common.close },
+  ])('localizes the default close button when closeLabel is omitted ($lng)', async ({ lng, expected }) => {
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({
+      lng,
+      fallbackLng: 'en',
+      resources: { en: { translation: en }, zh: { translation: zh } },
+      interpolation: { escapeValue: false },
+    });
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <Dialog open>
+          <DialogContent aria-describedby={undefined}>
+            <DialogTitle>Dialog</DialogTitle>
+          </DialogContent>
+        </Dialog>
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByRole('button', { name: expected })).toBeTruthy();
+    if (lng === 'zh') {
+      expect(screen.queryByRole('button', { name: 'Close' })).toBeNull();
+    }
   });
 });

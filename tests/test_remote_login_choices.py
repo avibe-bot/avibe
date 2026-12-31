@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from config import paths
 from config.v2_config import V2Config
 from tests.test_pairing_recovery import _response, pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
@@ -23,6 +24,16 @@ def _chosen(peer, *, shared=False):
            "instance": {"id": "inst_A", "hostname": peer.hostname, "slug": "fixture-app", "public_url": "https://" + peer.hostname},
            "pairing": {"pairing_key": KEY, "expires_at": peer.expiry, "plain": True}}
     peer.outcomes += [(200, seen, None), (200, key, None)]
+
+
+def test_an_ordinary_key_is_redeemed_where_there_are_no_settings_yet(claim_peer, sent):
+    paths.get_config_path().unlink()
+    _chosen(claim_peer)
+
+    result = personal_claims.run_link(show_link=lambda _: None, confirm=lambda *_a, **_k: True)
+
+    assert result["state"] == "bound" and _bound() == "inst_A"
+    assert [body["origin_service"] for body in sent.bodies] == ["http://127.0.0.1:5123"]
 
 
 def _bound():
@@ -58,14 +69,6 @@ def test_the_ordinary_key_binds_and_is_never_sent_with_a_request_id(claim_peer, 
     assert personal_claims.binding_from(claim_peer.id) is True and not remote_access.pending_pairing_record_exists()
 
 
-def test_asleep_a_link_is_asked_for_as_ever(claim_peer, sent, monkeypatch):
-    """`vibe remote rebind` asks for one too, and an avibe.bot that does not know the new word would refuse it."""
-    monkeypatch.delenv("AVIBE_REMOTE_LOGIN")
-
-    assert personal_claims.run_link(show_link=lambda _: None, confirm=lambda *_a, **_k: True)["state"] == "bound"
-    assert claim_peer.calls[0][1]["mode"] == "link"
-
-
 def test_the_question_says_where_it_belongs_and_who_else_can_open_it(claim_peer, terminal, sent, capsys):
     _chosen(claim_peer, shared=True)
     terminal.answers = ["n"]
@@ -74,7 +77,7 @@ def test_the_question_says_where_it_belongs_and_who_else_can_open_it(claim_peer,
 
     said = capsys.readouterr().out
     assert "Organization: Example Studio" in said and "can delete\nit. They can open it only if you give access to them or to a group" in said
-    assert "Other people already have access" in said and not sent.bodies and not _bound()
+    assert "Other people can already open this Avibe" in said and not sent.bodies and not _bound()
 
 
 def test_an_agent_reads_the_organisation_in_the_result(claim_peer, halves, sent, capsys):

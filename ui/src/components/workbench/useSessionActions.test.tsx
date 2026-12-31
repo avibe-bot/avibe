@@ -19,11 +19,20 @@ const mocks = vi.hoisted(() => ({
   restoreSession: vi.fn(),
   showToast: vi.fn(),
   authorizeRouteAction: vi.fn<() => UnsavedChangesActionAuthorization | null>(),
+  bots: {
+    canManage: true,
+    limit: { count: 2, max: 8 } as { count: number; max: number } | null,
+    atLimit: false,
+    mainBot: { handle: 'main', display_name: 'Vibey', builtin: true },
+    displayName: (bot: { display_name?: string }) => bot.display_name || 'Vibey',
+    promoteChat: vi.fn(),
+  },
 }));
 
 vi.mock('../../context/ApiContext', () => ({
   useApi: () => ({ setSessionVisibility: mocks.setSessionVisibility, restoreSession: mocks.restoreSession }),
 }));
+vi.mock('../../context/BotsContext', () => ({ useBots: () => mocks.bots }));
 vi.mock('../../context/ToastContext', () => ({ useToast: () => ({ showToast: mocks.showToast }) }));
 vi.mock('../../context/ComposerBridgeContext', () => ({ useComposerInsertTarget: () => null }));
 vi.mock('../../context/WorkbenchProjectsContext', () => ({
@@ -348,4 +357,90 @@ describe('a metadata-only session', () => {
 
 it('never offers session binding to the main-only pet', () => {
   expect(mount(options()).actions.map((action) => action.id)).toEqual(['pin', 'rename', 'fork', 'visibility', 'archive']);
+});
+
+describe('Turn into a Bot action (chat header opt-in only)', () => {
+  beforeEach(() => {
+    mocks.bots.canManage = true;
+    mocks.bots.atLimit = false;
+    mocks.bots.limit = { count: 2, max: 8 };
+  });
+
+  it('is absent when onBecamePartner is not passed (list row menus never offer it)', () => {
+    const h = mount(options({ session: session({ id: 'sesabc1234567', scope_id: 'avibe::project::p1', agent_backend: 'vibey' }) }));
+    expect(h.actions.map((action) => action.id)).not.toContain('partner');
+  });
+
+  it('is enabled on active foreground and hidden background Vibey chats when opted in', () => {
+    for (const visibility of ['foreground', 'background'] as const) {
+      const h = mount(
+        options({
+          session: session({ id: 'sesabc1234567', scope_id: 'avibe::project::p1', agent_backend: 'vibey', visibility }),
+          onBecamePartner: vi.fn(),
+        }),
+      );
+      const row = h.actions.find((action) => action.id === 'partner');
+      expect(row).toBeDefined();
+      expect(row?.group).toBe('continue');
+      expect(row?.disabled).toBe(false);
+    }
+  });
+
+  it('stays visible but disabled with a reason on non-Vibey chats and when the Bot roster is full', () => {
+    const nonVibey = mount(
+      options({
+        session: session({ id: 'sesabc1234567', scope_id: null, agent_backend: 'claude' }),
+        onBecamePartner: vi.fn(),
+      }),
+    ).actions.find((action) => action.id === 'partner');
+    expect(nonVibey?.disabled).toBe(true);
+    expect(nonVibey?.title).toBe('bots.fromChat.otherProgram');
+
+    mocks.bots.atLimit = true;
+    mocks.bots.limit = { count: 8, max: 8 };
+    const full = mount(
+      options({
+        session: session({ id: 'sesabc1234567', scope_id: null, agent_backend: 'vibey' }),
+        onBecamePartner: vi.fn(),
+      }),
+    ).actions.find((action) => action.id === 'partner');
+    expect(full?.disabled).toBe(true);
+    expect(full?.title).toContain('bots.fromChat.full');
+  });
+
+  it('is hidden on IM chats, Bot main chats, partner topics, and for non-managers', () => {
+    const im = mount(
+      options({
+        session: session({ id: 'sesabc1234567', scope_id: 'slack::channel::C1', agent_backend: 'vibey' }),
+        onBecamePartner: vi.fn(),
+      }),
+    );
+    expect(im.actions.map((a) => a.id)).not.toContain('partner');
+
+    const botChat = mount(
+      options({
+        session: session({ id: 'ses_cso', scope_id: null, agent_backend: 'vibey' }),
+        botSession: true,
+        onBecamePartner: vi.fn(),
+      }),
+    );
+    expect(botChat.actions.map((a) => a.id)).not.toContain('partner');
+
+    const partnerTopic = mount(
+      options({
+        session: session({ id: 'topabc1234567', scope_id: null, visibility: 'topic', partner: 'cso' }),
+        onBecamePartner: vi.fn(),
+      }),
+    );
+    expect(partnerTopic.actions.map((a) => a.id)).not.toContain('partner');
+
+    mocks.bots.canManage = false;
+    const viewer = mount(
+      options({
+        session: session({ id: 'sesabc1234567', scope_id: null, agent_backend: 'vibey' }),
+        onBecamePartner: vi.fn(),
+      }),
+    );
+    expect(viewer.actions.map((a) => a.id)).not.toContain('partner');
+  });
 });

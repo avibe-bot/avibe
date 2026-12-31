@@ -491,10 +491,11 @@ def _write_fake_sysctl(path: Path, arm64: bool = True) -> None:
     )
 
 
-def _install(env: dict[str, str], *, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
+def _install(env: dict[str, str], *, cwd: Path = REPO_ROOT, args: str = "") -> subprocess.CompletedProcess[str]:
     env = {**env}
     env.setdefault("VIBE_INSTALL_SKIP_NODE", "1")
-    return _run(f'bash "{INSTALL_SCRIPT}"', cwd=cwd, env=env)
+    suffix = f" {args}" if args else ""
+    return _run(f'bash "{INSTALL_SCRIPT}"{suffix}', cwd=cwd, env=env)
 
 
 def _vibe_version(env: dict[str, str], *, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
@@ -522,6 +523,9 @@ def test_install_script_keeps_vibe_available_on_current_path(tmp_path):
     _write_fake_uv(path_dir / "uv", uv_log)
 
     env = os.environ.copy()
+    for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+        env.pop(var, None)
+    env["DISPLAY"] = ":0"
     env["HOME"] = str(home_dir)
     env["PATH"] = os.pathsep.join([str(path_dir), "/usr/bin", "/bin"])
 
@@ -530,7 +534,8 @@ def test_install_script_keeps_vibe_available_on_current_path(tmp_path):
 
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
     assert "Run 'vibe' to open the setup wizard" in install_result.stdout
-    assert "vibe remote   - Set up remote Web UI access" in install_result.stdout
+    assert "Optional: run 'vibe remote login' to open the Web UI from another device" in install_result.stdout
+    assert "vibe remote login  - Bind this computer and turn on remote access" in install_result.stdout
     assert "export PATH=" not in install_result.stdout
     # Uninstall has one owner, so the installer points to it, not to steps.
     uninstall = install_result.stdout.split("Uninstall:", 1)[1].splitlines()[1]
@@ -916,7 +921,8 @@ def test_install_script_pairs_and_starts_with_verified_vibe_path(tmp_path):
         uv_bin.chmod(original_mode)
 
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
-    assert "Pairing this Avibe with avibe.bot" in install_result.stdout
+    assert "Binding this Avibe with avibe.bot" in install_result.stdout
+    assert "Remote access bound" in install_result.stdout
     assert "Avibe service started" in install_result.stdout
     assert "Open your avibe.bot URL" in install_result.stdout
     assert 'export PATH="' in install_result.stdout
@@ -924,6 +930,73 @@ def test_install_script_pairs_and_starts_with_verified_vibe_path(tmp_path):
         "remote pair vrp_test --backend-url https://avibe.bot",
         "start",
     ]
+
+
+@pytest.mark.parametrize("on_path", [True, False])
+@pytest.mark.parametrize("launched", [False, True])
+def test_install_script_headless_next_steps_point_to_remote_login(tmp_path, on_path, launched):
+    """On a machine without a screen, next steps lead with `vibe remote login` before the wizard."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    uv_bin = tmp_path / "uv-bin"
+    uv_bin.mkdir()
+    tool_bin = tmp_path / "tool-bin"
+    uv_log = tmp_path / "uv-tool-bin-dir.txt"
+
+    _write_fake_uv(uv_bin / "uv", uv_log)
+
+    env = os.environ.copy()
+    env["HOME"] = str(home_dir)
+    env["PATH"] = os.pathsep.join([str(uv_bin), "/usr/bin", "/bin"])
+    env["SSH_CONNECTION"] = "198.51.100.1 54321 198.51.100.2 22"
+    if not on_path:
+        env["UV_TOOL_BIN_DIR"] = str(tool_bin)
+
+    original_mode = stat.S_IMODE(uv_bin.stat().st_mode)
+    if not on_path:
+        uv_bin.chmod(0o555)
+    try:
+        install_result = _install(env, args="--launch" if launched else "")
+    finally:
+        if not on_path:
+            uv_bin.chmod(original_mode)
+
+    assert install_result.returncode == 0, install_result.stdout + install_result.stderr
+    if launched:
+        assert "Run 'vibe remote login' to bind this computer and turn on remote access" in install_result.stdout
+        assert "Open the avibe.bot address it prints to finish setup in the browser" in install_result.stdout
+        assert "1. Finish setup in the browser" not in install_result.stdout
+    else:
+        assert "Run 'vibe remote login' to bind this computer, turn on remote access, and start Avibe" in install_result.stdout
+        assert "Open the avibe.bot address it prints to finish the setup wizard" in install_result.stdout
+        assert "Run 'vibe' to open the setup wizard" not in install_result.stdout
+    if on_path:
+        assert "export PATH=" not in install_result.stdout
+    else:
+        assert 'export PATH="' in install_result.stdout
+        assert install_result.stdout.index('export PATH="') < install_result.stdout.index("Run 'vibe remote login'")
+
+
+@pytest.mark.parametrize(
+    "os_name, extra_env, expected_headless",
+    [
+        ("Linux", {}, True),
+        ("Linux", {"DISPLAY": ":0"}, False),
+        ("Linux", {"WAYLAND_DISPLAY": "wayland-0"}, False),
+        ("Linux", {"DISPLAY": ":0", "SSH_TTY": "/dev/pts/0"}, True),
+        ("Darwin", {}, False),
+        ("Darwin", {"SSH_CONNECTION": "198.51.100.1 54321 198.51.100.2 22"}, True),
+    ],
+)
+def test_install_script_is_headless_session(tmp_path, os_name, extra_env, expected_headless):
+    source = INSTALL_SCRIPT.read_text(encoding="utf-8").rsplit('\nmain "$@"', 1)[0]
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), **extra_env}
+    result = _run(
+        source + f"\nuname() {{ echo {os_name}; }}\nis_headless_session\n",
+        cwd=tmp_path,
+        env=env,
+    )
+    assert (result.returncode == 0) is expected_headless, result.stdout + result.stderr
 
 
 def test_pipe_to_shell_launch_uses_verified_vibe_path(tmp_path):
@@ -1317,8 +1390,8 @@ def test_install_script_stops_when_remote_pair_cannot_start_tunnel(tmp_path):
     install_result = _install(env)
 
     assert install_result.returncode == 7, install_result.stdout + install_result.stderr
-    assert "Pairing this Avibe with avibe.bot" in install_result.stdout
-    assert "Remote access paired" not in install_result.stdout
+    assert "Binding this Avibe with avibe.bot" in install_result.stdout
+    assert "Remote access bound" not in install_result.stdout
     assert call_log.read_text(encoding="utf-8").splitlines() == [
         "remote pair vrp_test --backend-url https://avibe.bot",
     ]

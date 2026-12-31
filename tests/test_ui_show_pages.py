@@ -9054,7 +9054,7 @@ def test_start_admission_stays_serialized(monkeypatch, tmp_path):
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
     monkeypatch.setattr(manager, "_read_startup_url", lambda *, deadline: asyncio.sleep(0, result=None))
     monkeypatch.setattr(
-        "core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: SimpleNamespace(poll=lambda: None)
+        "core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: SimpleNamespace(poll=lambda: None)
     )
 
     asyncio.run(manager.ensure())
@@ -9268,7 +9268,7 @@ def test_explicit_runtime_ignores_unrelated_malformed_node_override(monkeypatch,
     monkeypatch.setattr(manager, "stop", lambda: None)
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
     monkeypatch.setattr(
-        "core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: SimpleNamespace(poll=lambda: None)
+        "core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: SimpleNamespace(poll=lambda: None)
     )
     monkeypatch.setattr(
         manager,
@@ -9709,7 +9709,7 @@ def test_show_runtime_startup_health_probe_turns_transport_failure_into_health_t
     monkeypatch.setattr("core.show_runtime._STARTUP_READY_TIMEOUT_SECONDS", 600.0)
     monkeypatch.setattr("core.show_runtime._STARTUP_POLL_INTERVAL_SECONDS", 0.001)
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: FakeProcess())
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: FakeProcess())
     monkeypatch.setattr(
         manager,
         "_read_startup_url",
@@ -9825,7 +9825,7 @@ def test_start_admission_normalizes_spawn_exceptions(
         raise spawn_error
 
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", fail_spawn)
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", fail_spawn)
 
     first = asyncio.run(manager.ensure())
     second = asyncio.run(manager.ensure())
@@ -9850,7 +9850,7 @@ def test_managed_spawn_command_loss_is_repairable_evidence(monkeypatch, tmp_path
 
     monkeypatch.setattr(manager, "_resolve_managed_availability", managed_command)
     monkeypatch.setattr(
-        "core.show_runtime.subprocess.Popen",
+        "core.show_runtime._spawn_runtime",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError(errno.ENOENT, "gone")),
     )
 
@@ -9897,7 +9897,7 @@ def test_start_admission_closes_establishment_and_readiness_exceptions(
         monkeypatch.setattr(Path, "mkdir", fail_runtime_mkdir)
     else:
         monkeypatch.setattr(
-            "core.show_runtime.subprocess.Popen",
+            "core.show_runtime._spawn_runtime",
             lambda *_args, **_kwargs: attempts.append("readiness") or FakeProcess(),
         )
 
@@ -9934,7 +9934,7 @@ def test_cancelled_start_admission_stops_spawned_child_before_propagating(monkey
 
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
     monkeypatch.setattr(
-        "core.show_runtime.subprocess.Popen",
+        "core.show_runtime._spawn_runtime",
         lambda *_args, **_kwargs: FakeProcess(),
     )
     monkeypatch.setattr(manager, "_read_startup_url", wait_forever)
@@ -9997,7 +9997,7 @@ def test_admission_owners_propagate_programming_errors(monkeypatch, tmp_path, ow
     else:
         monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
         monkeypatch.setattr(
-            "core.show_runtime.subprocess.Popen",
+            "core.show_runtime._spawn_runtime",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(TypeError("spawn contract defect")),
         )
         operation = lambda: asyncio.run(manager.ensure())
@@ -10027,7 +10027,7 @@ def test_show_runtime_manager_passes_runtime_options(monkeypatch, tmp_path):
         runtime_dir=tmp_path / "runtime",
     )
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", fake_popen)
     monkeypatch.setattr(manager, "_read_startup_url", fake_startup_url)
     monkeypatch.setattr(manager, "_healthy", lambda _base_url: asyncio.sleep(0, result=True))
 
@@ -10056,7 +10056,7 @@ def test_show_runtime_manager_retries_health_until_ready(monkeypatch, tmp_path):
     monkeypatch.setattr("core.show_runtime._STARTUP_READY_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr("core.show_runtime._STARTUP_POLL_INTERVAL_SECONDS", 0.001)
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: FakeProcess())
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: FakeProcess())
     monkeypatch.setattr(
         manager,
         "_read_startup_url",
@@ -10104,7 +10104,7 @@ def test_show_runtime_manager_accepts_slow_health_within_shared_startup_budget(m
     monkeypatch.setattr("core.show_runtime._STARTUP_READY_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr("core.show_runtime._STARTUP_POLL_INTERVAL_SECONDS", 0.001)
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: FakeProcess())
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: FakeProcess())
     monkeypatch.setattr(manager, "_read_startup_url", slow_startup_url)
     monkeypatch.setattr(manager, "_healthy", slow_health)
     monkeypatch.setattr(manager, "stop", fake_stop)
@@ -10137,7 +10137,7 @@ def test_show_runtime_manager_reports_health_timeout_after_retrying(monkeypatch,
     monkeypatch.setattr("core.show_runtime._STARTUP_READY_TIMEOUT_SECONDS", 0.03)
     monkeypatch.setattr("core.show_runtime._STARTUP_POLL_INTERVAL_SECONDS", 0.001)
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: FakeProcess())
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: FakeProcess())
     monkeypatch.setattr(
         manager,
         "_read_startup_url",
@@ -10171,7 +10171,7 @@ def test_show_runtime_manager_bounds_in_flight_health_probe_by_shared_deadline(m
 
     monkeypatch.setattr("core.show_runtime._STARTUP_READY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: FakeProcess())
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: FakeProcess())
     monkeypatch.setattr(
         manager,
         "_read_startup_url",
@@ -10202,7 +10202,7 @@ def test_show_runtime_manager_reports_url_timeout_separately(monkeypatch, tmp_pa
         manager._base_url = None
 
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: FakeProcess())
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: FakeProcess())
     monkeypatch.setattr(manager, "_read_startup_url", lambda *, deadline: asyncio.sleep(0, result=None))
     monkeypatch.setattr(manager, "stop", fake_stop)
 
@@ -10250,7 +10250,7 @@ def test_show_runtime_manager_rejects_process_that_exits_before_health(monkeypat
         runtime_dir=tmp_path / "runtime",
     )
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: ExitedProcess())
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: ExitedProcess())
     monkeypatch.setattr(
         manager,
         "_read_startup_url",
@@ -10289,7 +10289,7 @@ def test_show_runtime_manager_rejects_process_that_exits_after_health(monkeypatc
         return True
 
     monkeypatch.setattr("core.show_runtime._resolve_command", lambda command: [command])
-    monkeypatch.setattr("core.show_runtime.subprocess.Popen", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr("core.show_runtime._spawn_runtime", lambda *_args, **_kwargs: process)
     monkeypatch.setattr(
         manager,
         "_read_startup_url",

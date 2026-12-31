@@ -25,8 +25,9 @@ export interface ConfirmDialogProps {
   /** External gate: keep the confirm button disabled while true (independent of the hold
    *  countdown) — e.g. while a required unlock ceremony is still pending. */
   confirmDisabled?: boolean;
-  /** Runs on confirm; while it's pending a spinner shows and the dialog can't be dismissed. */
-  onConfirm: () => void | Promise<void>;
+  /** Runs on confirm; while it's pending a spinner shows and the dialog can't be dismissed.
+   *  Without it there is nothing to confirm: only the way out stands there. */
+  onConfirm?: () => void | Promise<void>;
   /**
    * Re-cascade a fixed theme onto the dialog subtree. The dialog PORTALS to <body>, so inside a
    * theme-locked surface (e.g. the dark Editor window) it would otherwise render with the global
@@ -88,7 +89,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   const confirmText = confirmLabel ?? t('common.confirm');
 
   const handleConfirm = async () => {
-    if (locked || busy || confirmDisabled) return;
+    if (!onConfirm || locked || busy || confirmDisabled) return;
     setBusy(true);
     try {
       await onConfirm();
@@ -112,17 +113,19 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         </DialogHeader>
         {children}
         <DialogFooter>
-          <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={busy}>
+          <Button variant={onConfirm ? 'ghost' : 'secondary'} onClick={() => onOpenChange(false)} disabled={busy}>
             {cancelLabel ?? t('common.cancel')}
           </Button>
-          <Button
-            variant={destructive ? 'destructive' : 'default'}
-            onClick={handleConfirm}
-            disabled={locked || busy || confirmDisabled}
-          >
-            {busy ? <Loader2 className="size-4 animate-spin" /> : null}
-            {locked ? `${confirmText} (${displayRemaining})` : confirmText}
-          </Button>
+          {onConfirm ? (
+            <Button
+              variant={destructive ? 'destructive' : 'default'}
+              onClick={handleConfirm}
+              disabled={locked || busy || confirmDisabled}
+            >
+              {busy ? <Loader2 className="size-4 animate-spin" /> : null}
+              {locked ? `${confirmText} (${displayRemaining})` : confirmText}
+            </Button>
+          ) : null}
         </DialogFooter>
       </DialogContent>
     </Dialog>

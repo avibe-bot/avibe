@@ -231,7 +231,12 @@ async def test_fallback_local_rules_use_only_whole_utterances_and_host_clock(rec
     await h.drain()
 
 
-async def test_fallback_hands_off_a_compound_instruction_without_polling(receipt_owner, monkeypatch):
+@pytest.mark.parametrize(("utterance", "handoff"), [
+    pytest.param("Hello, check the build.", "I'll ask Vibey to handle it.", id="ordinary"),
+    pytest.param("没啥了", None, id="withdrawal"),
+])
+async def test_pending_handoff_acknowledges_only_ordinary_input_without_polling(
+        receipt_owner, monkeypatch, utterance, handoff):
     h = receipt_owner
     before = h.counts()
 
@@ -239,13 +244,18 @@ async def test_fallback_hands_off_a_compound_instruction_without_polling(receipt
         pytest.fail("a fresh handoff must not read a reply")
 
     monkeypatch.setattr(h.owner, "recovery_results", must_not_poll)
-    rid, _ = await h.answer("Hello, check the build.")
-    assert h.speech == ["I'll ask Vibey to handle it."]
-    assert h.conversation.envelope.source_request_id is None
+    rid, response = await h.answer(utterance)
     assert h.counts() == (before[0] + 1, before[1] + 1, before[2])
     with h.engine.connect() as conn:
-        assert conn.scalar(select(message_deliveries.c.dispatch_text)) == "Hello, check the build."
-    await h.drain(rid=rid)
+        state, original = conn.execute(select(message_deliveries.c.state, message_deliveries.c.dispatch_text)).one()
+    assert (state, original) == ("reserved", utterance)
+    if handoff is None:
+        assert response == {"request_id": rid, "outcome": "silent"}
+        assert not h.speech and h.conversation.envelope is None
+    else:
+        assert h.speech == [handoff] and h.conversation.envelope.source_request_id is None
+        await h.drain(rid=rid)
+    assert not h.pending_entries[rid]["settled"]
 
 
 async def test_unavailable_output_revision_is_skipped_without_settlement_or_web_loss(receipt_owner):
@@ -489,19 +499,28 @@ async def test_handoff_never_reads_the_handle_for_a_multi_sentence_name(receipt_
     await h.drain()
 
 
-@pytest.mark.parametrize("outcome", ["completed", "failed", "canceled"])
-async def test_terminal_retry_does_not_announce_future_work(receipt_owner, outcome):
+@pytest.mark.parametrize(("outcome", "utterance"), [
+    pytest.param("completed", "Original question", id="completed"),
+    pytest.param("failed", "Original question", id="failed"),
+    pytest.param("canceled", "Original question", id="canceled"),
+    pytest.param("failed", "没啥了", id="failed-withdrawal"),
+])
+async def test_terminal_retry_does_not_announce_future_work(receipt_owner, outcome, utterance):
     h = receipt_owner
-    rid = await h.reserve()
+    rid = await h.reserve(utterance)
     h.complete(rid, "The result.", outcome=outcome)
+    state, _ = h.read(rid)
+    assert state["completed"] and state["outcome"] == outcome
     before = h.counts()
-    _, response = await h.answer("Original question", rid=rid)
+    _, response = await h.answer(utterance, rid=rid)
+    assert response["request_id"] == rid
     assert h.counts() == before
     if outcome == "completed":
         assert response["outcome"] == "silent" and not h.speech
     else:
         assert h.speech == [h.owner._copy("sessionNotFinished")]
-        await h.drain()
+        assert h.conversation.envelope.source_request_id is None
+        await h.drain(rid=rid)
     assert not h.pending_entries[rid]['settled']
 
 

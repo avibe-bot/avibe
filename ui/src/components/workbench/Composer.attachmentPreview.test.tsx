@@ -159,7 +159,8 @@ describe('Composer attachment preview', () => {
     renderComposer();
     await stage('pending.png');
 
-    expect(screen.getByText('pending.png')).toBeTruthy();
+    // A finger resting on the picture or its remove button selects nothing (lib/fingerHold).
+    expect(screen.getByText('pending.png').closest('.select-none')).not.toBeNull();
     expect(screen.queryByLabelText(previewLabel('pending.png'))).toBeNull();
     expect(screen.getByLabelText(en.chat.compose.removeAttachment)).toBeTruthy();
   });

@@ -14,6 +14,7 @@ from core.chat_discovery import get_state_meta, set_state_meta
 from core.folder_health import FolderFlushing, folder_message, folder_silence, on_folder_change, read_folder, report_folder
 from core.inbox_events import bus
 from core.process_isolation import isolated_subprocess_kwargs
+from core.read_attribution import track_read_op
 from storage.db import get_cached_sqlite_engine
 
 _ALERTED = 'folders.alerted'
@@ -42,6 +43,7 @@ except OSError: pass
 """
 
 
+@track_read_op("folder_monitor_in_use")
 def _in_use() -> set[str]:
     with get_cached_sqlite_engine().connect() as conn:
         rows = conn.exec_driver_sql("""
@@ -56,8 +58,8 @@ def _in_use() -> set[str]:
                 WHERE r.status IN ('pending','queued','running','processing')
             ), busy AS (
                 SELECT session_id FROM jobs UNION SELECT id FROM agent_sessions WHERE agent_status = 'running'
-                UNION SELECT session_id FROM session_turns WHERE state IN ('starting','active')
-                UNION SELECT session_id FROM session_turns WHERE state = 'waiting'
+                UNION SELECT session_id FROM session_turns INDEXED BY uq_session_turns_live_session WHERE state IN ('starting','active')
+                UNION SELECT session_id FROM session_turns INDEXED BY uq_session_turns_waiting_successor WHERE state = 'waiting'
             )
             SELECT s.workdir, p.workdir FROM busy b JOIN agent_sessions s ON s.id = b.session_id
             LEFT JOIN scope_settings p ON p.scope_id = s.scope_id

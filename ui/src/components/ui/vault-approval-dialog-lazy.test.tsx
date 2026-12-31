@@ -138,8 +138,9 @@ describe('VaultApprovalDialogHost lazy lifecycle', () => {
       fireEvent.click(reviewBtn);
     });
 
-    // Persistent error dialog offers Reload + Close while the card stays intact behind it.
-    expect(await screen.findByText(en.errorBoundary.chunkLoadTitle)).toBeTruthy();
+    // After a quiet second try (lazyPage), a persistent error dialog offers Reload + Close while the
+    // card stays intact behind it.
+    expect(await screen.findByText(en.errorBoundary.chunkLoadTitle, undefined, { timeout: 3_000 })).toBeTruthy();
     expect(screen.getByRole('button', { name: en.errorBoundary.reload })).toBeTruthy();
     expect(screen.getByText('OPENAI_API_KEY')).toBeTruthy();
 

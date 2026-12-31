@@ -1216,7 +1216,7 @@ const RunRow: React.FC<RunRowProps> = memo(function RunRow({ run, agent, active,
   return (
     <div
       className={clsx(
-        'relative rounded-lg border px-4 py-3 transition',
+        'relative rounded-lg border px-4 py-3',
         active ? 'border-violet/40 bg-violet/[0.05]' : 'border-edge bg-surface hover:bg-foreground/[0.03] shadow-elevation-0',
       )}
     >
@@ -1527,11 +1527,6 @@ export const RunDetail: React.FC<RunDetailProps> = memo(function RunDetail({ run
             {run.parent_run_id}
             <ArrowUpRight className="size-3" />
           </Link>
-        </DetailField>
-      )}
-      {run.metadata?.no_reply === true && (
-        <DetailField label={t('harness.detail.replyPolicy')}>
-          <span className="text-[12px] text-foreground">{t('harness.detail.noReply')}</span>
         </DetailField>
       )}
       {run.callback_session_id && (

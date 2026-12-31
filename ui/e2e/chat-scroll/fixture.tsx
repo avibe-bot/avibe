@@ -20,7 +20,9 @@
 // running at the start), liveBootstrap=1 (the bootstrap holds the newest rows of `history` as it is
 // now), showPage=1 (the lab chat's remembered view is its Show Page), unread, aroundDelay,
 // summaryDelay (ms the list of settled groups takes to load, so their chips land after the rows) and
-// summaryHold=1 (that list waits for `__scrollLab.releaseSummary()`).
+// summaryHold=1 (that list waits for `__scrollLab.releaseSummary()`), bootHold=1 (the bootstrap waits for
+// `__scrollLab.releaseBoot()`), quote=1 (the newest message shows the message it answers, which its Inbox row
+// does not say), fontSize (the instance's message size, which the bootstrap brings).
 // `window.__realRows` (set by an init script before the page loads) replaces the generated
 // conversation with rows read from a real Session's table.
 import '../../design/shell/storage';
@@ -63,6 +65,9 @@ const summaryDelay = Math.max(0, Number(params.get('summaryDelay') ?? 0));
 // summaryHold=1: the list of settled groups waits until the lab calls `releaseSummary()`.
 let releaseSummary: () => void = () => {};
 const summaryHeld = params.get('summaryHold') === '1' ? new Promise<void>((resolve) => { releaseSummary = resolve; }) : null;
+let releaseBoot = () => {};
+const bootHeld = params.get('bootHold') === '1' ? new Promise<void>((resolve) => { releaseBoot = resolve; }) : null;
+const answersEarlier = params.get('quote') === '1';
 const recordsRepeat = Math.max(1, Number(params.get('recordsRepeat') ?? 1));
 const initialUnreadCount = Math.max(0, Number(params.get('unread') ?? 0));
 const aroundDelay = Math.max(0, Number(params.get('aroundDelay') ?? 0));
@@ -122,6 +127,12 @@ const history = (realRows ? realRows.map((r) => ({
   }
   return { ...message, text };
 });
+if (answersEarlier) {
+  const asked = history[history.length - 6];
+  history[history.length - 1].quote = {
+    message_id: asked.id, number: null, author: 'user', author_name: null, at: asked.created_at, state: 'ok', text: 'The question this one answers', answers: true,
+  };
+}
 const PAGE = 50;
 const tail = history.slice(-PAGE);
 const initialGroups = activity ? activityGroups(history, records) : [];
@@ -177,6 +188,7 @@ const fixtures = chatFixtures({
             last_activity_at: latest.created_at,
             last_message_author: latest.author === 'agent' ? 'agent' : 'user',
            
+            preview_message_id: latest.id,
             preview_text: latest.text,
             preview_at: latest.created_at,
             unread_count: viewerMode ? 0 : initialUnreadCount,
@@ -191,7 +203,7 @@ const fixtures = chatFixtures({
   messages: tail,
   unreadCount: viewerMode ? 0 : initialUnreadCount,
   firstUnreadMessageId: viewerMode ? null : initialFirstUnreadId,
-  ui: { show_agent_activity: activity },
+  ui: { show_agent_activity: activity, ...(params.get('fontSize') ? { chat_message_font_size: Number(params.get('fontSize')) } : {}) },
   activity: initialGroups,
   // Each chart is a distinct image the page has not measured yet.
   api: Object.fromEntries(
@@ -263,6 +275,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     await new Promise((resolve) => setTimeout(resolve, boot));
   }
   if (url.pathname === `${base}/bootstrap`) {
+    if (bootHeld) await bootHeld;
     const basePayload = responses[`${base}/bootstrap`] as Record<string, unknown>;
     const liveTail = liveBootstrap ? history.slice(-PAGE) : null;
     return json({
@@ -381,6 +394,8 @@ declare global {
       settle(replyId: string): void;
       /** The list of settled groups, held by `summaryHold=1`, goes out. */
       releaseSummary(): void;
+      /** Lets the held bootstrap answer (`bootHold=1`). */
+      releaseBoot: () => void;
       /** Navigate inside the router (e.g. switch to another chat while Transcript stays mounted). */
       navigate(to: string): void;
       /** How many times POST /mark-read ran for the lab session. */
@@ -420,6 +435,9 @@ window.__scrollLab = Object.assign(recorder, {
   history,
   releaseSummary() {
     releaseSummary();
+  },
+  releaseBoot() {
+    releaseBoot();
   },
   navigate(to: string) {
     navigateTo?.(to);

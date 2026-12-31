@@ -55,6 +55,10 @@
       "title": "How to report (GPT models)",
       "hint": "Only added for OpenAI GPT models: report plainly with its own judgment, treat uncertainty as information, and own conclusions instead of hedging."
     },
+    "deepseek-news-prompt": {
+      "title": "News is not a request (DeepSeek models)",
+      "hint": "Only added for DeepSeek models: when you just mention that something is done, it is asked to say what does not match, and to change, publish, send or delete only what you asked for."
+    },
     "bot-identity-prompt": {
       "title": "You are a Bot",
       "hint": "For a Bot only: tells it its name, its handle and its one permanent conversation, and that other Agents' messages are not yours."
@@ -172,6 +176,8 @@
     },
     "consultVibey": "I'll ask Vibey.",
     "chatInterrupted": "The reply was interrupted.",
+    "voiceNotConfigured": "Voice is not set up for this Avibe yet.",
+    "voiceQuotaExhausted": "This month's voice is used up.",
     "sessionHandoffGeneric": "I've passed that along.",
     "sessionHandoff": "I'll ask {name} to handle it.",
     "fallbackTime": "It's {time} here.",
@@ -188,6 +194,7 @@
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
     "storageWaiting": "Restart Avibe once to use phone features.",
     "storageLowSpace": "Not enough disk space for phone features. Free up space, then restart Avibe once.",
+    "storageWindowsUnavailable": "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. We're fixing it. Opening Avibe and chatting work as usual.",
     "storageUnusable": "The device data on this Avibe can't be used. Clear it, then link your phone again.",
     "expired": "Device voice request expired.",
     "localOnly": "Device voice requires the local host.",
@@ -213,7 +220,9 @@
     },
     "startup": {
       "insufficientSpace": "Not enough free disk space, so Avibe didn't start. Free at least {need} on the disk that holds {path}, then retry.",
-      "insufficientSpaceUnchanged": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry."
+      "insufficientSpaceUnchanged": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry.",
+      "nativeLeaseUnsafe": "Avibe cannot start because it cannot safely use the path below. It may be a link, belong to another user, or be blocked by permissions or a disk problem. Leave it in place. To see what is there, type:\n{inspect_cmd}",
+      "nativeLeaseUnsafeWindows": "Avibe cannot start because it cannot safely use the path below. It may be a link, belong to another user, or be blocked by permissions or a disk problem. Leave it in place. To see what is there, type this in PowerShell:\n{inspect_cmd}"
     },
     "notice": {
       "epoch3BackupSkipped": "The disk is nearly full, so Avibe updated its database without keeping a backup copy. You can still go back to 3.2.6; 3.2.5 and older can no longer open this database. Freeing some disk space is recommended."
@@ -222,7 +231,7 @@
   "mail": {
     "notice": {
       "asksToSend": "{name} has written a letter to {address}. It waits for your \"Send\": {subject}",
-      "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"Remove from Contacts\" and add it again.",
+      "keyChanged": "{address} has a new key. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, add this address again. Until then, letters to it are stopped, and letters from it are kept under Strangers.",
       "firstLetter": "{address} wrote to you for the first time.",
       "firstLetterTo": "{address} wrote to {name} for the first time.",
       "firstLetterMany": "{count} strangers wrote to you for the first time.",
@@ -231,7 +240,7 @@
       "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
       "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
       "ownAskFriend": "{address} from your Contacts is also in your account. Is this Avibe yours? Answer in Contacts, under “My other Avibes”. Until then nothing changes.",
-      "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”.",
+      "ownKey": "Your other Avibe {address} has a new key. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”. Until then, letters to it are stopped, and letters from it are kept under Strangers.",
       "newPair": "This Avibe ({address}) has a new owner, so its mailboxes have a new key. Ask those who have you in their contacts to add you again, then letters go on. Letters that had not gone out yet were not sent.",
       "startedAnew": "This Avibe ({address}) was moved to another computer or cleared, and its mailbox has a new key. Ask those who have you in their contacts to add you again to go on writing. Letters sent before and not yet received can't be opened: those who have you in their contacts see that theirs did not arrive, other senders are not told.",
       "dayFull": "{name} has written {count} letters to {address} today and can write again at {time}. See in Mail what they are talking about."
@@ -245,6 +254,16 @@
     "applyOnStart": "Configuration will apply on next start.",
     "applyUnacknowledged": "Backend refresh was not acknowledged by the controller.",
     "restartAccepted": "{agent} restarted. Running work finishes where it started; new turns use the new runtime."
+  },
+  "readAloud": {
+    "invalid_piece": "The part to read is a number from 0.",
+    "voice_unavailable": "Messages cannot be read aloud on this Avibe.",
+    "session_send_forbidden": "Only people who can write in this chat can have a message read aloud.",
+    "not_found": "There is no such message to read.",
+    "voice_consent_required": "Allow voice first, then tap again.",
+    "nothing_to_read": "Nothing here to read aloud.",
+    "voice_used_up": "Reading aloud is used up for this month.",
+    "voice_failed": "It was not read. Tap again."
   },
   "errors": {
     "agentModelRequired": "Select a model for the {backend} Agent or Session in Avibe before running it.",
@@ -374,8 +393,9 @@
     "agentInitiatedContinuation": "Agent-initiated continuation",
     "idleOwesAnswer": "It is idle now and has not answered the message from here.",
     "idleOwesWork": "It is idle now and has not answered the work given to it here.",
-    "matterAsk": "Where does it stand? If it is over, end it with done or dropped.",
-    "matterHis": "Has it come? Then go on, and drop the wait with null. If not, leave it.",
+    "matterAsk": "Where does it stand? Write it in your closing slip: {going} while you are at it, {over} once it is over, or \"dropped\" for \"done\" if you gave it up.",
+    "matterHis": "Has it come? Then go on, and end that wait in your closing slip: {slip}. If not, leave it.",
+    "matterHisSeveral": "Has one of them come? Then go on, and end each that has in your closing slip, for example: {slip}. Leave the others.",
     "matterNobodyWaits": "It began with a message from here. Pass it on, or let it rest.",
     "promptEcho": {
       "scheduled": "⏰ Scheduled task",
@@ -826,6 +846,10 @@
       "bot_agent_backend": "Only Vibey Agents can be set as Bots.",
       "bot_agent_disabled": "Enable the Agent before setting it as a Bot.",
       "bot_agent_is_bot": "This Agent is already a Bot.",
+      "bot_chat_not_found": "That topic was not found.",
+      "bot_chat_not_eligible": "This topic cannot become a Bot.",
+      "bot_chat_already_bot": "This topic is already a Bot.",
+      "bot_chat_backend": "Only a Vibey topic can become a Bot.",
       "bot_limit_reached": "You can have up to {limit} Bots, not counting {main}. Remove one to add another; its conversation and memory are kept.",
       "mainBotDefaultName": "Vibey",
       "bot_agent_builtin": "The built-in Vibey Agent stays an Agent and cannot be set as a Bot.",
@@ -936,6 +960,7 @@
     "resultDeliveryFailed": "⚠️ Message delivery failed. The content may be too long or incompatible. Ask me to resend it.",
     "fileAttachmentUploadFailedWithLink": "⚠️ I could not deliver {filename} as a WeChat file. You can download it from Avibe after signing in if prompted:\n{url}",
     "fileAttachmentUploadFailedNoLink": "⚠️ I could not deliver {filename} as a WeChat file. Please ask me to resend it or use another channel.",
+    "filesNotSent": "File not sent: {names}",
     "opencodeQuestionToolDisabled": "OpenCode asked an interactive question, but Avibe disables the OpenCode question tool. Please send a new follow-up message with your answer or direction.",
     "opencodeQuestionToolDisabledRestored": "Restored OpenCode session asked an interactive question, but Avibe disables the OpenCode question tool. Please send a new follow-up message with your answer or direction.",
     "opencodeEmptyResponse": "OpenCode finished without a model reply. Provider: {provider}; model: {model}; reasoning: {variant}. OpenCode did not expose a provider error for this run.",
@@ -1063,6 +1088,7 @@
     "howItWorksFooter": "Just type to chat with {agent}. No special commands needed!",
     "genericTitle": "Info: {topic}",
     "genericFooter": "This feature is coming soon!",
+    "goingOnFromRecord": "{backend} no longer has its record of this chat. I am going on from the chat you see here, and may not remember every detail.",
     "resultDeliveredAsAttachment": "⚠️ The message could not be sent inline, so I sent it as `result.md` above.",
     "generatedImagesFallback": "Generated image:"
   },
@@ -1700,6 +1726,9 @@
     },
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
+      "engine_missing": "What the models need is still downloading. This message is answered by itself afterwards.",
+      "engine_has_no_room": "This computer's disk is full, so what the models need does not fit. Free some space and the answer goes on by itself.",
+      "engine_missing_long": "The download is taking longer than usual and is still being retried. You can check your connection, or stop this message.",
       "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
@@ -2231,6 +2260,7 @@
     "error": {
       "refusal": "The model provider blocked this request. Send the message again, or rephrase it.",
       "safety": "The model stopped this reply for safety reasons.",
+      "safetyForSender": "The model stopped this answer for safety reasons. Send another message to go on, or give it to another model.",
       "emptyResponse": "The model returned an empty reply. Try again or rephrase the request.",
       "interrupted": "{backend}'s run was interrupted before it finished.",
       "contextExhausted": "This chat is too long for the current model, even after condensing. Switch to a model with a larger context to go on.",

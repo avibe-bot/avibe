@@ -325,7 +325,10 @@ def test_old_peers_outside_global_samples_match_keyed_live_state(store, missing)
                 (ids[-1], "hook_send", "running", "{}"), ("other", "watch", "running", "{}"),
             ]])
         roster = Roster(conn, "caller", NOW)
-        assert roster._live_peer_ids(ids) == {*ids[:6], ids[10], ids[-1]}
+        with _reads(conn) as live_reads:
+            assert roster._live_peer_ids(ids) == {*ids[:6], ids[10], ids[-1]}
+        live_batches = [p for sql, p in live_reads if "+session_id IN" in sql]
+        assert len(live_batches) == 3 and all(len(chunk) <= 200 for chunk in live_batches)
         with _reads(conn) as reads:
             rows = roster.everyone()["sessions"]["yours"]
         assert {row["session_id"]: row["state"] for row in rows} == {
@@ -333,5 +336,5 @@ def test_old_peers_outside_global_samples_match_keyed_live_state(store, missing)
             ids[4]: "running", ids[5]: "queued", ids[10]: "queued", ids[-1]: "running",
         }
         batches = [p for sql, p in reads if "+session_id IN" in sql]
-        assert len(batches) == 3 and all(len(chunk) <= 200 for chunk in batches)
-        assert not any("SELECT id FROM agent_runs WHERE session_id=?" in sql and ids[11] in p for sql, p in reads)
+        assert all(len(chunk) <= 200 for chunk in batches)
+        assert not any(ids[11] in p for _, p in reads)

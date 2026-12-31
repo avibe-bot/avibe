@@ -4,6 +4,7 @@ import os
 import uuid
 from copy import copy
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
 from core import async_timeouts
@@ -46,6 +47,7 @@ from core.resource_governance import pids_failure_labels
 from core.run_settlement import SETTLED_BY_TURN_ONLY_RESULT
 from core.runtime_activation import RuntimeActivationIdentity, RuntimeActivationRegistry
 from core.runtime_work import RuntimeWorkLane
+from core.seen import taken_into_the_turn
 from core.services.agent_steering import (
     ActiveSteerTarget,
     SteerOutcome,
@@ -73,6 +75,7 @@ from modules.agents.base import (
     AGENT_TURN_TOKEN,
     AgentRequest,
     BaseAgent,
+    NativeHistoryLost,
     message_with_files,
 )
 
@@ -95,6 +98,7 @@ class _ClaudeInputReceipt:
     text: str
     kind: Literal["primary", "steer"]
     state: Literal["writing", "accepted", "unknown"] = "writing"
+    input_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -620,7 +624,7 @@ class ClaudeAgent(BaseAgent):
         return f"❌ Claude error: {error}"
 
     @staticmethod
-    async def _human_query_messages(message: str, session_id: str):
+    async def _human_query_messages(message: str, session_id: str, input_id: str | None = None):
         """Yield an SDK streaming user message with explicit human provenance."""
 
         yield {
@@ -629,6 +633,7 @@ class ClaudeAgent(BaseAgent):
             "parent_tool_use_id": None,
             "session_id": session_id,
             "origin": {"kind": "human"},
+            **({"uuid": input_id} if input_id else {}),
         }
 
     def _assert_current_client_for_write(self, composite_key: str, client) -> None:
@@ -664,6 +669,8 @@ class ClaudeAgent(BaseAgent):
         composite_key: str,
         message: str,
         context: MessageContext,
+        *,
+        input_id: str | None = None,
     ) -> None:
         """Write one human query after the caller acquires the native-write fence.
 
@@ -679,7 +686,7 @@ class ClaudeAgent(BaseAgent):
         # ambiguous and must follow the normal recovery path.
         mark_backend_dispatch_attempted(context)
         await client.query(
-            self._human_query_messages(message, composite_key),
+            self._human_query_messages(message, composite_key, input_id),
             session_id=composite_key,
         )
 
@@ -696,6 +703,16 @@ class ClaudeAgent(BaseAgent):
             request=request,
         )
         await self._remove_ack_reaction(request)
+
+    def native_store(self) -> Path:
+        from vibe.claude_config import get_claude_home
+
+        return get_claude_home() / "projects"
+
+    def holds_native(self, native_session_id: str) -> bool:
+        from core.handlers.session_handler import claude_transcript_gone
+
+        return not claude_transcript_gone(self.native_store(), native_session_id)
 
     async def handle_message(self, request: AgentRequest) -> None:
         context = request.context
@@ -793,12 +810,15 @@ class ClaudeAgent(BaseAgent):
                     )
                     writers = self._steering_writer_keys()
                     writers.add(runtime_session_key)
+                    # A receiver spans many Turns. Bind this write, not its prompt text.
+                    input_id = str(uuid.uuid4())
                     try:
                         await self._write_human_query(
                             client,
                             runtime_session_key,
                             message,
                             request.context,
+                            input_id=input_id,
                         )
                     finally:
                         writers.discard(runtime_session_key)
@@ -832,6 +852,9 @@ class ClaudeAgent(BaseAgent):
                 )
             self.record_run_route(context, getattr(client, "_vibe_current_model", None),
                                   getattr(client, "_vibe_reasoning_effort", None))
+            spec = context.platform_specific or {}
+            if spec.get("turn_token") and not request.subagent_name and not spec.get("routing_subagent"):
+                spec.setdefault("run_route", {}).update(claude_input=input_id, cwd=request.working_path)
             self.mark_runtime_turn_started(
                 context,
                 activation_identity=self._client_activation_identity(client),
@@ -850,6 +873,10 @@ class ClaudeAgent(BaseAgent):
                     self._release_service_runtime_turn(context)
             raise
         except Exception as e:
+            if isinstance(e, ClaudeSessionNotFoundError) and e.history_gone and await self.leave_lost_native(request, e.session_id):
+                self._remove_pending_request(runtime_session_key, request)
+                self._mark_session_idle_if_no_pending_requests(runtime_session_key)
+                raise NativeHistoryLost from e
             logger.error(f"Error processing Claude message: {e}", exc_info=True)
             from modules.agents.model_hub import launch_refusal_copy
 
@@ -1782,8 +1809,9 @@ class ClaudeAgent(BaseAgent):
         text: str,
         *,
         kind: Literal["primary", "steer"],
+        input_ids: tuple[str, ...] = (),
     ) -> _ClaudeInputReceipt:
-        receipt = _ClaudeInputReceipt(text=text, kind=kind)
+        receipt = _ClaudeInputReceipt(text=text, kind=kind, input_ids=input_ids)
         self._native_input_receipt_map().setdefault(composite_key, []).append(receipt)
         return receipt
 
@@ -2014,6 +2042,7 @@ class ClaudeAgent(BaseAgent):
                 composite_key,
                 message,
                 kind="steer",
+                input_ids=request.input_ids,
             )
             try:
                 try:
@@ -2527,6 +2556,7 @@ class ClaudeAgent(BaseAgent):
                                 composite_key,
                                 message,
                             )
+                            taken_into_the_turn([each for receipt in receipts for each in receipt.input_ids])
                             if any(receipt.kind == "steer" for receipt in receipts):
                                 await self._retire_primary_phase_on_steer_receipt(
                                     context,

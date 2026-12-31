@@ -86,7 +86,8 @@ is unset outside PDF links), and no tappable surface has a pressed state.
 
 1. **Purposeful.** Motion explains a change: where a thing came from, where it
    went, what replaced what. Decoration and idle motion are out, except the
-   shimmer and the working dots, which say "still loading" and "still working".
+   shimmer, the working dots, and the eyes on a message, whose pupils go round
+   every few seconds: "still loading", "still working", "still at your message".
 2. **Fast.** Feedback within one frame of input; most moments finish in
    160–360 ms; nothing over 500 ms except a spring's settling tail.
 3. **Interruptible.** A new input or a new state retargets a running animation

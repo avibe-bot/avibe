@@ -42,7 +42,7 @@ async def test_restart_keeps_only_the_previous_runtime_log_tails(tmp_path, monke
 
     monkeypatch.setattr(show_runtime, "_resolve_command", lambda command: [command])
     monkeypatch.setattr(manager, "_sweep_orphan_runtime_servers", lambda: None)
-    monkeypatch.setattr(show_runtime.subprocess, "Popen", spawn)
+    monkeypatch.setattr(show_runtime, "_spawn_runtime", spawn)
     monkeypatch.setattr(manager, "_healthy", lambda url: asyncio.sleep(0, result=True))
     for run in range(2):
         try:
@@ -85,7 +85,7 @@ async def test_show_runtime_address_filter_per_start(tmp_path, monkeypatch):
 
     monkeypatch.setattr(show_runtime, "_resolve_command", lambda command: [command])
     monkeypatch.setattr(manager, "_sweep_orphan_runtime_servers", lambda: None)
-    monkeypatch.setattr(show_runtime.subprocess, "Popen", spawn)
+    monkeypatch.setattr(show_runtime, "_spawn_runtime", spawn)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", record)
     try:
         previous = None

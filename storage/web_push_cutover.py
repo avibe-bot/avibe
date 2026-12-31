@@ -61,6 +61,18 @@ def _generation(config):
     return _digest([cloud.backend_url, cloud.instance_id, cloud.instance_secret])
 
 
+def _damaged(config):
+    return resolve_remote_access(config)[1].state == 'needs_reentry'
+
+
+def _generation_before(previous, record):
+    """The generation that is replaced. A binding that lost its credentials cannot say it, but every publication
+    leaves its receipt pending until a listener attests it: a settled one is that of the last binding here."""
+    if not _damaged(previous):
+        return _generation(previous)
+    return record.get('generation') if isinstance(record, dict) and 'pending' not in record else None
+
+
 def _stamp(config):
     # Only file evidence, never an environment variable. A changed declaration
     # pauses delivery even if an OS writer bypassed publishing(). A change in
@@ -149,7 +161,7 @@ def _attest(conn, config, policy, *, first=False, predecessor=None):
     unreadable = record is _UNREADABLE
     before = None if unreadable else _evidence(_prior(record))
     carry = (before is not None and not first and (
-        before.generation == generation or (predecessor is not None and before.generation == _generation(predecessor))
+        before.generation == generation or (predecessor is not None and before.generation == _generation_before(predecessor, record))
         or (isinstance(record, dict) and record.get('carry_to') == generation)))
     # Neither adding a declaration nor repeating an attestation enables rows.
     # A narrow/withdrawn policy cannot distinguish the remaining browsers.
@@ -170,7 +182,8 @@ def publishing(previous, current):
             current.ui.trusted_public_origins == previous.ui.trusted_public_origins):
         yield
         return
-    if binding_state(current) is not BindingState.BOUND or (old_bound and _stamp(previous) == _stamp(current)):
+    if binding_state(current) is not BindingState.BOUND or (
+            old_bound and not _damaged(previous) and _stamp(previous) == _stamp(current)):
         yield
         return
     listener = _listener_pid == os.getpid()
@@ -183,8 +196,9 @@ def publishing(previous, current):
             record = _record(_raw(conn))
             if record is not _UNREADABLE:
                 before = _evidence(_prior(record))
-                carry = old_bound and before is not None and (before.generation == _generation(previous)
-                    or (isinstance(record, dict) and record.get('carry_to') == _generation(previous)))
+                old = _generation_before(previous, record) if old_bound else None
+                carry = old is not None and before is not None and (before.generation == old
+                    or (isinstance(record, dict) and record.get('carry_to') == old))
                 _put(conn, {'version': 2, 'pending': _prior(record) if old_bound else None,
                             'carry_to': _generation(current) if carry else None})
         yield

@@ -70,7 +70,7 @@ for (const device of ['iPhone', 'Android', 'iOS App', 'narrow desktop', 'desktop
     await page.setViewportSize({ width: device === 'desktop' ? 1200 : 390, height: 844 });
     await open(page, `/chat/${sid}`);
     const header = page.locator('[data-chat-header]');
-    const menu = header.getByRole('button', { name: 'Session actions', exact: true });
+    const menu = header.getByRole('button', { name: 'Conversation actions', exact: true });
     await expect(menu).toBeVisible();
     await menu.click();
     await expect(page.getByRole('button', { name: 'Pin to top', exact: true })).toBeVisible();
@@ -84,7 +84,7 @@ for (const device of ['iPhone', 'Android', 'iOS App', 'narrow desktop', 'desktop
       await page.keyboard.press('Escape');
     } else {
       await expect(menu).toHaveCount(0);
-      await expect(header.locator('.md\\:hidden').getByRole('button', { name: 'Session actions', includeHidden: true })).toHaveCount(0);
+      await expect(header.locator('.md\\:hidden').getByRole('button', { name: 'Conversation actions', includeHidden: true })).toHaveCount(0);
     }
     await expect(header.getByRole('button', { name: 'Annotate', exact: true })).toBeVisible();
     await expect(header.getByRole('button', { name: 'Share', exact: true })).toBeVisible();

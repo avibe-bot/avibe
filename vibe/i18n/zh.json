@@ -55,6 +55,10 @@
       "title": "汇报方式（GPT 模型）",
       "hint": "仅用于 OpenAI GPT 模型：直白汇报并给出自己的判断，把不确定性当作信息，对结论负责，不一味含糊。"
     },
+    "deepseek-news-prompt": {
+      "title": "你说一声，不等于让它动手（DeepSeek 模型）",
+      "hint": "仅用于 DeepSeek 模型：你只是说某件事做好了时，提醒它可以看一看、说出哪里对不上，只改动、发布、发送或删除你要求的内容。"
+    },
     "bot-identity-prompt": {
       "title": "Bot 身份",
       "hint": "仅用于伙伴（Bot）：告诉它自己的名字、代号和唯一的永久对话，并说明其他 Agent 发来的消息不是你说的。"
@@ -172,6 +176,8 @@
     },
     "consultVibey": "我问问 Vibey。",
     "chatInterrupted": "回复中断了。",
+    "voiceNotConfigured": "这台 Avibe 还没有开语音",
+    "voiceQuotaExhausted": "这个月的语音用完了",
     "sessionHandoffGeneric": "已经转交了。",
     "sessionHandoff": "我让{name}去办。",
     "fallbackTime": "这里现在是{time}。",
@@ -188,6 +194,7 @@
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
     "storageWaiting": "重启一次 Avibe，手机功能就能用了。",
     "storageLowSpace": "磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。",
+    "storageWindowsUnavailable": "iPhone 上的闹钟、提醒和健康，在 Windows 上暂时还用不了，正在修。打开 Avibe、聊天都不受影响。",
     "storageUnusable": "这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。",
     "expired": "设备语音请求已过期。",
     "localOnly": "设备语音需要通过本机宿主使用。",
@@ -213,7 +220,9 @@
     },
     "startup": {
       "insufficientSpace": "磁盘空间不够，Avibe 没有启动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
-      "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。"
+      "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
+      "nativeLeaseUnsafe": "Avibe 无法启动，因为无法安全使用下面的路径。它可能是链接、属于其他用户，或受权限或磁盘问题影响。请保持原样。要查看该路径的情况，请输入：\n{inspect_cmd}",
+      "nativeLeaseUnsafeWindows": "Avibe 无法启动，因为无法安全使用下面的路径。它可能是链接、属于其他用户，或受权限或磁盘问题影响。请保持原样。要查看该路径的情况，请在 PowerShell 中输入：\n{inspect_cmd}"
     },
     "notice": {
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"
@@ -222,7 +231,7 @@
   "mail": {
     "notice": {
       "asksToSend": "{name}写了一封信给 {address}，等你点「发送」：{subject}",
-      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「移出通讯录」，再加一次。",
+      "keyChanged": "{address} 换了钥匙。可能是对方换了电脑，也可能是有人冒充。先用别的办法问问对方；是本人，就把这个地址再加一次。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
       "firstLetter": "{address} 第一次写信给你。",
       "firstLetterTo": "{address} 第一次写信给{name}。",
       "firstLetterMany": "{count} 位第一次写信给你。",
@@ -231,7 +240,7 @@
       "ownAsk": "你账号里出现了一台新的 Avibe：{address}。是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",
       "ownAskAgain": "你账号里的 {address} 是你的吗？到通讯录的「我的实例」里回答。回答之前它算陌生人。",
       "ownAskFriend": "通讯录里的 {address} 也在你的账号里。这台是你的吗？到通讯录的「我的实例」里回答。回答之前一切照旧。",
-      "ownKey": "你的另一台 Avibe {address} 换了钥匙，和它的信停了。是你重装过它，就在通讯录里点「是我的」；不是，就点「不是我的」。",
+      "ownKey": "你的另一台 Avibe {address} 换了钥匙。是你重装过它，就在通讯录里点「是我的」；不是，就点「不是我的」。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
       "newPair": "这台 Avibe（{address}）换了主人，信箱跟着换了新钥匙。请把你加进通讯录的人重新加你一次，信才会接着通。之前没寄出的信，不会再寄了。",
       "startedAnew": "这台 Avibe（{address}）换过电脑或清空过，信箱的钥匙换了。请把你加进通讯录的人重新加你一次，才能接着通信。之前寄来、还没收到的信打不开了：把你加进通讯录的人会看到没送到，别人不会知道。",
       "dayFull": "{name}今天给 {address} 写满了 {count} 封信，要到 {time} 才能再写。去「邮件」看看它们在聊什么。"
@@ -245,6 +254,16 @@
     "applyOnStart": "配置将在下次启动时应用。",
     "applyUnacknowledged": "控制器未确认后端刷新请求。",
     "restartAccepted": "{agent} 已重启。正在进行的工作会在原来的运行环境中完成，新的对话轮次会使用新的运行环境。"
+  },
+  "readAloud": {
+    "invalid_piece": "要念的段落应该是从 0 开始的数字。",
+    "voice_unavailable": "这个 Avibe 现在不能念消息。",
+    "session_send_forbidden": "能在这个对话里发消息的人才能让它念出来。",
+    "not_found": "没有这条可以念的消息。",
+    "voice_consent_required": "先允许使用语音，再点一次。",
+    "nothing_to_read": "这条没有能念的文字。",
+    "voice_used_up": "这个月念完了。",
+    "voice_failed": "没念出来，再点一次。"
   },
   "errors": {
     "agentModelRequired": "请先在 Avibe 中为 {backend} Agent 或会话选择模型。",
@@ -374,8 +393,9 @@
     "agentInitiatedContinuation": "Agent 主动发起的续接",
     "idleOwesAnswer": "它现在闲着，这边发给它的消息还没有回信。",
     "idleOwesWork": "它现在闲着，这边交给它的事还没有回信。",
-    "matterAsk": "它到哪一步了？已经结束的话，写 done 或 dropped。",
-    "matterHis": "回话来了吗？来了就接着做，再用 null 去掉这条等待；没来就先放着。",
+    "matterAsk": "它到哪一步了？写在 closing slip 里：没结束，写 {going}；结束了，写 {over}；不做了，把 done 换成 dropped。",
+    "matterHis": "回话来了吗？来了就接着做，并在 closing slip 里结束那条等待：{slip}。没来就先放着。",
+    "matterHisSeveral": "其中有哪条的回话来了吗？来了就接着做，并在 closing slip 里结束已经有回话的，比如：{slip}。没来的先放着。",
     "matterNobodyWaits": "这件事是这边交给它的。接着往下交，或者就放着。",
     "promptEcho": {
       "scheduled": "⏰ 定时任务",
@@ -826,6 +846,10 @@
       "bot_agent_backend": "只有 Vibey Agent 可以设为伙伴。",
       "bot_agent_disabled": "请先启用这个 Agent，再设为伙伴。",
       "bot_agent_is_bot": "这个 Agent 已经是伙伴。",
+      "bot_chat_not_found": "找不到这个话题。",
+      "bot_chat_not_eligible": "这个话题不能变成伙伴。",
+      "bot_chat_already_bot": "这个话题已经是伙伴了。",
+      "bot_chat_backend": "只有 Vibey 的话题能变成伙伴。",
       "bot_limit_reached": "最多 {limit} 位伙伴（不含{main}），移出一位后可以再添加。移出的伙伴会保留对话和记忆。",
       "mainBotDefaultName": "歪比",
       "bot_agent_builtin": "内置的 Vibey Agent 保持为 Agent，不能设为伙伴。",
@@ -936,6 +960,7 @@
     "resultDeliveryFailed": "⚠️ 消息投递失败，内容可能过长或格式不兼容。你可以让我重新发送一次。",
     "fileAttachmentUploadFailedWithLink": "⚠️ {filename} 没能作为微信文件直接发送。你可以通过 Avibe 下载；如提示登录，请先登录：\n{url}",
     "fileAttachmentUploadFailedNoLink": "⚠️ {filename} 没能作为微信文件直接发送。请让我重新发送，或换一个渠道接收这个文件。",
+    "filesNotSent": "文件没发出来：{names}",
     "opencodeQuestionToolDisabled": "OpenCode 发起了交互式提问，但 Avibe 已禁用 OpenCode 的 question 工具。请直接发送一条新消息，告诉我你的答案或下一步方向。",
     "opencodeQuestionToolDisabledRestored": "恢复中的 OpenCode 会话发起了交互式提问，但 Avibe 已禁用 OpenCode 的 question 工具。请直接发送一条新消息，告诉我你的答案或下一步方向。",
     "opencodeEmptyResponse": "OpenCode 已结束，但没有产出模型回复。Provider：{provider}；模型：{model}；推理强度：{variant}。这次运行里 OpenCode 没有暴露服务商错误。",
@@ -1063,6 +1088,7 @@
     "howItWorksFooter": "直接输入消息即可与 {agent} 对话，无需特殊命令！",
     "genericTitle": "信息：{topic}",
     "genericFooter": "该功能即将上线！",
+    "goingOnFromRecord": "{backend} 那边的对话记录没有了，我按这里的聊天记录接着聊，前面的细节可能记不全。",
     "resultDeliveredAsAttachment": "⚠️ 这条消息无法以内联形式发送，所以我已将完整内容作为 `result.md` 发在上方。",
     "generatedImagesFallback": "已生成图片："
   },
@@ -1700,6 +1726,9 @@
     },
     "recovery": {
       "waiting": "正在等待重试模型请求，预计 {seconds} 秒后再次尝试",
+      "engine_missing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engine_has_no_room": "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。",
+      "engine_missing_long": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waiting_minutes": "正在等待重试模型请求，预计 {minutes} 分钟后再次尝试",
       "attempting": "正在重试模型请求…",
       "pending": "正在等待下一次模型请求…",
@@ -2231,6 +2260,7 @@
     "error": {
       "refusal": "模型服务商拦截了这次请求。请重新发送消息，或换一种说法。",
       "safety": "模型出于安全原因停止了这次回复。",
+      "safetyForSender": "模型出于安全原因停止了这次回答。可以再发一条让它继续，或者交给另一个模型。",
       "emptyResponse": "模型返回了空回复。请重试，或换一种说法。",
       "interrupted": "{backend} 的运行在完成前被中断。",
       "contextExhausted": "这个对话对现在的模型来说太长了，整理过也放不下。换一个上下文更大的模型，就能接着聊。",

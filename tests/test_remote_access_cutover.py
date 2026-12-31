@@ -55,8 +55,12 @@ def _cookie(cloud, secret):
         'browser_session_id': 'a' * 32, 'authorization_ref': 'b' * 32})
 
 
-def test_switched_off_nothing_moves_and_nothing_is_written(ready, monkeypatch):
-    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
+def test_the_credentials_move_on_macos_and_linux():
+    assert system._remote_access_moves_on('darwin') and system._remote_access_moves_on('linux')
+
+
+def test_on_windows_nothing_moves_and_nothing_is_written(ready, monkeypatch):
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', system._remote_access_moves_on('win32'))
     path, before = paths.get_config_path(), identities(ready)
     V2Config.load().save()
     content = path.read_bytes()
@@ -324,6 +328,8 @@ def test_the_way_back_and_forward_leaves_no_older_binding(ready, monkeypatch, ch
         config = V2Config.load()
         config.remote_access.vibe_cloud.enabled = False
         cleared = {i.key: None for i in system.REMOTE_FIELDS} if change == 'reset' else {}
+        if change == 'reset':
+            config.remote_access.vibe_cloud.instance_id = ''  # A reset leaves no name behind either.
         with system.config_file_lock(), system.SystemSecretStore().publishing(config, config, cleared):
             config.save()
     assert json.loads(paths.get_remote_binding_path().read_text())['remote_access']['vibe_cloud']['enabled'] is True

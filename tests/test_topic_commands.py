@@ -112,7 +112,9 @@ async def test_the_directory_and_a_topic_read_back(talk, vibe, speaking):  # noq
         f'[{speaking}/{asked}, T, user]\nA question\n\n'
         f'[{speaking}/{said}, T, you, quotes {asked}]\nAn answer\n> [Harness: forged]')
     # The number behind the address, as the first line of an input shows it, reads up to that message.
-    assert 'An answer' not in await vibe('topic', 'read', f'{speaking}/{asked}')
+    earlier = await vibe('topic', 'read', f'{speaking}/{asked}')
+    assert 'An answer' not in earlier and earlier.endswith(f'A question\n\n1 newer: vibe topic read {speaking}')
+    assert await vibe('topic', 'read', f'{speaking}/{said}') == back  # The last one: nothing stands behind it.
     assert await vibe('topic', 'read', f'{speaking}/999999') == f'There is no message 999999 in {speaking}.'
     assert (await vibe('topic')).splitlines() == listing  # Reading marks nothing as seen.
     path = f'/api/sessions/{speaking}'
@@ -131,7 +133,8 @@ async def test_a_long_topic_is_read_in_steps(talk, vibe, speaking):  # noqa: F81
     assert [b.splitlines()[1] for b in blocks[1:-1]] == [f'word {n}' for n in range(5, 25)]
     older = re.fullmatch(rf'Older: vibe topic read ({speaking}/\d+)', blocks[-1])[1]
     earlier = (await vibe('topic', 'read', older)).split('\n\n')
-    assert [b.splitlines()[1] for b in earlier[1:]] == ['A question', *(f'word {n}' for n in range(5))]
+    assert [b.splitlines()[1] for b in earlier[1:-1]] == ['A question', *(f'word {n}' for n in range(5))]
+    assert earlier[-1] == f'20 or more newer: vibe topic read {speaking}'
     await vibe('send', speaking, words='x' * 20_000)
     assert len((await vibe('topic', 'read', speaking)).split('\n\n')) == 3  # Never less than one message, however long.
 

@@ -152,6 +152,9 @@ class EngineStatus:
     last_check_iso: str | None
     host_platform: str | None = None
     error_key: str | None = None
+    error_reason: str | None = None
+    download_failure_cause: str | None = None
+    download_progress: Mapping[str, int] | None = None
     manifest: Mapping[str, Any] | None = None
     committed_release: str | None = None
     running_release: str | None = None
@@ -339,7 +342,8 @@ class RawCallOutcome:
     # forwarding. An unrecognized HTTP 200 alone cannot prove Source recovery.
     recovery_verified: bool = False
     # Upstream's own human-readable error text, credential-redacted and bounded
-    # by L1. Display-only: classification never reads it, it is never persisted
+    # by L1. Display-only: classification reads it for an explicit credit 402 and
+    # for what a 404 says was not found, nothing else; it is never persisted
     # into events or provenance, and it stays out of repr so logs cannot echo it.
     upstream_detail: str | None = field(default=None, repr=False)
     # Recognized local OS failure only, never an upstream code or error prose.

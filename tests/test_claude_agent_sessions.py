@@ -1617,14 +1617,20 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
             composite_key,
             "steered prompt",
             kind="steer",
+            input_ids=("dlv_steered",),
         )
         receipt.state = "accepted"
         agent._advance_steering_generation(composite_key)
+        taken = []
+        monkeypatch = pytest.MonkeyPatch()
+        self.addCleanup(monkeypatch.undo)
+        monkeypatch.setattr("modules.agents.claude_agent.taken_into_the_turn", lambda ids: taken.append(list(ids)))
 
         class _Client:
             def receive_messages(self):
                 async def _iterate():
                     yield UserMessage("steered prompt")
+                    assert taken == [["dlv_steered"]]  # His message is read now, before a word of the answer is there.
                     yield type(
                         "AssistantMessage",
                         (),
@@ -2300,7 +2306,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         controller = _StubController()
         controller.emit_agent_message = AsyncMock()
         runtime_key = "wechat_o9:reviewer:/tmp/work"
-        request_context = SimpleNamespace(platform_specific={})
+        request_context = SimpleNamespace(platform_specific={"turn_token": "turn"})
         set_dispatch_phase(request_context, DISPATCH_PHASE_PREWRITE)
 
         async def _query_at_native_boundary(*_args, **_kwargs):
@@ -2354,14 +2360,16 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
             controller.session_handler.get_or_create_claude_session.side_effect = prepare_session
             await agent.handle_message(request)
         await asyncio.sleep(0)
-        self.assertEqual(request_context.platform_specific["run_route"], {
-            "model": "selected-model", "reasoning_effort": "high",
-        })
+        route = request_context.platform_specific["run_route"]
+        self.assertEqual((route["model"], route["reasoning_effort"], route["cwd"]), ("selected-model", "high", "/tmp/work"))
 
         controller.session_handler.get_or_create_claude_session.assert_awaited_once()
         self.assertEqual(mark_active_calls, [runtime_key])
         self.assertEqual(client.query.await_count, 1)
-        prompt, origin = await _query_text(client.query.await_args.args[0])
+        [frame] = [f async for f in client.query.await_args.args[0]]
+        self.assertTrue(frame["uuid"])
+        self.assertEqual(frame["uuid"], route["claude_input"])
+        prompt, origin = frame["message"]["content"], frame["origin"]
         self.assertEqual(prompt, "[Now: 2026-09-06 11:10 UTC+00:00, mac_app, evidence=hint, voice, from \"Sender\" <U1>]\n[voice: may contain speech-recognition errors]\nhello")
         self.assertEqual(origin, {"kind": "human"})
         self.assertEqual(client.query.await_args.kwargs, {"session_id": runtime_key})

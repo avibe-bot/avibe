@@ -51,6 +51,9 @@ export type Bot = {
   /** Optional initial Session `agent_status` included on non-owner roster rows; live events
    *  remain authoritative after load. */
   agent_status?: 'idle' | 'running' | 'failed';
+  /** Present when this partner was promoted from an ordinary chat; `project_name` is null if
+   *  the chat had no Project or its former Project was archived/deleted. */
+  from_chat?: { title: string | null; project_name: string | null } | null;
   /** When it was added (ISO); owner rows only. */
   created_at?: string | null;
   /** When the user last wrote to it (ISO); owner rows only. */
@@ -124,8 +127,37 @@ export const MAIN_BOT_SESSION_ID = 'ses_main';
 /** The main Bot's handle (D9): its Agent is the built-in Bot with this handle. */
 export const MAIN_BOT_HANDLE = 'main';
 
+const keptSessionToHandle = new Map<string, string>();
+const handleToKeptSession = new Map<string, string>();
+
+/** Sync the live partner roster's kept Session ids (`from-chat` partners) so non-hook helpers
+ *  such as localStore, archive guards, and design frames recognize them alongside `ses_<handle>`. */
+export function notePartnerSessions(bots: readonly Bot[]): void {
+  keptSessionToHandle.clear();
+  handleToKeptSession.clear();
+  for (const each of bots) {
+    if (each.session_id && each.session_id !== `${BOT_SESSION_ID_PREFIX}${each.handle}`) {
+      keptSessionToHandle.set(each.session_id, each.handle);
+      handleToKeptSession.set(each.handle, each.session_id);
+    }
+  }
+}
+
 export function isBotSessionId(sessionId: string | null | undefined): boolean {
-  return typeof sessionId === 'string' && sessionId.startsWith(BOT_SESSION_ID_PREFIX);
+  return typeof sessionId === 'string' && (sessionId.startsWith(BOT_SESSION_ID_PREFIX) || keptSessionToHandle.has(sessionId));
+}
+
+export function botHandleForSessionId(sessionId: string | null | undefined): string | null {
+  if (typeof sessionId !== 'string' || !sessionId) return null;
+  const kept = keptSessionToHandle.get(sessionId);
+  if (kept) return kept;
+  return sessionId.startsWith(BOT_SESSION_ID_PREFIX) ? sessionId.slice(BOT_SESSION_ID_PREFIX.length) || null : null;
+}
+
+export function botSessionIdForHandle(handle: string | null | undefined): string {
+  const clean = typeof handle === 'string' ? handle.trim() : '';
+  if (!clean) return '';
+  return handleToKeptSession.get(clean) ?? `${BOT_SESSION_ID_PREFIX}${clean}`;
 }
 
 /** Whether an Agent can be set as a Bot from the Web (D1, D5): an enabled Vibey
@@ -340,6 +372,16 @@ export function parseBot(value: unknown): Bot | null {
   const lastTurnFailed = typeof raw.last_turn_failed === 'boolean' ? raw.last_turn_failed : undefined;
   const lastTurnError = 'last_turn_error' in raw ? parseBotTurnError(raw.last_turn_error) : undefined;
   const rooms = 'rooms' in raw ? parseBotRooms(raw.rooms) : undefined;
+  const rawFromChat = raw.from_chat && typeof raw.from_chat === 'object' ? (raw.from_chat as Record<string, unknown>) : null;
+  const fromChat = rawFromChat
+    ? {
+        title: typeof rawFromChat.title === 'string' && rawFromChat.title.trim() ? rawFromChat.title.trim() : null,
+        project_name:
+          typeof rawFromChat.project_name === 'string' && rawFromChat.project_name.trim()
+            ? rawFromChat.project_name.trim()
+            : null,
+      }
+    : undefined;
   return {
     handle: raw.handle,
     display_name: typeof raw.display_name === 'string' ? raw.display_name : '',
@@ -352,6 +394,7 @@ export function parseBot(value: unknown): Bot | null {
     hide_details: raw.hide_details !== false,
     ...(typeof raw.voice === 'string' && raw.voice ? { voice: raw.voice } : {}),
     ...(status ? { agent_status: status } : {}),
+    ...(fromChat ? { from_chat: fromChat } : {}),
     ...(typeof raw.created_at === 'string' ? { created_at: raw.created_at } : {}),
     ...(typeof raw.last_user_message_at === 'string' ? { last_user_message_at: raw.last_user_message_at } : {}),
     ...(line !== undefined ? { line } : {}),

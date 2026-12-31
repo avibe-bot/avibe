@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import errno
 from dataclasses import replace
 from datetime import datetime, timedelta
 from email.utils import format_datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
 from aiohttp import web
 import pytest
 
 from config.v2_config import ModelHubBackendModelConfig, ModelHubSourceStateConfig
+from core.async_timeouts import timeout
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.classification import ResolutionDecision
+from core.handlers.model_hub.provenance import render_turn_outcome_copy
 from core.handlers.model_hub.retry import (
     RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE, RecoveryPolicy, retry_after_deadline,
 )
@@ -29,6 +33,7 @@ from tests.test_model_hub_l3 import (
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineClient, EngineConnection
 from vibe.model_hub_runtime.state import EngineStateStore
+from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 
 
 # The inference-deadline fixtures deliberately exercise permissive responses.
@@ -143,6 +148,111 @@ def test_retry_after_uses_response_receipt_and_keeps_long_upstream_advice(tmp_pa
             assert service.adapter.invocations == []
     asyncio.run(run())
 
+
+
+GMAIL, RELAY = "src_primary01", "src_backup001"
+CUT = _outcome(RawOutcomeKind.NETWORK_ERROR, source_id=GMAIL)
+LACKS_IT = replace(
+    _outcome(RawOutcomeKind.HTTP_ERROR, status=404, code="not_found_error", source_id=RELAY),
+    upstream_detail='Model "shared-model" is not supported by any configured account in this group',
+)
+SERVED = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=GMAIL)
+
+
+def _two_sources(tmp_path, outcomes, order=(GMAIL, RELAY)):
+    names = {GMAIL: "Gmail", RELAY: "Relay"}
+    service, clock = clock_service(tmp_path, sources=[_source(each, names[each]) for each in order], outcomes=outcomes)
+    asked = lambda: [each[0] for each in service.adapter.invocations]  # noqa: E731
+    return service, clock, asked
+
+
+async def _ask(service):
+    return await service.resolve_with_recovery(backend="codex", model_id="shared-model", request={})
+
+
+@pytest.mark.asyncio
+async def test_a_source_without_the_model_does_not_end_a_request_whose_first_source_only_stumbled(tmp_path):
+    """2026-12-30 22:38: a network fault on the first Source, "not supported by any account" on the second, a dead chat."""
+    service, clock, asked = _two_sources(tmp_path, [CUT, LACKS_IT, CUT, SERVED])
+    before = service.store.load().to_payload()
+    assert (await _ask(service)).source_id == GMAIL
+    assert asked() == [GMAIL, RELAY, GMAIL, GMAIL]  # The second one is not asked again for this request.
+    assert clock.delays == [1, 2]
+    assert service.store.load().to_payload() == before
+
+
+USED_UP = replace(
+    _outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="usage_limit_reached", source_id=GMAIL),
+    retry_after="480000", response_received_at=NOW,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "said"), [
+    (CUT, "This request could not complete: Gmail is temporarily unavailable for model shared-model, and no backup is usable. "
+          "Automatic recovery has ended. You can retry later or choose another model."),
+    (USED_UP, "Gmail quota used up."),
+])
+@pytest.mark.parametrize("order", [(GMAIL, RELAY), (RELAY, GMAIL)])
+async def test_what_the_person_reads_when_the_other_source_does_not_come_back(tmp_path, order, failure, said):
+    """The Source that could serve is named, not the request blamed and not the Source that has no such model."""
+    outcomes = [failure] * 20
+    outcomes.insert(order.index(RELAY), LACKS_IT)
+    service, _clock, asked = _two_sources(tmp_path, outcomes, order=order)
+    with pytest.raises(ModelHubError) as raised:
+        await _ask(service)
+    assert raised.value.code == RECOVERY_EXHAUSTED_CODE and asked().count(RELAY) == 1
+    assert render_turn_outcome_copy(raised.value.turn_outcome, "en") == said
+    cut = raised.value.turn_outcome.quota_cut  # What lets a held Session go on by itself when the quota is back.
+    assert (cut.source_id if cut else None) == (GMAIL if failure is USED_UP else None)
+
+
+@pytest.mark.asyncio
+async def test_nobody_waits_for_a_source_that_has_no_such_model(tmp_path):
+    """Another request has put it to rest meanwhile. Its return would not help this one."""
+    service, clock, asked = _two_sources(tmp_path, [LACKS_IT], order=(RELAY,))
+    settle = service._settle_fallback_source
+
+    async def rested_by_another(source, decision, **kwargs):
+        settled = await settle(source, decision, **kwargs)
+        rest = ResolutionDecision("fallback", reason="server_error")
+        await settle(source, rest, backend="codex", model_id="shared-model",
+                     settlement_generation=service._reserve_settlement_generation(source.id, model_id="shared-model"))
+        return settled
+
+    service._settle_fallback_source = rested_by_another
+    with pytest.raises(ModelHubError):
+        await _ask(service)
+    assert asked() == [RELAY] and clock.delays == []
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_lately_lacked_the_model_is_asked_last_for_a_while(tmp_path):
+    served = replace(SERVED, source_id=GMAIL)
+    service, clock, asked = _two_sources(tmp_path, [LACKS_IT, served, served, LACKS_IT, served], order=(RELAY, GMAIL))
+    for wait, expected in ((0, [RELAY, GMAIL]), (299, [GMAIL]), (1, [RELAY, GMAIL])):
+        clock.advance(wait)
+        service.adapter.invocations.clear()
+        assert (await _ask(service)).source_id == GMAIL
+        assert asked() == expected
+
+
+@pytest.mark.asyncio
+async def test_a_model_the_engine_has_not_registered_yet_keeps_its_place(tmp_path):
+    unregistered = replace(LACKS_IT, http_status=400, error_code=None, upstream_detail=None, local_model_unregistered=True)
+    service, _clock, asked = _two_sources(tmp_path, [unregistered, SERVED, replace(SERVED, source_id=RELAY)], order=(RELAY, GMAIL))
+    await _ask(service)
+    await _ask(service)
+    assert asked() == [RELAY, GMAIL, RELAY]
+
+
+@pytest.mark.asyncio
+async def test_a_source_without_the_model_and_no_other_says_so_at_once(tmp_path):
+    service, clock, _asked = _two_sources(tmp_path, [LACKS_IT], order=(RELAY,))
+    with pytest.raises(ModelHubError) as raised:
+        await _ask(service)
+    assert raised.value.code == "model_unavailable" and clock.delays == []
+    assert render_turn_outcome_copy(raised.value.turn_outcome, "en") == "Relay does not offer shared-model right now. Choose another model."
 
 
 def test_retry_after_ms_reaches_recovery_as_fractional_seconds(tmp_path):
@@ -701,6 +811,149 @@ def test_half_open_projection_cannot_hide_action_or_native_blockers(tmp_path):
             blocked["chain"][0]["recovery"] = phase
             with pytest.raises(AssertionError):
                 _assert_valid("agent-chain.schema.json", blocked)
+    asyncio.run(run())
+
+
+def _new_machine(tmp_path, *, arrives_after):
+    """No engine and no net; the engine can be fetched after ``arrives_after`` attempts. Nothing else is made up."""
+    service, clock = clock_service(tmp_path, outcomes=[
+        _outcome(RawOutcomeKind.SUCCESS, status=200, source_id="src_recovery01") for _ in range(2)
+    ])
+    attempts, installed = [], service.adapter.status
+
+    async def status():
+        return replace(await installed(), installed_version=None if len(attempts) <= arrives_after else "test")
+
+    async def ensure_installed(**_kwargs):
+        attempts.append(clock.now())
+        if len(attempts) <= arrives_after:
+            raise EngineUnavailableError("models.engine.install_failed", reason=(
+                "model_hub_engine_install_already_running" if len(attempts) == 1 else "model_hub_engine_archive_download_failed"
+            ))
+
+    service.adapter.status, service.adapter.ensure_installed = status, ensure_installed
+    service._engine_synced = True  # He added his provider before the engine was here.
+
+    def ask(seen):
+        return asyncio.create_task(service.resolve_with_recovery(
+            backend="codex", model_id="shared-model", request={}, recovery_observer=seen.append,
+        ))
+    return service, clock, attempts, ask
+
+
+async def _told(seen):
+    async with timeout(5):
+        while not seen:
+            await asyncio.sleep(0.01)
+    assert (seen[0]["phase"], seen[0]["reason"], seen[0]["source_id"]) == ("waiting", "engine_missing", None)
+
+
+@pytest.fixture
+def at_once(monkeypatch):
+    monkeypatch.setattr("core.handlers.model_hub.service.ENGINE_SOON_SECONDS", 0.01)
+
+
+def test_messages_on_a_new_machine_wait_for_one_engine_however_long_the_net_is_away(tmp_path, at_once):
+    """Nobody is asked and nobody is blamed: they say why they wait, and the first engine lets them go on."""
+
+    async def run():
+        service, clock, attempts, ask = _new_machine(tmp_path, arrives_after=40)
+        gate, slept = asyncio.Event(), []
+
+        async def sleep(seconds):
+            slept.append(seconds)
+            clock.advance(seconds)
+            await gate.wait()
+
+        service.recovery.sleep = sleep
+        first, second = [], []
+        waiting = [ask(first), ask(second)]
+        await _told(first)
+        await _told(second)
+        gate.set()
+        for resolved in await asyncio.gather(*waiting):
+            assert resolved.source_id == "src_recovery01"
+        assert len(service.adapter.invocations) == 2 and first[-1] is second[-1] is None
+        # Twenty minutes, far more than a provider would be waited for, and one attempt at a time for both.
+        assert slept == [30.0] * 40 and len({*attempts[:41]}) == 41
+        assert service.recovery.annotations(service.store.load()) == {}
+
+    asyncio.run(run())
+
+
+def test_a_message_on_a_new_machine_says_when_the_disk_is_full_and_goes_on_once_there_is_room(tmp_path, at_once):
+    """The line is down, then the engine is here and does not fit unpacked, then it is fetched once more and fits."""
+
+    async def run():
+        service, clock, attempts, ask = _new_machine(tmp_path, arrives_after=10**6)
+        no_net, tries, fetching = service.adapter.ensure_installed, [asyncio.Event() for _ in range(3)], asyncio.Event()
+
+        async def ensure_installed(**kwargs):
+            if len(attempts) < 2:
+                await no_net(**kwargs)
+            attempts.append(clock.now())
+            if len(attempts) == 3:
+                raise OSError(errno.ENOSPC, "it does not fit unpacked")
+            await fetching.wait()
+            attempts.extend([clock.now()] * 10**6)
+
+        slept = []
+
+        async def sleep(seconds):
+            clock.advance(seconds)
+            slept.append(seconds)
+            await tries[len(slept) - 1].wait()
+
+        service.adapter.ensure_installed, service.recovery.sleep = ensure_installed, sleep
+        seen = []
+        waiting = ask(seen)
+
+        async def says(reason):
+            async with timeout(5):
+                while not seen or seen[-1]["reason"] != reason:
+                    await asyncio.sleep(0.01)
+
+        await says("engine_missing")
+        tries[0].set()
+        tries[1].set()
+        await says("engine_has_no_room")
+        tries[2].set()
+        await says("engine_missing")  # He made room, and it is fetched again.
+        fetching.set()
+        assert (await waiting).source_id == "src_recovery01"
+        assert [each["reason"] for each in seen if each] == ["engine_missing", "engine_has_no_room", "engine_missing"]
+        assert seen[-1] is None
+        assert len({each["started_at"] for each in seen if each}) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ends", ["he stops it", "the Model Hub is switched off", "Avibe stops"])
+def test_a_wait_for_the_first_engine_ends_at_once(tmp_path, at_once, ends):
+    async def run():
+        service, _clock, attempts, ask = _new_machine(tmp_path, arrives_after=10**6)
+        service.recovery.sleep = lambda _seconds: asyncio.Event().wait()
+        seen = []
+        waiting = ask(seen)
+        await _told(seen)
+        async with timeout(5):
+            if ends == "he stops it":
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
+                assert not service._first_engine_task.done()  # The next message finds it going on.
+                service._first_engine_task.cancel()
+            else:
+                if ends == "Avibe stops":
+                    service.adapter.stop = AsyncMock()
+                    await service.stop()
+                else:
+                    service.store.load().enabled = False
+                    service.recovery.notify()
+                with pytest.raises(ModelHubError, match="engine_down"):
+                    await waiting
+        assert service.adapter.invocations == [] and len(attempts) <= 2 and seen[-1] is None
+
     asyncio.run(run())
 
 

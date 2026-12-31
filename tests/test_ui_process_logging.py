@@ -130,6 +130,46 @@ def test_voice_reliability_is_persisted_and_redacted(ui_logging, monkeypatch):
     assert " - voice_reliability " not in stderr.getvalue()
 
 
+def test_voice_reliability_handshake_timings_survive_redactor_as_valid_json(ui_logging, monkeypatch):
+    stderr = io.StringIO()
+    monkeypatch.setattr(ui_server.sys, "stderr", stderr)
+    ui_server._configure_ui_logging()
+    client = app.test_client()
+    response = client.post(
+        "/api/asr/telemetry",
+        json={
+            "event": "dictation_finalized",
+            "outcome": "sent",
+            "entry": "hold",
+            "realtime": False,
+            "firstPreviewMs": 1083,
+            "stopToFinalMs": 4120,
+            "totalDurationMs": 9281,
+            "tokenMs": 14,
+            "wsOpenMs": 420,
+            "readyMs": 310,
+            "realtimeHedged": True,
+            "realtimeError": "finish_hedged",
+        },
+        headers=csrf_headers(client),
+    )
+    assert response.status_code == 200
+    _flush_ui_logging()
+    service_logging.shutdown_service_logging()
+
+    log_text = (ui_logging / "logs" / "vibe_ui.log").read_text(encoding="utf-8")
+    line = next(line for line in log_text.splitlines() if "voice_reliability " in line)
+    assert "[redacted]" not in line
+    metric = json.loads(line.split("voice_reliability ", 1)[1])
+    assert metric["mintMs"] == 14
+    assert "tokenMs" not in metric
+    assert metric["wsOpenMs"] == 420
+    assert metric["readyMs"] == 310
+    assert metric["totalDurationMs"] == 9281
+    assert metric["realtimeHedged"] is True
+    assert metric["realtimeError"] == "finish_hedged"
+
+
 def test_ui_log_uses_bounded_rotating_file(ui_logging, monkeypatch):
     monkeypatch.setattr(ui_server.sys, "stderr", io.StringIO())
     monkeypatch.setattr(ui_server, "APPLICATION_LOG_MAX_BYTES", 256)

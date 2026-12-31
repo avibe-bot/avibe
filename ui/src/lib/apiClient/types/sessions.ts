@@ -372,6 +372,8 @@ export type WorkbenchMessage = {
   seen_read?: boolean;
   /** The Turn that took it in has ended. */
   seen_over?: boolean;
+  /** His message in a topic, whose work failed and that nobody has answered since: where the card with the reason stands. */
+  unanswered?: { session_id: string; message_id: string };
   /** Emojis put on it, in the order they came. */
   reactions?: MessageReaction[];
   marks?: MessageMark[];
@@ -415,7 +417,8 @@ export type WorkbenchMessage = {
   native_message_id: string | null;
   parent_native_message_id: string | null;
   // Server-owned read projection. Durable Message rows never carry this field.
-  projection?: 'claimed_delivery' | null;
+  // ``inbox_card``: the page's own, a row drawn from an Inbox card (chatListSeed).
+  projection?: 'claimed_delivery' | 'inbox_card' | null;
   // Queue/bootstrap include unaccepted steers as well as editable queued rows.
   // Durable transcript Messages do not carry Delivery state.
   state?: string;

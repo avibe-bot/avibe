@@ -1180,11 +1180,33 @@ def _changed_since_saved(session_id: str) -> bool:
     return False
 
 
-def _bot_directory_for_session(session_id: str) -> Path | None:
-    """A Bot Session's directory (``ses_<handle>`` and ``~/.avibe/bots/<handle>/``), when it exists."""
-    from core.bots import bot_directory, bot_handle_for_session_id
+def _bot_handle_for_checkpoint(session_id: str) -> str | None:
+    """Resolve the Bot handle for ``session_id``, including promoted chats keeping their ``ses…`` ID."""
+    from core.bots import bot_handle_for_session_id
+    from storage.agent_session_rows import bot_handle_for_session, may_be_bot_session
+    from storage.db import get_cached_sqlite_engine
 
-    handle = bot_handle_for_session_id(session_id)
+    try:
+        engine = get_cached_sqlite_engine()
+        if may_be_bot_session(engine, session_id):
+            with engine.connect() as conn:
+                resolved = bot_handle_for_session(conn, session_id)
+            if resolved:
+                return resolved
+    except Exception:
+        pass
+    return bot_handle_for_session_id(session_id)
+
+
+def _bot_directory_for_session(session_id: str) -> Path | None:
+    """A Bot Session's Avibe-managed directory (``~/.avibe/bots/<handle>/``), when it exists.
+
+    Never returns a promoted chat's user Project/custom workdir so ``BotGitRepository`` never
+    runs ``git init`` / ``git add -A`` / ``git commit`` inside a user's own source repository.
+    """
+    from core.bots import bot_directory
+
+    handle = _bot_handle_for_checkpoint(session_id)
     if handle is None:
         return None
     directory = bot_directory(handle)
@@ -1722,11 +1744,11 @@ class ShowGitCheckpointService:
     ) -> None:
         """Commit a Bot Session's directory; a failure here never blocks the Show Page checkpoint."""
         from core.bot_git import BotGitRepository
-        from core.bots import bot_handle_for_session_id
+        from core.bots import bot_directory
 
-        directory = _bot_directory_for_session(session_id)
-        handle = bot_handle_for_session_id(session_id)
-        if directory is None or handle is None or not isinstance(self.git, ResolvedGit):
+        handle = _bot_handle_for_checkpoint(session_id)
+        directory = bot_directory(handle) if handle is not None else None
+        if directory is None or not directory.is_dir() or handle is None or not isinstance(self.git, ResolvedGit):
             return
         try:
             BotGitRepository(handle, directory, self.git).checkpoint(

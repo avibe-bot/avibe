@@ -1,5 +1,5 @@
 import i18next from 'i18next';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
@@ -184,10 +184,17 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
       is_owner: true,
     };
 
-    // Stage 1 (default unset or explicit gate off): single-key backup banner stays hidden.
-    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toBeNull();
+    // Default (add enabled): Owner sees the one-time banner until dismissed.
+    vi.unstubAllEnvs();
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toEqual({ kind: 'one' });
     expect(deriveVaultKeyNoticeState(singleOwnerStatus, false)).toBeNull();
-    // Stage 2 (gate on): Owner sees the one-time banner until dismissed.
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toBeNull();
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', '');
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_ADD', 'false');
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toBeNull();
+    vi.unstubAllEnvs();
+    // Explicit enabled: Owner sees the one-time banner until dismissed.
     expect(deriveVaultKeyNoticeState(singleOwnerStatus, true)).toEqual({ kind: 'one' });
     expect(deriveVaultKeyNoticeState({ ...singleOwnerStatus, single_key_notice_dismissed: true }, true)).toBeNull();
     // Non-owner Manager NEVER sees the banner.
@@ -337,6 +344,39 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
           en.vaults.settings.passkey.changeDialog.errors.failed,
         ),
       ).toBe(en.vaults.settings.passkey.changeDialog.errors.failed);
+      // 7. Replay-protection fallback codes localize to plain EN/ZH copy and never leak raw sandbox English.
+      expect(
+        vaultErrorMessage(
+          tZh,
+          { code: 'context_replay_state_unavailable', message: 'signed context replay state is unavailable' },
+          'fb',
+          'zh',
+        ),
+      ).toBe(zh.errors.context_replay_state_unavailable);
+      expect(
+        vaultErrorMessage(
+          tEn,
+          { code: 'context_replay_state_unavailable', message: 'signed context replay state is unavailable' },
+          'fb',
+          'en',
+        ),
+      ).toBe(en.errors.context_replay_state_unavailable);
+      expect(
+        vaultErrorMessage(
+          tZh,
+          { code: 'context_replay_contention', message: 'signed context replay claim could not be serialized' },
+          'fb',
+          'zh',
+        ),
+      ).toBe(zh.errors.context_replay_contention);
+      expect(
+        vaultErrorMessage(
+          tEn,
+          { code: 'context_replay_contention', message: 'signed context replay claim could not be serialized' },
+          'fb',
+          'en',
+        ),
+      ).toBe(en.errors.context_replay_contention);
     } finally {
       setActiveProtectedVaultRoot(null, 0);
       clearCachedProtectedPasskeyKeys();

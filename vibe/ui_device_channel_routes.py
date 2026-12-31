@@ -253,8 +253,8 @@ def register_device_channel_routes(app):
                                 link['device_id'] if link is not None else None, version)
                 if err.code == 'device_channel_not_ready':
                     answer = {'ok': False, 'code': err.code, 'device_channel': 0}
-                    from vibe.device_quiet_home import restart_hint
-                    if hint := await asyncio.to_thread(restart_hint):
+                    from vibe.device_quiet_home import link_refusal_hint
+                    if hint := await asyncio.to_thread(link_refusal_hint):
                         answer['hint'] = hint  # Additive: a client that ignores it behaves as before.
                     response = JSONResponse(answer, status_code=503, headers={**NO_STORE, 'Retry-After': '2'})
                 else:

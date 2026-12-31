@@ -204,7 +204,7 @@ export function createInitialModelsApi(transport: ApiTransport) {
   const { getJson } = transport;
   return {
     getMacOSLoginSessionStatus: (): Promise<MacOSLoginSessionStatus> =>
-      getJson<MacOSLoginSessionStatus>('/api/macos/login-session'),
+      getJson<MacOSLoginSessionStatus>('/api/macos/login-session', { quiet: true }),
     getBackendConnection: (name: AgentBackendId): Promise<BackendConnectionState> =>
       getJson<BackendConnectionState>(`/api/backend/${encodeURIComponent(name)}/connection`),
   };

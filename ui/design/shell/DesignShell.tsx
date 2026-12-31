@@ -1,10 +1,11 @@
-import { useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
 import { ApiProvider } from '@/context/ApiContext';
 import { BotRosterProvider } from '@/context/BotRosterProvider';
 import { BotsProvider } from '@/context/BotsProvider';
+import { notePartnerSessions } from '@/lib/bots';
 import { DockContext, type DockValue } from '@/context/DockContext';
 import { ShowPageDragContext, type ShowPageDragValue } from '@/context/showPageDrag';
 import { AskTurnOffStateOverride, type AskTurnOffState } from '@/lib/useAskTurnOff';
@@ -523,6 +524,7 @@ export function DesignShell({
       refreshKeeps: () => {},
     };
   }, [authorization.capabilities.can_manage_instance, fixtures.todos]);
+  useEffect(() => () => notePartnerSessions([]), []);
   return (
     <MemoryRouter initialEntries={[route]}>
       <FixturesContext.Provider value={fixtures}>

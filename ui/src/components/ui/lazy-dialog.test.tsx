@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ToastContext } from '../../context/ToastContext';
@@ -25,7 +25,8 @@ describe('LazyDialog', () => {
         </ToastContext.Provider>,
       );
     });
-    expect(onFailed).toHaveBeenCalledOnce();
+    // After the page's own quiet second try (lazyPage).
+    await waitFor(() => expect(onFailed).toHaveBeenCalledOnce(), { timeout: 3_000 });
     expect(showToast).toHaveBeenCalledOnce();
     expect(showToast).toHaveBeenCalledWith('errorBoundary.chunkLoadBody', 'error');
     expect(screen.getByRole('main').textContent).toBe('the page behind');

@@ -5,7 +5,7 @@ import re
 
 from sqlalchemy import select
 
-from storage import agent_session_rows as sessions, message_quotes as quotes, message_reactions as reactions, rooms
+from storage import agent_session_rows as sessions, message_quotes as quotes, message_reactions as reactions, room_numbers, rooms
 from storage import message_deliveries as deliveries, project_access_service as access, sender_identity
 from storage.models import agent_sessions, message_todos, message_keeps, scope_settings
 
@@ -105,23 +105,23 @@ def _rooms(conn, ids, context, *, todo):
     topics = not context or not manager or access.can_read_partner_topic(conn, context)
     result = {}
     s, p = agent_sessions.c, scope_settings.c
-    rows = conn.execute(select(s.id, s.title, s.status, s.metadata_json, p.enabled).select_from(
+    rows = conn.execute(select(s.id, s.title, s.status, s.metadata_json, s.visibility, s.agent_backend, p.enabled).select_from(
         agent_sessions.outerjoin(scope_settings, p.scope_id == s.scope_id)).where(s.id.in_(ids)))
-    for sid, title, status, raw, enabled in rows:
+    for sid, title, status, raw, visibility, backend, enabled in rows:
         meta, topic = json.loads(raw), sessions.is_partner_topic(sid)
         if context and not empty_topic.visible_to_context(meta, context):
             continue
         person = visible.get(meta.get('partner_agent_id')) if topic else sid if sid in main else None
         if topic and (not topics or not person):
             continue
-        if todo and (not person or enabled == 0):
+        if todo and (enabled == 0 or sessions.session_is_runtime_owned(session_id=sid, visibility=visibility)):
             continue
-        if not todo and not person and sessions.is_bot_session(conn, sid):
-            continue
+        if not person and sessions.is_bot_session(conn, sid):
+            continue  # The partner is gone.
         if not manager and not access.get_effective_session_role(conn, context, sid, bot_conversation=True):
             continue
-        result[sid] = dict(session_id=sid, partner=rooms.address_of(person) if person else None, topic=title if topic else None,
-                           title=title, ended=status == 'archived', archived=meta.get('archived') or {})
+        result[sid] = dict(session_id=sid, partner=rooms.address_of(person, conn=conn) if person else None, topic=title if topic else None,
+                           title=title, agent_backend=backend, ended=status == 'archived', archived=meta.get('archived') or {})
     return result
 
 
@@ -206,7 +206,8 @@ def _rows(conn, marks, context=None):
         answered, who = _answer(conn, r, body, source, decisions.get(r.message_id))
         state = 'struck' if r.struck_at else 'gone' if chat['ended'] else 'answered' if answered else 'waits'
         yield dict(id=f'{r.message_id}:{r.n}', message_id=r.message_id, n=r.n, room=r.session_id, state=state,
-                   session_id=r.session_id, partner=chat['partner'], topic=chat['topic'], kind='ending' if r.ends_topic and body.get('end_topic') else 'message',
+                   session_id=r.session_id, partner=chat['partner'], topic=chat['topic'], title=chat['title'],
+                   agent_backend=chat['agent_backend'], kind='ending' if r.ends_topic and body.get('end_topic') else 'message',
                    line=r.line or _line(conn, source, words, context), words=words, hurry=r.hurry, by=r.put_by, at=r.put_at,
                    answered_at=answered, answered_by=who, why=r.why, note=r.note if r.ends_topic else None,
                    struck_at=r.struck_at or chat['archived'].get('at'), struck_by=r.struck_by or ('ended' if chat['ended'] else None))
@@ -291,7 +292,7 @@ def keeps(conn, context) -> dict:
                 continue
             words = _words(source, r.words_json)
             result.append(dict(id=r.message_id+r.place, message_id=r.message_id, session_id=r.session_id, title=chat['title'],
-                               partner=chat['partner'], topic=chat['topic'], line=_line(conn, source, words, context), words=words, at=r.kept_at))
+                               partner=chat['partner'], topic=chat['topic'], agent_backend=chat['agent_backend'], line=_line(conn, source, words, context), words=words, at=r.kept_at))
             if len(result) == 500:
                 return {'keeps': result}
     return {'keeps': result}
@@ -373,6 +374,8 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
         aged = answered and deliveries._utc_instant(answered) <= _now() - timedelta(days=3)
         anew = 'n' not in data and bool(before and (before['struck_at'] or aged))
         changed = put(conn, room, mid, n, by=who, words=words, anew=anew)
+        if room_numbers.number_for(conn, room, mid) is None:
+            room_numbers.older(conn, room, dict(source))
     else:
         changed = strike(conn, mid, n, by=who)
     if changed and tell:

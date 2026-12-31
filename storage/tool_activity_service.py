@@ -13,10 +13,9 @@ from urllib.parse import unquote
 
 from sqlalchemy import bindparam, literal, select, text, union_all
 
-from core.bots import bot_handle_for_session_id
 from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_value, project_response
 from storage import media_service
-from storage.agent_session_rows import is_bot_session_id
+from storage.agent_session_rows import bot_handle_for_session, may_be_bot_session
 from storage.agent_transcript import RESPONSE_TYPES
 from storage.db import try_read_index
 from storage.models import agent_events, media_objects, messages, session_turns
@@ -203,7 +202,8 @@ def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[
     New words are on record with their Turn and response; that record decides, and only where it does not add up the answers
     of the commands are read. The pluses keep SQLite on the few words of these Turns, not on all that was ever said here.
     """
-    here, topics = bot_handle_for_session_id(session_id) or session_id, is_bot_session_id(session_id)
+    topics = may_be_bot_session(conn.engine, session_id)
+    here = (bot_handle_for_session(conn, session_id) if topics else None) or session_id
     by_response: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
     unclear = set()  # Responses in which another command ran too: a word on record can be its, as the first of a new topic.
     for step in steps:

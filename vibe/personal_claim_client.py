@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import math
@@ -117,6 +117,8 @@ class Grant:
     organization: str = ""
     shared: bool = False
     replaces: str = ""  # The computer that this Avibe leaves.
+    # Which Avibe, for a choice of a login only. Compared with the Avibe that the key is for, not with a second saying.
+    instance: str = field(default="", compare=False)
 
     @classmethod
     def parse(cls, data: dict, hostname: str) -> Grant:
@@ -133,7 +135,8 @@ class Grant:
             raise ClaimError("invalid_claim_response")
         # The other computer chose that name itself. One that cannot be shown must not hide that there is one.
         old = (leaves["computer"] if text(leaves.get("computer"), 120) else "another computer") if leaves is not None else ""
-        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", bool(shared), old)
+        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", bool(shared), old,
+                   data["instance_id"] if text(data.get("instance_id"), 120) else "")
 
 
 @dataclass(frozen=True, repr=False)
@@ -178,6 +181,15 @@ def _retry_after(value: str) -> int:
     return 5
 
 
+#: What an avibe.bot that does not know a word yet, or no longer, understands instead: the same sign-in without its choices.
+OLDER_MODE = {"page": "redirect", "login": "link"}
+
+
+def from_page(mode: str) -> bool:
+    """Begun by a page on this computer: its browser goes to avibe.bot and comes back with a proof."""
+    return mode in ("redirect", "page")
+
+
 class ClaimsClient:
     _user_code = re.compile(r"[A-Z2-9]{10}", re.ASCII)
 
@@ -194,10 +206,12 @@ class ClaimsClient:
         return disposition  # Ordinary issuance: target check only, never a journal discriminator.
 
     def _check_error(self, suffix, payload, status, data):
+        if not suffix and status == 422 and payload.get("mode") in OLDER_MODE:
+            raise ClaimError("mode_refused")
         if (status != 409 or suffix != "/redeem" or not self._decision_ticket
                 or payload.get("claim_id") != self._decision_ticket or not isinstance(data, dict)):
             return
-        proof = {"claim_id": self._decision_ticket, "code_verifier": self._verifier}
+        proof = self._own(self._decision_ticket)
         reading = payload == {**proof, "read_decision": True}
         accepting = (text(payload.get("accepted_subject"), 200)
                      and payload == {**proof, "accepted_subject": payload["accepted_subject"]})
@@ -222,7 +236,7 @@ class ClaimsClient:
             raise ClaimError("control_plane_unreachable" if error == "pairing_backend_unresolvable" else "invalid_backend", 5)
         self.base = self._target.base_url
         self._verifier = secrets.token_urlsafe(32)
-        self._decision_ticket = None
+        self._decision_ticket = self._return_token = None
 
     def _post(self, suffix: str, payload: dict, *, accepting: bool = False):
         """Try each pinned address at connect time. Never duplicate an ambiguous start POST."""
@@ -284,7 +298,7 @@ class ClaimsClient:
             raise ClaimError("invalid_backend")  # never send the machine identity to an alternate issuer
         payload = {"installation_id": installation, "device_name": device, "mode": mode, "locale": locale,
                    "code_challenge": s256(self._verifier)}
-        if mode == "redirect":
+        if from_page(mode):
             if not local_origin(origin):
                 raise ClaimError("link_required")
             # Cancelling at avibe.bot may then bring the browser back here (outcome=declined).
@@ -326,7 +340,7 @@ class ClaimsClient:
         try:
             instance, pairing = d["instance"], d["pairing"]
             if (status == 200 and d.get("status") == "redeemed" and Grant.parse(d, instance["hostname"]) == approved
-                    and text(instance["id"], 120) and instance["public_url"] == "https://" + approved.hostname
+                    and text(instance["id"], 120) and approved.instance in ("", instance["id"]) and instance["public_url"] == "https://" + approved.hostname
                     and text(pairing["pairing_key"], 512) and _instant(pairing["expires_at"]) <= ticket.deadline):
                 key = pairing["pairing_key"]
                 return Issuance(instance["id"], approved.hostname, key, self._disposition(d, key), pairing.get("plain") is True)
@@ -334,8 +348,20 @@ class ClaimsClient:
             pass
         raise ClaimError("fresh_claim_required")
 
+    def confirm_return(self, ticket: Ticket, token: str):
+        """Only after the flow has checked the exact browser cookie, origin and HMAC. The key goes to the browser that comes
+        back: avibe.bot asks for this token before it says anything about a claim of mode ``page``."""
+        if self._return_token is not None or not isinstance(token, str) or not _TOKEN32.fullmatch(token):
+            raise ClaimError("invalid_return")
+        self._return_token = token
+
+    def _own(self, claim_id: str) -> dict:
+        """What shows that a question about this claim is ours, and by which an answer to it is known again."""
+        return {"claim_id": claim_id, "code_verifier": self._verifier,
+                **({"return_token": self._return_token} if self._return_token is not None else {})}
+
     def _proof(self, ticket: Ticket) -> dict:
-        return {"claim_id": ticket.id, "code_verifier": self._verifier}
+        return self._own(ticket.id)
 
 
 _TOKEN32 = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]", re.ASCII)

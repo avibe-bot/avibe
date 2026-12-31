@@ -129,6 +129,24 @@
         "error_key": {
           "enum": [null, "settings.models.install.fail.detail"],
           "description": "Persisted closed i18n key for the most recent install failure. A failed install settles at not_installed with settings.models.install.fail.detail; a new install attempt clears it before entering installing, and every other health carries null. OPTIONAL in the reusable schema and REQUIRED on runtime API payloads."
+        },
+        "error_reason": {
+          "type": ["string", "null"],
+          "description": "Machine reason token for the most recent install or preparation failure (for example model_hub_engine_archive_download_failed when the download stopped), or null when not failed. OPTIONAL."
+        },
+        "download_failure_cause": {
+          "enum": [null, "offline", "disk_full", "other"],
+          "description": "Closed-list classification of the most recent engine download or unpack failure (offline, disk_full, or other), or null when not failed or installed. Carries no paths, URLs, or exception text. OPTIONAL."
+        },
+        "download_progress": {
+          "type": ["object", "null"],
+          "required": ["downloaded_bytes"],
+          "additionalProperties": false,
+          "description": "Live byte progress of an in-flight engine archive download read from the partial file under the installer lock, or null when nothing is being fetched. OPTIONAL.",
+          "properties": {
+            "downloaded_bytes": { "type": "integer", "minimum": 0 },
+            "total_bytes": { "type": "integer", "minimum": 0 }
+          }
         }
       }
     }

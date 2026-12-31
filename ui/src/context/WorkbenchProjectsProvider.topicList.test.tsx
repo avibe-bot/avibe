@@ -1120,8 +1120,8 @@ describe('topic search and error handling', () => {
     const page = open(server, { more: { readTopicList: topicApi.readTopicList } });
     await pass(SETTLED);
 
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/topic-list?');
+    // The page's frame reads the answer about voice beside it.
+    expect(fetchSpy.mock.calls.map(([url]) => String(url)).filter((url) => url.includes('/api/topic-list'))).toEqual([expect.stringContaining('/api/topic-list?')]);
     expect(showToast).not.toHaveBeenCalled();
     expect(page.list.projectsError).toBeTruthy();
     expect(page.list.group(null).error).toBe(true);
@@ -1143,8 +1143,8 @@ describe('topic search and error handling', () => {
     // Expanding a closed project triggers an initial readTopicPage (!cursor) -> inline error, 0 toasts.
     act(() => page.list.toggle('a'));
     await pass(SETTLED);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/topic-list/page?place=a');
+    // The page's frame reads the answer about voice beside it.
+    expect(fetchSpy.mock.calls.map(([url]) => String(url)).filter((url) => url.includes('/api/topic-list'))).toEqual([expect.stringContaining('/api/topic-list/page?place=a')]);
     expect(page.list.group('a').error).toBe(true);
     expect(showToast).not.toHaveBeenCalled();
   });

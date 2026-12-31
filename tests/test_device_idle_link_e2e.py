@@ -14,7 +14,7 @@ from sqlalchemy import select
 from core.agent_core.ai.provider import Done
 from core.agent_core.messages import ToolCallBlock
 from storage import device_pending, message_deliveries as deliveries
-from storage.models import message_deliveries, session_turns
+from storage.models import message_deliveries, messages, session_turns
 from tests.agent_core.fakes import assistant
 from tests.test_device_host_compatibility import _capture, _drain, _pair, _pending_window, _wake
 from tests.test_device_session_e2e import (  # noqa: F401 - managed fixture dependencies
@@ -207,6 +207,82 @@ async def test_real_commit_notification_and_badge_use_original_request_age(devic
                     await _capture(ws, silent=True, start=following)
                     assert await ws.receive_json(timeout=8) == end
                     await ws.send_json(end)
+            assert len(runtime.tool.calls) == 1
+
+
+ZH_12 = "检查已完毕，请查看结果。"
+ZH_13 = "检查已完毕，请查看新结果。"
+EN_55 = "The check passed, and all files are ready for download."
+EN_56 = "The checks passed, and all files are ready for download."
+
+
+@pytest.mark.parametrize("spoken,chars,zone,hour,direct", [
+    pytest.param(ZH_12, 12, "UTC", 12, True, id="chinese-12"),
+    pytest.param(ZH_13, 13, "UTC", 12, False, id="chinese-13"),
+    pytest.param(EN_55, 55, "UTC", 12, True, id="english-55"),
+    pytest.param(EN_56, 56, "UTC", 12, False, id="english-56"),
+    pytest.param("Ａｌｌ ｉｓ ｒｅａｄｙ.", 13, "UTC", 12, True, id="fullwidth-english-13"),
+    pytest.param("Ａｌｌ ｉｓ ｄｏｎｅ啊。", 13, "UTC", 12, False, id="fullwidth-mixed-13"),
+    pytest.param("Build 已经完成了。", 12, "UTC", 12, True, id="mixed-12"),
+    pytest.param("Build is OK啊。", 13, "UTC", 12, False, id="mixed-13"),
+    pytest.param("Проверка уже завершена.", 23, "UTC", 12, False, id="other-script"),
+    pytest.param(ZH_13, 13, "UTC", 23, True, id="quiet"),
+    pytest.param(EN_56, 56, "invalid/zone", 12, True, id="unknown-zone"),
+])
+async def test_daytime_notification_budget_keeps_the_original_result(
+    device_runtime, monkeypatch, spoken, chars, zone, hour, direct,
+):
+    from core.handlers import device_voice
+
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone=zone, completed_at=f"2026-12-29T{hour}:00:00", seconds=15)
+    assert len(spoken) == chars
+    # Markdown and a hidden Han code block must not affect the spoken length or script.
+    body = f"**{spoken}**\n\n```text\n仅供测试的代码块，不进入口播。\n```"
+    use_result(runtime, body)
+    base_audio = device_voice.cloud_audio
+    reading = False
+
+    async def audio(config, action, value, **kwargs):
+        response = await base_audio(config, action, value, **kwargs)
+        return {"text": "Read it."} if action == "transcribe" and reading else response
+
+    monkeypatch.setattr(device_voice, "cloud_audio", audio)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            rid, end = await begin_work(ws, sid, runtime)
+            if spoken == EN_55:
+                runtime.controller.config.language = "zh"
+            await await_commit(runtime, clock, completed)
+            with runtime.engine.connect() as conn:
+                output_id, original = conn.execute(select(messages.c.id, messages.c.content_text).where(
+                    messages.c.session_id == runtime.session_id, messages.c.type == "result",
+                )).one()
+            assert original == body
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            offer = await expect_notification(ws, sid)
+            await ready(ws, offer)
+            receipt = await playback(ws, notify_id=offer["notify_id"], drain=False)
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
+            assert runtime.speech_texts[-1] == (spoken if direct else NOTICE)
+            await ws.send_json(receipt)
+            if not direct:
+                await no_wire(ws)
+                assert not _pending_window(runtime)["requests"][rid]["settled"]
+                reading = True
+                await wake(ws, sid)
+                await _capture(ws)
+                receipt = await playback(ws, drain=False)
+                assert runtime.speech_texts[-1] == spoken
+                assert not _pending_window(runtime)["requests"][rid]["settled"]
+                await ws.send_json(receipt)
+            await expect_badge(ws, sid, 0)
+            assert _pending_window(runtime)["requests"][rid]["settled"] == {
+                output_id: hashlib.sha256(body.encode()).hexdigest(),
+            }
             assert len(runtime.tool.calls) == 1
 
 
@@ -882,7 +958,7 @@ async def test_localized_notice_stage_timing_and_nonsettling_drain(device_runtim
             assert row["kind"] == "notice" and row["outcome"] == "ok"
             assert [row[key] for key in stages] == sorted(row[key] for key in stages)
             print("Actual managed commit-to-notice stage milliseconds (fake TTS, simulated chime):", {key: row[key] for key in stages})
-            assert runtime.speech_texts[-1] == "Vibey办好了。"
+            assert runtime.speech_texts[-1] == "歪比办好了。"
             assert not _pending_window(runtime)["requests"][rid]["settled"]
             await no_wire(ws, .3)
 

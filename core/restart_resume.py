@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import secrets
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal
 
 from sqlalchemy import select
@@ -18,7 +19,7 @@ from sqlalchemy.engine import Connection
 
 from storage import agent_transcript, message_deliveries as deliveries
 from storage.background import normalize_run_status
-from storage.models import agent_runs, agent_sessions
+from storage.models import agent_runs, agent_sessions, agents
 from storage.turn_resume_checkpoints import get_in_connection, upsert_in_connection
 
 logger = logging.getLogger(__name__)
@@ -87,14 +88,27 @@ class RestartResumeCoordinator:
         conn: Connection,
         turn: dict[str, Any],
     ) -> RestartResumeDecision:
-        if turn.get("backend") != "vibey":
+        if turn.get("backend") not in deliveries.RESTART_BACKENDS:
             return RestartResumeDecision("unavailable", "backend_has_no_lost_runtime_adapter")
         plan = restart_resume_plan(conn, turn)
         if plan == "rerun":
             return RestartResumeDecision("continue_native", "resume_from_committed_transcript")
         if plan == "wait":
             return RestartResumeDecision("wait", "accepted_steer_not_materialized")
-        return RestartResumeDecision("unavailable", "vibey_resume_not_eligible")
+        return RestartResumeDecision("unavailable", "restart_resume_not_eligible")
+
+
+def restart_line(steps: tuple[str, ...], at: datetime) -> str:
+    from core.agent_input import format_harness_time
+
+    fact = "Avibe stopped and cut this work off" + ("" if steps else " between two steps")
+    fact += f"; it is back since {format_harness_time(at)}."
+    if len(steps) == 1:
+        fact += f" {steps[0]} was running then; it may have taken effect even if it is marked as aborted."
+    elif steps:
+        names = ", ".join(steps[:-1]) + " and " + steps[-1]
+        fact += f" {names} were running then; they may have taken effect even if they are marked as aborted."
+    return f"[Harness: {fact} This is not a new request: the work goes on from here]"
 
 
 def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | None]:
@@ -109,8 +123,11 @@ def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | N
     if streak and previous.get("restart_process") == PROCESS_TOKEN:
         # This process already counted this restart (its recovery is being retried).
         return streak, response_mark
-    responded = agent_transcript.last_response(conn, str(turn["session_id"]))
-    response_seq = responded.context_seq if responded is not None else None
+    if turn.get("backend", "vibey") == "vibey":
+        responded = agent_transcript.last_response(conn, str(turn["session_id"]))
+        response_seq = responded.context_seq if responded is not None else None
+    else:
+        response_seq = deliveries.native_response_count(conn, turn)
     if streak and response_mark != response_seq:
         streak = 0
     return streak + 1, response_seq
@@ -162,11 +179,11 @@ def _initial_run_ended(conn: Connection, turn_id: str) -> bool:
 
 
 def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
-    """How recovery settles an accepted Vibey Turn a restart cut.
+    """How recovery settles an accepted Turn a restart cut.
 
     ``"unavailable"``: it keeps the restart notice (start not accepted, Stop or
     replacement requested, a Run cancelled or already ended, Session archived or
-    system, Agent off Vibey, or the loop bound reached). Decided first: a steer still
+    system, Agent or native route unavailable, or the loop bound reached). Decided first: a steer still
     unsettled then settles against the ended Turn, as before a rerun existed.
     ``"wait"``: a Turn that would rerun has a steer still unsettled (its receipt could
     not be materialized yet); it stays open and recovery retries, so the steer joins
@@ -177,14 +194,16 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
     """
     from core.closing_slip import came_back
 
+    backend = turn.get("backend")
     if (
-        turn.get("backend") != "vibey"
+        backend not in deliveries.RESTART_BACKENDS
         or turn.get("state") != "active"
         or turn.get("start_receipt_outcome") != "accepted"
     ):
         return "unavailable"
     session = conn.execute(
-        select(agent_sessions.c.status, agent_sessions.c.visibility, agent_sessions.c.agent_backend).where(
+        select(agent_sessions.c.status, agent_sessions.c.visibility, agent_sessions.c.agent_backend,
+               agent_sessions.c.agent_id, agent_sessions.c.native_session_id, agent_sessions.c.workdir).where(
             agent_sessions.c.id == turn["session_id"]
         )
     ).mappings().one_or_none()
@@ -192,12 +211,56 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
         session is None
         or session["status"] != "active"
         or session["visibility"] == "system"
-        or session["agent_backend"] != "vibey"
-        or (stop_requested(conn, turn) and came_back(conn, str(turn["session_id"]), str(turn["id"])) is None)
+        or session["agent_backend"] != backend
+        or (stop_requested(conn, turn) and (backend != "vibey" or came_back(conn, str(turn["session_id"]), str(turn["id"])) is None))
         or _initial_run_ended(conn, str(turn["id"]))
-        or restart_streak(conn, turn)[0] >= RESTART_RESUME_LIMIT
     ):
+        return "unavailable"
+    if backend != "vibey":
+        route = deliveries.recorded_execution(turn)
+        if (not all(isinstance(route.get(key), str) and route[key].strip() for key in ("agent_id", "model", "cwd", "thread_id"))
+                or route.get("channel") not in ("direct", "native_cli", "hub")
+                or session["agent_id"] != route["agent_id"]
+                or session["native_session_id"] != route["thread_id"]
+                or (session["workdir"] and session["workdir"] != route["cwd"])
+                or not conn.scalar(select(agents.c.id).where(
+                    agents.c.id == session["agent_id"], agents.c.enabled == 1,
+                    agents.c.archived_at.is_(None), agents.c.backend == backend,
+                ))
+                or deliveries.native_restart_superseded(conn, turn)):
+            return "unavailable"
+    dispatch = resume_dispatch(conn, turn)
+    if dispatch and resume_dispatch_ready(turn, dispatch):
+        # Rotation already charged this restart. Losing a process with no
+        # successor dispatch does not cut another execution.
+        streak = int(deliveries.restart_receipt(turn).get("restart_streak") or 0)
+    else:
+        streak, _ = restart_streak(conn, turn)
+    if streak >= RESTART_RESUME_LIMIT:
         return "unavailable"
     if deliveries.turn_has_unresolved_steer(conn, str(turn["id"])):
         return "wait"
     return "rerun"
+
+
+RESUME_DISPATCH = "vibey_resume_dispatch"
+
+
+def resume_dispatch(conn: Connection, turn: dict[str, Any]) -> dict[str, Any] | None:
+    checkpoint = get_in_connection(conn, str(turn["id"]))
+    receipt = (checkpoint or {}).get(RESUME_DISPATCH)
+    return receipt if isinstance(receipt, dict) else None
+
+
+def resume_dispatch_identity(turn: dict[str, Any]) -> list[Any]:
+    return [turn.get(key) for key in ("start_attempt_id", "runtime_key", "runtime_turn_id", "native_turn_id")]
+
+
+def record_resume_dispatch(conn: Connection, turn: dict[str, Any], receipt: dict[str, Any]) -> None:
+    upsert_in_connection(conn, {
+        "turn_id": turn["id"], "session_id": turn["session_id"], "backend": turn["backend"], RESUME_DISPATCH: receipt,
+    })
+
+
+def resume_dispatch_ready(turn: dict[str, Any], receipt: dict[str, Any]) -> bool:
+    return receipt.get("phase") == "ready" and receipt.get("owner") == resume_dispatch_identity(turn)

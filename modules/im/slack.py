@@ -1206,10 +1206,13 @@ class SlackBot(BaseIMClient):
             title=title,
             content=data,
         )
-        file_id = result.get("file", {}).get("id")
+        file_id = (result.get("file") or {}).get("id")
         if not file_id:
-            file_id = result.get("files", [{}])[0].get("id")
+            file_id = (result.get("files") or [{}])[0].get("id")
         return file_id or ""
+
+    def shows_title(self, title: str, file_path: str, *, is_image: bool) -> bool:
+        return True
 
     async def upload_file_from_path(
         self,
@@ -1231,9 +1234,9 @@ class SlackBot(BaseIMClient):
             filename=filename,
             title=display_title,
         )
-        file_id = result.get("file", {}).get("id")
+        file_id = (result.get("file") or {}).get("id")
         if not file_id:
-            file_id = result.get("files", [{}])[0].get("id")
+            file_id = (result.get("files") or [{}])[0].get("id")
         return file_id or ""
 
     async def download_file(

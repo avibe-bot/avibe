@@ -17,7 +17,7 @@ from tests.test_reactions import clock, teller  # noqa: F401
 from tests.test_rooms import PERSON, here, page  # noqa: F401
 from tests.test_todos_partner import _one, change, turn  # noqa: F401
 from tests.test_topic_commands import vibe  # noqa: F401
-from tests.two_rooms import hear, open_topic
+from tests.two_rooms import hear, open_topic, step
 
 pytestmark = pytest.mark.asyncio
 
@@ -144,7 +144,7 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
         for _ in range(2):  # Looked at again before the question has gone out.
             matters.ask_whether_it_came(conn, PERSON, datetime.now(timezone.utc))
         assert conn.exec_driver_sql('SELECT count(*) FROM matter_news').scalar() == 1
-    once = [('Has it come? Then go on, and drop the wait with null. If not, leave it.',
+    once = [('Has one of them come? Then go on, and end each that has in your closing slip, for example: {"next": {"cards": null}}. Leave the others.',
              f'the user has written there since, and you still wait for the answer: "cards" after {ref}, "voice" after {ref}')]
     assert await asked() == once
     with engine.connect() as conn:
@@ -159,6 +159,7 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
     _say(owner, here, 'And that', 'that')
     await takes(engine, wakes[-1], 'turn_that')
     assert [line.count('after') for _, line in await asked()] == [2, 1]
+    assert (await asked())[-1][0] == 'Has it come? Then go on, and end that wait in your closing slip: {"next": {"voice": null}}. If not, leave it.'
     with engine.begin() as conn:  # And it leaves nothing behind.
         def left():
             return conn.exec_driver_sql("SELECT record_key FROM runtime_records WHERE record_type = 'wait_asked' ORDER BY 1").scalars().all()
@@ -507,6 +508,7 @@ async def test_the_news_of_the_slip_stands_above_his_next_input_and_counts_once_
         with run_update_event_transaction(engine) as conn:
             assert accept(conn, tid)
         if slip:
+            await step(engine, tid, f'word_{n}', address=here, words=f'Answer {n}')  # He who is owed one is asked about first, and that line comes alone.
             closing_slip.end_of_turn(engine, PERSON, tid, 'As ever.')
         assert end(engine, tid)
         return any(closing_slip.NEWS in line for line in read)

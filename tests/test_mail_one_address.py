@@ -306,7 +306,9 @@ def test_a_changed_key_is_taken_for_all_of_that_avibe_when_he_adds_one_of_them_a
     with book.store.engine.begin() as conn:
         assert not grants.observed(conn, book.binding, new, grants._friend(conn, book.scope, "One"), homes.relay.now)
     assert {each["state"] for each in _api(homes, "Two")["friends"]} == {"stopped"}
-    assert _api(homes, "Two", "add", 409, address="alice@one")["error"] == "already_friend"
+    # He may take it as it stands there, after the question. Here he goes the longer way, that of the card.
+    said = _api(homes, "Two", "add", 409, address="alice@one")
+    assert said["error"] == "confirm" and said["others"] == ["Carol there"]
     _api(homes, "Two", "remove", id=_uid(homes, "alice@one"))
     assert _api(homes, "Two", "find", address="alice@one")["result"] == "found"
     said = _api(homes, "Two", "add", 409, address="alice@one")
@@ -316,7 +318,7 @@ def test_a_changed_key_is_taken_for_all_of_that_avibe_when_he_adds_one_of_them_a
     assert {(each["address"], each["name"], each["state"], each["key_changed"]) for each in _api(homes, "Two")["friends"]} == {("alice@one", None, "friend", None), ("carol@one", "Carol there", "friend", None)}
     with book.store.engine.connect() as conn:
         assert grants._peer(grants._friend(conn, book.scope, "One")).keys() == new.keys() and book.current().dirty
-        assert conn.scalar(models.mail_outbox.select().with_only_columns(models.mail_outbox.c.reason).filter_by(letter_id=waits.letter_id)) == "withdrawn"
+        assert conn.scalar(models.mail_outbox.select().with_only_columns(models.mail_outbox.c.reason).filter_by(letter_id=waits.letter_id)) == "key_changed"
 
 
 def test_two_yeses_for_one_avibe_before_a_partner_has_read_the_first(homes):  # noqa: F811

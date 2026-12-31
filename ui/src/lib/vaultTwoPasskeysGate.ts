@@ -1,19 +1,27 @@
 /**
- * Two-stage rollback-safe rollout gate for Two Independent Passkeys management UI.
+ * Rollout gates for Two Independent Passkeys UI.
  *
- * Stage 1 (default `false` in `3.3.0` for rollback safety to `3.2.14`, which rejects 2-key roots):
- * ships 2-copy read/unlock, on-the-spot failover (`preferredCredentialId`), `/passkey/verified` +
- * `/passkey/drifted` reporting, plain stale-tab unlock copy, Manager coarse status, and read-only
- * 2-key Settings display for vaults already upgraded — without exposing `[添加第二把]` creation,
- * per-key `[更换]`, or the one-time single-key backup banner (1-key legacy `[更换]` stays as in
- * `3.2.14`, routed through the browser on the Desktop App, along with empty-vault `Reset`).
+ * Default in `3.3.0` (`add` enabled, 2-key replace/revoke disabled):
+ * - Opens `[添加第二把]` (`isTwoPasskeysAddEnabled() === true`) with the rollback warning
+ *   explaining that adding a second passkey prevents rolling back to `3.2.14`. Adding only
+ *   appends copy #2 (`minCopies = 2`) and never modifies or deletes the first passkey.
+ * - Keeps 1-key legacy `[更换]` unchanged (routed through the browser on the Desktop App) and
+ *   keeps 2-key per-key `[更换]` / revoke / take-away shut (`isTwoPasskeysManagementEnabled() === false`),
+ *   so 2-key Settings stay read-only and the first passkey always keeps opening.
+ * - Setting `VITE_VAULT_TWO_PASSKEYS_MANAGE=false` disables BOTH add and 2-key management
+ *   (full Stage-1 rollback mode). Setting `VITE_VAULT_TWO_PASSKEYS_ADD=false` disables add only.
+ * - Setting `VITE_VAULT_TWO_PASSKEYS_MANAGE=true` enables full Stage-2 management (per-key
+ *   replace/revoke and direct banner launch).
  *
- * Stage 2 (planned for `3.3.1` / `test-app` preview / tests): set
- * `VITE_VAULT_TWO_PASSKEYS_MANAGE=true` at build time to enable `[添加第二把]` creation,
- * per-key `[更换]`, and the one-time single-key backup notice.
- * Strictly build-time only (no runtime `localStorage` or `window` toggle) so Stage 1 cannot
- * create 2-copy roots prematurely.
+ * Strictly build-time only (no runtime `localStorage` or `window` toggle).
  */
+export function isTwoPasskeysAddEnabled(): boolean {
+  return (
+    import.meta.env.VITE_VAULT_TWO_PASSKEYS_MANAGE !== 'false'
+    && import.meta.env.VITE_VAULT_TWO_PASSKEYS_ADD !== 'false'
+  );
+}
+
 export function isTwoPasskeysManagementEnabled(): boolean {
   return import.meta.env.VITE_VAULT_TWO_PASSKEYS_MANAGE === 'true';
 }

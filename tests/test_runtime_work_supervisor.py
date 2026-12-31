@@ -1057,14 +1057,20 @@ async def test_hfr_155_events_wake_only_their_durable_lanes(
 async def test_non_terminal_runs_updated_skips_delegation_safety_net_while_terminal_wakes_it() -> None:
     """Queued/running/processing run updates cannot make a delegated Session idle; terminal updates wake immediately."""
 
-    scans = {lane: 0 for lane in (RuntimeWorkLane.REQUESTS, RuntimeWorkLane.DELEGATION_SAFETY_NET)}
-    req_woken = asyncio.Event()
-    net_woken = asyncio.Event()
+    lanes = (
+        RuntimeWorkLane.REQUESTS,
+        RuntimeWorkLane.RUN_CALLBACKS,
+        RuntimeWorkLane.FAILURE_NOTICES,
+        RuntimeWorkLane.STALE_RUNS,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
+    )
+    scans = {lane: 0 for lane in lanes}
+    woken = {lane: asyncio.Event() for lane in lanes}
 
     class _Counter(RuntimeWorkHandler):
-        def __init__(self, lane: RuntimeWorkLane, ev: asyncio.Event) -> None:
+        def __init__(self, lane: RuntimeWorkLane) -> None:
             self.lane = lane
-            self.ev = ev
             self.initial = threading.Event()
 
         def scan(self, *, limit, occupied, cursor):  # noqa: ANN001, ANN202
@@ -1073,35 +1079,208 @@ async def test_non_terminal_runs_updated_skips_delegation_safety_net_while_termi
             if not self.initial.is_set():
                 self.initial.set()
             else:
-                self.ev.set()
+                woken[self.lane].set()
             return [], False
 
         async def process(self, item: RuntimeWorkItem) -> None:
             del item
 
     supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
-    req_h = _Counter(RuntimeWorkLane.REQUESTS, req_woken)
-    net_h = _Counter(RuntimeWorkLane.DELEGATION_SAFETY_NET, net_woken)
-    supervisor.register(RuntimeWorkLane.REQUESTS, req_h)
-    supervisor.register(RuntimeWorkLane.DELEGATION_SAFETY_NET, net_h)
+    handlers = {lane: _Counter(lane) for lane in lanes}
+    for lane, handler in handlers.items():
+        supervisor.register(lane, handler)
     await supervisor.activate()
     try:
-        await asyncio.gather(
-            asyncio.to_thread(req_h.initial.wait, 1),
-            asyncio.to_thread(net_h.initial.wait, 1),
-        )
-        for live_status in ("queued", "pending", "running", "processing"):
-            req_woken.clear()
-            bus.publish(RUNS_UPDATED_EVENT, {"run_id": f"r-{live_status}", "status": live_status})
-            await asyncio.wait_for(req_woken.wait(), 1)
+        await asyncio.gather(*(asyncio.to_thread(h.initial.wait, 1) for h in handlers.values()))
+
+        # queued/pending wakes REQUESTS only
+        for q_status in ("queued", "pending"):
+            woken[RuntimeWorkLane.REQUESTS].clear()
+            bus.publish(RUNS_UPDATED_EVENT, {"run_id": f"r-{q_status}", "status": q_status})
+            await asyncio.wait_for(woken[RuntimeWorkLane.REQUESTS].wait(), 1)
         await asyncio.sleep(0.05)
+        assert scans[RuntimeWorkLane.REQUESTS] == 3
+        for idle_lane in (
+            RuntimeWorkLane.RUN_CALLBACKS,
+            RuntimeWorkLane.FAILURE_NOTICES,
+            RuntimeWorkLane.STALE_RUNS,
+            RuntimeWorkLane.DELEGATION_SAFETY_NET,
+            RuntimeWorkLane.MATTER_NEWS,
+        ):
+            assert scans[idle_lane] == 1, f"{idle_lane} woke on queued/pending"
+
+        # running/processing without cancel_requested wakes none of the 6 lanes
+        for r_status in ("running", "processing"):
+            bus.publish(RUNS_UPDATED_EVENT, {"run_id": f"r-{r_status}", "status": r_status, "cancel_requested": False})
+        await asyncio.sleep(0.05)
+        assert scans[RuntimeWorkLane.REQUESTS] == 3
+        assert scans[RuntimeWorkLane.STALE_RUNS] == 1
         assert scans[RuntimeWorkLane.DELEGATION_SAFETY_NET] == 1
 
+        # running WITH cancel_requested=True wakes REQUESTS and STALE_RUNS only
+        woken[RuntimeWorkLane.REQUESTS].clear()
+        woken[RuntimeWorkLane.STALE_RUNS].clear()
+        bus.publish(RUNS_UPDATED_EVENT, {"run_id": "r-cancel", "status": "running", "cancel_requested": True})
+        await asyncio.gather(
+            asyncio.wait_for(woken[RuntimeWorkLane.REQUESTS].wait(), 1),
+            asyncio.wait_for(woken[RuntimeWorkLane.STALE_RUNS].wait(), 1),
+        )
+        await asyncio.sleep(0.05)
+        assert scans[RuntimeWorkLane.RUN_CALLBACKS] == 1
+        assert scans[RuntimeWorkLane.FAILURE_NOTICES] == 1
+        assert scans[RuntimeWorkLane.DELEGATION_SAFETY_NET] == 1
+        assert scans[RuntimeWorkLane.MATTER_NEWS] == 1
+
+        # plain-dict terminal event fails open for callbacks/notices/delegation/matters, still skips STALE_RUNS
+        for lane in (
+            RuntimeWorkLane.REQUESTS,
+            RuntimeWorkLane.RUN_CALLBACKS,
+            RuntimeWorkLane.FAILURE_NOTICES,
+            RuntimeWorkLane.DELEGATION_SAFETY_NET,
+            RuntimeWorkLane.MATTER_NEWS,
+        ):
+            woken[lane].clear()
         bus.publish(RUNS_UPDATED_EVENT, {"run_id": "r-done", "status": "succeeded"})
-        await asyncio.wait_for(net_woken.wait(), 1)
-        assert scans[RuntimeWorkLane.DELEGATION_SAFETY_NET] == 2
+        await asyncio.gather(
+            *(
+                asyncio.wait_for(woken[lane].wait(), 1)
+                for lane in (
+                    RuntimeWorkLane.REQUESTS,
+                    RuntimeWorkLane.RUN_CALLBACKS,
+                    RuntimeWorkLane.FAILURE_NOTICES,
+                    RuntimeWorkLane.DELEGATION_SAFETY_NET,
+                    RuntimeWorkLane.MATTER_NEWS,
+                )
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert scans[RuntimeWorkLane.STALE_RUNS] == 2
     finally:
         await supervisor.stop()
+
+
+def test_run_update_hint_and_definition_type_route_only_owed_lanes(monkeypatch) -> None:
+    """_publish_run_rows_updated attaches exact RunUpdateHint routing without changing wire dict equality."""
+    import json
+    from core import inbox_events
+    from core.runtime_work import _EVENT_LANES, _lanes_for_definition_event, _lanes_for_run_event
+    from storage.background_turn_runs import _publish_run_rows_updated
+
+    default_run_lanes = _EVENT_LANES[RUNS_UPDATED_EVENT]
+    default_def_lanes = _EVENT_LANES[DEFINITIONS_UPDATED_EVENT]
+    published: list[tuple[str, object]] = []
+    monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", True)
+    monkeypatch.setattr(inbox_events.bus, "publish", lambda et, payload: published.append((et, payload)))
+
+    def _routed(row: dict[str, object]) -> set[RuntimeWorkLane]:
+        published.clear()
+        _publish_run_rows_updated([row])
+        assert len(published) == 1
+        et, payload = published[0]
+        assert et == RUNS_UPDATED_EVENT
+        assert isinstance(payload, inbox_events.RunUpdateHint)
+        return set(_lanes_for_run_event(default_run_lanes, payload))
+
+    base_terminal = {
+        "id": "run-1",
+        "status": "succeeded",
+        "run_type": "agent_run",
+        "session_id": "ses-1",
+        "callback_session_id": None,
+        "callback_status": None,
+        "completed_at": "2026-12-30T12:00:00Z",
+        "cancel_requested": 0,
+        "metadata_json": "{}",
+    }
+    # Ordinary succeeded agent_run without callback/notice/cancel
+    assert _routed(base_terminal) == {
+        RuntimeWorkLane.REQUESTS,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
+    }
+    # Terminal agent_run with pending callback
+    assert _routed({**base_terminal, "callback_session_id": "ses-parent", "callback_status": "pending"}) == {
+        RuntimeWorkLane.REQUESTS,
+        RuntimeWorkLane.RUN_CALLBACKS,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
+    }
+    # After callback is sent, re-emitting terminal row does not re-wake RUN_CALLBACKS
+    assert _routed({**base_terminal, "callback_session_id": "ses-parent", "callback_status": "sent"}) == {
+        RuntimeWorkLane.REQUESTS,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
+    }
+    # Terminal failed run with pending owed_failure_notice wakes FAILURE_NOTICES
+    assert _routed(
+        {
+            **base_terminal,
+            "status": "failed",
+            "metadata_json": json.dumps({"owed_failure_notice": {"state": "pending"}}),
+        }
+    ) == {
+        RuntimeWorkLane.REQUESTS,
+        RuntimeWorkLane.FAILURE_NOTICES,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
+    }
+    # Terminal failed run with outage_action_summary wakes FAILURE_NOTICES even without owed_failure_notice
+    assert _routed(
+        {
+            **base_terminal,
+            "status": "failed",
+            "metadata_json": json.dumps({"outage_action_summary": "ep-1"}),
+        }
+    ) == {
+        RuntimeWorkLane.REQUESTS,
+        RuntimeWorkLane.FAILURE_NOTICES,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
+    }
+    # After failure notice is marked sent, does not re-wake FAILURE_NOTICES
+    assert _routed(
+        {
+            **base_terminal,
+            "status": "failed",
+            "metadata_json": json.dumps({"owed_failure_notice": {"state": "sent"}}),
+        }
+    ) == {
+        RuntimeWorkLane.REQUESTS,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
+    }
+    # Terminal command scheduled runs still wake DELEGATION_SAFETY_NET & MATTER_NEWS (own_work_queries checks live agent_runs);
+    # watch_runtime skips them.
+    assert _routed(
+        {
+            **base_terminal,
+            "run_type": "scheduled",
+            "metadata_json": json.dumps({"command": {"argv": ["echo", "hi"], "cron": "* * * * *"}}),
+        }
+    ) == {
+        RuntimeWorkLane.REQUESTS,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
+    }
+    assert _routed({**base_terminal, "run_type": "watch_runtime"}) == {RuntimeWorkLane.REQUESTS}
+    # Partial row omitting callback/metadata columns fails open on terminal status
+    assert _routed({"id": "run-partial", "status": "failed"}) == {
+        RuntimeWorkLane.REQUESTS,
+        RuntimeWorkLane.RUN_CALLBACKS,
+        RuntimeWorkLane.FAILURE_NOTICES,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
+    }
+    # Definition routing separates task vs watch while failing open on empty payload
+    assert set(_lanes_for_definition_event(default_def_lanes, {"definition_type": "watch"})) == {
+        RuntimeWorkLane.WATCH_DEFINITIONS,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+    }
+    assert set(_lanes_for_definition_event(default_def_lanes, {"definition_type": "task"})) == {
+        RuntimeWorkLane.TASK_DEFINITIONS,
+        RuntimeWorkLane.DELEGATION_SAFETY_NET,
+    }
+    assert set(_lanes_for_definition_event(default_def_lanes, {})) == set(default_def_lanes)
 
 
 @pytest.mark.anyio

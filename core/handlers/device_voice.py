@@ -7,6 +7,7 @@ import base64
 import binascii
 from html.parser import HTMLParser
 import io
+import json
 import re
 import time
 from urllib.parse import urlsplit
@@ -16,9 +17,16 @@ import aiohttp
 from markdown_it import MarkdownIt
 
 from core.control_requests import ControlRequest, failure, result
+from core.handlers import device_prompt_cache as cache
 
 MAX_AUDIO_BYTES = 2_000_000
 MAX_SPEECH_CHARS = 120
+MAX_VOICE_ERROR_BYTES = 1024
+VOICE_ERROR_READ_SECONDS = 1
+VOICE_SERVICE_MESSAGES = {
+    "voice_not_configured": "voiceNotConfigured",
+    "voice_quota_exhausted": "voiceQuotaExhausted",
+}
 
 
 VOICE_FAILURE_REASONS = {
@@ -32,10 +40,10 @@ VOICE_FAILURE_REASONS = {
 
 
 class VoiceUpstreamFailure(ValueError):
-    """Keep the public reason stable; private diagnostics carry no upstream text."""
+    """Only fixed reasons and bounded diagnostics cross the private IPC boundary."""
 
-    def __init__(self, detail: int | str):
-        super().__init__("voice_upstream_unavailable")
+    def __init__(self, detail: int | str, *, reason: str = "voice_upstream_unavailable"):
+        super().__init__(reason)
         self.detail = detail
 
 
@@ -46,8 +54,75 @@ def _failure(controller, code: str, key: str) -> dict:
     return failure(code, t("device." + key, language))
 
 
+async def _cloud_audio_failure(response: aiohttp.ClientResponse, action: str) -> VoiceUpstreamFailure:
+    status = response.status
+    generic = VoiceUpstreamFailure(status)
+    if status not in (503, 429) or response.content_type != "application/json":
+        return generic
+    if response.content_length is not None and response.content_length > MAX_VOICE_ERROR_BYTES:
+        return generic
+    async def read_body():
+        data = bytearray()
+        async for chunk in response.content.iter_chunked(MAX_VOICE_ERROR_BYTES):
+            if len(data) + len(chunk) > MAX_VOICE_ERROR_BYTES:
+                return None
+            data.extend(chunk)
+        return data
+
+    # The status is already known. A slow or broken body cannot replace it
+    # with a network error or consume the remaining turn budget.
+    try:
+        data = await asyncio.wait_for(read_body(), VOICE_ERROR_READ_SECONDS)
+    except (asyncio.TimeoutError, aiohttp.ClientError):
+        return generic
+    if data is None:
+        return generic
+    try:
+        # Only a two-field object can match. Repeated keys cannot replace a field.
+        body = json.loads(data.decode("utf-8"), object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == 2 else None)
+    except (ValueError, RecursionError):
+        return generic
+    if status == 429 and body == {"error": "model_quota_exhausted", "code": "model_quota_exhausted"}:
+        return VoiceUpstreamFailure(status, reason="voice_quota_exhausted")
+    missing = {"transcribe": "asr_not_configured", "speech": "tts_not_configured"}.get(action)
+    if status == 503 and missing and body == {"error": missing, "code": "model_service_not_configured"}:
+        return VoiceUpstreamFailure(status, reason="voice_not_configured")
+    return generic
+
+
+def _voice_failure(controller, action: str, error: Exception) -> dict:
+    reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
+    if isinstance(error, VoiceUpstreamFailure) and action in {"transcribe", "speech"} and str(error) in VOICE_SERVICE_MESSAGES:
+        reason = str(error)
+    response = _failure(controller, "device_voice_unavailable", VOICE_SERVICE_MESSAGES.get(reason, "unavailable"))
+    if reason:
+        response["payload"]["reason"] = reason
+    if isinstance(error, VoiceUpstreamFailure) and action in {"voice_turn", "transcribe"}:
+        response["payload"]["failure_detail"] = error.detail
+    return response
+
+
 def speech_prose(text: str) -> str:
     """Project complete plain prose without code, HTML or addresses."""
+    return " ".join(" ".join(prose_blocks(text)).split())
+
+
+#: A name or a command inside a sentence, short enough to be said; anything like a program is not.
+_SAYABLE_CODE = re.compile(r"[^{}<>$|\\=;@]{1,40}")
+#: An address and no more than the address, whatever stands right beside it: ``请看https://…，谢谢``, ``See(https://…)``.
+_REST = r"""[^\s\u2e80-\uffff<>"'()\[\]{},;]*[^\s\u2e80-\uffff<>"'()\[\]{},;.:!?]"""
+_ADDRESS = re.compile(
+    rf"(?<![\w+.-])(?:[a-z][a-z0-9+.-]*://{_REST}|www\.{_REST}|(?:mailto:)?[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+    rf"|(?:[\w-]+\.)+(?:com|org|net|io|ai|dev|app|bot|cn|co|me|edu|gov)/(?:{_REST})?)", re.ASCII | re.IGNORECASE)
+
+
+def prose_blocks(text: str, *, whole: bool = False) -> list[str]:
+    """The paragraphs, headings and list items that can be spoken, each on its own, without tables, code and addresses.
+
+    A spoken answer ends at the first rule and leaves out words set as code. ``whole`` is for a message read from
+    beginning to end and loses none of its words: it goes on after a rule, an HTML tag or a lone backtick, says a short name
+    set as code, and of an address leaves out no more than the address. A bare name like ``avibe.bot`` is a word there.
+    """
     class HTMLScope(HTMLParser):
         """Track HTML across inline tokens/paragraphs without rendering it."""
 
@@ -73,6 +148,8 @@ def speech_prose(text: str) -> str:
     def without_addresses(value: str) -> str:
         # CommonMark recognizes angle-bracket autolinks, not bare addresses.
         # Filter only text leaves here; Markdown structure is already parsed.
+        if whole:
+            return _ADDRESS.sub("", value)
         for word in value.split():
             candidate = word.strip(".,;:!?。！？，、()[]{}<>\"'")
             address = "://" in candidate or "@" in candidate or candidate.casefold().startswith(("//", "www.", "mailto:"))
@@ -95,23 +172,25 @@ def speech_prose(text: str) -> str:
     allowed = {"paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open",
                "list_item_open", "blockquote_open"}
     for token in MarkdownIt("commonmark").enable("table").parse(text):
-        if token.type == "hr":
+        if token.type == "hr" and not whole:
             break
         if token.nesting == 1:
             parents.append(token.type)
         elif token.nesting == -1:
             parents.pop()
         elif token.type == "html_block":
-            html.feed(token.content)
+            if not whole:
+                html.feed(token.content)
         elif token.type == "inline" and parents and all(parent in allowed for parent in parents):
             # CommonMark treats an indented continuation without a blank line as
             # prose. Withhold that ambiguous paragraph instead of speaking code.
-            ambiguous_indent = any(line.startswith("    ") for line in token.content.expandtabs(4).splitlines())
+            ambiguous_indent = not whole and any(line.startswith("    ") for line in token.content.expandtabs(4).splitlines())
             parts: list[str] = []
             autolink = False
             for child in token.children or []:
                 if child.type == "html_inline":
-                    html.feed(child.content)
+                    if not whole:
+                        html.feed(child.content)
                 elif child.type == "link_open":
                     autolink = child.markup == "autolink"
                 elif child.type == "link_close":
@@ -121,14 +200,16 @@ def speech_prose(text: str) -> str:
                         # An unmatched backtick is a CommonMark text token. The
                         # remainder is withheld, including subsequent emphasis.
                         prefix, marker, _ = child.content.partition("`")
-                        parts.append(without_addresses(prefix))
-                        if marker:
+                        parts.append(without_addresses(child.content.replace("`", " ") if whole else prefix))
+                        if marker and not whole:
                             break
+                    elif whole and child.type == "code_inline" and _SAYABLE_CODE.fullmatch(child.content) and "://" not in child.content:
+                        parts.append(child.content)
                     elif child.type in {"softbreak", "hardbreak", "code_inline", "image"}:
                         parts.append(" ")
             if not html.tags and not html.invalid and not ambiguous_indent:
                 prose.append("".join(parts))
-    return " ".join(" ".join(prose).split())
+    return prose
 
 
 def speech_projection(text: str) -> str:
@@ -229,16 +310,20 @@ def _wav(data: bytes, *, input_audio: bool) -> None:
         raise ValueError("invalid_audio") from exc
 
 
-async def cloud_audio(config, action: str, value: str, *, voice: str | None = None) -> dict:
+async def cloud_audio(config, action: str, value: str, *, voice: str | None = None, use: str | None = None,
+                      mp3: bool = False, prompt_key: str | None = None, runtime=None) -> dict:
     """Host-only paired-instance proxy. No credentials or upstream bodies escape.
 
     ``voice`` is whose voice reads ``value`` aloud (``core.bots.bot_voice``); without one, or where the
-    configured model has no such voice, the cloud's configured voice speaks.
+    configured model has no such voice, the cloud's configured voice speaks. ``use`` says what the speech is for where
+    the cloud holds that to a share of the month's limit; one that does not know it ignores it. ``mp3`` asks for speech as
+    MP3, which the answer's ``type`` then names; a cloud or a model that cannot give it answers with WAV as ever.
     """
     from core.audio_asr import AudioAsrService
 
     asr = AudioAsrService(config)
-    runtime = await asr.runtime_config(require_asr=action == "transcribe")
+    if runtime is None:
+        runtime = await asr.runtime_config(require_asr=action == "transcribe")
     if runtime is None:
         raise ValueError("voice_unavailable")
     if action == "transcribe":
@@ -263,8 +348,24 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
     headers = {
         "X-Vibe-Instance-Id": runtime.instance_id,
         "X-Vibe-Device-Secret": runtime.device_secret,
+        **({"X-Avibe-Speech-Use": use} if use else {}),
+        **({"Accept": "audio/mpeg"} if mp3 else {}),
     }
     until = time.monotonic() + 60
+    cached = None
+    # Only the default WAV path may reuse a managed fixed prompt, even if a
+    # client requesting MP3 ends up receiving WAV from an older service.
+    if action != "speech" or use is not None or mp3:
+        prompt_key = None
+    if prompt_key:
+        cached = await cache.load(prompt_key)
+        if cached:
+            try:
+                _wav(cached[1], input_audio=False)
+            except ValueError:
+                cached = None
+            else:
+                headers[cache.HEADER] = cached[0]
 
     async def ask(client, body):
         left = aiohttp.ClientTimeout(total=max(.001, until - time.monotonic()))
@@ -276,10 +377,19 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
             if response.status == 422 and voice:
                 # A cloud from before the voices refuses the field. Better the cloud's own voice than none.
                 response.close()
+                headers.pop(cache.HEADER, None)
+                cached = prompt_key = None
                 response = await ask(client, {"json": {"text": value}})
             async with response:
+                validators = response.headers.getall(cache.HEADER, [])
+                if (response.status == 204 and cached and validators == [cached[0]]
+                        and response.request_info.headers.getall(cache.HEADER, []) == validators
+                        and response.headers.get("Content-Length") in (None, "0")
+                        and "Transfer-Encoding" not in response.headers and not await response.read()):
+                    # No Cloud audio bytes arrived; do not invent a first-byte milestone.
+                    return {"audio": base64.b64encode(cached[1]).decode("ascii")}
                 if response.status != 200:
-                    raise VoiceUpstreamFailure(response.status)
+                    raise await _cloud_audio_failure(response, action)
                 data = bytearray()
                 first_audio_at_ns = None
                 async for chunk in response.content.iter_chunked(16384):
@@ -289,12 +399,17 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
                     if len(data) > MAX_AUDIO_BYTES:
                         raise ValueError("voice_response_too_large")
                 if action == "speech":
+                    spoken = {"audio": base64.b64encode(data).decode("ascii"), "first_audio_at_ns": first_audio_at_ns}
+                    if mp3 and response.content_type == "audio/mpeg":
+                        if not data.startswith((b"ID3", b"\xff")):
+                            raise ValueError("invalid_audio")
+                        return {**spoken, "type": "audio/mpeg"}
                     if response.content_type != "audio/wav":
                         raise ValueError("invalid_audio")
                     _wav(bytes(data), input_audio=False)
-                    return {"audio": base64.b64encode(data).decode("ascii"), "first_audio_at_ns": first_audio_at_ns}
-                import json
-
+                    if prompt_key and len(validators) == 1 and cache.VALIDATOR.fullmatch(validators[0]):
+                        await cache.save(prompt_key, validators[0], bytes(data))
+                    return spoken
                 payload = json.loads(data)
                 text = payload.get("text") if isinstance(payload, dict) else None
                 if not isinstance(text, str) or len(text) > 4000:
@@ -433,14 +548,8 @@ async def _handle_legacy_device_voice(controller, request: ControlRequest, *, ru
         response["payload"]["reason"] = "chat_interrupted"
         return response
     except (ValueError, TypeError, OSError, asyncio.TimeoutError) as error:
-        response = _failure(controller, "device_voice_unavailable", "unavailable")
         # A fixed reason helps tell why a voice step failed; never an upstream body or message.
-        reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
-        if reason:
-            response["payload"]["reason"] = reason
-        if isinstance(error, VoiceUpstreamFailure) and action in {"voice_turn", "transcribe"}:
-            response["payload"]["failure_detail"] = error.detail
-        return response
+        return _voice_failure(controller, action, error)
 
 
 async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None, peer=None) -> dict:
@@ -553,6 +662,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             conversation.unheard_request = args["request_id"] if not re.sub(r"[\s。！？,.!?，、…]", "", payload["text"]) else None
             if conversation.unheard_request:
                 payload = {**payload, "outcome": "not_heard"}
+        elif action == "speech" and set(args) == {"action", "text", "prompt_ref"}:
+            payload = await sessions.prompt_speech(peer, args["prompt_ref"], args["text"])
         elif action == "speech" and set(args) == {"action", "text"}:
             voice = await run_sync(lambda: sessions.voice(launch))
             payload = await cloud_audio(controller.config, "speech", args["text"], voice=voice)
@@ -582,10 +693,4 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             raise ValueError("invalid_device_request")
         return result({"ok": True, "kind": "device_voice", **payload})
     except (ValueError, TypeError, OSError, asyncio.TimeoutError, VoiceboxError, SurfaceError) as error:
-        response = _failure(controller, "device_voice_unavailable", "unavailable")
-        reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
-        if reason:
-            response["payload"]["reason"] = reason
-        if isinstance(error, VoiceUpstreamFailure) and action == "transcribe":
-            response["payload"]["failure_detail"] = error.detail
-        return response
+        return _voice_failure(controller, action, error)

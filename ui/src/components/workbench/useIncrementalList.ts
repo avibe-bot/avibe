@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { appShellIntersectionRoot } from '../../lib/mobileProjectsListMemory';
 
 export const DEFAULT_INCREMENTAL_INITIAL = 60;
 export const DEFAULT_INCREMENTAL_BATCH = 60;
@@ -69,7 +70,10 @@ export function useIncrementalList(
           loadMore();
         }
       },
-      { root: rootRef?.current ?? null, rootMargin: '240px 0px' },
+      // Resolve the active scroll owner (#app-shell-scroll when scrolling, else
+      // the viewport) so the 240px lookahead triggers inside the desktop shell
+      // scroll container rather than being clipped until the very bottom.
+      { root: rootRef?.current ?? appShellIntersectionRoot(), rootMargin: '240px 0px' },
     );
     observer.observe(node);
     return () => observer.disconnect();

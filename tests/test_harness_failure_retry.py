@@ -218,6 +218,7 @@ def test_harness_notice_keeps_retry_boundary_guards(isolated_state, tmp_path, ch
     dispatch.assert_not_awaited()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("step", ["tool", "steered", "steer_retried"])
 def test_a_vibey_agent_run_cut_by_a_restart_settles_from_the_continued_work(
     isolated_state, tmp_path, monkeypatch, step
@@ -265,7 +266,9 @@ def test_a_vibey_agent_run_cut_by_a_restart_settles_from_the_continued_work(
     assert request_store.claim(run.id) is not None
     started = []
 
-    async def accept(_sid, ctx, _text, **_kwargs):
+    async def accept(_sid, ctx, _text, *, managed_resume=None, logical_turn_id=None, **_kwargs):
+        if managed_resume is not None:
+            assert await manager._admit_managed_resume(logical_turn_id, managed_resume)
         started.append(ctx)
         _bind_test_native_start(engine, ctx)
 
@@ -327,8 +330,13 @@ def test_a_vibey_agent_run_cut_by_a_restart_settles_from_the_continued_work(
         return original
 
     original = asyncio.run(scenario())
-    # The next start: T2 settled the cut call, then Turn recovery.
+    # The next process has a fresh manager over the same durable rows, with
+    # none of the old process's shutdown fences. T2 settled the cut call.
     _previous_process("tool")(engine, session_id, original.turn_id)
+    manager = SessionTurnManager(controller, build_context=context)
+    manager._engine = engine
+    manager._run = accept
+    controller.session_turns = manager
     manager._active_identity = lambda *_args: None
     if step == "steer_retried":
         # Startup cannot materialize the receipt (its CAS is lost); the retry can.

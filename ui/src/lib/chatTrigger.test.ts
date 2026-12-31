@@ -132,6 +132,14 @@ describe('harnessChipLabelKey (leading-label key by source presence)', () => {
     expect(key({ author_name: null, source_session_id: null })).toBe('chat.source.harness');
   });
 
+  it("tells the Agent's own plan, and a reminder of the system's, from another Agent's words", () => {
+    expect(key({ author_name: 'agent_run', metadata: { matter: 'plan' } })).toBe('chat.source.ownPlan');
+    expect(key({ author_name: 'agent_run', metadata: { matter: 'note' } })).toBe('chat.source.reminder');
+    // The conversation it is about did not write it: its name stands beside the label, not as "From".
+    expect(key({ author_name: 'agent_run', source_session_id: 'ses_src', metadata: { matter: 'note' } })).toBe('chat.source.reminder');
+    expect(key({ author_name: 'agent_run', source_session_id: 'ses_src', metadata: { matter: 'plan' } })).toBe('chat.source.ownPlan');
+  });
+
   it('labels Vault callbacks separately from Agent callbacks', () => {
     const metadata = {
       source_kind: 'callback',

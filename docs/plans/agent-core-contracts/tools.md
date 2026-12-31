@@ -119,8 +119,8 @@ Known limits, kept as they are:
 
 ## 4. `edit`
 
-Description: `Edit a single file using exact text replacement. Every edits[].oldText must match a unique,
-non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into
+Description: `Edit a single file using exact text replacement. Batch multiple disjoint edits in one file into a single
+call with multiple entries in edits[]. If two changes affect the same block or nearby lines, merge them into
 one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant
 changes.`
 
@@ -422,7 +422,7 @@ How the files are read:
 
 **Where they enter.** A `<project_context>` section of the system prompt. It comes after the Agent's head (preamble,
 guidelines) and product-static Avibe working principles (`base-capabilities-intro`, `agent-working-principles`, and
-`gpt-reporting-prompt` on OpenAI models), and before the remaining Avibe sections:
+the section of the model's family, if it has one: `FAMILY_SECTIONS` in `core/prompt_registry.py`), and before the remaining Avibe sections:
 
 ```text
 <project_context>

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
 import secrets
+import sqlite3
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Mapping
 
-from sqlalchemy import Connection, and_, func, or_, select, update
+from sqlalchemy import Connection, and_, case, func, or_, select, text as sql_text, update
 from sqlalchemy.exc import OperationalError
 
 from config import paths
@@ -332,21 +336,426 @@ def is_bot_session_id(session_id: Any) -> bool:
     return str(session_id or "").startswith(BOT_SESSION_ID_PREFIX)
 
 
+PROMOTED_BOTS_GEN_KEY = "bots.promoted.gen"
+_PROMOTED_GEN_SQL = (
+    f"SELECT value_json FROM state_meta WHERE key = '{PROMOTED_BOTS_GEN_KEY}' LIMIT 1"
+)
+_PROMOTED_BINDINGS_SQL = (
+    "SELECT json_extract(metadata_json, '$.bot.session_id'), json_extract(metadata_json, '$.bot.handle') "
+    "FROM agents "
+    "WHERE archived_at IS NULL AND json_valid(metadata_json) = 1 "
+    "AND json_extract(metadata_json, '$.bot.session_id') IS NOT NULL"
+)
+_PROBE_UNAVAILABLE = object()
+
+
+def bump_promoted_bots_gen(conn: Connection) -> None:
+    """Advance the cross-process promoted-Bot generation marker inside the caller's write transaction."""
+    try:
+        conn.execute(
+            sql_text(
+                "INSERT INTO state_meta (key, value_json, updated_at) VALUES (:key, '1', :now) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value_json = CAST(COALESCE(NULLIF(value_json, ''), '0') AS INTEGER) + 1, "
+                "updated_at = excluded.updated_at"
+            ),
+            {"key": PROMOTED_BOTS_GEN_KEY, "now": utc_now_iso()},
+        )
+    except OperationalError:
+        # Minimal unit-test schemas without state_meta stay compatible.
+        pass
+
+
+class _PromotedBotProbe:
+    """Lightweight read-only sqlite3 handle tracking promoted-chat Bot ``session_id -> handle``.
+
+    On ``PRAGMA data_version`` advance, does a single primary-key lookup on
+    ``state_meta['bots.promoted.gen']`` and only re-reads ``agents`` when a promotion
+    or demotion actually bumped that marker — never on ordinary message or turn commits.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        inode: tuple[int, int],
+        raw_conn: sqlite3.Connection,
+        version: int,
+        promoted_gen: str | None,
+        bindings: dict[str, str],
+    ):
+        self.path = path
+        self.inode = inode
+        self.raw_conn = raw_conn
+        self.data_version = version
+        self.promoted_gen = promoted_gen
+        self.bindings = bindings
+        self._lock = Lock()
+        self._closed = False
+
+    @staticmethod
+    def _read_gen(raw_conn: sqlite3.Connection) -> tuple[bool, str | None]:
+        try:
+            row = raw_conn.execute(_PROMOTED_GEN_SQL).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return False, None
+            raise
+        if row is None or row[0] is None:
+            return True, None
+        return True, str(row[0])
+
+    @classmethod
+    def open(cls, path: Path) -> "_PromotedBotProbe | None":
+        try:
+            st = path.stat()
+            inode = (st.st_dev, st.st_ino)
+            raw_conn = sqlite3.connect(
+                f"{path.as_uri()}?mode=ro",
+                uri=True,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+        except (OSError, sqlite3.Error):
+            return None
+        try:
+            raw_conn.execute("PRAGMA query_only = ON")
+            raw_conn.execute("PRAGMA cache_size = 0")
+            raw_conn.execute("PRAGMA busy_timeout = 0")
+            ver_row = raw_conn.execute("PRAGMA data_version").fetchone()
+            if ver_row is None:
+                raw_conn.close()
+                return None
+            version = int(ver_row[0])
+            _, promoted_gen = cls._read_gen(raw_conn)
+            bindings = cls._read_bindings(raw_conn)
+            return cls(path, inode, raw_conn, version, promoted_gen, bindings)
+        except sqlite3.Error:
+            try:
+                raw_conn.close()
+            except Exception:
+                pass
+            return None
+
+    @staticmethod
+    def _read_bindings(raw_conn: sqlite3.Connection) -> dict[str, str]:
+        try:
+            rows = raw_conn.execute(_PROMOTED_BINDINGS_SQL).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {}
+            raise
+        result: dict[str, str] = {}
+        for row in rows:
+            if not row or len(row) < 2:
+                continue
+            sid = row[0].strip() if isinstance(row[0], str) else ""
+            handle = row[1].strip() if isinstance(row[1], str) else ""
+            if sid and handle:
+                result[sid] = handle
+        return result
+
+    def lookup(self, session_id: str) -> Any:
+        """Return handle if promoted, ``None`` if not promoted, or ``_PROBE_UNAVAILABLE`` on lock/inode change."""
+        with self._lock:
+            if self._closed:
+                return _PROBE_UNAVAILABLE
+            try:
+                st = self.path.stat()
+                if (st.st_dev, st.st_ino) != self.inode:
+                    return _PROBE_UNAVAILABLE
+                ver_row = self.raw_conn.execute("PRAGMA data_version").fetchone()
+                if ver_row is None:
+                    return _PROBE_UNAVAILABLE
+                version = int(ver_row[0])
+                if version != self.data_version:
+                    has_gen_table, gen = self._read_gen(self.raw_conn)
+                    if not has_gen_table or gen != self.promoted_gen:
+                        self.bindings = self._read_bindings(self.raw_conn)
+                        self.promoted_gen = gen
+                    self.data_version = version
+                return self.bindings.get(session_id)
+            except (OSError, sqlite3.Error):
+                return _PROBE_UNAVAILABLE
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self.raw_conn.close()
+            except Exception:
+                pass
+
+
+_promoted_bot_lock = Lock()
+_promoted_probes: dict[str, _PromotedBotProbe] = {}
+_memory_promoted_bindings: dict[str, dict[str, str]] = {}
+
+
+def _promoted_file_path(engine_or_conn: Any) -> Path | None:
+    if isinstance(engine_or_conn, Path):
+        try:
+            return engine_or_conn.expanduser().resolve()
+        except OSError:
+            return engine_or_conn.expanduser().absolute()
+    engine = getattr(engine_or_conn, "engine", engine_or_conn)
+    url = getattr(engine, "url", None)
+    database = getattr(url, "database", None) if url is not None else None
+    if not database or database == ":memory:":
+        return None
+    try:
+        return Path(database).expanduser().resolve()
+    except OSError:
+        return Path(database).expanduser().absolute()
+
+
+def _memory_cache_key(engine_or_conn: Any) -> str:
+    engine = getattr(engine_or_conn, "engine", engine_or_conn)
+    return f"mem:{id(engine)}"
+
+
+def _prime_memory_promoted_bindings(engine_or_conn: Any, key: str) -> dict[str, str]:
+    from storage.models import agents
+
+    found: dict[str, str] = {}
+    valid = case((func.json_valid(agents.c.metadata_json) == 1, agents.c.metadata_json), else_="{}")
+    explicit = func.json_extract(valid, "$.bot.session_id")
+    handle = func.json_extract(valid, "$.bot.handle")
+    stmt = select(explicit, handle).where(agents.c.archived_at.is_(None), explicit.is_not(None))
+    try:
+        # Reuse an active Connection directly so in-memory StaticPool connections never open
+        # a nested checkout whose exit rollback destroys an outer SQLite SAVEPOINT.
+        if isinstance(engine_or_conn, Connection):
+            rows = engine_or_conn.execute(stmt).all()
+        else:
+            with engine_or_conn.connect() as conn:
+                rows = conn.execute(stmt).all()
+        for sid, h in rows:
+            if isinstance(sid, str) and sid.strip() and isinstance(h, str) and h.strip():
+                found[sid.strip()] = h.strip()
+    except OperationalError:
+        found = {}
+    with _promoted_bot_lock:
+        _memory_promoted_bindings[key] = found
+        return dict(found)
+
+
+def _lookup_promoted_handle(engine_or_conn: Any, session_id: str) -> Any:
+    """Return promoted handle (str), ``None`` (definitely not promoted), or ``_PROBE_UNAVAILABLE``."""
+    path = _promoted_file_path(engine_or_conn)
+    if path is None:
+        key = _memory_cache_key(engine_or_conn)
+        with _promoted_bot_lock:
+            known = _memory_promoted_bindings.get(key)
+        if known is None:
+            known = _prime_memory_promoted_bindings(engine_or_conn, key)
+        return known.get(session_id)
+
+    key = str(path)
+    with _promoted_bot_lock:
+        probe = _promoted_probes.get(key)
+    if probe is not None:
+        hit = probe.lookup(session_id)
+        if hit is not _PROBE_UNAVAILABLE:
+            return hit
+        with _promoted_bot_lock:
+            if _promoted_probes.get(key) is probe:
+                _promoted_probes.pop(key, None)
+        probe.close()
+
+    if not path.is_file():
+        return _PROBE_UNAVAILABLE
+    opened = _PromotedBotProbe.open(path)
+    if opened is None:
+        return _PROBE_UNAVAILABLE
+    with _promoted_bot_lock:
+        prev = _promoted_probes.get(key)
+        _promoted_probes[key] = opened
+    if prev is not None and prev is not opened:
+        prev.close()
+    return opened.lookup(session_id)
+
+
+def may_be_bot_session(engine_or_conn: Any, session_id: Any) -> bool:
+    """Fast cross-process check: True for ``ses_*`` or any currently promoted chat id, fail-closed on lock/error."""
+    text = str(session_id or "")
+    if not text or is_partner_topic(text):
+        return False
+    if is_bot_session_id(text):
+        return True
+    hit = _lookup_promoted_handle(engine_or_conn, text)
+    return hit is _PROBE_UNAVAILABLE or hit is not None
+
+
+def note_promoted_bot_committed(engine_or_conn: Any, session_id: str, handle: str = "") -> None:
+    if not session_id:
+        return
+    if _promoted_file_path(engine_or_conn) is not None:
+        return
+    key = _memory_cache_key(engine_or_conn)
+    with _promoted_bot_lock:
+        known = _memory_promoted_bindings.get(key)
+        if known is not None and handle:
+            known[session_id] = handle
+
+
+def forget_promoted_bot_committed(engine_or_conn: Any, session_id: str, handle: str = "") -> None:
+    if not session_id:
+        return
+    if _promoted_file_path(engine_or_conn) is not None:
+        return
+    key = _memory_cache_key(engine_or_conn)
+    with _promoted_bot_lock:
+        known = _memory_promoted_bindings.get(key)
+        if known is not None:
+            known.pop(session_id, None)
+
+
+def invalidate_promoted_bot_cache(engine_or_conn: Any = None) -> None:
+    """Close and evict cached read-only promoted-Bot probes (e.g. before offline DB move/restore)."""
+    to_close: list[_PromotedBotProbe] = []
+    with _promoted_bot_lock:
+        if engine_or_conn is None:
+            to_close.extend(_promoted_probes.values())
+            _promoted_probes.clear()
+            _memory_promoted_bindings.clear()
+        else:
+            path = _promoted_file_path(engine_or_conn)
+            if path is not None:
+                probe = _promoted_probes.pop(str(path), None)
+                if probe is not None:
+                    to_close.append(probe)
+            else:
+                _memory_promoted_bindings.pop(_memory_cache_key(engine_or_conn), None)
+    for probe in to_close:
+        probe.close()
+
+
+atexit.register(invalidate_promoted_bot_cache)
+
+
 def _bot_handle_column():
     from storage.models import agents
 
     return func.json_extract(agents.c.metadata_json, "$.bot.handle")
 
 
+def _bot_session_id_column():
+    from storage.models import agents
+
+    valid = case((func.json_valid(agents.c.metadata_json) == 1, agents.c.metadata_json), else_="{}")
+    explicit = func.json_extract(valid, "$.bot.session_id")
+    handle = func.json_extract(valid, "$.bot.handle")
+    return func.coalesce(func.nullif(explicit, ""), BOT_SESSION_ID_PREFIX + handle)
+
+
 def bot_session_ids(conn: Connection) -> set[str]:
-    """Every Bot's Session id, removed Bots' included: ``ses_main`` and ``ses_<handle>`` of each Bot record."""
+    """Every Bot's Session id, removed Bots' included: ``ses_main``, ``ses_<handle>``, and promoted chat ids."""
 
     from storage.models import agents
 
-    handles = conn.execute(select(_bot_handle_column()).select_from(agents).where(_bot_handle_column().is_not(None)))
-    return {MAIN_BOT_SESSION_ID} | {
-        f"{BOT_SESSION_ID_PREFIX}{handle}" for handle in handles.scalars() if isinstance(handle, str) and handle
-    }
+    rows = conn.execute(select(_bot_session_id_column()).select_from(agents).where(_bot_handle_column().is_not(None)))
+    return {MAIN_BOT_SESSION_ID} | {sid for sid in rows.scalars() if isinstance(sid, str) and sid}
+
+
+def _explicit_bot_binding(conn: Connection, session_id: str) -> tuple[str, Any] | None:
+    """Resolve ``(handle, archived_at)`` from the Session row's own ``agent_id`` via PK lookups only.
+
+    Checked before any ``ses_<handle>`` prefix heuristic so an ordinary chat whose historical id
+    happened to start with ``ses_`` (e.g. ``ses_vibey``) resolves to its promoted partner handle.
+    """
+    from storage.models import agents
+
+    try:
+        sess = conn.execute(
+            select(
+                agent_sessions.c.agent_id,
+                func.json_extract(
+                    case((func.json_valid(agent_sessions.c.metadata_json) == 1, agent_sessions.c.metadata_json), else_="{}"),
+                    f"$.{MAIN_SESSION_METADATA_KEY}",
+                ),
+            )
+            .where(agent_sessions.c.id == session_id)
+            .limit(1)
+        ).first()
+        if not sess or sess[1] != BOT_SESSION_METADATA_VALUE or not sess[0]:
+            return None
+        ag = conn.execute(
+            select(agents.c.metadata_json, agents.c.archived_at)
+            .where(agents.c.id == sess[0])
+            .limit(1)
+        ).first()
+    except OperationalError:
+        return None
+    if not ag or not isinstance(ag[0], str) or not ag[0]:
+        return None
+    try:
+        bot_record = json.loads(ag[0]).get("bot")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(bot_record, dict):
+        return None
+    handle = str(bot_record.get("handle") or "").strip()
+    if not handle:
+        return None
+    expected_sid = str(bot_record.get("session_id") or "").strip() or f"{BOT_SESSION_ID_PREFIX}{handle}"
+    return (handle, ag[1]) if expected_sid == session_id else None
+
+
+def bot_handle_for_session(conn: Connection, session_id: Any) -> str | None:
+    """Resolve the Bot handle for ``session_id``, supporting both ``ses_<handle>`` and promoted chat ids.
+
+    For ordinary (non-``ses_*``) ids, uses a direct primary-key check on the caller's open connection
+    (no probe or ``agents`` scan). For ``ses_*`` ids, checks the generation-gated promoted map first
+    so promoted ``ses_*`` chats resolve to their new handle while synthetic ``ses_*`` stays zero-SQL.
+    """
+    text = str(session_id or "")
+    if not text or is_partner_topic(text):
+        return None
+    if text == MAIN_BOT_SESSION_ID:
+        return "main"
+    if is_bot_session_id(text):
+        promoted = _lookup_promoted_handle(conn, text)
+        if isinstance(promoted, str):
+            return promoted
+        if promoted is _PROBE_UNAVAILABLE:
+            binding = _explicit_bot_binding(conn, text)
+            if binding is not None:
+                return binding[0]
+        return text[len(BOT_SESSION_ID_PREFIX):] or None
+    binding = _explicit_bot_binding(conn, text)
+    return binding[0] if binding is not None else None
+
+
+def bot_session_id_for_handle(conn: Connection, handle: Any) -> str:
+    """Resolve the permanent Session id for ``handle``, falling back to ``ses_<handle>``.
+
+    Reads ``agents`` directly via its unique ``normalized_name`` index so cross-process
+    promotions and removals are visible immediately without per-process cache staleness.
+    """
+    from storage.models import agents
+
+    text = str(handle or "").strip()
+    if not text:
+        return ""
+    if text == "main":
+        return MAIN_BOT_SESSION_ID
+    try:
+        kept = conn.execute(
+            select(func.json_extract(agents.c.metadata_json, "$.bot.session_id"))
+            .where(
+                agents.c.normalized_name == text,
+                agents.c.archived_at.is_(None),
+                func.json_valid(agents.c.metadata_json) == 1,
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+    except OperationalError:
+        kept = None
+    if isinstance(kept, str) and kept.strip():
+        return kept.strip()
+    return f"{BOT_SESSION_ID_PREFIX}{text}"
 
 
 SYSTEM_BOT_HANDLES = frozenset({"memory", "ops"})
@@ -360,13 +769,14 @@ def _visible_bot_sessions(*, include_other_backends=False):
     from storage.models import agents
 
     handle = _bot_handle_column()
+    bot_sid = _bot_session_id_column()
     kind = func.json_extract(agent_sessions.c.metadata_json, f"$.{MAIN_SESSION_METADATA_KEY}")
     main = agent_sessions.c.id == MAIN_BOT_SESSION_ID
     return (
         select(agent_sessions.c.id, agents.c.id.label("bot_agent_id"))
         .select_from(agent_sessions.join(agents, agents.c.id == agent_sessions.c.agent_id))
         .where(
-            agent_sessions.c.id == BOT_SESSION_ID_PREFIX + handle,
+            agent_sessions.c.id == bot_sid,
             handle != "",
             handle.not_in(SYSTEM_BOT_HANDLES),
             agent_sessions.c.scope_id.is_(None),
@@ -411,10 +821,82 @@ def visible_bot_backends(conn: Connection, agent_ids: set[str]) -> dict[str, str
 
 
 def visible_bot_session_agent_id(conn: Connection, session_id: Any) -> str | None:
-    if not is_bot_session_id(session_id):
+    from storage.models import agents
+
+    if not isinstance(session_id, str) or not session_id or is_partner_topic(session_id):
         return None
-    row = conn.execute(_visible_bot_sessions().where(agent_sessions.c.id == session_id)).first()
-    return row.bot_agent_id if row else None
+    try:
+        sess = conn.execute(
+            select(
+                agent_sessions.c.agent_id,
+                agent_sessions.c.scope_id,
+                agent_sessions.c.status,
+                agent_sessions.c.visibility,
+                agent_sessions.c.agent_backend,
+                agent_sessions.c.metadata_json,
+            )
+            .where(agent_sessions.c.id == session_id)
+            .limit(1)
+        ).first()
+    except OperationalError:
+        return None
+    if (
+        sess is None
+        or not sess.agent_id
+        or sess.scope_id is not None
+        or sess.status != "active"
+        or sess.visibility != "foreground"
+        or sess.agent_backend != "vibey"
+    ):
+        return None
+    try:
+        sess_meta = json.loads(sess.metadata_json) if isinstance(sess.metadata_json, str) and sess.metadata_json else {}
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(sess_meta, dict):
+        return None
+    kind = sess_meta.get(MAIN_SESSION_METADATA_KEY)
+    is_main = session_id == MAIN_BOT_SESSION_ID
+    if is_main:
+        if kind != MAIN_SESSION_METADATA_VALUE:
+            return None
+    elif kind != BOT_SESSION_METADATA_VALUE:
+        return None
+    try:
+        ag = conn.execute(
+            select(
+                agents.c.id,
+                agents.c.backend,
+                agents.c.enabled,
+                agents.c.archived_at,
+                agents.c.source,
+                agents.c.metadata_json,
+            )
+            .where(agents.c.id == sess.agent_id)
+            .limit(1)
+        ).first()
+    except OperationalError:
+        return None
+    if ag is None or ag.backend != "vibey" or not ag.enabled or ag.archived_at is not None:
+        return None
+    try:
+        ag_meta = json.loads(ag.metadata_json) if isinstance(ag.metadata_json, str) and ag.metadata_json else {}
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(ag_meta, dict):
+        return None
+    bot_record = ag_meta.get("bot")
+    if not isinstance(bot_record, dict) or bot_record.get("removed_at") is not None:
+        return None
+    handle = bot_record.get("handle")
+    if not isinstance(handle, str) or not handle or handle in SYSTEM_BOT_HANDLES:
+        return None
+    expected_sid = str(bot_record.get("session_id") or "").strip() or f"{BOT_SESSION_ID_PREFIX}{handle}"
+    if expected_sid != session_id:
+        return None
+    if is_main and not (ag.source == "builtin" and ag_meta.get("builtin_bot") == "main"):
+        return None
+    return str(ag.id)
 
 
 def hidden_bot_session_ids(conn: Connection, *, can_read: bool) -> set[str]:
@@ -424,21 +906,33 @@ def hidden_bot_session_ids(conn: Connection, *, can_read: bool) -> set[str]:
 
 
 def is_bot_session(conn: Connection, session_id: Any) -> bool:
-    """Whether a Bot owns this Session (``docs/plans/bots.md`` D2): ``ses_main``, or ``ses_<handle>`` of a Bot record.
+    """Whether a Bot owns this Session (``docs/plans/bots.md`` D2): ``ses_main``, ``ses_<handle>``, or a kept chat id.
 
-    A removed Bot's Session still counts: it is kept, hidden, for the Bot to reconnect to. Only ids in the Bots'
-    namespace reach the catalog, so every other Session pays nothing for the check.
+    A removed Bot's Session still counts: it is kept, hidden, for the Bot to reconnect to. A promoted chat whose Bot
+    went back to an ordinary chat drops its ``$.bot.session_id`` binding so it is no longer a Bot Session.
+    Checks cross-process promoted bindings first so promoted ``ses_*`` chats match their new handle with zero extra
+    SQL on ordinary ``ses_*`` paths, and ordinary Sessions never scan ``agents`` or break on minimal DBs.
     """
 
     from storage.models import agents
 
     text = str(session_id or "")
-    if not is_bot_session_id(text):
+    if not text or is_partner_topic(text):
         return False
     if text == MAIN_BOT_SESSION_ID:
         return True
-    handle = text[len(BOT_SESSION_ID_PREFIX):]
-    return conn.execute(select(agents.c.id).where(_bot_handle_column() == handle).limit(1)).first() is not None
+    if is_bot_session_id(text):
+        promoted = _lookup_promoted_handle(conn, text)
+        if isinstance(promoted, str):
+            return True
+        if promoted is _PROBE_UNAVAILABLE and _explicit_bot_binding(conn, text) is not None:
+            return True
+        handle = text[len(BOT_SESSION_ID_PREFIX):]
+        try:
+            return conn.execute(select(agents.c.id).where(_bot_handle_column() == handle).limit(1)).first() is not None
+        except OperationalError:
+            return False
+    return _explicit_bot_binding(conn, text) is not None
 
 
 def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
@@ -450,18 +944,33 @@ def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
 
     from storage.models import agents
 
-    if not is_bot_session(conn, session_id):
+    text = str(session_id or "")
+    if not text or is_partner_topic(text):
         return False
-    text = str(session_id)
     if text == MAIN_BOT_SESSION_ID:
         return True
-    handle = text[len(BOT_SESSION_ID_PREFIX):]
-    return (
-        conn.execute(
-            select(agents.c.id).where(_bot_handle_column() == handle, agents.c.archived_at.is_(None)).limit(1)
-        ).first()
-        is not None
-    )
+    if is_bot_session_id(text):
+        promoted = _lookup_promoted_handle(conn, text)
+        if isinstance(promoted, str):
+            return True
+        if promoted is _PROBE_UNAVAILABLE:
+            binding = _explicit_bot_binding(conn, text)
+            if binding is not None:
+                return binding[1] is None
+        handle = text[len(BOT_SESSION_ID_PREFIX):]
+        try:
+            return (
+                conn.execute(
+                    select(agents.c.id)
+                    .where(_bot_handle_column() == handle, agents.c.archived_at.is_(None))
+                    .limit(1)
+                ).first()
+                is not None
+            )
+        except OperationalError:
+            return False
+    binding = _explicit_bot_binding(conn, text)
+    return binding is not None and binding[1] is None
 
 
 def session_is_runtime_owned(*, session_id: Any, visibility: Any = None) -> bool:
@@ -939,6 +1448,87 @@ def insert_superseded_native_snapshot(
 #: While it stays, a bind of the replaced native or from another backend is refused.
 BACKEND_HANDOFF_METADATA_KEY = "backend_handoff"
 _BACKEND_HANDOFF_FIELDS = ("id", "from_backend", "from_native", "to_backend", "switched_at")
+
+
+#: Where a session's program keeps its native conversation: the folder in which it was seen (``native_store_identity``).
+NATIVE_STORE_METADATA_KEY = "native_store"
+
+
+def native_store_identity(folder: str | os.PathLike[str]) -> str:
+    """This very folder: another home has another path, and what stands where a disk is missing another number."""
+
+    return f"{os.path.realpath(folder)}|{os.stat(folder).st_ino}"
+
+
+def native_of(conn: Connection, session_id: str, backend: str) -> str:
+    return str(conn.scalar(select(agent_sessions.c.native_session_id).where(
+        agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == backend)) or "")
+
+
+def keep_native_store(conn: Connection, session_id: str, backend: str, native_session_id: str, store: str) -> None:
+    """Only on the binding it was seen for. The caller holds the write lock."""
+
+    row = conn.execute(select(agent_sessions.c.metadata_json).where(
+        agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == backend,
+        agent_sessions.c.native_session_id == native_session_id, agent_sessions.c.status != "archived")).first()
+    kept = {"native": native_session_id, "store": store}
+    metadata = decode_metadata_object(row[0]) if row is not None else None
+    if metadata is not None and metadata.get(NATIVE_STORE_METADATA_KEY) != kept:
+        _write_session_metadata(conn, session_id, metadata | {NATIVE_STORE_METADATA_KEY: kept})
+
+
+def leave_lost_native(conn: Connection, session_id: str, *, backend: str, native_session_id: str, store: str) -> bool:
+    """Free a session of a native conversation its backend has lost, and owe the next turn Avibe's own record.
+
+    As a switch of the backend does, only that the backend stays. The lost binding is
+    kept in an archived row. Refused, and nothing is changed, where that conversation was
+    not seen in ``store``, the row holds another native by now, or it is a partner's: a partner has its own memory and its own
+    way back. The caller holds the write lock.
+    """
+
+    row = conn.execute(select(agent_sessions).where(agent_sessions.c.id == str(session_id))).mappings().first()
+    if (
+        row is None
+        or row["status"] == "archived"
+        or str(row["agent_backend"] or "") != backend
+        or not native_session_id
+        or row["native_session_id"] != native_session_id
+        or decode_metadata_object(row["metadata_json"]).get(NATIVE_STORE_METADATA_KEY) != {"native": native_session_id, "store": store}
+        or is_bot_session(conn, session_id)
+    ):
+        return False
+    now = utc_now_iso()
+    insert_superseded_native_snapshot(
+        conn, row, now=now,
+        binding={"active_session_id": str(session_id), "replaced_at": now, "reason": "native_history_gone", "to_backend": backend},
+    )
+    metadata = decode_metadata_object(row["metadata_json"])
+    # Spent when the lost native was bound; on a row without one they would fork again. And what Codex' old thread
+    # was told belongs to that thread.
+    for spent in ("fork_source_native_session_id", "fork_source_backend", "codex_prompt_strategy", NATIVE_STORE_METADATA_KEY):
+        metadata.pop(spent, None)
+    metadata[BACKEND_HANDOFF_METADATA_KEY] = {
+        "id": uuid.uuid4().hex, "from_backend": backend, "from_native": native_session_id, "to_backend": backend,
+        "switched_at": now,
+    }
+    conn.execute(
+        update(agent_sessions)
+        .where(agent_sessions.c.id == str(session_id))
+        .values(native_session_id="", updated_at=now,
+                metadata_json=json.dumps(metadata, separators=(",", ":"), ensure_ascii=False))
+    )
+    return True
+
+
+def not_left_behind(native_session_id: str) -> Any:
+    """For the UPDATE that binds: the row has not left this very native meanwhile. A read before it reserves nothing."""
+
+    metadata = agent_sessions.c.metadata_json
+    left = case(
+        (func.json_valid(metadata) == 1, func.json_extract(metadata, f"$.{BACKEND_HANDOFF_METADATA_KEY}.from_native")),
+        else_=None,
+    )
+    return func.coalesce(left, "") != native_session_id
 
 
 def pending_backend_handoff(metadata: Any) -> dict[str, Any] | None:

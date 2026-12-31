@@ -18,6 +18,8 @@ from modules.agents.native_sessions.base import build_resume_preview
 from modules.agents.claude_process_reaper import (
     AVIBE_CLAUDE_PROCESS_OWNER_ENV,
     AVIBE_CLAUDE_SESSION_OWNER,
+    claude_commands,
+    end_commands_of_killed_claude,
     get_claude_client_pid,
     get_claude_client_returncode,
     claude_stderr_tail_section,
@@ -118,7 +120,7 @@ class ClaudeSessionNotFoundError(RuntimeError):
         return codex_words(said.replace(self.session_id, "…"))
 
 
-def _claude_transcript_gone(projects: os.PathLike[str], session_id: str) -> bool:
+def claude_transcript_gone(projects: os.PathLike[str], session_id: str) -> bool:
     """Whether no project folder holds it. Raises OSError if one could not be looked into and no other holds it."""
     hidden: OSError | None = None
     try:
@@ -1896,7 +1898,10 @@ class SessionHandler(BaseHandler):
         except Exception as exc:
             router = getattr(self.controller, "model_hub_runtime", None)
             record_failure = getattr(router, "record_native_failure", None)
-            if callable(record_failure):
+            stderr_text = "\n".join(claude_stderr_lines)
+            match = CLAUDE_NO_CONVERSATION_RE.search(stderr_text) or CLAUDE_NO_CONVERSATION_RE.search(str(exc))
+            # A conversation that is not there was never put to a model: no fault of the source.
+            if callable(record_failure) and not match:
                 try:
                     await record_failure(context, str(exc))
                 except Exception:
@@ -1914,8 +1919,6 @@ class SessionHandler(BaseHandler):
                 composite_key,
                 terminal_turn_id=terminal_turn_id or None,
             )
-            stderr_text = "\n".join(claude_stderr_lines)
-            match = CLAUDE_NO_CONVERSATION_RE.search(stderr_text) or CLAUDE_NO_CONVERSATION_RE.search(str(exc))
             if match:
                 # FAIL LOUD: a session bound to a native id that no longer resumes
                 # (cleaned up by Claude Code, or gone) surfaces the error rather than
@@ -1927,7 +1930,7 @@ class SessionHandler(BaseHandler):
 
                 projects = get_claude_home() / "projects"
                 try:
-                    gone = await read_folder(projects, lambda: _claude_transcript_gone(projects, match.group(1)))
+                    gone = await read_folder(projects, lambda: claude_transcript_gone(projects, match.group(1)))
                 except (FolderTimeout, OSError):
                     gone = False  # Not known, so nobody is told to leave the chat.
                 logger.warning("Claude session %s not found from %s; its transcript is gone: %s", match.group(1), working_path, gone)
@@ -2449,10 +2452,16 @@ class SessionHandler(BaseHandler):
         *,
         reason: str,
     ) -> None:
+        process = get_claude_client_process(client)
+        commands = []
         try:
-            await client.disconnect()
-        except Exception as e:
-            logger.error(f"Error disconnecting Claude session {composite_key}: {e}")
+            commands = await claude_commands(process)
+        finally:  # Whoever cancels the look must not leave the CLI running.
+            try:
+                await client.disconnect()
+            except Exception as e:
+                logger.error(f"Error disconnecting Claude session {composite_key}: {e}")
+        await end_commands_of_killed_claude(process, commands, logger=logger)
         logger.info(
             "Cleaned up Claude session %s reason=%s client_identity=%s",
             composite_key,

@@ -126,6 +126,7 @@ from vibe.ui_workspace_routes import (
 )
 from vibe.ui_agents_bots_routes import register_agents_bots_routes
 from vibe.ui_asr_routes import register_asr_routes
+from vibe.ui_read_aloud_routes import register_read_aloud_routes
 from vibe.ui_chat_open_routes import register_chat_open_routes
 from vibe.ui_media_preview_routes import register_media_preview_routes
 from vibe.ui_backend_routes import register_backend_routes
@@ -432,6 +433,7 @@ register_backend_routes(app)
 register_agents_bots_routes(app)
 register_web_push_routes(app)
 register_asr_routes(app)
+register_read_aloud_routes(app)
 register_chat_open_routes(app)
 register_media_preview_routes(app)
 
@@ -3540,7 +3542,7 @@ def enforce_project_role_capabilities():
     context = getattr(g, "authorization_context", None)
     resource = _project_access_resource(request.path)
     from storage import project_access_service
-    from storage.agent_session_rows import is_bot_session, is_bot_session_id
+    from storage.agent_session_rows import is_bot_session, may_be_bot_session
 
     keeping = request.method == 'PUT' and re.fullmatch(r'/api/sessions/[^/]+/messages/[^/]+/keep', request.path)
     if resource and resource[0] in {"session", "show_page"} and is_partner_topic(resource[1]):
@@ -3557,7 +3559,7 @@ def enforce_project_role_capabilities():
             return jsonify({'code': 'not_found'}), 404
         # A topic has what the partner's main chat has. Only a copy of the partner is not offered.
         return (jsonify({"code": TOPIC_NOT_RUNNABLE}), 409) if request.path.endswith("/fork") else None
-    if context is not None and resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
+    if context is not None and resource is not None and resource[0] == "session" and may_be_bot_session(_projects_engine(), resource[1]):
         session_id = resource[1]
         suffix = "".join(f"/{rest}" for rest in request.path.split("/", 4)[4:])
         talk = suffix.split("/")[1] in _BOT_CONVERSATION if suffix else request.method in {"GET", "HEAD"}
@@ -4862,10 +4864,7 @@ async def health():
 def _web_runtime_status() -> dict:
     from vibe import runtime
 
-    payload = json.loads(runtime.render_status(detect_extra_processes=False))
-    if refusal := payload.get("startup_refusal"):
-        payload["detail"] = runtime.space_refusal_detail(refusal, _request_ui_language())
-    return payload
+    return json.loads(runtime.render_status(detect_extra_processes=False, language=_request_ui_language()))
 
 
 @app.route("/status")
@@ -6853,8 +6852,8 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
     """Found before the write begins: it waits for the lock of the settings."""
     if not message_quotes.letter_named(quote):
         return None
-    from core.bots import bot_handle_for_session_id
     from storage import rooms
+    from storage.agent_session_rows import bot_handle_for_session
     from vibe.authorization import InstanceAuthorizationError
     from vibe.mail_friends import quotable
 
@@ -6865,7 +6864,8 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
         return None
     with _projects_engine().connect() as conn:  # A letter belongs to the partner, whichever of its rooms this is.
         person = rooms.place(conn, session_id).person
-    return quotable(_projects_engine, context, message_quotes.letter_named(quote), bot_handle_for_session_id(person)) if person else None
+        handle = bot_handle_for_session(conn, person) if person else None
+    return quotable(_projects_engine, context, message_quotes.letter_named(quote), handle) if handle else None
 
 
 def _mail_friends(context, action: str, data, *, acts: bool) -> tuple[dict, int]:
@@ -9560,7 +9560,10 @@ def control():
     status["last_action"] = action
     if action == "status":
         failure = runtime.service_start_failure()
-        if failure and "startup_refusal" in failure:
+        if failure and (
+            "startup_refusal" in failure
+            or failure.get("code") == runtime.SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE
+        ):
             return jsonify({"ok": True, "action": action, "status": _web_runtime_status()})
     if action == "start":
         invoked_at = time.time()
@@ -9575,11 +9578,13 @@ def control():
                 409,
             )
         except RuntimeError:
-            failure = runtime.service_start_failure(since=invoked_at)
-            if not failure or "startup_refusal" not in failure:
+            failure = runtime.service_start_failure(since=invoked_at, language=_request_ui_language())
+            if not failure or (
+                "startup_refusal" not in failure
+                and failure.get("code") != runtime.SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE
+            ):
                 raise
-            detail = runtime.space_refusal_detail(failure["startup_refusal"], _request_ui_language())
-            return jsonify({"ok": False, "action": action, "error": detail, "status": _web_runtime_status()}), 409
+            return jsonify({"ok": False, "action": action, "error": failure["detail"], "status": _web_runtime_status()}), 409
         runtime.write_status("running", "started", service_pid, status.get("ui_pid"))
     elif action == "stop":
         runtime.write_status("stopping", "stopping", status.get("service_pid"), status.get("ui_pid"))
@@ -10043,7 +10048,10 @@ async def desktop_claim_acknowledge(starlette_request: FastAPIRequest):
         if not isinstance(pairs, tuple) or len(pairs) != 1 or pairs[0][0] != "challenge":
             return Response(status_code=400)
         admitted = await asyncio.to_thread(desktop_claim_admission.acknowledge, origin, pairs[0][1])
-        return Response(status_code=204 if admitted else 409)
+        if not admitted:
+            return Response(status_code=409)
+        # The page of this Avibe offers the choices of a login. Older Desktop shells overlook the header.
+        return Response(status_code=204, headers={"X-Avibe-Page-Choices": "1"})
 
     return await app.dispatch_native_request(starlette_request, handler, parse_json=False)
 
@@ -10105,6 +10113,34 @@ def personal_claim_start():
 @app.route("/api/remote-access/rebind", methods=["GET"])
 def rebind_status():
     return _claim_route(lambda service: jsonify(service.overview()), constrained=True)
+
+
+@app.route("/api/remote-access/rebind/sign-in", methods=["POST"])
+def sign_in_again_start():
+    """A damaged binding gets its Avibe back: a link to avibe.bot, opened by the person at this computer."""
+    from vibe.personal_claim_client import ClaimError
+    from vibe.personal_claims import sign_in_claims
+
+    def start(_service):
+        if not isinstance(request.json, dict) or set(request.json) - {"locale"}:
+            raise ClaimError("invalid_request")
+        return jsonify(sign_in_claims.start(request.json.get("locale", "en"), on_bound=_on_claim_bound)), 201
+
+    return _claim_route(start, constrained=True)
+
+
+@app.route("/api/remote-access/rebind/sign-in/<claim_id>", methods=["GET"])
+def sign_in_again_state(claim_id):
+    from vibe.personal_claims import sign_in_claims
+
+    return _claim_route(lambda _service: jsonify(sign_in_claims.state(claim_id)), constrained=True)
+
+
+@app.route("/api/remote-access/rebind/sign-in/<claim_id>/cancel", methods=["POST"])
+def sign_in_again_cancel(claim_id):
+    from vibe.personal_claims import sign_in_claims
+
+    return _claim_route(lambda _service: jsonify(sign_in_claims.cancel(claim_id)), constrained=True)
 
 
 @app.route("/api/remote-access/rebind/claims", methods=["POST"])
@@ -13588,9 +13624,13 @@ def _session_runtime_projection(
         projection["backend"] = backend
     waits = payload.get("model_recovery")
     if foreground == "running" and isinstance(waits, list) and not shared_bot:
-        # The page draws neither the provider nor the reason, so neither leaves this computer.
+        from core.handlers.model_hub.retry import ENGINE_HAS_NO_ROOM, ENGINE_MISSING
+
+        # The page draws neither the provider nor the reason, so neither leaves this computer. That the engine
+        # is still being fetched, or finds no room, is no provider's matter, and has words of its own on the page.
         projection["model_recovery"] = [
-            {**wait, "source_id": None, "reason": None} for wait in waits if isinstance(wait, dict)
+            {**wait, "source_id": None, "reason": wait.get("reason") if wait.get("reason") in {ENGINE_MISSING, ENGINE_HAS_NO_ROOM} else None}
+            for wait in waits if isinstance(wait, dict)
         ]
     return projection
 
@@ -13907,21 +13947,25 @@ MAIN_SESSION_PROTECTED_I18N_KEY = "error.bots.sessionProtected"
 
 
 def _is_bot_session(session_id: str) -> bool:
-    """Whether a Bot owns ``session_id``; only ids in the Bots' namespace read the catalog."""
-    from storage.agent_session_rows import is_bot_session, is_bot_session_id
+    """Whether a Bot owns ``session_id`` (``ses_<handle>`` or a promoted chat's kept id)."""
+    from storage.agent_session_rows import is_bot_session
 
-    if not is_bot_session_id(session_id):
-        return False
     with _projects_engine().connect() as conn:
         return is_bot_session(conn, session_id)
 
 
+def _bot_handle_for_session(session_id: str) -> str | None:
+    """Resolve the Bot handle for ``session_id``, if a Bot owns it."""
+    from storage.agent_session_rows import bot_handle_for_session
+
+    with _projects_engine().connect() as conn:
+        return bot_handle_for_session(conn, session_id)
+
+
 def _is_reserved_bot_session(session_id: str) -> bool:
     """Whether a Bot's Session is still reserved from archive: its Bot's Agent was not deleted."""
-    from storage.agent_session_rows import is_bot_session_id, is_reserved_bot_session
+    from storage.agent_session_rows import is_reserved_bot_session
 
-    if not is_bot_session_id(session_id):
-        return False
     with _projects_engine().connect() as conn:
         return is_reserved_bot_session(conn, session_id)
 #: The send refusal's copy. A SEPARATE key on purpose: "cannot be archived or modified"
@@ -14361,10 +14405,9 @@ async def sessions_update(session_id: str):
     # out-of-process DB write.
     if "model" in updatable:
         await _wake_quota_after_selection(session_id)
-    from core.bots import bot_handle_for_session_id
     from vibe.inbox_bridge import publish_bot_update
 
-    handle = bot_handle_for_session_id(session_id)
+    handle = await asyncio.to_thread(_bot_handle_for_session, session_id)
     if handle and updatable.keys() & {"model", "reasoning_effort", "speed"}:
         if await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
             return jsonify(session)
@@ -14431,10 +14474,9 @@ async def sessions_cli_activity(session_id: str):
         session = await asyncio.to_thread(read_selection)
     except LookupError:
         return jsonify({"error": "not found"}), 404
-    from core.bots import bot_handle_for_session_id
     from vibe.inbox_bridge import publish_bot_update
 
-    handle = bot_handle_for_session_id(session_id)
+    handle = await asyncio.to_thread(_bot_handle_for_session, session_id)
     if handle and await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
         return jsonify({"ok": True})
     _publish_session_update_activity(
@@ -16670,7 +16712,7 @@ async def sessions_messages_create(session_id: str):
                                             authorization_context=getattr(g, "authorization_context", None))
 
     def _current_delivery_response() -> tuple[dict, dict | None]:
-        from storage import message_deliveries
+        from storage import message_deliveries, unanswered
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
         with engine.connect() as conn:
@@ -16721,6 +16763,11 @@ async def sessions_messages_create(session_id: str):
             # An upsert of an existing notice is not new user communication.
             try:
                 broker.publish("message.updated", retry_notice)
+                with engine.connect() as conn:  # The topic he had asked in: it is being tried again.
+                    source = (message_deliveries.failure_retry_binding(current) or {}).get("source_turn_id")
+                    asked = [messages_service.get_message(conn, mid) for mid in unanswered.about(conn, source)]
+                for row in filter(None, asked):
+                    broker.publish("message.updated", row)
             except Exception:
                 logger.warning("Could not publish retry notice", exc_info=True)
         return payload, accepted
@@ -17098,10 +17145,13 @@ def sessions_mark_read(session_id: str):
             # Only this Session's badge can change. Count it on the same
             # reader/platform projection, not from UPDATE rowcount (which
             # includes other platforms and non-badge agent messages).
+            from storage.agent_session_rows import is_bot_session as _row_is_bot_session
+
             before_target = messages_service.unread_counts_by_session(
                 conn, platform="avibe", scope_ids=accessible_scope_ids,
                 topics=topics, include_marks=True,
                 hidden_session_ids=hidden_session_ids, only_session=session_id,
+                only_session_is_bot=is_bot_session_id(session_id) or _row_is_bot_session(conn, session_id),
                 include_visible_bots=authorization_context.can_read_instance,
             )
             if marking and not before_target:
@@ -17266,7 +17316,7 @@ def sessions_queue_list(session_id: str):
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>", methods=["DELETE"])
 def sessions_queue_remove(session_id: str, message_id: str):
-    """Drop a queued message or dismiss an unconfirmed input."""
+    """Drop a queued message or dismiss an unconfirmed input. ``recall=1``: only one that nobody has got, its words are used again."""
     from storage import message_deliveries, seen_messages
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
@@ -17281,7 +17331,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         if not _queue_item_for_context(conn, session_id, row, context):
             return jsonify({"removed": False})
         if row["state"] == "retired":
-            removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
+            removed = request.args.get("recall") != "1" and message_deliveries.dismiss_unconfirmed_steer(conn, row)
         elif row["state"] == "reserved" and message_deliveries.is_web_composer_input(row):
             removed = message_deliveries.retire_reserved(conn, row["session_id"], message_id, reason="queue_remove")
         else:
@@ -17294,7 +17344,10 @@ def sessions_queue_remove(session_id: str, message_id: str):
         # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
         _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
-    return jsonify({"removed": bool(removed)})
+    # ``taken``: it is on its way to the Agent or there already. Of a steer without a receipt nobody knows.
+    taken = not removed and (row["state"] in ("claimed", "pending_steer", "steering", "interrupt_waiting", "accepted")
+                             or row["state"] == "reserved" and bool(row.get("current_attempt_id")))
+    return jsonify({"removed": bool(removed), **({"taken": True} if taken else {})})
 
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
@@ -17553,7 +17606,11 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
 
-        if is_bot_session_id(session_id):
+        # Only `ses_<handle>` Bots can be hidden removed Bots for a manager; promoted chats return to
+        # ordinary visible chats on removal. Viewers must still run the Bot gate on kept Session ids.
+        if is_bot_session_id(session_id) or (
+            session_id and not is_partner_topic(session_id) and context is not None and not manages(context)
+        ):
             with _projects_engine().connect() as conn:
                 if is_bot_session(conn, session_id):
                     if visible_bot_session_agent_id(conn, session_id) is None:
@@ -17574,6 +17631,13 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
                             if data.get("type") not in TRANSCRIPT_TYPES:
                                 return False
                         return event_type in _BOT_CHAT_EVENTS and context.can_read_instance
+                elif step and context is not None and not manages(context):
+                    from storage.agent_activity_service import private_steps
+
+                    metadata = data.get("metadata")
+                    tid = metadata.get("turn_id") if isinstance(metadata, dict) else None
+                    if private_steps(conn, session_id, context, (tid,)):
+                        return False
     if context is None:
         return True
     if event_type == "show.event":
@@ -17666,6 +17730,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
             changed = True
+        if data.pop('unanswered', None) is not None:
+            # It leads to another chat; not everybody who reads this one may open that.
+            from storage import unanswered
+
+            with _projects_engine().connect() as conn:
+                unanswered.attach(conn, [data], context)
+            changed = True
         if (data.pop('reactions', None), data.pop('marks', None)) != (None, None):
             # Which one is the reader's own depends on the reader.
             with _projects_engine().connect() as conn:
@@ -17697,6 +17768,14 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
                 include_local_error_detail=_has_runtime_management_access(context),
             )
             changed = True
+        if context is not None and isinstance(data.get("scope_id"), str) and data["scope_id"]:
+            from storage.messages_service import redact_inaccessible_message_scopes
+            from vibe.authorization import AuthorizationContext
+
+            if isinstance(context, AuthorizationContext) and not manages(context):
+                with _projects_engine().connect() as conn:
+                    if redact_inaccessible_message_scopes(conn, [data], context):
+                        changed = True
         text = data.get("text")
         author = str(data.get("author") or "").strip()
         content = data.get("content") if isinstance(data.get("content"), dict) else None
@@ -17958,8 +18037,11 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             topic = is_partner_topic(data["session_id"])
             owner = manages(context)
             moved = {"event": "moved", "session_id": data["session_id"]}
+            has_project_key = "previous_project_id" in data or "project_id" in data
             with _projects_engine().connect() as conn:
                 for key in ("previous_project_id", "project_id"):
+                    if has_project_key and key not in data:
+                        continue
                     pid = data.get(key)
                     if topic and not owner and (not pid or not project_access_service.is_active_project(conn, pid)):
                         continue

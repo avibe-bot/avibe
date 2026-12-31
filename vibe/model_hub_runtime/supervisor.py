@@ -49,7 +49,7 @@ from vibe.model_hub_runtime.config import (
 from vibe.model_hub_runtime.environment import engine_subprocess_environment
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
 from config.paths import get_state_dir
-from vibe.model_hub_runtime.native_responses_projection import NativeRoute, eligible_source, instance_opted_in
+from vibe.model_hub_runtime.native_responses_projection import NativeRoute, eligible_source
 from vibe.model_hub_runtime.state import (
     EngineCredentialHelperUnavailableError,
     EngineStateError,
@@ -151,12 +151,18 @@ class EngineUnavailableError(RuntimeError):
     """The Hub path is unavailable; callers may use explicitly configured Direct mode."""
 
     def __init__(
-        self, error_key: str, *, reason: str | None = None, os_errno: int | None = None,
+        self,
+        error_key: str,
+        *,
+        reason: str | None = None,
+        os_errno: int | None = None,
+        download_failure_cause: str | None = None,
     ) -> None:
         super().__init__(error_key)
         self.error_key = error_key
         self.reason = reason
         self.os_errno = os_errno
+        self.download_failure_cause = download_failure_cause
         self.direct_mode_available = True
 
 
@@ -213,9 +219,6 @@ class EngineSupervisor:
         # Monotonic time of the last full health check the running engine passed.
         self._verified_at: float | None = None
         self._record_os_errno: int | None = None
-        # Keep each instance's policy fixed across its render, route checks and outstanding turns.
-        # The next service start samples the owner marker again; ordinary requests never stat files for it.
-        self._native_opt_in = instance_opted_in()
         self._config_generation = 0
         self._registry_bindings: RegistryBindings | None = None
         self._native_launch = ""
@@ -549,14 +552,13 @@ class EngineSupervisor:
         )
 
     @property
-    def native_responses_opted_in(self) -> bool:
-        return self._native_opt_in
-
-    @property
     def native_responses_enabled(self) -> bool:
         # Require the actual managed engine generation. No version or manifest grants support.
+        # The engine of the Avibe before this one may serve for a while; what this road asks of an engine is this one's.
         generation = self._generation
-        return self._native_opt_in and generation is not None and bool(generation.manifest_sha256)
+        if generation is None or not generation.manifest_sha256:
+            return False
+        return self.lifecycle is None or self.lifecycle.predecessor is None or generation.document() != self.lifecycle.predecessor
 
     def native_route_current(self, route: NativeRoute) -> bool:
         """Non-waiting generation fence for the event-loop handoff after an off-thread snapshot.
@@ -601,7 +603,10 @@ class EngineSupervisor:
         if binary is None:
             reason = str(managed.get("reason") or "engine_not_installed")
             raise EngineUnavailableError(
-                "models.engine.install_failed", reason=reason, os_errno=managed.get("os_errno"),
+                "models.engine.install_failed",
+                reason=reason,
+                os_errno=managed.get("os_errno"),
+                download_failure_cause=managed.get("download_failure_cause"),
             )
         install_id = Path(str(managed.get("install_dir") or binary.parent)).name
         instance_dir, runtime_secrets = self.state_store.prepare_instance(install_id)
@@ -682,6 +687,25 @@ class EngineSupervisor:
                 listening = None  # never publish a provisional listener
                 if health not in {"installing", "not_installed"}:
                     health = "down"
+            download_progress_reader = getattr(self.installer, "download_progress", None)
+            download_progress = (
+                download_progress_reader()
+                if not installed and callable(download_progress_reader)
+                else None
+            )
+            error_reason: str | None = None
+            download_failure_cause: str | None = None
+            if health == "not_installed":
+                candidate_reason = (
+                    install_state.get("reason")
+                    if install_state and isinstance(install_state.get("reason"), str)
+                    else managed.get("reason")
+                )
+                if isinstance(candidate_reason, str) and candidate_reason:
+                    error_reason = candidate_reason
+                candidate_cause = managed.get("download_failure_cause")
+                if isinstance(candidate_cause, str) and candidate_cause in {"offline", "disk_full", "other"}:
+                    download_failure_cause = candidate_cause
             return {
                 "host_platform": host_platform,
                 "manifest": deepcopy(launched["contract_manifest"]) if launched is not None else self.installer.contract_manifest(),
@@ -706,6 +730,9 @@ class EngineSupervisor:
                         if health == "not_installed" and install_state
                         else None
                     ),
+                    "error_reason": error_reason,
+                    "download_failure_cause": download_failure_cause,
+                    "download_progress": download_progress,
                 },
             }
 

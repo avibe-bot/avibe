@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Final, Mapping
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Final, Mapping
 
 if TYPE_CHECKING:
     from .provenance import HopOrigin
@@ -85,6 +85,15 @@ class VibeyStream:
         return {'x-avibe-stream-hops': value} if len(value) <= 7168 else {}
 
 
+@dataclass(frozen=True)
+class OpeningTurn:
+    """The exact Turn a gateway request belongs to, for the one question a person's message may put to a resting Source."""
+
+    # Both are looked up only where a request would be turned away: an ordinary one pays nothing.
+    opened_at: Callable[[], float | None]  # ``provenance.turn_clock``
+    began_by_person: Callable[[], Awaitable[bool]]
+
+
 class ModelHubRequest(dict[str, Any]):
     """Raw request body plus the protocol spoken by the local caller."""
 
@@ -105,8 +114,10 @@ class ModelHubRequest(dict[str, Any]):
         plain_thread_recovery: bool = False,
         vibey_stream: VibeyStream | None = None,
         short_first_byte: bool = False,
+        opening_turn: OpeningTurn | None = None,
     ) -> None:
         super().__init__(payload)
+        self.opening_turn = opening_turn
         self.vibey_stream = vibey_stream
         self.buffer_responses = buffer_responses  # gateway owns the uncommitted first stream
         self.protocol = protocol
@@ -150,6 +161,7 @@ class ModelHubRequest(dict[str, Any]):
             buffer_responses=self.buffer_responses, source_probe=self.source_probe,
             plain_thread_recovery=self.plain_thread_recovery, vibey_stream=self.vibey_stream,
             short_first_byte=self.short_first_byte if short_first_byte is None else short_first_byte,
+            opening_turn=self.opening_turn,
         )
 
 

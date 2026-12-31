@@ -695,3 +695,52 @@ def test_microphone_metadata_rejects_origin_identity_and_invalid_counts():
         )
         assert response.status_code == 400
         assert response.get_json() == {"error": "invalid_field", "field": key}
+
+
+def test_voice_telemetry_accepts_realtime_handshake_and_hedge_fields(caplog):
+    client = app.test_client()
+    with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
+        response = client.post(
+            "/api/asr/telemetry",
+            json={
+                "event": "dictation_finalized",
+                "outcome": "sent",
+                "entry": "hold",
+                "realtime": False,
+                "firstPreviewMs": 2861,
+                "stopToFinalMs": 10400,
+                "tokenMs": 14,
+                "wsOpenMs": 420,
+                "readyMs": 310,
+                "realtimeHedged": True,
+                "realtimeError": "finish_hedged",
+            },
+            headers=csrf_headers(client),
+        )
+    assert response.status_code == 200
+    _record, metric = _logged_metric(caplog)
+    assert metric["mintMs"] == 14
+    assert "tokenMs" not in metric
+    assert metric["wsOpenMs"] == 420
+    assert metric["readyMs"] == 310
+    assert metric["realtimeHedged"] is True
+    assert metric["realtimeError"] == "finish_hedged"
+
+
+def test_voice_telemetry_rejects_malformed_handshake_and_hedge_fields():
+    client = app.test_client()
+    for key, value in (
+        ("tokenMs", -1),
+        ("mintMs", -1),
+        ("wsOpenMs", True),
+        ("readyMs", "310"),
+        ("realtimeHedged", "yes"),
+        ("realtimeError", "arbitrary_secret_error"),
+    ):
+        response = client.post(
+            "/api/asr/telemetry",
+            json={"event": "dictation_finalized", "outcome": "sent", key: value},
+            headers=csrf_headers(client),
+        )
+        assert response.status_code == 400, key
+        assert response.get_json() == {"error": "invalid_field", "field": key}

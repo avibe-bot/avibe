@@ -2,7 +2,7 @@
 // `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus, X } from 'lucide-react';
+import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus, UserPlus, X } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -58,6 +58,8 @@ export interface FriendCardViewProps {
     remark?: string;
   }) => Promise<FriendsActionResult<FriendsEditOutcome>>;
   onRemoveFriend?: (id: string) => Promise<FriendsActionResult<void>>;
+  /** Where its key changed: opens the window for adding with this address. The question about the key is asked there. */
+  onAddAgain?: (address: string) => void;
   onBlockFriend?: (id: string) => Promise<FriendsActionResult<void>>;
   /** A partner on another Avibe of his own, from 「我的实例」: it has no 「移出通讯录」 and no 「拉黑」. Its one way out is about the whole Avibe: 「不是我的」.
    *  Where that Avibe's key changed (`state: "stopped"`), the card asks again: 「是我的」 goes by `onMine`. */
@@ -89,6 +91,7 @@ export function FriendCardView({
   onOpenAllLetters,
   onEditFriend,
   onRemoveFriend,
+  onAddAgain,
   onBlockFriend,
   own = null,
   keptAsFriend = null,
@@ -200,7 +203,7 @@ export function FriendCardView({
 
   const canRemoveFriend = !own && (!isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend));
   const canBlockFriend = !own && !isOwnOtherAvibe && Boolean(onBlockFriend);
-  // Where the key changed, the notice asks for 「移出通讯录」: there it stands with the notice, at hand, and
+  // Where the key changed, 「移出通讯录」 is the other answer to the notice: there it stands with it, at hand, and
   // not behind ⋯. Everywhere else it is a rare act.
   const removeAtNotice = Boolean(onRemoveFriend) && canRemoveFriend && friend.state === 'stopped';
   const removeInMenu = Boolean(onRemoveFriend) && canRemoveFriend && !removeAtNotice;
@@ -481,18 +484,21 @@ export function FriendCardView({
               </Button>
             </div>
           ) : null}
-          {removeAtNotice ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              className={CARD_BUTTON}
-              disabled={busy}
-              onClick={() => void handleRemove()}
-            >
-              <UserMinus aria-hidden="true" />
-              {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
-            </Button>
+          {!own && (onAddAgain || removeAtNotice) ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {onAddAgain ? (
+                <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={busy} onClick={() => onAddAgain(friend.address)}>
+                  <UserPlus aria-hidden="true" />
+                  {t('contacts.mailFriends.card.addAgain')}
+                </Button>
+              ) : null}
+              {removeAtNotice ? (
+                <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={busy} onClick={() => void handleRemove()}>
+                  <UserMinus aria-hidden="true" />
+                  {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </div>
       ) : null}
@@ -513,6 +519,12 @@ export function FriendCardView({
                 : t('contacts.mailFriends.card.dealingLetters', {
                     count: dealing.letters,
                   });
+              const lateLine =
+                dealing.late && dealing.late > 0
+                  ? t('contacts.mailFriends.card.dealingNotArrived', {
+                      count: dealing.late,
+                    })
+                  : null;
               return (
                 <ContactsRow
                   key={dealing.bot}
@@ -520,6 +532,7 @@ export function FriendCardView({
                   lead={<BotAvatar avatar={localBot?.avatar ?? null} name={partnerLabel} size={40} inList />}
                   title={partnerLabel}
                   line={line}
+                  subline={lateLine}
                   onSelect={onOpenLetters ? () => onOpenLetters(dealing.bot) : undefined}
                   hideChevron={!onOpenLetters}
                 />

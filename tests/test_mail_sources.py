@@ -1,5 +1,7 @@
 """Which files go along with a letter, and that what is sealed is what was summed."""
+import contextlib
 import os
+import sqlite3
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -175,3 +177,22 @@ def test_a_large_file_takes_no_room_in_memory(home):
     mail_sources.take(str(path))
     assert tracemalloc.get_traced_memory()[1] < 3 * PIECE
     tracemalloc.stop()
+
+
+def test_a_copy_of_our_database_goes_nowhere_under_any_name(tmp_path, monkeypatch):
+    """A partner makes one to look something up: every chat and the Vault's entries are in it."""
+    from storage import models
+    from storage.db import create_sqlite_engine
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    engine = create_sqlite_engine(tmp_path / "notes.txt")
+    models.metadata.create_all(engine)
+    engine.dispose()
+    with pytest.raises(MailError) as refused:
+        mail_sources.take(str(tmp_path / "notes.txt"))
+    assert refused.value.code == "file_is_ours"
+    with contextlib.closing(sqlite3.connect(tmp_path / "his.db")) as own:
+        own.execute("create table t(x)")
+    assert mail_sources.take(str(tmp_path / "his.db")).size
+    (tmp_path / "broken.db").write_bytes(b"SQLite format 3\0" + b"\xff" * 9000)  # Nothing that we could name.
+    assert mail_sources.take(str(tmp_path / "broken.db")).size == 9016

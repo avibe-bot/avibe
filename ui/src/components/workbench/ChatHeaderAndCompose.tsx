@@ -71,9 +71,11 @@ export interface ComposeProps {
   onAttachmentsChange?: (attachments: ComposerAttachment[]) => void;
   /** Declarative signal of whether the composer holds any unsent text, attachment, or voice capture. */
   onUnsentContentChange?: (hasUnsent: boolean) => void;
+  /** Fires once the composer's input is mounted and ready to take over a carried keyboard. */
+  onInputReady?: () => void;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevisions, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above, stageMedia, onAttachmentsChange, onUnsentContentChange }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevisions, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above, stageMedia, onAttachmentsChange, onUnsentContentChange, onInputReady }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -90,6 +92,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         onSend={onSend}
         busy={busy}
         sessionId={sessionId}
+        onInputReady={onInputReady}
         stageMedia={stageMedia}
         onAttachmentsChange={onAttachmentsChange}
         onUnsentContentChange={onUnsentContentChange}
@@ -337,7 +340,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   const { botForSession, botForHandle, openProfile: openBotProfile, setHideDetails } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
-  const botConversation = isBotSessionId(session.id);
+  const botConversation = isBotSessionId(session.id) || Boolean(conversationBot) || session.metadata?.kind === 'bot';
   const isBotTarget = Boolean(
     conversationBot
     || (botConversation

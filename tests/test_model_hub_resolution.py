@@ -875,6 +875,129 @@ def test_a_stalled_relay_wrapped_in_a_request_class_code_falls_back_and_cools_it
     ]
 
 
+_NAMED = 'Model "upstream-first" is not supported by any configured account in this group'
+
+
+@pytest.mark.parametrize(("status", "kind", "code", "text", "falls_back"), [
+    # The kind of a 404, as Anthropic and Google, vLLM and Moonshot spell it, about this very model.
+    (404, "not_found_error", None, _NAMED, True), (404, "not_found_error", None, "model: Upstream-First", True),
+    (404, "NotFoundError", None, _NAMED, True), (404, "resource_not_found_error", None, _NAMED, True),
+    # A code of the provider's own that names the model needs no text.
+    (400, "invalid_model", "1500", None, True), (503, "new_api_error", "model_not_available", None, True),
+    # The same kind for something else: a file, a thread the provider has dropped, or nothing named at all.
+    (404, "not_found_error", None, "File not found: file_011C", False),
+    (404, "not_found_error", None, "thread: cannot continue this thread. Send the full conversation in a new create request.", False),
+    (404, "not_found_error", None, None, False),
+    # A code that says what it was, beside the generic kind.
+    (404, "not_found_error", "previous_response_not_found", _NAMED, False), (404, "not_found_error", "thread_not_found", None, False),
+    # A bad request in kind, and in words a model that is not served, as public gateways and providers put it: OpenAI,
+    # OpenRouter, Mistral, ChatGPT; DeepSeek, Alibaba, SiliconFlow and Zhipu do not repeat the name.
+    (400, "invalid_request_error", None, 'Model "upstream-first" cannot be resolved to any platform in this composite group '
+                                         "(no explicit route or built-in detector match)", True),
+    (404, "invalid_request_error", None, _NAMED, True), (400, "not_found_error", None, _NAMED, True),
+    (400, "invalid_request_error", None, "The model `upstream-first` does not exist or you do not have access to it.", True),
+    (400, None, "400", "upstream-first is not a valid model ID", True), (400, None, "1500", "Invalid model: upstream-first", True),
+    (404, "resource_not_found_error", None, "Not found the model upstream-first or Permission denied", True),
+    (400, None, None, "No available channel for model upstream-first under group default (distributor)", True),
+    (400, None, None, "The 'upstream-first' model is not supported when using Codex with a ChatGPT account.", True),
+    (400, "invalid_request_error", "invalid_request_error", "Model Not Exist", True),
+    (400, None, "20012", "Model does not exist. Please check it carefully.", True), (400, None, "1211", "模型不存在，请检查模型代码。", True),
+    (400, "invalid_request_error", "1211", "[1211][模型不存在，请检查模型代码。][20260723142613ab]", True),
+    (400, "InvalidParameter", "InvalidParameter", "Model not exist.", True), (404, None, "404", "No endpoints found for upstream-first.", True),
+    # A request that names the model can be a bad one all the same.
+    (400, "invalid_request_error", None, "upstream-first does not support this parameter", False),
+    (400, "invalid_request_error", None, "Model upstream-first is not supported with this tool type", False),
+    (400, "invalid_request_error", None, "Model upstream-first does not support images", False),
+    (400, "invalid_request_error", None, "The model upstream-first does not support reasoning effort 'xhigh'", False),
+    (400, "invalid_request_error", None, "max_tokens is too large for upstream-first: 200000", False),
+    (400, "invalid_request_error", None, "Invalid model upstream-first parameter: reasoning.effort", False),
+    (404, None, "404", "No endpoints found for upstream-first that support tool use.", False),
+    (404, None, "404", "No endpoints found for upstream-first matching your data policy (Zero Data Retention).", False),
+    # A longer name, a version or a variant of it.
+    (400, None, "400", "Unknown model: upstream-first.2", False), (404, None, "404", "No endpoints found for upstream-first:free.", False),
+    # A telling code beside the words of a missing model.
+    (400, "invalid_request_error", "context_length_exceeded", "Model Not Exist", False),
+    # The person's own words, quoted back.
+    (400, "invalid_request_error", None, "Your input was flagged: 'Unknown model upstream-first'", False),
+    (400, "invalid_request_error", None, "messages.0: unexpected text \"Model upstream-first does not exist\"", False),
+    (400, "invalid_request_error", None, "model: upstream-first, file file_011C: not found", False),
+    (400, "invalid_request_error", None, "Model upstream-first-mini does not exist", False),
+    (400, "invalid_request_error", None, "The tool result says: Model Not Exist", False),
+    (400, "invalid_request_error", "context_length_exceeded", "Unknown model upstream-first", False),
+    (400, "invalid_model_output", None, None, False),
+])
+def test_a_missing_model_is_told_from_everything_else_that_is_not_found(status, kind, code, text, falls_back):
+    """MH-ROUTING-010: only a Source that does not serve the model is passed over; a bad request is not repeated elsewhere."""
+
+    decision = classify_outcome(RawCallOutcome(
+        kind=RawOutcomeKind.HTTP_ERROR, http_status=status, error_type=kind, error_code=code, redacted_message=None,
+        stream_started=False, model_id="upstream-first", source_id="src_route041", upstream_detail=text,
+    ))
+    expected = ("fallback", "model_unavailable", None) if falls_back else ("surface", None, "upstream_request_invalid")
+    assert (decision.action, decision.reason, decision.error_code) == expected
+    assert decision.cooldown_seconds == 0
+
+
+def _google_lost_it(**changes):
+    return replace(RawCallOutcome(
+        kind=RawOutcomeKind.HTTP_ERROR, http_status=404, error_code=None, redacted_message=None, stream_started=False,
+        model_id="opus-local", source_id="src_route041", upstream_detail="Requested entity was not found.",
+    ), **changes)
+
+
+@pytest.mark.parametrize("codes", [(), ("NOT_FOUND",), ("NOT_FOUND", "404"), ("not_found_error",), ("invalid_request_error", "404")])
+def test_a_passing_404_of_google_is_tried_again(codes):
+    """MH-ROUTING-010: seen twice in a month of heavy use, each time served seconds later; nothing is wrong with the request."""
+
+    decision = classify_outcome(_google_lost_it(error_candidates=codes))
+    assert (decision.action, decision.reason, decision.retry_delays, decision.write_health) == (
+        "fallback", "server_error", (1, 2, 4, 8, 16, 30), False,
+    )
+
+
+@pytest.mark.parametrize(("changes", "listed"), [
+    ({}, False),  # A model the Source does not list: there is no reason to believe it was ever served.
+    ({"stream_started": True}, True),
+    ({"http_status": 400}, True),
+    ({"error_candidates": ("not_found_error", "previous_response_not_found")}, True),
+    ({"upstream_detail": "File not found: file_011C"}, True),
+    ({"upstream_detail": "The tool said: Requested entity was not found."}, True),
+    ({"upstream_detail": None}, True),
+])
+def test_any_other_not_found_still_ends_the_request(changes, listed):
+    decision = classify_outcome(_google_lost_it(**changes), inventory_member=listed)
+    assert (decision.action, decision.reason, decision.error_code) == ("surface", None, "upstream_request_invalid")
+
+
+def test_a_passing_404_of_google_is_answered_by_the_next_attempt(tmp_path):
+    from datetime import timedelta
+    from core.handlers.model_hub.retry import RecoveryPolicy
+
+    source = _source("src_route041", ("opus-local",))
+    config = _config([source])
+    config.agents["claude"].routes["claude-opus-4-6"] = ModelHubRouteConfig(hops=(ModelHubRouteHopConfig(source.id, "opus-local"),))
+    clock, mono, sleeps = [datetime(2026, 12, 31, 12, 44, tzinfo=timezone.utc)], [0.0], []
+
+    async def pause(seconds: float) -> None:
+        sleeps.append(seconds)
+        mono[0] += seconds
+        clock[0] += timedelta(seconds=seconds)
+
+    service, store, adapter = _service(tmp_path, config)
+    service.now = lambda: clock[0]
+    service.recovery = RecoveryPolicy(
+        now=lambda: clock[0], monotonic=lambda: mono[0], jitter=lambda low, _high: low, sleep=pause,
+    )
+    before = store.load().sources[0].state.to_payload()
+    adapter.outcomes.extend((_google_lost_it(), RawCallOutcome(
+        kind=RawOutcomeKind.SUCCESS, http_status=200, error_code=None, redacted_message=None, stream_started=True,
+        model_id="opus-local", source_id=source.id, recovery_verified=True,
+    )))
+    resolved = asyncio.run(service.resolve_with_recovery(backend="claude", model_id="claude-opus-4-6", request={}))
+    assert (resolved.source_id, len(adapter.invocations), sleeps) == (source.id, 2, [1.0])
+    assert store.load().sources[0].state.to_payload() == before
+
+
 @pytest.mark.parametrize("code", ["model_not_found", "unknown_model"])
 def test_typed_model_error_after_output_remains_terminal(code):
     outcome = RawCallOutcome(

@@ -11,12 +11,11 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Connection, Engine
 
 from config.v2_settings import make_thread_native_id
-from core.bots import bot_handle_for_session_id
 from core.im_input import _NATIVE_ID
 from core.input_source import IM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, parse_session_key
 from modules.im import MessageContext
-from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.agent_session_rows import bot_handle_for_session, visible_bot_session_agent_id
 from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
 from storage.models import message_deliveries, scope_settings, scopes
 from storage.settings_service import make_scope_id, room_handles
@@ -128,11 +127,11 @@ def bound_room_counts(conn: Connection, handles: list[str]) -> dict[str, dict[st
 
 def has_bound_room(engine: Engine, session_id: str) -> bool:
     """Whether its prompt says what a room of a chat app is. Where it may speak is asked anew before every part (``destination``)."""
-    handle = bot_handle_for_session_id(session_id)
-    if not handle:
+    if not session_id:
         return False
     with engine.connect() as conn:
-        if not visible_bot_session_agent_id(conn, session_id):
+        handle = bot_handle_for_session(conn, session_id)
+        if not handle or not visible_bot_session_agent_id(conn, session_id):
             return False
         return conn.scalar(_bound_rooms([handle]).limit(1)) is not None
 
@@ -160,7 +159,7 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
     if platform == "telegram" and not room.is_dm:
         ids.insert(0, make_scope_id(platform, "thread", make_thread_native_id(room.scope_id, thread or "1")))
     with engine.connect() as conn:
-        handle = bot_handle_for_session_id(session_id)
+        handle = bot_handle_for_session(conn, session_id)
         if not handle or not visible_bot_session_agent_id(conn, session_id):
             raise Refused("bot_unavailable")
         rows = {r.scope_id: r for r in conn.execute(select(scope_settings).where(scope_settings.c.scope_id.in_(ids)))}

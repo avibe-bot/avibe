@@ -704,6 +704,11 @@ export function outsideFactsKey(letter: { reason: QuietSenderReason; address: st
 /** Stands where a mail named no sender that can be used (`core/mail_outside.py` NOBODY). */
 export const NO_SENDER = 'unknown@unknown.invalid';
 
+/** A block on somebody at another Avibe takes the whole of it, unless somebody else of it stands in Contacts. */
+const othersThere = ({ address, avibe }: { address: string; avibe: string }, friends: readonly { address: string; avibe: string; outside?: unknown }[]) =>
+  friends.filter((item) => !item.outside && item.avibe === avibe && item.address !== address).map((item) => item.address);
+export const blocksWholeAvibe = (...args: Parameters<typeof othersThere>) => othersThere(...args).length === 0;
+
 /** What a block takes. Where somebody else of that Avibe stands in Contacts it is this one address, and he reads who stays; else it is the
  *  whole Avibe, for whoever runs it writes under the next name. `target`: how the page calls him, with his address. */
 export function blockQuestion(
@@ -712,7 +717,7 @@ export function blockQuestion(
   { address, avibe, target = address }: { address: string; avibe: string; target?: string },
   friends: readonly { address: string; avibe: string; outside?: unknown }[],
 ): string {
-  const others = friends.filter((item) => !item.outside && item.avibe === avibe && item.address !== address).map((item) => item.address);
+  const others = othersThere({ address, avibe }, friends);
   return others.length
     ? t('contacts.mailFriends.block.oneAddress', { target, others: new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' }).format(others) })
     : t('contacts.mailFriends.block.wholeAvibe', { avibe });

@@ -1,0 +1,45 @@
+# Read aloud (「念出来」)
+
+A partner's message is read from beginning to end when somebody presses 「念出来」 on it. Nothing is ever read by
+itself. Decided by the owner on 2026-12-30; the form is `ui/design`: chat/read-aloud/*.
+
+## Who holds what
+
+- **avibe.bot says whether it is offered**, in the answer to the regular report (`read_aloud: true`,
+  avibe-backend `READ_ALOUD_INSTANCES`). A missing word is a no. `core/read_aloud.py` keeps the last answer for this
+  instance, `GET /api/asr/status` tells the page (`read_aloud`, absent while it is not offered), and the route refuses
+  without it. So it is opened and shut for everybody without a new version.
+- **The host holds who may**: `POST /api/sessions/{id}/messages/{id}/aloud` with `{"piece": n}`. Whoever may write in
+  that chat, for what a partner said there, asked again on every piece. The page never sends words.
+- **The account is asked once, for voice both ways** (`core/voice_consent.py`): where one's own words go and where the text
+  of a message goes that is read aloud. One answer; whoever gave it at the microphone, in an installed App or long ago is
+  never asked again (the owner, 2026-12-30). A no is no reading.
+- **The voice** is the partner's own, also in its topics; in an ordinary chat the default one.
+
+## Pieces
+
+`pieces()` cuts the message at the ends of sentences. The first piece is waited for, so it ends as soon as it has
+about 10 Chinese characters, at a comma too; the second may end at a comma as well, so that it is there in time; later
+ones are whole sentences up to about 50 characters. Through avibe.bot a piece takes about 0.8 s and 0.28 s for each
+second of sound to make (test-app, 2026-12-31), and the first one after a longer pause about 1.5 s more. The page asks
+for one while the one before it plays, never for more, so a stop costs at most one piece nobody heard. Tables, blocks
+of code, pictures, addresses, hashes and ids are left out; the words of a link and a short name set as code are said.
+
+Each comes as MP3 where avibe.bot can give it (`Accept: audio/mpeg`), else as WAV: MP3 is less than half the size, and
+under Apple's Lockdown Mode a player refuses WAV. The silence that opens the player is MP3 for the same reason.
+
+A 502 is tried once more after a second (the provider's limit counts by the second, for all Avibes together). A 429 is
+the month's limit: reading may use a part of it, which the header `X-Avibe-Speech-Use: read-aloud` tells avibe.bot, and
+the rest stays for the voice box. The answer names the first day of the next month in UTC, when it begins anew.
+
+## The page
+
+`ui/src/lib/readAloud.ts` holds the one reading of the page. The tap opens one player on silence, and every piece is given to
+that player, because a phone lets a sound out a second later only from a player the tap has opened. Should it refuse all the
+same, the piece is kept and the next tap plays it. One sound at a time (`oneSound.ts`): the microphone, a voice's sample, a
+film, a call, or leaving the chat ends the reading, and the host then breaks off what it still asks avibe.bot for.
+
+## Known by design
+
+- A message its Agent rewrites while it is being read goes on in the new words from the next piece.
+- A locked phone may end the reading after the piece that is playing: the page cannot ask for the next.

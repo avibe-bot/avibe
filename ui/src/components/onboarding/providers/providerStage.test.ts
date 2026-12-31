@@ -1021,6 +1021,10 @@ describe('providerAction', () => {
 
   it('reports the engine coming up ahead of everything else', () => {
     expect(state({ gatewayBusy: true, pendingCount: 3, hasSource: true })).toEqual({ kind: 'connecting', count: 0 });
+    expect(state({ gatewayBusy: true, gatewayDownloading: true, pendingCount: 3, hasSource: true }))
+      .toEqual({ kind: 'downloading', count: 0 });
+    expect(providerSetupAction(state({ gatewayBusy: true, gatewayDownloading: true })))
+      .toMatchObject({ labelKey: 'onboarding.providers.actionDownloading', disabled: true, busy: true, icon: 'spinner' });
   });
 
   it('reports a connection being read back ahead of what it would unlock', () => {

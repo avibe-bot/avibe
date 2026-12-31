@@ -150,12 +150,11 @@ def test_b1_auto_observe_needs_a_declared_protocol_to_prove_the_key(
     # A gated listing proves the key, not that a different interface serves it.
     if auto["outcome"] == "observed":
         assert "/v1/models" in auto_paths
-        if protocol == "anthropic" and auto == {**body["observation"], "protocol": "openai_chat"}:
-            pytest.xfail("B1: Auto mistakes the Anthropic-only fixture's generic 400 for Chat support")
-        assert protocol in {"openai_chat", "anthropic"}
+        if protocol == "anthropic" and auto == {**body["observation"], "protocol": "openai_responses"}:
+            pytest.xfail("B1: Auto mistakes the Anthropic-only fixture's generic 400 for Responses support")
         assert auto == body["observation"]
     else:
-        assert protocol != "openai_chat"
+        assert protocol == "anthropic"
         assert auto == {
             "contract_version": CONTRACT_VERSION,
             "outcome": "adapter_error",

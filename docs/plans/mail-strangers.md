@@ -9,10 +9,11 @@ everything goes on.
 - A LANE OF ITS OWN. `strangers/pull`, `ack`, `send` and `lookup` at the relay, `core/mail_stranger_exchange.py` here. It runs
   after friends' letters, at most eight a round, with its own opening budget. An older relay answers 404: only this lane rests, whichever of the four calls says so. A locked Keychain costs one
   opening; the leased letters stay in hand.
-- WHO WROTE IT stands in the sealed letter alone. A friend's pinned pair decides first: the same pair is a friend's letter,
-  another pair under a friend's number is thrown away. Everybody else must be named by the directory with the same pair.
+- WHO WROTE IT stands in the sealed letter alone. A friend's pinned pair decides first: the same pair is a friend's letter.
+  Everybody else must be named by the directory with the same pair, also a friend's number under another one: a new computer, most likely, whose Contacts
+  are empty. That friend stops, the user is asked once, and the letter lies here as `new_key` until he takes the key, from the letter or on the card.
 - NOBODY IS TOLD, except by somebody the partner wrote to before (`mail_known`: instance AND key, never the address).
-  `mail_letters.stranger` says why a letter woke nobody: `avibe`, or `new_key` where the key is not the one written to.
+  `mail_letters.stranger` says why a letter woke nobody: `avibe`, or `new_key` where the key is another one than the one written to, or than the one in Contacts.
 - THREADS hold for one instance and one key (`instance#key` in `mail_peer_refs`), so a stranger never joins a friend's thread.
 - THE SENDER hears that the letter was left at avibe.bot, never more: no receipt, no refusal, no note. The relay counts every
   try against the day's few. So one that may have arrived is repeated after 15 minutes and then ever more seldom, eight times

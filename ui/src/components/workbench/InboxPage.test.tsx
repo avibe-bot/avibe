@@ -240,6 +240,25 @@ describe('Inbox return position', () => {
     expect(shell.scrollTop).toBe(0);
   });
 
+  it('cancels ResizeObserver re-anchoring when PageDown or Space is pressed on document.body after Back', () => {
+    mount();
+    shell.scrollTop = 650;
+    const before = offset(3);
+    open(3);
+    back();
+    expect(offset(3)).toBe(before);
+    expect(resizeCallbacks.size).toBeGreaterThan(0);
+
+    // Focus sits on document.body (outside <main id="app-shell-scroll">): pressing
+    // PageDown must cancel ResizeObserver so late row resizes never snap scroll back.
+    fireEvent.keyDown(document.body, { key: 'PageDown', bubbles: true });
+    expect(resizeCallbacks.size).toBe(0);
+    shell.scrollTop = 1200;
+    rowHeight = 220;
+    act(() => resizeCallbacks.forEach((callback) => callback()));
+    expect(shell.scrollTop).toBe(1200);
+  });
+
   it('does not restore another history entry, even with the same filter', () => {
     mount();
     shell.scrollTop = 650;

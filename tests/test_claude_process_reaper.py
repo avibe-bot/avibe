@@ -1031,3 +1031,19 @@ def test_a_record_that_cannot_be_shown_to_name_its_process_says_why(monkeypatch,
     monkeypatch.setattr("vibe.runtime.process_start_seconds", lambda pid: started)
 
     assert claude_process_reaper.recorded_process_mismatch(record) == reason
+
+
+def test_a_script_passed_as_an_argument_adds_no_process_to_the_table():
+    # A line of the script reads as "pid ppid command": it must name nothing, least of all somebody to signal.
+    script = f"import sys, time; print('up', flush=True); time.sleep(60)\n'''\n{os.getpid()} 1 claude\n'''"
+    child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "up"
+        rows = claude_process_reaper._parse_process_table(claude_process_reaper._process_table())
+    finally:
+        child.kill()
+        child.wait(10)
+        child.stdout.close()
+
+    assert [row.ppid for row in rows if row.pid == os.getpid()] == [os.getppid()]
+    assert [row.ppid for row in rows if row.pid == child.pid] == [os.getpid()]

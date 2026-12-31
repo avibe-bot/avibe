@@ -20,6 +20,7 @@ import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
 import { botSessionPath, nextBotActivityReadOrder } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { hasInAppBackEntry } from '@/lib/navigationHistory';
+import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { isSettingsEntryPath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { usePartnerTopics } from '@/lib/topicList/usePartnerTopics';
 import { useIsDesktop } from '@/lib/useIsDesktop';
@@ -177,6 +178,7 @@ export function ContactsPage({
   } = useBots();
   const minute = useMinute();
   const now = minute * 60_000;
+  const routeActive = useRouteSurfaceActive();
 
   const canManage = capabilities.can_manage_instance === true;
   const isOwner = capabilities.is_instance_owner === true; // Letters alone, until they open too.
@@ -227,6 +229,20 @@ export function ContactsPage({
       activeFriendsDetailRef.current = null;
     };
   }, []);
+
+  // Refresh the friends snapshot on minute ticks while a contact's card is open and visible
+  // so the late-letter line appears once an outgoing letter crosses 10 minutes and clears if
+  // an event was missed. Never triggers an extra read on initial mount.
+  const friendCardVisible = lettersEnabled && activeFriendsDetail?.kind === 'friend' && routeActive;
+  const lastFriendCardMinuteRef = useRef(minute);
+  const refreshFriends = friendsState.refresh;
+  useEffect(() => {
+    if (!friendCardVisible) return;
+    if (minute === lastFriendCardMinuteRef.current) return;
+    lastFriendCardMinuteRef.current = minute;
+    if (isPageHidden()) return;
+    void refreshFriends();
+  }, [friendCardVisible, minute, refreshFriends]);
 
   // Hold the partners list order whenever a mouse pointer hovers or a finger touches it.
   const [pointerHeld, setPointerHeld] = useState(false);
@@ -1038,6 +1054,7 @@ export function ContactsPage({
           onOpenAllLetters={() => openMail({ card: targetId, name: partnerName })}
           onEditFriend={!ownMatch ? friendsState.editFriend : partnerName ? (input) => friendsState.editFriend({ ...input, partner: partnerName }) : undefined}
           onRemoveFriend={handleRemoveFriend}
+          onAddAgain={!ownMatch && lettersEnabled ? openAddDialog : undefined}
           onBlockFriend={friendsState.blockFriend}
           onBack={!isDesktop || cardFromMail ? handleCardBack : undefined}
           backLabel={cardBackLabel}

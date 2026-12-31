@@ -4,6 +4,8 @@ import { DesktopClientPresentation } from '../desktop/useDesktopClient';
 import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
 import { DesktopWindowChrome } from './DesktopWindowChrome';
+import { DESKTOP_SHELL_SCROLL_PATHS } from './desktopShellScrollMemory';
+import { useDesktopShellScroll } from './useDesktopShellScroll';
 import { canBringDesktopAppForward, desktopDragRegion, isDesktopShell, isNativeAppWindow } from '../lib/desktopShell';
 import React, { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
@@ -96,6 +98,8 @@ import { NewTopicPicker, type NewTopicPickerHandle } from './workbench/topics/Ne
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { appLanguageFor } from '../i18n/options';
+import { isChatRoutePath } from '../lib/mobileProjectsListMemory';
+import { abandonCarriedKeyboard } from '../lib/softKeyboard';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
@@ -111,9 +115,13 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; to
 }) => {
   const { t, i18n } = useTranslation();
   const api = useApi();
-  const [state, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
+  // Only who may restart Avibe is told, and only they may ask.
+  const mayAsk = useInstanceAuthorization().capabilities.can_manage_instance;
+  const [answered, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
+  const state = mayAsk ? answered : null;
 
   useEffect(() => {
+    if (!mayAsk) return undefined;
     let active = true;
     const read = () => {
       if (document.visibilityState !== 'visible') return;
@@ -131,7 +139,7 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; to
       window.clearInterval(interval);
       stopReactivation();
     };
-  }, [api]);
+  }, [api, mayAsk]);
 
   // Inside the iPhone App, the device-link probe lights this after its three back-offs; in a
   // computer browser tab or Desktop app, the page's existing `/api/version` read lights it directly.
@@ -678,9 +686,13 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [settingsCoversSidebar]);
 
-  // Close the mobile Dock drawer on navigation.
+  // Close the mobile Dock drawer on navigation, and drop any carried new-topic shield when
+  // navigation lands outside chat so leaving mid-handoff keeps the destination page usable.
   useEffect(() => {
     setAppsDrawerOpen(false);
+    if (!isChatRoutePath(location.pathname) && location.pathname !== '/topics/new') {
+      abandonCarriedKeyboard();
+    }
   }, [location.pathname]);
 
   // Keep the visible URL honest about standalone mode. An in-tab app-to-app navigation
@@ -751,12 +763,38 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const instanceOwnerPath = isInstanceOwnerOnlyPath(location.pathname);
   const resourceUseDenied = isAbilityRouteDenied(location.pathname, capabilities);
   const appAccessDenied = location.pathname.startsWith('/apps/') && !canUseDock && !canUseShowPageApp;
-  if (
+  const routeDenied =
     (localSystemPath && !capabilities.can_manage_instance) ||
     (instanceOwnerPath && !capabilities.is_instance_owner) ||
     resourceUseDenied ||
-    appAccessDenied
-  ) {
+    appAccessDenied;
+
+  const isShowPageApp = surfaceLocation.pathname.startsWith('/apps/show/');
+  const isBuiltinApp = isStandaloneAppRoutePath(surfaceLocation.pathname);
+  const isFullHeightApp = chromeless || isBuiltinApp || isShowPageApp;
+  // Desktop inner-scroll routes (/agents, /skills, /vaults, /inbox): keep
+  // <main id="app-shell-scroll"> as the scroll container on desktop (md+),
+  // decided from `surfaceLocation` so opening Settings over a retained page
+  // never switches <main> back to overflow-visible or drops its scroll offset.
+  const isDesktopShellScroll =
+    !setupShell
+    && !routeDenied
+    && !isFullHeightApp
+    && DESKTOP_SHELL_SCROLL_PATHS.has(surfaceLocation.pathname);
+
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  const dragRegionRef = useRef<HTMLDivElement | null>(null);
+  useDesktopShellScroll({
+    mainRef: mainScrollRef,
+    dragRegionRef,
+    active: isDesktopShellScroll,
+    isDesktop,
+    settingsOpen,
+    historyKey: surfaceLocation.key,
+    pathname: surfaceLocation.pathname,
+  });
+
+  if (routeDenied) {
     // Capabilities replayed from the last session may predate a grant. Leaving
     // the route on them would lose the URL the reader opened, so wait for the
     // guard's check to confirm the denial first.
@@ -828,9 +866,6 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const windowChrome = isDesktop && isChat && !chromeless && desktopDragRegion() !== undefined;
   const isSearch = surfaceLocation.pathname === '/search';
   const isSettings = settingsOpen;
-  const isShowPageApp = surfaceLocation.pathname.startsWith('/apps/show/');
-  const isBuiltinApp = isStandaloneAppRoutePath(surfaceLocation.pathname);
-  const isFullHeightApp = chromeless || isBuiltinApp || isShowPageApp;
   const isFullScreenMobile = isChat || isNewTopic || isSearch || isSettings || isShowPageApp || isBuiltinApp;
   // `/` is the Workbench canvas root (ui/design: workbench/home/desktop). It reads
   // the surface location, so Settings opened over the home keeps the home's own
@@ -907,7 +942,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           : pageGlow === 'console'
             ? 'max-md:page-glow-console'
             : 'bg-background',
-        !chromeless && 'md:block md:h-auto md:min-h-screen md:overflow-visible'
+        !chromeless && !isDesktopShellScroll && 'md:block md:h-auto md:min-h-screen md:overflow-visible'
       )}
     >
       {(pageGlow === 'console' || pageGlow === 'settings') && (
@@ -1082,19 +1117,36 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       )}
 
       {!chromeless && !isFullScreenMobile && !isSettings && (
-        <DesktopDragRegion className="fixed left-[var(--app-sidebar-w)] right-0 top-0 z-10" />
+        <DesktopDragRegion
+          ref={dragRegionRef}
+          className={clsx(
+            'fixed left-[var(--app-sidebar-w)] top-0 z-10',
+            isDesktopShellScroll ? 'right-3' : 'right-0',
+          )}
+        />
       )}
       <main
+        ref={mainScrollRef}
         id={APP_SHELL_SCROLL_ID}
+        tabIndex={isDesktopShellScroll ? -1 : undefined}
         className={clsx(
           // Mobile: the internal scroll area of the locked flex-column shell, so
           // the document itself never scrolls. Desktop: normal flow (min-h-screen
-          // + sidebar offset).
+          // + sidebar offset), except desktop inner-scroll routes where `<main>`
+          // stays the overflow-y-auto scroll container (including while Settings
+          // overlays the retained route).
           isFullHeightApp
             ? clsx(
               'min-h-0 flex flex-1 flex-col overflow-hidden',
               !chromeless && 'md:ml-[var(--app-sidebar-w)] md:min-h-screen md:flex-none md:overflow-visible md:pb-0',
             )
+            : isDesktopShellScroll
+              ? clsx(
+                'flex-1 min-h-0 outline-none md:ml-[var(--app-sidebar-w)] md:pb-0',
+                (settingsCoversSidebar || isFullScreenMobile)
+                  ? 'overflow-hidden md:overflow-y-auto'
+                  : 'overflow-y-auto',
+              )
             : settingsCoversSidebar
               ? 'min-h-0 flex-1 overflow-hidden md:min-h-screen md:flex-none md:overflow-visible md:pb-0'
             : isFullScreenMobile
@@ -1114,11 +1166,13 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       >
         <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} above={(isChat || isNewTopic || isDesktopSplitScroll) && isDesktop} toolbar={windowChrome} />
         <div
-          data-shell-page-pad={!chromeless && !isSettings ? 'app' : undefined}
+          data-shell-page-pad={!chromeless && (!isSettings || isDesktopShellScroll) ? 'app' : undefined}
           className={clsx(
           'w-full',
           isFullHeightApp
             ? clsx('min-h-0 flex-1 p-0', !chromeless && 'md:mx-auto md:h-auto md:px-10 md:py-8')
+            : isDesktopShellScroll
+              ? 'mx-auto px-4 pt-4 pb-5 md:px-10 md:py-8'
             : isSettings
               ? 'h-full p-0 md:h-auto md:min-h-screen'
               : isFullScreenMobile
@@ -1128,7 +1182,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
               : isWorkbenchHome
                 ? 'flex min-h-full flex-col px-4 md:min-h-screen md:px-10 md:py-8'
             : 'mx-auto px-4 pt-4 pb-5 md:px-10 md:py-8',
-          !chromeless && !isSettings && !isFullScreenMobile && desktopDragRegion() !== undefined
+          !chromeless && ((!isSettings && !isFullScreenMobile) || isDesktopShellScroll) && desktopDragRegion() !== undefined
             && 'md:pt-[calc(var(--shell-titlebar-inset)+0.25rem)]',
         )}>
           {/* A crashing page only replaces the content area — the sidebar + chrome stay usable, and

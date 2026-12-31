@@ -436,4 +436,17 @@ describe('voice hardware settings', () => {
     expect(screen.getByText('语音硬件联网之后，屏幕上会显示六位数字，输进来就绑上了。')).toBeTruthy();
     expect(document.body.textContent).not.toContain('板子');
   });
+
+  it('wraps the paired OTA address and keeps its copy button on the same row at narrow widths', async () => {
+    routeApi({ [`GET ${BASE}`]: () => answer(installed({ running: true, paired: true, binding, ota_address: OTA })) });
+    await renderPage('owner', 'en');
+    const address = await screen.findByText(OTA);
+    const copyButton = screen.getByRole('button', { name: 'Copy OTA address' });
+    expect(address.className).toMatch(/overflow-wrap:anywhere|break-all/);
+    const row = address.closest('div.border-b');
+    expect(row).toBeTruthy();
+    expect(row?.contains(copyButton)).toBe(true);
+    expect(row?.className).toContain('flex-row');
+    expect(row?.className).not.toContain('flex-col');
+  });
 });
