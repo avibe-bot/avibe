@@ -431,3 +431,48 @@ async def test_an_answer_its_program_only_writes_gets_there_once(there, publishe
         assert word.destination == SID
     with there.engine.connect() as conn:
         assert not conn.exec_driver_sql("SELECT count(*) FROM message_deliveries WHERE session_id=? AND state='queued'", (SID,)).scalar()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('word, final, heard, pictures', [
+    ('Here it is.', '{}', ['Here it is.'], 1), (None, 'Here it is.', ['Here it is.'], 1), (None, '{}', [], 1)])
+async def test_what_its_program_has_drawn_gets_there(there, published, tmp_path, word, final, heard, pictures):  # noqa: F811
+    from dataclasses import replace
+
+    from core import closing_slip
+
+    (tmp_path / 'cat.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 32)
+    link = f'![generated image](file://{tmp_path}/cat.png)'
+    drawn, uploads = closing_slip.Drawn(final if final != '{}' else '', link, f'Generated image:\n\n{link}'), []
+
+    async def upload(context, file_path, title=None, **_):
+        uploads.append(file_path)
+        return 'f1'
+
+    there.app.upload_image_from_path = there.app.upload_file_from_path = upload
+    tid, row = begin(there)
+    context = _spoken_to(there, tid, row['id'])
+    if word:
+        assert (await ask(there, asks(SID, message=word)))['ok']
+    await there.h.controller.emit_agent_message(context, 'result', drawn.below(drawn.said), output=replace(
+        terminal_turn_output(), metadata={closing_slip.DRAWN: drawn}))
+    assert len(uploads) == pictures and uploads[0].endswith('cat.png')
+    # Nobody would hear of a picture that is lost, so its name stays where the system says it.
+    assert [text.replace('generated image', '').strip() for text in there.app.sent if not text.startswith('Generated image')] == heard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first, again, heard', [('It is 42.', 'I have sent it.', ['It is 42.']), ('It is 42.', '{}', []), ('{}', 'I said nothing.', [])])
+async def test_vibey_there_too(there, published, tmp_path, monkeypatch, first, again, heard):  # noqa: F811
+    """Its line is one more step of the same Turn."""
+    from core.agent_core.ai.provider import Done
+    from tests import test_vibey_agent
+    from tests.agent_core.fakes import assistant
+
+    monkeypatch.setitem(test_vibey_agent._SCOPES, 'telegram', there.scope)
+    with there.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET agent_backend='vibey', agent_variant='vibey', agent_name='vibey' WHERE id=?", (SID,))
+        turn_speech.set_slip(conn, True)
+    h = _Harness(there.engine, tmp_path, 'telegram', [[Done(assistant(first))], [Done(assistant(again))]], session_id=SID)
+    await h.agent.handle_message(h.request('What is left?'))
+    assert h.controller.im_client.sent == heard and len(h.provider.requests) == 2
