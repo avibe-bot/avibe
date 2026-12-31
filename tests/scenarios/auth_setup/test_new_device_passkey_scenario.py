@@ -13,7 +13,7 @@ def test_his_passkey_lets_a_new_device_in_and_nobody_borrows_it(install, monkeyp
     he reads whose it was -> the key taken away: nobody is offered this way. The browsers share nothing but the server."""
     key, laptop = Passkey(), knock(install, monkeypatch)
     assert "passkey" not in stands(laptop)
-    assert make_here(here(), key)[0] == {"state": "made"}
+    assert make_here(here(), key)[0]["state"] == "made"
 
     def touched(asks):
         given = handed(post(asks, "/auth/new-device/passkey/ask").get_json()["go"])

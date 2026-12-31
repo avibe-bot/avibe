@@ -49,7 +49,7 @@ def db(install, his, short_name):  # noqa: F811
 
         @staticmethod
         def keep(conn, **how):
-            return passkeys.make(conn, **{"subject": "owner", "epoch": "e", **how})
+            return passkeys.make(conn, **{"subject": "owner", "epoch": "e", **how})[0]
 
         def waits(self, at=-1):
             """The request that came last, and by which cookie."""
@@ -130,7 +130,7 @@ def test_an_answer_that_is_not_the_one_is_none(install, monkeypatch, db, what): 
 def test_whatever_is_sent_is_an_answer_and_no_error(install, monkeypatch, db, answer):  # noqa: F811
     db.make(Passkey())
     knock(install, monkeypatch)
-    assert db.prove(db.waits()[1], answer) == ("again", None) and db.prove("nobody", answer) == ("stray", None)
+    assert db.prove(db.waits()[1], answer) == ("again", None) and db.prove("nobody", answer) == ("none", None)
     assert db(db.keep, credential=answer, made_on=None) == "late"
 
 
@@ -144,6 +144,7 @@ def test_who_lures_him_gets_nothing_and_is_ended(install, monkeypatch, db):  # n
     said, row = db.prove("the owner's browser", answer)
     assert said == "stray" and row["key"] == about and db.standing(about) == "refused"
     assert db.prove("the owner's browser", answer) == ("stray", None), "the facts are given once"
+    assert db.prove(rows(known)[0]["browser"], answer) == ("stray", None), "also where his browser is in and asks for nothing"
     assert db.prove(browser, answer) == ("no", None) and stands(stranger)["state"] == "refused", "and he cannot use it himself"
 
 
@@ -183,6 +184,22 @@ def test_a_no_wins_and_what_became_of_the_request_is_said(install, monkeypatch, 
     answer = signed(key, db.ask(about, browser))
     db(device_guard.answer, key=about, yes=False, by="device", device="Phone", actor="x", actor_subject="owner")
     assert db.prove(browser, answer) == ("no", None) and db.standing(about) == "refused"
+
+
+def test_the_same_answer_once_more_is_no_other_wrong_one(install, monkeypatch, db):  # noqa: F811
+    key = Passkey()
+    db.make(key)
+    knock(install, monkeypatch)
+    about, browser = db.waits()
+    late = signed(key, db.ask(about, browser))
+    assert db.prove(browser, late, now=int(time.time()) + 130) == ("late", None)
+    assert [db.prove(browser, late)[0] for _ in range(7)] == ["again"] * 7
+    assert db.prove(browser, signed(key, db.ask(about, browser))) == ("yes", None)
+    assert db.prove(browser, late) == ("yes", None), "let in and not come in yet: what became of it"
+
+
+def test_without_any_key_nothing_that_is_brought_is_a_warning(install, monkeypatch, db):  # noqa: F811
+    assert db.prove("nobody", signed(Passkey(), b"x" * 32)) == ("none", None)
 
 
 def test_five_wrong_ones_end_this_way_for_this_request(install, monkeypatch, db):  # noqa: F811
@@ -289,7 +306,7 @@ def test_a_key_is_worth_nothing_for_the_next_owner(install, monkeypatch, his, he
     from storage import device_registry
 
     person, binding = here(), remote_access.device_binding(install)
-    assert make_here(person, Passkey())[0] == {"state": "made"}
+    assert make_here(person, Passkey())[0]["state"] == "made"
     names(monkeypatch, "other")
     if how == "off and on again":
         assert put_guard(person, False, base=HERE).status_code == put_guard(person, True, base=HERE).status_code == 200
@@ -361,15 +378,16 @@ def test_who_opened_it_as_localhost_comes_back_to_the_same_computer(install, mon
     given = handed(post(here(), "/api/devices/passkeys/ask", base=local).get_json()["go"])
     assert given["port"] == "5123"
     answer = key.made(passkeys.signs("make", NAME, raw(given["n"])), raw(given["user"]))
-    assert post(here(), "/api/devices/passkeys", {"answer": answer}, base=HERE).get_json() == {"state": "made"}
-    assert len(here().get("/api/devices/passkeys", base_url=local).get_json()["keys"]) == 1
+    made = post(here(), "/api/devices/passkeys", {"answer": answer}, base=HERE).get_json()
+    assert post(here(), "/api/devices/passkeys", {"answer": answer}, base=HERE).get_json() == made, "the same answer once more"
+    assert here().get("/api/devices/passkeys", base_url=local).get_json()["keys"][0]["id"] == made["id"] and made["state"] == "made"
 
 
 def test_from_the_waiting_page_to_the_inbox(install, monkeypatch, his, here):  # noqa: F811
     person, key = here(), Passkey()
     laptop = knock(install, monkeypatch)
     assert "passkey" not in stands(laptop), "without a key the page does not speak of one"
-    assert make_here(person, key)[0] == {"state": "made"}
+    assert make_here(person, key)[0]["state"] == "made"
     read = his.get("/api/devices/passkeys", base_url=ORIGIN).get_json()
     assert (read["offered"], read["here"], read["full"], len(read["keys"])) == (True, False, False, 1) and "credential_id" not in str(read)
     assert stands(laptop)["passkey"] == "ask"

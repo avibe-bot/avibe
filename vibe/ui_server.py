@@ -12216,8 +12216,9 @@ def devices_passkeys(key=None):
             port = urlsplit(f'//{request.host}').port or 80
             answer = {'go': _passkey_page(passkeys.MAKE, name, ask, user=ask.user, port=port, **({'have': ','.join(each['credential_id'] for each in held)} if held else {}))}
         else:
-            answer = {'state': passkeys.make(conn, binding=binding, subject=owner, credential=credential, epoch=epoch, now=now,
-                                             made_on=describe(request.headers)['display_name'])}
+            state, made = passkeys.make(conn, binding=binding, subject=owner, credential=credential, epoch=epoch, now=now,
+                                        made_on=describe(request.headers)['display_name'])
+            answer = {'state': state, **({'id': made} if made else {})}
     if answer.get('state') == 'made':
         new_device_notices.notify_committed()
     response = jsonify(answer)

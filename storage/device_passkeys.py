@@ -22,7 +22,7 @@ from storage.models import remote_device_passkey_asks as asks
 from storage.models import remote_device_passkeys as keys
 from storage.models import remote_known_devices as known
 from storage.models import remote_new_device_mails as mails
-from storage.vault_webauthn import WebAuthnVerificationError, b64decode, challenge_hash, passkey_provider, verify_assertion, verify_registration
+from storage.vault_webauthn import WebAuthnVerificationError, b64decode, b64encode, challenge_hash, passkey_provider, verify_assertion, verify_registration
 
 PAGE, NAME = "https://confirm.avibe.bot", "confirm.avibe.bot"
 MOST, MOST_WRONG = 5, 5
@@ -79,12 +79,25 @@ def _text(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def _asked(conn, binding: str, credential: Any):
-    """The question this answers, by what was signed. Nothing of it is believed before the signature is checked."""
+def _signed(credential: Any) -> str | None:
+    """What it says was signed. Nothing of it is believed before the signature is checked."""
     try:
-        said = json.loads(b64decode(credential["response"]["clientDataJSON"]))
-        challenge = challenge_hash(b64decode(said["challenge"]))
+        return challenge_hash(b64decode(json.loads(b64decode(credential["response"]["clientDataJSON"]))["challenge"]))
     except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _named(credential: Any) -> str | None:
+    """Which key it says it is of, as home writes that down."""
+    try:
+        return b64encode(b64decode(credential["rawId"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _asked(conn, binding: str, credential: Any):
+    """The question this answers."""
+    if (challenge := _signed(credential)) is None:
         return None
     return conn.execute(select(asks).where(asks.c.challenge == challenge, asks.c.binding == binding)).mappings().first()
 
@@ -93,23 +106,25 @@ def _spend(conn, about: str, *, wrong: bool = False) -> None:
     conn.execute(asks.update().where(asks.c.about == about).values(challenge=None, wrong=asks.c.wrong + wrong))
 
 
-def make(conn, *, binding: str, subject: str, credential: Any, made_on: str | None, now: int, epoch: str) -> str:
-    """Keep a new key of this owner's, and owe him the word of it: the one sign of a key that he did not make. Returns ``made``, ``late`` (its question is gone or too old), ``full`` or ``wrong``."""
-    asked = _asked(conn, binding, credential)
+def make(conn, *, binding: str, subject: str, credential: Any, made_on: str | None, now: int, epoch: str) -> tuple[str, str | None]:
+    """Keep a new key of this owner's, and owe him the word of it: the one sign of a key that he did not make.
+
+    ``made`` with its name here, also when the same answer comes once more because the word of it was lost; ``late`` (its
+    question is gone or too old), ``full`` or ``wrong``."""
+    asked, held = _asked(conn, binding, credential), listed(conn, binding)
     if asked is None or asked["about"] != MAKE:
-        return "late"
+        return next((("made", each["key"]) for each in held if each["credential_id"] == _named(credential)), ("late", None))
     _spend(conn, MAKE)
     if asked["until"] <= now:
-        return "late"
-    held = listed(conn, binding)
+        return "late", None
     if len(held) >= MOST:
-        return "full"
+        return "full", None
     try:
         new = verify_registration(credential, expected_challenge_hash=asked["challenge"], expected_origin=PAGE, rp_id=NAME)
     except (WebAuthnVerificationError, ValueError):
-        return "wrong"
+        return "wrong", None
     if any(each["credential_id"] == new.credential_id for each in held):
-        return "wrong"
+        return "wrong", None
     ways = credential["response"].get("transports")
     keeper = passkey_provider(new, [each for each in ways if isinstance(each, str)] if isinstance(ways, list) else [])
     key, keeper = secrets.token_hex(16), None if keeper == "unknown" else keeper
@@ -118,7 +133,7 @@ def make(conn, *, binding: str, subject: str, credential: Any, made_on: str | No
         sign_count=new.sign_count, user_handle=asked["user_handle"], keeper=keeper, made_on=made_on, made_at=now))
     device_activity.record(conn, kind="passkeyMade", binding=binding, subject=None, device="host", now=now, name=keeper or made_on)
     known_devices.owe(conn, device_key=key, epoch=epoch, kind=OWED, token="", now=now)
-    return "made"
+    return "made", key
 
 
 def remove(conn, *, binding: str, key: str, actor: str | None, actor_subject: str | None, now: int) -> bool:
@@ -145,16 +160,14 @@ def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tup
     ``again``: this answer was not good, ``spent``: nor will another be. ``late``: the two minutes were over.
     ``stray``: another browser asked for it, the one sign that somebody else is at the door. That request is ended. With it the
     request itself, where the touch was by one of his keys and in time: once, for the answer is spent in the same write.
+    ``none``: nothing was brought, or there is no key it could be of.
     """
     asked = _asked(conn, binding, credential)
-    mine = device_guard.of_browser(conn, binding, browser)
-    if asked is None or asked["about"] == MAKE:
-        if mine is None:
-            return "stray", None
-        if way(conn, mine) is None:
-            return _became(mine, now), None  # The same page once more, after its answer was taken.
-        conn.execute(asks.update().where(asks.c.about == mine["key"]).values(wrong=asks.c.wrong + 1))
-        return ("spent" if way(conn, mine) == "spent" else "again"), None
+    if asked is None or asked["about"] == MAKE:  # Taken before, or never asked. Not one of the five: it may be the same once more.
+        mine = device_guard.of_browser(conn, binding, browser)
+        if mine is None or not _asks(mine):
+            return ("stray" if _signed(credential) and listed(conn, binding) else "none"), None
+        return {None: _became(mine, now), "ask": "again"}.get(found := way(conn, mine), found), None
     row = device_guard.by_key(conn, binding, asked["about"])
     held = _touched(conn, row, credential, asked["challenge"]) if row is not None else None
     if asked["browser"] != browser:
@@ -177,6 +190,11 @@ def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tup
     conn.execute(keys.update().where(keys.c.key == held["key"]).values(sign_count=held["now"], used_at=now))
     return device_guard.answer(conn, binding=binding, key=row["key"], yes=True, by="passkey", device=None, actor="passkey",
                                actor_subject=row["subject"], now=now), None
+
+
+def _asks(row) -> bool:
+    """Whether this browser is at the door, or was let in and has not come in yet. One that is in asks for nothing."""
+    return row["standing"] in (device_guard.WAITING, device_guard.REFUSED) or row["standing"] == device_guard.KNOWN and row["waits_until"] is not None
 
 
 def _became(row, now: int) -> str:
