@@ -72,6 +72,7 @@ from core.runtime_ownership import (
     RuntimeSessionBinding,
     wake_runtime_ownership,
 )
+from core.seen import taken_into_the_turn
 from core.services.agent_steering import (
     ActiveSteerTarget,
     SteerOutcome,
@@ -356,6 +357,8 @@ class _OpenCodeSteerState:
     # (accepted or timed-out ACK) so an in-flight off-lock poll read discards
     # any pre-steer idle snapshot on re-entry.
     steer_epoch: int = 0
+    # What was put into the running turn and not yet seen in it: the ids there were before, its text, its inputs (``core.seen``).
+    steered: list[tuple[set[str], str, tuple[str, ...]]] = field(default_factory=list)
     # The generation whose process runs this native turn.
     generation: Any = None
 
@@ -472,6 +475,23 @@ class _SteeringAwareOpenCodeServer:
             ),
             -1,
         )
+
+    @classmethod
+    def _taken_in(cls, messages: list[Dict[str, Any]], excluded_message_ids: set[str], inserted_user_text: str) -> bool:
+        """Whether a step began with this message in it. OpenCode shows the message at once; the step that runs has not got it.
+        A step names the last message of a person it began with, and may stand below a newer one."""
+        at = cls._inserted_user_index(messages, excluded_message_ids, inserted_user_text)
+        if at < 0:
+            return False
+        infos = [message.get("info", {}) for message in messages]
+        since = {info.get("id") for info in infos[at:] if info.get("role") == "user"}
+        return any(info.get("role") == "assistant" and info.get("parentID", infos[at].get("id")) in since for info in infos[at + 1:])
+
+    def _note_taken_in(self, messages: list[Dict[str, Any]]) -> None:
+        for each in list(self._state.steered):
+            if self._taken_in(messages, each[0], each[1]):
+                self._state.steered.remove(each)
+                taken_into_the_turn(each[2])
 
     @classmethod
     def _has_final_assistant_after(
@@ -634,6 +654,7 @@ class _SteeringAwareOpenCodeServer:
                 directory,
                 stop_at_ids=stop_at_ids,
             )
+            self._note_taken_in(messages)
             final_snapshot = self._is_final_assistant_snapshot(messages)
             need_status = (
                 pre_awaiting is not None or final_snapshot or pre_reconcile_initial
@@ -2757,6 +2778,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         | _SteeringAwareOpenCodeServer._message_ids(messages)
                     )
                     prompt_text = self.render_input(steer_text, request.input_metadata)
+                    if request.input_ids:  # Before the write: whether it arrived may stay unknown.
+                        state.steered.append((before_insert, prompt_text, request.input_ids))
                     try:
                         prompt_kwargs = {
                             "session_id": native_session_id,

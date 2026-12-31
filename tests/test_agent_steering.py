@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 from datetime import datetime, timezone
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -1700,6 +1701,43 @@ async def test_opencode_poll_owner_observes_accepted_steer_before_terminalizing(
         assert agent._active_requests == {primary.base_session_id: gate_task}
     finally:
         await _cancel_tasks(*(task for task in (poll_task, gate_task) if task is not None))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("names_its_parent", [True, False])
+async def test_opencode_has_taken_a_steer_in_when_a_step_began_with_it(monkeypatch, names_its_parent) -> None:
+    """It shows the message at once, while the step that runs has not got it, and a step that was just beginning may stand below it."""
+    primary = _primary_request(backend="opencode")
+    gate_task = await _held_task()
+    server = _OpenCodeServer()
+    agent = _opencode_agent(primary, gate_task, server)
+    controller = _controller_with_active_gate(agent, primary, gate_task)
+    state = agent._steering_states[primary.base_session_id]
+    poll_server = _SteeringAwareOpenCodeServer(server, state)
+    taken = []
+    monkeypatch.setattr("modules.agents.opencode.agent.taken_into_the_turn", lambda ids: taken.append(tuple(ids)))
+
+    async def look():
+        await asyncio.wait_for(poll_server.list_messages("opencode-session", primary.working_path), timeout=1)
+        return list(taken)
+
+    def step(parent, name):
+        info = {"id": name, "role": "assistant", **({"parentID": parent} if names_its_parent else {})}
+        server.messages.append({"info": info, "parts": []})
+    try:
+        for ids in (("dlv_a",), ("dlv_b", "dlv_c")):
+            request = replace(_steer_request(state.native_turn_id), input_ids=ids)  # The same words twice.
+            assert (await steer_active_turn(controller, "opencode", request)).outcome is SteerOutcome.ACCEPTED
+            assert await look() == []
+        if names_its_parent:
+            step("primary-user", "began-before")
+            assert await look() == []
+        step("steer-user-2", "began-with-both")
+        assert await look() == [("dlv_a",), ("dlv_b", "dlv_c")]
+        step("steer-user-2", "one-more")
+        assert len(await look()) == 2 and state.steered == []
+    finally:
+        await _cancel_tasks(gate_task)
 
 
 @pytest.mark.anyio
