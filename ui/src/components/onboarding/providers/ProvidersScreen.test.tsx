@@ -3127,7 +3127,15 @@ describe('ProvidersScreen — the engine', () => {
         disabled: false,
       });
 
-      // 4. Whole -> 409 -> whole: cards drop to empty while 409 silent, then ticks and import CTA return on recovery.
+      // 4. Whole -> 409 -> transient 5xx on manual Retry -> whole:
+      //    a transient error while silent must NEVER clear suppression or re-expose
+      //    stale import offers, and must keep the 30s auto-retry timer running.
+      vi.mocked(modelsApi.scanMigration)
+        .mockReset()
+        .mockRejectedValueOnce(conflict409)
+        .mockRejectedValueOnce(new Error('temporary 503'))
+        .mockResolvedValueOnce({ items: [CODEX_KEY] });
+
       await show({
         runtimeRead: readyRegion(runtimeOf('ok', {
           status: { verified: true, health: 'ok', installed_version: '2.1.0' },
@@ -3143,6 +3151,20 @@ describe('ProvidersScreen — the engine', () => {
       expect(summary()?.textContent).toContain('No provider selected');
       expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
 
+      // Manual Retry hits a transient network/5xx error -> still suppressed, still quiet, timer still armed.
+      const retryBtn2 = within(document.querySelector<HTMLElement>('.setup-scan-notice')!)
+        .getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+      fireEvent.click(retryBtn2);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('.setup-scan-notice')).toBeTruthy();
+      expect(summary()?.dataset.tone).toBeUndefined();
+      expect(cardFor('openai').dataset.state).toBe('empty');
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
+
+      // 30s later, automatic retry succeeds -> notice clears and ticks + import CTA return.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(30_000);
         await Promise.resolve();

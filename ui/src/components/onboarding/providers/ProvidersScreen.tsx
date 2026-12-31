@@ -237,7 +237,6 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     const scanInFlightRef = React.useRef(false);
     const scanSilentRef = React.useRef(false);
     scanSilentRef.current = scanSilent;
-    const scanManualRef = React.useRef(false);
     const [gatewayRun, setGatewayRun] = React.useState<GatewayRun>({ kind: 'idle' });
     const [gatewayToken, setGatewayToken] = React.useState(0);
     // Latest runtime snapshot observed via passive status polling while waiting for
@@ -390,9 +389,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     React.useEffect(() => {
       if (!active || !ready) return;
       let cancelled = false;
-      const manual = scanManualRef.current;
       scanInFlightRef.current = true;
-      if (manual) setManualScanBusy(true);
       void (async () => {
         try {
           const scanned = await modelsApi.scanMigration();
@@ -432,19 +429,17 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           seededSelectionRef.current = true;
         } catch (error) {
           if (cancelled) return;
-          if (isSilentFolderScanError(error) || (!scanManualRef.current && scanSilentRef.current)) {
-            // A silent folder (409) or a transient error on an automatic background
-            // retry while already silent keeps the quiet line and 30s cadence alive.
+          if (isSilentFolderScanError(error) || scanSilentRef.current) {
+            // Once a folder has gone silent, preserve suppression and the 30s
+            // recovery cadence across transient errors until a whole scan succeeds.
             setScanFailed(false);
             setScanSilent(true);
           } else {
-            setScanSilent(false);
             setScanFailed(true);
           }
         } finally {
           if (!cancelled) {
             scanInFlightRef.current = false;
-            scanManualRef.current = false;
             setManualScanBusy(false);
           }
         }
@@ -452,7 +447,6 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       return () => {
         cancelled = true;
         scanInFlightRef.current = false;
-        scanManualRef.current = false;
       };
     }, [active, ready, observation, supplyToken, scanToken, setFlowState]);
 
@@ -474,7 +468,6 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       };
       const triggerScan = () => {
         if (!scanInFlightRef.current) {
-          scanManualRef.current = false;
           setScanToken((token) => token + 1);
         }
       };
@@ -694,7 +687,6 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     const retryScan = React.useCallback(() => {
       // Pressing Retry while an automatic background scan is already running joins
       // that in-flight scan and shows busy until it settles, rather than ignoring the press.
-      scanManualRef.current = true;
       setManualScanBusy(true);
       if (!scanInFlightRef.current) setScanToken((token) => token + 1);
     }, []);
