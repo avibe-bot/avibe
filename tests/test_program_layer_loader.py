@@ -311,6 +311,9 @@ def test_a_start_can_try_a_layer_the_pointer_does_not_name_and_its_children_do_n
 def test_a_tried_layer_is_held_to_the_same_signature(app):
     change_page(app)
     assert app.run("-c", UI, AVIBE_PROGRAM_LAYER=LAYER) == "sealed"
+    ask = "import _avibe_program_layer as l; print(l.tried, l.active, l.refused); 'run_ui_server'"
+    page = Path("vibe/page.html")
+    assert app.run("-c", ask, AVIBE_PROGRAM_LAYER=LAYER) == f"{LAYER} None {page} is not what was signed"
 
 
 def test_a_layer_that_never_becomes_ready_gives_way_to_the_sealed_program(app):

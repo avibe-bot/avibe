@@ -51,6 +51,8 @@ program_home = None
 active = None
 #: Why the layer the pointer or a try named was not used.
 refused = None
+#: What a restart asked this interpreter to try instead of the pointer, if anything.
+tried = None
 
 
 class Refused(Exception):
@@ -362,7 +364,7 @@ def _given_up(home, name, starting):
 
 
 def _select():
-    global program_home, active
+    global program_home, active, tried
     tried = os.environ.pop(TRY_ENV, None)
     program_home = _find_home()
     if program_home is None or tried == SEALED:
