@@ -154,13 +154,13 @@ async def test_a_host_runs_the_wrapper_it_imported_after_an_upgrade_replaces_the
     tools = os.path.dirname(os.path.abspath(jobs_module.__file__))
     install = tmp_path / "install"
     install.mkdir()
-    for name in ("jobs.py", "job_wrapper.py", "windows_job.py", "windows_files.py"):
+    for name in ("jobs.py", "job_wrapper.py", "windows_job.py", "windows_files.py", "job_resources.py"):
         shutil.copyfile(os.path.join(tools, name), install / name)
     spec = importlib.util.spec_from_file_location("avibe_installed_jobs", install / "jobs.py")
     installed = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, installed)
     spec.loader.exec_module(installed)  # the service imports the job host
-    for name in ("job_wrapper.py", "windows_job.py", "windows_files.py"):  # then the upgrade lands
+    for name in ("job_wrapper.py", "windows_job.py", "windows_files.py", "job_resources.py"):  # then the upgrade lands
         (install / name).write_text("import sys\nsys.exit('a newer version, whose argv this host does not speak')\n")
 
     host = installed.LocalJobHost(str(tmp_path / "jobs"))

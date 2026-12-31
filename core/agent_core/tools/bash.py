@@ -49,7 +49,9 @@ from core.agent_core.tools.jobs import (
     JobHandOverUnavailable,
     JobStartError,
     LocalJobHost,
+    resource_stop,
 )
+from core.agent_core.tools.job_limit_copy import limit_line
 from core.agent_core.tools import folder_words
 from core.agent_core.tools.paths import folder_error, os_reason
 from core.folder_health import FolderTimeout, command_silence, read_folder
@@ -172,13 +174,23 @@ WRAPPER_ERROR_LINE = "Command ended because the job wrapper running it failed"
 _RECORDED_REASON = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 
-def _stopped_line(reason: Optional[str], timeout_s: Optional[float]) -> Optional[str]:
+async def _job_stop_line(jobs: JobHost, job_id: str, timeout_s: Optional[float]) -> Optional[str]:
+    reason = await asyncio.to_thread(jobs.stop_reason, job_id)
+    uncertain = False
+    if resource_stop(reason):
+        uncertain = not isinstance(jobs, LocalJobHost) or await asyncio.to_thread(jobs.unconfirmed_stop, job_id, reason)
+    return _stopped_line(reason, timeout_s, uncertain=uncertain)
+
+
+def _stopped_line(reason: Optional[str], timeout_s: Optional[float], *, uncertain: bool = False) -> Optional[str]:
     """The status line for a job someone stopped, from the reason recorded when it was stopped.
 
     Every recorded reason has one (``recovery.md`` T2); ``None`` means no stop was recorded.
     """
     if not reason:
         return None
+    if breach := resource_stop(reason):
+        return limit_line(*breach, uncertain=uncertain)
     if reason == STOP_TIMEOUT:
         return _timed_out_line(timeout_s) if timeout_s is not None else "Command timed out"
     if reason == STOP_ABORTED:
@@ -238,7 +250,7 @@ async def recovered_result(
         return await final_result(output, status)
     if status.state != "gone":
         return None
-    line = _stopped_line(jobs.stop_reason(job_id), jobs.meta(job_id).get("timeout_s"))
+    line = await _job_stop_line(jobs, job_id, (await asyncio.to_thread(jobs.meta, job_id)).get("timeout_s"))
     if line:
         return await stopped_result(output, line)
     if jobs.started(job_id):
@@ -445,7 +457,7 @@ class BashTool:
                 release_shell(ctx.env)
             if status is not None and status.state == "gone":
                 # Whoever stopped the job recorded why; the job host or its wrapper may have stopped it first.
-                line = _stopped_line(self._jobs.stop_reason(job_id), timeout)
+                line = await _job_stop_line(self._jobs, job_id, timeout)
                 if line:
                     return await stopped_result(output, line)
             if status is not None and status.state != "running":
