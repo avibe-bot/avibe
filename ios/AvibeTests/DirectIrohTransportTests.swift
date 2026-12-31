@@ -3167,8 +3167,9 @@ final class DirectIrohTransportTests: XCTestCase {
     }
 
     func testAPublicOriginThatCannotBeReachedLetsTheHeldPathCarryAndIsAskedAgainSooner() async throws {
-        // The edge says that it cannot reach the instance, or there is no way to the name: at
-        // once. No answer whatever: when the question's own three seconds are over.
+        // The edge says that it cannot reach the instance, there is no way to the name, or what
+        // answers does not hold the name's certificate: at once. No answer whatever: when the
+        // question's own three seconds are over.
         for word in [DirectHomeConfirmation.unreachable, .silence] {
             let memory = Memory()
             memory.offer = Memory.remembered
@@ -3233,6 +3234,12 @@ final class DirectIrohTransportTests: XCTestCase {
         second.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
         try await eventually("and held again") { harness.transport.holdsPathForPublicWord }
         XCTAssertEqual(harness.reports.filter { $0 == .usable(generation: "boot:1") }.count, 1)
+        // Still neither yes nor no: the held path is closed unused and the page is left alone.
+        // No second load, no going round.
+        memory.asked[2].resolve(.alive)
+        try await eventually("the held path is closed") { harness.log.count(of: "connection.close") == 2 }
+        XCTAssertEqual(memory.events.filter { $0 == "reload" }.count, 1)
+        XCTAssertFalse(harness.transport.holdsPathForPublicWord)
     }
 
     func testTheThreeSecondsCountFromWhenTheQuestionWentOutAndThenTheHeldPathCarries() async throws {

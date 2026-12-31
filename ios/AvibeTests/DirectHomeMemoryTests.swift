@@ -249,7 +249,11 @@ final class DirectHomeMemoryTests: XCTestCase {
             // The instance's own answers, through the same edge.
             (503, "cloudflare", json, #"{"ok":false,"error":"direct_not_published"}"#),
             (404, "cloudflare", json, #"{"ok":false,"error":"not_found"}"#),
+            // The instance's limit, which others can fill from anywhere: never silence.
             (429, "cloudflare", "text/plain", "Too Many Requests"),
+            (429, "cloudflare", json, #"{"ok":false,"error":"rate_limited"}"#),
+            // An ordinary answer of the edge that is not its "cannot reach".
+            (403, "cloudflare", "text/html", "<html>Forbidden</html>"),
             (400, "cloudflare", json, #"{"ok":false,"error":"invalid_request"}"#),
             (500, "cloudflare", "text/html", "<html>Internal Server Error</html>"),
             (502, "cloudflare", json, #"{"ok":false}"#),
@@ -286,9 +290,14 @@ final class DirectHomeMemoryTests: XCTestCase {
         // No answer whatever: the three seconds.
         XCTAssertEqual(read(.timedOut), .silence)
         XCTAssertEqual(DirectHomeConfirmer.read(failure: CancellationError()), .silence)
-        // Something stands at the name that is not the public origin as the App knows it.
-        for code in [URLError.Code.serverCertificateUntrusted, .secureConnectionFailed, .serverCertificateHasBadDate,
-                     .httpTooManyRedirects, .badServerResponse] {
+        // What answers does not hold the public name's certificate (a portal, a router that
+        // answers every name itself when its line is down): the public origin is not reached.
+        for code in [URLError.Code.serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+                     .serverCertificateHasBadDate, .serverCertificateNotYetValid, .secureConnectionFailed] {
+            XCTAssertEqual(read(code), .unreachable, "\(code.rawValue)")
+        }
+        // Under the name's certificate, and not an answer of ours.
+        for code in [URLError.Code.httpTooManyRedirects, .badServerResponse, .cannotParseResponse] {
             XCTAssertEqual(read(code), .alive, "\(code.rawValue)")
         }
     }

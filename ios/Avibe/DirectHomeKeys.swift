@@ -513,14 +513,16 @@ enum DirectHomeConfirmation: Equatable, Sendable {
     /// only no.
     case another
     /// The public origin cannot be reached, and that is certain at once:
-    /// the name does not resolve, nothing connects, or the edge in front of
-    /// the instance says itself that it cannot reach it.
+    /// the name does not resolve, nothing connects, what answers does not
+    /// hold the name's certificate, or the edge in front of the instance
+    /// says itself that it cannot reach it.
     case unreachable
     /// No answer whatever within the three seconds.
     case silence
-    /// Something answered at the public name, and neither yes nor no: the
-    /// instance publishes nothing just now, refuses for being asked too
-    /// often, does not know the question, or another page stands there.
+    /// An answer under the public name's own certificate that is neither
+    /// yes nor no: the instance publishes nothing just now, refuses for
+    /// being asked too often, does not know the question, or the edge
+    /// answers something else. The public road is there.
     case alive
 
     /// Neither yes nor no: nothing is moved and nothing is forgotten.
@@ -593,10 +595,16 @@ final class DirectHomeConfirmer: Sendable {
              .networkConnectionLost?, .internationalRoamingOff?, .dataNotAllowed?:
             return .unreachable
         case .secureConnectionFailed?, .serverCertificateUntrusted?, .serverCertificateHasBadDate?,
-             .serverCertificateHasUnknownRoot?, .serverCertificateNotYetValid?, .httpTooManyRedirects?,
-             .redirectToNonExistentLocation?, .badServerResponse?, .cannotParseResponse?:
-            // Something stands at the name and is not the public origin as
-            // this App knows it (a portal, an interception).
+             .serverCertificateHasUnknownRoot?, .serverCertificateNotYetValid?:
+            // What answers on this network does not hold the public name's
+            // certificate (a portal, a router that answers every name when
+            // its line is down): the public origin is not what is reached.
+            // Whoever can put that in front of the phone can as well let
+            // nothing through.
+            return .unreachable
+        case .httpTooManyRedirects?, .redirectToNonExistentLocation?, .badServerResponse?,
+             .cannotParseResponse?:
+            // Under the name's certificate, and not an answer of ours.
             return .alive
         default:
             return .silence
