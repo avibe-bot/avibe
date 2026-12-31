@@ -39,6 +39,7 @@ class OpenCodePlan:
     tool_call_id: str = field(default_factory=lambda: f"toolu_oc_{uuid.uuid4().hex[:16]}")
     tool_call_hits: int = 0
     final_answer_hits: int = 0
+    closing_nudge_hits: int = 0
     tool_call_sent: threading.Event = field(default_factory=threading.Event)
     completed: threading.Event = field(default_factory=threading.Event)
 
@@ -286,6 +287,25 @@ def handle_opencode_post(
     oc_plan = upstream.resolve_opencode_plan(msgs)
     if oc_plan is None:
         return False
+
+    # #7081: this stand-in only writes its answer, so Avibe asks the Session once more to say it. At most once per
+    # question; it writes the same words again, and any other second request stays a duplicate.
+    last_raw = json.dumps(msgs[-1], ensure_ascii=False) if msgs else ""
+    if oc_plan.final_answer_hits == 1 and "told nothing since their last message" in last_raw:
+        with upstream.lock:
+            oc_plan.closing_nudge_hits += 1
+            nudge_no = oc_plan.closing_nudge_hits
+            if nudge_no > 1:
+                upstream.failed = True
+                upstream.failure_reasons.append(f"duplicate_opencode_nudge:{oc_plan.token}:hit={nudge_no}")
+        if nudge_no > 1:
+            handler._reply_json({"error": "duplicate_opencode_nudge"}, status=500)
+            return True
+        write_anthropic_reply(
+            handler, stream=stream, model_id=model_id,
+            content_blocks=[{"type": "text", "text": oc_plan.answer}], stop_reason="end_turn",
+        )
+        return True
 
     has_result = messages_have_tool_result(msgs, oc_plan.tool_call_id)
     if oc_plan.command is not None and not has_result:
@@ -699,6 +719,19 @@ def verify_opencode_after_cut(
 
     # 4. SQLite checks: cut Turn terminal, active_polls empty, checkpoint cleaned on rc40, follow-up result once.
     db_path = avibe_home / "state" / "vibe.sqlite"
+    # The reminder is a Turn of its own: between the two the Session may look idle for a moment.
+    seen_dl = time.monotonic() + 30.0
+    while time.monotonic() < seen_dl:
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
+            if conn.execute(
+                "SELECT count(*) FROM messages WHERE session_id = ? AND type = 'result' AND content_text LIKE ?",
+                (stage.oc_sid, f"%{stage.queued_plan.answer}%"),
+            ).fetchone()[0]:
+                break
+        time.sleep(0.25)
+    time.sleep(2.0)
+    if upstream.failed:
+        raise RuntimeError(f"{stage.label}:upstream_failed_after_reminder:{upstream.failure_reasons[:4]}")
     with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
         conn.row_factory = sqlite3.Row
         cut_row = conn.execute(
