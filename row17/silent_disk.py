@@ -91,10 +91,11 @@ play = sync_playwright().start().chromium.launch()
 said = [0]
 
 
-def look(where, name, seconds):
-    """Opens the page as a person does and says what stands there after a while."""
+def look(where, name, seconds, at=None):
+    """Opens the page as a person does, leaves it open, and says what stands there at the end; a picture on the way too."""
     page = play.new_page(viewport={"width": 1280, "height": 900}, locale="zh-CN")
     text, began, first = "", time.monotonic(), None
+    opened = began
     try:
         page.goto(kit.BASE + where, wait_until="domcontentloaded", timeout=seconds * 1000)
         end = time.monotonic() + seconds
@@ -104,6 +105,9 @@ def look(where, name, seconds):
                 start.first.click()
                 began = time.monotonic()
             page.wait_for_timeout(1000)
+            if at and time.monotonic() - opened > at:
+                page.screenshot(path=str(shots / f"{name}-after-{at}s.png"), timeout=10_000)
+                at = None
             now = page.evaluate("document.querySelector('main')?.innerText ?? document.body.innerText")
             if first is None and re.search("Add model providers|添加模型供应商|Migrate configuration|Add API key", now) and not re.search("Loading|加载中|正在读取", now):
                 first = round(time.monotonic() - began, 1)
@@ -114,7 +118,7 @@ def look(where, name, seconds):
         text = f"the page could not be read: {type(error).__name__} {str(error)[:120]} {text}"
     page.close()
     print(f"    THE PAGE {where} ({name}): {text[:900]!r}", flush=True)
-    return text
+    return text, first
 
 
 def round_of(where, name):
@@ -152,10 +156,11 @@ def round_of(where, name):
     silent_from = time.monotonic()
     back = threading.Timer(SILENT_S, lambda: root("dmsetup resume silent"))
     back.start()
-    with ThreadPoolExecutor(10) as pool:
+    with ThreadPoolExecutor(11) as pool:
         asked = [pool.submit(lambda: (time.sleep(4), scan())[1]) for _ in range(10)]  # The page asks first, as with a person.
-        text = look(where, f"{name}-2-silent", 20)
-        stuck = waiting_threads()
+        counted = pool.submit(lambda: (time.sleep(20), waiting_threads())[1])
+        text, stands = look(where, f"{name}-2-silent", SILENT_S + 10, at=15)  # It stays open until the disk is back.
+        stuck = counted.result()
         print(f"    threads that wait in the kernel: {calm} before the page, {stuck} after it and ten looks", flush=True)
         results = [each.result() for each in asked]
     back.join()
@@ -167,6 +172,8 @@ def round_of(where, name):
     print(f"    ten looks: {results[:3]} ... longest {max(r[0] for r in results)} s", flush=True)
     print(f"    answers: {waits}\n    asked the service itself {len(status)} times, longest wait {max(status)} s\n    the loop in the log: {now}", flush=True)
     longest = max([*waits, *status])
+    print(f"NUMBERS {s.version} {name}: the disk silent for {SILENT_S} s; the other chat waited at most {max(waits)} s ({len(waits)} messages); the service itself at most {max(status)} s; "
+          f"the page stood complete after {stands} s", flush=True)
     if MUST == "freezes":
         must(longest > 15 and bool(now), f"{name}: as reported, the whole Avibe stands still, {longest} s")
     else:
@@ -174,6 +181,7 @@ def round_of(where, name):
         must(not now, f"{name}: the main loop never stood for two seconds: {now}")
         must(max(r[0] for r in results) < SILENT_S - 5, f"{name}: a look at a silent folder comes back by itself, after at most {max(r[0] for r in results)} s of {SILENT_S}")
         must(stuck - calm <= 4, f"{name}: ten looks and the page hold {stuck - calm} threads")
+        must(stands is not None and stands < 15, f"{name}: the page stands complete after {stands} s, the disk still silent")
         must(len(text) > 80 and not re.search("could not be read|Loading|加载中", text), f"{name}: the page stands")
         must(all(isinstance(r[1], str) and "409" in r[1] for r in results), f"{name}: a look that failed is an error, never an empty list")
     took, after = scan()
@@ -190,6 +198,9 @@ except (SystemExit, Exception) as error:  # noqa: BLE001
 finally:
     subprocess.run(["sudo", "dmsetup", "resume", "silent"], capture_output=True)
     print(f"RESULT a silent disk, {s.version}, must be {MUST}: " + ("AS IT MUST" if not bad else f"RED {bad}"), flush=True)
-    subprocess.run(["cp", str(log), "shots-disk/"])
+    subprocess.run(["cp", str(log), f"shots-disk/{MUST}.log"])
     s.stop()
+    for picture in shots.glob("se*.png"):
+        picture.rename(shots / f"{MUST}-{picture.name}")
+    subprocess.run(["sudo", "bash", "-c", f"umount -l {DISK}; dmsetup remove --retry silent; losetup -D; rm -f /var/tmp/silent.img"], capture_output=True)
 os._exit(1 if bad else 0)
