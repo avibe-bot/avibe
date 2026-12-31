@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -397,6 +399,36 @@ async def test_materializer_keeps_download_writes_on_anchored_descriptor(
     assert len(client.target_fds) == 1
     assert Path(batch.attachments[0].local_path or "").read_bytes() == b"anchored"
     batch.lease.release()
+
+
+@pytest.mark.asyncio
+async def test_stalled_stream_keeps_loop_live_and_lease_owned_through_cancellation(tmp_path):
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    resume = threading.Event()
+    writes = []
+
+    class Client:
+        async def download_file_to_path(self, info, path, *, target_fd):
+            loop.call_soon_threadsafe(entered.set)
+            if resume.wait(2):
+                writes.append(os.write(target_fd, b"data"))
+            return FileDownloadResult(True)
+
+    context = MessageContext("U", "C", "slack", files=[FileAttachment("file", "text/plain", url="id")])
+    task = asyncio.create_task(InboundAttachmentMaterializer(effective_home=tmp_path).materialize(context, Client()))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert list(tmp_path.rglob("*.part"))
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert writes == [4]
+    assert not list((tmp_path / "attachments" / "im").iterdir())
 
 
 @pytest.mark.asyncio

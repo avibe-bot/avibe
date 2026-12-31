@@ -11,6 +11,9 @@ use super::{
     transport::{Epoch, NativeSession, Transport},
 };
 
+/// `vibe/ui_server.py::REMOTE_OAUTH_DEVICE_COOKIE_NAME`.
+const DEVICE_COOKIE: &str = "__Host-vibe_oauth_device";
+
 /// What an instance says of a session this run kept (`Selection::recheck`).
 pub enum Recheck {
     /// Still this account's there, and readable.
@@ -63,15 +66,26 @@ impl Selection {
         }
     }
 
-    /// Starts a new sign-in to `instance` at `origin` (from `find`).
+    /// Starts a new sign-in to `instance` at `origin` (from `find`). `device`
+    /// is what that instance knows this app by from one run to the next: a
+    /// browser keeps this cookie by itself, this app keeps no instance's.
     pub async fn begin(
         instance: Instance,
         origin: Url,
+        device: Option<String>,
         state: &mut ClientState,
         transport: Arc<dyn Transport>,
         epoch: Epoch,
     ) -> Result<Self, ClientError> {
-        let mut session = NativeSession::new(origin, transport);
+        let mut session = NativeSession::new(origin.clone(), transport);
+        if let Some(device) = device {
+            let cookie = cookie::Cookie::build((DEVICE_COOKIE, device))
+                .path("/")
+                .secure(true)
+                .http_only(true)
+                .build();
+            session.store_cookies(vec![cookie], &origin);
+        }
         session.fence(epoch);
         let response = session.request(Method::GET, "/auth/login?next=/", None).await?;
         if !matches!(response.status, 302 | 303 | 307) {
@@ -198,6 +212,11 @@ impl Selection {
                         || next.password().is_some()
                     {
                         return Err(ClientError::new("invalid_authorization_redirect"));
+                    }
+                    // Its owner has new devices confirmed first. It gave no
+                    // session; once somebody confirmed, opening it again does.
+                    if next.path() == "/new-device/wait" {
+                        return Err(ClientError::new("new_device_waits"));
                     }
                 }
                 self.readiness(state).await?;

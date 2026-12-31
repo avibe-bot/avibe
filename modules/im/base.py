@@ -349,8 +349,9 @@ class BaseIMClient(ABC):
     async def _order_inbound(self, scope_key: str, text: str, dispatch: Callable, *args, threaded: bool = True) -> None:
         """Register before identity/room lookups, without changing auth or callback selection.
 
-        Each event already has its own task. Keep it responsible for draining its
-        Stop; only ordinary messages wait for earlier Stops in the same scope.
+        Each event already has its own task. Keep it responsible for handing its Stop
+        over; only ordinary messages wait here for earlier Stops in the same scope.
+        From then on the controller keeps the order (``Controller._behind_stops``).
         """
         INBOUND_ROOM.set(scope_key)
         command = self.extract_command_action(text)

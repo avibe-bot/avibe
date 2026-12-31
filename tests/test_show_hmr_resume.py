@@ -221,11 +221,11 @@ def test_content_stamp_follows_page_source_not_api_data(monkeypatch, tmp_path):
     assert ui_server._show_page_content_stamp("ses123") != edited
 
     payload = ui_server._show_runtime_config_payload(
-        "ses123", base_path="/show/ses123/", authenticated=True, include_write_token=True
+        "ses123", base_path="/show/ses123/", authenticated=True, include_write_token=True, content_stamp=edited
     )
-    assert payload["contentStamp"] == ui_server._show_page_content_stamp("ses123")
+    assert payload["contentStamp"] == edited
     public = ui_server._show_runtime_config_payload(
-        "ses123", base_path="/p/share/", authenticated=False, include_write_token=False
+        "ses123", base_path="/p/share/", authenticated=False, include_write_token=False, content_stamp=edited
     )
     assert "contentStamp" not in public
 

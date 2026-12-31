@@ -1,4 +1,5 @@
 """Read an unfamiliar Source without authorizing it, editing it, or retiring its grant."""
+import asyncio
 import json
 from unittest.mock import AsyncMock
 
@@ -413,7 +414,7 @@ def test_set_aside_turn_outcome_copy_hold_and_event(
     service, _, _ = _service(tmp_path, config)
     service.store = V2ModelHubConfigStore()
     router = ModelHubRuntimeRouter(service=service)
-    err = router._no_candidate_error(backend="codex", requested_model=model, process_scope="codex:p1", turn_id="turn-1")
+    err = asyncio.run(router._no_candidate_error(backend="codex", requested_model=model, process_scope="codex:p1", turn_id="turn-1"))
     ctx = SimpleNamespace(platform_specific={})
     set_dispatch_phase(ctx, DISPATCH_PHASE_PREWRITE)
     _hold_unrunnable_input(ctx, err)
@@ -456,7 +457,7 @@ async def test_vibey_preflight_and_bot_supply_when_only_set_aside_source_exists(
     service, _, _ = _service(tmp_path, config)
     service.store = V2ModelHubConfigStore()
     router = ModelHubRuntimeRouter(service=service)
-    err = router._no_candidate_error(backend="vibey", requested_model=vibey_model, process_scope="vibey:p1", turn_id="t1")
+    err = await router._no_candidate_error(backend="vibey", requested_model=vibey_model, process_scope="vibey:p1", turn_id="t1")
 
     emitted: list[dict] = []
 

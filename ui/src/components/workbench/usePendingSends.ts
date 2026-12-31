@@ -118,7 +118,12 @@ export function usePendingSends(
   useEffect(() => subscribeLocalSnapshotEpoch(() => setPending([])), []);
 
   const add = useCallback((message: WorkbenchMessage, place: PendingSendPlace) => {
-    setPending((current) => [...current, { message, principal: getLocalSnapshotPrincipal(), place }]);
+    const nextEntry: PendingSend = { message, principal: getLocalSnapshotPrincipal(), place };
+    setPending((current) => (
+      current.some((entry) => entry.message.id === message.id)
+        ? current.map((entry) => (entry.message.id === message.id ? nextEntry : entry))
+        : [...current, nextEntry]
+    ));
   }, []);
   /** The server has it: drawn in its now-known place until the server's row is here, with the eyes that row has. */
   const answer = useCallback((clientId: string, place: PendingSendPlace, row: Partial<WorkbenchMessage> | null) => {
