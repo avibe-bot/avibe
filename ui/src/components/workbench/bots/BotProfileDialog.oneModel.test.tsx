@@ -271,4 +271,37 @@ describe('BotProfileDialog main partner model refresh & Decision 10', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mocks.api.listVibeAgents).toHaveBeenCalledTimes(2);
   });
+
+  it('offers an Agent that was a partner before under the name and face it had, and keeps what the user types', async () => {
+    const helper: VibeAgentBrief = { ...makeMainAgent('m', ''), id: 'agent-h', name: 'helper2', display_name: 'helper2', source: 'user', bot: null, former_bot: { handle: 'helper', display_name: '小助手', avatar: { kind: 'emoji', emoji: '🦊', hue: 40 } } };
+    mocks.api.listVibeAgents.mockResolvedValue({ ok: true, agents: [helper, { ...helper, id: 'agent-n', name: 'novice', display_name: 'novice', former_bot: null }], default_agent_name: 'vibey' });
+    mocks.api.setBot.mockResolvedValue({ ...mainBot, handle: 'helper', builtin: false, session_id: 'ses_helper' });
+    render(
+      <BotsContext.Provider value={makeBotsState([mainBot])}>
+        <MemoryRouter>
+          <BotProfileDialog request={{ kind: 'create', tab: 'agent', agentName: 'helper2' }} onClose={vi.fn()} />
+        </MemoryRouter>
+      </BotsContext.Provider>,
+    );
+    const name = await screen.findByLabelText<HTMLInputElement>('bots.dialog.displayName');
+    await waitFor(() => expect(name.value).toBe('小助手'));
+    expect(screen.getByText('🦊')).toBeTruthy();
+    expect(screen.getByText('bots.handle:{"handle":"helper"}')).toBeTruthy();
+
+    // What he typed for one does not go onto the next.
+    fireEvent.change(name, { target: { value: '小助手二号' } });
+    fireEvent.click(screen.getByRole('radio', { name: /novice/ }));
+    await waitFor(() => expect(name.value).toBe('novice'));
+    fireEvent.click(screen.getByRole('radio', { name: /helper2/ }));
+    await waitFor(() => expect(name.value).toBe('小助手'));
+    fireEvent.click(screen.getByRole('button', { name: 'bots.dialog.set' }));
+    await waitFor(() => expect(mocks.api.setBot).toHaveBeenCalledWith({ agent_name: 'helper2', display_name: '小助手' }));
+
+    // The default is the letter, not the face it had.
+    fireEvent.click(screen.getByRole('button', { name: 'bots.dialog.avatar' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'bots.avatarPicker.useDefault' }));
+    expect(screen.queryByText('🦊')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'bots.dialog.set' }));
+    await waitFor(() => expect(mocks.api.setBot).toHaveBeenLastCalledWith({ agent_name: 'helper2', display_name: '小助手', avatar: null }));
+  });
 });

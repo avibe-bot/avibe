@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import errno
 from dataclasses import replace
 from datetime import datetime, timedelta
 from email.utils import format_datetime
@@ -876,6 +877,53 @@ def test_messages_on_a_new_machine_wait_for_one_engine_however_long_the_net_is_a
         # Twenty minutes, far more than a provider would be waited for, and one attempt at a time for both.
         assert slept == [30.0] * 40 and len({*attempts[:41]}) == 41
         assert service.recovery.annotations(service.store.load()) == {}
+
+    asyncio.run(run())
+
+
+def test_a_message_on_a_new_machine_says_when_the_disk_is_full_and_goes_on_once_there_is_room(tmp_path, at_once):
+    """The line is down, then the engine is here and does not fit unpacked, then it is fetched once more and fits."""
+
+    async def run():
+        service, clock, attempts, ask = _new_machine(tmp_path, arrives_after=10**6)
+        no_net, tries, fetching = service.adapter.ensure_installed, [asyncio.Event() for _ in range(3)], asyncio.Event()
+
+        async def ensure_installed(**kwargs):
+            if len(attempts) < 2:
+                await no_net(**kwargs)
+            attempts.append(clock.now())
+            if len(attempts) == 3:
+                raise OSError(errno.ENOSPC, "it does not fit unpacked")
+            await fetching.wait()
+            attempts.extend([clock.now()] * 10**6)
+
+        slept = []
+
+        async def sleep(seconds):
+            clock.advance(seconds)
+            slept.append(seconds)
+            await tries[len(slept) - 1].wait()
+
+        service.adapter.ensure_installed, service.recovery.sleep = ensure_installed, sleep
+        seen = []
+        waiting = ask(seen)
+
+        async def says(reason):
+            async with timeout(5):
+                while not seen or seen[-1]["reason"] != reason:
+                    await asyncio.sleep(0.01)
+
+        await says("engine_missing")
+        tries[0].set()
+        tries[1].set()
+        await says("engine_has_no_room")
+        tries[2].set()
+        await says("engine_missing")  # He made room, and it is fetched again.
+        fetching.set()
+        assert (await waiting).source_id == "src_recovery01"
+        assert [each["reason"] for each in seen if each] == ["engine_missing", "engine_has_no_room", "engine_missing"]
+        assert seen[-1] is None
+        assert len({each["started_at"] for each in seen if each}) == 1
 
     asyncio.run(run())
 

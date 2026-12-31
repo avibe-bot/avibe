@@ -13,6 +13,7 @@ import asyncio
 from contextlib import asynccontextmanager, nullcontext
 import logging
 import os
+from pathlib import Path
 import re
 import secrets
 import time
@@ -76,7 +77,8 @@ from core.system_prompt_injection import (
     native_prompt_folder,
     get_enabled_agents_for_prompt,
 )
-from modules.agents.base import AgentRequest, BaseAgent, message_with_files
+from modules.agents.base import AgentRequest, BaseAgent, NativeHistoryLost, message_with_files
+from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
 from modules.agents.model_hub import (
     ModelHubLaunch,
@@ -1713,6 +1715,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         # the exact task, even after Stop returns, without retaining old polls.
         return WeakSet()
 
+    def native_store(self) -> Path:
+        # The path alone. Whether its disk answers is asked off the loop (``remember_native_store``).
+        return OpenCodeNativeSessionProvider.default_db_path().parent
+
     async def handle_message(self, request: AgentRequest) -> None:
         lock = self._session_manager.get_session_lock(request.base_session_id)
         task: Optional[asyncio.Task] = None
@@ -1771,7 +1777,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # result emit during the poll. Defensive: tolerate controllers
                 # without streaming completion support.
                 _mark = getattr(self.controller, "mark_turn_complete", None)
-                if callable(_mark):
+                goes_on = task.done() and not task.cancelled() and isinstance(task.exception(), NativeHistoryLost)
+                if callable(_mark) and not goes_on:
                     # The first release wins, even if Stop's silent result is still pending.
                     if task.cancelled() and task in self._stopped_request_tasks:
                         _mark(request.context, settled_by=SETTLED_BY_STOPPED)
@@ -1882,6 +1889,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._finish_prestart_cancellation(request)
             raise
         except OpenCodeResumeUnavailableError as e:
+            try:
+                # An older OpenCode does not see what a newer one has written, and answers as if it were gone.
+                await asyncio.to_thread(
+                    verify_session_not_downgraded, self.sessions, _target_agent_session_id(request), e.session_id, server,
+                    backend=self.name,
+                )
+                gone = True
+            except OpenCodeHistoryContinuityError:
+                gone = False
+            if gone and await self.leave_lost_native(request, e.session_id):
+                raise NativeHistoryLost from e
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             # The previous session is gone server-side — surface it as a terminal
             # ERROR result (outbound chokepoint turns the dot red), don't silently

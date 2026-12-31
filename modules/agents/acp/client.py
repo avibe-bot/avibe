@@ -370,6 +370,16 @@ class AcpClient:
     # Callbacks
     # ------------------------------------------------------------------
 
+    @property
+    def received(self) -> int:
+        """How many notifications have come in. They are handled one after the other, and one can take its time."""
+        return self._notify_enqueued
+
+    @property
+    def handled(self) -> int:
+        """How many of them are done with. While one is handled, those before it."""
+        return self._notify_completed
+
     def on_notification(self, callback: NotificationCallback | None) -> None:
         """Register the async callback for server notifications (e.g. ``session/update``)."""
         self._notification_cb = callback

@@ -7045,6 +7045,8 @@
     },
     "runsRow": "运行记录",
     "emptyWaiting": "现在没有在等的事。",
+    "emptyPaused": "没有暂停的。",
+    "emptyFinished": "没有已结束的。",
     "ownerFilter": {
       "chip": "仅看：{{name}}",
       "clear": "清除筛选"
@@ -7368,6 +7370,7 @@
     "thinking": "思考中…",
     "modelRecovery": {
       "engineMissing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engineHasNoRoom": "这台电脑的磁盘满了，模型要用的组件装不下。腾出一些空间，会自动接着回答。",
       "engineMissingLong": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waitingMinutes": "等待重试，预计 {{minutes}} 分钟",
@@ -7881,6 +7884,7 @@
       "sendDeferred": "暂时无法发送到当前任务，消息仍保留在队列中。",
       "attachmentsUnavailable": "部分附件已不可用，原消息仍保留在队列中。请重新上传附件后再发送。",
       "recall": "撤回到输入框",
+      "alreadySeen": "{{name}}已经看到了，无法撤回。",
       "remove": "移出队列",
       "unconfirmed": {
         "status": "未确认送达",
@@ -9463,6 +9467,7 @@
       "summaryAdded_one": "已添加 {{count}} 个供应商：{{names}}",
       "summaryAdded_other": "已添加 {{count}} 个供应商：{{names}}",
       "summaryError": "连接未完成，请检查配置后重试",
+      "scanSilentFolder": "有个项目文件夹暂时读不到，没能查找可导入的 Key。",
       "actionImport_one": "迁移 {{count}} 个 Key 并继续",
       "actionImport_other": "迁移 {{count}} 个 Key 并继续",
       "actionRetryImport_one": "查看 {{count}} 项迁移状态",
@@ -11334,6 +11339,8 @@
         "dealingLettersWithTime_other": "{{count}} 封信 · {{time}}",
         "dealingLetters_one": "{{count}} 封信",
         "dealingLetters_other": "{{count}} 封信",
+        "dealingNotArrived_one": "{{count}} 封还没送到",
+        "dealingNotArrived_other": "{{count}} 封还没送到",
         "loadFailed": "暂时读不到这位的信息，稍后再试。",
         "block": "拉黑",
         "blocking": "正在拉黑…",
