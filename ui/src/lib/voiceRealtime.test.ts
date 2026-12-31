@@ -481,5 +481,46 @@ describe('voice realtime client protocol', () => {
     expect(invalidate).toHaveBeenCalledOnce();
     expect(order).toEqual(['invalidate', 'onError']);
   });
+
+  it('parses wire acks, emits onWireEcho on ack/ready/preview, and reports wireBackedUp while connecting or buffered', async () => {
+    vi.stubGlobal('WebSocket', { OPEN: 1, CLOSED: 3 });
+    expect(parseVoiceRealtimeMessage(JSON.stringify({ type: 'ack' }))).toEqual({ type: 'ack' });
+
+    const socket = new FakeSocket() as FakeSocket & { bufferedAmount: number };
+    socket.autoReady = false;
+    socket.bufferedAmount = 0;
+    const echoes: string[] = [];
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: connect(socket),
+      onWireEcho: (kind) => echoes.push(kind),
+    });
+
+    // Before WS open: outbound audio queues in pendingAudio -> wireBackedUp() is true.
+    expect(session.wireBackedUp()).toBe(true);
+    const started = session.start();
+    session.sendPcm(new Int16Array([1, 2]));
+    expect(session.wireBackedUp()).toBe(true);
+
+    socket.open();
+    await vi.waitFor(() => expect(socket.sent.length).toBeGreaterThanOrEqual(2));
+    // Drained with bufferedAmount === 0 -> wireBackedUp() is false.
+    expect(session.wireBackedUp()).toBe(false);
+
+    // Server ack before upstream ready counts as wire echo!
+    socket.emit('message', { data: JSON.stringify({ type: 'ack' }) });
+    socket.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
+    await started;
+    socket.emit('message', { data: JSON.stringify({ type: 'preview', text: 'hi', stash: '' }) });
+    expect(echoes).toEqual(['ack', 'ready', 'preview']);
+
+    // Non-zero socket.bufferedAmount reports wireBackedUp() === true until drained.
+    socket.bufferedAmount = 16_384;
+    expect(session.wireBackedUp()).toBe(true);
+    socket.bufferedAmount = 0;
+    expect(session.wireBackedUp()).toBe(false);
+    session.abort();
+  });
 });
 

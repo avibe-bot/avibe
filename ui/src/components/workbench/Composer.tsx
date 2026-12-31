@@ -1670,6 +1670,14 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         after: insertion.after,
         context,
         signal: abortController.signal,
+        onWireEcho: (kind) => {
+          if (recordingSessionRef.current !== session || unmountedRef.current || session.abortController.signal.aborted) return;
+          session.liveness?.noteWireEcho(kind);
+        },
+        onReady: () => {
+          if (recordingSessionRef.current !== session || unmountedRef.current || session.abortController.signal.aborted) return;
+          session.liveness?.noteWireEcho('ready');
+        },
         onPreview: (preview) => {
           if (
             recordingSessionRef.current !== session
@@ -1729,6 +1737,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
               session.liveness?.noteNetworkFailure();
               pipeline.enableProgressiveFallback?.();
               activateHttpFallback(session);
+            } else {
+              session.liveness?.noteWireSend(
+                session.realtime?.wireBackedUp
+                  ? session.realtime.wireBackedUp()
+                  : session.realtimeState === 'connecting',
+              );
             }
           }
         },

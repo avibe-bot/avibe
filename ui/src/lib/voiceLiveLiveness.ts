@@ -2,19 +2,15 @@ import { CloudUnavailableError } from './avibeFetch';
 import { VOICE_LEVEL_INTERVAL_MS, VOICE_SPEECH_RMS } from './voiceActivity';
 import { VoiceTranscriptionError } from './voiceTranscription';
 
-/** How long sent speech may go without any live preview echo before telling the reader
- *  the connection is weak and switching release to immediate ordinary HTTP dictation. */
+/** How long the realtime wire may stay silent (no server ack/echo or outbound audio stuck
+ *  backed up on the client) before telling the reader the connection is weak, and how long
+ *  sent speech without preview words marks preview as behind for 0 ms release HTTP fallback. */
 export const VOICE_WEAK_CONNECTION_MS = 3_000;
 
-/** Minimum accumulated real speech (1 s at or above `VOICE_SPEECH_RMS`) since the start
- *  or the last preview before arming the 3 s no-echo wall-clock timer, so a brief cough,
- *  keyboard click, or filler sound while pausing on a healthy line never trips a warning. */
+/** Minimum accumulated real speech (1 s at or above `VOICE_SPEECH_RMS`) since start or the
+ *  last preview before marking preview as behind on release, so short healthy takes (< 1 s)
+ *  and brief pauses/coughs keep zero extra HTTP overhead. */
 export const VOICE_WEAK_SPEECH_ARM_MS = 1_000;
-
-/** Accumulated continuous speech without any preview echo (3 s): triggers weak connection
- *  at once and, once earlier words were already shown, latches preview suppression so
- *  lagging word-by-word trickles from a stalled socket do not keep dripping in. */
-const VOICE_WEAK_LATCH_SPEECH_MS = VOICE_WEAK_CONNECTION_MS;
 
 const PCM_SAMPLE_RATE = 16_000;
 const READING_SAMPLES = Math.round((PCM_SAMPLE_RATE * VOICE_LEVEL_INTERVAL_MS) / 1000);
@@ -38,30 +34,44 @@ export const isRealtimeNetworkError = (error: unknown): boolean => {
   return !NON_NETWORK_REALTIME_CODES.has(message);
 };
 
+export type VoiceWireEchoKind = 'ack' | 'ready' | 'preview';
+
 /**
- * Tracks whether live recognition is keeping up with speech during a single take.
+ * Tracks two distinct signals during a single voice take:
  *
- * - Requires at least `VOICE_WEAK_SPEECH_ARM_MS` (1 s) of accumulated real speech since the
- *   start or the last preview before arming the `VOICE_WEAK_CONNECTION_MS` (3 s) wall-clock
- *   no-echo timer; brief noises (cough, door, keystroke) during a pause never trigger a warning.
- * - If only the wall-clock timer elapses (< 3 s of accumulated speech), weak-connection mode
- *   shows without latching: if preview words arrive before release, the notice clears and live
- *   words resume normally; if the user releases before words arrive, `isBehind()` is true so
- *   ordinary HTTP dictation launches at 0 ms.
- * - If continuous speech reaches 3 s without echo after words were already shown, or realtime
- *   hits a network failure (`noteNetworkFailure`), weak-connection mode latches: lagging
- *   trickle previews are suppressed and release launches full HTTP dictation at 0 ms.
- * - Calling `stop()` on release/cancel stops timers and suppresses all post-release previews
- *   while preserving `isBehind()` for finalization.
+ * 1. **Wire liveness (`onWeakConnection`)** — measures the network link, never model warmup:
+ *    - Shows "Weak connection" only when:
+ *      (a) audio is being sent and 3 s pass with zero wire echo from the server (before first
+ *          echo, or once the server has confirmed `{ type: 'ack' }` support), OR
+ *      (b) outbound audio stays backed up on the client (`pendingAudio` or `socket.bufferedAmount > 0`)
+ *          for 3 s continuously without draining, OR
+ *      (c) realtime fails with a network error (`noteNetworkFailure`).
+ *    - A healthy link whose cold-start ASR model takes 3–5 s to emit the first word receives
+ *      server `{ type: 'ack' }` every 1 s and therefore NEVER shows a false "Weak connection" notice.
+ *    - If the wire recovers before release (fresh echo arrives and outbound buffer drains) and
+ *      realtime has not permanently failed over, the notice clears cleanly.
+ *
+ * 2. **Preview freshness (`isBehind()` on release)** — drives 0 ms ordinary HTTP fallback:
+ *    - True whenever the wire is weak/failed OR live preview itself fell behind real speech
+ *      (>= 1 s speech + 3 s without preview, or >= 3 s continuous speech without preview), so
+ *      on release the full recording is sent immediately via HTTP regardless of why preview lagged.
  */
 export class VoiceLiveLiveness {
   private readonly onWeakConnection?: (weak: boolean) => void;
   private weak = false;
-  private latched = false;
-  private stopped = false;
-  private everPreviewed = false;
+  private wireLatched = false;
+  private wireEchoStalled = false;
+  private wireBackupStalled = false;
+  private everEchoed = false;
+  private serverSupportsAck = false;
+  private wireEchoTimer: ReturnType<typeof setTimeout> | null = null;
+  private wireBackupTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private previewBehind = false;
   private speechMsSincePreview = 0;
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private previewBehindTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private stopped = false;
   private pcmSquares = 0;
   private pcmCounted = 0;
 
@@ -69,30 +79,80 @@ export class VoiceLiveLiveness {
     this.onWeakConnection = options.onWeakConnection;
   }
 
-  observeLevel(rms: number): void {
-    if (this.stopped || this.latched) return;
-    if (!(rms >= VOICE_SPEECH_RMS)) return;
-    this.speechMsSincePreview += VOICE_LEVEL_INTERVAL_MS;
-    if (this.speechMsSincePreview < VOICE_WEAK_SPEECH_ARM_MS) return;
-    if (this.speechMsSincePreview >= VOICE_WEAK_LATCH_SPEECH_MS) {
-      // Mid-stream 3 s continuous speech without any preview latches suppression of lagging
-      // trickles; on an initial slow cold start (!everPreviewed), keep recovery open if the
-      // first preview arrives before release.
-      this.trip(this.everPreviewed);
-      return;
+  /** Called when an audio frame is handed to the realtime socket.
+   *  `backedUp` is true while frames queue in JS (`pendingAudio`) or `socket.bufferedAmount > 0`. */
+  noteWireSend(backedUp: boolean): void {
+    if (this.stopped || this.wireLatched) return;
+    if (backedUp) {
+      if (!this.wireBackupStalled && this.wireBackupTimer === null) {
+        this.wireBackupTimer = setTimeout(() => {
+          this.wireBackupTimer = null;
+          if (!this.stopped && !this.wireLatched) {
+            this.wireBackupStalled = true;
+            this.syncWeakState();
+          }
+        }, VOICE_WEAK_CONNECTION_MS);
+      }
+    } else {
+      this.clearWireBackupTimer();
+      if (this.wireBackupStalled) {
+        this.wireBackupStalled = false;
+        this.syncWeakState();
+      }
     }
-    if (this.timer === null && !this.weak) {
-      this.timer = setTimeout(() => {
-        this.timer = null;
-        if (!this.stopped && !this.latched) {
-          this.trip(false);
+    if ((!this.everEchoed || this.serverSupportsAck) && !this.wireEchoStalled && this.wireEchoTimer === null) {
+      this.wireEchoTimer = setTimeout(() => {
+        this.wireEchoTimer = null;
+        if (!this.stopped && !this.wireLatched) {
+          this.wireEchoStalled = true;
+          this.syncWeakState();
         }
       }, VOICE_WEAK_CONNECTION_MS);
     }
   }
 
+  /** Called when any server frame (`ack`, `ready`, or `preview`) proves the wire answered. */
+  noteWireEcho(kind: VoiceWireEchoKind): void {
+    if (this.stopped) return;
+    this.everEchoed = true;
+    if (kind === 'ack') this.serverSupportsAck = true;
+    this.clearWireEchoTimer();
+    if (this.wireEchoStalled) {
+      this.wireEchoStalled = false;
+      this.syncWeakState();
+    }
+  }
+
+  /** Marks a network-level realtime failure (socket drop past reconnect or hard liveness cutoff). */
+  noteNetworkFailure(): void {
+    if (this.stopped) return;
+    this.wireLatched = true;
+    this.clearWireTimers();
+    this.syncWeakState();
+  }
+
+  /** Tracks whether speech has outrun live preview text (for 0 ms HTTP fallback on release only;
+   *  never triggers the UI weak-connection notice when the wire itself is healthy). */
+  observeLevel(rms: number): void {
+    if (this.stopped || this.previewBehind) return;
+    if (!(rms >= VOICE_SPEECH_RMS)) return;
+    this.speechMsSincePreview += VOICE_LEVEL_INTERVAL_MS;
+    if (this.speechMsSincePreview < VOICE_WEAK_SPEECH_ARM_MS) return;
+    if (this.speechMsSincePreview >= VOICE_WEAK_CONNECTION_MS) {
+      this.clearPreviewBehindTimer();
+      this.previewBehind = true;
+      return;
+    }
+    if (this.previewBehindTimer === null) {
+      this.previewBehindTimer = setTimeout(() => {
+        this.previewBehindTimer = null;
+        if (!this.stopped) this.previewBehind = true;
+      }, VOICE_WEAK_CONNECTION_MS);
+    }
+  }
+
   observePcm(samples: Int16Array): void {
-    if (this.stopped || this.latched) return;
+    if (this.stopped || this.previewBehind) return;
     for (let index = 0; index < samples.length; index += 1) {
       const sample = samples[index]! / 32_768;
       this.pcmSquares += sample * sample;
@@ -102,66 +162,75 @@ export class VoiceLiveLiveness {
         this.pcmSquares = 0;
         this.pcmCounted = 0;
         this.observeLevel(rms);
-        if (this.stopped || this.latched) return;
+        if (this.stopped || this.previewBehind) return;
       }
     }
   }
 
   /** Records a live preview message from the realtime socket. Returns `false` when the preview
-   *  should be ignored (take already stopped, or mid-stream stall latched). Only non-empty
-   *  previews count as echo and reset the weak-connection window. */
+   *  should be ignored (take already stopped, or realtime permanently failed over). */
   notePreview(combinedText: string): boolean {
-    if (this.stopped || this.latched) return false;
+    if (this.stopped || this.wireLatched) return false;
+    this.noteWireEcho('preview');
     if (combinedText.trim().length === 0) return true;
-    this.clearTimer();
+    this.clearPreviewBehindTimer();
     this.speechMsSincePreview = 0;
-    this.everPreviewed = true;
-    if (this.weak) {
-      this.weak = false;
-      this.onWeakConnection?.(false);
-    }
+    this.previewBehind = false;
     return true;
   }
 
-  /** Marks a network-level realtime failure (socket drop past reconnect or liveness cutoff). */
-  noteNetworkFailure(): void {
-    if (this.stopped) return;
-    this.trip(true);
-  }
-
-  /** Freezes live preview updates at release/cancel while preserving `isBehind()` for finish. */
+  /** Freezes live preview updates and stops timers at release/cancel while preserving `isBehind()`
+   *  for finalization. */
   stop(): void {
     this.stopped = true;
-    this.clearTimer();
+    this.clearWireTimers();
+    this.clearPreviewBehindTimer();
   }
 
   isWeak(): boolean {
     return this.weak;
   }
 
-  /** True when live preview fell behind (weak connection tripped or network failed), so release
-   *  should launch ordinary HTTP dictation immediately without waiting for the 4 s hedge. */
+  /** True when either the wire stalled/failed OR preview words fell behind speech, so release
+   *  launches ordinary HTTP dictation at 0 ms instead of waiting 4 s. */
   isBehind(): boolean {
-    return this.weak || this.latched;
+    return this.weak || this.wireLatched || this.previewBehind;
   }
 
   shouldSuppressPreview(): boolean {
-    return this.stopped || this.latched;
+    return this.stopped || this.wireLatched;
   }
 
-  private trip(latch: boolean): void {
-    this.clearTimer();
-    if (latch) this.latched = true;
-    if (!this.weak) {
-      this.weak = true;
-      this.onWeakConnection?.(true);
+  private syncWeakState(): void {
+    const nextWeak = this.wireLatched || this.wireEchoStalled || this.wireBackupStalled;
+    if (nextWeak === this.weak) return;
+    this.weak = nextWeak;
+    this.onWeakConnection?.(nextWeak);
+  }
+
+  private clearWireEchoTimer(): void {
+    if (this.wireEchoTimer !== null) {
+      clearTimeout(this.wireEchoTimer);
+      this.wireEchoTimer = null;
     }
   }
 
-  private clearTimer(): void {
-    if (this.timer !== null) {
-      clearTimeout(this.timer);
-      this.timer = null;
+  private clearWireBackupTimer(): void {
+    if (this.wireBackupTimer !== null) {
+      clearTimeout(this.wireBackupTimer);
+      this.wireBackupTimer = null;
+    }
+  }
+
+  private clearWireTimers(): void {
+    this.clearWireEchoTimer();
+    this.clearWireBackupTimer();
+  }
+
+  private clearPreviewBehindTimer(): void {
+    if (this.previewBehindTimer !== null) {
+      clearTimeout(this.previewBehindTimer);
+      this.previewBehindTimer = null;
     }
   }
 }

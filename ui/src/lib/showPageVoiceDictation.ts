@@ -61,7 +61,7 @@ type VoicePipeline = Pick<VoiceRecordingPipeline, 'abort' | 'finish' | 'start'> 
   enableProgressiveFallback?: (segmentMs?: number) => void;
 };
 type VoiceRealtime = Pick<VoiceRealtimeSession, 'abort' | 'finish' | 'sendPcm' | 'start'>
-  & Partial<Pick<VoiceRealtimeSession, 'timings'>>;
+  & Partial<Pick<VoiceRealtimeSession, 'timings' | 'wireBackedUp'>>;
 type VoiceQueue = Pick<VoiceTranscriptionQueue, 'enqueue'>;
 
 export type VoiceDictationMetrics = {
@@ -457,6 +457,16 @@ export class ShowPageVoiceDictation {
                 realtime.abort();
                 this.liveness.noteNetworkFailure();
                 this.realtimeFailed();
+              } else if (
+                accepted !== false
+                && this.realtimeGeneration === generation
+                && !this.abortController.signal.aborted
+                && !this.stopped
+                && this.captureState === 'live'
+              ) {
+                this.liveness.noteWireSend(
+                  realtime.wireBackedUp ? realtime.wireBackedUp() : this.realtimeState === 'connecting',
+                );
               }
             }
           }
@@ -818,6 +828,22 @@ export class ShowPageVoiceDictation {
       after: this.input.after,
       context: this.context,
       signal: this.uploads.signal,
+      onWireEcho: (kind) => {
+        if (
+          this.realtimeGeneration !== generation
+          || !desktopVoiceLock.current(this.lockToken)
+          || this.abortController.signal.aborted
+        ) return;
+        this.liveness.noteWireEcho(kind);
+      },
+      onReady: () => {
+        if (
+          this.realtimeGeneration !== generation
+          || !desktopVoiceLock.current(this.lockToken)
+          || this.abortController.signal.aborted
+        ) return;
+        this.liveness.noteWireEcho('ready');
+      },
       onPreview: (preview) => {
         if (
           this.realtimeGeneration !== generation

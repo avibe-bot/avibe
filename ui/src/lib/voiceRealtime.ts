@@ -38,6 +38,8 @@ export type VoiceRealtimeOptions = {
   ) => Promise<AvibeWebSocketConnection>;
   onReady?: () => void;
   onPreview?: (preview: VoiceRealtimePreview) => void;
+  /** Called whenever a server frame proves the realtime wire answered (`ack`, `ready`, `preview`). */
+  onWireEcho?: (kind: 'ack' | 'ready' | 'preview') => void;
   onError?: (error: Error) => void;
 };
 
@@ -59,6 +61,7 @@ export const encodeVoiceRealtimePcm = (samples: Int16Array<ArrayBuffer>): string
 };
 
 export const parseVoiceRealtimeMessage = (value: unknown):
+  | { type: 'ack' }
   | { type: 'ready'; protocol: string }
   | { type: 'preview'; text: string; stash: string }
   | { type: 'final'; text: string; cleanup: 'success' | 'fallback' }
@@ -74,6 +77,7 @@ export const parseVoiceRealtimeMessage = (value: unknown):
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const message = parsed as Record<string, unknown>;
+  if (message.type === 'ack') return { type: 'ack' };
   if (message.type === 'ready' && message.protocol === VOICE_REALTIME_PROTOCOL) {
     return { type: 'ready', protocol: VOICE_REALTIME_PROTOCOL };
   }
@@ -228,6 +232,7 @@ export class VoiceRealtimeSession {
         this.invalidateHandshakeToken = null;
         if (readyListener) socket.removeEventListener('message', readyListener);
         readyListener = null;
+        this.options.onWireEcho?.('ready');
         this.options.onReady?.();
         resolve();
       };
@@ -273,7 +278,10 @@ export class VoiceRealtimeSession {
   private handleMessage(event: MessageEvent): void {
     const message = parseVoiceRealtimeMessage(event.data);
     if (!message) return;
-    if (message.type === 'preview') {
+    if (message.type === 'ack') {
+      this.options.onWireEcho?.('ack');
+    } else if (message.type === 'preview') {
+      this.options.onWireEcho?.('preview');
       this.options.onPreview?.(message);
     } else if (message.type === 'final') {
       this.finished = true;
@@ -300,6 +308,13 @@ export class VoiceRealtimeSession {
         return;
       }
     }
+  }
+
+  /** True while outbound audio is still waiting on the client instead of draining to the wire
+   *  (socket not open/started yet, pending JS frames, or non-zero WebSocket send buffer). */
+  wireBackedUp(): boolean {
+    if (!this.startSent || !this.socket || this.socket.readyState !== WebSocket.OPEN) return true;
+    return this.pendingAudio.length > 0 || (this.socket.bufferedAmount ?? 0) > 0;
   }
 
   sendPcm(samples: Int16Array<ArrayBuffer>): boolean {
