@@ -148,14 +148,40 @@ def test_without_the_switch_nothing_is_noted(ready, monkeypatch):
     assert system.maintain_config_credentials() and not paths.get_remote_access_move_path().exists()
 
 
-@pytest.mark.parametrize("new", [True, False])
-def test_a_home_without_an_earlier_version_moves_at_once(new):
-    if new:  # Every test home has a database from the start.
-        for path in paths.get_state_dir().glob("vibe.sqlite*"):
-            path.unlink()
-    assert paths.get_sqlite_state_path().exists() is not new
+def _make_the_database():
+    """Every test home has a copied one from the start; here it is made as in a new home."""
+    from storage.migrations import run_migrations
+
+    for path in paths.get_state_dir().glob("vibe.sqlite*"):
+        path.unlink()
+    run_migrations()
+    assert paths.get_sqlite_state_path().exists()
+
+
+@pytest.mark.parametrize("older", [True, False])
+@pytest.mark.parametrize("by", ["service", "command"])
+def test_a_home_that_this_version_made_moves_at_once(by, older):
+    """`command`: the installer with a pairing key, or `vibe remote login` on a fresh server, before any start."""
+    try:
+        if by == "command":
+            _make_the_database()
+            assert system._move_is_due()
+        runtime.acquire_service_instance_lock()
+        if by != "command":
+            _make_the_database()
+        assert system._move_is_due()
+
+        _run_once(older=older)
+        if older:
+            runtime.acquire_service_instance_lock()
+        assert system._move_is_due() is not older
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def test_a_home_that_was_there_before_waits():
     try:
         with main._shipping_preparation():
-            assert system._move_is_due() is new
+            assert not system._move_is_due()
     finally:
         runtime.release_service_instance_lock()

@@ -24,7 +24,7 @@ from config.atomic_io import read_snapshot, write_atomic
 from config.credential_fields import BY_KEY, FIELDS, CredentialField, mask_secret_value, valid_generation
 from config.v2_config import (
     AntigravityConfig, V2Config, VibeCloudRemoteAccessConfig, config_file_lock, config_file_locked,
-    config_recovery_refusal, try_config_file_lock,
+    config_recovery_refusal, own_config_copies, try_config_file_lock,
 )
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
@@ -165,16 +165,38 @@ def _move_from() -> int | None:
     return start if type(start) is int and start <= time.time() + REMOTE_ACCESS_MOVE_WAIT_SECONDS else None
 
 
-def _write_move_note(start: int) -> None:
-    write_atomic(paths.get_remote_access_move_path(), json.dumps({"from": start}))
+def _write_move_note(start: int, **more: bool) -> None:
+    write_atomic(paths.get_remote_access_move_path(), json.dumps({"from": start, **more}))
 
 
 def note_new_home() -> None:
-    """No earlier version has run here, so nobody goes back to one."""
+    """This version has just made the home's database: no earlier one has run here, so nobody goes back to one."""
+    from vibe.runtime import read_service_instance_lock_record
+
     try:
-        _write_move_note(0)
+        # A command may do it before any service has run: the installer with a pairing key does.
+        _write_move_note(0, **({} if read_service_instance_lock_record() else {"before_first_start": True}))
     except OSError:
         logger.info("The note of a new home was not written; its remote access moves after the usual wait")
+
+
+def begin_move_wait_anew() -> None:
+    """The version that ran last cannot open the moved form, and somebody who went back to it may do it again.
+
+    A home that a command of this version has made, and in which no service has run yet, looks the same and does not wait.
+    """
+    note = paths.get_remote_access_move_path()
+    try:
+        made_here = json.loads(read_snapshot(note, encoding="utf-8")).get("before_first_start") is True
+    except (OSError, ValueError, AttributeError, RecursionError):
+        made_here = False
+    try:
+        if made_here:
+            _write_move_note(0)
+        else:
+            note.unlink(missing_ok=True)
+    except OSError:  # Never in the way of a start. A folder that refuses this refuses the move as well.
+        logger.warning("The date of the remote access move could not be taken back", exc_info=True)
 
 
 def _move_is_due() -> bool:
@@ -462,6 +484,8 @@ class SystemSecretStore:
             # Validate under the writer lock without making recovery backups,
             # then index the raw bytes (not normalized/defaulted sections).
             config = V2Config.load(self.config_path, recover=False)
+            if config.has_saved_binding:
+                return 0  # The file does not name what is in force.
             config.refresh_saved_binding(self.config_path)
             live = json.loads(read_snapshot(self.config_path))
             if not isinstance(live, dict):
@@ -993,6 +1017,49 @@ def _migrate_remote(store: SystemSecretStore, cloud: VibeCloudRemoteAccessConfig
             config.save(store.config_path)
 
 
+_old_copies_blanked = False
+
+
+def _blank_old_copies(config: V2Config, path: Path) -> None:
+    """Take the moved values out of the older copies of ``config.json`` that Avibe itself wrote; the rest of a copy stays.
+
+    Only once a later start has opened them: on the day of the move a copy may still be the way back.
+    """
+    global _old_copies_blanked
+    from vibe.runtime import process_create_time
+
+    started, sealed = process_create_time(os.getpid()), config.remote_access.vibe_cloud
+    if _old_copies_blanked or not started or not sealed.has_sealed_credentials():
+        return
+    store = SystemSecretStore(path)
+    if any(store.path(item.key, getattr(sealed, item.field + "_generation")).stat().st_mtime >= started for item in REMOTE_FIELDS):
+        return  # Sealed by this very run of the service, whatever the age of the key.
+    cloud, status = resolve_remote_access(config, bypass_agent=True)
+    if status.error:
+        return
+    # From the opening quote on: a damaged file may end before the closing one.
+    values = [json.dumps(value, ensure_ascii=ascii)[:-1].encode()
+              for item in REMOTE_FIELDS if (value := getattr(cloud, item.field)) for ascii in (True, False)]
+    blanked = kept = 0
+    for copy_path in own_config_copies(path):
+        try:
+            info = copy_path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                continue
+            old = new = copy_path.read_bytes()  # As bytes: a copy of a damaged file is not JSON, and holds them all the same.
+            for value in values:
+                new = new.replace(value, b'"')
+            if new != old:
+                write_atomic(copy_path, new, mode=stat.S_IMODE(info.st_mode))
+                os.utime(copy_path, ns=(info.st_atime_ns, info.st_mtime_ns))
+                blanked += 1
+        except OSError:  # One that refuses keeps its own values only; the next start tries it again.
+            kept += 1
+    _old_copies_blanked = True
+    if blanked or kept:
+        logger.info("Remote access credentials blanked in older copies of the settings: %d, not possible in %d", blanked, kept)
+
+
 def maintain_config_credentials(cancel_event=None) -> bool:
     """Service-owned worker pass. False means readiness needs another check."""
     from vibe.runtime import service_credential_migration_ready
@@ -1004,6 +1071,10 @@ def maintain_config_credentials(cancel_event=None) -> bool:
         # Recovery normally secures a copy of the original config. A
         # migrator must not make plaintext backups, even on a bad read.
         config = V2Config.load(store.config_path, recover=False)
+        if config.has_saved_binding:  # An older copy was put back whose credentials had been blanked.
+            with config_file_lock(store.config_path):
+                config = V2Config.load(store.config_path, recover=False)
+                config.save(store.config_path)
         cloud = config.remote_access.vibe_cloud
         if REMOTE_ACCESS_SEALING_ENABLED:
             start = _move_from()
@@ -1053,4 +1124,8 @@ def maintain_config_credentials(cancel_event=None) -> bool:
             store.gc_unreferenced_envelopes(grace_seconds=600)
         except Exception:
             logger.info("System credential cleanup deferred")
+        try:
+            _blank_old_copies(V2Config.load(store.config_path, recover=False), store.config_path)
+        except Exception:
+            logger.info("Older copies of the settings keep their remote access credentials for now")
     return True

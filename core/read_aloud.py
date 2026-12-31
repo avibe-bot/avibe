@@ -24,13 +24,14 @@ logger = logging.getLogger(__name__)
 #: What the cloud is told the speech is for: reading has a share of the month's limit, the voice box keeps the rest.
 SPEECH_USE = "read-aloud"
 
-#: How much goes into the first piece, the second, and every later one, in Chinese characters. A piece takes about 0.6 s
-#: and 0.04 s a character to make, and 0.18 s a character to say (measured 2026-12-30): so the first is short, for it is
-#: waited for, and each is ready before the one before it has ended.
-_ROOM = (12, 30, 50)
-#: Said before the next one could be there: such a piece takes the sentence after it along.
-_SHORT = 7
-#: A letter of an alphabet takes about a third of the time a Chinese character does.
+#: How much goes into the first piece, the second, and every later one, and how much each has at least, in Chinese
+#: characters. Through avibe.bot a piece takes 0.8 s to make and 0.05 s a character, and 0.18 s a character to say (measured
+#: on test-app, 2026-12-31): each is ready before the one before it has ended. The first is waited for, so it is no longer
+#: than it has to be.
+_ROOM = ((10, 10), (22, 10), (50, 14))
+#: The most in any piece: a sentence that is longer is cut, and one that is too short takes the next along up to this.
+_MOST = 50
+#: A letter of a word takes about a third of the time a Chinese character does; a figure or a capital is said by itself.
 _LETTER = 0.35
 
 _END = re.compile(r"(?:[。！？!?；;…]+|\.(?=\s|$))[\"'”’」』）)\]]*\s*")
@@ -39,22 +40,42 @@ _GAP = re.compile(r"\s+")
 _CLOSED = re.compile(r"[。！？!?；;…，,、：:.][\"'”’」』）)\]]*$")
 
 
+def _one(char: str) -> float:
+    return 1 if ord(char) >= 0x2E80 or char.isdigit() or char.isupper() else _LETTER
+
+
 def _width(text: str) -> float:
-    return sum(1 if ord(char) >= 0x2E80 else _LETTER for char in text)
+    return sum(map(_one, text))
 
 
 def _fits(text: str) -> int:
     """How many characters of it one piece can hold."""
-    room = _ROOM[-1]
+    room = _MOST
     for n, char in enumerate(text[:MAX_SPEECH_CHARS]):
-        room -= 1 if ord(char) >= 0x2E80 else _LETTER
+        room -= _one(char)
         if room < 0:
             return n
     return min(len(text), MAX_SPEECH_CHARS)
 
 
+#: A UUID, or a run without a hyphen: ``9am-5pm`` and ``claude-3-5-sonnet-20241022`` are names and times joined by one.
+_ID = re.compile(r"(?<!\w)(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\w{7,})(?!\w)", re.ASCII | re.IGNORECASE)
+
+
+def _unless_id(token: re.Match[str]) -> str:
+    """A hash or an id, ``c27d518f4bd2`` or ``msg_0065f3c8``, is no word: said, it is a dozen letters and figures. A name with
+    a number in it, ``iPhone18Pro`` or ``rc49_after_rc50``, is one, and ``1920x1080px`` is a size."""
+    def is_id(part: str) -> bool:
+        kinds = [char.isdigit() for char in part]
+        turns = sum(a != b for a, b in zip(kinds, kinds[1:]))
+        return len(part) >= 7 and not re.match(r"\d+x\d", part) and (turns >= 3 or turns == 2 and bool(re.fullmatch(r"[0-9a-f]+", part)))
+
+    return "" if token[0].count("-") == 4 or any(map(is_id, token[0].split("_"))) else token[0]
+
+
 def _sayable(text: str) -> str:
-    """Without pictures and arrows, which a voice names or stumbles over."""
+    """Without pictures and arrows, which a voice names or stumbles over, and without ids."""
+    text = _ID.sub(_unless_id, text)
     kept = (" " if ord(char) >= 0x2190 and unicodedata.category(char) in {"So", "Sk", "Sm", "Cf", "Mn"} else char for char in text)
     return " ".join("".join(kept).split())
 
@@ -78,21 +99,32 @@ def _sentences(block: str) -> Iterator[str]:
                 yield sentence
 
 
+def _with(held: str, more: str) -> str:
+    return f"{held} {more}" if held and ord(held[-1]) < 0x2E80 else held + more
+
+
 def pieces(text: str) -> list[str]:
-    """What is said, in the pieces it is asked for: whole sentences, together as many as the piece has room for."""
+    """What is said, in the pieces it is asked for: whole sentences, together as many as the piece has room for. Only the
+    first two may end at a comma, so that the first is heard soon and the second is there in time."""
     out: list[str] = []
     held = ""
     for block in prose_blocks(text, whole=True):
-        for sentence in _sentences(_sayable(block)) if any(char.isalnum() for char in block) else ():
-            room = _ROOM[min(len(out), len(_ROOM) - 1)]
-            joined = f"{held} {sentence}".strip() if held and not (ord(held[-1]) >= 0x2E80) else held + sentence
-            full = _width(joined) > (room if _width(held) >= _SHORT else _ROOM[-1]) or len(joined) > MAX_SPEECH_CHARS
-            if held and full:
-                out.append(held)
-                held = sentence
-            else:
-                held = joined
-    return [*out, held] if held else out
+        for rest in _sentences(_sayable(block)) if any(char.isalnum() for char in block) else ():
+            while rest:
+                comma = _PAUSE.search(rest) if len(out) < 2 else None
+                part, after = (rest[:comma.end()].strip(), rest[comma.end():].strip()) if comma else (rest, "")
+                if any(char.isalnum() for char in part):
+                    room, least = _ROOM[min(len(out), 2)]
+                    joined = _with(held, part)
+                    if held and (_width(joined) > (room if _width(held) >= least else _MOST) or len(joined) > MAX_SPEECH_CHARS):
+                        out.append(held)
+                        held = ""
+                        continue  # The same words again, by the measure of the next piece.
+                    held = joined
+                rest = after
+    all_pieces = [*out, held] if held else out
+    # So little that it is not worth two.
+    return [_with(*all_pieces)] if len(all_pieces) == 2 and sum(map(_width, all_pieces)) <= _ROOM[1][0] else all_pieces
 
 
 def words_of(conn: Connection, text: str, *, authorization_context: Any = None, language: str | None = None) -> str:
@@ -113,11 +145,12 @@ def voice_in_room(conn: Connection, room: str) -> str:
     """The voice of the partner who speaks here, in its topics too; in any other chat the default."""
     from core.bot_voices import DEFAULT_BOT_VOICE
     from core.bots import bot_voice
-    from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, is_bot_session_id
+    from storage.agent_session_rows import bot_handle_for_session
     from storage.rooms import place
 
     person = place(conn, room).person
-    return (bot_voice(conn, person.removeprefix(BOT_SESSION_ID_PREFIX)) if is_bot_session_id(person) else None) or DEFAULT_BOT_VOICE
+    handle = bot_handle_for_session(conn, person)
+    return (bot_voice(conn, handle) if handle else None) or DEFAULT_BOT_VOICE
 
 
 # Whether this Avibe offers it: the last answer of avibe.bot to this instance, kept over a restart.

@@ -682,6 +682,21 @@ class EngineSupervisor:
                 listening = None  # never publish a provisional listener
                 if health not in {"installing", "not_installed"}:
                     health = "down"
+            download_progress_reader = getattr(self.installer, "download_progress", None)
+            download_progress = (
+                download_progress_reader()
+                if not installed and callable(download_progress_reader)
+                else None
+            )
+            error_reason: str | None = None
+            if health == "not_installed":
+                candidate_reason = (
+                    install_state.get("reason")
+                    if install_state and isinstance(install_state.get("reason"), str)
+                    else managed.get("reason")
+                )
+                if isinstance(candidate_reason, str) and candidate_reason:
+                    error_reason = candidate_reason
             return {
                 "host_platform": host_platform,
                 "manifest": deepcopy(launched["contract_manifest"]) if launched is not None else self.installer.contract_manifest(),
@@ -706,6 +721,8 @@ class EngineSupervisor:
                         if health == "not_installed" and install_state
                         else None
                     ),
+                    "error_reason": error_reason,
+                    "download_progress": download_progress,
                 },
             }
 

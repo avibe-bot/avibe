@@ -336,7 +336,11 @@ async def test_contact_name_is_used_in_live_offer_and_rechecked_after_ready(devi
     _patch_mail_env(monkeypatch)
     with runtime.engine.begin() as conn:
         _seed_contacts(conn, "https://avibe.bot", "inst_local")
-    body = f"@<mail:pm@example> checked {'x' * 100}."
+    label = "@<mail:pm@example>"
+    body = f"{label} checked {'x' * 40}."
+    expected = body.replace(label, "Sam")
+    long_name = "Long " + "name " * 18
+    assert len(expected) == 53 and len(body.replace(label, long_name.strip())) > 120
     use_result(runtime, body)
     async with aiohttp.ClientSession(trust_env=False) as client:
         board, base, pin = await _pair(client, voicebox_settings.state_dir())
@@ -347,10 +351,11 @@ async def test_contact_name_is_used_in_live_offer_and_rechecked_after_ready(devi
             await ws.send_json(end)
             await expect_badge(ws, sid, 1)
             offer = await expect_notification(ws, sid)
-            assert runtime.speech_texts[-1] == body.replace("@<mail:pm@example>", "Sam")
+            speech_before_ready = runtime.speech_texts.copy()
+            assert speech_before_ready[-1] == expected
             with runtime.engine.begin() as conn:
                 conn.execute(mail_friends.update().where(mail_friends.c.entry_id == "fr_sam")
-                             .values(nickname="Long " + "name " * 8))
+                             .values(nickname=long_name))
             await ready(ws, offer)
             cancel = await ws.receive_json(timeout=6)
             assert cancel == {"type": "notify", "state": "cancel", "session_id": sid, "notify_id": offer["notify_id"]}
@@ -360,4 +365,5 @@ async def test_contact_name_is_used_in_live_offer_and_rechecked_after_ready(devi
             end = await ws.receive_json(timeout=6)
             assert end == {"type": "conversation", "state": "end", "session_id": sid}
             await ws.send_json(end)
+            assert runtime.speech_texts == speech_before_ready
             assert not _pending_window(runtime)["requests"][rid]["settled"]

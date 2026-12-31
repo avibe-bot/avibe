@@ -112,6 +112,7 @@ export function useDamagedSignIn({
       setRefusal(rebindRefusal(
         attempt.code ?? (attempt.state === 'declined' ? 'declined' : undefined),
         attempt.retryAfterSeconds,
+        { confirmingEmail: attempt.confirmingEmail },
       ));
       return true;
     }
@@ -150,7 +151,8 @@ export function useDamagedSignIn({
           setUserUrl(undefined);
           setPhase('idle');
           const seconds = typeof error.body.retry_after_seconds === 'number' ? error.body.retry_after_seconds : undefined;
-          setRefusal(rebindRefusal(error.code, seconds));
+          const confirmingEmail = typeof error.body.confirming_account_email === 'string' ? error.body.confirming_account_email : undefined;
+          setRefusal(rebindRefusal(error.code, seconds, { confirmingEmail }));
           done = true;
         }
         // LostAnswer says nothing about the attempt: keep polling.
@@ -236,7 +238,10 @@ export function useDamagedSignIn({
           const seconds = readError instanceof DevicesApiError && typeof readError.body.retry_after_seconds === 'number'
             ? readError.body.retry_after_seconds
             : undefined;
-          setRefusal(rebindRefusal(readError instanceof DevicesApiError ? readError.code : undefined, seconds));
+          const confirmingEmail = readError instanceof DevicesApiError && typeof readError.body.confirming_account_email === 'string'
+            ? readError.body.confirming_account_email
+            : undefined;
+          setRefusal(rebindRefusal(readError instanceof DevicesApiError ? readError.code : undefined, seconds, { confirmingEmail }));
           return;
         }
       }
@@ -244,7 +249,8 @@ export function useDamagedSignIn({
       setPhase('idle');
       if (error instanceof DevicesApiError) {
         const seconds = typeof error.body.retry_after_seconds === 'number' ? error.body.retry_after_seconds : undefined;
-        setRefusal(rebindRefusal(error.code, seconds));
+        const confirmingEmail = typeof error.body.confirming_account_email === 'string' ? error.body.confirming_account_email : undefined;
+        setRefusal(rebindRefusal(error.code, seconds, { confirmingEmail }));
       } else {
         setRefusal(rebindRefusal(error instanceof LostAnswer ? 'no_answer' : undefined));
       }

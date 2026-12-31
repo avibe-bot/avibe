@@ -4556,6 +4556,8 @@
     "sandbox_request_timeout": "等了太久没有回应，请重试。",
     "setup_window_closed": "设置窗口被关闭了，请再点一次。",
     "sandbox_ready_timeout": "已验证的保险库沙箱未能启动。请检查网络、更新 Avibe 后重试。",
+    "context_replay_state_unavailable": "浏览器没能保存这次确认的记录，所以没有批准、签名或显示任何内容。请检查浏览器是否禁止了本地存储、空间是否已满、设备时间是否准确，然后再试一次。",
+    "context_replay_contention": "另一个 Avibe 窗口正在确认保险库操作，所以这一步没有完成。请关闭多余的窗口，或者稍等片刻再试一次。",
     "vault_passkey_reset_protected_items_exist": "保险库里还有保护档条目，无法重置通行密钥。",
     "vault_passkey_reset_conversion_in_flight": "有一项转为保护档正在进行，完成或取消后再重置通行密钥。",
     "vault_passkey_not_configured": "这个保险库还没有设置通行密钥。",
@@ -6486,7 +6488,9 @@
         "and": "{{first}}和 {{second}}",
         "commands_one": "{{count}} 个正在跑的命令会停掉，不会再开始。",
         "commands_other": "{{count}} 个正在跑的命令会停掉，不会再开始。"
-      }
+      },
+      "bodyFromChat": "对话和记忆都会保留，它变回「{{project}}」里的话题「{{title}}」，可以接着聊。",
+      "bodyFromChatNoProject": "对话和记忆都会保留，它变回话题「{{title}}」，不在哪个项目里，可以接着聊。"
     },
     "notForDefaultAgent": "它是默认 Agent，先把默认换成别的 Agent 才能设为伙伴。",
     "menu": {
@@ -6638,6 +6642,23 @@
       "failed": "试听暂时放不出来，再点一次。",
       "speaking": "正在念",
       "unsaved": "没有存上，再点一次。"
+    },
+    "fromChat": {
+      "menu": "变成伙伴",
+      "otherProgram": "只有 Vibey 的话题能变成伙伴，这个话题是 {{backend}} 的。",
+      "title": "变成伙伴",
+      "description": "对话和记忆都会保留，这里就是它的主对话。它从「{{project}}」搬到伙伴里。",
+      "descriptionNoProject": "对话和记忆都会保留，这里就是它的主对话。它会出现在伙伴里。",
+      "viewersNotice": "这台 Avibe 的查看者会看到这里的对话，包括以前的。",
+      "later": "头像和职责以后可以改。",
+      "confirm": "变成伙伴",
+      "done": "{{name}}已成为伙伴",
+      "failed": "没有变成，再试一次。",
+      "name": "名称",
+      "namePlaceholder": "例如：首席安全官",
+      "nameRequired": "请给伙伴起个名字。",
+      "full": "最多 {{max}} 位伙伴（不含{{main}}），移出一位后可以再添加",
+      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {
@@ -7344,6 +7365,7 @@
     "streaming": "实时输出中",
     "thinking": "思考中…",
     "modelRecovery": {
+      "engineMissing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waitingMinutes": "等待重试，预计 {{minutes}} 分钟",
       "waiting": "等待重试…",
@@ -9381,9 +9403,11 @@
       "stageLabel": "供应商接入模型网关，再统一路由到助手",
       "gatewayName": "模型网关",
       "gatewayTagline": "一次接入，多个助手共用",
-      "gatewayInstalling": "正在安装模型网关…",
+      "gatewayInstalling": "正在下载模型要用的组件…",
+      "gatewayInstallingProgress": "正在下载模型要用的组件… {{downloaded}} / {{total}} MB",
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",
+      "gatewayDownloadStopped": "下载没有成功，连上网以后会自动继续。",
       "cardKeyDetected": "检测到 API Key {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "已接入模型网关",
@@ -9439,6 +9463,7 @@
       "actionContinue": "继续，选择 AI 助手",
       "actionAdd": "添加订阅或 API Key",
       "later": "稍后再配",
+      "actionDownloading": "正在下载…",
       "actionConnecting": "正在连接…",
       "actionChecking": "正在检查连接…",
       "addTitle": "添加订阅或 API Key",
@@ -10624,6 +10649,7 @@
       "damagedBeforeAction": "地址会换新的，旧地址可以试着领回。工作区和对话都在。",
       "damagedBeforeActionOrganization": "工作区和对话都在。",
       "signInOtherAvibe": "在 avibe.bot 上确认的不是这台电脑原来的 Avibe，什么都没有改变。请再试一次。",
+      "signInOtherAccountPlain": "这台电脑原来的 Avibe 不在你登录的这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。",
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
       "nameBack": {

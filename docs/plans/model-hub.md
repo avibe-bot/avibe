@@ -749,7 +749,10 @@ Google and relays answer for a model they do not serve) and whose text names the
 model: the same kind also stands for a file, a container or a provider-side thread, and
 those stay request errors. Providers that call it a bad request (400, 404 or 422 without a
 telling code) are believed only when they state in so many words that this very model is not
-served; the statements are a closed list in `classification.py`. Such a refusal does
+served; the statements are a closed list in `classification.py`. One pre-output 404 is no
+refusal at all: Google's bare "Requested entity was not found." for a model the Source lists
+is a passing fault, tried again after 1, 2, 4 ... seconds within the ordinary recovery window,
+without a word against the Source. A refusal for want of the model does
 not end a request while another hop only stumbled: that hop is waited for as usual, and
 the refusing one is not asked again for this request. For five minutes afterwards the
 running service asks the refusing hop after the others; the saved chain keeps its order.

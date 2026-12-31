@@ -4939,15 +4939,15 @@ def cmd_who(args) -> int:
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
-        from core.bots import bot_handle_for_session_id
         from core.inbox_events import publish_bots_changed
-        from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+        from storage.agent_session_rows import bot_handle_for_session, reserve_write_lock, visible_bot_session_agent_id
 
         engine = _open_session_engine(read_only=False)
         try:
-            handle = bot_handle_for_session_id(target)
+            handle = None
             changed = False
             with engine.begin() as conn:
+                handle = bot_handle_for_session(conn, target)
                 if handle:
                     reserve_write_lock(conn)
                     if visible_bot_session_agent_id(conn, target):
@@ -6435,14 +6435,17 @@ def _card_topic(conn, session_id: str | None, named: str, caller: dict[str, str]
 
 
 def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
-    from storage.agent_session_rows import is_bot_session_id
-
     named = (getattr(args, "topic", None) or "").strip()
-    if not named and not is_bot_session_id(session_id):
+    if not named and not session_id:
         return {}
     engine = _open_vault_engine(read_only=True)
     try:
         with engine.connect() as conn:
+            if not named:
+                from storage.agent_session_rows import is_bot_session
+
+                if not is_bot_session(conn, session_id):
+                    return {}
             return _card_topic(conn, session_id, named, _vault_caller_metadata())
     finally:
         engine.dispose()
@@ -19946,6 +19949,10 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
+    if args.value is not None and caller and caller.session_id:
+        with invocation.stores.session_engine.connect() as conn:
+            if sessions.is_bot_session(conn, caller.session_id):
+                return dict(ok=False, code='partner_caller')
     # For all at once: the final message is a slip for the system (``core.closing_slip``), and every Session speaks as the
     # partners do. Any other handle is a backend.
     backend = args.handle[1:]

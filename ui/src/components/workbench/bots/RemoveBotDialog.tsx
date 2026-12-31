@@ -87,7 +87,11 @@ export const RemoveBotDialog: React.FC<{
       onOpenChange={onOpenChange}
       destructive
       title={t('bots.removeConfirm.title', { name })}
-      description={t('bots.removeConfirm.body')}
+      description={bot.from_chat
+        ? bot.from_chat.project_name
+          ? t('bots.removeConfirm.bodyFromChat', { project: bot.from_chat.project_name, title: bot.from_chat.title || name })
+          : t('bots.removeConfirm.bodyFromChatNoProject', { title: bot.from_chat.title || name })
+        : t('bots.removeConfirm.body')}
       confirmLabel={t('bots.menu.remove')}
       confirmDisabled={!readable}
       onConfirm={async () => {

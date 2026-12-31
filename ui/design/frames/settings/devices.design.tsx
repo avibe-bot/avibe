@@ -518,9 +518,23 @@ const designFrames = frames([
       fixtures: fixtures(lang === 'en' ? { copy: copyFor(en) } : {}),
     };
     const hostOnly = [macbook({ self: true, name: lang === 'en' ? "Max's MacBook Pro" : 'Max 的 MacBook Pro' })];
+    const windowsHostOnly = [macbook({
+      self: true,
+      name: lang === 'en' ? "Max's Windows PC" : 'Max 的 Windows 电脑',
+      client: { kind: 'runtime', version: '3.3.0', platform: 'Windows' },
+    })];
     const hostWithPhone = [...hostOnly, iphone()];
     const readySnap = devicesFromWire(deviceStorageAnswers.ready.devices_page[lang]);
     const waitingSnap = devicesFromWire(deviceStorageAnswers.waiting.devices_page[lang]);
+    const windowsUnavailableSnap = devicesFromWire({
+      ...deviceStorageAnswers.waiting.devices_page[lang],
+      device_storage: {
+        state: 'waiting',
+        next: lang === 'en'
+          ? "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. We're fixing it. Opening Avibe and chatting work as usual."
+          : 'iPhone 上的闹钟、提醒和健康，在 Windows 上暂时还用不了，正在修。打开 Avibe、聊天都不受影响。',
+      },
+    });
     const unusableSnap = devicesFromWire(deviceStorageAnswers.unusable.devices_page[lang]);
     const resetSnap = devicesFromWire(deviceStorageAnswers.reset_pending.devices_page[lang]);
     const lightOnly = {
@@ -540,6 +554,13 @@ const designFrames = frames([
         `设备数据等待重启恢复 · 手机宽度 · ${lang}`,
         { width: 390, height: 980 },
         { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-windows-unavailable-phone${suffix}`,
+        `Windows 暂时还用不了手机功能 · 手机宽度 · ${lang}`,
+        { width: 390, height: 980 },
+        { reach: on, devices: windowsHostOnly, deviceStorage: windowsUnavailableSnap.deviceStorage, deviceClearAction: windowsUnavailableSnap.deviceClearAction },
         extra,
       ),
       frame(
@@ -589,6 +610,13 @@ const designFrames = frames([
         `设备数据等待重启恢复 · 桌面 · ${lang}`,
         at(740),
         { reach: on, devices: hostOnly, deviceStorage: waitingSnap.deviceStorage, deviceClearAction: waitingSnap.deviceClearAction },
+        extra,
+      ),
+      frame(
+        `storage-windows-unavailable${suffix}`,
+        `Windows 暂时还用不了手机功能 · 桌面 · ${lang}`,
+        at(740),
+        { reach: on, devices: windowsHostOnly, deviceStorage: windowsUnavailableSnap.deviceStorage, deviceClearAction: windowsUnavailableSnap.deviceClearAction },
         extra,
       ),
       frame(
