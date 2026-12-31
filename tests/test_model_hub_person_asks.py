@@ -66,7 +66,9 @@ class Hub:
         status, body, *headers = self.script.pop(0) if self.script else (200, SERVED)
         self.arrived.set()
         await self.release.wait()
-        return web.json_response(body, status=status, headers=dict(*headers))
+        if status is None:
+            request.transport.close()
+        return web.json_response(body, status=status or 200, headers=dict(*headers))
 
     async def say(self, turn_id, *, tick=1.0):
         """One model request of a Turn; returns the HTTP status and what the Turn would end on."""
@@ -286,6 +288,15 @@ async def test_a_failure_behind_the_answer_gives_the_slot_back(hub, monkeypatch)
     with monkeypatch.context() as patched:
         patched.setattr(hub.service.adapter, "credential_supports_refresh", broken)
         assert (await hub.say("person-1"))[0] != 200
+    assert all(state.owner is None for state in hub.service.recovery._sources.values())
+    assert (await hub.say("person-2"))[0] == 200
+
+
+async def test_an_engine_that_goes_away_under_the_question_gives_the_slot_back(hub):
+    reset = await hub.use_up()
+    hub.script.append((None, {}))
+    status, cut = await hub.say("person-1")
+    assert status != 200 and cut.reset_at == reset and len(hub.asked) == 1
     assert all(state.owner is None for state in hub.service.recovery._sources.values())
     assert (await hub.say("person-2"))[0] == 200
 
