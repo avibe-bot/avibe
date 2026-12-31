@@ -253,10 +253,27 @@ async function openOrdinaryChatViaSpa(page: Page, device: 'desktop' | 'phone', o
     await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).toBe(`/chat/${ordId}`);
     return;
   }
-  const byTitle = page.locator('aside a, nav a').filter({ hasText: 'Part2 Ordinary Chat' }).locator('visible=true').first();
-  await expect(byTitle, 'Ordinary chat link must be reachable via SPA on desktop').toBeVisible({ timeout: 15_000 });
+  // Sidebar topic items render as <button>Part2 Ordinary Chat</button> inside <aside> (complementary)
+  const byTitle = page.locator('aside button, aside a, nav button, nav a').filter({ hasText: 'Part2 Ordinary Chat' }).locator('visible=true').first();
+  await expect(byTitle, 'Ordinary chat button must be reachable via SPA on desktop').toBeVisible({ timeout: 15_000 });
   await byTitle.click();
   await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).toBe(`/chat/${ordId}`);
+}
+
+async function clickPlusAndPickMainPartner(page: Page): Promise<void> {
+  const plus = page.locator('[data-topics-plus], button[aria-label*="新建"], button[aria-label="New"]').locator('visible=true').first();
+  await expect(plus, '+ New topic button must be visible').toBeVisible({ timeout: 15_000 });
+  await plus.click();
+  // Wait briefly: if only 1 partner exists or picker opens, click [data-new-topic-with="main"] when shown!
+  const pickerItem = page
+    .locator('[data-new-topic-with="main"]')
+    .or(page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last().locator('button, [role="menuitem"]').filter({ hasText: /歪比|Vibey/i }))
+    .locator('visible=true')
+    .first();
+  const shown = await pickerItem.waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false);
+  if (shown) {
+    await pickerItem.click();
+  }
 }
 
 async function writeCaseReport(outDir: string, caseKey: string, data: Record<string, unknown>): Promise<void> {
@@ -442,11 +459,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     page.on('pageerror', (e) => pageErrors.push(e.message));
 
     const openPlusPickPartner = async () => {
-      const plus = page.locator('[data-topics-plus], button[aria-label*="新建"]').locator('visible=true').first();
-      await expect(plus).toBeVisible({ timeout: 15_000 });
-      await plus.click();
-      const pop = page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last();
-      await pop.locator('button, [role="menuitem"]').filter({ hasText: /歪比|Vibey/i }).first().click();
+      await clickPlusAndPickMainPartner(page);
     };
 
     try {
@@ -581,11 +594,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       } else {
         // Phone: open a partner topic so partner's face link stands in the chat header while the topic stands open!
         await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-        const plus = page.locator('[data-topics-plus], button[aria-label*="新建"]').locator('visible=true').first();
-        await expect(plus).toBeVisible({ timeout: 15_000 });
-        await plus.click();
-        const pop = page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last();
-        await pop.locator('button, [role="menuitem"]').filter({ hasText: /歪比|Vibey/i }).first().click();
+        await clickPlusAndPickMainPartner(page);
         await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
         leftChatId = new URL(page.url()).pathname.replace('/chat/', '');
         await clearComposer(page);
@@ -714,14 +723,28 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         await route.continue();
       });
 
-      const holdBtn = page.locator('button[aria-label*="按住说话"], button[aria-label*="Hold to talk"], button[aria-label*="语音"], [data-hold-to-talk]').locator('visible=true').first();
-      await expect(holdBtn, '#7294: Hold-to-talk voice button must be visible on empty composer').toBeVisible({ timeout: 15_000 });
-      const box = await holdBtn.boundingBox();
-      if (!box) throw new Error('Hold-to-talk button has no boundingBox');
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      await page.mouse.down();
-      await page.waitForTimeout(1600);
-      await page.mouse.up();
+      // Real hold-to-talk lives on the EMPTY, UNFOCUSED composer box ([contenteditable="true"]) itself!
+      const holdTarget = page.locator('[contenteditable="true"]').locator('visible=true').first();
+      await expect(holdTarget, '#7294: Empty composer box must be visible for hold-to-talk').toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.());
+      await page.waitForTimeout(400);
+      const box = await holdTarget.boundingBox();
+      if (!box) throw new Error('Composer hold-to-talk target has no boundingBox');
+      const hx = Math.round(box.x + box.width / 2);
+      const hy = Math.round(box.y + box.height / 2);
+
+      if (device === 'phone' && engine === 'chromium') {
+        const cdp = await ctx.newCDPSession(page);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: hx, y: hy, id: 1 }] });
+        await page.waitForTimeout(1900);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await cdp.detach().catch(() => {});
+      } else {
+        await page.mouse.move(hx, hy);
+        await page.mouse.down();
+        await page.waitForTimeout(1900);
+        await page.mouse.up();
+      }
 
       // c1 Window 1: poll every 100ms from release until 10,000ms AFTER the 503 lands!
       let maxAfter503 = 0;
@@ -823,7 +846,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
 
     try {
       await openPartnerStripPage();
-      const addBotBtn = page.locator('button[aria-label*="添加伙伴"], button[aria-label*="Add Bot"], button').filter({ hasText: /^(添加|添加伙伴|Add)$/ }).locator('visible=true').first();
+      const addBotBtn = page.getByRole('button', { name: /^(添加伙伴|Add a Bot)$/ }).locator('visible=true').first();
       await expect(addBotBtn, '#7264: Add partner button must be visible in partner strip').toBeVisible({ timeout: 15_000 });
       await addBotBtn.click();
       const dlg = page.locator('[role="dialog"]').last();
@@ -1126,11 +1149,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
 
     try {
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      const plus = page.locator('[data-topics-plus], button[aria-label*="新建"]').locator('visible=true').first();
-      await expect(plus).toBeVisible({ timeout: 15_000 });
-      await plus.click();
-      const pop = page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last();
-      await pop.locator('button, [role="menuitem"]').filter({ hasText: /歪比|Vibey/i }).first().click();
+      await clickPlusAndPickMainPartner(page);
       await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
       const topicUrl = page.url();
 

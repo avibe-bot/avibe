@@ -242,18 +242,25 @@ class Part2Standin:
                             if opcode == 0x2:
                                 if not sent_preview:
                                     sent_preview = True
-                                    self._ws_send_text({"type": "partial", "text": standin.asr_text[:12]})
+                                    self._ws_send_text({"type": "preview", "text": standin.asr_text, "stash": ""})
                             elif opcode == 0x1:
                                 try:
                                     msg = json.loads(payload.decode("utf-8", errors="replace"))
                                 except Exception:
                                     continue
-                                if isinstance(msg, dict) and msg.get("type") in ("finish", "end", "stop", "commit"):
-                                    self._ws_send_text({"type": "final", "text": standin.asr_text})
-                                    self._ws_send_text({"type": "done", "text": standin.asr_text})
+                                mtype = msg.get("type") if isinstance(msg, dict) else None
+                                if mtype == "audio" and not sent_preview:
+                                    sent_preview = True
+                                    self._ws_send_text({"type": "preview", "text": standin.asr_text, "stash": ""})
+                                elif mtype in ("finish", "end", "stop", "commit"):
+                                    self._ws_send_text({"type": "final", "text": standin.asr_text, "cleanup": "success"})
+                                    self._ws_send_text({"type": "finished"})
+                                    self.wfile.write(b"\x88\x02\x03\xe8")
+                                    self.wfile.flush()
                                     break
                     except Exception:
                         pass
+                    self.close_connection = True
                     return
 
                 if path == "/models-dev.json":
@@ -281,11 +288,26 @@ class Part2Standin:
                     self._send_json(200, {
                         "access_token": "p2-loopback-asr-token",
                         "token": "p2-loopback-asr-token",
-                        "ws_url": f"ws://127.0.0.1:{standin._port}/asr/ws",
-                        "url": f"ws://127.0.0.1:{standin._port}/asr/ws",
+                        "ws_url": f"ws://127.0.0.1:{standin._port}/api/cloud/voice/realtime",
+                        "url": f"ws://127.0.0.1:{standin._port}/api/cloud/voice/realtime",
                         "expires_in": 300,
                         "capabilities": [],
                     })
+                    return
+
+                if path in ("/api/cloud/voice/dictations", "/v1/voice/dictations", "/v1/audio/transcriptions"):
+                    if b'name="final"\r\n\r\nfalse' in raw:
+                        self._send_json(200, {"receipt": "p2-rcpt-0", "sequence": 0})
+                    else:
+                        self._send_json(200, {
+                            "text": standin.asr_text,
+                            "transcript": standin.asr_text,
+                            "status": "completed",
+                        })
+                    return
+
+                if path.endswith("/count_tokens"):
+                    self._send_json(200, {"input_tokens": 16})
                     return
 
                 if not path.endswith("/messages"):
@@ -444,11 +466,13 @@ os.chdir('/tmp')
 sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/avibe')]
 from config.v2_config import V2Config
 cfg = V2Config.default()
+cfg.language = "zh"
 cfg.ui.setup_port = {self.port}
 cfg.setup_completed = True
 cfg.save()
 cfg_path = Path(os.environ['AVIBE_HOME']) / 'config' / 'config.json'
 raw = json.loads(cfg_path.read_text(encoding='utf-8'))
+raw['language'] = 'zh'
 raw['setup_completed'] = True
 raw.setdefault('audio_asr', {{}})['enabled'] = True
 raw.setdefault('audio_asr', {{}})['enabled_configured'] = True
@@ -472,6 +496,23 @@ cfg_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding='utf
             "protocol": "anthropic", "supply_channel": "hub", "billing": "metered",
         })
         assert st in (200, 201) and created.get("source"), f"create_source failed: {st} {created}"
+        src_id = created["source"]["id"]
+
+        # Register _MODEL_ID on Vibey's catalog & routing chain (same proven path as s2_walk_harness.py!)
+        _, v_res = api("GET", "/api/models/agents/vibey/models")
+        vibey_models = (v_res.get("agent") or {}).get("catalog_models") or []
+        existing_ids = {m["id"] for m in vibey_models if isinstance(m, dict) and "id" in m}
+        if _MODEL_ID not in existing_ids:
+            st_m, res_m = api("PUT", "/api/models/agents/vibey/models", {
+                "baseline": vibey_models,
+                "models": [*vibey_models, {"id": _MODEL_ID, "origin": "manual"}],
+            })
+            assert st_m in (200, 201), f"PUT /api/models/agents/vibey/models failed: {st_m} {res_m}"
+        st_c, res_c = api("PUT", f"/api/models/agents/vibey/chain?model={_MODEL_ID}", {
+            "hops": [{"source_id": src_id, "model_id": _MODEL_ID}],
+        })
+        assert st_c in (200, 201), f"PUT vibey chain failed: {st_c} {res_c}"
+
         try:
             api("PUT", "/api/asr/consent", {"choice": "granted"})
         except Exception:
@@ -501,6 +542,9 @@ with eng.begin() as conn:
     svc.append(conn, scope_id=ord_scope, session_id=ord_id, platform="avibe", author="user", message_type="user", text="P2_SEED_QUESTION 普通对话初始问题")
     m_ans = svc.append(conn, scope_id=ord_scope, session_id=ord_id, platform="avibe", author="agent", message_type="result", text="P2_SEED_ANSWER 这是用来验证正对照消息栏的已有回答")
     svc.mark_session_read(conn, ord_id)
+    # Assign loopback model directly to Vibey agents & sessions so main partner & ordinary chat speak live immediately!
+    conn.exec_driver_sql("UPDATE agents SET model=? WHERE backend='vibey'", ("claude-sonnet-4-5",))
+    conn.exec_driver_sql("UPDATE agent_sessions SET model=? WHERE agent_backend='vibey'", ("claude-sonnet-4-5",))
 
     print(json.dumps({
         "ordinary_chat_id": ord_id,
@@ -566,6 +610,7 @@ os.chdir('/tmp')
 sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/avibe')]
 from config.v2_config import V2Config
 cfg = V2Config.default()
+cfg.language = "zh"
 cfg.ui.setup_port = {port}
 cfg.setup_completed = False
 cfg.save()

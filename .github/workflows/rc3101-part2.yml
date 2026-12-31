@@ -1,4 +1,4 @@
-name: 3.3.1rc1 Part 2 (Pilot Cr-Desktop -> Full Matrix + Exact-Assertion Negative Controls)
+name: 3.3.1rc2 Part 2 (Pilot Cr-Desktop -> Full Matrix + Exact-Assertion Negative Controls)
 
 on:
   push:
@@ -10,17 +10,17 @@ permissions:
   contents: read
 
 env:
-  RC1_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc1/avibe_os-3.3.1rc1-py3-none-any.whl"
-  RC1_WHEEL_BYTES: "25657973"
-  RC1_WHEEL_SHA256: "2292905cf755a7397b8f0bf336479b99d657f855247470e97a34008e5e09ab7e"
+  RC2_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/gh-v3.3.1rc2/avibe_os-3.3.1rc2-py3-none-any.whl"
+  RC2_WHEEL_BYTES: "25783826"
+  RC2_WHEEL_SHA256: "6fcf4fd433e1a89c7695e92de373ceed0e44f661d4b10b6ce282317d324eea7f"
   V330_WHEEL_URL: "https://github.com/avibe-bot/avibe/releases/download/v3.3.0/avibe_os-3.3.0-py3-none-any.whl"
   V330_WHEEL_BYTES: "25554092"
   V330_WHEEL_SHA256: "2436beb31961bb9f304dd3554bbe619aa7b14b648a605d000d864a13d267ea3f"
 
 jobs:
-  # UI lead 60173 #3: Start ONE cell alone first (Cr-Desktop) so we never burn 11 runners on a harness typo!
+  # UI lead 60173 #3 + 60385: Run Cr-Desktop Pilot first on 3.3.1rc2 wheel (6fcf4fd4), then fan out full matrix!
   part2-pilot-cr-desktop:
-    name: "3.3.1rc1 Part2 Cr-Desktop (Pilot)"
+    name: "3.3.1rc2 Part2 Cr-Desktop (Pilot)"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -34,20 +34,20 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Download & verify exact published 3.3.1rc1 wheel (2292905c)
+      - name: Download & verify exact published 3.3.1rc2 wheel (6fcf4fd4)
         run: |
           set -euo pipefail
-          mkdir -p /tmp/rc3101-wheel
-          WHL="/tmp/rc3101-wheel/avibe_os-3.3.1rc1-py3-none-any.whl"
-          curl -fsSL "$RC1_WHEEL_URL" -o "$WHL"
-          test "$(stat -c%s "$WHL")" = "$RC1_WHEEL_BYTES"
-          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC1_WHEEL_SHA256"
+          mkdir -p /tmp/rc3102-wheel
+          WHL="/tmp/rc3102-wheel/avibe_os-3.3.1rc2-py3-none-any.whl"
+          curl -fsSL "$RC2_WHEEL_URL" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = "$RC2_WHEEL_BYTES"
+          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC2_WHEEL_SHA256"
           uv venv --python 3.12 .venv-p2
           uv pip install --python .venv-p2/bin/python "$WHL"
           PY_W="$PWD/.venv-p2/bin/python"
           (cd /tmp && "$PY_W" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           echo "AVIBE_RC9_PYTHON=$PY_W" >> "$GITHUB_ENV"
-          echo "TARGET_VERSION=3.3.1rc1" >> "$GITHUB_ENV"
+          echo "TARGET_VERSION=3.3.1rc2" >> "$GITHUB_ENV"
       - name: Install UI & Playwright (chromium)
         working-directory: ui
         run: |
@@ -74,7 +74,7 @@ jobs:
           retention-days: 3
 
   part2-rc3101-rest:
-    name: "3.3.1rc1 Part2 ${{ matrix.label }}"
+    name: "3.3.1rc2 Part2 ${{ matrix.label }}"
     needs: [part2-pilot-cr-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -102,20 +102,20 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Download & verify exact published 3.3.1rc1 wheel (2292905c)
+      - name: Download & verify exact published 3.3.1rc2 wheel (6fcf4fd4)
         run: |
           set -euo pipefail
-          mkdir -p /tmp/rc3101-wheel
-          WHL="/tmp/rc3101-wheel/avibe_os-3.3.1rc1-py3-none-any.whl"
-          curl -fsSL "$RC1_WHEEL_URL" -o "$WHL"
-          test "$(stat -c%s "$WHL")" = "$RC1_WHEEL_BYTES"
-          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC1_WHEEL_SHA256"
+          mkdir -p /tmp/rc3102-wheel
+          WHL="/tmp/rc3102-wheel/avibe_os-3.3.1rc2-py3-none-any.whl"
+          curl -fsSL "$RC2_WHEEL_URL" -o "$WHL"
+          test "$(stat -c%s "$WHL")" = "$RC2_WHEEL_BYTES"
+          test "$(sha256sum "$WHL" | awk '{print $1}')" = "$RC2_WHEEL_SHA256"
           uv venv --python 3.12 .venv-p2
           uv pip install --python .venv-p2/bin/python "$WHL"
           PY_W="$PWD/.venv-p2/bin/python"
           (cd /tmp && "$PY_W" -c "import vibe, importlib.metadata; print('WHEEL:', vibe.__file__, importlib.metadata.version('avibe-os'))")
           echo "AVIBE_RC9_PYTHON=$PY_W" >> "$GITHUB_ENV"
-          echo "TARGET_VERSION=3.3.1rc1" >> "$GITHUB_ENV"
+          echo "TARGET_VERSION=3.3.1rc2" >> "$GITHUB_ENV"
       - name: Install UI & Playwright (${{ matrix.browser }})
         working-directory: ui
         run: |
@@ -253,11 +253,11 @@ jobs:
       - name: Build & install wheel from exact commit 9c849dae8b
         run: |
           set -euo pipefail
-          # Extract verified show_runtime_manifest.json from published 3.3.1rc1 wheel (zero GitHub API calls!)
-          mkdir -p /tmp/rc1-manifest
-          curl -fsSL "$RC1_WHEEL_URL" -o /tmp/rc1-manifest/rc1.whl
-          test "$(sha256sum /tmp/rc1-manifest/rc1.whl | awk '{print $1}')" = "$RC1_WHEEL_SHA256"
-          python3 -c "import zipfile; z=zipfile.ZipFile('/tmp/rc1-manifest/rc1.whl'); open('_ctrl-9c849dae8b/vibe/show_runtime_manifest.json','wb').write(z.read('vibe/show_runtime_manifest.json'))"
+          # Extract verified show_runtime_manifest.json from published 3.3.1rc2 wheel (zero GitHub API calls!)
+          mkdir -p /tmp/rc2-manifest
+          curl -fsSL "$RC2_WHEEL_URL" -o /tmp/rc2-manifest/rc2.whl
+          test "$(sha256sum /tmp/rc2-manifest/rc2.whl | awk '{print $1}')" = "$RC2_WHEEL_SHA256"
+          python3 -c "import zipfile; z=zipfile.ZipFile('/tmp/rc2-manifest/rc2.whl'); open('_ctrl-9c849dae8b/vibe/show_runtime_manifest.json','wb').write(z.read('vibe/show_runtime_manifest.json'))"
           (cd _ctrl-9c849dae8b/ui && npm ci --no-audit --no-fund && npm run build)
           mkdir -p /tmp/whl-9c849dae8b
           (cd _ctrl-9c849dae8b && uv build --wheel --out-dir /tmp/whl-9c849dae8b)
