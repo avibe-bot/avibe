@@ -214,10 +214,13 @@ def test_question_marks_go_from_a_file_and_where_no_powershell_is(invoke, tmp_pa
 
     run, submit = invoke
     submit.return_value = result({"ok": True, "run": {"number": 50415}})
-    (path := tmp_path / "words").write_text("????", encoding="utf-8")
-    assert run("product", "--text-file", str(path))[0] == 0
+    words = "Is it done??? Then I merge it."  # Somebody did write them: refused once, and the file is the way.
+    assert run("product", stdin=_typed(words))[0] == 1
+    (path := tmp_path / "words").write_text(words, encoding="utf-8")
+    assert run("product", "--text-file", str(path)) == (0, "Sent as product/50415.\n")
     monkeypatch.setattr(cli_text, "os", SimpleNamespace(name="posix"))
-    assert run("product", stdin=_typed("????"))[0] == 0
+    assert run("product", stdin=_typed(words))[0] == 0
+    assert [call.args[0]["arguments"]["message"] for call in submit.call_args_list] == [words, words]
 
 
 @pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r",
