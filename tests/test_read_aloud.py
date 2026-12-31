@@ -68,7 +68,7 @@ def test_a_hash_or_an_id_is_no_word_and_a_name_with_a_number_is():
     said = lambda text: " ".join(read_aloud.pieces(text))  # noqa: E731
     assert said("两条回信都收到了：run `0453b27da4ed` 和 msg_0065f3c8f8a5，已合入 cbef202c。") == "两条回信都收到了：run 和 ，已合入 。"
     assert said("看 run-0453b27da4ed、sesq3f9rzz5td 和 1b4e28ba-2fa1-11d2-883f-0016d3cca427 吧。") == "看 run-、和 吧。"
-    kept = "9am-5pm，24h-48h，10k-20k，Dec1-Dec31，Q1-Q4-2026，v2-beta-1，claude-3-5-sonnet-20241022，iOS18-iOS26，decade1，100ms-200ms，qwen3-235b-a22b，1920x1080px，rc49_after_rc50。"
+    kept = "9am-5pm，24h-48h，10k-20k，Dec1-Dec31，Q1-Q4-2026，v2-beta-1，claude-3-5-sonnet-20241022，iOS18-iOS26，decade1，100ms-200ms，qwen3-235b-a22b，1920x1080px，rc49_after_rc50，1h30m20s，1d12h30m，2h15min30s。"
     assert "".join(said(kept).split()) == kept
     kept = "iPhone18Pro 和 gemini-4-neon-high 都试过，3.3.0rc7 在 2026-12-31 装好，用了 1234567 字，编号 PR7238。"
     assert "".join(said(kept).split()) == "".join(kept.split())
