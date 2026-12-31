@@ -669,7 +669,7 @@ describe('TOTP validation, fallback, disposal, field caps, conflicts, batch limi
     for (const item of parsed.items) {
       for (const field of item.fields) {
         expect(field.value).toBe('');
-        expect(field.maskedValue).toBe('');
+        expect(field).not.toHaveProperty('maskedValue');
       }
     }
     expect(() => disposeParsedImport(null)).not.toThrow();

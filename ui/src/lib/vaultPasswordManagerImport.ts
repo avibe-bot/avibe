@@ -16,7 +16,6 @@
 
 import Papa from 'papaparse';
 
-import { maskEnvValue } from './vaultEnvImport';
 import { MAX_VAULT_FIELDS, VAULT_FIELD_PATTERN } from './vaultFields';
 import { nameIssueAmong, type NameIssue } from './vaultNameCheck';
 import { disposeTotpSpec, isTotpFieldName, isTotpUriValue, parseTotpInput, type ParsedTotpSpec } from './vaultTotp';
@@ -90,10 +89,11 @@ export type ParsedImportField = {
   fieldName: string;
   /** Original field label/key from the source export. */
   sourceLabel: string;
-  /** Raw parsed value held strictly in browser memory until sealed or disposed. */
+  /**
+   * Raw parsed value held strictly in browser memory until sealed or disposed. There is no masked
+   * preview beside it: the review lists field names only, and a password is too short to show its ends.
+   */
   value: string;
-  /** Masked preview safe to render in the review UI. */
-  maskedValue: string;
   /** `'totp'` when verified as RFC 6238 TOTP; otherwise `'secret'`. */
   fieldType: ImportFieldType;
   /** Reason a TOTP candidate was kept as a regular encrypted `'secret'` instead of `'totp'`. */
@@ -481,7 +481,6 @@ function finalizeParsedItem(params: {
       fieldName,
       sourceLabel: candidate.sourceLabel,
       value: candidate.value,
-      maskedValue: maskEnvValue(candidate.value),
       fieldType,
       ...(totpFallbackReason ? { totpFallbackReason } : {}),
     });
@@ -1542,15 +1541,14 @@ export function resolveImportConflicts(
 }
 
 /**
- * Clear every parsed plaintext field value and preview string in place so references
- * can be released immediately after sealing or cancelling an import.
+ * Clear every parsed plaintext field value in place so references can be released
+ * immediately after sealing or cancelling an import.
  */
 export function disposeParsedImport(result: ParsedPasswordManagerImport | null | undefined): void {
   if (!result) return;
   for (const item of result.items) {
     for (const field of item.fields) {
       field.value = '';
-      field.maskedValue = '';
     }
   }
 }
