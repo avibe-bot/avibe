@@ -12,16 +12,16 @@ import { DEVICES_PASSKEY_PATH, DEVICES_PATH } from './paths';
 import type { PasskeysState } from './types';
 import type { PasskeysSnapshot } from './wire';
 
+/** Navigation state read once: what confirm.avibe.bot brought back. */
+const BROUGHT = 'passkeyBrought';
+
 /** `may`: this viewer turns the switch for new devices; `on`: how it stands, for what is offered follows from it. */
 export function usePasskeys(may: boolean, on: boolean | undefined) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
   const [snapshot, setSnapshot] = useState<PasskeysSnapshot | null>(null);
-  // Back from that page with an answer: the sheet he pressed in stands open again.
-  const back = location.pathname.replace(/\/+$/, '') === DEVICES_PASSKEY_PATH;
-  const [answer] = useState(() => (back ? readAnswer(location.hash) : null));
-  const [open, setOpen] = useState(answer !== null);
+  const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -56,14 +56,22 @@ export function usePasskeys(may: boolean, on: boolean | undefined) {
     return done;
   }, [load]);
 
-  // The answer leaves the address at once, and is handed over once.
+  // Back from that page. The answer leaves the address first, and goes on with the navigation: at the page's own address
+  // it is another mount. There it is taken out, handed over once, and the sheet he pressed in stands open again.
+  const back = location.pathname.replace(/\/+$/, '') === DEVICES_PASSKEY_PATH;
   const taken = useRef(false);
   useEffect(() => {
-    if (!back || taken.current) return;
+    if (back) return void navigate(DEVICES_PATH, { replace: true, state: { ...location.state, [BROUGHT]: readAnswer(location.hash) } });
+    const { [BROUGHT]: answer, ...rest } = (location.state ?? {}) as Record<string, unknown>;
+    if (!answer || taken.current) return undefined;
     taken.current = true;
-    navigate(DEVICES_PATH, { replace: true, state: location.state });
-    if (answer) queueMicrotask(() => void act(() => api.keepPasskey(answer)).then(setFresh));
-  }, [act, answer, back, location.state, navigate]);
+    navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true, state: Object.keys(rest).length > 0 ? rest : null });
+    queueMicrotask(() => {
+      setOpen(true);
+      void act(() => api.keepPasskey(answer as Record<string, unknown>)).then(setFresh);
+    });
+    return undefined;
+  }, [act, back, location, navigate]);
 
   const actions = useMemo(() => ({
     onOpenPasskeys: (next: boolean) => {

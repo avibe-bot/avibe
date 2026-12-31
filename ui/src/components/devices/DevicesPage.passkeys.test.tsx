@@ -40,7 +40,10 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); delete
 
 const door = () => document.querySelector<HTMLButtonElement>('[data-passkey-door]');
 async function mount(at = '/settings/remote-access') {
-  const router = createMemoryRouter([{ path: '/settings/remote-access', element: <DevicesPage /> }, { path: '/settings/devices/passkey', element: <DevicesPage /> }], { initialEntries: [at] });
+  const router = createMemoryRouter([
+    // Mounted anew at each address, as the app does it.
+    { path: '/settings/remote-access', element: <DevicesPage key="own" /> }, { path: '/settings/devices/passkey', element: <DevicesPage key="back" /> },
+  ], { initialEntries: [at] });
   render(
     <InstanceAuthorizationContext.Provider value={{ remote: true, instanceKind: 'personal', instanceRole: 'owner', capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true } }}>
       <RouterProvider router={router} />
@@ -85,6 +88,7 @@ it('keeps the key that page brings back, and shows it first', async () => {
   expect(router.state.location.pathname + router.state.location.hash).toBe('/settings/remote-access');
   expect([...document.querySelectorAll('[data-passkey]')].map((each) => each.getAttribute('data-passkey'))).toEqual(['new', 'old']);
   expect(sheet.getByText('10月29日 创建')).toBeTruthy();
+  expect(router.state.location.state).toBeNull();
   fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
   await waitFor(() => expect(door()?.textContent).toContain('2 把'));
   expect(document.body.textContent).toContain('其他设备都用不了时，可以在运行 Avibe 的电脑上确认，或者用通行密钥。');
