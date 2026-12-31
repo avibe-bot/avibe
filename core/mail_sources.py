@@ -5,8 +5,10 @@ A large file is not copied, and never held as a whole. It stays where it is unti
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -54,10 +56,22 @@ def _a_copy(folder: Path) -> bool:
         (folder / each).is_file() for each in ("config/config.json", "creds/config/config.json", "config.json"))
 
 
+def _our_database(real: str) -> bool:
+    """A copy of Avibe's database under any name, known by what is in it: every chat and the Vault's entries. A partner makes one to look something up."""
+    with open(real, "rb") as file:
+        if file.read(16) != b"SQLite format 3\0":
+            return False
+    try:
+        with closing(sqlite3.connect(Path(real).as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            return conn.execute("select 1 from sqlite_master where type = 'table' and name = 'vault_secrets'").fetchone() is not None
+    except sqlite3.Error:  # Broken, or sealed by somebody: nothing that we could name.
+        return False
+
+
 def _goes(real: str) -> bool:
     """The nearest of those folders decides. In none of them: it goes, unless it is of a copy of them. This keeps a mistake from happening and no more: whoever
     wants to can copy a file to somewhere else first."""
-    if os.path.basename(real).startswith("vibe.sqlite"):
+    if os.path.basename(real).startswith("vibe.sqlite") or _our_database(real):
         return False
     own = _own_folders()
     for folder in Path(real).parents:

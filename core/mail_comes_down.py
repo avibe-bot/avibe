@@ -136,7 +136,7 @@ class FromAvibes(LargeFiles):
         return PIECE
 
     def _open_here(self, conn) -> bool:
-        return mail_goes_up.OPEN
+        return mail_goes_up.OPEN and not mail_goes_up.switched_off(conn)
 
     def _line(self):
         relay, turn = self._relay(dial_slots=_dials, takes_files=True)
