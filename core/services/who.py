@@ -290,7 +290,8 @@ class Roster:
         if sid in self._hidden_empty:
             return True
         # A retained Bot conversation is hidden, not an ordinary background lane.
-        # Only Bot-namespace candidates outside the current catalog need this lookup.
+        # Only Bot-namespace candidates outside the current catalog need this lookup;
+        # promoted chats are in self.bots while active and return to ordinary visible chats on removal.
         if not is_bot_session_id(sid) or sid in self.bots:
             return False
         if self._hidden_bots is None:

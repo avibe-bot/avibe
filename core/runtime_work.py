@@ -757,7 +757,7 @@ class RuntimeWorkSupervisor:
         elif event_type == DEFINITIONS_UPDATED_EVENT and lanes:
             lanes = _lanes_for_definition_event(lanes, _payload)
         if (event_type == "session.status" and isinstance(_payload, dict)
-                and _payload.get("agent_status") in ("idle", "failed") and str(_payload.get("session_id")).startswith("ses_")):
+                and _payload.get("agent_status") in ("idle", "failed") and _payload.get("session_id")):
             lanes = (RuntimeWorkLane.MAIL_NOTICES,)
         if not lanes:
             return
