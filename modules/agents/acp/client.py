@@ -218,6 +218,12 @@ class AcpClient:
         self._reader_task = asyncio.create_task(self._reader_loop())
         self._notify_task = asyncio.create_task(self._notify_worker())
 
+    def close_input(self) -> None:
+        """Request EOF shutdown without interrupting already received notifications."""
+        proc = self._process
+        if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
+            proc.stdin.close()
+
     async def close(
         self, *, graceful_timeout: float = 5.0, terminate_timeout: float = 3.0, require_reap: bool = False
     ) -> None:
@@ -226,8 +232,7 @@ class AcpClient:
 
         proc = self._process
         if proc is not None and proc.returncode is None:
-            if proc.stdin is not None and not proc.stdin.is_closing():
-                proc.stdin.close()
+            self.close_input()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=graceful_timeout)
             except asyncio.TimeoutError:

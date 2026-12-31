@@ -281,6 +281,7 @@ class _ActiveTurn:
     settled: bool = False
     prompt_accepted: bool = False
     prompt_written: bool = False
+    close_after_reply: bool = False
     evidence: asyncio.Task | None = None
     prompt_task: asyncio.Task[dict[str, Any]] | None = None
     prompt_tasks: list[asyncio.Task[dict[str, Any]]] = field(default_factory=list)
@@ -1718,6 +1719,8 @@ class AntigravityAgent(AcpRuntimeBase):
                 session.active_turn = None
                 session.turn_started_at = None
                 session.last_activity = time.monotonic()
+            if turn.close_after_reply and not session.retired:
+                await self._close_session(session)
 
     def _start_turn_prompt(
         self,
@@ -2111,10 +2114,15 @@ class AntigravityAgent(AcpRuntimeBase):
                 if turn is not None and not turn.settled:
                     prompt = turn.prompt_task
                     if settle_reason is None and prompt in turn.responded_prompts:
-                        # The result arrived before shutdown. Leave the notification
-                        # barrier and return receipt to the ordinary delivery owner.
+                        # end_turn can precede the processing of the last chunks.
+                        # Stop the writer, not the notification worker. If the
+                        # drain outlasts our budget, the runner owns retirement.
+                        session.client.close_input()
+                        turn.close_after_reply = True
                         await asyncio.wait({prompt}, timeout=1.0)
-                        await self._close_session(session, intentional=True, retire_activation=True)
+                        if prompt.done() and not session.retired:
+                            turn.close_after_reply = False
+                            await self._close_session(session)
                         continue
                     if settle_reason is None and not turn.cancelled:
                         # A service stop leaves the durable owner to startup recovery.

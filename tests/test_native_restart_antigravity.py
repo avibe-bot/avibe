@@ -212,7 +212,7 @@ def test_interrupted_acp_requires_current_evidence_and_no_writer(isolated_state,
 
 @pytest.mark.parametrize(
     "mode", ["writing", "tool", "returned", "locked", "timeout", "shutdown", "rollback", "rollback_chat",
-             "responded_shutdown", "early_eof"]
+             "responded_shutdown", "slow_notifications", "early_eof"]
 )
 def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, monkeypatch, mode):
     from core import process_isolation
@@ -226,7 +226,7 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
     from tests.test_backend_failure_retry import _notices
 
     monkeypatch.setattr(process_isolation, "processes_carrying_marker", lambda _, **kw: [])
-    finishes = mode in {"returned", "responded_shutdown", "locked", "timeout"}
+    finishes = mode in {"returned", "responded_shutdown", "slow_notifications", "locked", "timeout"}
     message = "say_then_wait:partial" if mode in {"writing", "early_eof"} else "STEER_CHAIN"
     from sqlalchemy import update
     from storage import message_deliveries as deliveries
@@ -307,9 +307,31 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
             if finishes:
                 # A one-packet reply can arrive before its updates have drained;
                 # establish an open witness before releasing the response.
-                await session.client.send_request("test/steer", {
-                    "sessionId": session.native_session_id, "action": "finish", "text": "done",
-                })
+                finish = {"sessionId": session.native_session_id, "action": "finish", "text": "done"}
+                if mode == "slow_notifications":
+                    # The close-receipt case below has already consumed the text.
+                    # Here the tool update ahead of that text outlasts shutdown's
+                    # wait, although end_turn is already in the client.
+                    blocked, received = asyncio.Event(), asyncio.Event()
+                    emit = h.agent._emit_turn_update
+
+                    async def slow_emit(*args):
+                        if getattr(args[-1], "status", None) == "completed":
+                            blocked.set()
+                            await release.wait()
+                        await emit(*args)
+
+                    monkeypatch.setattr(h.agent, "_emit_turn_update", slow_emit)
+                    sent = asyncio.create_task(session.client.send_request("test/steer", finish, on_response=received.set))
+                    try:
+                        await asyncio.wait_for(asyncio.gather(blocked.wait(), received.wait()), 4)
+                        assert session.active_turn.prompt_task in session.active_turn.responded_prompts
+                        await asyncio.wait_for(h.agent.shutdown_runtime(), 4)
+                    finally:
+                        release.set()
+                        await sent
+                else:
+                    await session.client.send_request("test/steer", finish)
                 if mode == "responded_shutdown":
                     # Previous shutdown tests had no final at the cut. Block the
                     # close receipt after the response, before either path delivers.
@@ -317,8 +339,10 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
                     asyncio.get_running_loop().call_soon(release.set)
                     await h.agent.shutdown_runtime()
                 await task
-                assert seen == ([True, False] if mode in {"returned", "responded_shutdown"} else [True])
+                assert seen == ([True] if mode in {"locked", "timeout"} else [True, False])
                 assert [event[1] for event in h.controller.events("result")] == ["done"]
+                if mode == "slow_notifications":
+                    assert session.retired and not session.client.is_alive
                 if mode in {"locked", "timeout"}:
                     context = cut.context(sid)
                     context.platform_specific["turn_token"] = tid
