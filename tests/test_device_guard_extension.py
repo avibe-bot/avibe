@@ -208,6 +208,20 @@ def test_a_yes_that_nobody_used_is_none_after_off_and_on_either(world):
     assert world.turn() == 0 and world.comes(chrome) == "new_device_waits"
 
 
+@pytest.mark.parametrize("on", [True, False])
+def test_a_request_nobody_answered_is_over_also_after_its_row_was_cleared_away(world, on):
+    world.turn()
+    chrome = world.link()
+    world.comes(chrome)
+    later = int(time.time()) + 8 * DAY
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        known_devices.prune(conn, later)
+    assert not rows(known) and world.usable() == 0
+    world.turn(on)
+    assert world.comes(chrome) == "credential_retired"
+
+
 def test_where_too_many_wait_the_next_link_ends_too(world, monkeypatch):
     monkeypatch.setattr(device_guard, "MAX_WAITING", 1)
     world.turn()

@@ -279,6 +279,8 @@ def prune(conn, now: int) -> None:
              for standing in (GONE, "waiting", "refused")]
     for page in (old, *ended):
         if keys := list(conn.scalars(page)):
+            for row in conn.execute(select(known).where(known.c.key.in_(keys), known.c.kind == EXTENSION)).mappings().all():
+                end_link(conn, row, now)
             conn.execute(mails.delete().where(mails.c.device_key.in_(keys)))
             conn.execute(known.delete().where(known.c.key.in_(keys)))
 
