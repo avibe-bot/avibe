@@ -5,6 +5,7 @@ from argparse import Namespace
 import json
 import sqlite3
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -823,6 +824,92 @@ async def test_failed_start_rolls_back_and_older_fifo_fence_is_not_bypassed(mail
     await handler.process(item)
     assert [r["dispatch_text"] for r in _rows(store.engine)] == ["older"]
     assert not _items(handler)
+
+
+SOURCE = SimpleNamespace(protocol="anthropic", supply_channel="hub")
+
+
+def _models(handler, *sources):
+    """The Model Hub as the page leaves it: with no source nobody can run."""
+    hub = V2Config.default().model_hub
+    hub.enabled, hub.sources = True, list(sources)
+    handler.manager.controller.model_hub_service = SimpleNamespace(store=SimpleNamespace(load=lambda: hub))
+
+
+def _refuse(manager, turn, reason="model_supply_refusal"):
+    from core.session_turns import SETTLED_BY_NO_TERMINAL_RESULT
+
+    assert manager._settle_durable_prewrite_failure(
+        turn, outcome=SETTLED_BY_NO_TERMINAL_RESULT, failure_evidence={"reason": reason, "requires_explicit_retry": True})["changed"]
+
+
+async def test_a_mailbox_opened_before_there_is_a_model_tells_its_partner_once_there_is_one(mailbox):
+    """A refused notice would stand in front of every later letter, and the mailbox would look right and wake nobody."""
+    store, handler = mailbox
+    _models(handler)
+    with store.engine.begin() as conn:
+        mail_lines.mailbox(conn, "bob", mail_lines.OPENED, "bob@home")
+    _send(store)
+    assert not _items(handler) and not _rows(store.engine)
+    with store.engine.connect() as conn:  # Nothing is lost: both are still owed.
+        assert conn.scalar(mail_lines.pending("bob")) and _owed(conn, "bob")
+    _models(handler, SOURCE)
+    turn = await _accept_notice(store, handler, expected="You have a mailbox now: bob@home.")
+    await _stop_notice(handler, turn)
+    await _accept_notice(store, handler, expected=mail_notice_text(1))
+
+
+async def test_what_is_owed_waits_while_nobody_can_tell_whether_there_is_a_model(mailbox, caplog):
+    store, handler = mailbox
+
+    def unreadable():
+        raise OSError("settings")
+
+    _send(store)
+    handler.manager.controller.model_hub_service = SimpleNamespace(store=SimpleNamespace(load=unreadable))
+    assert not _items(handler) and not _items(handler)
+    assert caplog.text.count("Mail notices wait") == 1
+    _models(handler, SOURCE)
+    assert _items(handler)
+
+
+async def test_a_notice_that_was_refused_before_there_was_a_model_is_tried_once_more_and_only_ours(mailbox):
+    """Everybody who opened a mailbox first and added a model afterwards, up to 3.3.0."""
+    store, handler = mailbox
+    manager = handler.manager
+    _models(handler, SOURCE)
+    with store.engine.begin() as conn:
+        mail_lines.mailbox(conn, "bob", mail_lines.OPENED, "bob@home")
+    await handler.process(_items(handler)[0])
+    line, = _rows(store.engine)
+    _refuse(manager, line["turn_id"])
+    _send(store)
+    _models(handler)
+    assert not _items(handler)  # Still no model.
+    _models(handler, SOURCE)
+    await handler.process(_items(handler)[0])
+    again, = _rows(store.engine)
+    assert (again["id"], again["state"]) == (line["id"], "claimed") and again["turn_id"] != line["turn_id"]
+    _refuse(manager, again["turn_id"])
+    assert not _items(handler)  # Never a second time by itself.
+    assert (await manager.send_now("ses_bob", expected_delivery_id=line["id"]))["status"] == "claimed"  # That is his.
+
+
+@pytest.mark.parametrize("whose, reason", [("his", "model_supply_refusal"), ("ours", "history_unreadable")])
+async def test_no_other_held_input_is_sent_by_a_letter(mailbox, whose, reason):
+    store, handler = mailbox
+    if whose == "his":
+        first = (await handler.manager.deliver(DeliveryRequest("ses_bob", "p3", content="his own words"))).turn_id
+    else:
+        with store.engine.begin() as conn:
+            mail_lines.mailbox(conn, "bob", mail_lines.OPENED, "bob@home")
+        await handler.process(_items(handler)[0])
+        first = _rows(store.engine)[0]["turn_id"]
+    _refuse(handler.manager, first, reason)
+    _send(store)
+    assert not _items(handler)
+    held, = _rows(store.engine)
+    assert held["state"] == "queued"
 
 
 @pytest.mark.parametrize("mode", ["arrival", "restart", "busy"])

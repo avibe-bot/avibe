@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING
 from sqlalchemy import or_, select, union
 from sqlalchemy.engine import Connection, Engine
 
+from config.v2_config import hub_supply_block
 from core import mail_failures, mail_lines, mail_names
 from core.agent_input import mail_failure_notice_text, mail_notice_text
+from core.bots import BOT_BACKEND
 from storage.agent_session_rows import bot_session_id_for_handle
 from core.inbox_events import bus
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
@@ -212,9 +214,36 @@ def _admit(conn: Connection, bot: str, text: str, delivery_id: str) -> dict:
     return admit_input(conn, envelope, delivery_id=delivery_id).delivery
 
 
+def _stuck(head: dict | None) -> bool:
+    """A notice of ours that went out while there was no model, as every one did before 3.3.1. It was refused, and stands in front until
+    somebody presses Send now: no letter after it wakes the partner. It is tried once more by itself, never twice: each try leaves a start."""
+    from modules.agents.model_hub import HUB_DISABLED_RETRY_REASON, SUPPLY_REFUSAL_RETRY_REASON
+
+    held = deliveries.explicit_start_retry_receipt(head) if head and head["state"] == "queued" else None
+    if not held or held.get("reason") not in (SUPPLY_REFUSAL_RETRY_REASON, HUB_DISABLED_RETRY_REASON):
+        return False
+    origin = deliveries.scheduled_delivery_provenance(deliveries.delivery_payload(head))
+    starts = [event for event in _marker_payload(head["delivery_history_json"]).get("events", [])
+              if event.get("kind") == "start" and event.get("outcome") == "claimed"]
+    return bool(origin and origin["platform_specific"].get("task_trigger_kind") == "mail" and len(starts) == 1)
+
+
 class MailNoticeHandler:
     def __init__(self, manager: SessionTurnManager):
-        self.manager = manager
+        self.manager, self._blind = manager, False
+
+    def _no_model(self) -> bool:
+        """Whether no partner has a model to run on now. What is owed then stays owed, and goes out with the first pass after there is one."""
+        hub = getattr(getattr(self.manager.controller, "model_hub_service", None), "store", None)
+        try:
+            block = hub_supply_block(BOT_BACKEND, hub.load() if hub is not None else None)
+        except Exception as exc:  # Nobody could look, which is no yes. A scan that raises would come again each second.
+            if not self._blind:
+                logger.warning("Mail notices wait: whether there is a model could not be read (%s)", type(exc).__name__)
+            self._blind = True
+            return True
+        self._blind = False
+        return block is not None
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         with self.manager._sqlite_engine().connect() as conn:
@@ -233,13 +262,15 @@ class MailNoticeHandler:
                 query = union(lines, *(page(records.c.record_key).where(records.c.record_type == kind) for kind in (
                     NOTICE_WAITING, NOTICE_DELIVERED, mail_failures.WAITING, mail_failures.DELIVERED)))
             bots = conn.scalars(query.order_by("bot").limit(limit + 1)).all()
-            items = []
+            items, waits = [], None
             for bot in bots[:limit]:
                 sid = bot_session_id_for_handle(conn, bot)
                 owed = not ordinary or conn.scalar(mail_lines.pending(bot)) or _next_notice(conn, bot)
                 blocked = (not owed or not visible_bot_session_agent_id(conn, sid)
                            or deliveries.active_turn(conn, sid) is not None
-                           or deliveries.ordering_head(conn, sid) is not None)
+                           or (head := deliveries.ordering_head(conn, sid)) is not None and not _stuck(head))
+                if not blocked:  # Asked only where something would go out now, and once in a pass.
+                    blocked = waits = self._no_model() if waits is None else waits
                 items.append(RuntimeWorkItem(bot, bot, cursor_only=blocked, rearm_after_process=len(bots) > limit))
             return items, len(bots) > limit
 
@@ -248,15 +279,20 @@ class MailNoticeHandler:
 
         bot = item.observation
 
-        def resolve_session() -> str | None:
+        def resolve_session() -> tuple[str | None, str | None]:
             with self.manager._sqlite_engine().connect() as conn:
                 if not _eligible(conn, bot):
-                    return None
-                return bot_session_id_for_handle(conn, bot)
+                    return None, None
+                sid = bot_session_id_for_handle(conn, bot)
+                head = deliveries.ordering_head(conn, sid)
+                return sid, head["id"] if _stuck(head) else None
 
-        sid = await asyncio.to_thread(resolve_session)
+        sid, stuck = await asyncio.to_thread(resolve_session)
         if not sid:
             return
+        if stuck:
+            await self.manager.send_now(sid, expected_delivery_id=stuck)
+            return  # What else is owed follows when that Turn is over.
         try:
             await self.manager.deliver(DeliveryRequest(
                 session_id=sid, priority="p3", has_content=True,
