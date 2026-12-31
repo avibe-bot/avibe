@@ -1088,6 +1088,7 @@
     "howItWorksFooter": "Just type to chat with {agent}. No special commands needed!",
     "genericTitle": "Info: {topic}",
     "genericFooter": "This feature is coming soon!",
+    "goingOnFromRecord": "{backend} no longer has its record of this chat. I am going on from the chat you see here, and may not remember every detail.",
     "resultDeliveredAsAttachment": "⚠️ The message could not be sent inline, so I sent it as `result.md` above.",
     "generatedImagesFallback": "Generated image:"
   },

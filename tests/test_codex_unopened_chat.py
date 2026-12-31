@@ -7,7 +7,7 @@ import json
 import os
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -76,8 +76,10 @@ def unopened(codex_chat, monkeypatch, tmp_path):  # noqa: F811
     (OLDER_CONFIGURATION, "Codex error: failed to load configuration: expected `=`, found newline"),
     ("unknown", "Codex error: thread store is busy"),
 ], ids=["gone", "damaged", "too-large", "configuration", "older-configuration", "unknown"])
-def test_it_is_said_once_and_truthfully_and_the_next_message_is_free(unopened, cause, sentence):
+def test_it_is_said_once_and_truthfully_and_the_next_message_is_free(unopened, monkeypatch, cause, sentence):
     """MESSAGE-DELIVERY-348."""
+    # Where the chat can go on from Avibe's record it does (``test_go_on_from_record.py``).
+    monkeypatch.setattr("storage.agent_session_rows.leave_lost_native", Mock(side_effect=OSError("the store is busy")))
     chat = unopened
     chat.break_(cause)
     for count, words in enumerate(("first", "second"), start=1):
