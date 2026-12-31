@@ -176,12 +176,23 @@ final class DirectHomeMemoryTests: XCTestCase {
             XCTAssertNil(launch().remembered(for: home, host: host))
             XCTAssertFalse(launch().isKept(key.endpointID, for: home) && launch().remembered(for: home, host: host) != nil)
         }
-        // Forgetting while the iPhone is locked is owed, and done before anything is read again.
+        // Forgetting while the iPhone is locked (the Keychain can be neither read nor written) is
+        // owed, and done before anything is read again, after a relaunch too.
         let locked = remembering()
         keychain.status = errSecInteractionNotAllowed
         locked.forget(home)
+        XCTAssertNil(locked.remembered(for: home, host: host))
         keychain.status = nil
-        XCTAssertNotNil(launch().remembered(for: home, host: host))
+        XCTAssertNil(launch().remembered(for: home, host: host))
+        XCTAssertNil(locked.remembered(for: home, host: host))
+        // The key itself was not what was forgotten.
+        XCTAssertEqual(launch().key(for: home)?.endpointID, key.endpointID)
+        // A write that fails while the item can be read is owed the same way.
+        let failing = remembering()
+        keychain.failsWrites = true
+        failing.forget(home)
+        keychain.failsWrites = false
+        XCTAssertNil(launch().remembered(for: home, host: host))
     }
 
     func testAnAddressOrARelayThisBuildWouldNotTakeFromAnAnswerIsNotTakenFromMemory() throws {

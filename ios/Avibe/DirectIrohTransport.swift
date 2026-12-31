@@ -957,10 +957,13 @@ final class DirectIrohTransport {
     }
 
     /// Whether what this App sends by itself should wait a moment: a path
-    /// from memory is up or being dialled, and the public name has not yet
-    /// said whether it still leads there. Three seconds at most.
+    /// that was dialled from memory is up or on its way, and the public
+    /// name has not yet said whether it still leads there. Three seconds at
+    /// most. An answer of the rendezvous that names the same endpoint does
+    /// not end the wait: that request may itself have travelled over this
+    /// very path, so it says nothing of where the public name leads.
     var awaitsPublicWord: Bool {
-        guard let began = memoryBeganAt, dialSource == .memory, session != nil || dialStamp != nil else {
+        guard let began = memoryBeganAt, session != nil || dialStamp != nil else {
             return false
         }
         return uptime() - began < DirectHomeConfirmer.seconds
@@ -1076,6 +1079,28 @@ final class DirectIrohTransport {
         memoryFault = nil
         let changed = endpointID.map { $0 != held.endpointID } ?? false
         memory?.fault(changed ? .keyChanged : held.fault, .memory)
+    }
+
+    /// Whether a dial got as far as sending packets: it connected, or its
+    /// connect was started and failed. A dial that ended at the bind, or
+    /// whose connect was never allowed to start, sent nothing, and so says
+    /// nothing of the Local Network question.
+    private static func reachedTheNetwork(_ outcome: Result<Link, Error>) -> Bool {
+        guard case .failure(let error) = outcome else {
+            return true
+        }
+        guard let failure = error as? DialFailure else {
+            return false
+        }
+        if failure.underlying is CancellationError {
+            return false
+        }
+        switch failure.underlying as? DirectIrohError {
+        case .stale, .cancelled:
+            return false
+        default:
+            return true
+        }
     }
 
     /// The fixed word for how a dial ended without a link.
@@ -1509,7 +1534,7 @@ final class DirectIrohTransport {
         let accepted = lease.map { $0.offer.endpointID == dialled.offer.endpointID ? $0 : dialled } ?? dialled
         let offer = accepted.offer
         let source = dialSource
-        if source == .answer, offer.addresses.contains(where: { $0.kind == .lan }) {
+        if source == .answer, offer.addresses.contains(where: { $0.kind == .lan }), Self.reachedTheNetwork(outcome) {
             // Packets went to local addresses under an answer: the Local
             // Network question has had its moment in this installation.
             memory?.dialledLocally()

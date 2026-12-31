@@ -3089,6 +3089,64 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertEqual(harness.log.count(of: "connection.close"), 0)
     }
 
+    func testAnAnswerThatAdoptsThePathFromMemoryDoesNotEndTheWaitForThePublicName() async throws {
+        // Codex on 4bd6965f: the rendezvous request may itself have travelled over the path from
+        // memory, so its answer says nothing of where the public name leads.
+        for usableFirst in [true, false] {
+            let memory = Memory()
+            memory.offer = Memory.remembered
+            let harness = memoryHarness(memory)
+            let endpoint = harness.engine.prepare()
+            harness.select()
+            try await eventually("the remembered endpoint is dialled") { endpoint.dials.count == 1 }
+            try await eventually("the public name is asked") { memory.asked.count == 1 }
+            if usableFirst {
+                endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+                try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+            }
+            harness.rendezvous.held[0].resolve(lastingAnswer)
+            try await eventually("the answer is taken") { memory.events.contains("remember boot:1") }
+            if !usableFirst {
+                // The dial from memory went on as the answer's own: one bind, one dial.
+                endpoint.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+                try await eventually("the path is usable") { harness.reports == [.usable(generation: "boot:1")] }
+                XCTAssertEqual(harness.engine.bound.count, 1)
+            }
+            XCTAssertTrue(harness.transport.awaitsPublicWord)
+            memory.asked[0].resolve(.current)
+            try await eventually("the public name's yes ends the wait") { !harness.transport.awaitsPublicWord }
+            XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
+            harness.transport.deselect()
+        }
+    }
+
+    func testADialThatEndedAtTheBindLeavesNoMarkOfALocalDial() async throws {
+        // Codex on 4bd6965f: the mark lets memory be dialled before any answer, so it must mean
+        // that packets really went to local addresses under an answer.
+        let memory = Memory()
+        let harness = memoryHarness(memory)
+        let gate = harness.engine.holdBinds()
+        harness.rendezvous.answer(lastingAnswer)
+        harness.select()
+        try await eventually("the bind is under way") { harness.log.count(of: "bind") == 1 }
+        gate.fail(DirectIrohError.timedOut)
+        try await eventually("the dial ended") { harness.reports == [.answeredWithoutLink] }
+        XCTAssertFalse(memory.events.contains("local"))
+        XCTAssertTrue(memory.events.contains("fault bind answer"))
+        // A connect that was started and failed did send them.
+        harness.transport.deselect()
+        let second = Memory()
+        let other = memoryHarness(second)
+        let endpoint = other.engine.prepare()
+        other.rendezvous.answer(lastingAnswer)
+        other.select()
+        try await eventually("the answer is dialled") { endpoint.dials.count == 1 }
+        endpoint.connection.fail(DirectIrohError.timedOut)
+        try await eventually("the dial ended") { other.reports == [.answeredWithoutLink] }
+        XCTAssertTrue(second.events.contains("local"))
+        XCTAssertTrue(second.events.contains("fault no_answer answer"))
+    }
+
     func testThePublicNamesNoForgetsTheEndpointAndClosesThePathAndItsYesIsAskedAgain() async throws {
         let memory = Memory()
         memory.offer = Memory.remembered

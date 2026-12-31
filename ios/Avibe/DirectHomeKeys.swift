@@ -357,18 +357,16 @@ final class DirectHomeKeys {
 
     /// Nothing is remembered of `binding`'s endpoint any more; its key stays.
     func forget(_ binding: DirectHomeBinding) {
-        guard var state = settled(), state.homes?[binding.name] != nil else {
-            return
-        }
-        state.homes?[binding.name] = nil
-        do {
-            try store.save(state)
-        } catch {
-            // Owed like any erasure: nothing is read before it is done.
-            var owed = defaults.stringArray(forKey: Self.owedForgetKey) ?? []
+        // Owed first, like any erasure, and done by the next reading of the
+        // item, now if it can be read now: a Keychain that cannot be read or
+        // written at this moment (the iPhone is locked) must not leave what
+        // the public name rejected to be dialled after the next unlock.
+        var owed = defaults.stringArray(forKey: Self.owedForgetKey) ?? []
+        if !owed.contains(binding.name) {
             owed.append(binding.name)
             defaults.set(owed, forKey: Self.owedForgetKey)
         }
+        _ = settled()
     }
 
     /// The account's sign-in to avibe.bot changed.
@@ -426,11 +424,14 @@ final class DirectHomeKeys {
         }
         let owedForget = defaults.stringArray(forKey: Self.owedForgetKey) ?? []
         if !owedForget.isEmpty {
+            let before = state
             for name in owedForget {
                 state.homes?[name] = nil
             }
-            guard (try? store.save(state)) != nil else {
-                return nil
+            if state != before {
+                guard (try? store.save(state)) != nil else {
+                    return nil
+                }
             }
             defaults.removeObject(forKey: Self.owedForgetKey)
         }
