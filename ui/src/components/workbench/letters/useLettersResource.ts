@@ -131,7 +131,7 @@ export function useLettersResource<
   const api = useContext(ApiContext);
   const { letters, capabilities } = useInstanceAuthorization();
   const routeSurfaceActive = useRouteSurfaceActive();
-  const lettersEnabled = callerEnabled && letters === true && capabilities.is_instance_owner === true;
+  const lettersEnabled = callerEnabled && letters === true && capabilities.can_manage_instance === true;
 
   const [rawSnapshot, setRawSnapshot] = useState<TSnapshot | null>(null);
   const [rawSnapshotVersion, setRawSnapshotVersion] = useState(0);

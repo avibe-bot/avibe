@@ -7340,7 +7340,6 @@
     "forkedEmptyBody": "已从原话题复刻。这里从空白开始，原话题的上下文都保留着，直接接着聊就行。",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源话题",
-    "unanswered": "这条没有得到回答，原因在主对话里",
     "seen": "已送达",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
@@ -7882,7 +7881,6 @@
       "sendDeferred": "暂时无法发送到当前任务，消息仍保留在队列中。",
       "attachmentsUnavailable": "部分附件已不可用，原消息仍保留在队列中。请重新上传附件后再发送。",
       "recall": "撤回到输入框",
-      "alreadySeen": "{{name}}已经看到了，无法撤回。",
       "remove": "移出队列",
       "unconfirmed": {
         "status": "未确认送达",
@@ -9141,7 +9139,7 @@
       "addTitle": "添加访问权限",
       "editTitle": "编辑访问权限",
       "dialogBody": "为此 Avibe 分配查看者或管理者权限。",
-      "memberDoes": "能做的和你一样：看所有项目、展示页面，还有你和伙伴说过的每一句话，让 Agent 在运行 Avibe 的电脑上执行命令。不能加减成员、解绑或转让这台 Avibe。",
+      "memberDoes": "能做的和你一样：能看所有项目、展示页面、你和伙伴说过的每一句话，还有伙伴往来的信；能以伙伴的名义寄信和邮件；能让 Agent 在运行 Avibe 的电脑上执行命令。不能加减成员，也不能解绑或转让这台 Avibe。",
       "reads": {
         "viewer": "对方能读到你和每位伙伴的主对话、所有 Show Page，以及你没有单独限制的每个项目，包括以前的内容。"
       },
@@ -10304,7 +10302,8 @@
     "ownAvibes": {
       "two": "{{first}} 和 {{second}}",
       "more": "{{first}}、{{second}} 等 {{count}} 台",
-      "stay": "通讯录里你的其他 Avibe（{{avibes}}）不受影响，照样能给这里的伙伴写信。有不是你的，就在它的名片上点「不是我的」。"
+      "stay": "通讯录里你的其他 Avibe（{{avibes}}）不受影响，照样能给这里的伙伴写信。有不是你的，就在它的名片上点「不是我的」。",
+      "stayManager": "通讯录里所有者的其他 Avibe（{{avibes}}）不受影响，照样能给这里的伙伴写信。"
     },
     "confirm": {
       "turnOffTitle": "关闭远程访问？",
@@ -10727,6 +10726,39 @@
       "done": "这台电脑已解除绑定",
       "notChanged": "没有解除绑定，什么都没变。avibe.bot 不允许在这里解除这个 Avibe 的绑定；远程访问的开关恢复到了按下之前。",
       "thatComputer": "运行 Avibe 的那台电脑"
+    },
+    "guard": {
+      "facts": {
+        "device": "设备",
+        "account": "账号",
+        "time": "时间",
+        "from": "来自",
+        "firstCame": "首次登录"
+      },
+      "seen": {
+        "direct": "直连，由这台 Avibe 直接记录",
+        "tunnel": "经隧道，由 Cloudflare 提供"
+      },
+      "strike": {
+        "titleIn": "让这台设备退出？",
+        "leadIn": "退出以后，它不能再打开你的 Avibe。",
+        "actionIn": "让它退出",
+        "doneIn": "已退出。",
+        "then": "有人用你的账号登录过。去 avibe.bot 的「<go>账号安全</go>」，退出其他设备，再改掉登录方式。",
+        "used": "这个链接已经用过了。",
+        "expired": "这个链接已经过期。",
+        "expiredLead": "要退出一台设备，请打开 Avibe 的「设置 › 设备」。",
+        "unread": "现在连不上，这个链接还没读到。",
+        "gone": "这台设备已经不在了。",
+        "failed": "没有完成，请再试一次。"
+      },
+      "activity": {
+        "firstSignedIn": "{{device}} 首次登录",
+        "from": "{{said}} · {{from}}",
+        "formerFirstSignedIn": "一台已不在列表里的设备首次登录",
+        "signedOutLink": "{{device}} 已被退出 · 由邮件里的链接操作",
+        "formerSignedOutLink": "一台已不在列表里的设备已被退出 · 由邮件里的链接操作"
+      }
     }
   },
   "domainField": {
@@ -11155,34 +11187,48 @@
     },
     "own": {
       "section": "我的实例",
+      "sectionManager": "所有者的其他 Avibe",
       "mine": "是我的",
       "notMine": "不是我的",
       "kept": "好，它还在你的通讯录里。",
       "ask": {
         "appeared": "你账号里新出现的一台 Avibe",
+        "appearedManager": "所有者账号里新出现的一台 Avibe",
         "saidElsewhere": "你在 {{avibe}} 上说过，这台不是你的。",
+        "saidElsewhereManager": "所有者在 {{avibe}} 上说过，这台不是自己的。",
         "newKey": "这台以前是你的，现在钥匙换了。可能是你重装过它，也可能是有人在冒充。",
+        "newKeyManager": "这台以前是所有者的，现在钥匙换了。可能是所有者重装过它，也可能是有人在冒充。",
         "question": "这台是你的吗？是你的，它的伙伴和这里的伙伴就能互相写信。",
+        "ownerOnly": "它是不是所有者的，要由所有者自己确认。",
         "until": "你回答之前，它算陌生人：来信不叫醒伙伴。",
+        "untilManager": "所有者回答之前，它算陌生人：来信不叫醒伙伴。",
         "friendAppeared": "你的联系人，也在你的账号里",
+        "friendAppearedManager": "这里的联系人，也在所有者的账号里",
         "friendQuestion": "这台是你的吗？是你的，它就进「我的实例」。",
         "friendUntil": "你回答之前，它还是你的联系人。",
+        "friendUntilManager": "所有者回答之前，它还是这里的联系人。",
         "metaJoin": "{{first}} · {{second}}"
       },
       "card": {
         "kind": "你另一台 Avibe 上的伙伴 · {{avibe}}",
+        "kindManager": "所有者另一台 Avibe 上的伙伴 · {{avibe}}",
         "sinceLabel": "加入",
         "notMine": "{{avibe}} 不是我的",
         "notMineHint": "这台上的伙伴会一起离开，它们的信进垃圾箱。",
         "notMineFriendHint": "它还在通讯录里，回到「联系人」那一组。",
-        "keyChanged": "这台的钥匙换了，写给它的信停了。可能是你重装过它，也可能是有人在冒充。"
+        "keyChanged": "这台的钥匙换了，写给它的信停了。可能是你重装过它，也可能是有人在冒充。",
+        "keyChangedManager": "这台的钥匙换了，写给它的信停了。可能是所有者重装过它，也可能是有人在冒充。"
       },
       "gone": {
         "subtitle": "你说过，这台不是你的。",
+        "subtitleManager": "所有者说过，这台不是自己的。",
         "what": "它的信都进了垃圾箱，不能再写给这里的伙伴。读过它来信的伙伴，也已经告诉它们那不是你的 Avibe。",
+        "whatManager": "它的信都进了垃圾箱，不能再写给这里的伙伴。读过它来信的伙伴，也已经告诉它们那不是所有者的 Avibe。",
         "warning": "它在你的账号里，说明可能有别人登录了你的账号。",
+        "warningManager": "它在所有者的账号里，可能有别人登录了那个账号。请告诉所有者。",
         "seeAccount": "去看账号里的 Avibe",
         "fromNowOn": "以后新出现的 Avibe 都会先问你。",
+        "fromNowOnManager": "以后所有者账号里新出现的 Avibe 都会先问所有者。",
         "mistake": "弄错了，是我的"
       }
     },
@@ -11233,7 +11279,7 @@
         "sending": "正在发送…",
         "uncertain": "发到一半断了，不知道有没有发出去",
         "sent": "已发出",
-        "declined": "你没让发",
+        "declined": "没有同意发，没有发",
         "undecided": "七天没有人决定，没有发",
         "takenBack": "{{partner}}收回了，没有发",
         "dayFull": "没发：今天的 50 封用完了",
@@ -11307,6 +11353,7 @@
       "blockedSection": "已拉黑",
       "inviteHint": "把一位伙伴的地址告诉朋友或同事，他就能给它写信。也可以点「添加」，填对方的地址。",
       "myOtherAvibe": "我的另一台",
+      "ownerOtherAvibe": "所有者的另一台",
       "row": {
         "stopped": "它换了钥匙，写给它的信停了",
         "paused": "已暂停",
@@ -11319,6 +11366,7 @@
         "moreActions": "更多操作",
         "kindOther": "别人的伙伴 · 住在 {{avibe}}",
         "kindOwn": "你另一台 Avibe 上的伙伴 · 我的另一台",
+        "kindOwnManager": "所有者另一台 Avibe 上的伙伴",
         "kindUnknown": "住在 {{avibe}}",
         "dealingsTitle": "谁在和它来往",
         "noDealings": "还没有来往",
@@ -11326,12 +11374,12 @@
         "keyLabel": "邮件钥匙",
         "keySince": "从 {{date}}起没有变过",
         "keyStoppedShort": "它换了钥匙，写给它的信停了。",
-        "addedByOwner": "{{date}}，你加的",
+        "addedByOwner": "{{date}}加的",
         "addedByBot": "{{date}}，{{bot}}加的",
-        "addedByThem": "{{date}}，对方来加、你同意的",
-        "addedByOwnerNoDate": "你加的",
+        "addedByThem": "{{date}}，对方来加，已同意",
+        "addedByOwnerNoDate": "在这台 Avibe 上加的",
         "addedByBotNoDate": "{{bot}}加的",
-        "addedByThemNoDate": "对方来加、你同意的",
+        "addedByThemNoDate": "对方来加，已同意",
         "ownUnknown": "它在做什么、在等什么，只有那台 Avibe 知道。",
         "stoppedNotice": "它换了钥匙。可能是对方换了电脑，也可能是有人冒充。先用别的办法问问对方；是本人，就点「再加一次」。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
         "addAgain": "再加一次",
@@ -11365,8 +11413,8 @@
       },
       "blocked": {
         "rowLine": "已拉黑",
-        "subtitle": "已拉黑 · {{date}}，你拉黑的",
-        "subtitlePlain": "已拉黑 · 你拉黑的",
+        "subtitle": "已拉黑 · {{date}}",
+        "subtitlePlain": "已拉黑",
         "unblock": "取消拉黑",
         "unblockBoth": "都取消拉黑",
         "unblocking": "正在取消…",
@@ -11387,11 +11435,12 @@
         "findChecking": "正在查…",
         "findFound": "有 {{avibe}} 这台 Avibe。",
         "findOwn": "这是你的另一台 Avibe。",
+        "findOwnManager": "这是所有者的另一台 Avibe。",
         "findSelf": "这是这台 Avibe 自己。",
         "findNotFound": "没有找到 {{avibe}} 的邮箱。对方要先给一位伙伴开通邮箱，才能加。",
         "findNeedBothHalves": "地址要两半：名字@那台 Avibe。",
         "findKnownFriend": "它已经在通讯录里：{{name}}。",
-        "findKnownBlocked": "你拉黑了它。",
+        "findKnownBlocked": "它已经被拉黑了。",
         "findLater": "现在查不了，过一会儿再试。",
         "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再加。",
         "confirmOthers": "同一台 Avibe 上的 {{names}} 也跟着用新钥匙。",
@@ -11451,7 +11500,7 @@
         "rowLabel": "垃圾箱",
         "loadFailed": "暂时读不到垃圾箱，稍后再试。",
         "retry": "再试一次",
-        "reasonBlocked": "你拉黑的",
+        "reasonBlocked": "已拉黑",
         "letter": {
           "backToQuiet": "垃圾箱",
           "writtenTo": "写给{{partner}}",
@@ -11477,7 +11526,7 @@
           "factsSpam": "看着像垃圾邮件，没有告诉{{partner}}。是收信的时候自动判断的，可能会错。",
           "factsAdvertising": "看着像广告，没有告诉{{partner}}。是模型判断的，可能会错。",
           "factsScam": "看着像骗子，没有告诉{{partner}}。是模型判断的，可能会错。",
-          "factsBlockedOutside": "你拉黑的。",
+          "factsBlockedOutside": "已拉黑。",
           "notJunkHandOver": "不是垃圾，交给{{partner}}"
         },
         "nobody": " {{address}}",

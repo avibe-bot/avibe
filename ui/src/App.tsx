@@ -119,6 +119,7 @@ const AppsTerminalPage = lazyPage(() =>
 const AppsEditorPage = lazyPage(() =>
   withCopy('apps', () => import('./components/workbench/AppsEditorPage')).then((m) => m.AppsEditorPage),
 );
+const NewDeviceLinkPage = lazyPage(() => withCopy('settings', () => import('./components/devices/NewDeviceLinkPage')).then((m) => m.NewDeviceLinkPage));
 // The desktop pet window's page: its own small surface, outside the Workbench
 // shell. It sits behind AuthGuard's login and authorization gates, and is
 // exempt only from the setup redirect (docs/plans/2026-10-01-desktop-pet.md).
@@ -1438,7 +1439,20 @@ installNavigationMotion(router);
 // The page the app opens on loads alongside the session check.
 preloadInitialRoute();
 
+// What the link in the mail about a new device opens. Whoever holds the link may open it without a sign-in, so it stands
+// outside every provider below: they ask for what only a signed-in person gets, and the refusal would send him to sign in.
+const opensOutside = () => window.location.pathname.replace(/\/+$/, '') === '/new-device';
+
 function App() {
+  if (opensOutside()) {
+    return (
+      <ErrorBoundary variant="page">
+        <ThemeProvider>
+          <Suspense fallback={null}><NewDeviceLinkPage /></Suspense>
+        </ThemeProvider>
+      </ErrorBoundary>
+    );
+  }
   return (
     // Outermost backstop — OUTSIDE every provider, so a crash in a provider itself is contained too
     // (the per-page and per-window boundaries handle granular containment inside). ThemeProvider sets

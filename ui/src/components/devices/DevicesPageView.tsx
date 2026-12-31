@@ -22,7 +22,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { KeptTail } from '../ui/kept-tail';
 import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
-import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, signedInText, timeParts, unrecognized, upperFirst } from './format';
+import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, recordSeen, signedInText, timeParts, unrecognized, upperFirst } from './format';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
 import { ClaimDoneDialog } from './ClaimDoneDialog';
 import { RebindDialogs } from './RebindViews';
@@ -212,7 +212,7 @@ const healthSyncedKeys = {
   other: 'devices.capability.healthSyncedDated',
 } as const satisfies Record<NonNullable<ReturnType<typeof timeParts>>['day'], TranslationKey>;
 
-const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | null => {
+const ownAvibesStay = (t: TFunction, avibes: readonly string[] = [], owner = true): string | null => {
   const [first, second] = avibes;
   if (!first) return null;
   const named = !second
@@ -220,7 +220,7 @@ const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | n
     : avibes.length === 2
       ? t('devices.ownAvibes.two', { first, second })
       : t('devices.ownAvibes.more', { first, second, count: avibes.length, rest: avibes.length - 2 });
-  return t('devices.ownAvibes.stay', { avibes: named });
+  return t(owner ? 'devices.ownAvibes.stay' : 'devices.ownAvibes.stayManager', { avibes: named });
 };
 
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
@@ -601,13 +601,16 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, action
 }) {
   const { t, i18n } = useTranslation();
   const Icon = deviceIcon[device.kind];
-  const facts: Array<[string, string]> = [];
+  const facts: Array<[string, string, (string | null)?]> = [];
   if (device.online) {
     facts.push([t('devices.detail.connection'), connectionText(t, device.online, true)]);
   } else if (device.lastActiveAt) {
     facts.push([t('devices.detail.lastActive'), deviceTime(device.lastActiveAt, t, i18n.language, 'ago')]);
   }
   if (device.signedInAt) facts.push([t('devices.detail.signedIn'), deviceTime(device.signedInAt, t, i18n.language, 'date')]);
+  // What this Avibe wrote down when the device first came. design: device/new/list-known-detail-phone
+  const cameFrom = device.record && recordFrom(t, i18n.language, device.record);
+  if (device.record) facts.push([t('devices.guard.facts.firstCame'), joinParts(t, [deviceTime(device.record.at, t, i18n.language, 'stamp'), cameFrom]), recordSeen(t, device.record)]);
   const wayOut = device.pushOnly
     ? t('devices.detail.pushOnly')
     : device.group === 'others'
@@ -645,10 +648,13 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, action
         </DialogHeader>
         {facts.length > 0 && (
           <dl className="grid grid-cols-[72px_minmax(0,1fr)] gap-x-4 gap-y-1.5 border-t border-border px-6 py-3.5 text-[12px] max-md:px-5">
-            {facts.map(([label, value]) => (
+            {facts.map(([label, value, note]) => (
               <div key={label} className="contents">
                 <dt className="text-muted">{label}</dt>
-                <dd className="text-foreground">{value}</dd>
+                <dd className="min-w-0 break-words text-foreground">
+                  {value}
+                  {note && <span className="block text-[11px] leading-relaxed text-muted">{note}</span>}
+                </dd>
               </div>
             ))}
           </dl>
@@ -947,7 +953,7 @@ export function DevicesPageView({
       : t('devices.confirm.turnOffLockedAloneHost');
   // The domain is the owner's: only they are told it is kept for them.
   const kept = t(owner ? 'devices.confirm.turnOffKept' : 'devices.confirm.turnOffKeptMember');
-  const ownStay = ownAvibesStay(t, ownAvibes);
+  const ownStay = ownAvibesStay(t, ownAvibes, owner);
   // Who is turning it off is said only when this device is known, and by its name.
   const turnOffBody = selfName
     ? t('devices.confirm.turnOffBodyFrom', { from: t('devices.confirm.turnOffFrom', { device: selfName }), locked: lockedText, kept })

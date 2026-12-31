@@ -12,14 +12,14 @@ import { mailPath } from '../contacts/mailRoute';
 import { defaultFriendsClient, FriendsApiError } from './friendsApi';
 
 /** The first letter of an Avibe nobody here knows: read it, or take whoever wrote it into Contacts, at once. A question that waits in Contacts:
- *  leads to it. Where the notice counts several, to all of them. Only the owner may, and for anybody else there is no such page. */
+ *  leads to it. Where the notice counts several, to all of them. Only who manages the instance may, and for anybody else there is no such page. */
 export default function ContactNoticeStep({ facts }: { facts: Record<string, unknown> }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { letters, capabilities } = useInstanceAuthorization();
   const [adding, setAdding] = useState<'at_work' | 'added' | null>(null);
   const [refused, setRefused] = useState<{ text: string; asks: boolean } | null>(null);
-  if (!letters || !capabilities.is_instance_owner) return null;
+  if (!letters || !capabilities.can_manage_instance) return null;
   const said = (key: string) => (typeof facts[key] === 'string' && facts[key] ? (facts[key] as string) : null);
   const first = facts.event === 'first_letter';
   const address = first ? said('address') : null;
