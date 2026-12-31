@@ -78,13 +78,6 @@ def _sentences(block: str) -> Iterator[str]:
                 yield sentence
 
 
-def _clauses(sentence: str) -> list[str]:
-    """A sentence, taken apart at its commas."""
-    ends = [0, *(match.end() for match in _PAUSE.finditer(sentence)), len(sentence)]
-    parts = (sentence[start:end].strip() for start, end in zip(ends, ends[1:]))
-    return [part for part in parts if any(char.isalnum() for char in part)]
-
-
 def pieces(text: str) -> list[str]:
     """What is said, in the pieces it is asked for: whole sentences, together as many as the piece has room for. Only the
     first may end at a comma, since a long first sentence would be waited for."""
@@ -92,15 +85,19 @@ def pieces(text: str) -> list[str]:
     held = ""
     for block in prose_blocks(text, whole=True):
         for sentence in _sentences(_sayable(block)) if any(char.isalnum() for char in block) else ():
-            for part in _clauses(sentence) if not out else (sentence,):
+            cuts = [0] if out else [0, *(match.end() for match in _PAUSE.finditer(sentence))]
+            for start, end in zip(cuts, [*cuts[1:], len(sentence)]):
+                part = sentence[start:end].strip()
+                if not any(char.isalnum() for char in part):
+                    continue
                 room, short = _ROOM[min(len(out), len(_ROOM) - 1)], _SHORT[min(len(out), 1)]
                 joined = f"{held} {part}".strip() if held and not (ord(held[-1]) >= 0x2E80) else held + part
                 full = _width(joined) > (room if _width(held) >= short else _ROOM[-1]) or len(joined) > MAX_SPEECH_CHARS
                 if held and full:
                     out.append(held)
-                    held = part
-                else:
-                    held = joined
+                    held = sentence[start:].strip()  # What is left of the sentence stays whole.
+                    break
+                held = joined
     return [*out, held] if held else out
 
 

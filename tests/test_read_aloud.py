@@ -68,6 +68,8 @@ def test_the_first_piece_is_short_even_where_the_first_sentence_is_long_but_not_
     pieces = read_aloud.pieces("可以，不过先说清楚：我对你的了解还很有限，下面只是基于我们互动的印象，不是人格定论。而且还有一句，它也有逗号，而且还相当长，所以不在逗号处断开。")
     assert pieces[0] == "可以，不过先说清楚：我对你的了解还很有限，"
     assert pieces[1:] == ["下面只是基于我们互动的印象，不是人格定论。", "而且还有一句，它也有逗号，而且还相当长，所以不在逗号处断开。"]
+    # Only the first: what is left of its sentence is one piece, though it is longer than a second piece would be.
+    assert read_aloud.pieces("这是第一句的开头，它有十五个字左右，接下来是第二个分句也不短，然后是第三个分句同样不短，最后结束。")[1] == "接下来是第二个分句也不短，然后是第三个分句同样不短，最后结束。"
     # Two seconds of sound would be over before the next piece is made.
     assert read_aloud.pieces("好的。" + "接下来的这一句要长得多而且里面没有逗号可以断开。" * 2)[0] == "好的。接下来的这一句要长得多而且里面没有逗号可以断开。"
     assert read_aloud.pieces("Yes, 3,000 people came at 1:30 pm, and all of them stayed until the very end, which nobody had expected.") == [
