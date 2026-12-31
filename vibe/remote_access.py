@@ -350,10 +350,6 @@ def _connector_lifecycle_lock_path() -> Path:
     return paths.get_runtime_dir() / "remote-access-connector.lock"
 
 
-class _ConnectorStartDenied(RuntimeError):
-    """A binding or reset changed while the route was being evaluated."""
-
-
 class _ConnectorLifecycleBusy(Exception):
     """Another thread or process holds the connector lifecycle lock."""
 
@@ -4013,7 +4009,7 @@ def _start_candidate_connector(
 ) -> tuple[int, str]:
     from vibe.binding_health import connector_start_denial
     if reason := connector_start_denial(config):
-        raise _ConnectorStartDenied(reason)
+        raise RuntimeError(reason)
     metrics_url = _allocate_metrics_url()
     candidate_pid = _spawn_connector(config, requested_protocol, _connector_command(binary, metrics_url), candidate=True)
     candidate = _connector_record(
@@ -4601,7 +4597,7 @@ def _run_route_optimization(
             previous_p99=previous_p99,
         )
     except Exception as exc:
-        if isinstance(exc, _ConnectorStartDenied):
+        if isinstance(exc, RuntimeError) and exc.args in (('binding_rejected',), ('reset_in_progress',)):
             logger.info("Tunnel route optimization deferred: %s", exc)
         else:
             logger.warning("Tunnel route optimization failed", exc_info=True)
@@ -4743,7 +4739,6 @@ def _quality_monitor_loop(
     from vibe import binding_health, connection_runtime, connection_settings
 
     pin_window = connection_settings.PinFailureWindow()
-    rejected = False
     previous_probe_tick = 0.0
     restart_schedule = _ConnectorRestartSchedule()
     request_probe = tunnel_quality.BackgroundRequestPathProbe(
@@ -4752,6 +4747,7 @@ def _quality_monitor_loop(
     origin_probe = tunnel_quality.BackgroundOriginControl(_origin_probe_session, request_probe)
     origin_target = _OriginControlTarget()
     matched = tunnel_quality.MatchedRouteWindow()
+    rejected = False
     try:
         while quality_path == _quality_state_path() and quality_path.parent.exists():
             started_at = time.monotonic()
