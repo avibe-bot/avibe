@@ -12,7 +12,7 @@ from core.handlers import device_schedule as schedule, devices
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_legacy_attach as attach, device_registry
 from storage.db import get_cached_sqlite_engine
-from storage.models import metadata, remote_known_devices, remote_new_device_mails
+from storage.models import metadata, remote_device_passkey_asks, remote_device_passkeys, remote_known_devices, remote_new_device_mails
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_channel_registry import OWNER, write
 from tests.test_device_channel_service import candidate
@@ -21,9 +21,9 @@ from vibe.authorization import AuthorizationContext
 
 
 def registry_of_today(engine=None):
-    """The home stands at the cut, and these units write through the registry of today: with what 0165 adds."""
+    """The home stands at the cut, and these units write through the registry of today: with what 0165 and 0166 add."""
     with (engine or get_cached_sqlite_engine()).begin() as conn:
-        metadata.create_all(conn, tables=[remote_known_devices, remote_new_device_mails])
+        metadata.create_all(conn, tables=[remote_known_devices, remote_new_device_mails, remote_device_passkeys, remote_device_passkey_asks])
         if 'detail' not in {column['name'] for column in inspect(conn).get_columns('device_activity_events')}:
             conn.exec_driver_sql('ALTER TABLE device_activity_events ADD COLUMN detail TEXT')
 
