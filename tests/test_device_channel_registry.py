@@ -346,7 +346,9 @@ def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships,
     from sqlalchemy import Engine, event
     from core import device_channel_release
     from storage import device_registry
+    from tests.test_device_legacy_attachment import registry_of_today
 
+    registry_of_today(engine)
     token, code = issue(engine, sid='other')
     redeem(engine, code, token)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', ships)

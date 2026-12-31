@@ -20,9 +20,9 @@ from tests.test_device_legacy_cut import released_home
 from vibe.authorization import AuthorizationContext
 
 
-def registry_of_today():
+def registry_of_today(engine=None):
     """The home stands at the cut, and these units write through the registry of today: with what 0163 adds."""
-    with get_cached_sqlite_engine().begin() as conn:
+    with (engine or get_cached_sqlite_engine()).begin() as conn:
         metadata.create_all(conn, tables=[remote_known_devices, remote_new_device_mails])
         if 'detail' not in {column['name'] for column in inspect(conn).get_columns('device_activity_events')}:
             conn.exec_driver_sql('ALTER TABLE device_activity_events ADD COLUMN detail TEXT')
