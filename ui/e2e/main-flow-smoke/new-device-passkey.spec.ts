@@ -63,7 +63,7 @@ test.describe.serial('his passkey lets in the new device that asked, and no othe
   let atHome = '';
   let behind = '';
   let chrome: Browser;
-  let owner: Page;
+  let owner: Awaited<ReturnType<typeof open>>;
   /** The key as its keeper has it: on every device of his. */
   let kept: Record<string, unknown> | undefined;
 
@@ -175,18 +175,19 @@ test.describe.serial('his passkey lets in the new device that asked, and no othe
       const answer = await fetch('/auth/new-device/passkey/ask', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Vibe-CSRF-Token': csrf_token }, body: '{}' });
       return (await answer.json()).go as string;
     });
-    // A page of his that waits for nothing, with his key at hand.
-    const his = await open();
-    await his.goto(led);
-    await touch(his);
-    await expect(his.locator('[data-stray-page]')).toContainText(guard.stray.title, { timeout: 30_000 });
-    await expect(his.locator('[data-stray-page]')).toContainText('smoke-owner-a@example.test');
+    // His own browser, which is in and waits for nothing, with his key at hand.
+    await owner.keeper.devtools.send('WebAuthn.addCredential', { authenticatorId: owner.keeper.authenticatorId, credential: kept as never });
+    await owner.goto(led);
+    await touch(owner);
+    const warning = owner.locator('[data-stray-page]');
+    await expect(warning).toContainText(guard.stray.title, { timeout: 30_000 });
+    await expect(warning).toContainText('smoke-owner-a@example.test');
     await expect(waitPage(stranger, 'refused')).toBeVisible({ timeout: 15_000 });
-    expect([await mayRead(stranger), await mayRead(his)]).toEqual([401, 401]);
-    // The facts are said once.
-    await his.reload();
-    await expect(his.locator('[data-stray-page]')).toContainText(guard.stray.title);
-    await expect(his.getByText(guard.stray.refused)).toHaveCount(0);
+    expect([await mayRead(stranger), await mayRead(owner)]).toEqual([401, 200]);
+    // Loaded again the warning stands, though this browser is in; the facts are said once.
+    await owner.reload();
+    await expect(warning).toContainText(guard.stray.title);
+    await expect(owner.getByText(guard.stray.refused)).toHaveCount(0);
     evidence.push({ id: 'BSMOKE-012-NEG', kind: 'negative', engine: 'chromium', status: 'passed', observed: { lured_owner_lets_nobody_in: true } });
     await assertZeroLoopbackViolations(harness, violations);
   });
