@@ -22,7 +22,7 @@ from vibe.i18n import t as i18n_t
 
 FILTERED = "This request was blocked by Gemini's filters."
 IN_THE_CHAT = 'The model stopped this reply for safety reasons.'
-FOR_THE_SENDER = 'The model stopped this answer for safety reasons. Send it on, or give it to another model.'
+FOR_THE_SENDER = 'The model stopped this answer for safety reasons. Send another message to go on, or give it to another model.'
 
 
 def _from(kind, **spec):
