@@ -1404,6 +1404,29 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
           setTimeout(() => { if (!done) { done = true; ob.disconnect(); resolve({ timeout: true }); } }, 1500);
         });
       }
+      let reactMarksProps = null;
+      try {
+        const pillEl = document.querySelector('[data-message-marks]');
+        const fk = pillEl ? Object.keys(pillEl).find((k) => k.startsWith('__reactFiber$')) : null;
+        let f = fk ? pillEl[fk] : null;
+        for (let hop = 0; hop < 8 && f; hop += 1) {
+          const p = f.memoizedProps;
+          if (p && ('seen' in p || 'atWork' in p || 'taken' in p)) {
+            reactMarksProps = {
+              name: f.type && (f.type.displayName || f.type.name || String(f.type)),
+              seen: p.seen,
+              taken: p.taken,
+              atWork: p.atWork,
+              read: p.read,
+              own: p.own,
+            };
+            break;
+          }
+          f = f.return;
+        }
+      } catch (e) {
+        reactMarksProps = { err: String(e) };
+      }
       const diag = {
         pathname: location.pathname,
         message_ids: msgIds,
@@ -1416,6 +1439,7 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
         io: ioIntersecting,
         eyes_offset_w: eyesEl ? eyesEl.offsetWidth : 0,
         eyes_rect: rect ? { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) } : null,
+        react_marks_props: reactMarksProps,
         animations_start: animStart,
         dom_nodes_start: domStart,
       };
@@ -1879,9 +1903,7 @@ def _measure_working_eyes_cost(
     wc_wk = (rusage_diff.get("webcontent") or {}).get("pkg_idle_wkups_per_s")
     gpu_wk = (rusage_diff.get("gpu") or {}).get("pkg_idle_wkups_per_s")
     _log(
-        f"[working_eyes_5m {label}] wall={round(wall_s,1)}s eyes={dom_probe.get('eyes_present_start')}/{dom_probe.get('eyes_present_end')} "
-        f"in_vp={dom_probe.get('eyes_in_viewport')} activations={dom_probe.get('playing_activations')} "
-        f"anims={dom_probe.get('animations_start')}->{dom_probe.get('animations_max')}->{dom_probe.get('animations_end')} "
+        f"[working_eyes_5m {label}] wall={round(wall_s,1)}s dom={json.dumps(dom_probe, ensure_ascii=False)} "
         f"WC={wc_cpu}%({wc_wk}wk/s) GPU={gpu_cpu}%({gpu_wk}wk/s)"
     )
     return out

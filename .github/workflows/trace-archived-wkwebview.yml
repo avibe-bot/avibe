@@ -95,7 +95,7 @@ jobs:
           TRACE_CANDIDATE_UI_REF: ${{ steps.build_ui.outputs.cand_sha }}
           TRACE_EVIDENCE_DIR: ${{ runner.temp }}/trace-archived-wkwebview
           TRACE_MODE: eyes_only
-          TRACE_EYES_SECONDS: "300"
+          TRACE_EYES_SECONDS: "30"
           LC_ALL: C
         run: python3 scripts/_trace_contacts_wkwebview.py
 
