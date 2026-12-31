@@ -371,6 +371,23 @@ def test_outside_gui_is_never_reentry_and_remote_priority_is_independent(paired,
     assert health['platform_state'] == 'outside_gui_session' and health['platform_affected'] == ['discord']
 
 
+def test_health_forgets_the_damage_once_the_binding_was_made_again(paired):
+    """The service keeps running while the page's process signs in again and puts new credentials in place."""
+    config = seal(paired)
+    tunnel = system.SystemSecretStore().path(system.REMOTE_FIELDS[0].key, getattr(
+        config.remote_access.vibe_cloud, system.REMOTE_FIELDS[0].field + '_generation'))
+    tunnel.unlink()
+    system.invalidate_remote_access_cache()
+    started = system.controller_config(V2Config.load()).system_credentials
+    assert started.remote_access == 'needs_reentry'
+    assert system.controller_health(started)['remote_access'] == 'needs_reentry'
+    seal(paired)  # The new credentials; this process has not opened them.
+    assert system._remote_key(V2Config.load().remote_access.vibe_cloud) not in system._cache
+    said = system.controller_health(started)
+    assert said.get('remote_access', 'ok') == 'ok' and not said.get('remote_access_since')
+    assert system.remote_health(said)['remote_access'] == 'ok'
+
+
 def test_auto_migration_release_gate_atomic_and_fenced(paired, monkeypatch):
     from vibe import runtime
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)

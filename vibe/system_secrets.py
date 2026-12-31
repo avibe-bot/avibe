@@ -764,11 +764,10 @@ def controller_health(health) -> dict:
         cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
     except (OSError, ValueError):
         return health.summary()
-    key = _remote_key(cloud)
+    # What failed at the start, or since, is kept with the credentials it failed for. Binding again puts others in their
+    # place, in the page's process: about those this one knows nothing bad.
     with _metadata:
-        status = _incidents.get(key)
-        if key and not status and key not in _cache:
-            return health.summary()
+        status = _incidents.get(_remote_key(cloud))
     return replace(health, remote_access=status.state if status else 'ok',
                    remote_access_since=status.since if status else None).summary()
 
