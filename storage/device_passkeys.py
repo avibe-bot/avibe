@@ -129,7 +129,7 @@ def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tup
     ``yes``: its own request is let in. ``no``, ``expired``, ``gone``: what became of that request meanwhile; a no wins here too.
     ``again``: this answer was not good, ``spent``: nor will another be. ``late``: the two minutes were over.
     ``stray``: another browser asked for it, the one sign that somebody else is at the door. That request is ended. With it the
-    request itself, where the touch was by one of his keys: once, for the answer is spent in the same write.
+    request itself, where the touch was by one of his keys and in time: once, for the answer is spent in the same write.
     """
     asked = _asked(conn, binding, credential)
     mine = device_guard.of_browser(conn, binding, browser)
@@ -147,7 +147,7 @@ def prove(conn, *, binding: str, browser: str, credential: Any, now: int) -> tup
         if row is None or row["standing"] != device_guard.WAITING:
             return "stray", None
         device_guard.answer(conn, binding=binding, key=row["key"], yes=False, by="passkey", device=None, actor="passkey", actor_subject=None, now=now)
-        return "stray", row if held else None
+        return "stray", row if held and asked["until"] > now else None
     if asked["until"] <= now:
         _spend(conn, asked["about"])
         return "late", None

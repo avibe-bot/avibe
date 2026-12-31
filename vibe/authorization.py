@@ -148,7 +148,7 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         (("vault", "key", "export"), ("vault", "key", "import"), ("vault", "key", "authorize"))),
     "switches at his own device": (
         r"\w+ /api/desktop/(local-instance|claim)(/.+)?|\w+ /api/settings/(browser-extension|computer-use/full-desktop)"
-        r"|\w+ /api/devices/host/.+|PUT /api/devices/guard|\w+ /api/settings/experimental/voicebox(/.+)?",
+        r"|\w+ /api/devices/host/.+|PUT /api/devices/guard|\w+ /api/devices/passkeys(/.+)?|\w+ /api/settings/experimental/voicebox(/.+)?",
         (("desktop", "stop-home"), ("autostart", "on"), ("autostart", "off"), ("autostart", "status"),
          ("device",), ("remote", "allow"), ("remote", "direct", "relay", "public-trial"),
          ("surface", "invite"), ("surface", "rotate"), ("surface", "revoke"))),

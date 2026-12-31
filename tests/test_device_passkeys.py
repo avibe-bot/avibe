@@ -1,5 +1,6 @@
 """The owner's passkey as third way in. Every signature is a real one; what a page of somebody else could try is tried."""
 import time
+from urllib.parse import parse_qsl
 
 import pytest
 from sqlalchemy import select
@@ -8,9 +9,10 @@ from storage import device_guard, device_passkeys as passkeys
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_device_passkey_asks as asks, remote_known_devices as known
 from tests.helpers.passkey import Passkey, raw
-from tests.test_device_guard import his as his, is_in, knock, sign_in, stands
-from tests.test_instance_device_registry import install as install
-from tests.test_known_devices import fresh as fresh, new_browser, rows
+from tests.test_device_guard import HERE, his as his, is_in, knock, sign_in, stands
+from tests.test_instance_device_registry import ORIGIN, install as install, listing
+from tests.test_known_devices import fresh as fresh, kinds, new_browser, rows
+from tests.ui_server_test_helpers import csrf_headers
 from vibe import remote_access
 
 NAME = "alex.avibe.bot"
@@ -127,11 +129,16 @@ def test_who_lures_him_gets_nothing_and_is_ended(install, monkeypatch, db):  # n
     assert db.prove(browser, answer) == ("no", None) and stands(stranger)["state"] == "refused", "and he cannot use it himself"
 
 
-def test_a_stray_answer_by_nobodys_key_names_nobody(install, monkeypatch, db):  # noqa: F811
-    db.make(Passkey())
+@pytest.mark.parametrize("what,ended", [("nobody's key", True), ("too late", True), ("another address", False), ("other bytes", False)])
+def test_a_stray_answer_that_is_not_quite_his_names_nobody(install, monkeypatch, db, what, ended):  # noqa: F811
+    key = Passkey()
+    db.make(key)
     knock(install, monkeypatch)
     about, browser = db.waits()
-    assert db.prove("another", signed(Passkey(), db.ask(about, browser))) == ("stray", None) and db.standing(about) == "refused"
+    asked = db.ask(about, browser)
+    answer = signed(Passkey() if what == "nobody's key" else key, b"x" * 32 if what == "other bytes" else asked, name="evil.avibe.bot" if what == "another address" else NAME)
+    assert db.prove("another", answer, now=int(time.time()) + 130 * (what == "too late")) == ("stray", None)
+    assert db.standing(about) == ("refused" if ended else "waiting")
 
 
 def test_once_for_two_minutes_and_only_the_last_question(install, monkeypatch, db):  # noqa: F811
@@ -189,7 +196,7 @@ def test_making_one(db):
     assert db.make(keys[0], crossOrigin=True) == "wrong" and db.make(keys[0], origin="https://alex.avibe.bot") == "wrong"
     assert db.make(keys[0], flags=0x41) == "wrong", "nobody was verified"
     assert [db.make(key) for key in keys] == ["made"] * 5 + ["full"]
-    first = db(lambda conn, binding, now: passkeys.listed(conn, binding))[0]
+    first = next(each for each in db(lambda conn, binding, now: passkeys.listed(conn, binding)) if raw(each["credential_id"]) == keys[0].id)
     assert db(lambda conn, binding, now: passkeys.remove(conn, binding=binding, key=first["key"]))
     assert not db(lambda conn, binding, now: passkeys.remove(conn, binding=binding, key=first["key"])) and db.make(keys[1]) == "wrong", "it has it already"
     ask = db(passkeys.ask, about=passkeys.MAKE, name=NAME, browser=None)
@@ -217,3 +224,120 @@ def test_nobody_new_is_made_the_owner_by_it(install, monkeypatch, db):  # noqa: 
     assert new_browser() and db.make(Passkey()) == "made"
     with get_cached_sqlite_engine().connect() as conn:
         assert device_guard.owner_of(conn) == "owner"
+
+
+# ── Through the pages' own requests ──────────────────────────────────────────────────────────────────
+
+
+def post(browser, path, body=None, base=ORIGIN, method="post"):
+    return getattr(browser, method)(path, base_url=base, headers=csrf_headers(browser, base), json=body or {})
+
+
+def handed(url):
+    """What the page is given, and that nobody else is."""
+    page, _, behind = url.partition("#")
+    assert page == "https://confirm.avibe.bot/"
+    return dict(parse_qsl(behind, strict_parsing=True))
+
+
+@pytest.fixture
+def here(install, monkeypatch):  # noqa: F811
+    """The person at the computer, and an Agent there."""
+    from vibe.local_caller import Caller
+
+    def sits(agent=False):
+        monkeypatch.setattr("vibe.local_caller.local_caller", lambda *_a, **_k: Caller("curl", "carries a Session", "ses1") if agent else Caller("Safari"))
+        return new_browser()
+
+    return sits
+
+
+def make_here(person, key):
+    given = handed(post(person, "/api/devices/passkeys/ask", base=HERE).get_json()["go"])
+    assert (given["do"], given["at"], given["port"]) == ("make", NAME, "5123")
+    answer = key.made(passkeys.signs("make", NAME, raw(given["n"])), raw(given["user"]))
+    return post(person, "/api/devices/passkeys", {"answer": answer}, base=HERE).get_json(), given
+
+
+def test_from_the_waiting_page_to_the_inbox(install, monkeypatch, his, here):  # noqa: F811
+    person, key = here(), Passkey()
+    laptop = knock(install, monkeypatch)
+    assert "passkey" not in stands(laptop), "without a key the page does not speak of one"
+    assert make_here(person, key)[0] == {"state": "made"}
+    read = his.get("/api/devices/passkeys", base_url=ORIGIN).get_json()
+    assert (read["offered"], read["here"], read["full"], len(read["keys"])) == (True, False, False, 1) and "credential_id" not in str(read)
+    assert stands(laptop)["passkey"] == "ask"
+    given = handed(post(laptop, "/auth/new-device/passkey/ask").get_json()["go"])
+    assert set(given) == {"do", "at", "n"} and (given["do"], given["at"]) == ("prove", NAME)
+    answer = key.touched(passkeys.signs("prove", NAME, raw(given["n"])))
+    said = post(laptop, "/auth/new-device/passkey", {"answer": answer})
+    assert said.get_json() == {"state": "yes"} and said.headers["Cache-Control"] == "no-store" and not is_in(laptop)
+    assert sign_in(monkeypatch, install, laptop).headers["Location"] == "/inbox" and is_in(laptop)
+    shown = next(row for row in listing(his)["mine"] if row.get("first_seen", {}).get("yes", {}).get("by") == "passkey")
+    assert shown["kind"] and kinds().count("letIn") == 1
+
+
+def test_the_lured_owner_reads_whom_he_nearly_let_in_once(install, monkeypatch, his, here):  # noqa: F811
+    key = Passkey()
+    make_here(here(), key)
+    stranger, owner = knock(install, monkeypatch), new_browser()
+    owner.get("/auth/login?next=/", base_url=ORIGIN)  # He has a cookie of his own here, and waits for nothing.
+    answer = {"answer": key.touched(passkeys.signs("prove", NAME, raw(handed(post(stranger, "/auth/new-device/passkey/ask").get_json()["go"])["n"])))}
+    said = post(owner, "/auth/new-device/passkey", answer).get_json()
+    assert said["state"] == "stray" and set(said["device"]) == {"name", "kind", "account", "at", "country", "via"}
+    assert said["device"]["name"] == "Safari · iOS" and "203.0.113" not in str(said), "in our words, and without the address it came from"
+    assert post(owner, "/auth/new-device/passkey", answer).get_json() == {"state": "stray"} == post(new_browser(), "/auth/new-device/passkey", answer).get_json()
+    assert stands(stranger)["state"] == "refused" and post(stranger, "/auth/new-device/passkey", answer).get_json() == {"state": "no"}
+
+
+def test_a_key_is_made_and_kept_by_the_person_at_this_computer(install, monkeypatch, his, here):  # noqa: F811
+    knock(install, monkeypatch, "member", role="member", source="email")
+    agent = here(agent=True)
+    for path in ("/api/devices/passkeys/ask", "/api/devices/passkeys"):
+        assert post(agent, path, {"answer": {}}, base=HERE).status_code == 403
+        assert post(his, path, {"answer": {}}).status_code == 403, "not from afar, by the owner neither"
+    person = here()
+    _, given = make_here(person, Passkey())
+    assert "have" not in given and "have" in handed(post(person, "/api/devices/passkeys/ask", base=HERE).get_json()["go"]), "its keeper is told what it has"
+    key, = his.get("/api/devices/passkeys", base_url=ORIGIN).get_json()["keys"]
+    assert (key["keeper"], key["used_at"]) == ("apple_passwords", None)
+    assert post(here(agent=True), f"/api/devices/passkeys/{key['id']}", base=HERE, method="delete").status_code == 403
+    here()
+    assert post(his, f"/api/devices/passkeys/{key['id']}", method="delete").get_json() == {"state": "gone"}
+    assert post(his, f"/api/devices/passkeys/{key['id']}", method="delete").get_json() == {"state": "none"}
+
+
+def test_nobody_else_reads_or_takes_them(install, monkeypatch, his, here):  # noqa: F811
+    make_here(here(), Passkey())
+    member = new_browser()
+    member_waits = sign_in(monkeypatch, install, member, "member", role="member", source="email")
+    row = next(each for each in his.get("/api/devices/waiting", base_url=ORIGIN).get_json()["waiting"])
+    assert member_waits.headers["Location"].startswith("/new-device/wait") and post(his, f"/api/devices/waiting/{row['id']}", {"yes": True}).status_code == 200
+    sign_in(monkeypatch, install, member, "member", role="member", source="email")
+    key = his.get("/api/devices/passkeys", base_url=ORIGIN).get_json()["keys"][0]["id"]
+    assert member.get("/api/devices/passkeys", base_url=ORIGIN).status_code == 403
+    assert post(member, f"/api/devices/passkeys/{key}", method="delete").status_code == 403
+    assert new_browser().get("/api/devices/passkeys", base_url=ORIGIN).status_code == 401
+
+
+def test_not_for_an_organization_nor_under_a_domain_of_its_own(install, monkeypatch, his, here):  # noqa: F811
+    person = here()
+    install.remote_access.vibe_cloud.instance_kind = "organization"
+    install.save()
+    assert post(person, "/api/devices/passkeys/ask", base=HERE).status_code == 409
+    assert person.get("/api/devices/passkeys", base_url=HERE).get_json()["offered"] is False
+    install.remote_access.vibe_cloud.instance_kind = "personal"
+    install.remote_access.vibe_cloud.public_url = "https://ai.firm.example"
+    install.save()
+    assert post(person, "/api/devices/passkeys/ask", base=HERE).status_code == 409
+
+
+def test_without_the_switch_and_without_a_key_nothing_is_offered(install, monkeypatch, here):  # noqa: F811
+    phone = new_browser()
+    sign_in(monkeypatch, install, phone)
+    assert phone.get("/api/devices/passkeys", base_url=ORIGIN).get_json() == {"keys": [], "offered": False, "here": False, "full": False}
+
+
+@pytest.mark.parametrize("body", [{}, {"answer": None}, {"answer": "x"}, {"answer": {}, "more": 1}, {"answer": {"x": "y" * 20000}}])
+def test_what_is_no_answer_is_refused(install, monkeypatch, his, body):  # noqa: F811
+    assert post(knock(install, monkeypatch), "/auth/new-device/passkey", body or {"nothing": 1}).status_code == 400

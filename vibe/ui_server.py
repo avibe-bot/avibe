@@ -2099,7 +2099,8 @@ _PWA_PUBLIC_ASSETS = frozenset(
 
 # The page behind the mail about a new device asks for no sign-in: the link itself is the right to end that one device.
 # Nor does the waiting device about itself: that it holds no session is the point.
-_NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end", "/auth/new-device/wait", "/auth/new-device/leave"})
+_NEW_DEVICE_LINK_PATHS = frozenset({"/auth/new-device", "/auth/new-device/end", "/auth/new-device/wait", "/auth/new-device/leave",
+                                    "/auth/new-device/passkey", "/auth/new-device/passkey/ask"})
 
 
 def _remote_auth_exempt_path() -> bool:
@@ -12034,7 +12035,7 @@ def devices_waiting_answer(key):
 @app.route('/auth/new-device/leave', methods=['POST'])
 def new_device_waits():
     """The waiting device about itself. Its private cookie is all it shows, and all it is told is how its own request stands."""
-    from storage import device_guard, known_devices
+    from storage import device_guard, device_passkeys, known_devices
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
     from vibe import remote_access
@@ -12058,11 +12059,115 @@ def new_device_waits():
         state = device_guard.state_of(row, now)
         if state == 'none':
             return _new_device_link_answer({'state': state})
+        way = device_passkeys.way(conn, row) if device_passkeys.address(config.remote_access.vibe_cloud.public_url) else None
         return _new_device_link_answer({
             'state': state, 'until': row['waits_until'], 'known': device_guard.somebody_answers(conn, binding, row['subject'], now),
-            'invited': device_guard.of_another(conn, row['subject']),
+            'invited': device_guard.of_another(conn, row['subject']), **({'passkey': way} if way else {}),
             'device': {'name': row['display_name'], 'kind': row['kind'], 'at': row['first_at'], 'ip': row['ip'],
                        'country': row['country'], 'via': row['via']}})
+
+
+def _passkey_page(word, name, ask, **more):
+    """The page of the passkeys. Everything stands behind the ``#``: no server and no log sees it."""
+    from storage.device_passkeys import PAGE
+
+    return f"{PAGE}/#{urlencode({'do': word, 'at': name, 'n': ask.bytes, **more})}"
+
+
+def _passkey_answer():
+    """What the touch gave, as the page brought it back. A few kilobytes; it is judged where the keys are kept."""
+    body = request.json
+    answer = body['answer'] if isinstance(body, dict) and set(body) == {'answer'} else None
+    return answer if isinstance(answer, dict) and len(json.dumps(answer)) <= 16384 else None
+
+
+@app.route('/auth/new-device/passkey/ask', methods=['POST'])
+@app.route('/auth/new-device/passkey', methods=['POST'])
+def new_device_passkey():
+    """The third way in: the waiting browser asks for a question, and whichever browser it is brings the answer.
+
+    An answer in a browser that did not ask is the one sign that somebody lured him: that request is ended before anything is said.
+    """
+    from storage import device_guard, device_passkeys as passkeys, known_devices
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe import remote_access
+
+    if _auth_rate_limited(waits=True):
+        return _auth_rate_limit_response()
+    config = _load_remote_access_config()
+    name = passkeys.address(config.remote_access.vibe_cloud.public_url) if config is not None and _is_remote_access_request(config) else None
+    if name is None:
+        return _new_device_link_answer({'state': 'none'})
+    asks = request.path.endswith('/ask')
+    if not asks and (credential := _passkey_answer()) is None:
+        return _new_device_link_answer({'error': 'invalid_passkey_answer'}, 400)
+    ensure_sqlite_state()
+    binding, now = remote_access.device_binding(config), int(time.time())
+    browser = known_devices.browser_hash(token) if (token := _oauth_device_id()) else ''
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        if asks:
+            row = device_guard.of_browser(conn, binding, browser) if browser else None
+            if row is None or passkeys.way(conn, row) != 'ask' or row['waits_until'] <= now:
+                return _new_device_link_answer({'state': 'none'})
+            ask = passkeys.ask(conn, binding=binding, about=row['key'], name=name, browser=browser, now=now)
+            return _new_device_link_answer({'state': 'ask', 'go': _passkey_page(passkeys.PROVE, name, ask)})
+        state, ended = passkeys.prove(conn, binding=binding, browser=browser, credential=credential, now=now)
+    _tell_devices_waiting()
+    return _new_device_link_answer({'state': state, **({'device': {
+        'name': ended['display_name'], 'kind': ended['kind'], 'account': ended['email'], 'at': ended['first_at'],
+        'country': ended['country'], 'via': ended['via']}} if ended else {})})
+
+
+@app.route('/api/devices/passkeys', methods=['GET'])
+@app.route('/api/devices/passkeys/ask', methods=['POST'])
+@app.route('/api/devices/passkeys', methods=['POST'])
+@app.route('/api/devices/passkeys/<key>', methods=['DELETE'])
+def devices_passkeys(key=None):
+    """His passkeys for letting in a new device: read and taken away by the owner himself, made only at this computer."""
+    from storage import device_guard, device_passkeys as passkeys
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from vibe.device_metadata import describe
+
+    viewer, config, reads = _device_viewer(), _load_remote_access_config(), request.method == 'GET'
+    if not viewer or not viewer[0] or config is None:
+        return jsonify({'error': 'device_access_forbidden'}), 403
+    name = passkeys.address(config.remote_access.vibe_cloud.public_url)
+    makes = request.method == 'POST'
+    if not reads and not _his_own_answer(viewer) or makes and viewer[3]:
+        return jsonify({'error': 'device_access_forbidden'}), 403
+    if makes and (name is None or config.remote_access.vibe_cloud.instance_kind == 'organization'):
+        return jsonify({'error': 'no_passkeys_here'}), 409
+    asks = request.path.endswith('/ask')
+    if makes and not asks and (credential := _passkey_answer()) is None:
+        return jsonify({'error': 'invalid_passkey_answer'}), 400
+    ensure_sqlite_state()
+    binding, now = viewer[0], int(time.time())
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN' if reads else 'BEGIN IMMEDIATE')
+        if not _guard_owner(conn, viewer):
+            return jsonify({'error': 'owner_required'}), 403
+        held = passkeys.listed(conn, binding)
+        if reads:
+            answer = {'keys': [{'id': each['key'], 'keeper': each['keeper'], 'made_on': each['made_on'], 'made_at': each['made_at'], 'used_at': each['used_at']}
+                               for each in held],
+                      'offered': name is not None and config.remote_access.vibe_cloud.instance_kind != 'organization' and (device_guard.is_on(conn) or bool(held)),
+                      'here': not viewer[3], 'full': len(held) >= passkeys.MOST}
+        elif not makes:
+            answer = {'state': 'gone'} if passkeys.remove(conn, binding=binding, key=key) else {'state': 'none'}
+        elif asks:
+            if len(held) >= passkeys.MOST:
+                return jsonify({'error': 'too_many_passkeys'}), 409
+            ask = passkeys.ask(conn, binding=binding, about=passkeys.MAKE, name=name, browser=None, now=now)
+            port = urlsplit(f'//{request.host}').port or 80
+            answer = {'go': _passkey_page(passkeys.MAKE, name, ask, user=ask.user, port=port, **({'have': ','.join(each['credential_id'] for each in held)} if held else {}))}
+        else:
+            answer = {'state': passkeys.make(conn, binding=binding, credential=credential, made_on=describe(request.headers)['display_name'], now=now)}
+    response = jsonify(answer)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 _unbind_confirmations = {}
