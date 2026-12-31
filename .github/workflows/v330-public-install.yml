@@ -1,0 +1,114 @@
+name: v3.3.0 Post-Public Install Walk (avibe.bot/install.sh -> PyPI -> First Answer)
+
+on:
+  push:
+    branches:
+      - scratch/v330-public-install
+
+permissions:
+  contents: read
+
+env:
+  TARGET_VERSION: "3.3.0"
+  EXPECTED_INSTALL_SH_SHA256: "08bb507d36f9794decba4a5f7ab9d20baa76dc520a0c4fc77898e5b3f5fb6747"
+
+jobs:
+  public-walk:
+    name: "v3.3.0 Public ${{ matrix.label }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Cr-Desktop-zh-PublicInstallSh
+            browser: chromium
+            device: desktop
+            lang: zh
+            hold_engine: "1"
+          - label: WK-Desktop-en-PublicInstallSh
+            browser: webkit
+            device: desktop
+            lang: en
+            hold_engine: "0"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Public curl https://avibe.bot/install.sh | bash (ZERO local files, ZERO package spec, ZERO skip flags)
+        run: |
+          set -euo pipefail
+          ISO_ROOT="/tmp/v330-public-home"
+          rm -rf "$ISO_ROOT"
+          mkdir -p -m 0700 "$ISO_ROOT/profile" "$ISO_ROOT/avibe_home" "$ISO_ROOT/tmp"
+          curl -fsSL https://avibe.bot/install.sh -o "$ISO_ROOT/public_install.sh"
+          PUB_SHA=$(sha256sum "$ISO_ROOT/public_install.sh" | awk '{print $1}')
+          echo "PUBLIC_INSTALL_SH_SHA256=$PUB_SHA"
+          test "$PUB_SHA" = "$EXPECTED_INSTALL_SH_SHA256"
+
+          # Run EXACTLY as a new Linux person runs `curl -fsSL https://avibe.bot/install.sh | bash` (NO AVIBE_INSTALL_PACKAGE_SPEC, NO SKIP flags!)
+          env -i \
+            PATH="/usr/local/bin:/usr/bin:/bin" \
+            HOME="$ISO_ROOT/profile" \
+            AVIBE_HOME="$ISO_ROOT/avibe_home" \
+            TMPDIR="$ISO_ROOT/tmp" \
+            LANG=C.UTF-8 \
+            bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash'
+
+          VIBE_LAUNCHER="$ISO_ROOT/profile/.local/bin/vibe"
+          ls -la "$VIBE_LAUNCHER" "$ISO_ROOT/profile/.local/bin/.vibe.avibe-generation"
+          GEN_DIR="$(cat "$ISO_ROOT/profile/.local/bin/.vibe.avibe-generation")"
+          echo "PUBLIC_INSTALL_GENERATION=$GEN_DIR"
+          test -d "$GEN_DIR"
+          test ! -e "$GEN_DIR/.avibe-installing"
+          VIBE_VER="$(env -u PYTHONPATH -u PYTHONHOME HOME="$ISO_ROOT/profile" AVIBE_HOME="$ISO_ROOT/avibe_home" "$VIBE_LAUNCHER" version)"
+          echo "PUBLIC_INSTALL_VIBE_VERSION=$VIBE_VER"
+          test "$VIBE_VER" = "avibe-os 3.3.0"
+
+          PY_INSTALLED="$(find "$GEN_DIR/uv/tools/avibe-os/bin" -maxdepth 1 -name 'python*' -type f -o -type l | grep -E '/python3?$' | head -n 1)"
+          echo "PY_INSTALLED=$PY_INSTALLED"
+          (cd /tmp && "$PY_INSTALLED" -c "import vibe, importlib.metadata; print('PUBLIC_VIBE:', vibe.__file__, 'VER:', importlib.metadata.version('avibe-os'))")
+
+          echo "AVIBE_INSTALL_SH_BIN=$VIBE_LAUNCHER" >> "$GITHUB_ENV"
+          echo "AVIBE_INSTALL_SH_HOME=$ISO_ROOT/avibe_home" >> "$GITHUB_ENV"
+          echo "AVIBE_INSTALL_SH_USER_HOME=$ISO_ROOT/profile" >> "$GITHUB_ENV"
+          echo "AVIBE_RC9_PYTHON=$PY_INSTALLED" >> "$GITHUB_ENV"
+          echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+
+      - name: Install UI & Playwright browser (${{ matrix.browser }})
+        working-directory: ui
+        run: |
+          if [ ! -d node_modules ]; then
+            npm ci --no-audit --no-fund
+          fi
+          npx playwright install --with-deps ${{ matrix.browser }}
+
+      - name: Run v3.3.0 Public Walk (${{ matrix.label }})
+        working-directory: ui
+        env:
+          FTM_DEVICE: ${{ matrix.device }}
+          FTM_LANG: ${{ matrix.lang }}
+          FTM_LABEL: ${{ matrix.label }}
+          FTM_USE_INSTALL_SH_HOME: "1"
+          FTM_HOLD_ENGINE: ${{ matrix.hold_engine }}
+        run: |
+          npx playwright test --config=playwright.rc37-row5.config.ts \
+            --project=${{ matrix.browser }} \
+            e2e/main-flow-smoke/rc309-first-ten-min.spec.ts \
+            --grep "FTM Full"
+
+      - name: Upload sanitized v3.3.0 Public Walk reports & screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: v330-public-${{ matrix.label }}
+          path: |
+            ui/e2e/.artifacts/ftm-reports
+            ui/e2e/.artifacts/rc3011-pw
+          retention-days: 3
