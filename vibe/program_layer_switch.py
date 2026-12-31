@@ -127,6 +127,13 @@ class ProgramSwitch:
     def ready(self) -> str | None:
         """The new program's service is up. Make it the program of every later start, or say why not."""
 
+        try:
+            return self._accept()
+        except Exception as exc:  # noqa: BLE001 - a job that ended here would leave a program nobody accepted
+            logger.exception("Program %s could not be accepted", self.program)
+            return self._fail(f"not accepted: {type(exc).__name__}: {exc}")
+
+    def _accept(self) -> str | None:
         from vibe import internal_client
 
         identity = internal_client.health_identity_sync() or {}
@@ -148,10 +155,13 @@ class ProgramSwitch:
 
         if not self._stopping:
             return False
-        if self.program != SEALED:
-            self.layers.reject(self.program, why=self._failure or "did not start")
-        elif self.why == "withdrawn":
-            self.layers.stay(_STAY_SECONDS)
+        try:
+            if self.program != SEALED:
+                self.layers.reject(self.program, why=self._failure or "did not start")
+            elif self.why == "withdrawn":
+                self.layers.stay(_STAY_SECONDS)
+        except Exception:  # noqa: BLE001 - going back matters more than the note about it
+            logger.exception("Leaving program %s could not be recorded", self.program)
         return True
 
     # ----- how ---------------------------------------------------------------

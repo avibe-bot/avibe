@@ -175,6 +175,45 @@ def test_a_service_that_runs_another_program_is_not_the_change(switch, monkeypat
     assert [record[0] for record in layers.records] == ["reject"]
 
 
+def test_a_change_whose_last_step_fails_goes_back(switch, monkeypatch):
+    change, layers = switch()
+    change.prepare(io.StringIO())
+    change.stopping()
+    answers(monkeypatch, NEW)
+
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(layers, "commit", full)
+    monkeypatch.setattr(layers, "reject", full)
+    assert change.ready().startswith("not accepted: OSError")
+    assert change.go_back() is True
+
+
+@pytest.mark.parametrize(
+    ("started_for", "starting", "active", "foreign"),
+    [
+        (NEW, None, OLD, True),  # The change to NEW was cut off, and OLD is started again.
+        (NEW, None, None, True),
+        (NEW, None, NEW, False),
+        (NEW, NEW, OLD, False),  # The job itself, starting NEW.
+        (None, None, OLD, False),
+    ],
+)
+def test_a_start_does_not_take_over_the_ui_of_a_change_that_was_cut_off(monkeypatch, started_for, starting, active, foreign):
+    from core import program_layer
+    from vibe import runtime
+
+    name = "AVIBE_PROGRAM_LAYER"
+    monkeypatch.setattr(program_layer, "sealed_loader", lambda: SimpleNamespace(TRY_ENV=name, active=active))
+    environ = {name: started_for} if started_for else {}
+    monkeypatch.setattr(runtime.psutil, "Process", lambda pid: SimpleNamespace(environ=lambda: environ))
+    monkeypatch.delenv(name, raising=False)
+    if starting:
+        monkeypatch.setenv(name, starting)
+    assert runtime._ui_of_another_program(1) is foreign
+
+
 def test_only_the_two_processes_of_the_new_program_are_told_what_to_run(switch, monkeypatch, tmp_path):
     change, _ = switch()
     monkeypatch.delenv("AVIBE_PROGRAM_LAYER", raising=False)
