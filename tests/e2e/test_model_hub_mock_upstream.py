@@ -496,6 +496,9 @@ def _send_through_opencode_gateway_engine(
                 if request["path"] == upstream_path
                 and "You are a title generator"
                 not in json.dumps(request["body"], sort_keys=True)
+                # The mock answers in its last message only, so the Session is asked once more to say it.
+                and "told nothing since their last message"
+                not in json.dumps(request["body"], sort_keys=True)
             ]
             if require_terminal_result:
                 transcript = app.client.get(
