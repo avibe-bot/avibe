@@ -1127,8 +1127,9 @@ final class DirectIrohTransport {
     }
 
     /// A path that was dialled from memory turned out not to be the
-    /// instance's: it is closed, held or carrying, and the rendezvous is
-    /// asked afresh. A request under way may have travelled over that path,
+    /// instance's, or carried without the public name's word and still has
+    /// none although the public origin answers: it is closed, held or
+    /// carrying, and the rendezvous is asked afresh. A request under way may have travelled over that path,
     /// so its answer is not waited for. If the path carried anything, the
     /// page, which may have been loaded over it, is loaded again, after the
     /// path is closed, so that the load can only go by the public name.
@@ -1255,6 +1256,14 @@ final class DirectIrohTransport {
             // else stands there). Nothing is moved or forgotten, and a path
             // that was waiting for a yes is not used: the public origin is
             // there to carry.
+            if aboutThePath, pathLacksYes, session != nil {
+                // A path that carries on the public name's silence ends
+                // when the public origin answers and still does not say
+                // yes: closed as after a no, and nothing is forgotten.
+                Self.logger.info("Direct transport: the public name answers and does not confirm the path that carried without its word")
+                closePathAndAskAfresh(selection)
+                return
+            }
             if aboutThePath, publicWord == nil {
                 publicWord = .alive
                 if held != nil {

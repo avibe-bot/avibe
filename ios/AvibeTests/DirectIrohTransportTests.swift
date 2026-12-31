@@ -3185,8 +3185,8 @@ final class DirectIrohTransportTests: XCTestCase {
             XCTAssertFalse(harness.scheduler.pending.contains(300))
             XCTAssertTrue(harness.scheduler.fire(30))
             try await eventually("the public name is asked again") { memory.asked.count == 2 }
-            // Something alive that says neither: still no word, asked again as soon.
-            memory.asked[1].resolve(.alive)
+            // Still nothing: asked again as soon.
+            memory.asked[1].resolve(.silence)
             try await eventually("and again") { harness.scheduler.pending.contains(30) }
             XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
             XCTAssertTrue(harness.scheduler.fire(30))
@@ -3199,6 +3199,40 @@ final class DirectIrohTransportTests: XCTestCase {
             XCTAssertEqual(harness.reports, [.usable(generation: "boot:1")])
             harness.transport.deselect()
         }
+    }
+
+    func testAPathThatCarriesOnSilenceIsClosedWhenThePublicNameAnswersAndStillDoesNotSayYes() async throws {
+        // Gate deputy on ec5619f4: silence happens by itself, and afterwards a limit that others
+        // fill would keep the word at "neither" for as long as they like.
+        let memory = Memory()
+        memory.offer = Memory.remembered
+        let harness = memoryHarness(memory)
+        let (first, _) = try await holdPath(memory, harness)
+        memory.asked[0].resolve(.silence)
+        try await eventually("the path carries") { harness.reports == [.usable(generation: "boot:1")] }
+        XCTAssertTrue(harness.scheduler.fire(30))
+        try await eventually("the public name is asked again") { memory.asked.count == 2 }
+
+        memory.asked[1].resolve(.alive)
+        try await eventually("the path is closed") { harness.reports.last == .lost(.superseded) }
+        // Closed as after a no: the page is loaded again, the instance asked afresh. But nothing
+        // is forgotten.
+        XCTAssertEqual(memory.events, ["ask alice-app.avibe.bot", "ask alice-app.avibe.bot", "reload"])
+        XCTAssertNotNil(memory.offer)
+        XCTAssertEqual(harness.log.count(of: "connection.close"), 1)
+        await assertStale { _ = try await harness.transport.openStream(for: harness.tag("boot:1")) }
+        try await eventually("the instance is asked afresh") { harness.rendezvous.requests.count == 2 }
+        XCTAssertEqual(first.dials.count, 1)
+        XCTAssertFalse(harness.scheduler.pending.contains(30))
+
+        // The next stay dials it again, and holds it again.
+        harness.notifications.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        let second = harness.engine.prepare()
+        harness.notifications.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        try await eventually("dialled again on the return") { second.dials.count == 1 }
+        second.connection.resolve(harness.makeConnection(answers: [DirectIrohFakeConnection.established]))
+        try await eventually("and held again") { harness.transport.holdsPathForPublicWord }
+        XCTAssertEqual(harness.reports.filter { $0 == .usable(generation: "boot:1") }.count, 1)
     }
 
     func testTheThreeSecondsCountFromWhenTheQuestionWentOutAndThenTheHeldPathCarries() async throws {

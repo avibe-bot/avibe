@@ -4658,25 +4658,33 @@ final class AppModel: ObservableObject {
             return
         }
         let store = websiteDataStore.dataStore
-        var reloaded = false
-        let reload: @MainActor () -> Void = { [weak self] in
-            guard !reloaded else {
-                return
+        Task { @MainActor [weak self] in
+            let removal = Task { @MainActor in
+                await store.removeData(ofTypes: AppModel.codeHoldingWebsiteData, modifiedSince: .distantPast)
             }
-            reloaded = true
-            guard let self, self.directRendezvousWebView(for: selection) != nil else {
-                return
+            // A removal WebKit is slow to confirm does not keep him on the
+            // old page: after two seconds it is loaded anyway.
+            let early = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else {
+                    return
+                }
+                self?.reloadShownPage(of: selection)
             }
-            self.runtimeController?.reloadInstancePage(reason: .other)
+            await removal.value
+            early.cancel()
+            // Always after the removal, also when the page was loaded
+            // meanwhile: that load may have been served by what was still
+            // there.
+            self?.reloadShownPage(of: selection)
         }
-        store.removeData(ofTypes: Self.codeHoldingWebsiteData, modifiedSince: .distantPast) {
-            Task { @MainActor in reload() }
+    }
+
+    private func reloadShownPage(of selection: DirectIrohSelection) {
+        guard directRendezvousWebView(for: selection) != nil else {
+            return
         }
-        // A removal WebKit is slow to confirm does not keep him on the old page.
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            reload()
-        }
+        runtimeController?.reloadInstancePage(reason: .other)
     }
 
     /// The kinds of website data that can hold code or answers of the
