@@ -101,7 +101,8 @@ def test_session_trigger_covers_the_projection_and_ignores_draft_text(engine):
             sql(f"UPDATE agent_sessions SET {column}={column}")
             assert journal.position(conn).head > head, column
         head = journal.position(conn).head
-        sql("UPDATE agent_sessions SET composer_draft_text='private'")
+        from storage.message_deliveries import set_draft
+        assert set_draft(conn, "room", "private")
         assert journal.position(conn).head == head
         sql("DELETE FROM agent_sessions")
         assert sql("SELECT session_id FROM sync_changes WHERE seq>?", (head,)).all() == [("room",)]

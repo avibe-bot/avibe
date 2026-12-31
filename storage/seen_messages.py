@@ -225,6 +225,8 @@ def taken_back(conn: Connection, delivery: Mapping) -> None:
     if left:
         _hold(conn, chat, delivery["session_id"], _pointer(left), now)
     else:
+        from storage.room_journal import touch_message
+        touch_message(conn, entries[0]['message_id'])
         conn.execute(delete(runtime_records).where(runtime_records.c.id == _KEY + chat))
 
 
@@ -295,6 +297,11 @@ def _held(conn: Connection, chat: str) -> dict | None:
 
 def _hold(conn: Connection, chat: str, session_id: str, pointer: dict, at: str) -> None:
     """``session_anchor``: whose Turn decides about it, for as long as it is open."""
+    from storage.room_journal import touch_message
+    previous = points_at(conn, chat)
+    if previous and previous != pointer['message_id']:
+        touch_message(conn, previous)
+    touch_message(conn, pointer['message_id'])
     conn.exec_driver_sql(
         """INSERT INTO runtime_records(id, record_type, record_key, session_anchor, payload_json, created_at, updated_at)
            VALUES (?, 'seen', ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET session_anchor=excluded.session_anchor,

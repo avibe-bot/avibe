@@ -313,6 +313,8 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         if conn.execute(update(message_deliveries).where(c.id == owner["id"]).values(submitted_at=place)).rowcount != 1:
             raise RuntimeError("lost quota reservation")
         owner["submitted_at"] = place
+    from storage import quota_notices
+    quota_notices.touch(conn, owner, joined=True)
     quota_callers.transfer(conn, owner, runs, cut)
     store.park_outage_action_delivery(conn, owner["id"], route, state=owner["state"])
     if not cut.get("native_channel"):

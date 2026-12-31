@@ -74,7 +74,14 @@ def prune(engine: Engine, *, cancel_event: Event | None = None) -> int:
     for _ in range(10):
         if cancel_event is not None and cancel_event.is_set():
             break
-        with engine.begin() as conn:
+        with engine.connect() as conn:
+            first = conn.exec_driver_sql(_PREFIX, (1,)).first()
+            if first is None or first.changed_at >= cutoff:
+                break
+            # Skip the writer entirely on an idle tick. Recheck the prefix
+            # under the lock instead of upgrading a stale WAL read snapshot.
+            conn.rollback()
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
             through = None
             for seq, stamp in conn.exec_driver_sql(_PREFIX, (_BATCH,)).all():
                 if stamp >= cutoff:
@@ -85,6 +92,7 @@ def prune(engine: Engine, *, cancel_event: Event | None = None) -> int:
             # A simultaneous coalescing write always has a higher sequence.
             count = conn.exec_driver_sql("DELETE FROM sync_changes WHERE seq<=?", (through,)).rowcount
             conn.exec_driver_sql("UPDATE sync_state SET floor_seq=max(floor_seq, ?) WHERE id=1", (through,))
+            conn.commit()
         removed += count
         if count < _BATCH:
             break

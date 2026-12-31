@@ -1516,6 +1516,15 @@ def append(
         include_local_error_detail=include_local_error_detail,
         conn=conn if linked_notice else None,
     )
+    if (linked_notice and platform == 'avibe' and row_metadata.get('event') == 'backend_failure'
+            and isinstance(wait := row["content"].get("quota_continuation"), dict) and wait.get("cut_turn_id")):
+        # A later failure can take the wait action off an earlier notice in
+        # this turn. Mirror refresh_new's second publication in the transaction.
+        from storage import message_deliveries, quota_notices
+        from storage.room_journal import touch_message
+        if turn := message_deliveries.get_turn(conn, wait["cut_turn_id"]):
+            for previous in quota_notices._notice_ids(conn, turn)[1:2]:
+                touch_message(conn, previous)
     return message_quotes.project(conn, [row], authorization_context)[0]
 
 
