@@ -10,6 +10,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from core.handlers import inbound_attachments as inbound
 from modules.im import MessageContext
 from modules.im.base import FileAttachment, FileDownloadResult
 
@@ -126,8 +127,6 @@ class MessageHandlerAttachmentTests(unittest.IsolatedAsyncioTestCase):
             size=150 * 1024 * 1024,
         )
         context = MessageContext(user_id="U1", channel_id="C1", thread_id="T1", files=[attachment])
-        from core.handlers import inbound_attachments as inbound
-
         callers = {}
 
         def record(name, operation):
