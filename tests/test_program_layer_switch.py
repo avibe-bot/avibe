@@ -106,7 +106,7 @@ def test_the_program_that_is_left_is_the_one_that_runs_not_the_one_this_job_was_
     change.stopping()
     answers(monkeypatch, SEALED)
     assert change.ready() is None
-    assert layers.records == [("commit", SEALED, NEW, "withdrawn"), ("reject", NEW, "gone back from")]
+    assert layers.records == [("commit", SEALED, NEW, "withdrawn")]
 
 
 @pytest.mark.parametrize(("program", "record"), [(OLD, ("reject", OLD, "did not start")), (SEALED, ("stay",))])
@@ -232,7 +232,7 @@ def test_going_back_makes_no_copy_and_the_layer_left_is_not_offered_again(switch
     assert change.stopped() is None and copies == []
     answers(monkeypatch, OLD)
     assert change.ready() is None
-    assert layers.records == [("commit", OLD, NEW, "update"), ("reject", NEW, "gone back from")]
+    assert layers.records == [("commit", OLD, NEW, "update")]
 
 
 class Web:
@@ -353,8 +353,15 @@ def test_a_change_does_not_start_beside_a_restart_that_is_under_way(monkeypatch,
     monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/app/bin/vibe")
     running = {"state": "running", "supervisor_pid": os.getpid(), "supervisor_start_token": runtime.process_start_token(os.getpid())}
     path.write_text(json.dumps(running))
-    assert restart_supervisor.schedule_restart(trigger="withdrawn", program=SEALED) == {"ok": False, "error": "update_in_progress"}
+    assert restart_supervisor.schedule_restart(trigger="withdrawn", program=SEALED)["error"] == "update_in_progress"
     assert started == [] and json.loads(path.read_text()) == running
+    # An ordinary restart may follow another one, as before, but not a change of program.
+    path.write_text(json.dumps({**running, "program": NEW}))
+    refusal = restart_supervisor.schedule_restart(trigger="cli")
+    assert refusal["ok"] is False and refusal["message"] and started == []
+    path.write_text(json.dumps({**running, "program": NEW, "supervisor_pid": 2**22 + 1}))  # Cut off: nothing runs.
+    assert restart_supervisor.schedule_restart(trigger="cli")["ok"] is None and len(started) == 1
+    started.clear()
     path.write_text(json.dumps({**running, "state": "succeeded"}))
     assert restart_supervisor.schedule_restart(trigger="withdrawn", program=SEALED)["ok"] is None and len(started) == 1
 

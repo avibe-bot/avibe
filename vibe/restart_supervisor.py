@@ -1139,6 +1139,26 @@ def _job_generation(vibe_path: str | None, python_executable: str | None) -> str
     return generation.name if generation is not None else None
 
 
+#: How long a restart status whose job cannot be verified counts as under way:
+#: a just-seeded one without a pid, or a live pid whose identity cannot be read.
+_SEED_GRACE_SECONDS = 60.0
+
+
+def restart_under_way() -> dict | None:
+    """The record of the restart that genuinely runs now. A stale one never blocks a restart."""
+
+    path = runtime.get_restart_status_path()
+    record = runtime.read_json(path) or {}
+    pid = record.get("supervisor_pid")
+    if isinstance(pid, int) and not runtime.pid_alive(pid):
+        # A job that has exited runs no restart, whatever its status says.
+        return None
+    # A live pid is the job only while its recorded identity matches: a pid
+    # reclaimed by an unrelated process (notably across a reboot) would
+    # otherwise keep blocking restarts until that process exits.
+    return record if restart_record_is_pending(record, path, grace_seconds=_SEED_GRACE_SECONDS) else None
+
+
 def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
     """Have the running service seed this restart, when it is in the desktop session.
 
@@ -1317,10 +1337,13 @@ def _schedule_restart_locked(
     validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     if refusal := remote_restart_refusal():
         return refusal
-    status_path = runtime.get_restart_status_path()
-    if program is not None and restart_record_is_pending(runtime.read_json(status_path) or {}, status_path):
-        # A person's press and a withdrawal can come at the same moment. The caller holds activation.
-        return {"ok": False, "error": "update_in_progress"}
+    # A change of program decides for minutes whether it stays, and no other job may stop or start
+    # Avibe meanwhile. The caller holds activation, so two cannot both find the way free.
+    if (running := restart_under_way()) is not None and (program is not None or running.get("program")):
+        return {
+            "ok": False, "error": "update_in_progress", "code": "update_in_progress",
+            "message": "Avibe is already restarting to change its version. Try again in a moment.",
+        }
     job_id = uuid.uuid4().hex[:12]
     entry = "from vibe._fast_cli import main; main()"
     if source_checkout is not None:

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import IO
 
 from core.process_isolation import isolated_subprocess_kwargs
-from core.program_layer import GONE_BACK_FROM, SEALED, LayerError, ProgramLayers, layer_sequence
+from core.program_layer import SEALED, LayerError, ProgramLayers, layer_sequence
 from vibe import runtime, switch_proof
 
 logger = logging.getLogger(__name__)
@@ -143,8 +143,6 @@ class ProgramSwitch:
         if "sign-in" in self.touches and (missing := self._look_from_outside()):
             return self._fail(f"not reachable from outside: {missing}")
         self.layers.commit(self.program, came_from=self.came_from, why=self.why)
-        if not self._forward and self.came_from != SEALED:
-            self.layers.reject(self.came_from, why=GONE_BACK_FROM)
         return None
 
     def go_back(self) -> bool:
