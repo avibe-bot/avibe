@@ -54,6 +54,7 @@ from vibe.ui_compat import (
     jsonify,
     redirect,
     request,
+    send_file as send_file,  # Re-exported for ui_agents_bots_routes.
 )
 
 from config import paths
@@ -21360,7 +21361,7 @@ def _inject_show_runtime_config(
     base_path: str,
     authenticated: bool,
     include_write_token: bool,
-    content_stamp: str | None,
+    content_stamp: str | None = None,
     include_annotation_bootstrap: bool = True,
 ) -> bytes:
     try:
