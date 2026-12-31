@@ -1052,10 +1052,6 @@ fn label(phase: Phase, c: &Catalog) -> &str {
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let c = catalog();
     let channel_path = app.path().app_local_data_dir()?.join("update-channel.json");
-    let channel = std::fs::read(&channel_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_else(|| Channel::for_version(&app.package_info().version));
     // Beside `computer-use.json`, where the Runtime already finds desktop state.
     #[cfg(target_os = "macos")]
     let status_dir = super::computer_use::state_dir(app)?;
@@ -1063,6 +1059,11 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let status_dir = app.path().app_data_dir()?;
     let status = UpdateStatusStore::new(status_dir.join(UPDATE_STATUS_FILE));
     let previous = status.read().ok().flatten();
+    let channel = starting_channel(
+        &channel_path,
+        Channel::for_version(&app.package_info().version),
+        previous.as_ref(),
+    );
     let remote_request = previous.as_ref().and_then(|record| record.remote_request.clone());
     let control_request = previous
         .as_ref()
@@ -1356,6 +1357,26 @@ fn set_available(app: &AppHandle, manifest: Manifest) {
     set_state(app, Phase::Available, latest);
     emit_state(app);
 }
+/// The channel the App starts on: the one the person has set, else previews for whoever runs one or comes from one
+/// (`previous`, the last check of the App that ran before), else stable. Previews found that way are written down,
+/// so that taking a stable release does not end them. Stable is not: whoever then installs a preview by hand goes
+/// on getting previews.
+fn starting_channel(path: &Path, own: Channel, previous: Option<&UpdateStatusRecord>) -> Channel {
+    if let Some(chosen) = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    {
+        return chosen;
+    }
+    if own == Channel::Stable && previous.is_none_or(|record| record.channel == Channel::Stable) {
+        return Channel::Stable;
+    }
+    if let Err(error) = persist_channel(path, Channel::Test) {
+        eprintln!("desktop update channel: {error}");
+    }
+    Channel::Test
+}
+
 fn persist_channel(path: &Path, channel: Channel) -> io::Result<()> {
     let parent = path
         .parent()
@@ -2861,6 +2882,52 @@ mod tests {
         assert!(read_auto_update_preference(&path).unwrap());
         persist_auto_update_preference(&path, false).unwrap();
         assert!(!read_auto_update_preference(&path).unwrap());
+    }
+
+    #[test]
+    fn a_new_version_never_changes_which_releases_are_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-channel.json");
+        let checked = |current: &str, channel: Channel| {
+            UpdateStatusRecord::new(
+                UpdateStatusPhase::Current,
+                current,
+                None,
+                channel,
+                SystemTime::UNIX_EPOCH,
+            )
+        };
+        let own = |tag: &str| Channel::of(tag.starts_with("gh-"));
+
+        // A stable App nobody has touched stays on stable, over its updates, and nothing is written down.
+        assert_eq!(starting_channel(&path, own("v3.3.0"), None), Channel::Stable);
+        let stable = checked("3.3.0", Channel::Stable);
+        assert_eq!(starting_channel(&path, own("v3.3.1"), Some(&stable)), Channel::Stable);
+        assert!(!path.exists());
+
+        // A preview from before this rule left no file, only its last check. The stable that follows goes on
+        // offering previews, also once its own checks are the last ones.
+        let preview = checked("3.3.0-rc.13", Channel::Test);
+        assert_eq!(starting_channel(&path, own("v3.3.0"), Some(&preview)), Channel::Test);
+        assert_eq!(starting_channel(&path, own("v3.3.0"), None), Channel::Test);
+        assert_eq!(starting_channel(&path, own("v3.3.1"), Some(&stable)), Channel::Test);
+
+        // What the person sets counts, whatever runs and whatever ran.
+        persist_channel(&path, Channel::Stable).unwrap();
+        assert_eq!(
+            starting_channel(&path, own("gh-v3.3.2rc1"), Some(&preview)),
+            Channel::Stable
+        );
+
+        // A preview writes itself down at its first start, as one that cannot read the file does.
+        for unreadable in [None, Some("{")] {
+            let _ = fs::remove_file(&path);
+            if let Some(text) = unreadable {
+                fs::write(&path, text).unwrap();
+            }
+            assert_eq!(starting_channel(&path, own("gh-v3.3.1rc2"), None), Channel::Test);
+            assert_eq!(starting_channel(&path, own("v3.3.1"), None), Channel::Test);
+        }
     }
 
     #[test]
