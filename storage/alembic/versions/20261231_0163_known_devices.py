@@ -47,6 +47,8 @@ def upgrade() -> None:
     op.create_index("ux_rkd_browser", "remote_known_devices", ["binding", "subject", "browser"], unique=True, if_not_exists=True)
     op.create_index("ix_rkd_session", "remote_known_devices", ["session_id"], if_not_exists=True)
     op.create_index("ix_rkd_seen", "remote_known_devices", ["last_seen"], if_not_exists=True)
+    op.create_index("ix_rkd_waits", "remote_known_devices", ["binding", "standing", "waits_until"], if_not_exists=True)
+    op.create_index("ix_rkd_browser", "remote_known_devices", ["browser"], if_not_exists=True)
     op.create_table(
         "remote_new_device_mails",
         sa.Column("id", sa.String(), primary_key=True),
