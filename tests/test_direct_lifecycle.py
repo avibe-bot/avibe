@@ -68,6 +68,9 @@ class FakeRendezvous:
     def lasting_sessions(self, *, publisher=None):
         return []
 
+    def allow_lasting(self, allowed, *, publisher=None):
+        pass
+
     def publish(self, endpoint, *, reason="not_running", retire_at=None, publisher=None):
         self.endpoint, self.reason = endpoint, reason
         self.calls.append(("publish", endpoint, reason))

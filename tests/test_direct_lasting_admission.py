@@ -213,6 +213,54 @@ def test_one_key_for_each_session_and_a_fixed_number_for_the_instance():
     assert _lasting_keys(rendezvous) == keys
 
 
+def test_requests_never_take_a_place_from_a_key_that_proved_itself():
+    """Security reader, finding 2: asking is free for any signed-in session, so it must cost nobody."""
+    rendezvous, clock, _ = _rendezvous()
+    _proven(rendezvous)
+    # Far more sessions than there are places ask, name keys of their choosing, and prove nothing.
+    for index in range(3 * direct_rendezvous._MAX_LASTING):
+        _ask(rendezvous, f"{index + 1:064x}", session=("binding-1", f"sid-a{index}"), subject=f"sub-a{index}")
+    assert _lasting_keys(rendezvous) == [PHONE] and _ask(rendezvous)["client"]["lasting"] is True
+    assert len(rendezvous._asked) <= direct_rendezvous._MAX_LASTING
+    # Nor does the phone's own session, naming another key from a page.
+    _ask(rendezvous, OTHER)
+    assert _lasting_keys(rendezvous) == [PHONE]
+    # A request whose 300 seconds are over gives its place up before any live one has to.
+    clock.now += 301
+    _ask(rendezvous, "e" * 64, session=("binding-1", "sid-late"), subject="sub-late")
+    assert list(rendezvous._asked) == ["e" * 64]
+
+
+def test_the_limit_drops_the_key_unused_longest():
+    rendezvous, _, _ = _rendezvous()
+    keys = [f"{index:064x}" for index in range(1, direct_rendezvous._MAX_LASTING + 1)]
+    for index, key in enumerate(keys):
+        _proven(rendezvous, key, session=("binding-1", f"sid-n{index}"), subject=f"sub-n{index}")
+    # The first one comes back (its App asks at every visit); then one more phone proves itself.
+    _ask(rendezvous, keys[0], session=("binding-1", "sid-n0"), subject="sub-n0")
+    _proven(rendezvous, PHONE)
+    assert _lasting_keys(rendezvous) == keys[2:] + [keys[0], PHONE]
+
+
+def test_the_server_can_end_lasting_admission_alone():
+    rendezvous, _, notices = _rendezvous()
+    _proven(rendezvous)
+    _ask(rendezvous, OTHER, session=("binding-1", "sid-2"), subject="sub-2")
+    del notices[:]
+    rendezvous.allow_lasting(False, publisher=object())  # not this lifecycle's
+    assert _lasting_keys(rendezvous) == [PHONE]
+    rendezvous.allow_lasting(False)
+    assert _lasting_keys(rendezvous) == [] and rendezvous._asked == {} and notices == [(PHONE, 0)]
+    # Ordinary admission goes on: asking still admits for 300 seconds, and nothing lasts.
+    answer = _ask(rendezvous)
+    rendezvous.carried(PHONE, SESSION)
+    assert answer["status"] == "ready" and rendezvous.is_admitted(PHONE)
+    assert _lasting_keys(rendezvous) == [] and "lasting" not in _ask(rendezvous)["client"]
+    rendezvous.allow_lasting(True)
+    _proven(rendezvous)
+    assert _lasting_keys(rendezvous) == [PHONE]
+
+
 def test_named_again_by_another_session_the_key_is_no_longer_lasting():
     rendezvous, _, _ = _rendezvous()
     _proven(rendezvous)
@@ -349,6 +397,22 @@ def test_a_check_that_cannot_tell_says_so(home, monkeypatch):
     config, rendezvous, _ = home
     _phone(config, rendezvous, monkeypatch)
     [(_, _, identity)] = rendezvous.lasting_sessions()
+    # Security reader, finding 1. A request in this state asks avibe.bot and is let through on
+    # the outage grace only when no answer comes; a session removed an hour ago looks the same.
+    current = remote_access.resolve_current_authorization(config, identity, allow_refresh=False)
+    assert current.current and current.reason is None
+    asked = {}
+
+    def on_grace(config, identity, **options):
+        asked.update(options)
+        return remote_access.AuthorizationResolution(
+            "current", payload=current.payload, policy="organization", reason="authorization_grace",
+            bounded_freshness=True,
+        )
+
+    monkeypatch.setattr(remote_access, "resolve_current_authorization", on_grace)
+    assert remote_access.session_counts_without_asking(config, identity) == (None, False)
+    assert asked["allow_refresh"] is False
     unavailable = remote_access.AuthorizationResolution("unavailable", reason="authorization_grace_expired")
     monkeypatch.setattr(remote_access, "resolve_current_authorization", lambda *a, **k: unavailable)
     assert remote_access.session_counts_without_asking(config, identity) == (None, False)
@@ -420,6 +484,15 @@ async def test_the_round_runs_every_two_minutes_on_the_clock_that_counts_sleep(r
         elapsed[0] += direct_rendezvous.LASTING_RENEW_SECONDS
         await _wait(lambda: len(rounds) == 3 and not rendezvous.is_admitted(PHONE))
         assert rendezvous.lasting_sessions(publisher=owner._publisher) == []
+        # The server's word, in the answer every permission comes with.
+        clock.now, verdict[0] = clock.now + 1, True
+        _proven(rendezvous)
+        assert [key for key, _, _ in rendezvous.lasting_sessions(publisher=owner._publisher)] == [PHONE]
+        await _permission(owner, config, direct_lasting_allowed=False)
+        assert rendezvous.lasting_sessions(publisher=owner._publisher) == [] and not rendezvous.is_admitted(PHONE)
+        await _permission(owner, config, direct_lasting_allowed="false")  # only the JSON false turns it off
+        _proven(rendezvous)
+        assert [key for key, _, _ in rendezvous.lasting_sessions(publisher=owner._publisher)] == [PHONE]
 
 
 # --- admission is not a login -----------------------------------------------------

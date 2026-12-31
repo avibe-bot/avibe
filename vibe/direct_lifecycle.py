@@ -458,6 +458,9 @@ class DirectAccessLifecycle:
         if not allowed:
             self._deny("permission_denied")
         else:
+            # The switch from outside for lasting admission alone: an explicit
+            # false in a yes ends every lasting admission and gives no new one.
+            self._rendezvous.allow_lasting(result.get("direct_lasting_allowed") is not False, publisher=self._publisher)
             if not self._permission_fresh():
                 self._next_binary_check = 0.0  # a missing pin may now be installed
             traversal = result.get("public_traversal_allowed") is True and bool(ticket.signature[-1])

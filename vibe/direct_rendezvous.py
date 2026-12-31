@@ -43,7 +43,9 @@ _MAX_ADDRESSES = 8
 _MAX_ADMISSIONS = 256
 _MAX_ADMISSIONS_PER_SUBJECT = 8
 # Client keys whose admission this instance renews by itself (``_Lasting``):
-# one for each session, this many for the instance, the oldest dropped first.
+# one for each session, this many for the instance, the one unused longest
+# dropped first. Requests that have not proved their key yet have as many
+# places of their own and never take one of these.
 _MAX_LASTING = 32
 # How often the lifecycle asks whether each lasting key's session still counts.
 # Under the sidecar's own 300 seconds, so a missed round ends nothing.
@@ -575,7 +577,6 @@ class _Lasting:
     # The session identity of the last request that named the key: what the
     # renewal asks the session check about. Never renewed by the renewal itself.
     identity: Mapping[str, Any]
-    proven: bool = False
 
 
 def key_limited_ttl(retire_at: float | None, ttl: int) -> int:
@@ -610,6 +611,9 @@ class DirectRendezvous:
         self._admissions: dict[str, _Admission] = {}
         # client endpoint ID -> the session that keeps it admitted, oldest first.
         self._lasting: dict[str, _Lasting] = {}
+        # Requests for a lasting admission whose key has not carried its session yet.
+        self._asked: dict[str, _Lasting] = {}
+        self._lasting_allowed = True
         self._admission_listener: AdmissionListener | None = None
 
     def claim_publisher(self) -> object:
@@ -670,6 +674,7 @@ class DirectRendezvous:
                         self._admission_listener(key, 0, 0)
                 self._admissions.clear()
                 self._lasting.clear()
+                self._asked.clear()
                 # Never renew a route across a break in admission authority.
                 self._last_dial = None
             self._endpoint = endpoint
@@ -768,26 +773,35 @@ class DirectRendezvous:
         }
 
     def _name_lasting(self, key, subject, session, session_kind, identity) -> bool:
-        """Record or refresh the request for a lasting admission; whether it is one now."""
+        """Record or refresh the request for a lasting admission; whether it is one now.
+
+        A request is kept apart from the lasting keys (``_asked``) until the
+        key carries the session (``carried``). So nothing a request does can
+        take a lasting key from anybody: page content that names a key of its
+        choosing, or any number of sessions that ask and never prove.
+        """
         entry = self._lasting.get(key)
-        if identity is None or session is None or session_kind != "iphone_app":
+        if identity is None or session is None or session_kind != "iphone_app" or not self._lasting_allowed:
             # Named as an ordinary key. By its own session that changes nothing;
             # by another one it is no longer that session's key alone.
+            self._asked.pop(key, None)
             if entry is not None and entry.session != session:
                 del self._lasting[key]
             return False
-        if entry is not None and entry.session == session and entry.subject == subject:
-            entry.identity = dict(identity)
-            return entry.proven
-        # A request only, until the key carries the session (``carried``). It
-        # replaces this session's earlier request, never its proven key: page
-        # content that names a key of its choosing takes nothing from the App.
-        for other in [k for k, held in self._lasting.items()
-                      if k == key or (held.session == session and not held.proven)]:
-            del self._lasting[other]
-        while len(self._lasting) >= _MAX_LASTING:
-            del self._lasting[next(iter(self._lasting))]
-        self._lasting[key] = _Lasting(subject, session, dict(identity))
+        if entry is not None:
+            if entry.session == session and entry.subject == subject:
+                entry.identity = dict(identity)
+                # Most recently used last: the limit drops the one unused longest.
+                self._lasting[key] = self._lasting.pop(key)
+                return True
+            del self._lasting[key]
+        now = self._clock()
+        for other in [k for k, asked in self._asked.items() if k == key or asked.session == session
+                      or k not in self._admissions or self._admissions[k].until <= now]:
+            del self._asked[other]
+        while len(self._asked) >= _MAX_LASTING:
+            del self._asked[next(iter(self._asked))]
+        self._asked[key] = _Lasting(subject, session, dict(identity))
         return False
 
     def carried(self, peer: str, session: tuple[str, str]) -> None:
@@ -797,31 +811,41 @@ class DirectRendezvous:
         connection of its own and a signed session travelled in it. Called for
         every such request, so the common case is one dictionary read.
         """
-        entry = self._lasting.get(peer)
-        if entry is None or entry.proven or entry.session != session:
+        asked = self._asked.get(peer)
+        if asked is None or asked.session != session:
             return
         with self._lock:
-            entry = self._lasting.get(peer)
+            asked = self._asked.get(peer)
             admission = self._admissions.get(peer)
-            if (entry is not None and entry.session == session and admission is not None
-                    and admission.session == session and admission.until > self._clock()
-                    and key_limited_ttl(self._retire_at, 1)):
-                # One key for each session: the one it proved last.
-                for other in [k for k, held in self._lasting.items() if k != peer and held.session == session]:
-                    del self._lasting[other]
-                entry.proven = True
+            if (asked is None or asked.session != session or admission is None
+                    or admission.session != session or admission.until <= self._clock()
+                    or not key_limited_ttl(self._retire_at, 1)):
+                return
+            del self._asked[peer]
+            # One key for each session: the one it proved last.
+            for other in [k for k, held in self._lasting.items() if k == peer or held.session == session]:
+                del self._lasting[other]
+            while len(self._lasting) >= _MAX_LASTING:
+                del self._lasting[next(iter(self._lasting))]
+            self._lasting[peer] = asked
+
+    def allow_lasting(self, allowed: bool, *, publisher: object | None = None) -> None:
+        """The server's word on lasting admission as a whole; off ends every one of them."""
+        with self._lock:
+            if publisher is not self._publisher or allowed == self._lasting_allowed:
+                return
+            self._lasting_allowed = allowed
+            if not allowed:
+                self._asked.clear()
+                for key in list(self._lasting):
+                    self._end(key)
 
     def lasting_sessions(self, *, publisher: object | None = None) -> list[tuple[str, tuple[str, str], dict[str, Any]]]:
         """The lasting keys to ask the session check about: (key, session, identity)."""
         with self._lock:
             if publisher is not self._publisher or self._endpoint is None:
                 return []
-            now = self._clock()
-            # A request that was never followed by its proof ends with its 300 seconds.
-            for key in [k for k, held in self._lasting.items() if not held.proven
-                        and (k not in self._admissions or self._admissions[k].until <= now)]:
-                del self._lasting[key]
-            return [(key, held.session, dict(held.identity)) for key, held in self._lasting.items() if held.proven]
+            return [(key, held.session, dict(held.identity)) for key, held in self._lasting.items()]
 
     def renew_lasting(self, verdicts: Mapping[str, tuple[tuple[str, str], bool | None, bool]], *,
                       publisher: object | None = None) -> tuple[int, int, int]:
@@ -842,7 +866,7 @@ class DirectRendezvous:
             ttl = key_limited_ttl(self._retire_at, RENDEZVOUS_TTL_SECONDS)
             for key, (session, counts, is_owner) in verdicts.items():
                 entry = self._lasting.get(key)
-                if entry is None or not entry.proven or entry.session != session:
+                if entry is None or entry.session != session:
                     continue  # Named anew, or ended, while the check ran.
                 if counts is None:
                     unknown += 1
@@ -865,6 +889,8 @@ class DirectRendezvous:
         """A session was signed out: its keys are admitted no longer, and their connections close."""
         with self._lock:
             keys = {key for key, held in self._lasting.items() if held.session[1] == browser_session_id}
+            for key in [k for k, asked in self._asked.items() if asked.session[1] == browser_session_id]:
+                del self._asked[key]
             keys.update(key for key, grant in self._admissions.items()
                         if grant.session is not None and grant.session[1] == browser_session_id)
             for key in keys:
@@ -873,6 +899,7 @@ class DirectRendezvous:
 
     def _end(self, key: str) -> None:
         self._lasting.pop(key, None)
+        self._asked.pop(key, None)
         if self._admissions.pop(key, None) is not None and self._admission_listener is not None:
             self._admission_listener(key, 0, 0)
 

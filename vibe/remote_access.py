@@ -9226,7 +9226,8 @@ def session_counts_without_asking(config: V2Config, identity: Mapping[str, Any])
     showed, with three differences, all of them "less": it asks avibe.bot
     nothing and schedules no refresh; it renews no cookie; and it notes no
     activity. Returns ``(counts, is_owner)``; ``counts`` is ``None`` when it
-    cannot tell without asking (an authorization that has to be refreshed).
+    cannot tell without asking: an authorization that has to be refreshed, or
+    one a request would only be let through on for the length of an outage.
     """
     now = int(time.time())
     try:
@@ -9240,6 +9241,12 @@ def session_counts_without_asking(config: V2Config, identity: Mapping[str, Any])
         return None, False
     if not resolution.current:
         return False, False
+    if resolution.reason == "authorization_grace":
+        # A request would ask avibe.bot here (the claims are due, or the
+        # authorization revision moved or is unknown) and is let through on the
+        # outage grace only when no answer comes. Without asking, that is not
+        # known: a session that was removed or demoted an hour ago looks the same.
+        return None, False
     from vibe.authorization import context_from_session_payload
 
     return True, context_from_session_payload(resolution.payload).has_role("owner")
