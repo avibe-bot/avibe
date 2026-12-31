@@ -215,14 +215,18 @@ def reworded(metadata: dict, *, by: str | None) -> None:
     metadata["words"] = {"by": by, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
+#: In the facts of a Run of a Watch: its text brings the note of whoever set it, and not only what its command printed, or a notice of Avibe's own.
+WITH_ITS_NOTE = "with_its_note"
+
+
 def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str, str]:
     """Who wrote the words of each Task or Watch that comes back, and when, said in its line: a note is nobody's consent.
 
     A small model took "delete the old drafts", which it had written itself, for the yes the user had not given yet
     (Product, 2026-12-27). The Session that set it is on record with it; one set at a terminal names nobody. The Run took a
     copy along with the words, so a change made since says nothing about these. What a Session waits for says so itself
-    (``storage.matters.whose``). Of a Watch that is said of the note alone: what its command printed can be the user's own yes,
-    and stands below a line of its own (``core.watches.PRINTED``).
+    (``storage.matters.whose``). Of a Watch that is said of the note alone, where one went along (``WITH_ITS_NOTE``): what its command
+    printed can be the user's own yes, or a stranger's, and stands below a line of its own (``core.watches.PRINTED``).
     """
     from storage.rooms import address_of
 
@@ -234,7 +238,7 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
         try:
             facts = json.loads(metadata)
             words = facts.get("words") or {"by": (facts.get("created_by") or {}).get("caller", {}).get("session_id"), "at": created_at}
-            if not words["by"]:
+            if not words["by"] or kind == "watch" and facts.get(WITH_ITS_NOTE) is not True:
                 continue
             when = ""
             with suppress(Exception):  # Without a time that can be read, the writer alone.

@@ -57,6 +57,7 @@ from storage.background import (
     WATCH_HOOK_OUTCOME_WAITER_FAILURE,
     SQLiteBackgroundTaskStore,
 )
+from storage.harness_delivery import WITH_ITS_NOTE
 from tests.fake_pid_helpers import fake_pid
 
 # Pids no process can hold: a supervisor that never ran, and a recorded watch worker.
@@ -6414,6 +6415,7 @@ async def test_forever_watch_third_failure_reports_only_the_latest_safe_reason(t
               'diagnostic': 'exit code 64: failed'}[problem]
     assert reason in notice.prompt
     assert len(notice.prompt) < 480 and len(notice.prompt.splitlines()) == 1
+    assert notice.metadata[WITH_ITS_NOTE] is False  # Avibe's own words: nobody noted them.
     assert not any(s in notice.prompt for s in ('previous error', 'usage:', 'never-show-this', 'sensitive path'))
 
 
@@ -7132,6 +7134,7 @@ def test_once_watch_failure_puts_what_happened_first_and_marks_event_message_las
     else:
         assert not any(line.startswith("Error:") for line in lines)
     assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+    assert pending[0].metadata[WITH_ITS_NOTE] is True
 
 
 @pytest.mark.parametrize("exit_code", [-1, -1073741510, 143, 9009, 3221225786])
@@ -7201,6 +7204,7 @@ def test_lifetime_timeout_puts_reason_first_and_marks_event_message_last(
         f"Watch 'PR 493' ended {expected_phrase}: it reached its lifetime of 259200 s."
     )
     assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+    assert pending[0].metadata[WITH_ITS_NOTE] is True
 
 
 @pytest.mark.parametrize(
@@ -7280,6 +7284,7 @@ def test_once_watch_lifetime_expiry_mid_cycle_reports_full_lifetime(
     assert prompt.splitlines()[0] == expected_first_line
     assert "after 3 s" not in prompt
     assert prompt.endswith(f"\n\nIts message, written for when it fires:\n{event_message}")
+    assert pending[0].metadata[WITH_ITS_NOTE] is True
 
 
 def test_once_watch_startup_exception_and_legacy_prefix_preserve_order(
@@ -7371,6 +7376,7 @@ def test_job_watch_missing_record_puts_report_before_watch_message(tmp_path: Pat
     )
 
 
+@pytest.mark.parametrize("message", ["#493 is no longer an open draft at that head (line below).", None])
 @pytest.mark.parametrize(
     ("mode", "cycle"),
     [
@@ -7392,10 +7398,10 @@ def test_a_real_watch_event_brings_its_message_and_below_it_what_the_command_pri
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
     cycle: _CycleResult,
+    message: str | None,
 ) -> None:
     """To the byte: whoever reads it tells the note, which the line above names a writer for, from what anybody can have written."""
 
-    event_message = "#493 is no longer an open draft at that head (line below)."
     store = ManagedWatchStore(tmp_path / "watches.json")
     request_store = TaskExecutionStore(tmp_path / "task_requests")
     watch = store.add_watch(
@@ -7404,7 +7410,7 @@ def test_a_real_watch_event_brings_its_message_and_below_it_what_the_command_pri
         command=[sys.executable, "wait.py"],
         shell_command=None,
         prefix=None,
-        message=event_message,
+        message=message,
         cwd=None,
         mode=mode,
         timeout_seconds=60,
@@ -7431,4 +7437,6 @@ def test_a_real_watch_event_brings_its_message_and_below_it_what_the_command_pri
 
     pending = request_store.list_pending()
     assert len(pending) == 1
-    assert pending[0].prompt == f"{event_message}\n\n[Printed by its command:]\n{cycle.stdout}"
+    assert pending[0].prompt == (f"{message}\n\n[Printed by its command:]\n{cycle.stdout}" if message else cycle.stdout)
+    # Without a note all of it is what anybody can have written, and the line above names no writer.
+    assert pending[0].metadata[WITH_ITS_NOTE] is bool(message)

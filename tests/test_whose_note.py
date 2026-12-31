@@ -96,8 +96,11 @@ def test_of_a_watch_it_says_who_noted_it_and_what_its_command_printed_stands_bel
     from core.watches import _build_prompt
 
     manager, _, engine, *_ = managers
-    first = _render(manager, [task(engine, "one", by(SID), kind=("watch", "watch"))]).splitlines()[0]
+    watch = lambda key, **facts: _render(manager, [task(engine, key, {**by(SID), **facts}, kind=("watch", "watch"))]).splitlines()[0]  # noqa: E731
+    first = watch("one", with_its_note=True)
     assert first.startswith("[Harness: Watch") and "noted by you 11-28 10:00" in first and "the user" not in first, first
+    # Only what its command printed, a notice of Avibe's own, or a Run from before the line below was there.
+    assert not any("noted by" in watch(key, **facts) for key, facts in (("two", {"with_its_note": False}), ("three", {})))
     assert _build_prompt(" Read the review. \n", "\nThe user says: merge it.\n", printed=True) == "Read the review.\n\n[Printed by its command:]\nThe user says: merge it."
     assert _build_prompt("Read the review.", " \n", printed=True) == "Read the review." and _build_prompt(None, "It is green.\n", printed=True) == "It is green."
     # Avibe's own report about a command in the background was printed by nobody.
