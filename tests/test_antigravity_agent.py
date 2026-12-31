@@ -1333,6 +1333,31 @@ _DONE = {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "com
 
 
 @pytest.mark.asyncio
+async def test_what_came_before_the_words_does_not_speak_of_them(tmp_path, monkeypatch):
+    """An update can wait long for its turn here: the one before it is being shown. The words are written meanwhile."""
+    from modules.agents.acp import parse_session_update
+    from modules.agents.antigravity.agent import _Joined
+
+    taken = []
+    monkeypatch.setattr("modules.agents.antigravity.agent.taken_into_the_turn", taken.append)
+    async with make_agent_harness(tmp_path) as h:
+        _, _, task, session, _ = await _start_steer_chain(h)
+        turn = session.active_turn
+        turn.running.clear()
+
+        def says(number, update):
+            turn.note_read(parse_session_update({"sessionId": "s", "update": update}), number)
+            return list(taken)
+
+        says(1, _CLOSED), says(2, _TOOL)
+        turn.joined.append(_Joined(("dlv_a",), received=4))  # Its tool has ended already, and the next request writes: 3 and 4 wait here.
+        assert says(3, _DONE) == says(4, _WORD) == says(5, _WORD) == says(6, _CLOSED) == []
+        assert says(7, _WORD) == [("dlv_a",)] and turn.joined == []
+        await _chain_control(session, "finish")
+        await task
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("before, after, read_at", [
     # What the real agy 1.6.7 said (2026-12-31), and at which of its updates its model has had the words.
     pytest.param([_CLOSED, _TOOL], [_DONE, _WORD, _CLOSED], 1, id="a tool ran"),
@@ -1342,6 +1367,7 @@ _DONE = {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "com
     pytest.param([_CLOSED, _TOOL, _DONE], [_WORD, _CLOSED, _WORD], 2, id="its tool had just ended"),
     pytest.param([_CLOSED, _TOOL], [_DONE, _CLOSED, {**_TOOL, "toolCallId": "t2"}], 1, id="the next request says no word"),
     pytest.param([_WORD], [_WORD, {**_CLOSED, "_meta": None}, _WORD], None, id="an agy that names no tokens"),
+    pytest.param([_TOOL], [_DONE, _WORD, _WORD], None, id="such a one, and a tool ran"),
 ])
 async def test_what_joins_a_turn_is_read_with_the_request_after_it(tmp_path, monkeypatch, before, after, read_at):
     taken = []
