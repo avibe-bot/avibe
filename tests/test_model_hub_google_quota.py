@@ -186,17 +186,20 @@ async def test_a_stream_reset_counts_from_the_frame_that_named_it():
     assert abs((outcome.response_received_at - named[0]).total_seconds()) < 1
 
 
-async def test_envelopes_of_one_event_that_disagree_are_no_proof():
-    used_up, limited = ANSWERS["retry_info"][0]["error"], ANSWERS["rate_limit"][0]["error"]
-
+@pytest.mark.parametrize("root, nested, used_up, reset", [
+    (_error(USED_UP, _retry("8765s")), _error(_info("RATE_LIMIT_EXCEEDED")), False, None),
+    ({"error": {"code": 429, "message": MESSAGE}}, _error(USED_UP, _retry("8765s"), code=503), False, None),
+    (_error(_info("QUOTA_EXHAUSTED", quotaResetDelay="2h")), _error(_retry("8765s"), code=503), True, 7200),
+], ids=["reasons_disagree", "reason_beside_the_429", "delay_beside_the_429"])
+async def test_the_429_its_reason_and_its_reset_come_from_one_envelope(root, nested, used_up, reset):
     async def respond(_request):
-        event = {"type": "error", **used_up, "error": limited}
+        event = {"type": "error", **root["error"], "error": nested["error"]}
         return web.Response(body=b"event: error\n" + _sse(event), content_type="text/event-stream")
 
     async with _engine(respond) as (client, _requests):
         outcome, _ = await _invoke(client, "openai_responses", True)
-    assert _verdict(outcome)[0] != "quota_exhausted"
-    assert outcome.quota_reset_advice is None
+    reason, seconds = _verdict(outcome)
+    assert (reason == "quota_exhausted", seconds) == (used_up, reset)
 
 
 def _road(tmp_path, monkeypatch, sources):

@@ -1625,22 +1625,28 @@ class ProtocolFactProjector:
         error on as it came. Only the machine fields of ``details`` count, never the message.
         """
 
-        codes = [self._scalars.get((*path, "code")) for path in error_paths]
-        if self._google_details_cut or not any(type(code) is int and code == 429 for code in codes):
-            return False, None
-        details: dict[tuple[ErrorEnvelopePath, JSONScope], dict[JSONPath, str]] = {}
+        details: dict[ErrorEnvelopePath, dict[JSONScope, dict[JSONPath, str]]] = {path: {} for path in error_paths}
         for (path, scope), value in self._google_details.items():
             owner, leaf = self._google_detail_leaves[path]
-            if owner in error_paths:
-                details.setdefault((owner, scope), {})[leaf] = value
-        infos = [detail for detail in details.values() if detail.get(("@type",)) == _GOOGLE_ERROR_INFO]
-        reasons = {detail.get(("reason",)) for detail in infos}
-        if not reasons or not reasons <= _GOOGLE_QUOTA_REASONS:
+            if owner in details:
+                details[owner].setdefault(scope, {})[leaf] = value
+        infos = {
+            path: [detail for detail in found.values() if detail.get(("@type",)) == _GOOGLE_ERROR_INFO]
+            for path, found in details.items()
+        }
+        reasons = {info.get(("reason",)) for found in infos.values() for info in found}
+        if self._google_details_cut or not reasons <= _GOOGLE_QUOTA_REASONS:
             return False, None
-        delays = [
-            detail.get(("retryDelay",)) for detail in details.values() if detail.get(("@type",)) == _GOOGLE_RETRY_INFO
-        ] + [detail.get(("metadata", "quotaResetDelay")) for detail in infos]
-        return True, next((advice for delay in delays if (advice := _google_delay_seconds(delay))), None)
+        for path in error_paths:  # The 429, its reason and its reset stand in one envelope.
+            code = self._scalars.get((*path, "code"))
+            if type(code) is not int or code != 429 or not infos[path]:
+                continue
+            delays = [
+                detail.get(("retryDelay",)) for detail in details[path].values()
+                if detail.get(("@type",)) == _GOOGLE_RETRY_INFO
+            ] + [info.get(("metadata", "quotaResetDelay")) for info in infos[path]]
+            return True, next((advice for delay in delays if (advice := _google_delay_seconds(delay))), None)
+        return False, None
 
     def _responses_delivery_started(self, event: str | None) -> bool:
         # Reasoning counts for engine health but is still private to recovery.
