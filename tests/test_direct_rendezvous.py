@@ -351,6 +351,32 @@ def test_admission_expires_and_is_bounded_per_subject():
     assert not rendezvous.is_admitted(CLIENT_ENDPOINT)
 
 
+def test_moving_the_retirement_keeps_the_endpoint_and_its_admissions(monkeypatch):
+    """While avibe.bot is silent the lifecycle lifts the key's daily limit (remote-direct-lifecycle.md)."""
+    elapsed = [100.0]
+    monkeypatch.setattr(direct_rendezvous, "suspend_elapsed", lambda: elapsed[0])
+    rendezvous = DirectRendezvous(clock=_Clock())
+    publisher = rendezvous.claim_publisher()
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)), retire_at=160.0, publisher=publisher)
+    first = _offer(rendezvous)
+    assert first["status"] == "ready" and rendezvous.is_admitted(CLIENT_ENDPOINT)
+    elapsed[0] = 161.0
+    assert not rendezvous.is_admitted(CLIENT_ENDPOINT) and _offer(rendezvous)["status"] == "unavailable"
+    rendezvous.set_retirement(None, publisher=object())  # not this lifecycle's endpoint
+    assert not rendezvous.is_admitted(CLIENT_ENDPOINT)
+    rendezvous.set_retirement(None, publisher=publisher)
+    again = _offer(rendezvous)
+    assert rendezvous.is_admitted(CLIENT_ENDPOINT)
+    assert again["status"] == "ready" and again["generation"] == first["generation"]
+    assert again["endpoint"] == first["endpoint"]
+    rendezvous.set_retirement(160.0, publisher=publisher)
+    assert not rendezvous.is_admitted(CLIENT_ENDPOINT)
+    # Nothing is published: there is nothing to move.
+    rendezvous.publish(None, publisher=publisher)
+    rendezvous.set_retirement(None, publisher=publisher)
+    assert _offer(rendezvous)["status"] == "unavailable"
+
+
 def test_publish_refuses_anything_but_a_public_endpoint_id():
     rendezvous = DirectRendezvous(_Clock())
 

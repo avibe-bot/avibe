@@ -648,6 +648,12 @@ class DirectRendezvous:
             self._candidates = candidates
             self._unavailable_reason = reason
 
+    def set_retirement(self, retire_at: float | None, *, publisher: object | None = None) -> None:
+        """Move the published endpoint's retirement; ``None`` lifts it. No admission changes."""
+        with self._lock:
+            if publisher is self._publisher and self._endpoint is not None:
+                self._retire_at = retire_at
+
     def offer(
         self,
         *,
