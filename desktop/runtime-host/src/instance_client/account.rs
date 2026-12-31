@@ -199,6 +199,7 @@ impl AccountFlow {
             email: None,
             gate: None,
             methods: vec![],
+            restoring: false,
         };
         state.catalog = CatalogState {
             status: CatalogStatus::Idle,
@@ -226,6 +227,7 @@ impl AccountFlow {
             email: Some(email),
             gate: None,
             methods: vec![],
+            restoring: false,
         };
         self.commit(flow, next, state);
         Ok(())
@@ -634,6 +636,7 @@ impl AccountFlow {
                 identity: Some(result.account),
                 gate: None,
                 methods: vec![],
+                restoring: false,
             };
             self.server_order = result.instances.iter().map(|instance| instance.id.clone()).collect();
             state.catalog = CatalogState {
@@ -658,6 +661,7 @@ impl AccountFlow {
                     .into_iter()
                     .filter(|method| self.passkey_sheet || *method != SecondFactorMethod::Passkey)
                     .collect(),
+                restoring: false,
             };
             self.server_order.clear();
             state.catalog = CatalogState {

@@ -120,6 +120,8 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
                 if r["kind"] == "signedOut"
                 else {}
             )
+            if r["detail"]:
+                extra.update({key: value for key, value in json.loads(r["detail"]).items() if key in ("name", "ip", "country")})
             add(r["at"] * 1000000, "e", r["id"], kind=r["kind"], device_id=r["device_id"], **extra)
 
         stmt = (

@@ -15,7 +15,7 @@ from core.mail_pins import Binding, Peer, PinChange, _install, ask, remember_loc
 from storage.models import (
     mail_changes as changes, mail_decisions as decisions, mail_held as held, mail_outbox as outbox, mail_pins as pins,
 )
-from vibe.authorization import AuthorizationContext, current_invocation_authority, require_room_owner
+from vibe.authorization import AuthorizationContext, current_invocation_authority, require_manager
 
 MAX_HELD = 100
 RETENTION = timedelta(days=14)
@@ -109,7 +109,9 @@ class MailOwner:
     def _authorize(self) -> None:
         if self.session_id != "" or current_invocation_authority() is not None:
             raise MailError("owner_only")
-        require_room_owner(self.authority)
+        require_manager(self.authority)
+        if self.authority.instance_kind == "organization":
+            raise MailError("owner_only")
         if self.authority.is_remote and self.authority.instance_id != self.binding.local_instance_id:
             raise MailError("owner_only")
 

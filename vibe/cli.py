@@ -19861,12 +19861,11 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "remove"): "member",
     ("agent", "import"): "member",
     ("agent", "default"): "member",
-    # Bots are the instance Owner's (docs/plans/bots.md D1); ``vibe send`` asks the same of its address.
     # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
     ("topic",): None,
     **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "end", "archive", "restore")},
-    ("mail", "log"): "owner",
-    ("mail", "purge"): "owner",
+    ("mail", "log"): "member",
+    ("mail", "purge"): "member",
     ("room",): None,
     # What was said is changed and taken back, a to-do struck and worded anew, an emoji put, by whoever can send (``send``).
     **{("room", verb): "member" for verb in ("rewrite", "withdraw", "react", "strike", "line")},
@@ -19885,8 +19884,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("who",): "member",
     ("who", "set"): "member",
     ("who", "label"): "member",  # A Bot's, as its name. Of a contact, `request_friends` asks who may change his name and note.
-    ("who", "add"): "owner",
-    ("who", "remove"): "owner",
+    ("who", "add"): "member",
+    ("who", "remove"): "member",
     ("harness", "status"): "member",
     ("task", "add"): "member",
     ("task", "update"): "member",

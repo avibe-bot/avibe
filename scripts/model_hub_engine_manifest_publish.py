@@ -13,10 +13,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import model_hub_engine_rehearsal as rehearsal  # noqa: E402
+from scripts.release_asset_download import download_to_path  # noqa: E402
 
 producer, q = rehearsal.producer, rehearsal.q
 channel = q.channel
 MANIFEST = 'patches/model-hub-engine-channel.json'
+# The first Avibe that can read an engine built from our fork. It never leaves: whoever took an engine from a list has to
+# read of its withdrawal in every later one.
+OLDEST_READER = '3.2.12'
 Error = producer.ProducerError
 
 
@@ -84,6 +88,58 @@ def verify_assets(payload):
             q.require_published(directory, Path(work) / 'available')
 
 
+def published_wheel(version, work):
+    released = q.resolve_released_avibe(version, rehearsal.api)
+    wheel = Path(work) / released.wheel_name
+    download_to_path(released.wheel_url, wheel, max_bytes=released.wheel_size)
+    if wheel.stat().st_size != released.wheel_size or q._sha256(wheel) != released.wheel_sha256:
+        raise Error(f'{released.wheel_name} is not the published wheel')
+    return wheel
+
+
+def shipped_engine(version):
+    """The engine a published stable Avibe installs itself, read from its immutable wheel as data."""
+    with tempfile.TemporaryDirectory() as work:
+        return q.bundled_engine_manifest(published_wheel(version, work))
+
+
+def read_by_the_oldest(payload):
+    """Let the oldest Avibe this list serves read all of it with its own code. It refuses a list with one entry that it
+    cannot read, and then learns of no withdrawal either."""
+    read = ('import sys; sys.path.insert(0, sys.argv[1]); from core import model_hub_engine_channel as reader; '
+            'assert reader.__file__.startswith(sys.argv[1]); print(reader.parse_payload(sys.stdin.buffer.read()).sequence)')
+    with tempfile.TemporaryDirectory() as work:
+        wheel = published_wheel(OLDEST_READER, work)
+        done = subprocess.run([sys.executable, '-I', '-c', read, str(wheel)], input=payload.raw, cwd=work, env={'PATH': os.defpath},
+                              capture_output=True, timeout=60)
+    if done.returncode or done.stdout.strip() != str(payload.sequence).encode():
+        said = done.stderr.decode(errors='replace').strip().splitlines()[-1:] or ['nothing']
+        raise Error(f'Avibe {OLDEST_READER} cannot read this list: {said[0][:300]}')
+
+
+def verify_way_back(repo, base, desired, release, version):
+    """An older engine that stands in the list only so that a newer one can be withdrawn.
+
+    It lacks what the newest Avibe's own tests ask for, so no rehearsal of it can succeed. Instead these exact bytes were
+    shipped by a stable Avibe, and their record, reviewed on master, names a minimum that is not lower here.
+    """
+    tag = release.asset_release_tag
+    newer = any(other.revision > release.revision and other.minimum <= release.minimum and not desired.tombstone(other.asset_release_tag)
+                for other in desired.releases)
+    if not newer and tag not in {w.rollback_to for w in desired.revoked}:
+        raise Error('without a rehearsal a release may only be the way back from a newer one')
+    with tempfile.TemporaryDirectory() as work:
+        record = Path(work) / tag
+        record.mkdir()
+        for file in (q.CANDIDATE_FILE, q.MANIFEST_FILE):
+            (record / file).write_bytes(git(repo, 'show', f'{base}:patches/model-hub-engine-candidates/{tag}/{file}'))
+        candidate = q.load_candidate(record)
+    if candidate.manifest_bytes != release.manifest_bytes or channel.stable_version(candidate.min_avibe_version) > release.minimum:
+        raise Error('the way back is not the engine and minimum of its reviewed record')
+    if shipped_engine(version) != release.manifest_bytes:
+        raise Error(f'Avibe {version} does not ship this engine')
+
+
 def preflight(repo, base, head, *, harness):
     previous, _ = manifest(repo, base)
     desired, receipts = manifest(repo, head)
@@ -100,11 +156,15 @@ def preflight(repo, base, head, *, harness):
             continue
         if desired.tombstone(tag):
             raise Error('historical fallback metadata must retain its previously merged identity')
+        if tag in receipts and set(receipts[tag]) == {'shipped_in'}:
+            verify_way_back(repo, base, desired, release, receipts[tag]['shipped_in'])
+            continue
         if tag not in receipts or set(receipts[tag]) != {'run', 'attempt'}:
             raise Error('promotion needs a designated rehearsal run and attempt')
         candidate = rehearsal.verify(harness, tag=tag, previous=previous, **receipts[tag])
         if (candidate.manifest_bytes, candidate.min_avibe_version) != (release.manifest_bytes, release.min_avibe_version):
             raise Error('rehearsal does not qualify these bytes and minimum')
+    read_by_the_oldest(desired)
     verify_assets(desired)
 
 
@@ -193,6 +253,7 @@ def main():
     if len(roots.roots) != 1 or desired.sequence < roots.sequence_floor:
         raise Error('manifest outside commissioned root policy')
     if args.role == 'prepare':
+        read_by_the_oldest(desired)
         verify_assets(desired)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             print(f'revision={head}', file=output)
