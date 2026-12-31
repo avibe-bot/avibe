@@ -537,10 +537,32 @@ _SHOW_MANAGED_RUNTIME_SPEC = ManagedRuntimeSpec(
 )
 
 
+def deferred_show_preparation(status: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Allow install/upgrade and startup to leave a private download to first use."""
+    if (
+        not status.get("node_managed_available")
+        or status.get("explicit_command")
+        or (status.get("node_available") and status.get("node_supported") is not False)
+        or (status.get("install") or {}).get("state") == "failed"
+    ):
+        return None
+    return {
+        "ok": True,
+        "deferred": True,
+        "provider": status.get("provider"),
+        "platform": status.get("platform"),
+        "policy": {"state": "skipped", "reason": "awaiting_first_use"},
+        "install": status.get("install") or {"state": "absent", "reason": None},
+        "runtime": status.get("runtime") or {"state": "unchecked", "reason": None},
+        "status": status,
+    }
+
+
 class _ShowNodeManager(ManagedRuntimeManager):
     """A private executable for the packaged Show server, never an Agent PATH entry."""
 
     def __init__(self, *, offline: bool) -> None:
+        self.version: tuple[int, int, int] | None = None
         super().__init__(
             spec=ManagedRuntimeSpec(
                 runtime_id="node", manifest_resource="node_runtime_manifest.json",
@@ -552,7 +574,8 @@ class _ShowNodeManager(ManagedRuntimeManager):
         )
 
     def _binary_version(self, binary: Path | None) -> str | None:
-        return _format_semver(_node_version([str(binary)])) if binary else None
+        self.version = _node_version([str(binary)]) if binary else None
+        return _format_semver(self.version)
 
     def _reason(self, suffix: str) -> str:
         # Surface the dependency through the same recovery policy as Show itself.
@@ -677,7 +700,7 @@ class _ShowManifestRuntimeManager(ManagedRuntimeManager):
             if binary is None:
                 return False
         self.node = [str(binary)]
-        self.node_version = _node_version(self.node)
+        self.node_version = managed.version
         if not self.node_version or (minimum and not _node_satisfies_requirement(self.node_version, minimum)):
             self._install_reason = "runtime_node_unsupported"
             return False
@@ -2650,6 +2673,8 @@ class ShowRuntimeManager:
             if not disk_install:
                 manifest_manager._manifest_installable(manifest)
             node, node_version = manifest_manager.node, manifest_manager.node_version
+            if not manifest_reason and manifest_manager._install_reason == "runtime_platform_unsupported":
+                manifest_reason = "runtime_platform_unsupported"
         else:
             node = _resolve_node_command()
             node_version = _node_version(node) if node else None
