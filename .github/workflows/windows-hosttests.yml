@@ -1,0 +1,64 @@
+name: Commands start on Windows
+
+on:
+  push:
+    branches: [check/windows-hosttests]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-hosttests
+  cancel-in-progress: true
+
+jobs:
+  the-job-host:
+    name: job host tests, ${{ matrix.python }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: [environment, environment-before]
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2cb2e0b701aca658ed97fea04bdfc2c244d5413c
+          path: target
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          New-Item -ItemType Directory -Force target\ui\dist | Out-Null
+          Set-Content target\ui\dist\index.html '<!doctype html><html><body></body></html>'
+          if ('${{ matrix.python }}' -eq 'environment-before') { git -C target fetch -q --depth 1 origin 1b6f14770f48bc3287138271a46035bffb0f1d0e; git -C target checkout -q FETCH_HEAD -- core/agent_core/tools/jobs.py }
+          if ($false) {
+            gh release download v3.2.14 --repo $env:GITHUB_REPOSITORY --pattern 'Avibe_3.2.14_x86_64-pc-windows-msvc.exe' --dir pkg
+            $proc = Start-Process -FilePath (Get-Item pkg\*.exe).FullName -ArgumentList @('/S', "/D=$(Join-Path $env:RUNNER_TEMP 'app')") -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "installer: $($proc.ExitCode)" }
+            $py = (Get-Item "$env:LOCALAPPDATA\bot.avibe.desktop\runtime\*\*\python\python.exe" | Select-Object -First 1).FullName
+          } else {
+            uv venv "$env:RUNNER_TEMP\venv" --python 3.12
+            $py = "$env:RUNNER_TEMP\venv\Scripts\python.exe"
+          }
+          cd target
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$env:RUNNER_TEMP\dev.txt"
+          uv pip install --python $py -c vibe/dependency_constraints.txt -e . --group dev requests
+          if ($LASTEXITCODE) { uv pip install --python $py -c vibe/dependency_constraints.txt -r "$env:RUNNER_TEMP\dev.txt" -e . requests }
+          if ($LASTEXITCODE) { exit 1 }
+          & $py -c "import sys; print('PYTHON', sys.executable, 'environment:', sys.prefix != sys.base_prefix)"
+          # In an environment the tests' "shell", Python, would be two processes; a PowerShell is one. And an environment made inside of one sees nothing of it.
+          & $py ..\win\one_process.py
+          if ($LASTEXITCODE) { exit 1 }
+          & $py -m pytest -q -ra -p no:cacheprovider tests/agent_core/tools/test_jobs_windows.py
+          exit $LASTEXITCODE
