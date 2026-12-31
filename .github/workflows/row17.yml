@@ -295,7 +295,7 @@ jobs:
       - shell: bash
         run: |
           set -euo pipefail
-          source row17/import.env; mkdir -p new; W="new/$NEW_FILE"
+          set -a; source row17/import.env; set +a; mkdir -p new; W="new/$NEW_FILE"
           gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n "$NEW_ARTIFACT" -D ci; cp "$(find ci -name "$NEW_FILE" | head -1)" "$W"
           echo "$NEW_SUM *$W" | sha256sum -c -
           if [ "${{ matrix.must }}" = after ] && [ -d row17/over ]; then python3 row17/lay_over.py "$W" row17/over; fi

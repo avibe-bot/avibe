@@ -21,6 +21,7 @@ import scene  # noqa: E402
 WORK, VENV, MUST = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
 DISK = Path("/mnt/silent")
 bad, said, numbers = [], [0], []
+SCENES = os.environ.get("SCENES") or "press silent unplugged login"
 
 
 def must(ok, what):
@@ -96,12 +97,14 @@ def scan():
     return (got if isinstance(got, str) else (got.get("scan") or got)["items"]), took
 
 
-def wanted():
+def wanted(login=False):
     rows, took = scan()
     if isinstance(rows, str):
         raise SystemExit(f"nothing to import: {rows}")
     rows = [each for each in rows if each["proposed_action"] == "import"]
     print(f"    to import, found after {took} s: {[(each['backend'], each.get('kind'), each.get('masked_detail')) for each in rows]}", flush=True)
+    if login and "oauth_native" not in {each.get("kind") for each in rows}:
+        raise SystemExit("the login is not offered for import")
     return [each["id"] for each in rows]
 
 
@@ -157,8 +160,8 @@ def cut(at, n, login=False):
         if login:
             path = WORK / "home/.claude/.credentials.json"
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"claudeAiOauth": {"accessToken": f"inert-access-{again}", "refreshToken": f"inert-refresh-{again}", "expiresAt": int((time.time() + 86400) * 1000), "scopes": ["user:inference"]}}))
-        chosen, pids, reply = wanted(), service_pids(), []
+            path.write_text(json.dumps({"claudeAiOauth": {"accessToken": f"inert-access-{again}", "refreshToken": f"inert-refresh-{again}", "expiresAt": int((time.time() + 86400) * 1000)}}))
+        chosen, pids, reply = wanted(login), service_pids(), []
         asked = threading.Thread(target=lambda: reply.append(call("models/migration/apply", {"item_ids": chosen, "clean_api_keys": True})), daemon=True)
         asked.start()
         end = time.monotonic() + 60
@@ -267,17 +270,22 @@ def pressed():
 
 try:
     print(f"    a chat in the folder that answers: {written(90)} s", flush=True)
-    pressed()
-    cut("exposed", 2)
-    start_without("cut off behind the keys, the disk silent", silence, answers, 45)
-    cut("prepared", 3)
-    start_without("cut off before the first key, the disk silent", silence, answers, 45)
-    cut("exposed", 4)
-    start_without("cut off behind the keys, the disk not plugged in", unplug, plug, 75)
-    cut("exposed", 5, login=True)
-    start_without("with a login, the disk silent", silence, answers, 45)
+    if "press" in SCENES:
+        pressed()
+    if "silent" in SCENES:
+        cut("exposed", 2)
+        start_without("cut off behind the keys, the disk silent", silence, answers, 45)
+        cut("prepared", 3)
+        start_without("cut off before the first key, the disk silent", silence, answers, 45)
+    if "unplugged" in SCENES:
+        cut("exposed", 4)
+        start_without("cut off behind the keys, the disk not plugged in", unplug, plug, 75)
+    if "login" in SCENES:
+        cut("exposed", 5, login=True)
+        start_without("with a login, the disk silent", silence, answers, 45)
+        print("    the login's file:", (WORK / "home/.claude/.credentials.json").read_text()[:200] if (WORK / "home/.claude/.credentials.json").exists() else "gone", flush=True)
     got, _ = call("models/sources")
-    print("    the sources at the end:", [(each.get("display_name"), each.get("kind"), (each.get("state") or {}).get("status")) for each in got.get("sources", [])] if isinstance(got, dict) else got, flush=True)
+    print("    the sources at the end:", [(each.get("display_name"), each.get("kind"), (each.get("state") or {}).get("status"), (each.get("state") or {}).get("detail_key")) for each in got.get("sources", [])] if isinstance(got, dict) else got, flush=True)
 except (SystemExit, Exception) as error:  # noqa: BLE001
     must(False, f"the walk did not come to its end: {type(error).__name__} {str(error)[:1500]}")
 finally:
