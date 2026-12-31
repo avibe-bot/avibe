@@ -1102,6 +1102,7 @@ def test_windows_installer_honors_configured_tool_bin_and_cross_volume_copy_fall
     assert '$env:VIBE_RUNTIME_PREPARE_AUTOMATIC = "1"' in powershell
     assert "Remove-Item Env:VIBE_RUNTIME_PREPARE_AUTOMATIC" in powershell
     assert "Install-Node" not in powershell and "OpenJS.NodeJS.LTS" not in powershell
+    assert "after checking network access" not in powershell and "after checking network access" not in INSTALL_SCRIPT.read_text(encoding="utf-8")
     assert "Write-Host $activation.Output" in powershell
 
 

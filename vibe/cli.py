@@ -11427,7 +11427,7 @@ def _show_runtime_install(payload: dict) -> dict:
 
 
 def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> list[dict]:
-    from core.show_runtime import ShowRuntimeManager
+    from core.show_runtime import ShowRuntimeManager, deferred_show_preparation
 
     items: list[dict] = []
     try:
@@ -11636,23 +11636,31 @@ def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> l
         if show_runtime_repairable
         else i18n_t("doctor.action.showRuntimeRetry", language)
     )
-    _add_doctor_item(
-        items,
-        "fail",
-        i18n_t(
-            "doctor.item.showRuntimeNotReady",
-            language,
-            platform=current_platform,
-        ),
-        (
-            i18n_t("doctor.action.showRuntimeRepair", language)
-            if show_runtime_repairable
-            else i18n_t("doctor.action.showRuntimeRetry", language)
-        ),
-        code="show_runtime.not_ready",
-        repair_target="show-runtime" if show_runtime_repairable else None,
-        repair_risk="low",
+    clean_deferred = (
+        provider_repairable
+        and archive_scheme_supported
+        and not status.get("reason")
+        and not status.get("download_error")
+        and deferred_show_preparation(status) is not None
     )
+    if not clean_deferred:
+        _add_doctor_item(
+            items,
+            "fail",
+            i18n_t(
+                "doctor.item.showRuntimeNotReady",
+                language,
+                platform=current_platform,
+            ),
+            (
+                i18n_t("doctor.action.showRuntimeRepair", language)
+                if show_runtime_repairable
+                else i18n_t("doctor.action.showRuntimeRetry", language)
+            ),
+            code="show_runtime.not_ready",
+            repair_target="show-runtime" if show_runtime_repairable else None,
+            repair_risk="low",
+        )
 
     if not archive:
         return items

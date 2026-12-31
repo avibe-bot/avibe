@@ -1010,7 +1010,7 @@ function Prepare-ShowRuntime {
     if ($result.Output) {
         Write-Warning $result.Output
     }
-    Write-Warning "Run 'vibe runtime prepare' after checking network access"
+    Write-Warning "Run 'vibe runtime prepare'"
 }
 
 function Write-NextSteps {

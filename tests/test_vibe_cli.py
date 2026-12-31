@@ -3677,20 +3677,27 @@ def test_managed_dependencies_doctor_uses_one_status_contract(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("node_dep", "expected_code"),
+    ("node_dep", "expected_code", "status_override", "expect_not_ready", "expect_repair"),
     [
-        ({"id": "node", "required": False, "installed": False, "status": "not_required"}, None),
-        ({"id": "node", "required": True, "installed": False, "status": "unsupported", "reason": "runtime_platform_unsupported"}, "dependencies.node.platform_unsupported"),
+        ({"id": "node", "required": False, "installed": False, "status": "not_required"}, None, {"node_managed_available": True}, False, False),
+        ({"id": "node", "required": False, "installed": False, "status": "not_required"}, None, {"node_managed_available": True, "install": {"state": "failed", "reason": "runtime_archive_download_failed"}, "reason": "runtime_archive_download_failed"}, True, True),
+        ({"id": "node", "required": True, "installed": False, "status": "unsupported", "reason": "runtime_platform_unsupported"}, "dependencies.node.platform_unsupported", {"node_managed_available": False, "reason": "runtime_platform_unsupported"}, True, False),
     ],
 )
-def test_doctor_handles_managed_node_and_unsupported_linux(monkeypatch, node_dep, expected_code):
+def test_doctor_handles_managed_node_and_unsupported_linux(monkeypatch, node_dep, expected_code, status_override, expect_not_ready, expect_repair):
     monkeypatch.setattr(vibe.api, "dependencies_status", lambda **_kw: {"deps": [node_dep, {"id": "git-runtime", "required": False, "installed": True, "status": "ready"}]})
     dep_codes = [i.get("code") for i in cli._managed_dependencies_doctor_items(deep=False) if str(i.get("code") or "").startswith("dependencies.node.")]
     assert dep_codes == ([] if expected_code is None else [expected_code])
-    status = {"provider": "manifest-cache", "platform": "linux-x64", "explicit_command": None, "node_available": False, "node_supported": False, "node_managed_available": expected_code is None, "manifest": {"runtime_version": "r"}, "archive": {"name": "r.tgz", "url": "https://example.test/r.tgz"}, "install": {"state": "absent", "install_dir": None}}
+    status = {"provider": "manifest-cache", "platform": "linux-x64", "explicit_command": None, "node_available": False, "node_supported": False, "manifest": {"runtime_version": "r"}, "archive": {"name": "r.tgz", "url": "https://example.test/r.tgz"}, "install": {"state": "absent", "install_dir": None}, **status_override}
     monkeypatch.setattr("core.show_runtime.ShowRuntimeManager", lambda **_kw: SimpleNamespace(status=lambda: status, archive_cache_status=lambda: None))
-    not_ready = next(i for i in cli._show_runtime_doctor_items(deep=False) if i.get("code") == "show_runtime.not_ready")
-    assert (not_ready.get("repair", {}).get("target") == "show-runtime") is (expected_code is None) and ("Node.js" not in not_ready["action"]) is (expected_code is None)
+    items = cli._show_runtime_doctor_items(deep=False)
+    not_ready = next((i for i in items if i.get("code") == "show_runtime.not_ready"), None)
+    if not expect_not_ready:
+        assert not_ready is None and all(i["status"] == "pass" for i in items)
+    else:
+        assert not_ready is not None and not_ready["status"] == "fail"
+        assert (not_ready.get("repair", {}).get("target") == "show-runtime") is expect_repair
+        assert ("Node.js" not in not_ready["action"]) is expect_repair
 
 
 @pytest.mark.parametrize(

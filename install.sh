@@ -1053,7 +1053,7 @@ prepare_show_runtime() {
         success "Runtime dependencies are ready"
     else
         warn "Show Runtime preparation failed; Avibe installation is still complete"
-        warn "Run 'vibe runtime prepare' after checking network access"
+        warn "Run 'vibe runtime prepare'"
     fi
 }
 
