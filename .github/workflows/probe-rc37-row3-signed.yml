@@ -45,29 +45,29 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run 3.3.0rc7 List B signed-App #7167 4-page scroll + Settings + drag check
+      - name: Run 3.3.0rc8 Row 6 REAL Desktop button + Forced Fault Try again gate (rc7 -> rc8 -> rc7 -> rc8 + OpenCode)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
-          ROW3_V1_LABEL: 3.3.0rc1
-          ROW3_V1_TAG: gh-v3.3.0rc1
-          ROW3_V1_DMG: Avibe_3.3.0-rc.1_aarch64-apple-darwin.dmg
-          ROW3_V1_SHA256: ba2e9b5f11d20692badef574d9bd9b1e6ce62ef02853a3931304592148eaa0dd
-          ROW3_V2_LABEL: 3.3.0rc7
-          ROW3_V2_TAG: gh-v3.3.0rc7
-          ROW3_V2_DMG: Avibe_3.3.0-rc.7_aarch64-apple-darwin.dmg
-          ROW3_V2_SHA256: 7c18ac39520ff464f7faba52404857db2d270f07b2769c451e828eaee66de47c
+          ROW3_V1_LABEL: 3.3.0rc7
+          ROW3_V1_TAG: gh-v3.3.0rc7
+          ROW3_V1_DMG: Avibe_3.3.0-rc.7_aarch64-apple-darwin.dmg
+          ROW3_V1_SHA256: 7c18ac39520ff464f7faba52404857db2d270f07b2769c451e828eaee66de47c
+          ROW3_V2_LABEL: 3.3.0rc8
+          ROW3_V2_TAG: gh-v3.3.0rc8
+          ROW3_V2_DMG: Avibe_3.3.0-rc.8_aarch64-apple-darwin.dmg
+          ROW3_V2_SHA256: 0487d544b4ba80317c5de60cb3639f195ba4e9087aebe20fcae7e312af2d41d1
           ROW3_V2_RUN_ID: ""
           ROW3_V2_ARTIFACT_NAME: ""
           ROW3_ARTIFACT_ONLY: "0"
           ROW3_VERIFY_RC2_EXTRAS: "0"
-          ROW3_VERIFY_APPSHELL_ONLY: "1"
+          ROW3_VERIFY_APPSHELL_ONLY: "0"
           ROW3_EXPECT_DB_SUBSTR: "0162"
-          ROW3_REQUIRE_BUTTON: "0"
+          ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
-          ROW3_WITH_OPENCODE: "0"
-          HANDOVER_HOPS: "0"
-          HANDOVER_FORCED_FAULT: "0"
+          ROW3_WITH_OPENCODE: "1"
+          HANDOVER_HOPS: "2"
+          HANDOVER_FORCED_FAULT: "1"
           HANDOVER_PRE_7003: "0"
           HANDOVER_VERIFY_CRON_TASK: "0"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
