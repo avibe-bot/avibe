@@ -794,6 +794,15 @@ upload never completed. Formatting the outer file does not change the signed pay
 
 For a new promotion set `rehearsals[asset_release_tag]` to `{"run": <id>, "attempt": <n>}`.
 The read-only preflight checks the hosted attempt and the original report, not the PR body.
+
+A withdrawal needs a second release in the list to go back to. List that one from the start, else a bad engine can
+neither be withdrawn nor unlisted before another one has been qualified. An older engine lacks what the newest Avibe's
+own tests ask for, so it cannot pass a rehearsal again; name the stable Avibe that ships it instead:
+`rehearsals[asset_release_tag]` is `{"shipped_in": "3.2.14"}`. The preflight reads the engine from that release's
+published wheel, compares every byte, and accepts it only beside a newer release for the same Avibe versions, or as the
+target of a withdrawal, with the bytes of its record on `master` and no lower minimum. Clients take the newest release
+they may, so nobody moves to the older one by himself.
+
 There is one reviewed producer revision at a time: commit the workflow, its tools and
 candidate record first; pin that revision in the later caller and its CI data checkout.
 The validator computes the expected digest from the pinned Git blobs (including the
