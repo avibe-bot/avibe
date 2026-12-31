@@ -185,6 +185,11 @@ impl Operations {
     }
 }
 
+/// The value of this installation's device cookie for the instance of an ID at
+/// an address. Both come from avibe.bot's list: a known instance that is listed
+/// at another address must not be sent the value its own address knows.
+pub type DeviceCookie = Arc<dyn Fn(&str, &url::Url) -> Option<String> + Send + Sync>;
+
 pub struct Coordinator {
     inner: Arc<Mutex<Inner>>,
     // A live private helper is never copied into a Working account transaction.
@@ -213,6 +218,8 @@ pub struct Coordinator {
     store: ConnectionStore,
     passkeys: Arc<dyn Passkeys>,
     browser: Arc<dyn SystemBrowser>,
+    /// What an instance knows this installation by (`with_device`).
+    device: DeviceCookie,
     view: Arc<dyn ClientView>,
 }
 
@@ -291,8 +298,16 @@ impl Coordinator {
             store,
             passkeys,
             browser: Arc::new(NoBrowser),
+            device: Arc::new(|_, _| None),
             view,
         }
+    }
+
+    /// Names this installation to each instance, by the instance's ID and its
+    /// address: the same in every run, and another one everywhere else.
+    pub fn with_device(mut self, device: DeviceCookie) -> Self {
+        self.device = device;
+        self
     }
 
     /// The person's default browser for provider sign-in.
@@ -991,7 +1006,8 @@ impl Coordinator {
                     working.selection = Some(
                         Selection::begin(
                             instance,
-                            origin,
+                            origin.clone(),
+                            (self.device)(&instance_id, &origin),
                             &mut working.state,
                             self.transport.clone(),
                             epoch.clone(),
