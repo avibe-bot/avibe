@@ -122,7 +122,6 @@ def _locked(conn: Connection, sid: str, args) -> dict:
     from core.speech import stopped
     from core.vibe_agents import VibeAgentAccessError
     from storage import message_deliveries
-    from storage.agent_session_rows import is_bot_session
     from storage.rooms import as_called, person_of, spoken_in
     from vibe.authorization import InstanceAuthorizationError
 
@@ -136,7 +135,7 @@ def _locked(conn: Connection, sid: str, args) -> dict:
         address, n = parse_todo(args.ref)
     except AddressError:
         return _refused("invalid_request")
-    chat = spoken_in(sid, as_called(conn, sid, address.name), conn=conn) if is_bot_session(conn, sid) else None
+    chat = spoken_in(sid, as_called(conn, sid, address.name), conn=conn)
     if not chat or (chat != sid and person_of(conn, chat) != sid):
         return _refused("no_todo")
     turn = message_deliveries.active_turn(conn, sid)

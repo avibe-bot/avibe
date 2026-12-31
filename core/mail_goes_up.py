@@ -62,6 +62,11 @@ _VAULT = "mail.files.vault"  # Whether the avault here can seal a file, as it wa
 _looked: dict[str, tuple[float, bool]] = {}
 
 
+def switched_off(conn) -> bool:
+    """`letters.files` = false on this computer. Asked before each piece too: what is under way rests, and goes on once it is on again."""
+    return conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.files")) == "false"
+
+
 def can(engine, config) -> bool:
     """Whether this Avibe can take files and send them: one answer for each call to avibe.bot, which tells the others by it. That nobody could look is no "no":
     a letter of that minute would lose its files for good. So the last clear answer stands until there is another one, over restarts too."""
@@ -70,7 +75,7 @@ def can(engine, config) -> bool:
     if not OPEN:
         return False
     with engine.connect() as conn:
-        if conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.files")) == "false":
+        if switched_off(conn):
             return False
         said = conn.scalar(select(state_meta.c.value_json).filter_by(key=_VAULT))
     path = config.agents.avault.cli_path or "avault"
@@ -250,6 +255,6 @@ def standing(conn, uid: str, size: int) -> dict:
         return {}
     said = json.loads(row.payload_json or "{}")
     why, ended = said.get("why") or {}, row.state != STATE
-    word = row.reason if ended else why.get("word") or ("not_now" if still(said.get("moved")) else None)
+    word = row.reason if ended else "files_off" if switched_off(conn) else why.get("word") or ("not_now" if still(said.get("moved")) else None)
     return dict(up=dict(gone=said.get("gone", 0), size=size, why=word, name=why.get("name"),
                         until=None if ended else said.get("until"), **(dict(ended=True) if ended else {})))

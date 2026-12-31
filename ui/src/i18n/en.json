@@ -8099,6 +8099,7 @@
         "reset": "Reset",
         "resetBadge": "Reset",
         "addSecond": "Add a second one",
+        "addSecondRollbackNote": "Once you add a second passkey, you can no longer go back to 3.2.14: that version cannot open a Vault with two.",
         "statusNone": "Not set up yet",
         "statusEmpty": "Set up · No Protected items",
         "statusProtected_one": "Set up · Protecting {{count}} item",
@@ -9421,6 +9422,7 @@
       "cardRejectedStatus": "Key rejected ({{status}}) · re-enter",
       "cardRejected": "Key rejected · re-enter",
       "cardCheckFailed": "Could not check the key · try again",
+      "cardUnchecked": "Saved. It is checked once you are online.",
       "cardListChanged": "Model list changed · review",
       "cardEditNamed": "Change or remove {{name}}",
       "nothingPassed": "No provider passed the check, so assistants have no model yet.",
@@ -9481,6 +9483,8 @@
       "addDetectedSelectNamed": "Select existing {{name}} configuration",
       "addSignInNamed": "Sign in with {{name}}",
       "addSubscriptionNote": "Authorize with the provider. You do not enter your password in Avibe.",
+      "addSubscriptionWaiting": "What the models need is still downloading. You can sign in here afterwards.",
+      "addSubscriptionWaitingProgress": "What the models need is still downloading ({{downloaded}} of {{total}} MB). You can sign in here afterwards.",
       "addKeyLabelNamed": "{{name}} API Key",
       "addMoreProviders": "More providers",
       "addFooterAddKey": "Add",
@@ -9729,6 +9733,7 @@
       "body": "What you say goes to a third-party AI service to be turned into text, with a little of the current conversation for accuracy.",
       "learnMore": "Learn more",
       "details": "They pass through avibe.bot to Alibaba Cloud Model Studio (Singapore), which transcribes the recording, and a model on the same platform tidies the text. avibe.bot keeps neither. You can change this anytime in Settings › General.",
+      "detailsOrganization": "Recordings and text go through avibe.bot to the speech service your organization has set up. avibe.bot keeps neither; how long that service keeps them is up to your organization and the provider. You can change this anytime in Settings › General.",
       "privacyPolicy": "Privacy policy",
       "allow": "Allow",
       "deny": "Don't allow",
@@ -10285,7 +10290,8 @@
       "downloadsFrom": "avibe.bot",
       "iphoneSignInPlain": "Open the App and sign in with your Avibe account.",
       "androidSignInPlain": "Sign in with your Avibe account; it appears in this list.",
-      "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances."
+      "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances.",
+      "storageWaiting": "You can open Avibe and chat right away. Alarms, reminders and Health data work once the device link is ready."
     },
     "ownAvibes": {
       "two": "{{first}} and {{second}}",

@@ -90,6 +90,8 @@ class GoesUp(Beside):
         if not store.OPEN or not (scope := self._scope()):
             return [], False
         with self.engine.connect() as conn:
+            if store.switched_off(conn):
+                return [], False
             rows, lost = store.rows(conn, scope), conn.scalar(store.orphans(scope).limit(1))
         there = [hand for hand in HANDS if hand not in occupied and (self._next(hand, rows, take=False) or lost)]
         return [RuntimeWorkItem(hand, hand) for hand in there][:limit], False
@@ -144,6 +146,8 @@ class GoesUp(Beside):
         if not (scope := self._scope()):
             return None
         with self.engine.connect() as conn:
+            if store.switched_off(conn):
+                return None
             rows, lost = store.rows(conn, scope), conn.scalars(store.orphans(scope)).all()
         if lost:
             self._write(lambda conn: mail.outbox_end(conn, outbox.c.row_id.in_(lost) & (outbox.c.state == STATE), "failed"))

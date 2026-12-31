@@ -18,7 +18,7 @@ from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import QuickReplyButton, process_reply, strip_silent_blocks
 from modules.im.one_try import ONE_TRY, OneTry
 from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms
-from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
+from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.room_numbers import WORD_TYPES, number_for
 from vibe.i18n import t
 
@@ -511,7 +511,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
             raise RoomRefused('room_not_found', address=address)
     if not key or SPOKEN not in conn.info:
         raise RoomRefused('room_unavailable')
-    if todo and (app or not is_bot_session(conn, source)):  # By the catalog: ``ses_vibey`` can be an ordinary chat.
+    if todo and app:  # The list is the page's, and so are the rooms its messages stand in.
         raise RoomRefused('todo_elsewhere')
     fingerprint = _fingerprint(caller, address, number, text)
     _live(conn, turn, caller)

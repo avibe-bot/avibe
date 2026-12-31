@@ -104,6 +104,15 @@ def heard_in_app(conn: Connection, partner: str, delivery_id: str) -> int | None
         return None
 
 
+def older(conn: Connection, sid: str, row: dict) -> None:
+    """A message from before this chat had numbers goes on the to-do list: it needs one now, to be named by."""
+    try:
+        with optional_step(conn):
+            _insert(conn, sid, row, sid)
+    except StepFailed:
+        logging.getLogger(__name__).warning('Room number unavailable for older Message=%s', row['id'])
+
+
 def release(conn: Connection, number: int, message_id: str) -> None:
     conn.exec_driver_sql('DELETE FROM agent_messages WHERE number=? AND room_message_id=? AND sender_session_id IS NULL', (number, message_id))
 

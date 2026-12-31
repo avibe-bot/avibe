@@ -7,7 +7,7 @@
 // one carries `aria-pressed`, because only it is a toggle — giving a connected card a
 // pressed state would announce that something already true can be turned off here.
 import type { FC } from 'react';
-import { Check, KeyRound, LoaderCircle, Plus } from 'lucide-react';
+import { Check, ChevronRight, KeyRound, LoaderCircle, Plus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { BLOCKED_REASON_FALLBACK_KEY } from '@/components/settings/models/migrationGrouping';
@@ -137,9 +137,11 @@ export const ProviderCard: FC<{
           out, and not once the provider has said no. */}
       {checkState === 'checking'
         ? <LoaderCircle className="setup-provider-check setup-provider-check--busy motion-safe:animate-spin" strokeWidth={2.2} aria-hidden="true" />
-        : ((connected && (checkState === undefined || checkState === 'connected')) || selected) && (
-          <Check className="setup-provider-check" strokeWidth={2.2} aria-hidden="true" />
-        )}
+        : checkState === 'unchecked' && editable
+          ? <ChevronRight className="setup-provider-add-mark" strokeWidth={2} aria-hidden="true" />
+          : ((connected && (checkState === undefined || checkState === 'connected')) || selected) && (
+            <Check className="setup-provider-check" strokeWidth={2.2} aria-hidden="true" />
+          )}
       {/* An empty slot is the one card here that is an offer, and it says so the way
           the third card does: the plus. The accessible name already carries what
           pressing it opens, so the mark is decoration. */}

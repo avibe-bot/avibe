@@ -11,6 +11,7 @@ import { ExternalLink, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import type { GatewayAdoptionFailure } from '@/components/settings/models/gatewayAdoption';
+import { formatDownloadProgressMb } from '@/components/settings/models/runtimeLifecycle';
 import type { RuntimeDownloadProgress } from '@/components/settings/models/types';
 import { Button } from '@/components/ui/button';
 import type { TranslationKey } from '@/i18n/types';
@@ -27,28 +28,6 @@ const PHASE_LINE = {
 } as const satisfies Record<GatewayPhase, TranslationKey>;
 
 const BUSY: ReadonlySet<GatewayPhase> = new Set<GatewayPhase>(['installing', 'starting']);
-
-const BYTES_PER_MB = 1_000_000;
-
-const formatDownloadProgressMb = (
-  progress: RuntimeDownloadProgress | null | undefined,
-): { downloaded: number; total: number } | null => {
-  if (!progress) return null;
-  const { downloaded_bytes: downloadedBytes, total_bytes: totalBytes } = progress;
-  if (
-    typeof totalBytes !== 'number'
-    || !Number.isFinite(totalBytes)
-    || totalBytes <= 0
-    || typeof downloadedBytes !== 'number'
-    || !Number.isFinite(downloadedBytes)
-    || downloadedBytes < 0
-  ) {
-    return null;
-  }
-  const total = Math.max(1, Math.round(totalBytes / BYTES_PER_MB));
-  const downloaded = Math.min(total, Math.max(0, Math.round(downloadedBytes / BYTES_PER_MB)));
-  return { downloaded, total };
-};
 
 /** Where 「查看安装指南」 goes: the guide the contract names, in the language the
  *  person is reading. It ships a Chinese counterpart, and sending someone who is
