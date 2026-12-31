@@ -34,9 +34,9 @@ makes its replacement fail.
    process group: SIGTERM, then SIGKILL after 3 s. The wrapper decides timeout
    versus exit, and it looks at the shell first. On Windows the job object ends
    at once, with no graceful phase.
-7. Windows only: once the shell has exited and its output is closed, stay
-   while processes it started still run. They are in the job, which ends with
-   its last handle, the wrapper's; on POSIX they run on in the process group.
+7. Stay while the job still runs. On Linux and macOS keep sampling this
+   group, including after shell exit and EOF. A resource breach has no grace:
+   record the sample, then kill the verified group including this wrapper.
 
 Every wait is bounded or watches the deadline: the decision wait (30 s), the
 check just before the shell is spawned, the read loop, the wait after the
@@ -239,7 +239,44 @@ def _readable(fd: int, timeout_s: float) -> bool:
     return True
 
 
-def _run(job_dir: str, proc: subprocess.Popen, log: _BoundedLog, deadline: Optional[float]) -> None:
+def _guard() -> Any:
+    if sys.platform in ('linux', 'darwin') and os.getpid() == os.getpgrp() == os.getsid(0):
+        try:
+            return _load_beside('job_resources').GroupGuard()
+        except (OSError, ValueError, IndexError, AttributeError):
+            # A missing OS facility must not turn an ordinary launch into a kill.
+            traceback.print_exc()
+    return None
+
+
+def _stop_at_limit(guard: Any, job_dir: str, reason: str, late: bool) -> None:
+    """The session leader is both the authority and one of the victims."""
+    if not guard.owns_group():
+        return
+    previous = {sig: signal.getsignal(sig) for sig in _STOP_SIGNALS}
+    try:
+        # No concurrent Stop can interpose its normal three-second grace.
+        for sig in previous:
+            signal.signal(sig, signal.SIG_IGN)
+        with contextlib.suppress(OSError):
+            stopped = os.path.join(job_dir, "stopped")
+            _create_once(stopped, reason)
+            if late:
+                folder = os.path.join(os.path.dirname(job_dir), "limits")
+                os.makedirs(folder, mode=0o700, exist_ok=True)
+                os.link(stopped, os.path.join(folder, os.path.basename(job_dir)))
+        if guard.owns_group():
+            with contextlib.suppress(OSError):
+                os.killpg(guard.pid, signal.SIGKILL)
+    finally:
+        # If proof or delivery failed the wrapper is still alive. Keep the
+        # normal Stop machinery intact, and never fall through to a blind kill.
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _run(job_dir: str, proc: subprocess.Popen, log: _BoundedLog, deadline: Optional[float],
+         guard: Any = None) -> None:
     fd = proc.stdout.fileno()
     exit_written = False
     eof = False
@@ -255,9 +292,30 @@ def _run(job_dir: str, proc: subprocess.Popen, log: _BoundedLog, deadline: Optio
             return
         _stop_group(job_dir, "timeout", proc)
 
+    def check_group(*, force: bool = False) -> bool:
+        nonlocal exit_written
+        if guard is None:
+            return False
+        occupied, breach = guard.check(force=force)
+        if breach:
+            # Sampling may have spanned shell exit, or we may already be
+            # draining its pipe. Preserve the result before killing ourselves.
+            if not exit_written and proc.poll() is not None:
+                with contextlib.suppress(OSError):
+                    log.snapshot(force=True)
+                with contextlib.suppress(OSError):
+                    write_exit()
+                    exit_written = True
+            _stop_at_limit(guard, job_dir, breach, exit_written)
+        return occupied
+
+    def delay() -> float:
+        return min(0.05, max(0.0, guard.next_check - time.monotonic())) if guard else 0.05
+
     while not eof:
         enforce_deadline()
-        if _readable(fd, 0.05):
+        check_group()
+        if _readable(fd, delay()):
             chunk = os.read(fd, 65536)
             if chunk:
                 log.write(chunk)
@@ -267,22 +325,28 @@ def _run(job_dir: str, proc: subprocess.Popen, log: _BoundedLog, deadline: Optio
             # Everything the shell wrote is in the pipe by now; take it before reporting the exit.
             drain_until = time.monotonic() + _DRAIN_LIMIT_S
             while not eof and time.monotonic() < drain_until and _readable(fd, 0):
+                check_group()
                 chunk = os.read(fd, 65536)
                 if chunk:
                     log.write(chunk)
                 else:
                     eof = True
             log.snapshot(force=True)
-            write_exit()
-            exit_written = True
+            if not exit_written:
+                write_exit()
+                exit_written = True
         log.snapshot()
     log.snapshot(force=True)
     # The command closed its output but may still run (``exec >/dev/null``): keep the deadline while waiting.
     while not exit_written and proc.poll() is None:
         enforce_deadline()
-        time.sleep(0.05)
+        check_group()
+        time.sleep(delay())
     if not exit_written:
         write_exit()
+        exit_written = True
+    while check_group(force=True):
+        time.sleep(max(0.0, guard.next_check - time.monotonic()))
 
 
 def _stay_while_the_job_runs() -> None:
@@ -322,8 +386,9 @@ def main(argv: list[str]) -> int:
             # The deadline passed during the launch: the command must not start at all.
             _stop_group(job_dir, "timeout", None)
         log = _BoundedLog(job_dir, head_cap, tail_cap)
+        guard = _guard()
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        _run(job_dir, proc, log, deadline)
+        _run(job_dir, proc, log, deadline, guard)
         if _WINDOWS:
             _stay_while_the_job_runs()
     except BaseException:

@@ -5575,9 +5575,17 @@ final class FormAccessoryBarTests: XCTestCase {
         let workbench = #"<link rel="manifest" href="/manifest.webmanifest">"#
         let cases: [(String, String, String, VoiceConsentMarker)] = [
             ("/chat", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"></div>", .marked),
+            // Embedded Show Page inside a chat or /apps/show/ host keeps the Workbench's consent marker.
+            ("/chat/ses_1", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"><iframe srcdoc=\"<p>show</p>\"></iframe></div>", .marked),
+            ("/apps/show/ses_1", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"><iframe srcdoc=\"<p>show</p>\"></iframe></div>", .marked),
             ("/chat", workbench, "<div id=\"root\"></div>", .unmarkedWorkbench),
             ("/chat", #"<meta name="avibe-voice-consent" content="0">"# + workbench, "<div id=\"root\"></div>", .unmarkedWorkbench),
             ("/show/ses_1/", workbench, "<div id=\"root\"></div>", .other),
+            // Standalone /show/ and /p/ pages are refused even if they carry the consent meta tag.
+            ("/show/ses_1/", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"></div>", .other),
+            ("/show", #"<meta name="avibe-voice-consent" content="1">"#, "", .other),
+            ("/p/share_1/", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"></div>", .other),
+            ("/p", #"<meta name="avibe-voice-consent" content="1">"#, "", .other),
             ("/chat", "", "<div id=\"root\"></div>", .other),
         ]
         for (path, head, body, expected) in cases {

@@ -7,10 +7,9 @@ import { IslandCompact, IslandExpanded, IslandMinimal, LiveActivityCard, type Tu
 /** The states in the frame's language (kit copy is draft copy, written inline in both). */
 function useActivities() {
   const t = useDraft();
-  // A temporary Agent's conversation: its title, and the Agent's own name under it.
+  // A temporary Agent's conversation: its Agent name, status, and clock (no chat title on Lock Screen).
   const agent = 'vibey';
-  const title = t('本周新增依赖的高危漏洞审计', 'Audit new dependencies for high-severity CVEs');
-  const base = { agent, title };
+  const base = { agent };
   // A partner's conversation, its main chat or one of its topics: the partner alone.
   const partner = { agent: t('产品经理', 'Product Manager'), elapsed: '', partner: true };
   return {

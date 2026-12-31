@@ -1,9 +1,9 @@
 // I5 · one long Turn on the Lock Screen and in the Dynamic Island (iOS Live Activity), proposed
 // 2026-11-20. It follows the one running Turn of the conversation the person was viewing, and
 // ends with it (Amendment 1: it starts by itself when the person leaves the App, behind the setting in
-// ui/design: settings/live-activity/*; the conversation page has no entry). A card shows the Avibe mark, the session title, the Agent's display name, one of five
-// states, and times; never message text, tools, files, or the instance. Title and name are written on the
-// phone when tracking starts and never travel through the relay. Updates come from the instance
+// ui/design: settings/live-activity/*; the conversation page has no entry). A card shows the Avibe mark, the Agent's display name, one of five
+// states, and times; never chat titles, message text, tools, files, or the instance. The name is written on the
+// phone when tracking starts and never travels through the relay. Updates come from the instance
 // through the push relay (state only); the elapsed timer counts on the phone. A card past its stale
 // date stops its timer and says it may be out of date. Tapping opens that conversation, where any
 // approval or question is answered as today. Contract: docs/plans/2026-11-20-ios-live-activity-contract.md.
@@ -50,7 +50,7 @@ const lock = (name: string, title: string, state: StateName, time?: string) => (
 });
 
 const designFrames = frames([
-  lock('lock-working', '锁屏 · 正在处理：会话标题 + Agent 名 + 计时（标题和名字在手机本地写入，计时在手机本地走）', 'working'),
+  lock('lock-working', '锁屏 · 正在处理：Agent 名 + 状态 + 计时（不显示会话标题，名字在手机本地写入，计时在手机本地走）', 'working'),
   lock('lock-needs-you', '锁屏 · 等你处理：Turn 停在审批或提问上；轻点回到对话里的现有入口，锁屏上不审批', 'needsYou'),
   {
     name: 'lock-states',

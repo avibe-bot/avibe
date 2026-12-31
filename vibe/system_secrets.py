@@ -287,7 +287,8 @@ class SystemSecretStore:
                     # (possibly years-earlier) publication of the old envelope.
                     if previous is not None:
                         try:
-                            os.utime(previous, follow_symlinks=False)
+                            # Windows refuses the call outright when asked not to follow links.
+                            os.utime(previous, follow_symlinks=os.utime not in os.supports_follow_symlinks)
                         except FileNotFoundError:
                             pass
                     path = self.path(key, update.generation)

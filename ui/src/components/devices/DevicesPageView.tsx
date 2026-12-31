@@ -140,6 +140,12 @@ export type DevicesPageViewProps = DevicesPageActions & {
   healthHistory?: boolean | null;
   /** The address was changed somewhere else, with this computer's device key. */
   unrecognizedChange?: { hostname: string };
+  /** Another copy of this Avibe took over tunnel renewal (`tunnel_renewed_elsewhere`, owner only). */
+  tunnelRenewedElsewhere?: boolean;
+  /** The session comes from elsewhere (a phone or another computer), not the computer running Avibe. */
+  remote?: boolean;
+  /** This Avibe belongs to an organization workspace, where binding again goes through the terminal. */
+  organization?: boolean;
   /** 「解除绑定」 as the Devices page says it: running (it continues by itself), or just done, with
    *  the name it had and how long that stays the account's. */
   unbind?: { state: 'unbinding' } | {
@@ -329,6 +335,48 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           <Button variant="brand" disabled={reach.busy} onClick={actions.onTurnOn}>{t('devices.reach.turnOn')}</Button>
           <p className="text-[12px] leading-relaxed text-muted"><KeptTail text={t('devices.reach.desktopHint')} /></p>
         </div>
+      </SettingsPanel>
+    );
+  }
+  if (reach.state === 'refused') {
+    return (
+      <SettingsPanel>
+        {/* ui/design: settings/devices/binding-refused */}
+        <div className="flex flex-col gap-3 px-5 py-4 md:flex-row md:items-center md:gap-3.5">
+          <div className="flex min-w-0 flex-1 items-center gap-3.5">
+            <IconTile tone="plain"><Globe size={18} /></IconTile>
+            <div className="min-w-0 flex-1">
+              <div className="break-all font-mono text-[14px] font-semibold text-foreground md:truncate">{reach.host}</div>
+              {reach.account && (
+                <div className="mt-0.5 truncate text-[11px] leading-relaxed text-muted">{reach.account}</div>
+              )}
+            </div>
+          </div>
+        </div>
+        <div
+          role="alert"
+          className="flex flex-col gap-3 border-t border-destructive/25 bg-destructive/[0.07] px-5 py-3.5 md:flex-row md:items-center md:gap-4"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-3.5">
+            <span className="flex w-9 shrink-0 justify-center pt-0.5 text-destructive-ink [&_svg]:size-4"><TriangleAlert /></span>
+            <p className="min-w-0 flex-1 max-w-2xl text-pretty text-[12px] leading-relaxed text-foreground">
+              <KeptTail text={t('devices.reach.refused')} />
+            </p>
+          </div>
+          <div className="shrink-0 max-md:pl-[50px]">
+            <Button type="button" variant="secondary" size="sm" onClick={actions.onOpenRebind ?? actions.onOpenConnection}>
+              {t('devices.rebind.action')}
+            </Button>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={actions.onOpenConnection}
+          className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span>{t('devices.reach.connection')}</span>
+          <ChevronRight className="size-4" />
+        </button>
       </SettingsPanel>
     );
   }
@@ -937,7 +985,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 
 export function DevicesPageView({
   reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, claimDone, view = 'page', add, proposal, ...actions
+  healthHistory, unrecognizedChange, tunnelRenewedElsewhere = false, remote: remoteSession = false, organization = false, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, claimDone, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -1102,6 +1150,31 @@ export function DevicesPageView({
           </p>
         </Notice>
       ))}
+      {owner && tunnelRenewedElsewhere && unbind?.state !== 'unbinding' && (
+        /* ui/design: settings/devices/renewed-elsewhere */
+        <Notice
+          tone="danger"
+          action={!organization && rebindOffered ? (
+            <Button variant="destructive" size="sm" onClick={actions.onOpenRebind}>
+              {t('devices.rebind.action')}
+            </Button>
+          ) : undefined}
+        >
+          <div className="text-balance text-[14px] font-semibold">{t('devices.renewedElsewhere.title')}</div>
+          <p className="mt-1"><KeptTail text={t('devices.renewedElsewhere.body')} /></p>
+          <p className="mt-1">
+            <KeptTail
+              text={t(
+                organization
+                  ? 'devices.renewedElsewhere.organization'
+                  : remoteSession
+                    ? 'devices.renewedElsewhere.fromElsewhere'
+                    : 'devices.renewedElsewhere.atComputer',
+              )}
+            />
+          </p>
+        </Notice>
+      )}
       {/* After turning remote access off from afar, not reading its state is the expected result:
           the notice below says so, and the card does not add "cannot be read" to it. After this
           device shut itself out with 「只允许这台电脑」 nothing here can be asked of the instance any

@@ -10,6 +10,8 @@ import { DESIGN_NOW } from '../../shell/clock';
 import { frames, type FrameSpec } from '../../frame';
 import { ConnectionPageView, type ConnectionPageViewProps } from '@/components/devices/ConnectionPageView';
 import type { AddressState, ConnectionState, RebindState, RenameDevice, RetiredName } from '@/components/devices/types';
+import en from '@/i18n/en.json';
+import { copyFor } from '../desktop/instances-fixtures';
 import { settingsFixtures, settingsPage } from './fixtures';
 
 const host = 'max-app.avibe.bot';
@@ -68,8 +70,15 @@ function frame(name: string, title: string, size: { width: number; height: numbe
     render: settingsPage(route.replace('/settings/', ''), <ConnectionPageView {...base} {...props} />),
   };
 }
-const rebind = (name: string, title: string, size: { width: number; height: number }, state: RebindState, props: Partial<ConnectionPageViewProps> = {}) => (
-  frame(name, title, size, { rebind: state, ...props }, { route: CONNECTION })
+const rebind = (
+  name: string,
+  title: string,
+  size: { width: number; height: number },
+  state: RebindState,
+  props: Partial<ConnectionPageViewProps> = {},
+  extra: Partial<FrameSpec> = {},
+) => (
+  frame(name, title, size, { rebind: state, ...props }, { route: CONNECTION, ...extra })
 );
 
 const designFrames = frames([
@@ -147,6 +156,55 @@ const designFrames = frames([
   rebind('rebind-working', '重新绑定 · 请求已发出', WIDE, { state: 'ready', busy: true }),
   rebind('rebind-open', '重新绑定 · 请求发出后中途回来了：说还在等 avibe.bot 上的确认，可以取消', WIDE, { state: 'ready', busy: true }, { rebindOpen: 'waiting' }),
   rebind('rebind-rejected', '重新绑定 · avibe.bot 已连续拒绝这台电脑的绑定；隧道还在跑不代表绑定被接受', WIDE, { state: 'ready', rejected: true, tunnelRunning: true }),
+  ...(['zh', 'en'] as const).flatMap((lang) => {
+    const suffix = lang === 'zh' ? '' : '-en';
+    const extra: Partial<FrameSpec> = {
+      themes: ['light', 'dark'],
+      fixtures: settingsFixtures({}, lang === 'en' ? { copy: copyFor(en) } : {}),
+    };
+    return [
+      rebind(
+        `rebind-renewed-elsewhere${suffix}`,
+        `重新绑定 · 另一份拷贝接走了远程访问：提示原因，在按钮前一行 · ${lang}`,
+        WIDE,
+        { state: 'ready', tunnelRenewedElsewhere: true },
+        {},
+        extra,
+      ),
+      rebind(
+        `rebind-renewed-elsewhere-phone${suffix}`,
+        `重新绑定 · 另一份拷贝接走了远程访问 · 375 宽 · ${lang}`,
+        { width: 375, height: 1960 },
+        { state: 'ready', tunnelRenewedElsewhere: true },
+        {},
+        extra,
+      ),
+      rebind(
+        `rebind-renewed-elsewhere-confirm${suffix}`,
+        `重新绑定 · 另一份拷贝接走了远程访问 · 确认弹窗（不含删除旧 Avibe 那一段） · ${lang}`,
+        MID,
+        { state: 'ready', tunnelRenewedElsewhere: true },
+        { rebindDialog: { kind: 'confirm' } },
+        extra,
+      ),
+      rebind(
+        `rebind-renewed-elsewhere-organization${suffix}`,
+        `重新绑定 · 组织的 Avibe 且钥匙已过时：不显示 rebindLine，只显示组织终端重新绑定说明且无按钮 · ${lang}`,
+        WIDE,
+        { state: 'ready', organization: true, tunnelRenewedElsewhere: true },
+        {},
+        extra,
+      ),
+      rebind(
+        `rebind-renewed-elsewhere-organization-phone${suffix}`,
+        `重新绑定 · 组织的 Avibe 且钥匙已过时 · 375 宽 · ${lang}`,
+        { width: 375, height: 1960 },
+        { state: 'ready', organization: true, tunnelRenewedElsewhere: true },
+        {},
+        extra,
+      ),
+    ];
+  }),
   rebind('rebind-replay-refused', '重新绑定 · 之前的一次绑定被彻底拒绝了', WIDE, { state: 'ready', replayRefused: true }),
   rebind('rebind-active-elsewhere', '重新绑定 · 被拒：那个 Avibe 15 分钟内还在另一台电脑上活跃', WIDE, { state: 'ready', refusal: { code: 'active_pairing_recent' } }),
   rebind('rebind-unexplained', '重新绑定 · 被拒，没有给原因：什么也不提供', WIDE, { state: 'ready', refusal: { code: 'binding_unavailable' } }),

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import yaml
 
 from tests.test_model_hub_runtime import _binding
+from vibe.model_hub_runtime import supervisor as supervisor_module
 from vibe.model_hub_runtime.config import render_engine_config
 from vibe.model_hub_runtime.native_responses_projection import eligible_source
 from vibe.model_hub_runtime.state import EngineStateStore
@@ -33,6 +34,11 @@ def test_instance_policy_projects_only_eligible_registrations_without_changing_o
                                     sources=[first, second], state_store=store, **kwargs)
 
     baseline = render()
+    monkeypatch.setattr(supervisor_module, "SEND_ONLY_WHAT_IS_NEW", False)
+    off = supervisor()
+    off._generation = SimpleNamespace(manifest_sha256="a" * 64)
+    assert not off.native_responses_enabled
+    monkeypatch.undo()
     on = supervisor()
     assert not on.native_responses_enabled  # override/unknown running identity
     on._generation = SimpleNamespace(manifest_sha256="a" * 64)

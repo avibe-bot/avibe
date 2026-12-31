@@ -49,7 +49,7 @@ struct TurnActivityAttributes: ActivityAttributes {
 
     init(
         agentName: String,
-        sessionTitle: String?,
+        sessionTitle: String? = nil,
         accountID: String,
         instanceOrigin: String,
         sessionID: String,
@@ -58,7 +58,10 @@ struct TurnActivityAttributes: ActivityAttributes {
         partnerAvatar: PartnerAvatar? = nil
     ) {
         self.agentName = agentName
-        self.sessionTitle = isPartner ? nil : sessionTitle
+        // Never carry a chat or topic title onto new Live Activity cards
+        // (locked or unlocked); `sessionTitle` stays on the struct solely so
+        // cards started by an older App still decode cleanly.
+        self.sessionTitle = nil
         self.accountID = accountID
         self.instanceOrigin = instanceOrigin
         self.sessionID = sessionID

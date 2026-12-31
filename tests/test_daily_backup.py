@@ -52,7 +52,9 @@ def test_a_copy_made_under_writes_and_checkpoints_is_one_committed_moment(home):
             with closing(sqlite3.connect(home, timeout=20, isolation_level=None)) as conn:
                 conn.execute("PRAGMA wal_autocheckpoint = 3")
                 number = 0
-                while not stop.is_set():
+                # A moment between two writes, as every real writer leaves one: SQLite does not queue, and whoever
+                # waits sleeps up to 100 ms between two tries. Without a gap the copy may find none for its 10 s.
+                while not stop.wait(0.001):
                     number += 1
                     conn.execute("BEGIN IMMEDIATE")
                     conn.execute("INSERT INTO pairs VALUES (?, 0)", (number,))
