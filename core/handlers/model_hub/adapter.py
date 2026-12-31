@@ -152,6 +152,8 @@ class EngineStatus:
     last_check_iso: str | None
     host_platform: str | None = None
     error_key: str | None = None
+    error_reason: str | None = None
+    download_progress: Mapping[str, int] | None = None
     manifest: Mapping[str, Any] | None = None
     committed_release: str | None = None
     running_release: str | None = None
