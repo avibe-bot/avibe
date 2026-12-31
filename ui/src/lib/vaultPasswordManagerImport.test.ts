@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { MAX_VAULT_FIELDS, VAULT_FIELD_PATTERN } from './vaultFields';
 import {
   disposeParsedImport,
-  MAX_IMPORT_BATCH_ITEMS,
+  importedItemTags,
   MAX_IMPORT_FILE_BYTES,
   normalizeImportTag,
   normalizeImportTags,
@@ -12,7 +12,6 @@ import {
   parsePasswordManagerImportFile,
   PasswordManagerImportError,
   resolveImportConflicts,
-  type ImportConflictStrategy,
 } from './vaultPasswordManagerImport';
 import * as vaultTotp from './vaultTotp';
 
@@ -21,6 +20,15 @@ const SYNTHETIC_BASE32_SEED = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
 const SYNTHETIC_TOTP_URI = `otpauth://totp/Example:demo@example.test?secret=${SYNTHETIC_BASE32_SEED}&issuer=Example`;
 
 const SECRET_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+// Not keys: the armour lines are put together here so that no scanner reads this file as holding one.
+const armoured = (kind: string, body: string) =>
+  [`-----BEGIN ${kind}PRIVATE KEY-----`, body, `-----END ${kind}PRIVATE KEY-----`, ''].join('\n');
+const SYNTHETIC_OPENSSH_KEY = armoured('OPENSSH ', 'SYNTHETIC-NOT-A-KEY-LINE-1\nSYNTHETIC-NOT-A-KEY-LINE-2');
+const SYNTHETIC_PKCS8_KEY = armoured('', 'SYNTHETIC-NOT-A-KEY-PKCS8');
+const SYNTHETIC_PUBLIC_KEY = 'ssh-ed25519 AAAASYNTHETICNOTAKEY deploy@example.test';
+// The card networks' published test number.
+const SYNTHETIC_CARD_NUMBER = '4111111111111111';
 
 function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
@@ -143,7 +151,7 @@ describe('normalizeImportTag & skill: prefix blocking', () => {
 });
 
 describe('1Password .1pux parser', () => {
-  it('parses supported categories, maps encrypted notes/urls/totp, sets defaults, and explicitly reports skipped items', async () => {
+  it('parses supported categories, maps encrypted notes/urls/totp, sets defaults, reports what cannot come in and leaves deleted items out', async () => {
     const archive = build1puxArchive(
       {
         accounts: [
@@ -254,14 +262,65 @@ describe('1Password .1pux parser', () => {
                       ],
                     },
                   },
-                  // Skipped items:
-                  { state: 'archived', categoryUuid: '001', overview: { title: 'Old Login' }, details: {} },
-                  { state: 'active', trashed: true, categoryUuid: '001', overview: { title: 'Trashed Login' }, details: {} },
-                  { state: 'active', categoryUuid: '002', overview: { title: 'Visa Card' }, details: {} },
+                  // Archived is kept: listed like any other, with the tag `archived`.
+                  {
+                    state: 'archived',
+                    categoryUuid: '001',
+                    overview: { title: 'Old Login', tags: ['Work Team'] },
+                    details: { password: 'SYNTH_OLD_PW' },
+                  },
+                  // Deleted: left out without a word, and out of the count.
+                  { state: 'active', trashed: true, categoryUuid: '001', overview: { title: 'Trashed Login' }, details: { password: 'x' } },
+                  {
+                    state: 'active',
+                    categoryUuid: '002',
+                    overview: { title: 'Visa Card' },
+                    details: {
+                      sections: [
+                        {
+                          fields: [
+                            { id: 'cardholder', title: 'cardholder name', value: { string: 'DEMO HOLDER' } },
+                            { id: 'type', title: 'type', value: { creditCardType: 'visa' } },
+                            { id: 'ccnum', title: 'number', value: { creditCardNumber: SYNTHETIC_CARD_NUMBER } },
+                            { id: 'cvv', title: 'verification number', value: { concealed: '123' } },
+                            { id: 'expiry', title: 'expiry date', value: { monthYear: 202812 } },
+                            { id: 'validFrom', title: 'valid from', value: { monthYear: 202401 } },
+                          ],
+                        },
+                      ],
+                    },
+                  },
                   { state: 'active', categoryUuid: '004', overview: { title: 'My Identity' }, details: {} },
                   { state: 'active', categoryUuid: '006', overview: { title: 'Passport PDF' }, details: {} },
                   { state: 'active', categoryUuid: '008', overview: { title: 'Checking Bank' }, details: {} },
-                  { state: 'active', categoryUuid: '114', overview: { title: 'Deploy SSH Key' }, details: {} },
+                  {
+                    state: 'active',
+                    categoryUuid: '114',
+                    overview: { title: 'Deploy SSH Key' },
+                    details: {
+                      sections: [
+                        {
+                          fields: [
+                            {
+                              id: 'private_key',
+                              title: 'private key',
+                              value: {
+                                sshKey: {
+                                  privateKey: SYNTHETIC_PKCS8_KEY,
+                                  metadata: {
+                                    privateKey: SYNTHETIC_OPENSSH_KEY,
+                                    publicKey: SYNTHETIC_PUBLIC_KEY,
+                                    fingerprint: 'SHA256:synthetic-fingerprint',
+                                    keyType: 'ed25519',
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  },
                   { state: 'active', categoryUuid: '115', overview: { title: 'Solana Seed' }, details: {} },
                   {
                     state: 'active',
@@ -286,8 +345,12 @@ describe('1Password .1pux parser', () => {
 
     const parsed = await parsePasswordManagerImportBytes('1password-export.1pux', archive);
     expect(parsed.format).toBe('onepassword_1pux');
-    expect(parsed.exceedsBatchLimit).toBe(false);
-    expect(parsed.items).toHaveLength(7);
+    expect(parsed.sourceTag).toBe('1password');
+    expect(parsed).not.toHaveProperty('exceedsBatchLimit');
+    expect(parsed.items).toHaveLength(10);
+    // 17 in the file, one of them deleted.
+    expect(parsed.totalCount).toBe(16);
+    expect(parsed.items.length + parsed.skipped.length).toBe(parsed.totalCount);
 
     const login = parsed.items[0];
     expect(login.suggestedName).toBe('EXAMPLE_APP');
@@ -321,14 +384,40 @@ describe('1Password .1pux parser', () => {
     expect(parsed.items[6].category).toBe('api_credential');
     expect(parsed.items[6].defaultField).toBe('credential');
 
+    const archived = parsed.items[7];
+    expect(archived.title).toBe('Old Login');
+    expect(archived.tags).toEqual(['work-team', 'archived']);
+
+    const card = parsed.items[8];
+    expect(card.category).toBe('payment_card');
+    expect(card.suggestedName).toBe('VISA_CARD');
+    expect(card.defaultField).toBe('number');
+    expect(card.fieldTypes).toEqual({});
+    expect(card.fields.map((f) => [f.fieldName, f.value])).toEqual([
+      ['number', SYNTHETIC_CARD_NUMBER],
+      ['expiry', '12/2028'],
+      ['cvv', '123'],
+      ['holder', 'DEMO HOLDER'],
+      ['type', 'visa'],
+      ['valid_from', '01/2024'],
+    ]);
+
+    const sshKey = parsed.items[9];
+    expect(sshKey.category).toBe('ssh_key');
+    expect(sshKey.suggestedName).toBe('DEPLOY_SSH_KEY');
+    expect(sshKey.defaultField).toBe('private_key');
+    // The OpenSSH form is the one kept, with its line breaks.
+    expect(sshKey.fields.map((f) => [f.fieldName, f.value])).toEqual([
+      ['private_key', SYNTHETIC_OPENSSH_KEY],
+      ['public_key', SYNTHETIC_PUBLIC_KEY],
+      ['fingerprint', 'SHA256:synthetic-fingerprint'],
+    ]);
+
+    expect(parsed.items.some((item) => item.title === 'Trashed Login')).toBe(false);
     expect(parsed.skipped.map((s) => [s.title, s.reason])).toEqual([
-      ['Old Login', 'trashed_or_archived'],
-      ['Trashed Login', 'trashed_or_archived'],
-      ['Visa Card', 'unsupported_category'],
       ['My Identity', 'unsupported_category'],
       ['Passport PDF', 'unsupported_category'],
       ['Checking Bank', 'unsupported_category'],
-      ['Deploy SSH Key', 'dedicated_key_flow'],
       ['Solana Seed', 'dedicated_key_flow'],
       ['Passkey Only Site', 'dedicated_key_flow'],
       ['Empty Note', 'empty'],
@@ -337,17 +426,22 @@ describe('1Password .1pux parser', () => {
 });
 
 describe('1Password .csv parser', () => {
-  it('handles UTF-8 BOM, multiline quoted notes, TOTP, tags, archived rows, and custom columns', async () => {
+  it('handles UTF-8 BOM, multiline quoted notes, TOTP, tags, archived and deleted rows, and custom columns', async () => {
     const csv = [
-      '\uFEFFTitle,Username,Password,OTPAuth,URL,Notes,Type,Tags,Archived,Environment',
-      `"Portal Demo",alice,"SYNTH_PW_01","${SYNTHETIC_TOTP_URI}",https://portal.example.test,"Line 1\nLine 2",Login,"skill:ops; Team Alpha",false,staging`,
-      'Archived One,bob,SYNTH_PW_02,,https://old.example.test,,Login,,true,',
-      'SSH Item,,,,,,SSH Key,,,',
+      '\uFEFFTitle,Username,Password,OTPAuth,URL,Notes,Type,Tags,Archived,Trashed,Environment',
+      `"Portal Demo",alice,"SYNTH_PW_01","${SYNTHETIC_TOTP_URI}",https://portal.example.test,"Line 1\nLine 2",Login,"skill:ops; Team Alpha",false,false,staging`,
+      'Archived One,bob,SYNTH_PW_02,,https://old.example.test,,Login,Team Alpha,true,false,',
+      'Deleted One,eve,SYNTH_PW_03,,https://gone.example.test,,Login,,false,true,',
+      'SSH Item,,,,,,SSH Key,,,,',
+      'Card Item,,,,,,Credit Card,,,,',
     ].join('\n');
 
     const parsed = await parsePasswordManagerImportBytes('1p-export.csv', new TextEncoder().encode(csv));
     expect(parsed.format).toBe('onepassword_csv');
-    expect(parsed.items).toHaveLength(1);
+    expect(parsed.sourceTag).toBe('1password');
+    expect(parsed.items).toHaveLength(2);
+    // Five rows, one of them deleted.
+    expect(parsed.totalCount).toBe(4);
 
     const item = parsed.items[0];
     expect(item.suggestedName).toBe('PORTAL_DEMO');
@@ -357,9 +451,12 @@ describe('1Password .csv parser', () => {
     expect(item.fieldTypes).toEqual({ totp: 'totp' });
     expect(item.fields.find((f) => f.fieldName === 'notes')?.value).toBe('Line 1\nLine 2');
     expect(item.fields.find((f) => f.fieldName === 'environment')?.value).toBe('staging');
+    expect(parsed.items[1].title).toBe('Archived One');
+    expect(parsed.items[1].tags).toEqual(['team-alpha', 'archived']);
+    // A CSV export has no column for a key or a card's number.
     expect(parsed.skipped.map((s) => [s.title, s.reason])).toEqual([
-      ['Archived One', 'trashed_or_archived'],
-      ['SSH Item', 'dedicated_key_flow'],
+      ['SSH Item', 'unsupported_category'],
+      ['Card Item', 'unsupported_category'],
     ]);
   });
 });
@@ -384,7 +481,7 @@ describe('Bitwarden .json parser', () => {
     );
   });
 
-  it('parses personal & org Bitwarden JSON, folders/collections as safe tags, custom fields, passkeys, and skips', async () => {
+  it('parses personal & org Bitwarden JSON, folders/collections as safe tags, custom fields, passkeys, cards, SSH keys, and skips', async () => {
     const payload = {
       encrypted: false,
       folders: [
@@ -440,9 +537,32 @@ describe('Bitwarden .json parser', () => {
           notes: 'Synthetic recovery text',
           deletedDate: null,
         },
-        { id: 'i4', type: 3, name: 'Corp Card', deletedDate: null },
+        {
+          id: 'i4',
+          type: 3,
+          name: 'Corp Card',
+          deletedDate: null,
+          card: {
+            cardholderName: 'DEMO HOLDER',
+            brand: 'Visa',
+            number: SYNTHETIC_CARD_NUMBER,
+            expMonth: '3',
+            expYear: '2029',
+            code: '321',
+          },
+        },
         { id: 'i5', type: 4, name: 'Passport ID', deletedDate: null },
-        { id: 'i6', type: 5, name: 'Prod SSH', deletedDate: null },
+        {
+          id: 'i6',
+          type: 5,
+          name: 'Prod SSH',
+          deletedDate: null,
+          sshKey: {
+            privateKey: SYNTHETIC_OPENSSH_KEY,
+            publicKey: SYNTHETIC_PUBLIC_KEY,
+            keyFingerprint: 'SHA256:synthetic-fingerprint',
+          },
+        },
         { id: 'i7', type: 1, name: 'Deleted Login', deletedDate: '2026-10-01T00:00:00Z', login: { password: 'x' } },
       ],
     };
@@ -452,7 +572,10 @@ describe('Bitwarden .json parser', () => {
       new TextEncoder().encode(JSON.stringify(payload)),
     );
     expect(parsed.format).toBe('bitwarden_json');
-    expect(parsed.items).toHaveLength(2);
+    expect(parsed.sourceTag).toBe('bitwarden');
+    expect(parsed.items).toHaveLength(4);
+    // Seven in the file, one of them deleted.
+    expect(parsed.totalCount).toBe(6);
 
     const gh = parsed.items[0];
     expect(gh.suggestedName).toBe('GITHUB_DEMO');
@@ -472,12 +595,30 @@ describe('Bitwarden .json parser', () => {
     expect(parsed.items[1].category).toBe('secure_note');
     expect(parsed.items[1].defaultField).toBe('notes');
 
+    const card = parsed.items[2];
+    expect(card.category).toBe('payment_card');
+    expect(card.suggestedName).toBe('CORP_CARD');
+    expect(card.defaultField).toBe('number');
+    expect(card.fields.map((f) => [f.fieldName, f.value])).toEqual([
+      ['number', SYNTHETIC_CARD_NUMBER],
+      ['expiry', '03/2029'],
+      ['cvv', '321'],
+      ['holder', 'DEMO HOLDER'],
+      ['brand', 'Visa'],
+    ]);
+
+    const sshKey = parsed.items[3];
+    expect(sshKey.category).toBe('ssh_key');
+    expect(sshKey.defaultField).toBe('private_key');
+    expect(sshKey.fields.map((f) => [f.fieldName, f.value])).toEqual([
+      ['private_key', SYNTHETIC_OPENSSH_KEY],
+      ['public_key', SYNTHETIC_PUBLIC_KEY],
+      ['fingerprint', 'SHA256:synthetic-fingerprint'],
+    ]);
+
     expect(parsed.skipped.map((s) => [s.title, s.reason])).toEqual([
       ['Passkey Only Account', 'dedicated_key_flow'],
-      ['Corp Card', 'unsupported_category'],
       ['Passport ID', 'unsupported_category'],
-      ['Prod SSH', 'dedicated_key_flow'],
-      ['Deleted Login', 'trashed_or_archived'],
     ]);
   });
 });
@@ -510,7 +651,7 @@ describe('Bitwarden .csv parser', () => {
   });
 });
 
-describe('TOTP validation, fallback, disposal, field caps, conflicts, batch limits & error union', () => {
+describe('TOTP validation, fallback, disposal, field caps, names, same-name rule & error union', () => {
   it('validates TOTP candidates, disposes every ParsedTotpSpec immediately, and falls back to encrypted secret on unsupported schemes', async () => {
     const disposeSpy = vi.spyOn(vaultTotp, 'disposeTotpSpec');
     try {
@@ -618,7 +759,51 @@ describe('TOTP validation, fallback, disposal, field caps, conflicts, batch limi
     }
   });
 
-  it('resolves conflicts ONLY with skip (default) or rename across existing Vault and sibling batch names (case-insensitive)', () => {
+  it('names an item from the main part of its site only when its title gives no name', async () => {
+    const login = (name: string, uri: string | null) => ({
+      type: 1,
+      name,
+      login: { password: 'SYNTH_PW', uris: uri ? [{ uri }] : [] },
+    });
+    const payload = {
+      encrypted: false,
+      items: [
+        login('阿里云 主账号', 'https://signin.aliyun.com/login.htm?callback=https%3A%2F%2Fprivate.example.test'),
+        login('阿里云 子账号', 'https://ram.console.aliyun.com/users/secret-user'),
+        login('淘宝', 'login.taobao.com/member/login.jhtml'),
+        login('英国银行', 'https://online.example.co.uk/accounts/12345678'),
+        login('GitHub 工作', 'https://enterprise.example.test'),
+        login('路由器', 'http://192.168.1.1/admin'),
+        login('本机', 'http://localhost:8080/'),
+        login('安卓应用', 'androidapp://com.example.app'),
+        login('中文域名', 'https://www.xn--fiq228c5hs.com/'),
+        login('没有网址', null),
+      ],
+    };
+
+    const parsed = await parsePasswordManagerImportBytes('names.json', new TextEncoder().encode(JSON.stringify(payload)));
+    expect(parsed.items.map((i) => i.suggestedName)).toEqual([
+      'ALIYUN',
+      'ALIYUN_2',
+      'TAOBAO',
+      'EXAMPLE',
+      // A title with a Latin letter stays the source of the name.
+      'GITHUB',
+      // No main domain to take: an address, a single label, another scheme, punycode, nothing at all.
+      'IMPORTED_LOGIN_1',
+      'IMPORTED_LOGIN_2',
+      'IMPORTED_LOGIN_3',
+      'IMPORTED_LOGIN_4',
+      'IMPORTED_LOGIN_5',
+    ]);
+    // Nothing of a subdomain, a path or a query reaches the name, which is not sealed.
+    for (const item of parsed.items) {
+      expect(item.suggestedName).not.toMatch(/SIGNIN|RAM|CONSOLE|LOGIN_HTM|CALLBACK|PRIVATE|SECRET|MEMBER|ONLINE|ACCOUNTS|12345678|ADMIN/);
+      expect(SECRET_NAME_PATTERN.test(item.suggestedName)).toBe(true);
+    }
+  });
+
+  it('never overwrites a name the Vault has: it marks it and gives the next free name', () => {
     const batch = [
       { id: '1', suggestedName: 'GITHUB' },
       { id: '2', suggestedName: 'GITHUB_2' },
@@ -627,31 +812,35 @@ describe('TOTP validation, fallback, disposal, field caps, conflicts, batch limi
     ];
     const existing = ['GitHub', 'STRIPE_2'];
 
-    // Default strategy is 'skip'
-    const skipped = resolveImportConflicts(batch, existing);
-    expect(skipped.map((r) => [r.itemId, r.action, r.resolvedName, r.conflict?.kind ?? null])).toEqual([
-      ['1', 'skip', 'GITHUB', 'case'],
-      ['2', 'import', 'GITHUB_2', null],
-      ['3', 'import', 'STRIPE', null],
-      ['4', 'skip', 'stripe', 'case'],
+    // Against the Vault's names and the items before it, without regard to case.
+    const resolved = resolveImportConflicts(batch, existing);
+    expect(resolved.map((r) => [r.itemId, r.originalName, r.resolvedName, r.conflict?.kind ?? null])).toEqual([
+      ['1', 'GITHUB', 'GITHUB_2', 'case'],
+      ['2', 'GITHUB_2', 'GITHUB_2_2', 'taken'],
+      ['3', 'STRIPE', 'STRIPE', null],
+      ['4', 'stripe', 'stripe_3', 'case'],
     ]);
+    for (const resolution of resolved) {
+      expect(resolution).not.toHaveProperty('action');
+      expect(existing).not.toContain(resolution.resolvedName);
+    }
+    // There is no third argument that could ask for anything else.
+    expect(resolveImportConflicts.length).toBe(2);
 
-    // Rename disambiguates against existing Vault names AND previously resolved batch siblings
-    const renamed = resolveImportConflicts(batch, existing, 'rename');
-    expect(renamed.map((r) => [r.itemId, r.action, r.resolvedName])).toEqual([
-      ['1', 'rename', 'GITHUB_2'],
-      ['2', 'rename', 'GITHUB_2_2'],
-      ['3', 'import', 'STRIPE'],
-      ['4', 'rename', 'stripe_3'],
+    // A free name is left alone.
+    expect(resolveImportConflicts([{ id: '9', suggestedName: 'NEW_ONE' }], existing)).toEqual([
+      { itemId: '9', originalName: 'NEW_ONE', resolvedName: 'NEW_ONE', conflict: null },
     ]);
-
-    // Even an invalid runtime cast never overwrites — defaults safely to 'skip'
-    const forced = resolveImportConflicts(batch, existing, 'overwrite' as unknown as ImportConflictStrategy);
-    expect(forced[0].action).toBe('skip');
   });
 
-  it('parses all items past MAX_IMPORT_BATCH_ITEMS (200), exposes exceedsBatchLimit, and clears secrets via disposeParsedImport', async () => {
-    const items = Array.from({ length: MAX_IMPORT_BATCH_ITEMS + 5 }, (_, idx) => ({
+  it('tags every item with its source first, once', () => {
+    expect(importedItemTags({ sourceTag: '1password' }, { tags: ['work', 'infra'] })).toEqual(['1password', 'work', 'infra']);
+    expect(importedItemTags({ sourceTag: 'bitwarden' }, { tags: ['work', 'bitwarden'] })).toEqual(['bitwarden', 'work']);
+    expect(importedItemTags({ sourceTag: 'bitwarden' }, { tags: [] })).toEqual(['bitwarden']);
+  });
+
+  it('takes an export of any size whole, and clears secrets via disposeParsedImport', async () => {
+    const items = Array.from({ length: 1205 }, (_, idx) => ({
       type: 1,
       name: `Service ${idx + 1}`,
       login: { username: `u${idx}`, password: `SYNTH_LONG_PASSWORD_VALUE_${idx}` },
@@ -661,8 +850,9 @@ describe('TOTP validation, fallback, disposal, field caps, conflicts, batch limi
       'large.json',
       new TextEncoder().encode(JSON.stringify({ encrypted: false, items })),
     );
-    expect(parsed.items).toHaveLength(MAX_IMPORT_BATCH_ITEMS + 5);
-    expect(parsed.exceedsBatchLimit).toBe(true);
+    expect(parsed.items).toHaveLength(1205);
+    expect(parsed.totalCount).toBe(1205);
+    expect(parsed).not.toHaveProperty('exceedsBatchLimit');
     expect(parsed.items[0].fields[1].value).toBe('SYNTH_LONG_PASSWORD_VALUE_0');
 
     disposeParsedImport(parsed);
@@ -702,6 +892,14 @@ describe('TOTP validation, fallback, disposal, field caps, conflicts, batch limi
     );
     await expectImportError(
       parsePasswordManagerImportBytes('empty.json', new TextEncoder().encode(JSON.stringify({ encrypted: false, items: [] }))),
+      'empty_export',
+    );
+    // A file that holds nothing but deleted items has nothing to import.
+    await expectImportError(
+      parsePasswordManagerImportBytes(
+        'deleted-only.json',
+        new TextEncoder().encode(JSON.stringify({ encrypted: false, items: [{ type: 1, name: 'Gone', deletedDate: '2026-10-01T00:00:00Z', login: { password: 'x' } }] })),
+      ),
       'empty_export',
     );
     await expectImportError(

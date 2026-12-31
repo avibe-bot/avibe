@@ -10,8 +10,17 @@
  *   any `skill:` prefix (case-insensitive, including nested `skill:skill:foo`).
  * - TOTP candidates are validated with `parseTotpInput` and immediately disposed via `disposeTotpSpec`.
  *   Unsupported schemes (`steam://`, `otpauth://hotp/...`, malformed) fall back to regular encrypted `'secret'`.
- * - Conflict resolution supports ONLY `'skip'` (default) and `'rename'` (`_2`, `_3`, ...); no overwrite mode.
- * - Skipped items are always reported explicitly in `skipped[]` and never silently dropped.
+ * - A name the Vault already has is never overwritten: `resolveImportConflicts` marks it and gives the
+ *   next free name (`_2`, `_3`, ...), under which the item comes in only if the person takes it anyway.
+ * - An item that cannot be imported is always reported in `skipped[]`. The one exception is an item
+ *   deleted in its source: nobody expects it back, so it is left out and not counted in `totalCount`.
+ *   An archived item is not deleted: it is listed like any other and carries the tag `archived`.
+ * - An SSH key is an ordinary item with the fields `private_key`, `public_key` and `fingerprint`; a
+ *   payment card is one with `number`, `expiry`, `cvv` and `holder`.
+ * - A secret's name is not sealed. It comes from the item's title; only when the title has no Latin
+ *   letter or digit does it come from the main part of the site's domain (`aliyun` of
+ *   `signin.aliyun.com`), never from a subdomain, a path or a query.
+ * - There is no limit to how many items one import takes; the caller saves them one by one.
  */
 
 import Papa from 'papaparse';
@@ -28,8 +37,6 @@ import {
 
 export { MAX_IMPORT_FILE_BYTES, MAX_UNCOMPRESSED_EXPORT_BYTES };
 
-export const MAX_IMPORT_BATCH_ITEMS = 200;
-
 const MAX_FIELD_NAME_LEN = 64;
 const MAX_SECRET_NAME_BASE_LEN = 64;
 const MAX_TAG_LEN = 64;
@@ -40,18 +47,22 @@ export type PasswordManagerSourceFormat =
   | 'bitwarden_json'
   | 'bitwarden_csv';
 
+/** The tag that marks where an import came from, so the batch can be found again in the Vault. */
+export type ImportSourceTag = '1password' | 'bitwarden';
+
 export type ImportCategory =
   | 'login'
   | 'secure_note'
   | 'password'
   | 'database'
   | 'server'
-  | 'api_credential';
+  | 'api_credential'
+  | 'ssh_key'
+  | 'payment_card';
 
 export type ImportFieldType = 'secret' | 'totp';
 
 export type ImportSkipReason =
-  | 'trashed_or_archived'
   | 'dedicated_key_flow'
   | 'unsupported_category'
   | 'empty';
@@ -130,17 +141,19 @@ export type ParsedPasswordManagerImport = {
   format: PasswordManagerSourceFormat;
   items: ParsedImportItem[];
   skipped: SkippedImportItem[];
+  /** `items` and `skipped` together. Items deleted in the source are not among them. */
   totalCount: number;
-  exceedsBatchLimit: boolean;
+  /** The tag every item of this import is saved with (see `importedItemTags`). */
+  sourceTag: ImportSourceTag;
 };
-
-export type ImportConflictStrategy = 'skip' | 'rename';
 
 export type ImportConflictResolution = {
   itemId: string;
+  /** The name the person sees for the item. */
   originalName: string;
+  /** The name it is saved under: `originalName`, or the next free `_2`, `_3`, ... when that is taken. */
   resolvedName: string;
-  action: 'import' | 'skip' | 'rename';
+  /** Why `originalName` is taken, or `null` when it is free. */
   conflict: NameIssue | null;
 };
 
@@ -163,6 +176,8 @@ type RawFieldCandidate = {
 };
 
 const CATEGORY_FALLBACK_NAMES: Record<ImportCategory, string> = {
+  ssh_key: 'IMPORTED_SSH_KEY',
+  payment_card: 'IMPORTED_CARD',
   login: 'IMPORTED_LOGIN',
   secure_note: 'IMPORTED_NOTE',
   password: 'IMPORTED_PASSWORD',
@@ -306,18 +321,57 @@ function normalizeImportFieldName(rawKey: string, used: ReadonlySet<string>): st
   return unique;
 }
 
-/** Derive a valid `^[A-Za-z_][A-Za-z0-9_]*$` secret name unique case-insensitively across the batch. */
+/** Second-level labels that are part of a public suffix under a two-letter country code (`example.co.uk`). */
+const COUNTRY_SECOND_LEVEL_LABELS = new Set(['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'or', 'ne', 'go']);
+
+/**
+ * The main part of a web address's domain, as a name stem: `ALIYUN` for `https://signin.aliyun.com/a?b`.
+ * A secret's name is not sealed while the address is, so this is the one word of the address that may
+ * show, and only for an item whose title gives no name. Subdomains, paths, queries, ports, IP addresses,
+ * single-label hosts and non-web schemes give nothing.
+ */
+function mainDomainNameStem(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let host: string;
+  try {
+    const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    host = parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (!host || host.includes(':') || /^[0-9.]+$/.test(host)) return null;
+  const labels = host.split('.').filter(Boolean);
+  if (labels.length < 2) return null;
+  const tld = labels[labels.length - 1];
+  let main = labels[labels.length - 2];
+  if (labels.length >= 3 && tld.length === 2 && COUNTRY_SECOND_LEVEL_LABELS.has(main)) {
+    main = labels[labels.length - 3];
+  }
+  // A punycode label would read as noise, not as the site's name.
+  if (main.startsWith('xn--')) return null;
+  const stem = main.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase();
+  return stem || null;
+}
+
+/**
+ * Derive a valid `^[A-Za-z_][A-Za-z0-9_]*$` secret name unique case-insensitively across the batch:
+ * from the title, or, when the title has no Latin letter or digit, from `siteStem` (see `mainDomainNameStem`).
+ */
 function suggestBatchSecretName(
   title: string,
   category: ImportCategory,
   usedLower: Set<string>,
+  siteStem: string | null = null,
 ): string {
-  const ascii = title
+  const fromTitle = title
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^A-Za-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .toUpperCase();
+  const ascii = fromTitle || siteStem || '';
 
   if (!ascii) {
     const fallbackBase = CATEGORY_FALLBACK_NAMES[category];
@@ -408,7 +462,74 @@ function chooseDefaultField(category: ImportCategory, fields: readonly ParsedImp
   if (category === 'secure_note' && hasField('notes')) {
     return 'notes';
   }
+  if (category === 'ssh_key' && hasField('private_key')) {
+    return 'private_key';
+  }
+  if (category === 'payment_card' && hasField('number')) {
+    return 'number';
+  }
   return fields[0].fieldName;
+}
+
+/**
+ * The fields of an SSH key item. The private key is stored as the export gives it, line breaks and all;
+ * the OpenSSH form is preferred where the export carries both, since that is what `ssh-add` reads.
+ */
+function sshKeyFieldCandidates(key: {
+  privateKeys: readonly unknown[];
+  publicKey: unknown;
+  fingerprint: unknown;
+}): RawFieldCandidate[] {
+  const privateKeys = key.privateKeys.map(asNonEmptyString).filter((value): value is string => value !== null);
+  const privateKey = privateKeys.find((value) => value.includes('BEGIN OPENSSH PRIVATE KEY')) ?? privateKeys[0];
+  const publicKey = asNonEmptyString(key.publicKey);
+  const fingerprint = asNonEmptyString(key.fingerprint);
+  const candidates: RawFieldCandidate[] = [];
+  if (privateKey) candidates.push({ rawKey: 'private_key', sourceLabel: 'private key', value: privateKey, coreField: true });
+  if (publicKey) candidates.push({ rawKey: 'public_key', sourceLabel: 'public key', value: publicKey, coreField: true });
+  if (fingerprint) candidates.push({ rawKey: 'fingerprint', sourceLabel: 'fingerprint', value: fingerprint, coreField: true });
+  return candidates;
+}
+
+/** The tag an item archived in its source is listed with. Archived is kept, not deleted. */
+const ARCHIVED_TAG = 'archived';
+
+/** A payment card's fields come first and in this order, whatever order the export has them in. */
+const CARD_FIELD_ORDER = ['number', 'expiry', 'cvv', 'holder'];
+
+/** 1Password's own ids of a card's fields, and the names they are saved under. */
+const ONEPASSWORD_CARD_FIELD_NAMES: Record<string, string> = {
+  ccnum: 'number',
+  expiry: 'expiry',
+  cvv: 'cvv',
+  cardholder: 'holder',
+};
+
+function orderCardFields(candidates: readonly RawFieldCandidate[]): RawFieldCandidate[] {
+  const rank = (candidate: RawFieldCandidate) => {
+    const index = candidate.coreField ? CARD_FIELD_ORDER.indexOf(candidate.rawKey) : -1;
+    return index < 0 ? CARD_FIELD_ORDER.length : index;
+  };
+  // Array.prototype.sort is stable: the other fields keep the export's order.
+  return [...candidates].sort((a, b) => rank(a) - rank(b));
+}
+
+/** `12/2026` from 1Password's `monthYear` number (`202612`); anything else as it stands. */
+function formatMonthYear(monthYear: number): string {
+  const year = Math.trunc(monthYear / 100);
+  const month = monthYear % 100;
+  if (!Number.isInteger(monthYear) || year < 1000 || year > 9999 || month < 1 || month > 12) {
+    return String(monthYear);
+  }
+  return `${String(month).padStart(2, '0')}/${year}`;
+}
+
+/** `12/2026` from Bitwarden's separate month and year; what there is when one of them is missing. */
+function joinCardExpiry(rawMonth: unknown, rawYear: unknown): string {
+  const month = asTrimmedString(rawMonth);
+  const year = asTrimmedString(rawYear);
+  const paddedMonth = /^[0-9]$/.test(month) ? `0${month}` : month;
+  return [paddedMonth, year].filter(Boolean).join('/');
 }
 
 function isPasskeyOnlyRemaining(candidates: readonly RawFieldCandidate[]): boolean {
@@ -490,7 +611,13 @@ function finalizeParsedItem(params: {
     warnings.add('fields_truncated');
   }
 
-  const suggestedName = suggestBatchSecretName(params.title, params.category, params.usedNamesLower);
+  const firstAddress = nonEmpty.find((candidate) => candidate.coreField && candidate.rawKey === 'url');
+  const suggestedName = suggestBatchSecretName(
+    params.title,
+    params.category,
+    params.usedNamesLower,
+    firstAddress ? mainDomainNameStem(firstAddress.value) : null,
+  );
   const defaultField = chooseDefaultField(params.category, fields);
 
   return {
@@ -543,7 +670,8 @@ function resolveOnePasswordCategory(rawCategory: string): CategoryResolution {
     case '114':
     case 'ssh key':
     case 'sshkey':
-      return { kind: 'skip', reason: 'dedicated_key_flow', sourceCategory: trimmed || 'SSH Key' };
+      return { kind: 'import', category: 'ssh_key', sourceCategory: trimmed || 'SSH Key' };
+
     case '115':
     case 'crypto wallet':
     case 'cryptowallet':
@@ -554,7 +682,8 @@ function resolveOnePasswordCategory(rawCategory: string): CategoryResolution {
     case 'credit card':
     case 'creditcard':
     case 'card':
-      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Credit Card' };
+      return { kind: 'import', category: 'payment_card', sourceCategory: trimmed || 'Credit Card' };
+
     case '004':
     case 'identity':
       return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Identity' };
@@ -590,7 +719,7 @@ function extractOnePasswordSectionFieldValue(
     return { kind: 'value', value: rawValue.totp, explicitTotp: true };
   }
 
-  const stringKeys = ['concealed', 'string', 'url', 'email', 'phone', 'menu', 'creditCardType', 'gender'];
+  const stringKeys = ['concealed', 'string', 'url', 'email', 'phone', 'menu', 'creditCardNumber', 'creditCardType', 'gender'];
   for (const key of stringKeys) {
     const val = rawValue[key];
     if (typeof val === 'string' && val.length > 0) {
@@ -602,7 +731,7 @@ function extractOnePasswordSectionFieldValue(
     return { kind: 'value', value: String(rawValue.date) };
   }
   if (typeof rawValue.monthYear === 'number' && Number.isFinite(rawValue.monthYear)) {
-    return { kind: 'value', value: String(rawValue.monthYear) };
+    return { kind: 'value', value: formatMonthYear(rawValue.monthYear) };
   }
 
   if (isRecord(rawValue.address)) {
@@ -643,6 +772,9 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
 
       for (const rawItem of vault.items) {
         if (!isRecord(rawItem)) continue;
+        // The format knows the states `active` and `archived`. A deleted item is left out without a word.
+        const state = asTrimmedString(rawItem.state).toLowerCase();
+        if (rawItem.trashed === true || state === 'trashed' || state === 'deleted') continue;
         totalRawItems += 1;
 
         const overview = isRecord(rawItem.overview) ? rawItem.overview : {};
@@ -653,19 +785,6 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
           asTrimmedString(rawItem.category) ||
           asTrimmedString(rawItem.categoryName);
         const categoryResolution = resolveOnePasswordCategory(rawCategory);
-
-        const state = asTrimmedString(rawItem.state).toLowerCase();
-        const isTrashedOrInactive =
-          rawItem.trashed === true || (state.length > 0 && state !== 'active');
-        if (isTrashedOrInactive) {
-          skipped.push({
-            title,
-            sourceCategory: categoryResolution.sourceCategory,
-            reason: 'trashed_or_archived',
-            ...(sourceVault ? { sourceVault } : {}),
-          });
-          continue;
-        }
 
         if (categoryResolution.kind === 'skip') {
           skipped.push({
@@ -736,6 +855,16 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
             if (!isRecord(section) || !Array.isArray(section.fields)) continue;
             for (const secField of section.fields) {
               if (!isRecord(secField)) continue;
+              if (isRecord(secField.value) && isRecord(secField.value.sshKey)) {
+                const sshKey = secField.value.sshKey;
+                const metadata = isRecord(sshKey.metadata) ? sshKey.metadata : {};
+                rawFields.push(...sshKeyFieldCandidates({
+                  privateKeys: [metadata.privateKey, sshKey.privateKey],
+                  publicKey: metadata.publicKey ?? sshKey.publicKey,
+                  fingerprint: metadata.fingerprint ?? sshKey.fingerprint,
+                }));
+                continue;
+              }
               const extracted = extractOnePasswordSectionFieldValue(secField.value);
               if (extracted.kind === 'passkey') {
                 hasSkippedPasskey = true;
@@ -747,6 +876,14 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
               const rawId = asTrimmedString(secField.id);
               const titleLower = rawTitle.toLowerCase();
               const idLower = rawId.toLowerCase();
+              const cardFieldName =
+                categoryResolution.category === 'payment_card' && Object.hasOwn(ONEPASSWORD_CARD_FIELD_NAMES, idLower)
+                  ? ONEPASSWORD_CARD_FIELD_NAMES[idLower]
+                  : null;
+              if (cardFieldName) {
+                rawFields.push({ rawKey: cardFieldName, sourceLabel: rawTitle || rawId, value: extracted.value, coreField: true });
+                continue;
+              }
               let rawKey: string;
               if (
                 extracted.explicitTotp &&
@@ -772,6 +909,7 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
         const rawTags = Array.isArray(overview.tags)
           ? overview.tags.filter((tag): tag is string => typeof tag === 'string')
           : [];
+        if (state === 'archived') rawTags.push(ARCHIVED_TAG);
 
         const outcome = finalizeParsedItem({
           index: items.length + 1,
@@ -780,7 +918,7 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
           sourceCategory: categoryResolution.sourceCategory,
           sourceVault,
           rawTags,
-          rawFields,
+          rawFields: categoryResolution.category === 'payment_card' ? orderCardFields(rawFields) : rawFields,
           hasSkippedPasskey,
           usedNamesLower,
         });
@@ -800,10 +938,10 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
 
   return {
     format: 'onepassword_1pux',
+    sourceTag: '1password',
     items,
     skipped,
     totalCount: totalRawItems,
-    exceedsBatchLimit: items.length > MAX_IMPORT_BATCH_ITEMS,
   };
 }
 
@@ -866,33 +1004,23 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
 
   for (const rawItem of root.items) {
     if (!isRecord(rawItem)) continue;
+    // Bitwarden leaves its trash out of an export; an item that says it was deleted is left out here too.
+    if (rawItem.deletedDate != null && rawItem.deletedDate !== '') continue;
     totalRawItems += 1;
 
     const title = asTrimmedString(rawItem.name);
     const typeNum = typeof rawItem.type === 'number' ? rawItem.type : -1;
     const sourceCategory = bitwardenTypeLabel(typeNum);
 
-    if (rawItem.deletedDate != null && rawItem.deletedDate !== '') {
-      skipped.push({
-        title,
-        sourceCategory,
-        reason: 'trashed_or_archived',
-      });
-      continue;
-    }
-
     let category: ImportCategory;
     if (typeNum === 1) {
       category = 'login';
     } else if (typeNum === 2) {
       category = 'secure_note';
+    } else if (typeNum === 3) {
+      category = 'payment_card';
     } else if (typeNum === 5) {
-      skipped.push({
-        title,
-        sourceCategory,
-        reason: 'dedicated_key_flow',
-      });
-      continue;
+      category = 'ssh_key';
     } else {
       skipped.push({
         title,
@@ -941,6 +1069,29 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
       }
     }
 
+    if (typeNum === 3 && isRecord(rawItem.card)) {
+      const card = rawItem.card;
+      const cardFields: Array<[string, string]> = [
+        ['number', asTrimmedString(card.number)],
+        ['expiry', joinCardExpiry(card.expMonth, card.expYear)],
+        ['cvv', asTrimmedString(card.code)],
+        ['holder', asTrimmedString(card.cardholderName)],
+        ['brand', asTrimmedString(card.brand)],
+      ];
+      for (const [rawKey, value] of cardFields) {
+        if (value) rawFields.push({ rawKey, sourceLabel: rawKey, value, coreField: true });
+      }
+    }
+
+    if (typeNum === 5 && isRecord(rawItem.sshKey)) {
+      const sshKey = rawItem.sshKey;
+      rawFields.push(...sshKeyFieldCandidates({
+        privateKeys: [sshKey.privateKey],
+        publicKey: sshKey.publicKey,
+        fingerprint: sshKey.keyFingerprint ?? sshKey.fingerprint,
+      }));
+    }
+
     const notes = asNonEmptyString(rawItem.notes);
     if (notes) {
       rawFields.push({ rawKey: 'notes', sourceLabel: 'notes', value: notes, coreField: true });
@@ -973,6 +1124,7 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
         if (colName) rawTags.push(colName);
       }
     }
+    if (rawItem.archivedDate != null && rawItem.archivedDate !== '') rawTags.push(ARCHIVED_TAG);
 
     const outcome = finalizeParsedItem({
       index: items.length + 1,
@@ -998,10 +1150,10 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
 
   return {
     format: 'bitwarden_json',
+    sourceTag: 'bitwarden',
     items,
     skipped,
     totalCount: totalRawItems,
-    exceedsBatchLimit: items.length > MAX_IMPORT_BATCH_ITEMS,
   };
 }
 
@@ -1154,7 +1306,8 @@ function parseBitwardenCsvRows(headers: readonly string[], dataRows: readonly st
       category = 'secure_note';
       sourceCategory = 'Secure Note';
     } else if (rawType === 'sshkey' || rawType === 'ssh key' || rawType === 'ssh_key') {
-      skipped.push({ title, sourceCategory: 'SSH Key', reason: 'dedicated_key_flow' });
+      // A CSV export has no column for the key itself; the JSON export has.
+      skipped.push({ title, sourceCategory: 'SSH Key', reason: 'unsupported_category' });
       continue;
     } else {
       skipped.push({
@@ -1231,10 +1384,10 @@ function parseBitwardenCsvRows(headers: readonly string[], dataRows: readonly st
 
   return {
     format: 'bitwarden_csv',
+    sourceTag: 'bitwarden',
     items,
     skipped,
     totalCount: dataRows.length,
-    exceedsBatchLimit: items.length > MAX_IMPORT_BATCH_ITEMS,
   };
 }
 
@@ -1270,6 +1423,7 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
   const items: ParsedImportItem[] = [];
   const skipped: SkippedImportItem[] = [];
   const usedNamesLower = new Set<string>();
+  let totalRows = 0;
 
   for (const row of dataRows) {
     const getFirst = (names: readonly string[]): string => {
@@ -1282,6 +1436,10 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
       return '';
     };
 
+    // A deleted item is left out without a word.
+    if (isTruthyCsvFlag(getFirst(['trashed']))) continue;
+    totalRows += 1;
+
     const title = getFirst(['title']).trim();
     const rawType = getFirst(['type']).trim();
     const sourceVault = getFirst(['vault']).trim() || undefined;
@@ -1290,21 +1448,16 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
       ? resolveOnePasswordCategory(rawType)
       : { kind: 'import', category: 'login', sourceCategory: 'Login' };
 
-    if (isTruthyCsvFlag(getFirst(['archived'])) || isTruthyCsvFlag(getFirst(['trashed']))) {
+    if (
+      categoryResolution.kind === 'skip' ||
+      categoryResolution.category === 'ssh_key' ||
+      categoryResolution.category === 'payment_card'
+    ) {
+      // A CSV export has no column for an SSH key or a card's number; the .1pux export has.
       skipped.push({
         title,
         sourceCategory: categoryResolution.sourceCategory,
-        reason: 'trashed_or_archived',
-        ...(sourceVault ? { sourceVault } : {}),
-      });
-      continue;
-    }
-
-    if (categoryResolution.kind === 'skip') {
-      skipped.push({
-        title,
-        sourceCategory: categoryResolution.sourceCategory,
-        reason: categoryResolution.reason,
+        reason: categoryResolution.kind === 'skip' ? categoryResolution.reason : 'unsupported_category',
         ...(sourceVault ? { sourceVault } : {}),
       });
       continue;
@@ -1364,6 +1517,7 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
     const rawTags = rawTagsStr
       ? rawTagsStr.split(/[;,]/).map((part) => part.trim()).filter(Boolean)
       : [];
+    if (isTruthyCsvFlag(getFirst(['archived']))) rawTags.push(ARCHIVED_TAG);
 
     const effectiveCategory: ImportCategory =
       !rawType && !username && !password && !otp && seenUrls.size === 0 && Boolean(notes)
@@ -1389,12 +1543,16 @@ function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly 
     }
   }
 
+  if (totalRows === 0) {
+    throw new PasswordManagerImportError('empty_export', '1Password CSV export contains no items.');
+  }
+
   return {
     format: 'onepassword_csv',
+    sourceTag: '1password',
     items,
     skipped,
-    totalCount: dataRows.length,
-    exceedsBatchLimit: items.length > MAX_IMPORT_BATCH_ITEMS,
+    totalCount: totalRows,
   };
 }
 
@@ -1481,16 +1639,17 @@ export async function parsePasswordManagerImportFile(
 }
 
 /**
- * Resolve name conflicts against existing Vault secret names AND sibling items in the batch
- * (case-insensitive via `nameIssueAmong`). Supports ONLY `'skip'` (default) and `'rename'`.
- * There is intentionally NO overwrite mode.
+ * Give each item the name it is saved under, against the Vault's existing names AND the items before it
+ * in the list (case-insensitive via `nameIssueAmong`). A free name stays; a taken one gets the next free
+ * `_2`, `_3`, ... and `conflict` says why. Nothing here overwrites, and there is no mode that would.
+ *
+ * Pass the items that are to be saved. The review marks an item whose own name is taken and leaves it
+ * unticked; it comes in under `resolvedName` only when the person ticks it all the same.
  */
 export function resolveImportConflicts(
   items: readonly { id: string; suggestedName: string; targetName?: string }[],
   existingVaultNames: readonly string[],
-  strategy: ImportConflictStrategy = 'skip',
 ): ImportConflictResolution[] {
-  const mode: ImportConflictStrategy = strategy === 'rename' ? 'rename' : 'skip';
   const taken: string[] = [...existingVaultNames];
   const resolutions: ImportConflictResolution[] = [];
 
@@ -1498,46 +1657,28 @@ export function resolveImportConflicts(
     const originalName = (item.targetName ?? item.suggestedName).trim();
     const conflict = nameIssueAmong(originalName, taken);
 
-    if (!conflict) {
-      taken.push(originalName);
-      resolutions.push({
-        itemId: item.id,
-        originalName,
-        resolvedName: originalName,
-        action: 'import',
-        conflict: null,
-      });
-      continue;
+    let resolvedName = originalName;
+    if (conflict) {
+      let suffix = 2;
+      resolvedName = `${originalName}_${suffix}`;
+      while (nameIssueAmong(resolvedName, taken) !== null) {
+        suffix += 1;
+        resolvedName = `${originalName}_${suffix}`;
+      }
     }
-
-    if (mode === 'skip') {
-      resolutions.push({
-        itemId: item.id,
-        originalName,
-        resolvedName: originalName,
-        action: 'skip',
-        conflict,
-      });
-      continue;
-    }
-
-    let suffix = 2;
-    let renamed = `${originalName}_${suffix}`;
-    while (nameIssueAmong(renamed, taken) !== null) {
-      suffix += 1;
-      renamed = `${originalName}_${suffix}`;
-    }
-    taken.push(renamed);
-    resolutions.push({
-      itemId: item.id,
-      originalName,
-      resolvedName: renamed,
-      action: 'rename',
-      conflict,
-    });
+    taken.push(resolvedName);
+    resolutions.push({ itemId: item.id, originalName, resolvedName, conflict });
   }
 
   return resolutions;
+}
+
+/** The tags an imported item is saved with: its source first, so one import can be found again, then its own. */
+export function importedItemTags(
+  result: Pick<ParsedPasswordManagerImport, 'sourceTag'>,
+  item: Pick<ParsedImportItem, 'tags'>,
+): string[] {
+  return [result.sourceTag, ...item.tags.filter((tag) => tag !== result.sourceTag)];
 }
 
 /**
