@@ -559,10 +559,16 @@ with eng.begin() as conn:
         meta = json.loads([ln for ln in sp.stdout.splitlines() if ln.strip().startswith("{")][-1])
 
         # Seed 1 active waiting scheduled task so Waits page renders 等待中 / 暂停 / 已结束 tabs (#7264)
-        subprocess.run(
-            [self.vibe_bin, "task", "add", "--name", "Part2 Active Waiting Task", "--cron", "0 3 1 7 *", "--prompt", "Wait task for #7264"],
+        tp = subprocess.run(
+            [self.vibe_bin, "task", "add", "--name", "Part2 Active Waiting Task", "--cron", "0 3 1 7 *", "--session-id", "ses_main", "--message", "Wait task for #7264"],
             cwd="/tmp", env=env, capture_output=True, text=True, timeout=30, check=False,
         )
+        assert tp.returncode == 0, f"vibe task add failed ({tp.returncode}): {tp.stdout} {tp.stderr}"
+        # Check ASR status for diagnostics (#7294)
+        try:
+            _, asr_st = api("GET", "/api/asr/status")
+        except Exception as e:
+            asr_st = {"error": str(e)}
         # Wait for Model Hub engine to become ready
         deadline = time.monotonic() + 180.0
         while time.monotonic() < deadline:
@@ -574,7 +580,7 @@ with eng.begin() as conn:
                 pass
             time.sleep(1.5)
 
-        self.seed_meta = {**meta, "version": version}
+        self.seed_meta = {**meta, "version": version, "asr_status": asr_st}
         return self.seed_meta
 
     def db_messages_count(self, session_id: str, needle: str) -> dict[str, Any]:

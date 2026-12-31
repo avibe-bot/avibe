@@ -138,12 +138,13 @@ async function ctrlGet<T = Record<string, unknown>>(controlUrl: string, route: s
 async function makeContext(
   browser: Browser,
   device: 'desktop' | 'phone',
-  opts: { theme?: 'light' | 'dark'; fakeMic?: boolean; voiceWorklet?: 'stub' | 'real' } = {},
+  opts: { theme?: 'light' | 'dark'; fakeMic?: boolean; voiceWorklet?: 'stub' | 'real'; engine?: string } = {},
 ): Promise<BrowserContext> {
+  const micPerms = opts.fakeMic && opts.engine === 'chromium' ? { permissions: ['microphone'] } : {};
   const ctx = await browser.newContext(
     device === 'desktop'
-      ? { viewport: DESKTOP, locale: 'zh-CN', colorScheme: opts.theme ?? 'light' }
-      : { viewport: PHONE, hasTouch: true, isMobile: true, locale: 'zh-CN', colorScheme: opts.theme ?? 'light' },
+      ? { viewport: DESKTOP, locale: 'zh-CN', colorScheme: opts.theme ?? 'light', ...micPerms }
+      : { viewport: PHONE, hasTouch: true, isMobile: true, locale: 'zh-CN', colorScheme: opts.theme ?? 'light', ...micPerms },
   );
   // UI lead 60173 #2: stub Linux WebKit voice worklet everywhere except c (where mic is under test)
   if ((opts.voiceWorklet ?? 'stub') === 'stub') {
@@ -213,12 +214,9 @@ async function typeAndSend(page: Page, text: string): Promise<void> {
   await expect(ed).toBeVisible({ timeout: 20_000 });
   await ed.click();
   await page.keyboard.type(text);
-  const sendBtn = page.locator('button[type="submit"], button[aria-label*="发送"], button[aria-label*="Send"]').last();
-  if ((await sendBtn.count()) > 0 && (await sendBtn.isVisible()) && (await sendBtn.isEnabled())) {
-    await sendBtn.click();
-  } else {
-    await page.keyboard.press('Enter');
-  }
+  const sendBtn = page.getByRole('button', { name: /^(发送|Send)$/ }).locator('visible=true').last();
+  await expect(sendBtn, 'Send button must be visible and enabled after typing').toBeEnabled({ timeout: 8_000 });
+  await sendBtn.click();
 }
 
 async function leaveChatViaSpa(page: Page, device: 'desktop' | 'phone'): Promise<void> {
@@ -237,11 +235,7 @@ async function openOrdinaryChatViaSpa(page: Page, device: 'desktop' | 'phone', o
   const directLink = page.locator(`a[href="/chat/${ordId}"]`).locator('visible=true').first();
   if ((await directLink.count()) > 0 && (await directLink.isVisible())) {
     await directLink.click();
-    await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).toBe(`/chat/${ordId}`);
-    return;
-  }
-  if (device === 'phone') {
-    // From chat, tap Back button to reach list, then tap Part2 Ordinary Chat!
+  } else if (device === 'phone') {
     const backBtn = page.getByRole('button', { name: /^(返回|Back)$/ }).locator('visible=true').first();
     if ((await backBtn.count()) > 0 && (await backBtn.isVisible())) {
       await backBtn.click();
@@ -250,14 +244,15 @@ async function openOrdinaryChatViaSpa(page: Page, device: 'desktop' | 'phone', o
     const row = page.locator(`a[href="/chat/${ordId}"], button, [role="link"]`).filter({ hasText: 'Part2 Ordinary Chat' }).locator('visible=true').first();
     await expect(row, 'Ordinary chat row must be reachable via SPA on phone').toBeVisible({ timeout: 15_000 });
     await row.click();
-    await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).toBe(`/chat/${ordId}`);
-    return;
+  } else {
+    // Sidebar topic items render as <button>Part2 Ordinary Chat</button> inside <aside> (complementary)
+    const byTitle = page.locator('aside button, aside a, nav button, nav a').filter({ hasText: 'Part2 Ordinary Chat' }).locator('visible=true').first();
+    await expect(byTitle, 'Ordinary chat button must be reachable via SPA on desktop').toBeVisible({ timeout: 15_000 });
+    await byTitle.click();
   }
-  // Sidebar topic items render as <button>Part2 Ordinary Chat</button> inside <aside> (complementary)
-  const byTitle = page.locator('aside button, aside a, nav button, nav a').filter({ hasText: 'Part2 Ordinary Chat' }).locator('visible=true').first();
-  await expect(byTitle, 'Ordinary chat button must be reachable via SPA on desktop').toBeVisible({ timeout: 15_000 });
-  await byTitle.click();
   await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).toBe(`/chat/${ordId}`);
+  // Wait for Part2 Ordinary Chat's real transcript to mount & paint so we never read the previous chat's composer!
+  await expect(page.locator('main').getByText('P2_SEED_QUESTION', { exact: false }).first(), 'Ordinary chat transcript must paint after SPA switch').toBeVisible({ timeout: 15_000 });
 }
 
 async function clickPlusAndPickMainPartner(page: Page): Promise<void> {
@@ -661,9 +656,11 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const rec: Record<string, unknown> = { case: 'c', ok: false, steps: {} as Record<string, unknown> };
     const steps = rec.steps as Record<string, unknown>;
     const pageErrors: string[] = [];
-    const ctx = await makeContext(browser, device, { theme: 'light', fakeMic: true, voiceWorklet: 'real' });
+    const ctx = await makeContext(browser, device, { theme: 'light', fakeMic: true, voiceWorklet: 'real', engine });
     const page = await ctx.newPage();
     page.on('pageerror', (e) => pageErrors.push(e.message));
+    const consoleErrs: string[] = [];
+    page.on('console', (m) => { if (m.type() === 'error') consoleErrs.push(m.text()); });
 
     // Count distinct visible user-side occurrences of spokenToken (transcript user bubbles + kept voice cards + queue rows)
     const countVisibleSpokenOccurrences = async (token: string): Promise<number> => {
@@ -707,8 +704,9 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await ctrlPost(ready.control_url, '/__control/set-asr-text', { text: `${spokenToken} 语音卡片五零三重发一次` });
       await page.goto(`${ready.base_url}/chat/${ready.seed.ordinary_chat_id}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
       await clearComposer(page);
-      // Unfocus composer so empty-composer Hold-to-talk button is visible
-      await page.locator('main').first().click({ position: { x: 20, y: 20 } }).catch(() => {});
+      const asrResp = await page.request.get(`${ready.base_url}/api/asr/status`);
+      steps.asrStatus = asrResp.ok() ? await asrResp.json() : { status: asrResp.status() };
+      steps.consoleErrsBeforeHold = consoleErrs.slice(-5);
 
       let intercepted503 = 0;
       let ts503 = 0;
@@ -888,14 +886,16 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       await shot(page, outDir, 'd1a-partner-created-in-strip');
       steps.createdInStrip = { botHandle, botAgentName, stripText1 };
 
-      // Remove 老友阿木 via Contacts -> Partner card -> Remove partner -> confirm
-      await page.goto(`${ready.base_url}/contacts`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await page.getByText('老友阿木', { exact: false }).locator('visible=true').first().click();
+      // Remove 老友阿木 via /agents (智能) -> open 老友阿木 card -> 移出伙伴 -> confirm!
+      await page.goto(`${ready.base_url}/agents`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      const agentRow = page.locator('main button, main a, main [role="button"]').filter({ hasText: new RegExp(`老友阿木|${botAgentName}`) }).locator('visible=true').first();
+      await expect(agentRow, '#7264: 老友阿木 must appear on /agents page').toBeVisible({ timeout: 15_000 });
+      await agentRow.click();
       await page.waitForTimeout(350);
-      const removePartnerBtn = page.locator('button').filter({ hasText: /移除伙伴|取消伙伴|不再是伙伴|Remove Bot|Remove partner/i }).locator('visible=true').first();
-      await expect(removePartnerBtn, '#7264: Partner card must offer Remove partner button').toBeVisible({ timeout: 15_000 });
+      const removePartnerBtn = page.getByRole('button', { name: /^(移出伙伴|移除伙伴|Remove Bot|Remove partner)$/i }).locator('visible=true').first();
+      await expect(removePartnerBtn, '#7264: Agent detail card on /agents must offer 移出伙伴 button').toBeVisible({ timeout: 15_000 });
       await removePartnerBtn.click();
-      const confirmRemove = page.locator('[role="dialog"] button, [role="alertdialog"] button').filter({ hasText: /移除|确认|Remove|Confirm/i }).last();
+      const confirmRemove = page.locator('[role="dialog"] button, [role="alertdialog"] button').filter({ hasText: /移出|移除|确认|Remove|Confirm/i }).last();
       await expect(confirmRemove).toBeVisible({ timeout: 8_000 });
       await confirmRemove.click();
       await expect(page.locator('[role="alertdialog"], [role="dialog"]')).toHaveCount(0, { timeout: 10_000 });
@@ -1149,6 +1149,8 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
 
     try {
       await page.goto(`${ready.base_url}/chat/ses_main`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      // Wait for ChatPage & bots to hydrate before clicking +
+      await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 20_000 });
       await clickPlusAndPickMainPartner(page);
       await expect.poll(() => new URL(page.url()).pathname.startsWith('/chat/top'), { timeout: 15_000 }).toBe(true);
       const topicUrl = page.url();
