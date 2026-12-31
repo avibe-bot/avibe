@@ -123,6 +123,50 @@ describe('the instance language an owner\'s browser adopts', () => {
     expect(window.localStorage.getItem('i18nextLng')).toBe('zh');
   });
 
+  // Someone who visits an Avibe that is not theirs reads it in their own browser's language.
+  describe('and a visitor\'s does not', () => {
+    const visit = async () => {
+      const i18n = await open();
+      const { followVisitorLanguage } = await import('../lib/useLanguageSelection');
+      followVisitorLanguage(i18n);
+      return i18n;
+    };
+    const kept = () => window.localStorage.getItem('i18nextLng');
+
+    it('stays in the browser\'s language, storing nothing', async () => {
+      environment('zh-CN');
+      const i18n = await visit();
+
+      expect(i18n.language).toBe('zh');
+      expect(kept()).toBeNull();
+    });
+
+    it.each([
+      ['an earlier version kept there', () => window.localStorage.setItem('i18nextLng', 'en')],
+      ['was kept while the Avibe was the reader\'s own', async () => (await import('./options')).keepLanguage('en')],
+      ['an earlier version kept there over an older pick', async () => {
+        (await import('./options')).rememberLanguageChoice('zh');
+        window.localStorage.setItem('i18nextLng', 'en');
+      }],
+    ])('leaves the instance\'s language that %s, once', async (_name, keep) => {
+      environment('zh-CN');
+      await keep();
+      const i18n = await visit();
+
+      await vi.waitFor(() => expect(i18n.language).toBe('zh'));
+      expect(kept()).toBeNull();
+    });
+
+    it('keeps a language picked here', async () => {
+      environment('zh-CN');
+      (await import('./options')).rememberLanguageChoice('en');
+      const i18n = await visit();
+
+      expect(i18n.language).toBe('en');
+      expect(kept()).toBe('en');
+    });
+  });
+
   it('stores nothing when it is the language the browser already shows', async () => {
     environment('zh-CN');
     const i18n = await open();

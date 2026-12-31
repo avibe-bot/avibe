@@ -342,16 +342,20 @@ def test_stop_and_shutdown_while_held_at_startup_gate(engine, tmp_path: Path):  
         recovered = await chat.turns.recover_durable_delivery_state(service_restart=True)
         assert set(recovered) == {stop_sid, keep_sid}
 
-        # Stop ses_00 while it is paused at the startup gate.
+        # Cleanup can remove either runner from in_flight before we join it.
+        stopped_task = chat.turns.in_flight[stop_sid].task
+        kept_task = chat.turns.in_flight[keep_sid].task
         res = await chat.turns.cancel(stop_sid, person_stop=True)
         assert res["ok"] is True
 
         # Abort startup before ready: ses_01 exits cleanly without dispatching or failing its Turn.
         chat.controller.shutdown_requested = True
         chat.turns.release_startup_dispatches()
-        await asyncio.sleep(0.05)
-        for turn in list(chat.turns.in_flight.values()):
-            await asyncio.wait_for(turn.task, timeout=5.0)
+        _, pending = await asyncio.wait({stopped_task, kept_task}, timeout=5.0)
+        assert not pending
+        if not stopped_task.cancelled():
+            stopped_task.result()
+        kept_task.result()
         await chat.gateway.close()
         return dispatched
 

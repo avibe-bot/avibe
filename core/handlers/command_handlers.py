@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional, TypeVar
 from config.platform_registry import get_platform_descriptor
 from core.bind_security import BindAttemptLimiter
+from core.folder_health import FolderTimeout, folder_step, read_folder
 from core.message_context import (
     build_thread_session_anchor,
     requires_typed_user_session_key,
@@ -23,6 +24,16 @@ from .base import BaseHandler, _ROOM_STOP_STATE, agent_room_command
 
 logger = logging.getLogger(__name__)
 _STOP_REACTION_SECONDS = 5.0
+
+
+def _prepare_cwd(path: str) -> bool:
+    if not os.path.exists(path):
+        # An abandoned probe cannot start a mkdir. An already-started mkdir
+        # can finish late, but only the awaiting handler can switch the scope.
+        folder_step(publish=True)
+        os.makedirs(path, exist_ok=True)
+        logger.info("Created directory: %s", path)
+    return os.path.isdir(path)
 
 
 _NewSessionResult = TypeVar("_NewSessionResult")
@@ -682,7 +693,7 @@ class CommandHandlers(BaseHandler):
 
             # Build status lines
             status_lines = []
-            if os.path.exists(absolute_path):
+            if await read_folder(absolute_path, lambda: os.path.exists(absolute_path)):
                 status_lines.append(f"✅ {self._t('command.cwd.exists')}")
             else:
                 status_lines.append(f"⚠️ {self._t('command.cwd.notExists')}")
@@ -694,6 +705,8 @@ class CommandHandlers(BaseHandler):
 
             channel_context = self._get_channel_context(context)
             await im_client.send_message(channel_context, response_text)
+        except FolderTimeout as exc:
+            await im_client.send_message(self._get_channel_context(context), exc.message(self.controller))
         except Exception as e:
             logger.error(f"Error getting cwd: {e}", exc_info=True)
             channel_context = self._get_channel_context(context)
@@ -716,21 +729,20 @@ class CommandHandlers(BaseHandler):
             expanded_path = os.path.expanduser(new_path)
             absolute_path = os.path.abspath(expanded_path)
 
-            # Check if directory exists
-            if not os.path.exists(absolute_path):
-                # Try to create it
-                try:
-                    os.makedirs(absolute_path, exist_ok=True)
-                    logger.info(f"Created directory: {absolute_path}")
-                except Exception:
-                    logger.error("Error creating working directory", exc_info=True)
-                    channel_context = self._get_channel_context(context)
-                    await im_client.send_message(
-                        channel_context, f"❌ {self._t('error.cwdCreateFailed', error=self._command_error_reason())}"
-                    )
-                    return
+            try:
+                is_directory = await read_folder(absolute_path, lambda: _prepare_cwd(absolute_path))
+            except FolderTimeout as exc:
+                await im_client.send_message(self._get_channel_context(context), exc.message(self.controller))
+                return
+            except Exception:
+                logger.error("Error creating working directory", exc_info=True)
+                channel_context = self._get_channel_context(context)
+                await im_client.send_message(
+                    channel_context, f"❌ {self._t('error.cwdCreateFailed', error=self._command_error_reason())}"
+                )
+                return
 
-            if not os.path.isdir(absolute_path):
+            if not is_directory:
                 formatter = self._get_formatter(context)
                 error_text = f"❌ {self._t('error.cwdNotDirectory', path=formatter.format_code_inline(absolute_path))}"
                 channel_context = self._get_channel_context(context)
