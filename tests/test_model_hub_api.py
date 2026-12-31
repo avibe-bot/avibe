@@ -2372,6 +2372,7 @@ def test_runtime_status_reports_observed_not_installed_state(tmp_path):
         "last_check": None,
         "error_key": None,
         "error_reason": None,
+        "download_failure_cause": None,
         "download_progress": None,
     }
 
@@ -2421,6 +2422,7 @@ def test_runtime_install_enters_one_idempotent_server_owned_job(tmp_path):
         "last_check": None,
         "error_key": None,
         "error_reason": None,
+        "download_failure_cause": None,
         "download_progress": None,
     }
     _assert_valid("runtime-dependency.schema.json", first)

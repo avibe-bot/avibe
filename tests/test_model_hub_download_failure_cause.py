@@ -186,3 +186,104 @@ async def test_full_disk_recovers_by_itself_without_a_press_once_room_is_freed(
         assert recovered_payload["status"]["download_failure_cause"] is None
     finally:
         await service.stop()
+
+
+@pytest.mark.parametrize("lifecycle_enabled", [True, False])
+def test_unpack_enospc_persists_download_failure_cause_across_status_polls(
+    tmp_path: Path,
+    lifecycle_enabled: bool,
+):
+    if lifecycle_enabled:
+        manager = EngineRuntimeManager(runtime_dir=tmp_path / "runtime")
+    else:
+        bundled = EngineRuntimeManager(runtime_dir=tmp_path / "seed").bundled_manifest_bytes()
+        manifest_path = tmp_path / "manifest.json"
+        manifest_path.write_bytes(bundled)
+        manager = EngineRuntimeManager(runtime_dir=tmp_path / "runtime", manifest_path=manifest_path)
+
+    fake_archive = tmp_path / "cached.tar.gz"
+    fake_archive.write_bytes(b"archive")
+
+    with (
+        patch.object(EngineRuntimeManager, "_resolve_manifest_archive", return_value=fake_archive),
+        patch("core.managed_runtime.stage_archive", side_effect=OSError(errno.ENOSPC, "No space left during extract")),
+    ):
+        result = manager.ensure()
+        first_status = manager.status()
+        second_status = manager.status()
+
+    assert result["ok"] is False
+    assert result["download_failure_cause"] == "disk_full"
+    assert first_status["download_failure_cause"] == "disk_full"
+    assert second_status["download_failure_cause"] == "disk_full"
+
+
+def test_zero_byte_disk_mkdir_and_mkdtemp_expose_disk_full_cause(tmp_path: Path):
+    manager = EngineRuntimeManager(runtime_dir=tmp_path / "runtime")
+
+    with patch.object(Path, "mkdir", side_effect=OSError(errno.ENOSPC, "No space left for mkdir")):
+        mkdir_result = manager.ensure()
+        mkdir_status = manager.status()
+
+    assert mkdir_result["ok"] is False
+    assert mkdir_result["download_failure_cause"] == "disk_full"
+    assert mkdir_status["download_failure_cause"] == "disk_full"
+
+    fake_archive = tmp_path / "cached.tar.gz"
+    fake_archive.write_bytes(b"archive")
+    with (
+        patch.object(EngineRuntimeManager, "_resolve_manifest_archive", return_value=fake_archive),
+        patch("core.managed_runtime.tempfile.mkdtemp", side_effect=OSError(errno.ENOSPC, "No space left for mkdtemp")),
+    ):
+        mkdtemp_result = manager.ensure()
+        mkdtemp_status = manager.status()
+
+    assert mkdtemp_result["ok"] is False
+    assert mkdtemp_result["download_failure_cause"] == "disk_full"
+    assert mkdtemp_status["download_failure_cause"] == "disk_full"
+
+
+@pytest.mark.asyncio
+async def test_ensure_runtime_dependency_classifies_raw_enospc_fallback(tmp_path: Path):
+    from config.v2_config import ModelHubConfig
+    from core.handlers.model_hub.config_store import ModelHubError
+    from core.handlers.model_hub.events import BoundedEventLog
+    from core.handlers.model_hub.oauth import OAuthFlowRegistry
+    from core.handlers.model_hub.provenance import BoundedProvenanceStore
+    from core.handlers.model_hub.revocations import CredentialRevocationJournal
+    from core.handlers.model_hub.service import ModelHubService
+    from core.handlers.model_hub.usage import BoundedUsageLedger
+
+    class _RawEnospcAdapter(FakeAdapter):
+        async def ensure_installed(self, *, force=False, offline=False):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    store = MemoryStore()
+    config = ModelHubConfig()
+    config.enabled = True
+    store.save(config)
+    adapter = _RawEnospcAdapter()
+    service = ModelHubService(
+        store=store,
+        adapter=adapter,
+        events=BoundedEventLog(tmp_path / "events.json"),
+        provenance=BoundedProvenanceStore(tmp_path / "provenance.json"),
+        usage=BoundedUsageLedger(
+            tmp_path / "usage.json",
+            now=lambda: datetime(2026, 7, 23, 3, 0, tzinfo=timezone.utc),
+        ),
+        native_oauth_adapter=adapter,
+        oauth_flows=OAuthFlowRegistry(
+            tmp_path / "oauth_flows.json",
+            now=lambda: datetime(2026, 7, 23, 3, 0, tzinfo=timezone.utc),
+        ),
+        revocations=CredentialRevocationJournal(tmp_path / "revocations.json"),
+        now=lambda: datetime(2026, 7, 23, 3, 0, tzinfo=timezone.utc),
+        migration_home=tmp_path / "native-home",
+    )
+
+    with pytest.raises(ModelHubError) as exc_info:
+        await service._ensure_runtime_dependency()
+
+    assert exc_info.value.code == "engine_down"
+    assert exc_info.value.data == {"download_failure_cause": "disk_full"}

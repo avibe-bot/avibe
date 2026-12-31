@@ -52,6 +52,7 @@ import type {
 import { useOnboardingMotion } from '../motion';
 import {
   setupCanAttemptInstall,
+  setupHubAdmitsApiKey,
   setupHubPendingInstall,
   setupNavigationReady,
   type SetupScreenHandle,
@@ -689,11 +690,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // boundary is about installing, not about writing.
     const hubAdmitted = ready && intent.kind === 'running';
     const enginePendingInstall = ready && !hubAdmitted && setupHubPendingInstall(effectiveRuntimeRead);
+    const apiKeyPendingInstall = ready && !hubAdmitted && setupHubAdmitsApiKey(effectiveRuntimeRead);
     const writeAdmitted = active && hubAdmitted && !gatewayBusy && !verifying;
     // API keys do not need the engine to save, edit, remove, or list models:
     // `+` and `Add more` always open while a supported engine is downloading or
-    // waiting to retry an offline download.
-    const apiKeyAdmitted = active && ready && (hubAdmitted || enginePendingInstall) && !verifying;
+    // waiting to retry a stopped download (including disk full, while Continue
+    // stays gated on `enginePendingInstall`).
+    const apiKeyAdmitted = active && ready && (hubAdmitted || apiKeyPendingInstall) && !verifying;
 
     // The one write on this screen that installs. `apply_native_migration` ensures the
     // runtime dependency before it touches a credential, and it does so unconditionally
@@ -938,6 +941,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       gatewayBusy,
       gatewayDownloading: gatewayPhase === 'installing',
       enginePendingInstall,
+      apiKeyAdmitted: hubAdmitted || apiKeyPendingInstall,
       // The same admission the dialogs are opened and submitted against, so the footer
       // cannot reach a write the rest of the screen refuses. `gatewayBusy` and
       // `verifying` are answered earlier in that ordering and stay separate facts.

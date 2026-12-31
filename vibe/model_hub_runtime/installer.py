@@ -399,6 +399,9 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             on_resolved=on_resolved, validate_candidate=persist_stage,
         )
         if result.get("ok") and staged is not None:
+            self._install_failure = managed_runtime._ManagedRuntimeFailure(None)
+            self._last_install_failure = managed_runtime._ManagedRuntimeFailure(None)
+            self._download_error = None
             result.update(state="staged", reason="waiting_for_controller", generation=staged.document())
             # ensure(select=False) deliberately cannot clean through the bare
             # stager. Its durable role now exists and the installer lock is
@@ -413,7 +416,9 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             # Mirror the temporary stager's failure diagnostics back onto the parent
             # manager so subsequent status() reads report the same closed-list cause.
             self._install_failure = stager._install_failure
-            self._download_error = stager._download_error
+            if not result.get("skipped"):
+                self._last_install_failure = stager._last_install_failure
+                self._download_error = stager._download_error
         return result
 
     def packaged_archive_is_here(self) -> bool:
@@ -587,9 +592,7 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             "download_failure_cause": (
                 None
                 if binary
-                else managed_runtime.classify_download_failure_cause(
-                    self._download_error, os_errno=self._install_failure.os_errno,
-                )
+                else self._status_download_failure_cause()
             ),
         }
 

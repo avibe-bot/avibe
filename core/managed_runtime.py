@@ -219,6 +219,7 @@ class ManagedRuntimeManager:
         self.manifest_url = manifest_url
         self.offline = offline
         self._install_failure = _ManagedRuntimeFailure(None)
+        self._last_install_failure = _ManagedRuntimeFailure(None)
         self._download_error: dict[str, Any] | None = None
         self._install_lock = install_lock_for(spec.runtime_id)
         self._install_file_lock_path = self.runtime_dir / ".install.lock"
@@ -370,8 +371,18 @@ class ManagedRuntimeManager:
                     archive=archive,
                 )
 
-            self.runtime_dir.mkdir(parents=True, exist_ok=True)
-            staging_dir = Path(tempfile.mkdtemp(prefix="install-", dir=self.runtime_dir))
+            try:
+                self.runtime_dir.mkdir(parents=True, exist_ok=True)
+                staging_dir = Path(tempfile.mkdtemp(prefix="install-", dir=self.runtime_dir))
+            except OSError as exc:
+                logger.exception("Failed to create staging directory for %s archive", self.spec.runtime_id)
+                return self._failure(
+                    self._reason("archive_extract_failed"),
+                    manifest=manifest,
+                    archive=archive,
+                    message=str(exc),
+                    error=exc,
+                )
             candidate_install_dir: Path | None = None
             try:
                 stage_archive(archive_path, archive.format, staging_dir, bin_path=archive.bin_path)
@@ -728,7 +739,7 @@ class ManagedRuntimeManager:
             with contextlib.suppress(Exception):  # noqa: BLE001
                 matches_manifest = self._verified_manifest_binary(Path(pointer["install_dir"]), manifest, archive) == binary
         failure_cause = (
-            classify_download_failure_cause(self._download_error, os_errno=self._install_failure.os_errno)
+            self._status_download_failure_cause()
             if binary is None
             else None
         )
@@ -1960,8 +1971,8 @@ class ManagedRuntimeManager:
         if parsed.scheme not in {"https", "file"}:
             self._install_reason = self._reason("archive_url_unsupported")
             return None
-        cached.parent.mkdir(parents=True, exist_ok=True)
         try:
+            cached.parent.mkdir(parents=True, exist_ok=True)
             fetch_to_path(
                 archive.url,
                 temporary,
@@ -2270,6 +2281,7 @@ class ManagedRuntimeManager:
         changed: bool,
     ) -> dict[str, Any]:
         self._download_error = None
+        self._last_install_failure = _ManagedRuntimeFailure(None)
         return {
             "ok": True,
             "installed": True,
@@ -2297,6 +2309,8 @@ class ManagedRuntimeManager:
             else self._install_failure
         )
         self._install_failure = failure
+        if not skipped:
+            self._last_install_failure = failure
         failure_cause = classify_download_failure_cause(
             self._download_error, os_errno=failure.os_errno,
         )
@@ -2319,6 +2333,14 @@ class ManagedRuntimeManager:
             **({"os_errno": failure.os_errno} if failure.os_errno is not None else {}),
             **({"download_failure_cause": failure_cause} if failure_cause is not None else {}),
         }
+
+    def _status_download_failure_cause(self) -> str | None:
+        os_errno = (
+            self._install_failure.os_errno
+            if self._install_failure.reason is not None
+            else self._last_install_failure.os_errno
+        )
+        return classify_download_failure_cause(self._download_error, os_errno=os_errno)
 
     def _reason(self, suffix: str) -> str:
         return f"{self.spec.runtime_id}_{suffix}"

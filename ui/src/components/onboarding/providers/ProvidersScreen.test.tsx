@@ -2955,4 +2955,68 @@ describe('ProvidersScreen — the engine', () => {
       await act(async () => { await i18n.changeLanguage('en'); });
     }
   });
+
+  it('keeps + and Add open on disk_full while keeping Continue stopped until download progress resumes', async () => {
+    const diskFull = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: null,
+      },
+    });
+    const diskErr = new ApiCallError('engine_down', 'down');
+    diskErr.reason = 'model_hub_engine_archive_download_failed';
+    diskErr.downloadFailureCause = 'disk_full';
+    const checkedKey = source({
+      id: 'src_checked_disk_full',
+      vendor: 'openai',
+      display_name: 'OpenAI',
+      masked_credential: 'sk-ok-…1234',
+      models: [modelOf('gpt-5')],
+    });
+    serve({ runtime: diskFull, sources: [checkedKey] });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(diskErr);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(diskFull);
+
+    const user = userEvent.setup();
+    const view = renderScreen({ runtimeRead: readyRegion(diskFull) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    // Disk full keeps Continue stopped even with a checked key.
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: true });
+
+    // Pressing + still opens AddSourceDialog with the disk-full sentence on Subscription.
+    await user.click(cardFor('anthropic'));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('There is not enough disk space for the download. It continues by itself once there is room.')).toBeTruthy();
+    view.unmount();
+
+    // Once space is freed and the server reports live download_progress beside the prior disk_full cause,
+    // the card switches back to downloading progress, + works, and Continue unlocks for the checked key.
+    const retryingWithProgress = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_failure_cause: 'disk_full',
+        download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+      },
+    });
+    serve({ runtime: retryingWithProgress, sources: [checkedKey] });
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(retryingWithProgress);
+
+    renderScreen({ runtimeRead: readyRegion(retryingWithProgress) });
+    await settled();
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
+    expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
+    expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionContinue', disabled: false });
+
+    await user.click(cardFor('anthropic'));
+    const resumedDialog = await screen.findByRole('dialog');
+    expect(within(resumedDialog).getByText(/23 of 54/)).toBeTruthy();
+  });
 });

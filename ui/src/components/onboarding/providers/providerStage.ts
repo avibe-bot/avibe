@@ -130,14 +130,6 @@ export const suppliedModelCount = (source: Source): number =>
  * A refusal of the credential is named only when the server named it — the detail
  * key and the provider's status travel together.
  */
-export function downloadFailureCopyKey(
-  cause: RuntimeDownloadFailureCause | null | undefined,
-): TranslationKey {
-  if (cause === 'disk_full') return 'onboarding.providers.gatewayDownloadDiskFull';
-  if (cause === 'other') return 'onboarding.providers.gatewayDownloadFailedOther';
-  return 'onboarding.providers.gatewayDownloadStopped';
-}
-
 export function sourceCheckFailure(
   failure: { code?: string; detail?: string; upstreamStatus?: number } | null,
   options?: { unverifiedApiKey?: boolean; offlineSuspected?: boolean },
@@ -154,6 +146,14 @@ export function sourceCheckFailure(
     return { kind: 'unchecked' };
   }
   return { kind: 'failed' };
+}
+
+export function downloadFailureCopyKey(
+  cause: RuntimeDownloadFailureCause | null | undefined,
+): TranslationKey {
+  if (cause === 'disk_full') return 'onboarding.providers.gatewayDownloadDiskFull';
+  if (cause === 'other') return 'onboarding.providers.gatewayDownloadFailedOther';
+  return 'onboarding.providers.gatewayDownloadStopped';
 }
 
 /** What a connected card's second line says about its check, or `null` when no check
@@ -915,6 +915,10 @@ export function providerAction(input: {
    *  so a checked key is enough to continue to assistants while the first message
    *  waits for the engine. */
   enginePendingInstall?: boolean;
+  /** Whether API keys can still be added from this screen (true when the Hub is up,
+   *  the engine is pending first install, or a disk-full failure stopped the download
+   *  so `+` and the primary Add button stay open while Continue stays stopped). */
+  apiKeyAdmitted?: boolean;
   /** The flow is admitted to the Hub and the Hub is serving it: the configuration
    *  prerequisite the next screen is gated on, plus the authoritative runtime read —
    *  never this screen's own attempt, and never one without the other. Writing and
@@ -961,7 +965,7 @@ export function providerAction(input: {
       blocked: !(canContinueWithHub || canContinueWhileDownloading),
     };
   }
-  return { kind: 'add', count: 0, blocked: !(input.hubAdmitted || input.enginePendingInstall) };
+  return { kind: 'add', count: 0, blocked: !(input.hubAdmitted || input.enginePendingInstall || input.apiKeyAdmitted) };
 }
 
 /** Kinds `providerAction` only ever produces from a positive pending count. */

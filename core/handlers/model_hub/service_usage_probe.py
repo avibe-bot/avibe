@@ -331,7 +331,7 @@ async def ensure_runtime_dependency(
 ) -> EngineEnsureResult:
     """Converge the pinned engine through a controller-owned adapter."""
 
-    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES
+    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
 
     ensure = getattr(adapter, "ensure_installed", None)
     if not callable(ensure):
@@ -343,6 +343,8 @@ async def ensure_runtime_dependency(
     except EngineUnavailableError as exc:
         reason = getattr(exc, "reason", None)
         failure_cause = getattr(exc, "download_failure_cause", None)
+        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
         data: dict[str, Any] = {}
         if isinstance(reason, str) and reason:
             data["reason"] = reason
@@ -364,6 +366,8 @@ async def ensure_runtime_dependency(
             else None
         )
         failure_cause = getattr(exc, "download_failure_cause", None)
+        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
         data = {}
         if safe_reason:
             data["reason"] = safe_reason

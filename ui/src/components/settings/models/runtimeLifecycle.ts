@@ -105,10 +105,10 @@ export const runtimePendingFirstInstall = (runtime: RuntimeDependency | null | u
     return false;
   }
   if (runtime.status.verified) return false;
-  if (runtime.status.download_failure_cause === 'disk_full') return false;
   if (runtime.status.health === 'installing' || runtime.status.download_progress != null) {
     return true;
   }
+  if (runtime.status.download_failure_cause === 'disk_full') return false;
   if (runtime.status.error_reason) {
     return runtime.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON;
   }
@@ -116,6 +116,19 @@ export const runtimePendingFirstInstall = (runtime: RuntimeDependency | null | u
     return runtime.status.error_key == null;
   }
   return false;
+};
+
+/** True when adding or editing an API key is admitted while the first engine is not
+ *  running yet. Includes a disk-full download failure so `+`, `Add more`, and the
+ *  primary Add button still open the dialog (and show the disk-full sentence on the
+ *  Subscription tab), while `runtimePendingFirstInstall` keeps Continue and entry
+ *  stopped until room is freed and the download resumes. */
+export const runtimeAdmitsApiKeyDuringFirstInstall = (runtime: RuntimeDependency | null | undefined): boolean => {
+  if (runtimePendingFirstInstall(runtime)) return true;
+  if (!runtime || runtime.enabled === false || !runtimeCanAttemptInstall(runtime) || runtimeIsWithdrawn(runtime)) {
+    return false;
+  }
+  return !runtime.status.verified && runtime.status.download_failure_cause === 'disk_full';
 };
 
 const BYTES_PER_MB = 1_000_000;
