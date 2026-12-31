@@ -338,6 +338,13 @@ def test_adoption_keeps_every_proven_serving_process_and_drops_the_rest(isolated
     assert not dead.exists() and not reused.exists() and not unhealthy.exists()
 
 
+@pytest.mark.parametrize("his,npm_reads", [({}, "false"), ({"NPM_CONFIG_AUDIT": "true"}, "true"), ({"npm_config_audit": "true"}, "true")])
+async def test_the_first_answer_does_not_wait_for_npms_security_check(opencode_home, his, npm_reads):
+    """OpenCode's own npm install stood still for 50 of 59 seconds behind the check, with the packages on the disk."""
+    env = await opencode_server._launch_environment(_spec(opencode_home), None, {"PATH": os.environ["PATH"], **his})
+    assert [value for name, value in env.items() if name.lower() == "npm_config_audit"] == [npm_reads]
+
+
 @pytest.mark.parametrize("operation", ["adopt", "stop"])
 async def test_copied_generation_is_neither_adopted_nor_stopped(opencode_home, tmp_path, monkeypatch, operation):
     original = tmp_path / "original"

@@ -44,6 +44,8 @@ def activate(conn, session, seq, version_id, document, view):
     conn.execute(session_cache_state.delete().where(session_cache_state.c.session_id == sid))
     from storage.session_digest import invalidate
     invalidate(conn, sid)
+    from storage.room_journal import invalidate_history
+    invalidate_history(conn, sid)
     for room in (sid, *rooms.topics_of(conn, sid)):
         message_revisions.clear_head(conn, room)
     conn.execute(session_digests.delete().where(session_digests.c.session_id == sid))

@@ -655,6 +655,11 @@ async def _launch_environment(
     env[DESKTOP_ROLE_ENV] = DESKTOP_OPENCODE_ROLE
     env["OPENCODE_ENABLE_EXA"] = "1"
     env["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1"
+    # OpenCode installs its plugin package before the first answer on a machine and waits for npm's security check of
+    # it: 59 to 89 seconds on hosted Linux, 5 without (2026-12-31). What the person has set himself stays; npm reads
+    # these names in any case.
+    if not any(name.lower() == "npm_config_audit" for name in env):
+        env["npm_config_audit"] = "false"
     env.update(server_environment())
     stamp_process_home(env)
     hub = spec.overlay_inline_content is not None

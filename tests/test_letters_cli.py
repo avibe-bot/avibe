@@ -532,6 +532,7 @@ def test_outbox_letters_states_and_indented_reasons(box_invoke):
         "ok": True,
         "items": [
             {"number": 50431, "address": "qa@harbor", "at": t1, "state": "waiting", "text": "Hi", "letter": True},
+            {"number": 50430, "address": "qa@harbor", "at": t1, "state": "on_its_way", "text": "Hi", "letter": True},
             {"number": 50432, "address": "qa@harbor", "at": t1, "state": "delivered", "text": "Hi", "letter": True},
             {"number": 50433, "address": "qa@harbor", "at": t1, "state": "answered", "text": "Hi", "letter": True},
             {"number": 50434, "address": "qa@harbor", "at": t1, "state": "withdrawn", "letter": True},
@@ -545,6 +546,7 @@ def test_outbox_letters_states_and_indented_reasons(box_invoke):
     assert run("outbox", "--all") == (
         0,
         f'50431  {at}  qa@harbor  waiting        "Hi"\n'
+        f'50430  {at}  qa@harbor  on its way     "Hi"\n'
         f'50432  {at}  qa@harbor  delivered      "Hi"\n'
         f'50433  {at}  qa@harbor  answered       "Hi"\n'
         f"50434  {at}  qa@harbor  withdrawn\n"
@@ -1297,7 +1299,7 @@ def test_real_server_join_outbox(homes, monkeypatch, capsys):  # noqa: F811
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_box(homes, "One", "ses_alice"))
     assert cmd_box(parser.parse_args(["outbox"])) == 0
     out, err = capsys.readouterr()
-    assert err == "" and "bob@two" in out and "waiting" in out and '"Hello from Alice"' in out
+    assert err == "" and "bob@two" in out and "on its way" in out and '"Hello from Alice"' in out
 
     assert cmd_send(parser.parse_args(["send", "--withdraw", "bob@two/1"])) == 1
     assert capsys.readouterr() == ("", "Not withdrawn: 1 has left this Avibe already.\n")
