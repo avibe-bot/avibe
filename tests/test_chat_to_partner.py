@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select, update
@@ -1641,7 +1642,17 @@ def test_promoted_history_redacts_inaccessible_project_scope_id_for_viewer(servi
     assert json.loads(owner_sse)["data"]["scope_id"] == scope_id
 
 
-def test_remove_bot_fences_queued_topic_deliveries_and_preserves_topic_privacy(service, home):
+@pytest.fixture(params=[False, True], ids=["as-ever", "every-chat-speaks"])
+def every_chat_speaks(request, service):
+    """Whether ordinary chats speak with ``vibe send`` too: then "it speaks" no longer says "it is a partner"."""
+    from storage import turn_speech
+
+    with service.engine.begin() as conn:
+        turn_speech.set_every_session(conn, request.param)
+    return request.param
+
+
+def test_remove_bot_fences_queued_topic_deliveries_and_preserves_topic_privacy(service, home, every_chat_speaks):
     """Codex P1: queued partner-topic Deliveries are atomically retired on return and topic snapshots stay partner_private."""
     from storage import message_deliveries, messages_service, turn_speech
     from storage.models import message_deliveries as md_table
@@ -1685,15 +1696,124 @@ def test_remove_bot_fences_queued_topic_deliveries_and_preserves_topic_privacy(s
         assert topic_row is not None and topic_row["state"] == "retired"
         assert ordinary_row is not None and ordinary_row["state"] == "queued"
         # Defense in depth: any topic delivery reaching turn_speech.snapshot on a returned chat marks partner_private,
-        # while ordinary turns on the returned chat do not speak by send.
-        assert json.loads(turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[topic_did], topic=True)) == {
-            "partner_private": True,
-        }
+        # while ordinary turns on the returned chat speak as any other chat does.
+        facts = json.loads(turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[topic_did], topic=True))
+        assert facts["partner_private"] is True and ("speaks_by_send" in facts) is every_chat_speaks
+        assert "partner_private" not in json.loads(turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[ordinary_q["id"]]))
         assert json.loads(turn_speech.as_it_goes_on({"partner_private": True})) == {"partner_private": True}
-        assert turn_speech.speaks(conn, sid) is False
+        assert turn_speech.speaks(conn, sid) is every_chat_speaks
+
+    # Words that interrupt are not withdrawn with the queue. Their Turn starts in the ordinary chat, and Retry must not answer them there.
+    with service.engine.begin() as conn:
+        late = message_deliveries.insert_delivery(
+            conn, delivery_id="topic:top23456789ab:msg_late_1", session_id=sid, priority="p1", state="queued", dispatch_text="ZZprivateLate",
+            snapshot=message_deliveries.message_snapshot(
+                scope_id=None, session_id=sid, platform="avibe", author="user", source="user", text="ZZprivateLate", author_id="local",
+                message_kind="original",
+            ),
+        )
+        turn_id = message_deliveries.new_turn_id()
+        assert message_deliveries.claim_start_batch(
+            conn, turn_id=turn_id, session_id=sid, backend="vibey", dispatch_text="ZZprivateLate", deliveries=[late],
+        )
+        assert turn_speech.private_retry(conn, turn_id)
 
 
-def test_returned_chat_retires_private_topic_quota_continuation_instead_of_rendering(service, home):
+def test_what_a_partner_noted_does_not_wake_the_chat_it_becomes(service, home):
+    """Written in a private topic, it would come back as an input others read. Whoever waits for one of its matters hears that it ended."""
+    from datetime import datetime, timezone
+
+    from core.agent_input import harness_source
+    from storage import matters
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    workdir = str(home / "proj-notes")
+    (home / "proj-notes").mkdir()
+    now = datetime.now(timezone.utc)
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-notes", "Notes", workdir)
+        sid, other = (_create_chat(conn, scope_id=scope_id, workdir=workdir, title=title)["id"] for title in ("Notes", "Other"))
+    bot, _ = service.promote_chat(sid, display_name="NotesBot", authorization_context=owner)
+    with service.engine.begin() as conn:
+        assert not matters.hold(conn, other, "t0", {"build": "going on"}, now)
+        assert not matters.hold(conn, sid, "t1", {"papers": "ZZprivateMatter"}, now)
+        assert not matters.wait(conn, sid, "plan", {"after": f"{other}/build", "message": "ZZprivatePlan"}, now)
+        assert not matters.wait(conn, other, "his papers", {"after": f"{sid}/papers", "message": "go on"}, now)
+
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    with service.engine.begin() as conn:
+        matters.hold(conn, other, "t2", {"build": {"done": "it is ready"}}, now)
+        assert not matters.waits(conn, sid) and not matters.in_hand(conn, sid)
+        [(woken, facts)] = conn.exec_driver_sql("SELECT session_id, facts_json FROM matter_news").all()
+    assert woken == other and "ZZprivate" not in facts
+    news = json.loads(facts)
+    assert (news["kind"], news["matter"], news["next"]["message"]) == ("left", "papers", "go on")
+    assert harness_source({"task_trigger_kind": "agent_run", "source_kind": "callback", "source_actor": "matter", "matter": news}) == (
+        f'"papers" of {sid} has ended: it is no partner any more; ask it again if you still need this')
+
+
+def claimed(run, sid, words=None):
+    """The road of the product: its Run is claimed, and then its words wait in the queue behind the Turn that is running."""
+    from storage import message_deliveries
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.background_turn_runs import attach_agent_run_delivery_in_connection
+
+    store = SQLiteBackgroundTaskStore()
+    assert store.claim_pending_run(run, started_at="2026-12-31T00:00:01Z")
+    if words is None:
+        return None
+    with store.engine.begin() as conn:
+        row = message_deliveries.enqueue_queued(conn, scope_id=None, session_id=sid, text=words, author_id="local", message_kind="original")
+        assert attach_agent_run_delivery_in_connection(conn, run, session_id=sid, delivery_id=row["id"])
+        assert conn.exec_driver_sql("SELECT status FROM agent_runs WHERE id=?", (run,)).scalar() == "running"
+    return row["id"]
+
+
+@pytest.mark.parametrize("how_far", ["a Run", "claimed", "in the queue"])
+def test_a_note_on_its_way_does_not_reach_the_chat_the_partner_becomes(service, home, how_far):
+    """It has come due, and waits behind a long Turn of the partner."""
+    from datetime import datetime, timezone
+
+    from core.handlers.matter_news import MatterNews
+    from storage import matters
+    from storage.background import SQLiteBackgroundTaskStore
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    workdir = str(home / "proj-on-its-way")
+    (home / "proj-on-its-way").mkdir()
+    now = datetime.now(timezone.utc)
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-on-its-way", "On its way", workdir)
+        sid, other = (_create_chat(conn, scope_id=scope_id, workdir=workdir, title=title)["id"] for title in ("Notes", "Other"))
+    bot, _ = service.promote_chat(sid, display_name="WayBot", authorization_context=owner)
+    with service.engine.begin() as conn:
+        matters.hold(conn, other, "t0", {"build": "going on"}, now)
+        matters.wait(conn, sid, "plan", {"after": f"{other}/build", "message": "ZZprivatePlan"}, now)
+        conn.exec_driver_sql("INSERT INTO session_who_lines(session_id, line, set_at) VALUES (?, 'papers: ZZprivateMatter', ?)", (sid, now.isoformat()))
+        matters.hold(conn, other, "t1", {"build": {"done": "it is ready"}}, now)
+        news = conn.exec_driver_sql("SELECT id FROM matter_news").scalar()
+    lane = MatterNews(SimpleNamespace(request_store=SimpleNamespace(sqlite_backend=SQLiteBackgroundTaskStore()), _wake_runtime_work=lambda _: None,
+                                      _t=lambda key, **_: key))
+    lane._tell({"id": news, "session_id": sid})
+    with service.engine.connect() as conn:
+        [(run, words)] = conn.exec_driver_sql("SELECT id, prompt FROM agent_runs WHERE session_id=? AND status='queued'", (sid,)).all()
+    assert words == "ZZprivatePlan"
+    if how_far != "a Run":
+        claimed(run, sid, words if how_far == "in the queue" else None)
+
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    with service.engine.connect() as conn:
+        [(state, prompt)] = conn.exec_driver_sql("SELECT status, prompt FROM agent_runs WHERE session_id=?", (sid,)).all()
+        waiting = conn.exec_driver_sql("SELECT state, coalesce(dispatch_text, '') FROM message_deliveries WHERE session_id=?", (sid,)).all()
+        assert (state, prompt) == ("canceled", None) and [tuple(row) for row in waiting] == ([("retired", "")] if how_far == "in the queue" else [])
+        assert not conn.exec_driver_sql("SELECT count(*) FROM session_who_lines WHERE session_id=?", (sid,)).scalar()
+
+
+def test_returned_chat_retires_private_topic_quota_continuation_instead_of_rendering(service, home, every_chat_speaks):
     """GPT P1: a retry_owner_only quota continuation from a partner topic is retired, never rendered, after return."""
     from storage import message_deliveries, quota_continuations, turn_speech, workbench_sessions_service
     from tests.test_quota_continuation import _evidence
@@ -1778,9 +1898,7 @@ def test_returned_chat_retires_private_topic_quota_continuation_instead_of_rende
         assert rendered is None
         retired = message_deliveries.get_delivery(conn, pending["id"])
         assert retired is not None and retired["state"] == "retired"
-        assert turn_speech.speaks_in_snapshot(
-            turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[pending["id"]])
-        ) is False
+        assert json.loads(turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[pending["id"]]))["partner_private"] is True
 
 
 def test_job_watch_adopted_after_partner_removal_preserves_privacy(service, home):
@@ -2081,23 +2199,23 @@ def test_after_the_return_a_private_command_says_only_that_it_ended(service, hom
             )
         )
 
-        # One stands in the chat's queue already, with its words in the Delivery.
+        # One stands in the chat's queue already, with its words in the Delivery, and one is just on its way there.
         from storage import message_deliveries
 
-        waiting = message_deliveries.enqueue_queued(
-            conn, scope_id=None, session_id=sid, text="PRIVATE_IN_THE_QUEUE", author_id="local", message_kind="original",
-        )
-        conn.execute(agent_runs.insert().values(
-            id="run_priv_job_in_queue", run_type="watch", definition_id=watch2_id, session_id=sid, status="queued", delivery_id=waiting["id"],
-            prompt="PRIVATE_IN_THE_QUEUE", metadata_json='{"watch_failure_detail": "PRIVATE_DETAIL"}', created_at=now, updated_at=now,
-        ))
+        for run in ("run_priv_job_in_queue", "run_priv_job_claimed"):
+            conn.execute(agent_runs.insert().values(
+                id=run, run_type="watch", definition_id=watch2_id, session_id=sid, status="queued",
+                prompt="PRIVATE_IN_THE_QUEUE", metadata_json='{"watch_failure_detail": "PRIVATE_DETAIL"}', created_at=now, updated_at=now,
+            ))
+    waiting = claimed("run_priv_job_in_queue", sid, "PRIVATE_IN_THE_QUEUE")
+    claimed("run_priv_job_claimed", sid)
 
     # Return partner to the shared Project: the queued run keeps its place and loses the words.
     service.remove_bot(bot.handle, authorization_context=owner)
     with service.engine.connect() as conn:
-        assert message_deliveries.get_delivery(conn, waiting["id"])["state"] == "retired"
+        assert message_deliveries.get_delivery(conn, waiting)["state"] == "retired"
         runs = conn.execute(select(agent_runs).where(agent_runs.c.definition_id == watch2_id)).mappings().all()
-        assert sorted(run["status"] for run in runs) == ["canceled", "queued", "queued"]
+        assert sorted(run["status"] for run in runs) == ["canceled", "canceled", "queued", "queued", "queued"]
         assert all("PRIVATE" not in str(dict(run)) and run["delivery_id"] is None for run in runs if run["status"] == "queued")
 
     with service.engine.connect() as conn:

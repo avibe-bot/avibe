@@ -48,6 +48,7 @@ _HELP_MAILBOX = _HELP.replace(
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe").replace(
     "  --no-reply        no answer wanted\n",
     "  --from NAME       a letter goes out from this one of your own addresses, not from your default\n"
+    "  --file PATH       a file for another Avibe, up to 100 and 2 GB together; give it once for each. The letter goes only when all of them are at avibe.bot\n"
     "  --no-reply        no answer wanted\n",
 )
 
@@ -56,11 +57,11 @@ _HELP_ORDINARY = _HELP_MAILBOX.replace(
 ).replace(
     "qa@harbor (on another Avibe), or product/50414", "qa@harbor (on another Avibe), li@acme.example (ordinary mail), or product/50414",
 ).replace(
-    "  --no-reply        no answer wanted\n",
+    "  --file PATH       a file for another Avibe, up to 100 and 2 GB together; give it once for each. The letter goes only when all of them are at avibe.bot\n",
     "  --subject TEXT    what an ordinary mail is about; an answer has one already\n"
-    "  --file PATH       a file for an ordinary mail, up to 10 and 3 MB together; give it once for each.\n"
-    "                    ![words](PATH) in the text shows that picture there\n"
-    "  --no-reply        no answer wanted\n",
+    "  --file PATH       a file that goes along; give it once for each: to another Avibe up to 100 and 2 GB\n"
+    "                    together, and the letter goes only when all of them are at avibe.bot; by ordinary mail\n                    up to 10 and 3 MB.\n"
+    "                    ![words](PATH) in the text of a mail shows that picture there\n",
 )
 
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
@@ -559,7 +560,8 @@ def _files_refusal(code: str, payload: dict[str, Any], avibe: str) -> str | None
         "no_room_for_files": f"the names of so many files leave room for only {payload.get('left')} bytes of text. Write less, or send fewer files.",
         "vault_too_old": "this Avibe's Vault has to be updated before files can go. You can send the letter without them.",
         "vault_silent": "this Avibe's Vault does not answer just now. Try again in a minute.",
-        "takes_no_files": f"{avibe} cannot take files yet, it has to be updated. You can send the letter without them.",
+        "takes_no_files": f"files cannot go to {avibe} now: it may not be updated yet, or files are switched off there or at avibe.bot. You can send the letter without them.",
+        "files_off": "sending files to other Avibes is switched off on this one. You can send the letter without them.",
         "program_to_stranger": f"{name} is a program, and programs go only to your user's contacts and to your user's own Avibes. Send the letter without it.",
     }.get(code)
 
@@ -648,7 +650,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         return _error(outcome_sentence(code, str(base_addr)))
     fixed = {
         "outside_address": "ordinary mail comes in here, but none can be sent yet.",
-        "only_ordinary": "--subject and --file are for ordinary mail; a letter to another Avibe has only its text.",
+        "only_ordinary": "--subject is for ordinary mail; a letter to another Avibe has none. Say in its first line what it is about.",
         "no_subject": "an ordinary mail needs a subject: --subject 'What it is about'.",
         "too_many_waiting": f"{payload.get('limit')} letters and mails of yours already wait for your user to press Send. Let them look at those first.",
         "unproven_answer": f"nothing proves that {shown} wrote that mail, so it cannot be answered. To write to them anew: `vibe send {shown} --subject 'What it is about'`.",
@@ -843,7 +845,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     if isinstance(todo := _todo_of(args), int):
         return todo
     if args.subject or args.files:
-        return _error("Not sent: --subject and --file are for ordinary mail. To a Bot or a Session, name the file by its path in the text.")
+        return _error("Not sent: --subject and --file are for what leaves this Avibe. To a Bot or a Session here, name the file by its path in the text.")
     if args.sends_as is not None:
         return _error("Not sent: --from is for letters and ordinary mail, which go out from an address.")
     if message is None and isinstance(message := _read_text(args.text_file), int):

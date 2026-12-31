@@ -4539,7 +4539,7 @@
     "remoteCredentialsCorrupt": {
       "title": "Remote access has stopped",
       "body": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
-      "hint": "On that computer, open Avibe and bind it again under Settings · Devices; its workspace and chats stay."
+      "hint": "On that computer, open Avibe and sign in again under Settings · Devices; its workspace and chats stay."
     }
   },
   "errors": {
@@ -7365,6 +7365,7 @@
     "streaming": "Streaming",
     "thinking": "Thinking…",
     "modelRecovery": {
+      "engineMissing": "What the models need is still downloading. This message is answered by itself afterwards.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
       "waiting": "Waiting to retry…",
@@ -10124,8 +10125,16 @@
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",
         "damagedBody": "The saved binding is damaged or missing. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
-        "damagedBodyOrganization": "The saved binding is damaged or missing. After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
-        "damagedAction": "Go to Bind again"
+        "damagedBodyOrganization": "The saved binding is damaged or missing. Your workspace and chats stay.",
+        "damagedAction": "Go to Bind again",
+        "signInLead": "You need to sign in again",
+        "signInBody": "This computer's saved binding is damaged or missing. After you sign in again, the address, who can open it, and your workspace and chats stay as they are; phones and browsers need to sign in once more.",
+        "signInBodyOrganization": "This computer's saved binding is damaged or missing, and the owner of this Avibe needs to sign in again. After signing in, the address, who can open it, and your workspace and chats stay as they are; phones and browsers need to sign in once more.",
+        "signInAction": "Sign in again",
+        "signInOpenAgain": "Open sign-in page again",
+        "signInFinishing": "Finishing sign-in…",
+        "signInClearAction": "Can't sign in to the original account? Clear the binding and start as a new computer",
+        "healthReconnect": "Reconnect Health on your iPhone once; your previous data stays."
       },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
       "appRelayPageTunnel": "The App is connected over the relay ({{ms}}); this page is still on the Cloudflare tunnel.",
@@ -10624,14 +10633,16 @@
         "whosePlain": "The Avibe this computer is bound to belongs to another account.",
         "refusedLead": "avibe.bot did not accept this deletion: the key this computer keeps no longer works.",
         "damagedLead": "The saved binding on this computer is damaged or missing, so it can't be restored.",
+        "damagedSignInLead": "The saved binding on this computer is damaged or missing. After clearing, the old address stays with the original account; signing in to that account brings it back.",
         "localAction": "Clear this computer's binding only"
       },
       "damagedReason": "The saved binding on this computer is damaged or missing, so this computer can only be bound again as a new one.",
       "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
-      "damagedBeforeActionOrganization": "After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
+      "damagedBeforeActionOrganization": "Your workspace and chats stay.",
+      "signInOtherAvibe": "A different Avibe was confirmed on avibe.bot, so nothing changed. Try again.",
+      "signInOtherAccountPlain": "The Avibe this computer used is not under the account you signed in with. Sign in to avibe.bot with the account that owns it, then try again.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
-      "resetDoneOrganization": "Ask your organization's administrator to bind this computer again.",
       "nameBack": {
         "title": "Taking the old name back",
         "kept": "A name that is given up is kept for the account that had it for 30 days; during that time nobody else can claim it.",
@@ -10659,8 +10670,7 @@
       "asNewLocal": {
         "title": "Clear this computer's binding only?",
         "untouched": "This step changes nothing at avibe.bot.",
-        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot.",
-        "nextOrganization": "After clearing it, ask your organization's administrator to bind this computer again."
+        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot."
       }
     },
     "notice": {
@@ -11175,7 +11185,7 @@
         "end": {
           "fileChanged": "Not sent: {{name}} was changed before it was all sent. The letter has to be written again",
           "fileIsOurs": "Not sent: {{name}} is Avibe’s own data, which goes to nobody",
-          "takesNoFiles": "Not sent: the other Avibe has to be updated before it can take files",
+          "takesNoFiles": "Not sent: the other Avibe may not be updated yet, or files are switched off there or at avibe.bot",
           "filesFull": "Not sent: there are too many files for the other side",
           "filesMissing": "Not sent: not all files got through. The letter has to be written again",
           "notUp": "Not sent: the files did not get through in seven days"

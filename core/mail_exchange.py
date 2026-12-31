@@ -720,8 +720,8 @@ class _Round:
             if self.parcel:
                 look = functools.partial(self.relay.lookup_files, stranger=self.stranger)
                 peer, can = self.outside(look, **target) if self.stranger else look(**target)
-                if not can:
-                    raise MailError("takes_no_files")
+                if not can:  # Nobody hears it of the others who does not say it of himself.
+                    raise MailError("takes_no_files" if self.relay.takes_files else "files_off")
             else:
                 peer = self.outside(self.relay.lookup_stranger, **target) if self.stranger else self.relay.lookup(**target)
             self.validate_target(peer)
