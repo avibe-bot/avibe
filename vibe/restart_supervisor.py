@@ -732,6 +732,8 @@ def _run_restart_job(
         }
         if validated_offline_action is not None:
             payload["offline_action"] = validated_offline_action
+        if switch is not None:
+            payload["program"] = switch.program
         if trigger == "upgrade":
             from vibe import __version__
 
@@ -1365,6 +1367,8 @@ def _schedule_restart_locked(
     }
     if validated_offline_action is not None:
         payload["offline_action"] = validated_offline_action
+    if program is not None:
+        payload["program"] = program
     if trigger == "upgrade":
         record_install_restart_locked(job_id=job_id)
         if outcome := install_restart_result(job_id):
