@@ -312,7 +312,8 @@ async def test_an_engine_that_goes_away_leaves_the_wait_and_a_free_slot(hub, mon
     assert (await hub.say("person-2"))[0] == 200
 
 
-async def test_an_ordinary_call_that_is_lost_is_not_sent_again(hub):
+@pytest.mark.parametrize("since", [None, _refusal("rate_limit_error"), _refusal(seconds=3600)], ids=["free", "rate_limit", "quota"])
+async def test_an_ordinary_call_that_is_lost_is_not_sent_again(hub, since):
     """MH-PERSON-ASKS-010: another chat ended the wait while this one looked up who wrote. Its call may have run."""
     await hub.use_up()
     known = threading.Event()
@@ -322,9 +323,24 @@ async def test_an_ordinary_call_that_is_lost_is_not_sent_again(hub):
     await asyncio.sleep(0.2)
     assert (await hub.say("person-2", tick=0))[0] == 200
     hub.script.append((None, {}))
+    hub.arrived.clear()
+    hub.release.clear()
     known.set()
+    await asyncio.wait_for(hub.arrived.wait(), 5)
+    if since is not None:  # Meanwhile the Source was refused anew, for a reason that is not this call's.
+        source = hub.service.store.load().sources[0]
+        reason, reset = ("quota_exhausted", 3600) if "resets_in_seconds" in since[1]["error"] else ("rate_limited", None)
+        hub.service.recovery.failed(
+            source, reason, model_id=hub.model, response_received_at=hub.clock.now(), retry_after="600",
+            generation=hub.service._reserve_settlement_generation(source.id, model_id=hub.model),
+            quota_reset_advice=str(reset) if reset else None,
+        )
+    hub.release.set()
     status, cut = await slow
+    # The fault as it is, neither sent again nor dressed as a wait.
     assert status != 200 and cut is None and len(hub.asked) == 2
+    told = hub.gateway.correlation.terminal_projection("person-1", backend="vibey")
+    assert told.quota_notice is None and told.supply_facts is None
 
 
 async def test_leave_to_ask_is_checked_again_at_the_door(hub):

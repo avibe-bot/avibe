@@ -10617,13 +10617,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         raise _pin_unavailable()
                 except ModelHubError as exc:
                     asking, pending.asking = pending.asking, None
-                    if (
-                        asking is not None and exc.code in {"engine_down", "upstream_protocol_error"}
-                        and self.recovery.resting(asking.source_id, asking.model_id)
-                    ):
-                        # Without the question this request would have met only the wait, so it still does. Nothing
-                        # is sent again: the call may have run. Once the wait is over the fault is shown as it is.
-                        raise self._question_lost(asking, pending, **kwargs) from exc
+                    if asking is not None and exc.code in {"engine_down", "upstream_protocol_error"}:
+                        if pending.claim is not None:
+                            self.recovery.release(*pending.claim)
+                            pending.claim = None
+                        # Without the question this request would have met only the wait it asked about, so it still
+                        # does. Nothing is sent again: the call may have run. If that wait has ended or changed
+                        # meanwhile, the fault is shown as it is.
+                        if self.recovery.may_ask(asking):
+                            raise self._question_lost(asking, pending, **kwargs) from exc
                     projection = exc.turn_outcome
                     if (
                         projection is None or projection.outcome not in {"no_candidate", "exhausted"}
@@ -10727,9 +10729,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self, asking: PersonQuestion, pending: RecoveryRequest, *, backend: BackendName, model_id: str,
         request: Mapping[str, Any], **_kwargs: object,
     ) -> ModelHubError:
-        if pending.claim is not None:
-            self.recovery.release(*pending.claim)
-            pending.claim = None
         config, resolution = self._inspect_terminal_chain(
             backend=backend, model_id=model_id, reasoning_effort=_routing_effort(request),
         )
