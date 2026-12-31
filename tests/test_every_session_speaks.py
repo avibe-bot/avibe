@@ -521,9 +521,9 @@ def test_what_holds_it_back_leaves_everything_as_it_was(chat, held):
         elif held == 'backend':
             turn_speech.set_backend(conn, 'codex', False)
         elif held == 'chat app':
-            turn_speech.set_chat_apps(conn, False)
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
             conn.exec_driver_sql("UPDATE agent_sessions SET scope_id='slack::channel::C1' WHERE id=?", (sid,))
+            turn_speech.set_chat_apps(conn, False)
         assert turn_speech.snapshot(conn, sid, 'codex' if held == 'backend' else 'vibey') == '{}'
     if held == 'key':
         send(owner, sid, 'As before')
