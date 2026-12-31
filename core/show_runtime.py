@@ -886,7 +886,9 @@ def _spawn_runtime(
     if os.name == "nt":
         # Forced UI shutdown cannot run stop(). Bind Node and its descendants
         # to this owner's job at birth, before Node can start esbuild.
-        return WindowsProcess(command, stdin=stdin, stdout=stdout, stderr=stderr, env=env, new_process_group=True)
+        return WindowsProcess(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, env=env, new_process_group=True, allow_batch=True,
+        )
     return subprocess.Popen(
         command, stdin=stdin, stdout=stdout, stderr=stderr, text=True, env=env, **isolated_subprocess_kwargs(),
     )

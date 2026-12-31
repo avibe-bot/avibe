@@ -108,6 +108,11 @@ def api(monkeypatch):
         output._obj.value = state.exit_code
         return True
 
+    def system_dir(buffer, size):
+        buffer.value = r"C:\Windows\System32"
+        return len(buffer.value)
+
+    call("GetSystemDirectoryW", system_dir)
     call("CreateJobObjectW", new_job)
     call("SetInformationJobObject", limits)
     call("GetCurrentProcess", lambda: -1)
@@ -157,13 +162,15 @@ def test_atomic_job_creation_inherits_only_stdio_and_preserves_exit_code(api, tm
     assert api.live == set()
 
 
-async def test_show_owns_job_through_stop_after_root_exit(api, tmp_path, monkeypatch):
+@pytest.mark.parametrize("entry", ["node.exe", r"C:\Show & Co\node_modules\.bin\avibe-show-runtime.cmd", r"C:\Show\run.BAT"])
+async def test_show_owns_job_through_stop_after_root_exit(api, tmp_path, monkeypatch, entry):
     """A retained transport can outlive Node. Its job must not keep esbuild alive."""
     from core import show_runtime
 
     manager = show_runtime.ShowRuntimeManager(
-        command="node.exe", runtime_dir=tmp_path / "runtime", workspace_root=tmp_path / "show",
+        command=entry, runtime_dir=tmp_path / "runtime", workspace_root=tmp_path / "show",
     )
+    monkeypatch.setenv("COMSPEC", r"C:\wrong\cmd.exe")
     # The fake CRT in this fixture cannot open real Windows ACL-backed files.
     monkeypatch.setattr("core.show_vault.ShowVaultSnapshot", lambda _: SimpleNamespace(environment=dict, close=lambda: None))
     monkeypatch.setattr(show_runtime, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
@@ -181,6 +188,11 @@ async def test_show_owns_job_through_stop_after_root_exit(api, tmp_path, monkeyp
         assert api.live == {11, 21}
         api.exited = True
         assert retained.poll() is not None
+        if entry.endswith(".exe"):
+            assert api.creation["application"] == entry
+        else:
+            assert api.creation["application"] == r"C:\Windows\System32\cmd.exe"
+            assert f'"{entry}"' in api.creation["command"]
     finally:
         manager.stop()
     assert api.live == set()
@@ -395,21 +407,31 @@ def _wait_dead(pid: int) -> None:
 
 
 @native_windows
-def test_windows_show_inherits_the_key_pipe_and_distinct_logs(tmp_path):
+@pytest.mark.parametrize("shim", [None, "avibe-show-runtime.cmd", "custom.BAT"])
+def test_windows_show_inherits_the_key_pipe_and_distinct_logs(tmp_path, shim):
     """Exercise the CRT handles, not just their positions in STARTUPINFO."""
     from core.show_runtime import _runtime_stdin, _spawn_runtime
 
     out, err = tmp_path / "stdout.log", tmp_path / "stderr.log"
-    command = [sys.executable, "-c", (
+    source = (
         "import sys; data=sys.stdin.buffer.read(); "
-        "print('ready' if data == b'a'*64 else 'wrong input'); print('diagnostic', file=sys.stderr)"
-    )]
+        "print('ready' if data == b'a'*64 else 'wrong input'); print(sys.argv[1:], file=sys.stderr)"
+    )
+    command = [sys.executable, "-c", source]
+    if shim:
+        folder = tmp_path / "Show & tools"
+        folder.mkdir()
+        (folder / "read.py").write_text(source, encoding="utf-8")
+        (folder / shim).write_text('@echo off\n"%TEST_PYTHON%" "%~dp0read.py" %*\n', encoding="ascii")
+        command = [str(folder / shim)]
+    args = ["--workspace-root", r"C:\Show&Cache\%PATH%!test!", "--port", "auto-v1"]
+    env = {**os.environ, "TEST_PYTHON": sys.executable}
     with _runtime_stdin("a" * 64) as stdin, out.open("w") as stdout, err.open("w") as stderr:
-        process = _spawn_runtime(command, stdin=stdin, stdout=stdout, stderr=stderr, env=dict(os.environ))
+        process = _spawn_runtime(command + args, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
     try:
         assert process.wait(timeout=10) == 0
         assert out.read_text().strip() == "ready"
-        assert err.read_text().strip() == "diagnostic"
+        assert err.read_text().strip() == repr(args)
     finally:
         process.close()
 
