@@ -93,10 +93,6 @@ TEXT = {
         "    opens now. That one goes on until you take the address back in the next step."
     ),
     "refused_question": "Type yes to clear the old binding and get a link. Press Enter to leave everything as it is: ",
-    "tunnel_not_running": (
-        "The tunnel is not running yet, so the address does not open. Start it with:\n"
-        "  vibe remote start"
-    ),
     "key_prompt": "If avibe.bot gave you a pairing key, paste it (input hidden). No key? Press Enter: ",
     "no_key": "You do not need a key. Bind this computer by signing in:\n" + COMMAND,
 }
@@ -232,13 +228,13 @@ def say_standing(host: str, email: str, *, started: bool) -> int:
         print(TEXT["start_failed"], file=sys.stderr)
         return 1
     print()
-    if not remote_rebind.read_state()[1]:
-        if remote_rebind._remote_access_disabled():
-            # A setting, not a failure: `vibe remote start` would refuse it.
-            remote_rebind._say("remote_disabled")
-            print("\n".join(cli._remote_disabled_lines()))
-            return 0
-        print(TEXT["tunnel_not_running"], file=sys.stderr)
+    if not remote_rebind.read_state()[1] and remote_rebind._remote_access_disabled():
+        # A setting, not a failure: `vibe remote start` would refuse it.
+        remote_rebind._say("remote_disabled")
+        print("\n".join(cli._remote_disabled_lines()))
+        return 0
+    if closed := remote_rebind.what_keeps_it_closed():
+        print(remote_rebind.TEXT[closed], file=sys.stderr)
         return 1
     print(TEXT["ready"].format(host=host, email=email))
     return 0
