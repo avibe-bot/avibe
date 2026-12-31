@@ -41,6 +41,8 @@ const now = () => Date.now() / 1000;
 const refreshAlarm = 'avibe-browser-directory';
 const offerKey = (id: string, request: string) => JSON.stringify([id, request]);
 
+const WAITS_AGAIN_MS = 30_000;  // It may take a day until somebody answers.
+
 export class LinkController {
   private readonly account: AccountClient;
   private readonly group: BrowserGroup;
@@ -51,6 +53,8 @@ export class LinkController {
   private readonly live = new Map<string, BrowserChannel>();
   private readonly failed = new Set<string>();
   private readonly unreachable = new Set<string>();
+  /** New devices need a yes there, and this one has none yet. Its link stays, and it asks again by itself. */
+  private readonly waits = new Set<string>();
   private readonly retry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly retryDelay = new Map<string, number>();
   private readonly offers = new Map<string, Offer>();
@@ -237,7 +241,7 @@ export class LinkController {
           confirmation: confirmation && this.canDial(row, confirmation.pin) ? confirmation.token : undefined,
           disconnectGeneration: secret ? await credentialGeneration(secret.credential) : undefined,
           status: confirmation ? 'key-changed' : this.live.has(row.id) ? 'connected' :
-            this.failed.has(row.id) ? 'identity-failed' : !this.canDial(row, pin) ? 'unavailable' :
+            this.waits.has(row.id) ? 'waits' : this.failed.has(row.id) ? 'identity-failed' : !this.canDial(row, pin) ? 'unavailable' :
             this.unreachable.has(row.id) ? 'route-unavailable' : 'available' };
       })),
     };
@@ -302,6 +306,7 @@ export class LinkController {
     this.offers.clear();
     this.failed.clear();
     this.unreachable.clear();
+    this.waits.clear();
     for (const timeout of this.retry.values()) clearTimeout(timeout);
     this.retry.clear();
     this.retryDelay.clear();
@@ -453,6 +458,7 @@ export class LinkController {
         await channel.exchange({ type: 'link', assertion, credential: secret.credential }, 'linked');
       }
       await channel.exchange({ type: 'authenticate', credential: secret.credential }, 'ready');
+      this.waits.delete(pin.id);
       this.installLive(pin, channel);
       await this.reconcile(pin, channel);
       channel = undefined;
@@ -463,9 +469,15 @@ export class LinkController {
         this.resetRetry(pin.id);
         await this.persist();
       }
-      if (error instanceof ChannelError && ['transport_unavailable', 'handshake_timeout'].includes(error.code)) {
+      if (error instanceof ChannelError && error.code === 'new_device_waits') {
+        this.waits.add(pin.id);
+        this.retryDelay.set(pin.id, WAITS_AGAIN_MS);
+      } else if (error instanceof ChannelError && ['transport_unavailable', 'handshake_timeout'].includes(error.code)) {
         this.unreachable.add(pin.id);
-      } else this.failed.add(pin.id);
+      } else {
+        this.waits.delete(pin.id);
+        this.failed.add(pin.id);
+      }
       this.scheduleReconnect(pin.id);
     } finally { channel?.close(); this.changed(); }
   }
@@ -485,6 +497,7 @@ export class LinkController {
     this.retry.delete(id);
     this.retryDelay.delete(id);
     this.unreachable.delete(id);
+    this.waits.delete(id);
   }
 
   private async unlink(id: string, generation: string) {

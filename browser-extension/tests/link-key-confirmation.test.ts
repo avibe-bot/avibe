@@ -184,6 +184,27 @@ describe('instance identity confirmation through the background worker', () => {
     expect(channel.open).toHaveBeenCalledTimes(1);
   });
 
+  it('says that it waits for a yes, keeps its link, and comes in by itself after it', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      const worker = f.boot();
+      await worker.snapshot();
+      const link = structuredClone(f.storage.account.links[id]);
+      f.next.exchange.mockRejectedValueOnce(new ChannelError('new_device_waits'));
+      f.old.close();
+      await worker.snapshot();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await worker.snapshot()).toMatchObject({ instances: [{ status: 'waits' }] });
+      expect(f.storage.account.links[id]).toEqual(link);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(channel.open).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(channel.open).toHaveBeenCalledTimes(2);
+      expect(await worker.snapshot()).toMatchObject({ instances: [{ status: 'connected' }] });
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(['authorization_unavailable', 'invalid_link'])(
     'handles %s on ordinary reconnect with a handover waiting for the user', async (code) => {
       vi.useFakeTimers();

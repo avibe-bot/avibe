@@ -180,17 +180,17 @@ def link_admits(conn, *, binding: str, subject: str, link_epoch: str, now: int) 
     return not is_on(conn) or admits(conn, binding=binding, subject=subject, browser=_of_link(link_epoch), replaces=None, now=now)
 
 
-def link_comes(conn, *, binding: str, identity: Mapping[str, Any], device_id: str, link_epoch: str, epoch: str, now: int) -> str:
+def link_comes(conn, *, binding: str, identity: Mapping[str, Any], device_id: str, name: str, link_epoch: str, epoch: str, now: int) -> str:
     """An extension whose account avibe.bot has just confirmed: ``in``, ``waits``, or ``over`` after a no, or a day without an answer.
 
     With the switch off its first coming is written down and told, as for any other new device."""
     browser, subject = _of_link(link_epoch), identity["sub"]
     row = conn.execute(select(known).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser)).mappings().first()
     came = dict(device_id=device_id, email=identity["email"], last_seen=now, waits_until=None)
-    device = {"kind": EXTENSION, "display_name": None}
+    device = {"kind": EXTENSION, "display_name": name}
     if not is_on(conn):
         if row is None:
-            known_devices.arrive_link(conn, binding=binding, identity=identity, browser=browser, device_id=device_id, kind=EXTENSION, epoch=epoch, now=now)
+            known_devices.arrive_link(conn, binding=binding, identity=identity, browser=browser, device_id=device_id, device=device, epoch=epoch, now=now)
         else:
             conn.execute(known.update().where(known.c.key == row["key"]).values(
                 **came, standing=row["standing"] if row["standing"] == KNOWN else SEEN))

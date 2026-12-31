@@ -60,7 +60,7 @@ function Row({ row, toggle, action }: { row: InstanceRow; toggle?: { value: bool
   const Icon = personal ? UserRound : Building2;
   const status = {
     available: '', connected: t('connected'), unavailable: t('unavailable'), 'route-unavailable': t('unavailable'),
-    'identity-failed': t('identityFailed'),
+    waits: t('newDeviceWaits'), 'identity-failed': t('identityFailed'),
     'key-changed': t('instanceKeyChanged'),
   }[row.status];
   return (

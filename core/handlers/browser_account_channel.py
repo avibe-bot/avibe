@@ -28,6 +28,7 @@ from vibe.browser_channel_identity import (
     require_current_registration,
     verify_browser_link_assertion,
 )
+from vibe.i18n import t
 
 
 @dataclass(frozen=True)
@@ -213,7 +214,7 @@ def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: s
         now, link = int(devices.time.time()), admission.link
         comes = device_guard.link_comes(
             db, binding=admission.owner.binding, identity={"sub": link.account_id, "email": authority.email or ""}, device_id=link.device_id,
-            link_epoch=link.link_epoch, epoch=admission.owner.pairing_epoch, now=now,
+            name=t("remote_access.browser_extension_device_name", registration.config.language), link_epoch=link.link_epoch, epoch=admission.owner.pairing_epoch, now=now,
         )
         if comes == "over":
             revoke_current_link(db, admission)

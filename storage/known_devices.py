@@ -114,17 +114,17 @@ def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, dev
     return True
 
 
-def arrive_link(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device_id: str, kind: str, epoch: str, now: int) -> None:
+def arrive_link(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device_id: str, device: Mapping[str, Any], epoch: str, now: int) -> None:
     """The first coming of a device that has a link of its own instead of a session. Where it came from is not known here."""
     from storage import device_activity
 
     key, token = secrets.token_hex(16), secrets.token_urlsafe(32)
     conn.execute(known.insert().values(
         key=key, binding=binding, subject=identity["sub"], email=identity["email"], browser=browser, session_id=None, device_id=device_id,
-        kind=kind, display_name=None, standing=SEEN, recorded=1, first_at=now, last_seen=now,
+        kind=device["kind"], display_name=device["display_name"], standing=SEEN, recorded=1, first_at=now, last_seen=now,
         link_hash=link_hash(token), link_until=now + LINK_SECONDS))
     owe(conn, device_key=key, epoch=epoch, kind="signed_in", token=token, now=now)
-    device_activity.record(conn, kind="firstSignedIn", binding=binding, subject=identity["sub"], device=device_id, now=now)
+    device_activity.record(conn, kind="firstSignedIn", binding=binding, subject=identity["sub"], device=device_id, now=now, name=device["display_name"])
 
 
 def recorded(conn, session_id: str) -> bool:

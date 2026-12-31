@@ -16,7 +16,9 @@ from storage import device_channel_registry as registry, device_guard, known_dev
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import device_activity_events, remote_known_devices as known, remote_new_device_mails as mails
-from tests.test_browser_channel_identity import link_assertion as link_assertion, paired_config as paired_config, synthetic_custody as synthetic_custody
+from tests.test_browser_channel_identity import _connect_http, _encoded, _link, _NoiseClient
+from tests.test_browser_channel_identity import account_socket as account_socket, link_assertion as link_assertion, paired_config as paired_config
+from tests.test_browser_channel_identity import synthetic_custody as synthetic_custody
 from tests.test_known_devices import rows
 from vibe import browser_channel_identity as identity, remote_access
 
@@ -97,6 +99,7 @@ def test_with_the_switch_off_its_first_coming_is_told_once(world):
     first = world.comes(chrome)
     row, owed = rows(known)[0], rows(mails)[0]
     assert (row["kind"], row["standing"], row["email"], row["device_id"]) == ("browser_extension", "seen", "linked@example.test", first.admission.link.device_id)
+    assert row["display_name"] == "Browser extension", "what card, notice, mail and command call it"
     assert (owed["kind"], owed["device_key"], owed["epoch"]) == ("signed_in", row["key"], first.admission.owner.pairing_epoch) and kinds() == ["firstSignedIn"]
     assert world.comes(chrome) == first and len(rows(known)) == len(rows(mails)) == 1
 
@@ -208,3 +211,27 @@ def test_signed_out_from_the_list_it_is_new_when_it_is_linked_again(world):
     with pytest.raises(MobileError):
         world.live(came)
     assert world.comes(world.link()) == "new_device_waits"
+
+
+def test_over_the_wire_it_reads_that_it_waits_and_the_open_pages_hear_of_it(account_socket, monkeypatch):  # noqa: F811
+    from vibe import new_device_notices, ui_server
+
+    state, told, credential = account_socket, [], _encoded(bytes(range(32)))
+    monkeypatch.setattr(ui_server, "_tell_devices_waiting", lambda: told.append("pages"))
+    monkeypatch.setattr(new_device_notices, "notify_committed", lambda: told.append("notice"))
+    binding = remote_access.device_binding(ui_server._load_remote_access_config())
+
+    def comes(link=False):
+        with _connect_http(state) as stream:
+            client = _NoiseClient(stream, state.key)
+            if link:
+                _link(client, state, credential)
+            client.send({"type": "authenticate", "credential": credential})
+            return client.receive()
+
+    with get_cached_sqlite_engine().begin() as conn:
+        device_guard.turn_on(conn, binding=binding, owner="owner", actor="host", actor_subject=None, now=int(time.time()))
+    assert comes(link=True) == {"type": "error", "code": "new_device_waits"} and told == ["pages", "notice"]
+    with get_cached_sqlite_engine().begin() as conn:
+        assert device_guard.answer(conn, binding=binding, key=rows(known)[0]["key"], yes=True, by="host", device=None, now=int(time.time()), actor="host", actor_subject=None) == "yes"
+    assert comes() == {"type": "ready"} and told == ["pages", "notice"]
