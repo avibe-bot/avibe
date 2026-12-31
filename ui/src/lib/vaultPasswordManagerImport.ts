@@ -1,0 +1,1556 @@
+/**
+ * Pure browser-side password manager import parser and security normalization layer
+ * for 1Password (`.1pux`, `.csv`) and Bitwarden (`.json`, `.csv`).
+ *
+ * Security & product invariants:
+ * - Pure in-memory parsing with zero network calls; values never leave the browser unsealed.
+ * - `notes` and `url` (all URIs) are always sealed as encrypted fields, never plaintext `description`.
+ * - `description` is strictly `null` and `policy` is strictly `null` (never derives `allowed_hosts`).
+ * - Tags normalize whitespace to `-`, lowercase/clean, deduplicate, and strictly strip/block
+ *   any `skill:` prefix (case-insensitive, including nested `skill:skill:foo`).
+ * - TOTP candidates are validated with `parseTotpInput` and immediately disposed via `disposeTotpSpec`.
+ *   Unsupported schemes (`steam://`, `otpauth://hotp/...`, malformed) fall back to regular encrypted `'secret'`.
+ * - Conflict resolution supports ONLY `'skip'` (default) and `'rename'` (`_2`, `_3`, ...); no overwrite mode.
+ * - Skipped items are always reported explicitly in `skipped[]` and never silently dropped.
+ */
+
+import Papa from 'papaparse';
+
+import { maskEnvValue } from './vaultEnvImport';
+import { MAX_VAULT_FIELDS, VAULT_FIELD_PATTERN } from './vaultFields';
+import { nameIssueAmong, type NameIssue } from './vaultNameCheck';
+import { disposeTotpSpec, isTotpFieldName, isTotpUriValue, parseTotpInput, type ParsedTotpSpec } from './vaultTotp';
+import {
+  extractZipTextEntry,
+  MAX_IMPORT_FILE_BYTES,
+  MAX_UNCOMPRESSED_EXPORT_BYTES,
+  VaultZipError,
+} from './vaultZip';
+
+export { MAX_IMPORT_FILE_BYTES, MAX_UNCOMPRESSED_EXPORT_BYTES };
+
+export const MAX_IMPORT_BATCH_ITEMS = 200;
+
+const MAX_FIELD_NAME_LEN = 64;
+const MAX_SECRET_NAME_BASE_LEN = 64;
+const MAX_TAG_LEN = 64;
+
+export type PasswordManagerSourceFormat =
+  | 'onepassword_1pux'
+  | 'onepassword_csv'
+  | 'bitwarden_json'
+  | 'bitwarden_csv';
+
+export type ImportCategory =
+  | 'login'
+  | 'secure_note'
+  | 'password'
+  | 'database'
+  | 'server'
+  | 'api_credential';
+
+export type ImportFieldType = 'secret' | 'totp';
+
+export type ImportSkipReason =
+  | 'trashed_or_archived'
+  | 'dedicated_key_flow'
+  | 'unsupported_category'
+  | 'empty';
+
+export type ImportItemWarning =
+  | 'passkey_skipped'
+  | 'fields_truncated'
+  | 'totp_fallback';
+
+export type ImportParseErrorCode =
+  | 'file_too_large'
+  | 'unsupported_file_type'
+  | 'invalid_utf8'
+  | 'corrupt_archive'
+  | 'missing_export_data'
+  | 'archive_too_large'
+  | 'encrypted_export'
+  | 'invalid_json'
+  | 'unrecognized_csv'
+  | 'empty_export'
+  | 'browser_unsupported';
+
+export class PasswordManagerImportError extends Error {
+  readonly code: ImportParseErrorCode;
+
+  constructor(code: ImportParseErrorCode, message: string) {
+    super(message);
+    this.name = 'PasswordManagerImportError';
+    this.code = code;
+  }
+}
+
+export type ParsedImportField = {
+  /** Validated lowercase Vault field name (`^[a-z][a-z0-9_]{0,63}$`). */
+  fieldName: string;
+  /** Original field label/key from the source export. */
+  sourceLabel: string;
+  /** Raw parsed value held strictly in browser memory until sealed or disposed. */
+  value: string;
+  /** Masked preview safe to render in the review UI. */
+  maskedValue: string;
+  /** `'totp'` when verified as RFC 6238 TOTP; otherwise `'secret'`. */
+  fieldType: ImportFieldType;
+  /** Reason a TOTP candidate was kept as a regular encrypted `'secret'` instead of `'totp'`. */
+  totpFallbackReason?: string;
+};
+
+export type ParsedImportItem = {
+  id: string;
+  title: string;
+  suggestedName: string;
+  category: ImportCategory;
+  sourceCategory: string;
+  sourceVault?: string;
+  /** Strictly `null`: notes and URLs are always encrypted fields, never plaintext description. */
+  description: null;
+  /** Strictly `null`: `allowed_hosts` is never populated from imported URLs. */
+  policy: null;
+  tags: string[];
+  fields: ParsedImportField[];
+  defaultField: string;
+  fieldTypes: Record<string, 'totp'>;
+  truncatedFieldCount: number;
+  warnings: ImportItemWarning[];
+};
+
+export type SkippedImportItem = {
+  title: string;
+  sourceCategory: string;
+  reason: ImportSkipReason;
+  sourceVault?: string;
+};
+
+export type ParsedPasswordManagerImport = {
+  format: PasswordManagerSourceFormat;
+  items: ParsedImportItem[];
+  skipped: SkippedImportItem[];
+  totalCount: number;
+  exceedsBatchLimit: boolean;
+};
+
+export type ImportConflictStrategy = 'skip' | 'rename';
+
+export type ImportConflictResolution = {
+  itemId: string;
+  originalName: string;
+  resolvedName: string;
+  action: 'import' | 'skip' | 'rename';
+  conflict: NameIssue | null;
+};
+
+export type ImportFileLike = {
+  name: string;
+  size?: number;
+  arrayBuffer: () => Promise<ArrayBuffer>;
+};
+
+type CategoryResolution =
+  | { kind: 'import'; category: ImportCategory; sourceCategory: string }
+  | { kind: 'skip'; reason: 'dedicated_key_flow' | 'unsupported_category'; sourceCategory: string };
+
+type RawFieldCandidate = {
+  rawKey: string;
+  sourceLabel: string;
+  value: string;
+  explicitTotp?: boolean;
+  coreField?: boolean;
+};
+
+const CATEGORY_FALLBACK_NAMES: Record<ImportCategory, string> = {
+  login: 'IMPORTED_LOGIN',
+  secure_note: 'IMPORTED_NOTE',
+  password: 'IMPORTED_PASSWORD',
+  database: 'IMPORTED_DATABASE',
+  server: 'IMPORTED_SERVER',
+  api_credential: 'IMPORTED_API_CREDENTIAL',
+};
+
+const GENERIC_TOTP_TITLES = new Set([
+  '',
+  'totp',
+  'otp',
+  'otpauth',
+  'one-time password',
+  'one_time_password',
+  'one time password',
+  'onetimepassword',
+  '2fa',
+  'mfa',
+]);
+
+const CANONICAL_1PUX_SECTION_IDS = new Set([
+  'username',
+  'password',
+  'credential',
+  'hostname',
+  'server',
+  'database',
+  'port',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+function asTrimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function stripUtf8Bom(text: string): string {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
+}
+
+function decodeStrictUtf8(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new PasswordManagerImportError('invalid_utf8', 'File is not valid UTF-8 text.');
+  }
+}
+
+function stripNonWhitespaceControlChars(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    const isWhitespaceControl = code === 0x09 || code === 0x0a || code === 0x0d;
+    if ((code < 0x20 && !isWhitespaceControl) || code === 0x7f) continue;
+    out += raw[i];
+  }
+  return out;
+}
+
+/**
+ * Normalize an untrusted tag from an external password manager export:
+ * - Strips non-whitespace control chars, collapses whitespace to `-`, lowercases, trims hyphens.
+ * - Strictly strips/blocks any `skill:` prefix (case-insensitive, including nested
+ *   `skill:skill:foo` or whitespace/hyphen variants) so an export can never silently
+ *   bind an Agent skill.
+ */
+export function normalizeImportTag(raw: string): string | null {
+  let value = stripNonWhitespaceControlChars(raw).trim();
+  if (!value) return null;
+
+  let prev: string;
+  do {
+    prev = value;
+    value = value.replace(/^skill[\s-]*:/i, '').trim();
+  } while (value !== prev);
+
+  value = value
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '');
+
+  do {
+    prev = value;
+    value = value.replace(/^skill-*:/i, '').replace(/^-+|-+$/g, '');
+  } while (value !== prev);
+
+  if (value.length > MAX_TAG_LEN) {
+    value = value.slice(0, MAX_TAG_LEN).replace(/-+$/g, '');
+  }
+
+  if (!value || /\s/.test(value) || /^skill:/i.test(value)) {
+    return null;
+  }
+  return value;
+}
+
+export function normalizeImportTags(rawTags: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawTags) {
+    if (typeof raw !== 'string') continue;
+    const normalized = normalizeImportTag(raw);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+/** Normalize an arbitrary field label/key into a unique Vault field name (`^[a-z][a-z0-9_]{0,63}$`). */
+function normalizeImportFieldName(rawKey: string, used: ReadonlySet<string>): string {
+  const ascii = rawKey
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  let candidate = ascii
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+/, '')
+    .replace(/_+$/, '');
+  if (!candidate || !/^[a-z]/.test(candidate)) {
+    candidate = `f_${candidate || 'field'}`;
+  }
+  candidate = candidate.slice(0, MAX_FIELD_NAME_LEN).replace(/_+$/, '') || 'f_field';
+  let unique = candidate;
+  let suffix = 2;
+  while (used.has(unique) || !VAULT_FIELD_PATTERN.test(unique)) {
+    const tail = `_${suffix}`;
+    suffix += 1;
+    const stem = candidate.slice(0, MAX_FIELD_NAME_LEN - tail.length).replace(/_+$/, '') || 'f';
+    unique = `${stem}${tail}`;
+  }
+  return unique;
+}
+
+/** Derive a valid `^[A-Za-z_][A-Za-z0-9_]*$` secret name unique case-insensitively across the batch. */
+function suggestBatchSecretName(
+  title: string,
+  category: ImportCategory,
+  usedLower: Set<string>,
+): string {
+  const ascii = title
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toUpperCase();
+
+  if (!ascii) {
+    const fallbackBase = CATEGORY_FALLBACK_NAMES[category];
+    let index = 1;
+    while (true) {
+      const candidate = `${fallbackBase}_${index}`;
+      const lower = candidate.toLowerCase();
+      if (!usedLower.has(lower)) {
+        usedLower.add(lower);
+        return candidate;
+      }
+      index += 1;
+    }
+  }
+
+  let base = /^[A-Z_]/.test(ascii) ? ascii : `IMPORTED_${ascii}`;
+  if (base.length > MAX_SECRET_NAME_BASE_LEN) {
+    base = base.slice(0, MAX_SECRET_NAME_BASE_LEN).replace(/_+$/g, '') || CATEGORY_FALLBACK_NAMES[category];
+  }
+
+  if (!usedLower.has(base.toLowerCase())) {
+    usedLower.add(base.toLowerCase());
+    return base;
+  }
+
+  let suffix = 2;
+  while (true) {
+    const candidate = `${base}_${suffix}`;
+    const lower = candidate.toLowerCase();
+    if (!usedLower.has(lower)) {
+      usedLower.add(lower);
+      return candidate;
+    }
+    suffix += 1;
+  }
+}
+
+function classifyTotpFallbackReason(rawValue: string, error: unknown): string {
+  const lower = rawValue.trim().toLowerCase();
+  if (lower.startsWith('steam://')) return 'unsupported_steam_scheme';
+  if (lower.startsWith('otpauth://hotp/')) return 'unsupported_hotp';
+  if (error instanceof Error && error.message) return error.message;
+  return 'invalid_totp';
+}
+
+function evaluateFieldType(
+  candidate: RawFieldCandidate,
+): { fieldType: ImportFieldType; totpFallbackReason?: string } {
+  const trimmedLower = candidate.value.trim().toLowerCase();
+  const looksLikeOtpScheme =
+    isTotpUriValue(candidate.value) ||
+    trimmedLower.startsWith('otpauth://') ||
+    trimmedLower.startsWith('steam://');
+  const shouldCheckTotp =
+    candidate.explicitTotp === true ||
+    looksLikeOtpScheme ||
+    (!candidate.coreField && isTotpFieldName(candidate.sourceLabel));
+
+  if (!shouldCheckTotp) {
+    return { fieldType: 'secret' };
+  }
+
+  let spec: ParsedTotpSpec | null = null;
+  try {
+    spec = parseTotpInput(candidate.value);
+    return { fieldType: 'totp' };
+  } catch (error) {
+    return {
+      fieldType: 'secret',
+      totpFallbackReason: classifyTotpFallbackReason(candidate.value, error),
+    };
+  } finally {
+    disposeTotpSpec(spec);
+  }
+}
+
+function chooseDefaultField(category: ImportCategory, fields: readonly ParsedImportField[]): string {
+  const hasField = (name: string) => fields.some((field) => field.fieldName === name);
+  if (
+    (category === 'login' || category === 'password' || category === 'database' || category === 'server') &&
+    hasField('password')
+  ) {
+    return 'password';
+  }
+  if (category === 'api_credential' && hasField('credential')) {
+    return 'credential';
+  }
+  if (category === 'secure_note' && hasField('notes')) {
+    return 'notes';
+  }
+  return fields[0].fieldName;
+}
+
+function isPasskeyOnlyRemaining(candidates: readonly RawFieldCandidate[]): boolean {
+  return candidates.every((candidate) => {
+    const key = candidate.rawKey.trim().toLowerCase();
+    return key === 'url' || key === 'username';
+  });
+}
+
+function finalizeParsedItem(params: {
+  index: number;
+  title: string;
+  category: ImportCategory;
+  sourceCategory: string;
+  sourceVault?: string;
+  rawTags: readonly string[];
+  rawFields: readonly RawFieldCandidate[];
+  hasSkippedPasskey: boolean;
+  usedNamesLower: Set<string>;
+}): { item: ParsedImportItem } | { skipped: SkippedImportItem } {
+  const nonEmpty = params.rawFields.filter((field) => field.value.length > 0);
+  if (nonEmpty.length === 0) {
+    return {
+      skipped: {
+        title: params.title,
+        sourceCategory: params.sourceCategory,
+        reason: params.hasSkippedPasskey ? 'dedicated_key_flow' : 'empty',
+        ...(params.sourceVault ? { sourceVault: params.sourceVault } : {}),
+      },
+    };
+  }
+
+  if (params.hasSkippedPasskey && isPasskeyOnlyRemaining(nonEmpty)) {
+    return {
+      skipped: {
+        title: params.title,
+        sourceCategory: params.sourceCategory,
+        reason: 'dedicated_key_flow',
+        ...(params.sourceVault ? { sourceVault: params.sourceVault } : {}),
+      },
+    };
+  }
+
+  const usedFieldNames = new Set<string>();
+  const fields: ParsedImportField[] = [];
+  const fieldTypes: Record<string, 'totp'> = {};
+  const warnings = new Set<ImportItemWarning>();
+  let truncatedFieldCount = 0;
+
+  if (params.hasSkippedPasskey) {
+    warnings.add('passkey_skipped');
+  }
+
+  for (const candidate of nonEmpty) {
+    if (fields.length >= MAX_VAULT_FIELDS) {
+      truncatedFieldCount += 1;
+      continue;
+    }
+
+    const fieldName = normalizeImportFieldName(candidate.rawKey, usedFieldNames);
+    usedFieldNames.add(fieldName);
+    const { fieldType, totpFallbackReason } = evaluateFieldType(candidate);
+    if (fieldType === 'totp') {
+      fieldTypes[fieldName] = 'totp';
+    } else if (totpFallbackReason) {
+      warnings.add('totp_fallback');
+    }
+
+    fields.push({
+      fieldName,
+      sourceLabel: candidate.sourceLabel,
+      value: candidate.value,
+      maskedValue: maskEnvValue(candidate.value),
+      fieldType,
+      ...(totpFallbackReason ? { totpFallbackReason } : {}),
+    });
+  }
+
+  if (truncatedFieldCount > 0) {
+    warnings.add('fields_truncated');
+  }
+
+  const suggestedName = suggestBatchSecretName(params.title, params.category, params.usedNamesLower);
+  const defaultField = chooseDefaultField(params.category, fields);
+
+  return {
+    item: {
+      id: `pm-import-${params.index}`,
+      title: params.title,
+      suggestedName,
+      category: params.category,
+      sourceCategory: params.sourceCategory,
+      ...(params.sourceVault ? { sourceVault: params.sourceVault } : {}),
+      description: null,
+      policy: null,
+      tags: normalizeImportTags(params.rawTags),
+      fields,
+      defaultField,
+      fieldTypes,
+      truncatedFieldCount,
+      warnings: [...warnings],
+    },
+  };
+}
+
+function resolveOnePasswordCategory(rawCategory: string): CategoryResolution {
+  const trimmed = rawCategory.trim();
+  const normalized = trimmed.toLowerCase().replace(/[\s_-]+/g, ' ');
+
+  switch (normalized) {
+    case '001':
+    case 'login':
+      return { kind: 'import', category: 'login', sourceCategory: trimmed || 'Login' };
+    case '003':
+    case 'secure note':
+    case 'securenote':
+    case 'note':
+      return { kind: 'import', category: 'secure_note', sourceCategory: trimmed || 'Secure Note' };
+    case '005':
+    case 'password':
+      return { kind: 'import', category: 'password', sourceCategory: trimmed || 'Password' };
+    case '102':
+    case 'database':
+      return { kind: 'import', category: 'database', sourceCategory: trimmed || 'Database' };
+    case '110':
+    case 'server':
+      return { kind: 'import', category: 'server', sourceCategory: trimmed || 'Server' };
+    case '112':
+    case 'api credential':
+    case 'apicredential':
+      return { kind: 'import', category: 'api_credential', sourceCategory: trimmed || 'API Credential' };
+
+    case '114':
+    case 'ssh key':
+    case 'sshkey':
+      return { kind: 'skip', reason: 'dedicated_key_flow', sourceCategory: trimmed || 'SSH Key' };
+    case '115':
+    case 'crypto wallet':
+    case 'cryptowallet':
+    case 'seed phrase':
+      return { kind: 'skip', reason: 'dedicated_key_flow', sourceCategory: trimmed || 'Crypto Wallet' };
+
+    case '002':
+    case 'credit card':
+    case 'creditcard':
+    case 'card':
+      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Credit Card' };
+    case '004':
+    case 'identity':
+      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Identity' };
+    case '006':
+    case 'document':
+      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Document' };
+    case '008':
+    case 'bank account':
+    case 'bankaccount':
+      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Bank Account' };
+
+    default:
+      return { kind: 'skip', reason: 'unsupported_category', sourceCategory: trimmed || 'Unknown' };
+  }
+}
+
+function extractOnePasswordSectionFieldValue(
+  rawValue: unknown,
+): { kind: 'value'; value: string; explicitTotp?: boolean } | { kind: 'passkey' } | { kind: 'skip' } {
+  if (typeof rawValue === 'string') {
+    return rawValue.length > 0 ? { kind: 'value', value: rawValue } : { kind: 'skip' };
+  }
+  if (!isRecord(rawValue)) return { kind: 'skip' };
+
+  if ('passkey' in rawValue && rawValue.passkey != null) {
+    return { kind: 'passkey' };
+  }
+  if ('file' in rawValue || 'reference' in rawValue) {
+    return { kind: 'skip' };
+  }
+
+  if (typeof rawValue.totp === 'string' && rawValue.totp.length > 0) {
+    return { kind: 'value', value: rawValue.totp, explicitTotp: true };
+  }
+
+  const stringKeys = ['concealed', 'string', 'url', 'email', 'phone', 'menu', 'creditCardType', 'gender'];
+  for (const key of stringKeys) {
+    const val = rawValue[key];
+    if (typeof val === 'string' && val.length > 0) {
+      return { kind: 'value', value: val };
+    }
+  }
+
+  if (typeof rawValue.date === 'number' && Number.isFinite(rawValue.date)) {
+    return { kind: 'value', value: String(rawValue.date) };
+  }
+  if (typeof rawValue.monthYear === 'number' && Number.isFinite(rawValue.monthYear)) {
+    return { kind: 'value', value: String(rawValue.monthYear) };
+  }
+
+  if (isRecord(rawValue.address)) {
+    const parts = ['street', 'city', 'state', 'zip', 'country']
+      .map((part) => asTrimmedString(rawValue.address && isRecord(rawValue.address) ? rawValue.address[part] : ''))
+      .filter(Boolean);
+    if (parts.length > 0) {
+      return { kind: 'value', value: parts.join(', ') };
+    }
+  }
+
+  return { kind: 'skip' };
+}
+
+function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
+  let root: unknown;
+  try {
+    root = JSON.parse(stripUtf8Bom(text));
+  } catch {
+    throw new PasswordManagerImportError('invalid_json', '1Password export.data is not valid JSON.');
+  }
+
+  if (!isRecord(root) || !Array.isArray(root.accounts)) {
+    throw new PasswordManagerImportError('invalid_json', '1Password export.data is missing accounts.');
+  }
+
+  const items: ParsedImportItem[] = [];
+  const skipped: SkippedImportItem[] = [];
+  const usedNamesLower = new Set<string>();
+  let totalRawItems = 0;
+
+  for (const account of root.accounts) {
+    if (!isRecord(account) || !Array.isArray(account.vaults)) continue;
+    for (const vault of account.vaults) {
+      if (!isRecord(vault) || !Array.isArray(vault.items)) continue;
+      const vaultAttrs = isRecord(vault.attrs) ? vault.attrs : null;
+      const sourceVault = vaultAttrs ? asTrimmedString(vaultAttrs.name) || undefined : undefined;
+
+      for (const rawItem of vault.items) {
+        if (!isRecord(rawItem)) continue;
+        totalRawItems += 1;
+
+        const overview = isRecord(rawItem.overview) ? rawItem.overview : {};
+        const details = isRecord(rawItem.details) ? rawItem.details : {};
+        const title = asTrimmedString(overview.title);
+        const rawCategory =
+          asTrimmedString(rawItem.categoryUuid) ||
+          asTrimmedString(rawItem.category) ||
+          asTrimmedString(rawItem.categoryName);
+        const categoryResolution = resolveOnePasswordCategory(rawCategory);
+
+        const state = asTrimmedString(rawItem.state).toLowerCase();
+        const isTrashedOrInactive =
+          rawItem.trashed === true || (state.length > 0 && state !== 'active');
+        if (isTrashedOrInactive) {
+          skipped.push({
+            title,
+            sourceCategory: categoryResolution.sourceCategory,
+            reason: 'trashed_or_archived',
+            ...(sourceVault ? { sourceVault } : {}),
+          });
+          continue;
+        }
+
+        if (categoryResolution.kind === 'skip') {
+          skipped.push({
+            title,
+            sourceCategory: categoryResolution.sourceCategory,
+            reason: categoryResolution.reason,
+            ...(sourceVault ? { sourceVault } : {}),
+          });
+          continue;
+        }
+
+        const rawFields: RawFieldCandidate[] = [];
+        let hasPassword = false;
+        let hasSkippedPasskey = false;
+
+        if (Array.isArray(details.loginFields)) {
+          for (const lf of details.loginFields) {
+            if (!isRecord(lf)) continue;
+            const value = asNonEmptyString(lf.value);
+            if (!value) continue;
+            const designation = asTrimmedString(lf.designation).toLowerCase();
+            const fieldType = asTrimmedString(lf.fieldType).toUpperCase();
+            if (!designation && (fieldType === 'B' || fieldType === 'I' || fieldType === 'C')) {
+              continue;
+            }
+            if (designation === 'username') {
+              rawFields.push({ rawKey: 'username', sourceLabel: 'username', value, coreField: true });
+            } else if (designation === 'password') {
+              hasPassword = true;
+              rawFields.push({ rawKey: 'password', sourceLabel: 'password', value, coreField: true });
+            } else {
+              const label = asTrimmedString(lf.name) || asTrimmedString(lf.id) || 'field';
+              rawFields.push({ rawKey: label, sourceLabel: label, value });
+            }
+          }
+        }
+
+        const directPassword = asNonEmptyString(details.password);
+        if (directPassword && !hasPassword) {
+          rawFields.push({ rawKey: 'password', sourceLabel: 'password', value: directPassword, coreField: true });
+        }
+
+        const seenUrls = new Set<string>();
+        const pushUrl = (rawUrl: unknown) => {
+          const url = asTrimmedString(rawUrl);
+          if (!url || seenUrls.has(url)) return;
+          seenUrls.add(url);
+          rawFields.push({ rawKey: 'url', sourceLabel: 'url', value: url, coreField: true });
+        };
+        pushUrl(overview.url);
+        if (Array.isArray(overview.urls)) {
+          for (const urlEntry of overview.urls) {
+            if (isRecord(urlEntry)) {
+              pushUrl(urlEntry.url);
+            } else {
+              pushUrl(urlEntry);
+            }
+          }
+        }
+
+        const notesPlain = asNonEmptyString(details.notesPlain);
+        if (notesPlain) {
+          rawFields.push({ rawKey: 'notes', sourceLabel: 'notes', value: notesPlain, coreField: true });
+        }
+
+        if (Array.isArray(details.sections)) {
+          for (const section of details.sections) {
+            if (!isRecord(section) || !Array.isArray(section.fields)) continue;
+            for (const secField of section.fields) {
+              if (!isRecord(secField)) continue;
+              const extracted = extractOnePasswordSectionFieldValue(secField.value);
+              if (extracted.kind === 'passkey') {
+                hasSkippedPasskey = true;
+                continue;
+              }
+              if (extracted.kind === 'skip') continue;
+
+              const rawTitle = asTrimmedString(secField.title);
+              const rawId = asTrimmedString(secField.id);
+              const titleLower = rawTitle.toLowerCase();
+              const idLower = rawId.toLowerCase();
+              let rawKey: string;
+              if (
+                extracted.explicitTotp &&
+                (GENERIC_TOTP_TITLES.has(titleLower) || idLower.startsWith('totp_'))
+              ) {
+                rawKey = 'totp';
+              } else if (CANONICAL_1PUX_SECTION_IDS.has(idLower)) {
+                rawKey = idLower;
+              } else {
+                rawKey = rawTitle || rawId || (extracted.explicitTotp ? 'totp' : 'field');
+              }
+
+              rawFields.push({
+                rawKey,
+                sourceLabel: rawTitle || rawId || rawKey,
+                value: extracted.value,
+                explicitTotp: extracted.explicitTotp,
+              });
+            }
+          }
+        }
+
+        const rawTags = Array.isArray(overview.tags)
+          ? overview.tags.filter((tag): tag is string => typeof tag === 'string')
+          : [];
+
+        const outcome = finalizeParsedItem({
+          index: items.length + 1,
+          title,
+          category: categoryResolution.category,
+          sourceCategory: categoryResolution.sourceCategory,
+          sourceVault,
+          rawTags,
+          rawFields,
+          hasSkippedPasskey,
+          usedNamesLower,
+        });
+
+        if ('item' in outcome) {
+          items.push(outcome.item);
+        } else {
+          skipped.push(outcome.skipped);
+        }
+      }
+    }
+  }
+
+  if (totalRawItems === 0) {
+    throw new PasswordManagerImportError('empty_export', '1Password export contains no items.');
+  }
+
+  return {
+    format: 'onepassword_1pux',
+    items,
+    skipped,
+    totalCount: totalRawItems,
+    exceedsBatchLimit: items.length > MAX_IMPORT_BATCH_ITEMS,
+  };
+}
+
+function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
+  let root: unknown;
+  try {
+    root = JSON.parse(stripUtf8Bom(text));
+  } catch {
+    throw new PasswordManagerImportError('invalid_json', 'Bitwarden export is not valid JSON.');
+  }
+
+  if (!isRecord(root)) {
+    throw new PasswordManagerImportError('invalid_json', 'Bitwarden export root must be a JSON object.');
+  }
+
+  // Fail closed FIRST on encrypted exports (both account-restricted and password-protected).
+  if (
+    root.encrypted === true ||
+    typeof root.encKeyValidation_DO_NOT_EDIT === 'string' ||
+    typeof root.data === 'string'
+  ) {
+    throw new PasswordManagerImportError(
+      'encrypted_export',
+      'Encrypted Bitwarden exports cannot be imported. Export as unencrypted JSON instead.',
+    );
+  }
+
+  if (!Array.isArray(root.items)) {
+    throw new PasswordManagerImportError('invalid_json', 'Bitwarden JSON export is missing an items array.');
+  }
+
+  if (root.items.length === 0) {
+    throw new PasswordManagerImportError('empty_export', 'Bitwarden export contains no items.');
+  }
+
+  const folderNames = new Map<string, string>();
+  if (Array.isArray(root.folders)) {
+    for (const folder of root.folders) {
+      if (!isRecord(folder)) continue;
+      const id = asTrimmedString(folder.id);
+      const name = asTrimmedString(folder.name);
+      if (id && name) folderNames.set(id, name);
+    }
+  }
+
+  const collectionNames = new Map<string, string>();
+  if (Array.isArray(root.collections)) {
+    for (const collection of root.collections) {
+      if (!isRecord(collection)) continue;
+      const id = asTrimmedString(collection.id);
+      const name = asTrimmedString(collection.name);
+      if (id && name) collectionNames.set(id, name);
+    }
+  }
+
+  const items: ParsedImportItem[] = [];
+  const skipped: SkippedImportItem[] = [];
+  const usedNamesLower = new Set<string>();
+  let totalRawItems = 0;
+
+  for (const rawItem of root.items) {
+    if (!isRecord(rawItem)) continue;
+    totalRawItems += 1;
+
+    const title = asTrimmedString(rawItem.name);
+    const typeNum = typeof rawItem.type === 'number' ? rawItem.type : -1;
+    const sourceCategory = bitwardenTypeLabel(typeNum);
+
+    if (rawItem.deletedDate != null && rawItem.deletedDate !== '') {
+      skipped.push({
+        title,
+        sourceCategory,
+        reason: 'trashed_or_archived',
+      });
+      continue;
+    }
+
+    let category: ImportCategory;
+    if (typeNum === 1) {
+      category = 'login';
+    } else if (typeNum === 2) {
+      category = 'secure_note';
+    } else if (typeNum === 5) {
+      skipped.push({
+        title,
+        sourceCategory,
+        reason: 'dedicated_key_flow',
+      });
+      continue;
+    } else {
+      skipped.push({
+        title,
+        sourceCategory,
+        reason: 'unsupported_category',
+      });
+      continue;
+    }
+
+    const rawFields: RawFieldCandidate[] = [];
+    let hasSkippedPasskey = false;
+
+    if (typeNum === 1 && isRecord(rawItem.login)) {
+      const login = rawItem.login;
+      const username = asNonEmptyString(login.username);
+      if (username) {
+        rawFields.push({ rawKey: 'username', sourceLabel: 'username', value: username, coreField: true });
+      }
+      const password = asNonEmptyString(login.password);
+      if (password) {
+        rawFields.push({ rawKey: 'password', sourceLabel: 'password', value: password, coreField: true });
+      }
+      const totp = asNonEmptyString(login.totp);
+      if (totp) {
+        rawFields.push({
+          rawKey: 'totp',
+          sourceLabel: 'totp',
+          value: totp,
+          explicitTotp: true,
+          coreField: true,
+        });
+      }
+
+      const seenUrls = new Set<string>();
+      if (Array.isArray(login.uris)) {
+        for (const uriEntry of login.uris) {
+          const uri = isRecord(uriEntry) ? asTrimmedString(uriEntry.uri) : asTrimmedString(uriEntry);
+          if (!uri || seenUrls.has(uri)) continue;
+          seenUrls.add(uri);
+          rawFields.push({ rawKey: 'url', sourceLabel: 'url', value: uri, coreField: true });
+        }
+      }
+
+      if (Array.isArray(login.fido2Credentials) && login.fido2Credentials.length > 0) {
+        hasSkippedPasskey = true;
+      }
+    }
+
+    const notes = asNonEmptyString(rawItem.notes);
+    if (notes) {
+      rawFields.push({ rawKey: 'notes', sourceLabel: 'notes', value: notes, coreField: true });
+    }
+
+    if (Array.isArray(rawItem.fields)) {
+      for (const customField of rawItem.fields) {
+        if (!isRecord(customField)) continue;
+        // Bitwarden field types: 0 = Text, 1 = Hidden, 2 = Boolean, 3 = Linked (skip linked).
+        const fieldTypeNum = typeof customField.type === 'number' ? customField.type : -1;
+        if (fieldTypeNum !== 0 && fieldTypeNum !== 1 && fieldTypeNum !== 2) continue;
+        if (customField.value == null) continue;
+        const value = typeof customField.value === 'string' ? customField.value : String(customField.value);
+        if (!value) continue;
+        const label = asTrimmedString(customField.name) || 'field';
+        rawFields.push({ rawKey: label, sourceLabel: label, value });
+      }
+    }
+
+    const rawTags: string[] = [];
+    const folderId = asTrimmedString(rawItem.folderId);
+    if (folderId) {
+      const folderName = folderNames.get(folderId);
+      if (folderName) rawTags.push(folderName);
+    }
+    if (Array.isArray(rawItem.collectionIds)) {
+      for (const colId of rawItem.collectionIds) {
+        if (typeof colId !== 'string') continue;
+        const colName = collectionNames.get(colId);
+        if (colName) rawTags.push(colName);
+      }
+    }
+
+    const outcome = finalizeParsedItem({
+      index: items.length + 1,
+      title,
+      category,
+      sourceCategory,
+      rawTags,
+      rawFields,
+      hasSkippedPasskey,
+      usedNamesLower,
+    });
+
+    if ('item' in outcome) {
+      items.push(outcome.item);
+    } else {
+      skipped.push(outcome.skipped);
+    }
+  }
+
+  if (totalRawItems === 0) {
+    throw new PasswordManagerImportError('empty_export', 'Bitwarden export contains no items.');
+  }
+
+  return {
+    format: 'bitwarden_json',
+    items,
+    skipped,
+    totalCount: totalRawItems,
+    exceedsBatchLimit: items.length > MAX_IMPORT_BATCH_ITEMS,
+  };
+}
+
+function bitwardenTypeLabel(typeNum: number): string {
+  switch (typeNum) {
+    case 1:
+      return 'Login';
+    case 2:
+      return 'Secure Note';
+    case 3:
+      return 'Card';
+    case 4:
+      return 'Identity';
+    case 5:
+      return 'SSH Key';
+    default:
+      return `Type ${typeNum}`;
+  }
+}
+
+function parseCsvRows(text: string): string[][] {
+  const cleaned = stripUtf8Bom(text);
+  if (!cleaned.trim()) {
+    throw new PasswordManagerImportError('empty_export', 'CSV export is empty.');
+  }
+
+  const parsed = Papa.parse<string[]>(cleaned, {
+    header: false,
+    skipEmptyLines: 'greedy',
+  });
+
+  const rows = parsed.data.filter((row) => Array.isArray(row) && row.some((cell) => cell.length > 0));
+  if (rows.length === 0) {
+    throw new PasswordManagerImportError('empty_export', 'CSV export contains no rows.');
+  }
+  return rows;
+}
+
+function detectCsvFormat(headers: readonly string[]): 'bitwarden_csv' | 'onepassword_csv' | null {
+  const normalized = new Set(headers.map((h) => h.trim().toLowerCase()));
+
+  const hasBitwardenCore = normalized.has('type') && normalized.has('name');
+  const hasBitwardenLogin =
+    normalized.has('login_uri') ||
+    normalized.has('login_username') ||
+    normalized.has('login_password') ||
+    normalized.has('login_totp') ||
+    normalized.has('reprompt') ||
+    normalized.has('collections') ||
+    (normalized.has('folder') && normalized.has('favorite') && normalized.has('fields'));
+  if (hasBitwardenCore && hasBitwardenLogin) {
+    return 'bitwarden_csv';
+  }
+
+  const hasOnePasswordTitle = normalized.has('title');
+  const onePasswordSignals = [
+    'username',
+    'password',
+    'otpauth',
+    'one-time password',
+    'url',
+    'website',
+    'notes',
+    'type',
+    'tags',
+    'archived',
+  ].filter((col) => normalized.has(col)).length;
+
+  if (hasOnePasswordTitle && onePasswordSignals >= 2) {
+    return 'onepassword_csv';
+  }
+
+  return null;
+}
+
+function splitBitwardenCsvUris(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const results: string[] = [];
+  for (const line of trimmed.split(/\r?\n/)) {
+    const parts = line.split(/,(?=\s*(?:https?|ftp|androidapp|iosapp|ssh):\/\/)/i);
+    for (const part of parts) {
+      const uri = part.trim();
+      if (uri) results.push(uri);
+    }
+  }
+  return results;
+}
+
+function parseBitwardenCsvFieldsColumn(raw: string): Array<{ key: string; value: string }> {
+  if (!raw) return [];
+  const lines = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const parsed: Array<{ key: string; value: string }> = [];
+
+  for (const line of lines) {
+    const colonSpaceIdx = line.indexOf(': ');
+    if (colonSpaceIdx > 0) {
+      const key = line.slice(0, colonSpaceIdx).trim();
+      const value = line.slice(colonSpaceIdx + 2);
+      if (key) {
+        parsed.push({ key, value });
+        continue;
+      }
+    }
+    const trimmedRight = line.trimEnd();
+    if (trimmedRight.endsWith(':') && trimmedRight.length > 1) {
+      // Explicit empty custom field (`EmptyField:`)
+      parsed.push({ key: trimmedRight.slice(0, -1).trim(), value: '' });
+      continue;
+    }
+    if (parsed.length > 0 && line.length > 0) {
+      const last = parsed[parsed.length - 1];
+      last.value = last.value ? `${last.value}\n${line}` : line;
+    }
+  }
+
+  return parsed.filter((entry) => entry.key.length > 0 && entry.value.length > 0);
+}
+
+function parseBitwardenCsvRows(headers: readonly string[], dataRows: readonly string[][]): ParsedPasswordManagerImport {
+  if (dataRows.length === 0) {
+    throw new PasswordManagerImportError('empty_export', 'Bitwarden CSV export contains no items.');
+  }
+
+  const colIndex = new Map<string, number>();
+  headers.forEach((header, idx) => {
+    const key = header.trim().toLowerCase();
+    if (key && !colIndex.has(key)) colIndex.set(key, idx);
+  });
+
+  const cell = (row: readonly string[], col: string): string => {
+    const idx = colIndex.get(col);
+    return idx !== undefined && idx < row.length ? row[idx] : '';
+  };
+
+  const items: ParsedImportItem[] = [];
+  const skipped: SkippedImportItem[] = [];
+  const usedNamesLower = new Set<string>();
+
+  for (const row of dataRows) {
+    const title = cell(row, 'name').trim();
+    const rawType = cell(row, 'type').trim().toLowerCase();
+
+    let category: ImportCategory;
+    let sourceCategory: string;
+    if (rawType === 'login' || rawType === '') {
+      category = 'login';
+      sourceCategory = 'Login';
+    } else if (rawType === 'note' || rawType === 'secure note') {
+      category = 'secure_note';
+      sourceCategory = 'Secure Note';
+    } else if (rawType === 'sshkey' || rawType === 'ssh key' || rawType === 'ssh_key') {
+      skipped.push({ title, sourceCategory: 'SSH Key', reason: 'dedicated_key_flow' });
+      continue;
+    } else {
+      skipped.push({
+        title,
+        sourceCategory: rawType || 'Unknown',
+        reason: 'unsupported_category',
+      });
+      continue;
+    }
+
+    const rawFields: RawFieldCandidate[] = [];
+    const username = cell(row, 'login_username');
+    if (username) {
+      rawFields.push({ rawKey: 'username', sourceLabel: 'username', value: username, coreField: true });
+    }
+    const password = cell(row, 'login_password');
+    if (password) {
+      rawFields.push({ rawKey: 'password', sourceLabel: 'password', value: password, coreField: true });
+    }
+    const totp = cell(row, 'login_totp');
+    if (totp) {
+      rawFields.push({
+        rawKey: 'totp',
+        sourceLabel: 'totp',
+        value: totp,
+        explicitTotp: true,
+        coreField: true,
+      });
+    }
+
+    const seenUrls = new Set<string>();
+    for (const uri of splitBitwardenCsvUris(cell(row, 'login_uri'))) {
+      if (seenUrls.has(uri)) continue;
+      seenUrls.add(uri);
+      rawFields.push({ rawKey: 'url', sourceLabel: 'url', value: uri, coreField: true });
+    }
+
+    const notes = cell(row, 'notes');
+    if (notes) {
+      rawFields.push({ rawKey: 'notes', sourceLabel: 'notes', value: notes, coreField: true });
+    }
+
+    for (const custom of parseBitwardenCsvFieldsColumn(cell(row, 'fields'))) {
+      rawFields.push({ rawKey: custom.key, sourceLabel: custom.key, value: custom.value });
+    }
+
+    const rawTags: string[] = [];
+    const folder = cell(row, 'folder').trim();
+    if (folder) rawTags.push(folder);
+    const collections = cell(row, 'collections').trim();
+    if (collections) {
+      for (const part of collections.split(',')) {
+        if (part.trim()) rawTags.push(part.trim());
+      }
+    }
+
+    const outcome = finalizeParsedItem({
+      index: items.length + 1,
+      title,
+      category,
+      sourceCategory,
+      rawTags,
+      rawFields,
+      hasSkippedPasskey: false,
+      usedNamesLower,
+    });
+
+    if ('item' in outcome) {
+      items.push(outcome.item);
+    } else {
+      skipped.push(outcome.skipped);
+    }
+  }
+
+  return {
+    format: 'bitwarden_csv',
+    items,
+    skipped,
+    totalCount: dataRows.length,
+    exceedsBatchLimit: items.length > MAX_IMPORT_BATCH_ITEMS,
+  };
+}
+
+function isTruthyCsvFlag(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  return lower === 'true' || lower === '1' || lower === 'yes';
+}
+
+function parseOnePasswordCsvRows(headers: readonly string[], dataRows: readonly string[][]): ParsedPasswordManagerImport {
+  if (dataRows.length === 0) {
+    throw new PasswordManagerImportError('empty_export', '1Password CSV export contains no items.');
+  }
+
+  const normalizedHeaders = headers.map((h) => h.trim().toLowerCase());
+  const KNOWN_META_COLUMNS = new Set([
+    'title',
+    'username',
+    'password',
+    'otpauth',
+    'one-time password',
+    'totp',
+    'url',
+    'website',
+    'notes',
+    'type',
+    'tags',
+    'favorite',
+    'archived',
+    'trashed',
+    'vault',
+  ]);
+
+  const items: ParsedImportItem[] = [];
+  const skipped: SkippedImportItem[] = [];
+  const usedNamesLower = new Set<string>();
+
+  for (const row of dataRows) {
+    const getFirst = (names: readonly string[]): string => {
+      for (const name of names) {
+        const idx = normalizedHeaders.indexOf(name);
+        if (idx >= 0 && idx < row.length && row[idx].length > 0) {
+          return row[idx];
+        }
+      }
+      return '';
+    };
+
+    const title = getFirst(['title']).trim();
+    const rawType = getFirst(['type']).trim();
+    const sourceVault = getFirst(['vault']).trim() || undefined;
+
+    const categoryResolution: CategoryResolution = rawType
+      ? resolveOnePasswordCategory(rawType)
+      : { kind: 'import', category: 'login', sourceCategory: 'Login' };
+
+    if (isTruthyCsvFlag(getFirst(['archived'])) || isTruthyCsvFlag(getFirst(['trashed']))) {
+      skipped.push({
+        title,
+        sourceCategory: categoryResolution.sourceCategory,
+        reason: 'trashed_or_archived',
+        ...(sourceVault ? { sourceVault } : {}),
+      });
+      continue;
+    }
+
+    if (categoryResolution.kind === 'skip') {
+      skipped.push({
+        title,
+        sourceCategory: categoryResolution.sourceCategory,
+        reason: categoryResolution.reason,
+        ...(sourceVault ? { sourceVault } : {}),
+      });
+      continue;
+    }
+
+    const rawFields: RawFieldCandidate[] = [];
+    const seenUrls = new Set<string>();
+
+    const username = getFirst(['username']);
+    if (username) {
+      rawFields.push({ rawKey: 'username', sourceLabel: 'username', value: username, coreField: true });
+    }
+    const password = getFirst(['password']);
+    if (password) {
+      rawFields.push({ rawKey: 'password', sourceLabel: 'password', value: password, coreField: true });
+    }
+    const otp = getFirst(['otpauth', 'one-time password', 'totp']);
+    if (otp) {
+      rawFields.push({
+        rawKey: 'totp',
+        sourceLabel: 'totp',
+        value: otp,
+        explicitTotp: true,
+        coreField: true,
+      });
+    }
+
+    for (let idx = 0; idx < normalizedHeaders.length; idx += 1) {
+      const col = normalizedHeaders[idx];
+      if (col !== 'url' && col !== 'website') continue;
+      const cellVal = idx < row.length ? row[idx] : '';
+      if (!cellVal.trim()) continue;
+      for (const line of cellVal.split(/\r?\n/)) {
+        const url = line.trim();
+        if (!url || seenUrls.has(url)) continue;
+        seenUrls.add(url);
+        rawFields.push({ rawKey: 'url', sourceLabel: 'url', value: url, coreField: true });
+      }
+    }
+
+    const notes = getFirst(['notes']);
+    if (notes) {
+      rawFields.push({ rawKey: 'notes', sourceLabel: 'notes', value: notes, coreField: true });
+    }
+
+    // Preserve any extra custom CSV columns as encrypted fields.
+    for (let idx = 0; idx < normalizedHeaders.length; idx += 1) {
+      const col = normalizedHeaders[idx];
+      if (!col || KNOWN_META_COLUMNS.has(col)) continue;
+      const cellVal = idx < row.length ? row[idx] : '';
+      if (!cellVal) continue;
+      const originalHeader = headers[idx].trim() || col;
+      rawFields.push({ rawKey: originalHeader, sourceLabel: originalHeader, value: cellVal });
+    }
+
+    const rawTagsStr = getFirst(['tags']);
+    const rawTags = rawTagsStr
+      ? rawTagsStr.split(/[;,]/).map((part) => part.trim()).filter(Boolean)
+      : [];
+
+    const effectiveCategory: ImportCategory =
+      !rawType && !username && !password && !otp && seenUrls.size === 0 && Boolean(notes)
+        ? 'secure_note'
+        : categoryResolution.category;
+
+    const outcome = finalizeParsedItem({
+      index: items.length + 1,
+      title,
+      category: effectiveCategory,
+      sourceCategory: rawType ? categoryResolution.sourceCategory : (effectiveCategory === 'secure_note' ? 'Secure Note' : 'Login'),
+      sourceVault,
+      rawTags,
+      rawFields,
+      hasSkippedPasskey: false,
+      usedNamesLower,
+    });
+
+    if ('item' in outcome) {
+      items.push(outcome.item);
+    } else {
+      skipped.push(outcome.skipped);
+    }
+  }
+
+  return {
+    format: 'onepassword_csv',
+    items,
+    skipped,
+    totalCount: dataRows.length,
+    exceedsBatchLimit: items.length > MAX_IMPORT_BATCH_ITEMS,
+  };
+}
+
+function parseCsvText(text: string): ParsedPasswordManagerImport {
+  const rows = parseCsvRows(text);
+  const [headers, ...dataRows] = rows;
+  const format = detectCsvFormat(headers);
+  if (!format) {
+    throw new PasswordManagerImportError(
+      'unrecognized_csv',
+      'CSV headers do not match 1Password or Bitwarden export formats.',
+    );
+  }
+  return format === 'bitwarden_csv'
+    ? parseBitwardenCsvRows(headers, dataRows)
+    : parseOnePasswordCsvRows(headers, dataRows);
+}
+
+function fileExtension(filename: string): string {
+  const trimmed = filename.trim();
+  const base = trimmed.split(/[\\/]/).pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  return dot >= 0 ? base.slice(dot).toLowerCase() : '';
+}
+
+/**
+ * Parse raw bytes of a 1Password (`.1pux`, `.csv`) or Bitwarden (`.json`, `.csv`) export
+ * strictly in browser memory.
+ */
+export async function parsePasswordManagerImportBytes(
+  filename: string,
+  bytes: Uint8Array,
+): Promise<ParsedPasswordManagerImport> {
+  if (bytes.byteLength > MAX_IMPORT_FILE_BYTES) {
+    throw new PasswordManagerImportError('file_too_large', 'Import file exceeds the 20 MiB size limit.');
+  }
+
+  const ext = fileExtension(filename);
+  if (ext === '.1pux') {
+    let exportDataText: string;
+    try {
+      exportDataText = await extractZipTextEntry(bytes, 'export.data');
+    } catch (error) {
+      if (error instanceof VaultZipError) {
+        throw new PasswordManagerImportError(error.code, error.message);
+      }
+      throw new PasswordManagerImportError('corrupt_archive', 'Unable to read .1pux archive.');
+    }
+    return parseOnePassword1puxJson(exportDataText);
+  }
+
+  if (ext === '.json') {
+    const text = decodeStrictUtf8(bytes);
+    return parseBitwardenJson(text);
+  }
+
+  if (ext === '.csv') {
+    const text = decodeStrictUtf8(bytes);
+    return parseCsvText(text);
+  }
+
+  throw new PasswordManagerImportError(
+    'unsupported_file_type',
+    'Unsupported file type. Choose a 1Password (.1pux, .csv) or Bitwarden (.json, .csv) export.',
+  );
+}
+
+/**
+ * Parse a `File` (or file-like object) of a 1Password or Bitwarden export strictly in browser memory.
+ */
+export async function parsePasswordManagerImportFile(
+  file: ImportFileLike,
+): Promise<ParsedPasswordManagerImport> {
+  if (typeof file.size === 'number' && file.size > MAX_IMPORT_FILE_BYTES) {
+    throw new PasswordManagerImportError('file_too_large', 'Import file exceeds the 20 MiB size limit.');
+  }
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  try {
+    return await parsePasswordManagerImportBytes(file.name, bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/**
+ * Resolve name conflicts against existing Vault secret names AND sibling items in the batch
+ * (case-insensitive via `nameIssueAmong`). Supports ONLY `'skip'` (default) and `'rename'`.
+ * There is intentionally NO overwrite mode.
+ */
+export function resolveImportConflicts(
+  items: readonly { id: string; suggestedName: string; targetName?: string }[],
+  existingVaultNames: readonly string[],
+  strategy: ImportConflictStrategy = 'skip',
+): ImportConflictResolution[] {
+  const mode: ImportConflictStrategy = strategy === 'rename' ? 'rename' : 'skip';
+  const taken: string[] = [...existingVaultNames];
+  const resolutions: ImportConflictResolution[] = [];
+
+  for (const item of items) {
+    const originalName = (item.targetName ?? item.suggestedName).trim();
+    const conflict = nameIssueAmong(originalName, taken);
+
+    if (!conflict) {
+      taken.push(originalName);
+      resolutions.push({
+        itemId: item.id,
+        originalName,
+        resolvedName: originalName,
+        action: 'import',
+        conflict: null,
+      });
+      continue;
+    }
+
+    if (mode === 'skip') {
+      resolutions.push({
+        itemId: item.id,
+        originalName,
+        resolvedName: originalName,
+        action: 'skip',
+        conflict,
+      });
+      continue;
+    }
+
+    let suffix = 2;
+    let renamed = `${originalName}_${suffix}`;
+    while (nameIssueAmong(renamed, taken) !== null) {
+      suffix += 1;
+      renamed = `${originalName}_${suffix}`;
+    }
+    taken.push(renamed);
+    resolutions.push({
+      itemId: item.id,
+      originalName,
+      resolvedName: renamed,
+      action: 'rename',
+      conflict,
+    });
+  }
+
+  return resolutions;
+}
+
+/**
+ * Clear every parsed plaintext field value and preview string in place so references
+ * can be released immediately after sealing or cancelling an import.
+ */
+export function disposeParsedImport(result: ParsedPasswordManagerImport | null | undefined): void {
+  if (!result) return;
+  for (const item of result.items) {
+    for (const field of item.fields) {
+      field.value = '';
+      field.maskedValue = '';
+    }
+  }
+}
