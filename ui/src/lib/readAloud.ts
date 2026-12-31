@@ -238,15 +238,20 @@ async function readFlowing(room: string, message: WorkbenchMessage, mine: number
   const { id } = message;
   const sound = player!;
   const over = () => turn !== mine;
+  /** Ends with a stop, and where the player cannot go on: then nothing of it is asked for, waited for or kept. */
   const cut = (asked = new AbortController());
-  /** Waits until less than that is left to sound; for 0 until its very end, which the clock reaches before the ear does. */
+  cut.signal.addEventListener('abort', flow.close);
+  /** Waits until less than that is left to sound; for 0 until its very end, which the clock reaches before the ear does.
+   *  A locked phone may stop the clock: there `waiting` says that nothing is left. */
   const downTo = (seconds: number) => new Promise<void>((resolve) => {
+    const signs = ['timeupdate', 'waiting', 'ended', 'error'];
     const look = () => {
-      if (!over() && !sound.ended && !sound.error && flow.left() >= seconds) return;
-      ['timeupdate', 'ended', 'error'].forEach((each) => sound.removeEventListener(each, look));
+      if (!cut.signal.aborted && !sound.ended && !sound.error && flow.left() >= seconds) return;
+      signs.forEach((each) => sound.removeEventListener(each, look));
+      cut.signal.removeEventListener('abort', look);
       resolve();
     };
-    ['timeupdate', 'ended', 'error'].forEach((each) => sound.addEventListener(each, look));
+    signs.forEach((each) => sound.addEventListener(each, look));
     cut.signal.addEventListener('abort', look);
     look();
   });
@@ -256,8 +261,9 @@ async function readFlowing(room: string, message: WorkbenchMessage, mine: number
   };
   let n = 0;
   let heard = false;
-  /** What the player itself cannot do, as far as it shows before the first sound. */
-  let unplayable = false;
+  /** The player itself cannot: it refused the start or what it was given, or the sound is not MP3. */
+  let refused = false;
+  const unplayable = () => refused || Boolean(sound.error);
   flow.began.then(() => {
     if (over()) return;
     heard = true;
@@ -277,37 +283,38 @@ async function readFlowing(room: string, message: WorkbenchMessage, mine: number
       if (!sound.ended) stopAloud();
     };
   }, () => {
-    unplayable = true;
+    refused = true;
     if (!over()) cut.abort();
   });
   try {
     for (let count = 1; n < count; n += 1) {
       if (n > 0) await downTo(AHEAD_SECONDS);
       if (over()) return;
-      if (sound.error) throw new Error('unplayable');
+      if (unplayable()) throw new Error('unplayable');
       const answer = await ask(room, id, n, cut.signal, true);
       count = countOf(answer);
       const type = answer.headers.get('Content-Type') ?? '';
       const inOne = !type.startsWith('text/event-stream');
-      unplayable ||= inOne && !type.startsWith('audio/mpeg');
-      if (unplayable) throw new Error('unplayable');
+      refused ||= inOne && !type.startsWith('audio/mpeg');
+      if (unplayable()) throw new Error('unplayable');
       for await (const mp3 of inOne ? [new Uint8Array(await answer.arrayBuffer())] : soundsOf(answer)) {
         if (over()) return;
         await flow.add(mp3).catch((error) => {
-          unplayable = true;
+          refused = true;
           throw error;
         });
       }
     }
     await toTheEnd();
     if (over()) return;
-    if (sound.error) throw new Error('unplayable');
+    if (unplayable()) throw new Error('unplayable');
     stopAloud();
   } catch (error) {
     if (over()) return;
-    if (unplayable && !heard) {
+    if (unplayable() && !heard) {
       // The other way then, now and for as long as this page stands. The tap has opened the player for that one too.
       flows = false;
+      cut.abort();
       playNothing();
       await read(room, message, mine, null);
       return;

@@ -461,6 +461,9 @@ async def test_a_stream_that_breaks_never_ends_well_and_is_not_asked_for_again(t
     ([speech_stream.sound(0, b"<html>")], 1),
     ([speech_stream.event("done", total_bytes=0)], 1),
     ([speech_stream.event("abort", code="upstream_error")], 1),
+    ([b"event: audio\ndata: " + b"x" * 200_000], 1),
+    ([b"event: audio\ndata: " + b"x" * 1_200_000], 1),  # Longer than aiohttp reads a line.
+    ([STREAMED[0].partition(b"\n")[2]], 1),  # A sound that does not say it is one.
 ])
 async def test_what_breaks_before_the_first_sound_is_a_plain_refusal(talk, here, published, cloud, sounds, asked):  # noqa: F811
     engine, owner, wakes = talk
@@ -524,4 +527,44 @@ async def test_on_a_real_server_it_goes_out_as_it_comes_and_a_page_that_hangs_up
         later.set()
         server.should_exit = True
         await serving
+    assert cloud.left == 1
+
+
+async def test_a_page_that_hangs_up_while_a_sound_is_on_its_way_to_it_ends_the_call_too(talk, here, published, cloud, monkeypatch):  # noqa: F811
+    from vibe import ui_server
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    inside, stuck, never = ui_server.app.middleware_stack, asyncio.Event(), asyncio.Event()
+
+    async def slow_wire(scope, receive, send):
+        bodies = iter([receive])
+
+        async def hearing():
+            for body in bodies:
+                return await body()
+            await stuck.wait()
+            return {"type": "http.disconnect"}
+
+        async def sending(message):
+            if message["type"] == "http.response.body":
+                # It does not leave before the call has ended, or this test has given up.
+                stuck.set()
+                while not cloud.left and not never.is_set():
+                    await asyncio.sleep(.01)
+            await send(message)
+
+        await inside(scope, hearing, sending)
+
+    monkeypatch.setattr(ui_server.app, "middleware_stack", slow_wire)
+    # Enough that the next one already waits behind the one that cannot leave.
+    cloud.sounds[:] = [*STREAMED, never]
+    reading = asyncio.create_task(_aloud(owner, here, said["id"], stream=True))
+    try:
+        async with asyncio.timeout(5):
+            while not cloud.left:
+                await asyncio.sleep(.01)
+    finally:
+        never.set()
+        await asyncio.gather(reading, return_exceptions=True)
     assert cloud.left == 1

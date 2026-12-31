@@ -16,6 +16,8 @@ export type SoundFlow = {
   left: () => number;
   /** Nothing more comes: it ends where its sound ends. */
   end: () => void;
+  /** Given up: what still waits for the player to open or to take something is refused, and nothing of it is kept. */
+  close: () => void;
 };
 
 /** Opens `player` for a sound that comes later. In the tap itself, or a phone does not let it out. Null where this browser cannot. */
@@ -35,6 +37,14 @@ export function openSoundFlow(player: HTMLAudioElement): SoundFlow | null {
     }, { once: true });
   });
   opened.catch(() => undefined);
+  let close!: () => void;
+  const closed = new Promise<never>((_, reject) => {
+    close = () => {
+      URL.revokeObjectURL(address);
+      reject(new Error('closed'));
+    };
+  });
+  closed.catch(() => undefined);
   // WebKit opens a managed source only for a player that plays on this device alone.
   player.disableRemotePlayback = true;
   player.loop = false;
@@ -44,12 +54,12 @@ export function openSoundFlow(player: HTMLAudioElement): SoundFlow | null {
   return {
     began,
     add: async (mp3) => {
-      const buffer = await opened;
-      await new Promise<void>((resolve, reject) => {
+      const buffer = await Promise.race([opened, closed]);
+      await Promise.race([closed, new Promise<void>((resolve, reject) => {
         buffer.onupdateend = () => resolve();
         buffer.onerror = () => reject(new Error('unplayable'));
         buffer.appendBuffer(mp3);
-      });
+      })]);
     },
     left: () => {
       const { buffered, currentTime } = player;
@@ -58,6 +68,7 @@ export function openSoundFlow(player: HTMLAudioElement): SoundFlow | null {
     end: () => {
       if (source.readyState === 'open') source.endOfStream();
     },
+    close,
   };
 }
 

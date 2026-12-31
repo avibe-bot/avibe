@@ -43,18 +43,30 @@ async def _end(*tasks) -> None:
 
 
 async def _events(mp3: bytes | None, sounds: asyncio.Queue, work: asyncio.Task):
-    """The first sound and what comes after it, until ``work`` is through. A page that hangs up ends this, and it ``work``."""
+    """The first sound and what comes after it, until ``work`` is through."""
     seq = total = 0
-    try:
-        while mp3 is not None:
-            yield speech_stream.sound(seq, mp3)
-            seq, total = seq + 1, total + len(mp3)
-            mp3 = await sounds.get()
-        if failure := work.exception():
-            logger.info("Reading aloud: a piece broke off after %d sounds (%s)", seq, getattr(failure, "detail", failure))
-        yield speech_stream.event("abort", code="upstream_error") if failure else speech_stream.event("done", total_bytes=total)
-    finally:
-        await _end(work)
+    while mp3 is not None:
+        yield speech_stream.sound(seq, mp3)
+        seq, total = seq + 1, total + len(mp3)
+        mp3 = await sounds.get()
+    if failure := work.exception():
+        logger.info("Reading aloud: a piece broke off after %d sounds (%s)", seq, getattr(failure, "detail", failure))
+    yield speech_stream.event("abort", code="upstream_error") if failure else speech_stream.event("done", total_bytes=total)
+
+
+class _Sounding(StreamingResponse):
+    """What ``work`` makes, as it comes. A page that hangs up ends this, and it ``work``: here and not in ``_events``, which
+    a page that hangs up while a sound is on its way leaves standing where it is."""
+
+    def __init__(self, first: bytes, sounds: asyncio.Queue, work: asyncio.Task, headers: dict[str, str]):
+        super().__init__(_events(first, sounds, work), media_type=speech_stream.MEDIA_TYPE, headers=headers)
+        self._work = work
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _end(self._work)
 
 
 def _next_month(now: datetime) -> str:
@@ -145,8 +157,8 @@ async def _message_aloud(session_id: str, message_id: str):
     try:
         first = await sounds.get()
         if first is not None:
-            events, work = _events(first, sounds, work), None
-            return StreamingResponse(events, media_type=speech_stream.MEDIA_TYPE, headers=headers)
+            answer, work = _Sounding(first, sounds, work, headers), None
+            return answer
         spoken = work.result()
     except VoiceUpstreamFailure as failure:
         if failure.detail == 429:

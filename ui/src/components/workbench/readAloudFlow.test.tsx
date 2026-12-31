@@ -14,6 +14,7 @@ vi.mock('../../lib/avibeFetch', () => ({ primeCloudToken: vi.fn() }));
 class Source extends EventTarget {
   static all: Source[] = [];
   static refuses = false;
+  static shut = false;
   static isTypeSupported = (type: string) => type === 'audio/mpeg';
   readyState = 'closed';
   got: number[] = [];
@@ -50,16 +51,23 @@ class Player extends EventTarget {
   onwaiting: (() => void) | null = null;
   onplaying: (() => void) | null = null;
   begin = () => {};
+  refuse = () => {};
   constructor() { super(); Player.all.push(this); }
   get buffered() { const { length } = source().got; return { length: length ? 1 : 0, end: () => length }; }
   play() {
     this.paused = false;
     this.ended = false;
     Player.played.push(this.src);
-    if (this.src !== 'blob:flow') return Promise.resolve();
+    if (this.src !== 'blob:flow') {
+      this.error = null;
+      return Promise.resolve();
+    }
     if (Player.locked) return Promise.reject(new DOMException('no tap', 'NotAllowedError'));
-    queueMicrotask(() => source().open());
-    return new Promise<void>((resolve) => { this.begin = resolve; });
+    if (!Source.shut) queueMicrotask(() => source().open());
+    return new Promise<void>((resolve, reject) => {
+      this.begin = resolve;
+      this.refuse = () => reject(new DOMException('no', 'NotSupportedError'));
+    });
   }
   pause() { if (!this.paused) { this.paused = true; this.onpause?.(); } }
 }
@@ -102,6 +110,7 @@ beforeEach(async () => {
   cut = 0;
   Source.all = [];
   Source.refuses = false;
+  Source.shut = false;
   Player.all = [];
   Player.locked = false;
   Player.played = [];
@@ -198,6 +207,33 @@ describe('from the first bit of sound on', () => {
     expect([phase(), asked.length]).toEqual([null, 1]);
   });
 
+  it('asks for the next piece also where the clock is silent, as on a locked phone, once nothing is left to sound', async () => {
+    const [first, second] = [flowing(2), flowing(2)];
+    answers = [first.answer, second.answer];
+    await press();
+    await first.send(sound(1, 2, 3, 4, 5, 6, 7, 8) + DONE);
+    player().begin();
+    await settle();
+    player().currentTime = 8;
+    player().dispatchEvent(new Event('waiting'));
+    await settle();
+    expect(asked).toHaveLength(2);
+  });
+
+  it('keeps nothing of a source that a stop was quicker than', async () => {
+    Source.shut = true;
+    const first = flowing();
+    answers = [first.answer];
+    await press();
+    await first.send(sound(1));
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith('blob:flow');
+    act(() => aloud.stopAloud());
+    await settle();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:flow');
+    // The reading itself is over too, not waiting for a source that never opens.
+    expect(first.state.left).toBe(true);
+  });
+
   it('a call, or the button of a headset, ends it', async () => {
     const first = flowing();
     answers = [first.answer];
@@ -268,6 +304,22 @@ describe('back to whole pieces, before anything has sounded', () => {
     const before = Source.all.length;
     await press();
     expect([phase(), asked.at(-1), Source.all.length]).toEqual(['speaking', { piece: 0 }, before]);
+  });
+
+  it.each<[string, number[], () => void]>([
+    ['refuses the start late, all of it here', [1, 2], () => player().refuse()],
+    ['refuses the start late, the next piece not asked for yet', [1, 2, 3, 4, 5, 6, 7], () => player().refuse()],
+    ['cannot decode it', [1, 2], () => { player().error = { code: 3 }; player().dispatchEvent(new Event('error')); player().refuse(); }],
+    ['says only that it cannot decode it', [1, 2], () => { player().error = { code: 3 }; player().dispatchEvent(new Event('error')); }],
+  ])('the player %s', async (_how, seconds, fails) => {
+    const first = flowing(seconds.length > 5 ? 2 : 1);
+    answers = [first.answer, whole('audio/mpeg', 1, 1)];
+    await press();
+    await first.send(sound(...seconds) + DONE);
+    expect([phase(), asked.length]).toEqual(['waiting', 1]);
+    fails();
+    await settle();
+    expect([phase(), asked]).toEqual(['speaking', [{ piece: 0, stream: true }, { piece: 0 }]]);
   });
 
   it('a browser that cannot fill a source asks for whole pieces from the start', async () => {

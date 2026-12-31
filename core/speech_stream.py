@@ -12,6 +12,8 @@ import binascii
 import json
 from typing import Any, AsyncIterator
 
+from aiohttp.http_exceptions import LineTooLong
+
 CONTENT_TYPE = "text/event-stream"
 MEDIA_TYPE = f"{CONTENT_TYPE}; profile=avibe-speech-v1"
 #: The most sound one event may hold. avibe.bot sends at most 2,880 bytes.
@@ -29,22 +31,27 @@ def sound(seq: int, mp3: bytes) -> bytes:
 async def sounds(lines: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
     """The MP3 out of the lines of a stream, as it comes. Anything but a whole stream that says ``done`` is a ``ValueError``."""
     name, seq, total = b"", 0, 0
-    async for line in lines:
-        if line.startswith(b"event: "):
-            name = line[7:].strip()
-        if not line.startswith(b"data: "):
-            continue
-        try:
-            data = json.loads(line[6:])
-            if name == b"done" and data["total_bytes"] == total > 0:
-                return
-            if name != b"audio" or data["seq"] != seq:
-                raise ValueError(name)
-            mp3 = base64.b64decode(data["mp3_b64"], validate=True)
-        except (ValueError, TypeError, KeyError, binascii.Error, RecursionError) as error:
-            raise ValueError("voice_upstream_unavailable" if name == b"abort" else "invalid_audio") from error
-        if not 0 < len(mp3) <= _MAX_SOUND or not seq and not mp3.startswith((b"ID3", b"\xff")):
-            raise ValueError("invalid_audio")
-        seq, total = seq + 1, total + len(mp3)
-        yield mp3
+    try:
+        async for line in lines:
+            if line.startswith(b"event: "):
+                name = line[7:].strip()
+            if not line.startswith(b"data: "):
+                continue
+            kind, name = name, b""
+            try:
+                data = json.loads(line[6:])
+                if kind == b"done" and data["total_bytes"] == total > 0:
+                    return
+                if kind != b"audio" or data["seq"] != seq:
+                    raise ValueError(kind)
+                mp3 = base64.b64decode(data["mp3_b64"], validate=True)
+            except (ValueError, TypeError, KeyError, binascii.Error, RecursionError) as error:
+                raise ValueError("voice_upstream_unavailable" if kind == b"abort" else "invalid_audio") from error
+            if not 0 < len(mp3) <= _MAX_SOUND or not seq and not mp3.startswith((b"ID3", b"\xff")):
+                raise ValueError("invalid_audio")
+            seq, total = seq + 1, total + len(mp3)
+            yield mp3
+    except LineTooLong as error:
+        # Of its own kind, neither a ``ValueError`` nor a ``ClientError``.
+        raise ValueError("invalid_audio") from error
     raise ValueError("voice_upstream_unavailable")
