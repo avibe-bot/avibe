@@ -317,7 +317,7 @@ def test_watch_stamps_still_reach_clients_but_only_changes_wake_lanes(tmp_path, 
     loop = SimpleNamespace(is_closed=lambda: False, call_soon_threadsafe=lambda fn, lanes: wakes.append(lanes))
     monkeypatch.setattr(supervisor, "_loop", loop)
     monkeypatch.setattr(supervisor, "_active", True)
-    expected = (RuntimeWorkLane.WATCH_DEFINITIONS, RuntimeWorkLane.DELEGATION_SAFETY_NET)
+    expected = (RuntimeWorkLane.WATCH_DEFINITIONS,)
     def observe(event, payload):
         if event == inbox_events.DEFINITIONS_UPDATED_EVENT:
             events.append(json.loads(json.dumps(payload)))
