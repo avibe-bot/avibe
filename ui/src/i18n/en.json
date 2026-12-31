@@ -3242,6 +3242,7 @@
           "dynamic_shell": "The key comes from a command and can't be read.",
           "ambiguous_shell": "The key differs between files.",
           "unreadable": "No permission to read this file.",
+          "silent": "Avibe can't read this project's folder right now.",
           "reference": "The referenced variable has no value.",
           "helper": "The key comes from a script and can't be read.",
           "token": "This login token isn't supported.",
@@ -7339,6 +7340,7 @@
     "forkedEmptyBody": "This topic has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source topic",
+    "unanswered": "This got no answer. See why in the main chat.",
     "seen": "Delivered",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {

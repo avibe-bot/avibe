@@ -14858,16 +14858,17 @@ def _run_remote_pair(args) -> int:
     if not pairing_key and not pending_operation_exists:
         from vibe.remote_login import TEXT as login_text
 
-        if getattr(args, "json", False):
-            _print_cli_payload("remote_pair", ok=False, error="missing_pairing_key", hint="Run 'vibe remote login'.")
-            return 1
-        # Whoever comes from avibe.bot's page for older versions has a key: ask for it first.
+        # Whoever comes from avibe.bot's page for older versions has a key: ask for it first. A script gives it on
+        # stdin, also with --json, so that it stays out of the command line.
         try:
             pairing_key = getpass.getpass(login_text["key_prompt"]).strip()
         except (EOFError, KeyboardInterrupt):
             print("", file=sys.stderr)
         if not pairing_key:
-            print(login_text["no_key"], file=sys.stderr)
+            if getattr(args, "json", False):
+                _print_cli_payload("remote_pair", ok=False, error="missing_pairing_key", hint="Run 'vibe remote login'.")
+            else:
+                print(login_text["no_key"], file=sys.stderr)
             return 1
 
     from vibe import remote_login_agent
@@ -17623,7 +17624,7 @@ def build_parser(*, account_browser: bool = False):
     _add_pagination_args(runs_list_parser, help_command="vibe runs list --help")
     _add_json_noop(runs_list_parser)
     runs_show_parser = runs_subparsers.add_parser("show", help="Show one Agent run")
-    runs_show_parser.add_argument("run_id", nargs="?")
+    runs_show_parser.add_argument("run_id", nargs="?", help="Its id, or what `vibe send` printed: main/57")
     _add_brief_arg(runs_show_parser, list_command="vibe runs list")
     _add_json_noop(runs_show_parser)
     runs_cancel_parser = runs_subparsers.add_parser(

@@ -319,11 +319,11 @@ class SocketTurn:
         finally:
             timer.cancel()
 
-    async def receive(self) -> str | bytes:
+    async def receive(self, seconds: float = PROVIDER_SILENCE_TIMEOUT_S) -> str | bytes:
         if not self._owned() or not self._attempted or self._entry.socket is None:
             raise RuntimeError("not an active model write")
         try:
-            return await asyncio.wait_for(self._entry.socket.recv(), timeout=PROVIDER_SILENCE_TIMEOUT_S)
+            return await asyncio.wait_for(self._entry.socket.recv(), timeout=seconds)
         except (ConnectionClosed, OSError, asyncio.TimeoutError):
             raise AmbiguousWrite from None
 
