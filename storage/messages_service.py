@@ -1928,6 +1928,40 @@ def _history_membership(mask, *, context=False):
 
 
 @context_visibility.masked
+def changed_transcript_rows(conn: Connection, *, session_id: str, ids: list[str], types: tuple[str, ...],
+                            authorization_context: AuthorizationContext, _mask=None) -> dict[str, dict | None]:
+    """Current rows by id, through the very same membership and projection as a page.
+
+    A removed/retyped/moved id is a tombstone. Never even echo a topic input
+    copy or an id hidden behind a context return: those are not chat rows.
+    """
+    from storage.message_deliveries import TOPIC_INPUT
+
+    if not ids:
+        return {}
+    changes = {mid: None for mid in ids if not mid.startswith(TOPIC_INPUT)}
+    in_room = messages.c.session_id == session_id
+    query = select(messages).where(messages.c.id.in_(changes), in_room, messages.c.type.in_(types))
+    if _mask:
+        visible = and_(*_history_membership(_mask))
+        records = []
+        for row in conn.execute(query.add_columns(visible.label("_shown"))).mappings():
+            if row["_shown"]:
+                records.append(row)
+            else:
+                changes.pop(row["id"], None)
+    else:
+        records = conn.execute(query.where(*_history_membership(None))).mappings().all()
+    payloads = _transcript_payloads(
+        conn, records, authorization_context, revisions=revision_display.Projection(conn, authorization_context),
+        include_local_error_detail=authorization_context.can_manage_instance,
+    )
+    for row in _attach_transcript_identity(conn, payloads, authorization_context=authorization_context):
+        changes[row["id"]] = row
+    return changes
+
+
+@context_visibility.masked
 def message_versions(conn: Connection, session_id: str, message_id: str, *, authorization_context, _mask=None) -> dict | None:
     """Read only the history behind a visible rewrite, never the partner's edit authority."""
     row = conn.execute(select(messages).where(

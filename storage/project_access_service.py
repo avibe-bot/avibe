@@ -540,6 +540,12 @@ def reader_access_digest(conn: Connection, context: AuthorizationContext) -> str
     """
 
     basis: dict[str, Any] = {"role": context.instance_role or ""}
+    # A partner may be hidden or change its detail policy without touching
+    # any room. Use the same roster projection as the conversation reader;
+    # never hash (or return) the ids of another reader's private rooms.
+    from storage.agent_session_rows import visible_bot_session_ids
+    from storage.messages_service import details_hidden
+    basis['partners'] = [(sid, details_hidden(conn, sid, context)) for sid in sorted(visible_bot_session_ids(conn))]
     if not (context.can_manage_projects and context.can_manage_instance):
         basis["projects"] = sorted(accessible_project_ids(conn, context))
     encoded = json.dumps(basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
