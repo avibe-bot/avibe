@@ -25,6 +25,7 @@ import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, recordFrom, recordSeen, signedInText, timeParts, unrecognized, upperFirst } from './format';
 import { AfterNo, GuardRow, KnockAnswers } from './NewDevice';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
+import { ClaimDoneDialog } from './ClaimDoneDialog';
 import { RebindDialogs } from './RebindViews';
 import { ThisDeviceRouteBand, ThisDeviceRouteSkeleton } from './ThisDeviceRouteBand';
 import { SUPPORT_EMAIL } from '@/lib/support';
@@ -38,7 +39,7 @@ import {
 import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
-  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, GuardState, OptimizeState, ProxyAccess, Reach, RebindDialog,
+  AddKind, ClaimDone, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, GuardState, OptimizeState, ProxyAccess, Reach, RebindDialog,
   ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth, WaitingAnswer,
 } from './types';
 
@@ -74,6 +75,7 @@ export type DevicesPageActions = {
   onConfirmClearDamagedBinding?: () => void;
   onCloseClearDamagedBinding?: () => void;
   onDismissHealthReconnect?: () => void;
+  onCloseClaimDone?: () => void;
   /** 「只允许这台电脑」 under the computer's row: asked first when pressed from another device. */
   onThisComputerOnly?: () => void;
   onOpenDevice?: (id: string) => void;
@@ -178,6 +180,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   damagedResetBusy?: boolean;
   /** Shown once after damaged-binding sign-in succeeded with `health_reconnect: true`. */
   healthReconnectNotice?: boolean;
+  /** Just back from avibe.bot with more than a new address of one's own: said once. */
+  claimDone?: ClaimDone;
   /** The full activity list in place of the page. */
   view?: 'page' | 'activity';
   /** 「添加设备」 on one of its tabs: inline while this computer is the only device, else a dialog. */
@@ -797,8 +801,8 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, guardO
  * not in the App Store; there is no Android app, so an Android phone uses the web page from its
  * home screen; Avibe Desktop is downloaded from avibe.bot for Mac and Windows. One code at a time.
  */
-function AddDevice({ kind, host, account, inline = false, restart = false, computerOnly = false, proposed, actions }: {
-  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; computerOnly?: boolean;
+function AddDevice({ kind, host, account, inline = false, restart = false, computerOnly = false, storageWaiting = false, proposed, actions }: {
+  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; computerOnly?: boolean; storageWaiting?: boolean;
   proposed?: DevicesProposal['addOption']; actions: DevicesPageActions;
 }) {
   const { t } = useTranslation();
@@ -820,7 +824,7 @@ function AddDevice({ kind, host, account, inline = false, restart = false, compu
       {!computerOnly && (
         <SegmentedRadio
           ariaLabel={t('devices.add.which')}
-          className="w-fit max-w-full"
+          className="h-auto min-h-9 w-fit max-w-full flex-wrap [&>button]:min-h-8"
           value={proposed ? proposed.id : effectiveKind}
           onChange={(next: string) => { if (next !== proposed?.id) (actions.onAddKindChange ?? noop)(next as AddKind); }}
           options={[
@@ -855,12 +859,17 @@ function AddDevice({ kind, host, account, inline = false, restart = false, compu
           </div>
         )}
         <div className="min-w-0 flex-1">
-          <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground">
+          <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground [overflow-wrap:anywhere]">
             {steps[effectiveKind].map((step) => <li key={step}>{step}</li>)}
           </ol>
           <p className="mt-2.5 text-[11px] leading-relaxed text-muted"><KeptTail text={note[effectiveKind]} /></p>
         </div>
       </div>
+      {storageWaiting && effectiveKind !== 'computer' && (
+        <p className="mt-3.5 text-[12px] leading-relaxed text-muted">
+          <KeptTail text={t('devices.add.storageWaiting')} />
+        </p>
+      )}
       </>}
     </div>
   );
@@ -928,7 +937,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 
 export function DevicesPageView({
   reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, view = 'page', add, proposal, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, guardOn, answering, detail, confirm, busy, damagedResetDialog, damagedResetBusy, healthReconnectNotice, claimDone, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -1026,9 +1035,11 @@ export function DevicesPageView({
   const allowHealthClear = deviceClearAction === 'health';
   const allowStorageClear = deviceClearAction === 'storage';
   const visibleHealthHistory = allowHealthClear ? healthHistory : undefined;
-  // While device storage is not ready (`waiting` or `unusable`, including `reset_pending`), phones
-  // cannot link, so Add a device offers only Another computer (browser sign-in is unaffected).
-  const computerOnlyAdd = deviceStorage?.state === 'waiting' || deviceStorage?.state === 'unusable';
+  // While device storage is `unusable` (broken storage needing Clear, or `reset_pending`), Add a
+  // device offers only Another computer. While `waiting`, opening Avibe and chatting on a phone
+  // already work without the device link, so both phone tabs stay visible with one waiting line.
+  const computerOnlyAdd = deviceStorage?.state === 'unusable';
+  const storageWaiting = deviceStorage?.state === 'waiting';
   // A confirmation never outlives the action the instance currently offers.
   const activeConfirm = (confirm === 'storage-clear' && !allowStorageClear)
     || (confirm === 'health-clear' && !allowHealthClear)
@@ -1193,7 +1204,7 @@ export function DevicesPageView({
         {on && onlyHost && (
           <div className={mine.length > 0 ? 'border-t border-border' : undefined}>
             <div className="px-5 pb-2 pt-4 text-[13px] font-semibold text-foreground">{t('devices.list.add')}</div>
-            <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />
+            <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />
           </div>
         )}
         {/* Who else can get in, where the card asks about devices nobody recognises. Plain: the
@@ -1265,7 +1276,7 @@ export function DevicesPageView({
         </SettingsPanel>
       )}
 
-      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />}
+      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} storageWaiting={storageWaiting} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />}
       {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guardOn} answer={answered?.answer} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
@@ -1302,6 +1313,7 @@ export function DevicesPageView({
           {...confirmProps}
         />
       )}
+      {claimDone && <ClaimDoneDialog done={claimDone} onClose={actions.onCloseClaimDone} />}
       {damagedResetDialog && (
         <RebindDialogs
           dialog={damagedResetDialog}

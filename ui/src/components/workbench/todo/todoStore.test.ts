@@ -357,6 +357,7 @@ describe('TodoStore', () => {
       messageId: 'm1',
       partner: 'planner',
       topic: 'Topic A',
+      title: 'Chat',
       line: 'Fresh line',
     });
 
@@ -368,6 +369,13 @@ describe('TodoStore', () => {
     expect(row.answered_at).toBeNull();
     expect(row.answered_by).toBeNull();
     expect(row.line).toBe('Fresh line');
+  });
+
+  it('shows a to-do of an ordinary chat under its title before the server has answered', () => {
+    const store = new TodoStore(createMockApi({ putMessageTodo: vi.fn(() => new Promise<PutTodoResult>(() => {})) }));
+    store.seed({ todosStatus: 'loaded', todosLoadedOnce: true });
+    store.addTodo({ sessionId: 'ses_1', messageId: 'm1', partner: null, topic: null, title: 'Build', agentBackend: 'codex', line: 'Check' });
+    expect(store.getSnapshot().todos[0]).toMatchObject({ session_id: 'ses_1', partner: null, topic: null, title: 'Build', agent_backend: 'codex' });
   });
 
   it('resolves server-assigned n on putBack after an optimistic add -> strike -> putBack sequence', async () => {
@@ -382,7 +390,7 @@ describe('TodoStore', () => {
     const store = new TodoStore(createMockApi({ putMessageTodo }));
     store.seed({ todosStatus: 'loaded', todosLoadedOnce: true });
 
-    store.addTodo({ sessionId: 'top_1', messageId: 'm1', partner: 'planner', topic: 'Topic A', line: 'Check' });
+    store.addTodo({ sessionId: 'top_1', messageId: 'm1', partner: 'planner', topic: 'Topic A', title: 'Chat', line: 'Check' });
     await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(1));
 
     store.strikeTodo(store.getSnapshot().todos[0]);
@@ -451,7 +459,7 @@ describe('TodoStore', () => {
 
     const pGet = store.refreshTodos();
     expect(store.getSnapshot().todosStatus).toBe('loading');
-    store.addTodo({ sessionId: 'top_1', messageId: 'm1', partner: 'planner', topic: 'Topic A', line: 'New' });
+    store.addTodo({ sessionId: 'top_1', messageId: 'm1', partner: 'planner', topic: 'Topic A', title: 'Chat', line: 'New' });
     await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(1));
 
     // Initial GET returns while PUT is in flight -> discarded.
@@ -538,7 +546,7 @@ describe('TodoStore', () => {
     const store = new TodoStore(createMockApi({ putMessageTodo }));
     store.seed({ todos: [], todosStatus: 'loaded', todosLoadedOnce: true });
 
-    store.addTodo({ sessionId: 'top_1', messageId: 'm1', partner: 'planner', topic: 'Topic A', line: 'New' });
+    store.addTodo({ sessionId: 'top_1', messageId: 'm1', partner: 'planner', topic: 'Topic A', title: 'Chat', line: 'New' });
     await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(1));
     store.setTodoHurry(store.getSnapshot().todos[0], 'urgent');
     expect(store.getSnapshot().todos).toHaveLength(1);

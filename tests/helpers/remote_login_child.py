@@ -6,14 +6,12 @@ the tunnel, and the start of the service.
 """
 import ipaddress
 import json
-import os
 from pathlib import Path
 import sys
 import time
 
 
 def main(launcher: str) -> None:
-    os.environ["AVIBE_REMOTE_LOGIN"] = "1"  # Awake in this process and in the waiting half it starts.
     from tests.test_pairing_recovery import _response
     from tests.test_personal_claims import Peer
     from vibe import cli, personal_claims, remote_access, runtime
@@ -70,6 +68,7 @@ def main(launcher: str) -> None:
     remote_access.stop = lambda *_a: {"ok": True}
     remote_access._stop_direct_lifecycle_before_pairing_discard = lambda _config: None
     remote_access._is_cloudflared_pid = lambda _pid: True
+    remote_access.connector_connects = lambda **_how: True
     runtime.verified_service_running = runtime.ui_pid_file_points_to_running_ui = lambda: (stage / "started").exists()
     cli._start_from_cli = start
     cli._generation_downgrade_blocks = lambda _command: False

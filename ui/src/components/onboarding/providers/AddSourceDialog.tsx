@@ -28,7 +28,7 @@
 // that has no other owner.
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
-import { Check, CircleX, KeyRound, LoaderCircle, X } from 'lucide-react';
+import { Check, CircleX, KeyRound, LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { AvaultAuthorizationNotice } from '@/components/ui/avault-authorization-notice';
@@ -61,8 +61,9 @@ import {
   credentialStorageFailureKey,
   serverText,
 } from '@/components/settings/models/serverCopy';
+import { formatDownloadProgressMb } from '@/components/settings/models/runtimeLifecycle';
 import { SUBSCRIPTION_VENDORS, subscriptionChooser } from '@/components/settings/models/subscriptionOptions';
-import type { Source } from '@/components/settings/models/types';
+import type { RuntimeDownloadProgress, Source } from '@/components/settings/models/types';
 import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
 import { providerBrandLabel } from '@/components/settings/providers/providerIdentity';
 import type { TranslationKey } from '@/i18n/types';
@@ -150,11 +151,21 @@ export const AddSourceDialog: React.FC<{
   detected: readonly ProviderSlot[];
   /** Rows the current selection would submit — the number the review names. */
   pendingCount: number;
-  /** Whether the screen still admits a write. It can turn false while this is open —
-   *  the engine stopped, or the read that said it was serving failed — and then the
-   *  submit is what has to refuse. An authorization already in flight is left alone:
-   *  it owns its own outcome, and this frame stays up to report it. */
+  /** Whether the screen still admits an engine-backed write (subscription OAuth or
+   *  detected-key migration). It can turn true or false while this is open: when
+   *  the engine finishes downloading, sign-in comes alive in place without closing
+   *  the dialog or losing the API-key draft. */
   writable: boolean;
+  /** Whether saving an API key is admitted right now. Defaults to `writable` so
+   *  callers that do not split engine vs key writes keep existing behaviour. */
+  apiKeyWritable?: boolean;
+  /** Why Subscription sign-in is waiting for the engine, when not yet writable:
+   *  `downloading`: engine archive is being fetched (shows live MB when known).
+   *  `stopped`: download stopped offline (reuses the card's stopped copy, no spinner).
+   *  `starting`: downloaded engine is starting up. */
+  engineWaiting?: 'downloading' | 'stopped' | 'starting' | null;
+  /** Live archive download progress shown inside the Subscription waiting notice. */
+  downloadProgress?: RuntimeDownloadProgress | null;
   sources: Source[];
   /** The generation-controlled source read, used to settle an unknown write. */
   sourceReads: CollectionReadAuthority<Source[]>;
@@ -172,6 +183,9 @@ export const AddSourceDialog: React.FC<{
   detected,
   pendingCount,
   writable,
+  apiKeyWritable,
+  engineWaiting = null,
+  downloadProgress = null,
   sources,
   sourceReads,
   isSelected,
@@ -219,11 +233,12 @@ export const AddSourceDialog: React.FC<{
   // Set when an authorization really produced a source, so the argument-less
   // report that follows it is not read as a second, separate change.
   const authorizedLanded = React.useRef(false);
+  const keyWritable = apiKeyWritable ?? writable;
   // Permission as of now, not as of the press. A submit that first reads the inventory
-  // back can be inside that await when the engine stops, and the value the press saw is
+  // back can be inside that await when admission changes, and the value the press saw is
   // by then a memory of a permission rather than one. Everything that SENDS reads this.
-  const writableRef = React.useRef(writable);
-  writableRef.current = writable;
+  const keyWritableRef = React.useRef(keyWritable);
+  keyWritableRef.current = keyWritable;
   React.useEffect(() => () => continuation.invalidate(), [continuation]);
 
   // A method that stopped existing — the last detected candidate was taken over
@@ -253,7 +268,7 @@ export const AddSourceDialog: React.FC<{
     // unsettled failure all stay exactly as they were, so the outcome nobody knows yet
     // is still reconcilable from the same identity once the engine is back. What it will
     // not do is send. There is no queued attempt behind this — recovery is another press.
-    if (!writableRef.current) return;
+    if (!keyWritableRef.current) return;
     if (continuation.settle(seq, () => setPhase({ kind: 'saving' })) === 'stale') return;
     try {
       await land(seq, await modelsApi.createApiKeySource(apiKeySourceCreate(draft, clientNonce.current)));
@@ -264,9 +279,8 @@ export const AddSourceDialog: React.FC<{
 
   const submitKey = React.useCallback(async () => {
     // The footer below already refuses this; refusing it here too is what makes a
-    // write against an engine the screen no longer vouches for unrepresentable
-    // rather than merely hard to reach.
-    if (!writable) return;
+    // write against an unadmitted screen unrepresentable rather than merely hard to reach.
+    if (!keyWritable) return;
     const seq = continuation.begin();
     // An unsettled failure is not a verdict. Read the inventory back and adopt the
     // write if it did land, rather than sending a second one that would duplicate it.
@@ -291,7 +305,7 @@ export const AddSourceDialog: React.FC<{
       return;
     }
     await persist(seq);
-  }, [continuation, land, persist, phase, sourceReads, writable]);
+  }, [continuation, keyWritable, land, persist, phase, sourceReads]);
 
   // Editing clears a verdict the server gave about a form that no longer exists.
   // It does NOT clear an unsettled one: that outcome is still unknown, and the
@@ -335,8 +349,10 @@ export const AddSourceDialog: React.FC<{
   // without saying so — reconciliation adopts the row the ORIGINAL draft wrote — so
   // the fields stay locked until that retry has an answer.
   const unsettled = phase.kind === 'failed' && !phase.settled;
-  const keyBlocked = busy || !writable || !draftComplete(draft);
+  const keyBlocked = busy || !keyWritable || !draftComplete(draft);
   const keyPreset = apiKeyVendorPreset(draft.vendor);
+  const subscriptionWaiting = engineWaiting !== null && !writable ? engineWaiting : null;
+  const waitingMb = subscriptionWaiting === 'downloading' ? formatDownloadProgressMb(downloadProgress) : null;
 
   // Every method's primary is a write — a key saved, a sign-in started, a batch handed
   // to the takeover — so every one of them needs the screen to still admit one. The
@@ -478,7 +494,29 @@ export const AddSourceDialog: React.FC<{
 
             {active === 'subscription' && (
               <>
-                <p className="setup-add-note">{t('onboarding.providers.addSubscriptionNote')}</p>
+                {subscriptionWaiting !== null ? (
+                  <div className="setup-add-wait" data-state={subscriptionWaiting}>
+                    {subscriptionWaiting !== 'stopped' && (
+                      <RefreshCw className="setup-add-wait-icon motion-safe:animate-spin" aria-hidden="true" />
+                    )}
+                    <span {...(waitingMb === null ? { role: 'status', 'aria-live': 'polite' as const } : {})}>
+                      {subscriptionWaiting === 'stopped'
+                        ? t('onboarding.providers.gatewayDownloadStopped')
+                        : subscriptionWaiting === 'starting'
+                          ? t('onboarding.providers.gatewayStarting')
+                          : waitingMb !== null
+                            ? t('onboarding.providers.addSubscriptionWaitingProgress', waitingMb)
+                            : t('onboarding.providers.addSubscriptionWaiting')}
+                    </span>
+                    {waitingMb !== null && (
+                      <span className="sr-only" role="status" aria-live="polite">
+                        {t('onboarding.providers.addSubscriptionWaiting')}
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <p className="setup-add-note">{t('onboarding.providers.addSubscriptionNote')}</p>
+                )}
                 {SUBSCRIPTION_CHOICES.map((item) => (
                   <React.Fragment key={item}>
                   <button
@@ -487,7 +525,7 @@ export const AddSourceDialog: React.FC<{
                     data-provider={item}
                     data-state="offer"
                     aria-pressed={subscriptionVendor === item}
-                    disabled={busy}
+                    disabled={busy || !writable}
                     onClick={() => setSubscriptionVendor(item)}
                   >
                     <span className="setup-add-row-logo"><VendorGlyph vendor={item} /></span>

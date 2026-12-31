@@ -22,6 +22,14 @@ describe('devicesApi', () => {
     await expect(devicesApi.optimizeRoute()).rejects.toBeInstanceOf(DevicesApiError);
   });
 
+  it('reads what came with a bound address, and nothing that is not said plainly', async () => {
+    fetched.mockResolvedValue(answer(200, { state: 'bound', hostname: 'max-app.avibe.bot', account: { email: 'max@example.test' }, organization: 'Example Studio', shared: true, replaces: 'MacBook Air' }));
+    await expect(devicesApi.claim('c1')).resolves.toMatchObject({ email: 'max@example.test', organization: 'Example Studio', shared: true, replaces: 'MacBook Air' });
+    fetched.mockResolvedValue(answer(200, { state: 'bound', account: null, organization: {}, shared: 'true', replaces: '' }));
+    const plain = await devicesApi.claim('c1');
+    for (const key of ['email', 'organization', 'shared', 'replaces'] as const) expect(plain[key]).toBeUndefined();
+  });
+
   it('throws a refusal with the instance\'s code, and a request that never answered as a lost answer', async () => {
     fetched.mockResolvedValue(answer(409, { state: 'error', code: 'claim_in_progress', claim_id: 'c1' }));
     await expect(devicesApi.startClaim('zh')).rejects.toMatchObject({ status: 409, code: 'claim_in_progress', body: { claim_id: 'c1' } });

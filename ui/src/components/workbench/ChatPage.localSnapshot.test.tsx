@@ -2022,3 +2022,136 @@ describe('ChatPage live archive and restore transitions', () => {
     await screen.findByText('chat.archived.editBlockedReversible');
   });
 });
+
+describe('ChatPage Stop failure alert', () => {
+  const running = { project_id: PROJECT, agent_status: 'running' as const };
+  const runningTurnState = { ...idleTurnState, foreground: 'running' as const, in_flight: true };
+
+  beforeEach(() => {
+    mocks.api.cancelSession.mockReset();
+  });
+
+  const mountRunningChat = async () => {
+    mocks.api.getTurnState.mockResolvedValue(runningTurnState);
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      ...bootstrap([message('m1', 'question', { type: 'user', author: 'user' })], { session: running }),
+      turn_state: runningTurnState,
+    });
+    mount(listed('running'));
+    await screen.findByText('question');
+    await waitFor(() => expect(busy()).toBe('true'));
+  };
+
+  it('replaces an identical 503 alert on a second Stop press and clears it on success', async () => {
+    const sameDetail = 'Stop could not be confirmed.';
+    mocks.api.cancelSession
+      .mockResolvedValueOnce({ ok: false, detail: sameDetail })
+      .mockResolvedValueOnce({ ok: false, detail: sameDetail })
+      .mockResolvedValueOnce({ ok: true });
+    await mountRunningChat();
+
+    // 1. First press -> 503 -> role="alert" drawn.
+    pressStop();
+    const firstAlert = await screen.findByRole('alert');
+    expect(firstAlert.textContent).toContain(sameDetail);
+
+    // Track whether the old alert is removed before the second identical failure lands.
+    let removed = 0;
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.removedNodes) {
+          if (node === firstAlert || (node instanceof HTMLElement && node.contains(firstAlert))) {
+            removed += 1;
+          }
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+
+    // 2. Second press -> same-tick 503 with identical words -> old alert leaves, new alert mounts.
+    try {
+      pressStop();
+      await waitFor(() => {
+        const next = screen.queryByRole('alert');
+        expect(next).not.toBeNull();
+        expect(next).not.toBe(firstAlert);
+      });
+    } finally {
+      observer.disconnect();
+    }
+    const secondAlert = screen.getByRole('alert');
+    expect(firstAlert.isConnected).toBe(false);
+    expect(removed).toBeGreaterThanOrEqual(1);
+    expect(secondAlert.textContent).toContain(sameDetail);
+
+    // 3. Third press -> success -> alert is gone and stays gone.
+    pressStop();
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    await act(async () => {});
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it.each(['not_in_flight', 'successor_running'] as const)(
+    'clears an old Stop alert and shows no alert when %s arrives',
+    async (code) => {
+      const sameDetail = 'Stop could not be confirmed.';
+      mocks.api.cancelSession
+        .mockResolvedValueOnce({ ok: false, detail: sameDetail })
+        .mockResolvedValueOnce({ ok: false, code });
+      await mountRunningChat();
+
+      pressStop();
+      const firstAlert = await screen.findByRole('alert');
+      expect(firstAlert.textContent).toContain(sameDetail);
+
+      if (code === 'not_in_flight') {
+        mocks.api.getTurnState.mockResolvedValue(idleTurnState);
+      }
+      pressStop();
+      await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+      await act(async () => {});
+      expect(screen.queryByRole('alert')).toBeNull();
+      if (code === 'not_in_flight') {
+        expect(busy()).toBe('false');
+      }
+    },
+  );
+
+  it('does not clear or overwrite another chat alert when a stale Stop response lands after switching chats', async () => {
+    const staleStop = deferred<{ ok: boolean; code?: string; detail?: string }>();
+    mocks.api.cancelSession
+      .mockReturnValueOnce(staleStop.promise)
+      .mockResolvedValueOnce({ ok: false, detail: 'Chat B stop failed.' });
+    mocks.api.getTurnState.mockResolvedValue(runningTurnState);
+    mocks.api.getSessionBootstrap.mockImplementation(async (sid: string) => ({
+      ...bootstrap(
+        [message(sid === SESSION ? 'm1' : 'm2', sid === SESSION ? 'chat A msg' : 'chat B msg', { session_id: sid })],
+        { session: { ...running, id: sid } },
+      ),
+      turn_state: runningTurnState,
+    }));
+    mount(listed('running'));
+    await screen.findByText('chat A msg');
+    await waitFor(() => expect(busy()).toBe('true'));
+
+    // Start Stop in Chat A, then switch to Chat B before Chat A's answer returns.
+    pressStop();
+    await act(async () => {
+      screen.getByRole('button', { name: 'switch chat' }).click();
+    });
+    await screen.findByText('chat B msg');
+    await waitFor(() => expect(busy()).toBe('true'));
+
+    // Chat B gets its own alert.
+    pressStop();
+    const chatBAlert = await screen.findByRole('alert');
+    expect(chatBAlert.textContent).toContain('Chat B stop failed.');
+
+    // Chat A's stale Stop now settles -> must not clear or replace Chat B's alert.
+    await act(async () => {
+      staleStop.resolve({ ok: false, code: 'not_in_flight' });
+    });
+    expect(screen.getByRole('alert')).toBe(chatBAlert);
+    expect(chatBAlert.textContent).toContain('Chat B stop failed.');
+  });
+});

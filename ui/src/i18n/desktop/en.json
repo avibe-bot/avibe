@@ -107,13 +107,13 @@
     "addGuide": {
       "body": "Add another computer or server to the same account, then return here to refresh the list.",
       "computerTitle": "On another computer",
-      "computerBody": "Install Avibe Desktop, sign in with the same account, then bind that computer on its Account page.",
+      "computerBody": "Install Avibe and open it. In Settings, open Devices, choose Turn on remote access, sign in with the same account and choose a name.",
       "serverTitle": "On a server or command-line installation",
       "serverBody": "Install Avibe using the installation guide, complete setup, then run this command on that server:",
-      "pairingBody": "Follow the guided steps to sign in with the same avibe.bot account and bind that server. Keep the pairing key on that server; do not enter it here.",
+      "pairingBody": "It prints a link. Open it, sign in with the same avibe.bot account and choose a name, then confirm in that server's terminal.",
       "installGuide": "Open installation guide",
       "done": "Return and refresh",
-      "command": "vibe remote"
+      "command": "vibe remote login"
     },
     "bind": {
       "computer": "This computer",
@@ -135,6 +135,7 @@
       "limit_other": "This account can hold {{count}} names, including those still waiting, and has reached that limit.",
       "limitPlain": "This account holds as many names as it may, including those still waiting.",
       "limitDate": "The earliest is expected to be released on {{date}}.",
+      "elsewhere": "Already have an address, or want it in your organization? Choose in the browser",
       "takeBack": "You can take back a name of your own:",
       "confirm": "Claim and bind",
       "binding": "Binding…",

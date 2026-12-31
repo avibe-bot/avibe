@@ -7,6 +7,7 @@ These endpoints drive the managed `avibe.bot` tunnel that exposes the local Web 
 - `GET /api/remote-access/status`
   - returns `enabled`, `paired`, `public_url`, `running` (tunnel up), `pid`, `pid_state`, plus `binary_found` / `binary_path` / `binary_version` for the resolved `cloudflared` executable. Use `running: true` to assert the tunnel is up.
 - `POST /api/remote-access/vibe-cloud/pair`
+  - only for a key the user already has; never ask for one. To bind a computer, see [Bind Avibe Cloud remote access](#bind-avibe-cloud-remote-access)
   - payload: `{"pairing_key": "vrp_..."}`
   - exchanges the one-time key for an OIDC client, tunnel token, and persists the full `remote_access.vibe_cloud` block; on success Avibe launches the cloudflared tunnel
 - `POST /api/remote-access/start`
@@ -39,24 +40,22 @@ Treat `tunnel_token`, `instance_secret`, `session_secret`, and `client_id` from 
 
 ### Bind Avibe Cloud remote access
 
-Goal: connect the local Web UI to `avibe.bot` so it is reachable from another device.
+Goal: connect the local Web UI to `avibe.bot` so it is reachable from another device. There is no key to copy.
 
-1. The user signs in at `https://avibe.bot`, creates a remote-access bot, and copies the one-time pairing key (format `vrp_...`).
-2. Call `POST /api/remote-access/vibe-cloud/pair` with `{"pairing_key": "vrp_..."}` from the local Web UI origin.
-3. Verify with `GET /api/remote-access/status` — `enabled: true`, `paired: true`, `public_url` populated, `running: true`.
-4. Have the user open `public_url` and sign in with the same avibe.bot account.
+- On a computer with a screen, the user opens Avibe there, goes to Devices and turns on remote access.
+- On a server, the user runs `vibe remote login` by hand in a terminal there (an SSH session works). It prints a link; they open it on any device, sign in and choose a name, then confirm the account and the address in the terminal.
 
-Alternatively, drive the same flow from the CLI:
+You cannot do either for them: whoever is confirmed becomes the owner of this Avibe and can open everything in it. Verify afterwards:
 
 ```bash
-vibe remote                       # guided flow
-vibe remote pair vrp_abc123       # paste key directly
-vibe remote status --json         # inspect tunnel state
+vibe remote status --json         # paired: true, public_url, running: true
 vibe remote stop                  # stop tunnel; keep config
 vibe remote start                 # bring tunnel back up
 ```
 
-Treat the pairing key, tunnel token, instance secret, and session secret as opaque. Never echo them in chat replies.
+Then have the user open `public_url` and sign in with the same avibe.bot account.
+
+Treat a pairing key, the tunnel token, instance secret, and session secret as opaque. Never echo them in chat replies.
 
 ### Binding a computer again
 
