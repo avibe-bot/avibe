@@ -50,10 +50,23 @@ describe('the question about a new device, on whatever page is open', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
     await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
     expect([api.waiting.mock.calls.length, card()]).toEqual([2, null]);
-    await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
     expect(card()).toBeTruthy();
-    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(api.waiting).toHaveBeenCalledTimes(3);
+  });
+
+  it('asks a home that stays silent less and less often, and at once when it speaks', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    api.waiting.mockRejectedValue(new DevicesApiError(503, 'unavailable', {}));
+    render(<NewDeviceAsk />);
+    for (let second = 0; second < 600; second += 1) await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(api.waiting.mock.calls.length).toBeLessThan(16);
+    const before = api.waiting.mock.calls.length;
+    await act(async () => { announceDevicesWaiting(); });
+    expect(api.waiting).toHaveBeenCalledTimes(before + 1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_200); });
+    expect(api.waiting).toHaveBeenCalledTimes(before + 2);
   });
 
   it('takes a refusal for an answer', async () => {
