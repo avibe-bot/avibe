@@ -1071,6 +1071,32 @@ def test_path_guard_batch_is_independent_of_path_use_and_the_offer(instance, cap
         assert ask(invalid) == []
 
 
+def test_dial_faults_log_one_fixed_word_and_source_each_and_change_nothing(instance, caplog):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    client = _signed_in(config)
+    plain = _post(client, _body()).get_json()
+    caplog.set_level("INFO", logger="vibe.direct_rendezvous")
+    caplog.clear()
+    rows = [{"word": "key_changed", "from": "memory", "count": 1}, {"word": "no_answer", "from": "answer", "count": 15},
+            {"word": "no_answer", "from": "memory", "count": 2}]
+    answer = _post(client, {**_body(), "dial_faults": rows}).get_json()
+    assert {k: v for k, v in answer.items() if k not in ("issued_at", "expires_at", "client")} == {
+        k: v for k, v in plain.items() if k not in ("issued_at", "expires_at", "client")}
+    lines = [r.getMessage() for r in caplog.records if "dial_fault" in r.getMessage()]
+    assert lines == [
+        "direct rendezvous dial_fault word=key_changed from=memory count=1 client=ios",
+        "direct rendezvous dial_fault word=no_answer from=answer count=15 client=ios",
+        "direct rendezvous dial_fault word=no_answer from=memory count=2 client=ios",
+    ]
+    for bad in ([], rows * 3, [{"word": "192.168.1.20", "from": "memory", "count": 1}], [{**rows[0], "from": "page"}],
+                [{**rows[0], "count": 0}], [{**rows[0], "count": True}], [{**rows[0], "host": "x"}], [rows[0], rows[0]],
+                "no_answer", [rows[0], {"word": "no_answer"}]):
+        caplog.clear()
+        assert _post(client, {**_body(), "dial_faults": bad}).get_json()["status"] == "ready"
+        assert [r for r in caplog.records if "dial_fault" in r.getMessage()] == []
+
+
 def test_startup_is_bounded_and_independent_of_the_offer_and_path_use(instance, caplog):
     config, rv = instance
     rv.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
