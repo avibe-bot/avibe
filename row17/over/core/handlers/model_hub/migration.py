@@ -2267,6 +2267,8 @@ def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path]) -> bool:
         return False
     left = [edit for edit in edits if edit.path.parent in away]
     if record["phase"] in {"prepared", "reverting"} and any(edit.before != edit.after for edit in left):
+        if "copies" not in record:
+            return False  # Of an older Avibe: it does not say whether the Hub still has its copies.
         record.update(phase="prepared", forward_only=True)
         paths = {str(edit.path) for edit in left if edit.before != edit.after}
         # The project may name a variable of a shell start file. It stays there until somebody cleans again.
@@ -2320,6 +2322,8 @@ def _restore_files(record: Mapping[str, Any]) -> None:
 
 
 async def _go_on_without_the_absent(host: MigrationHost, record: dict[str, Any]) -> None:
+    if record.get("restored"):
+        return
     roots = await asyncio.to_thread(host.migration_project_roots)
     if await run_owned_in_thread(_leave_absent_out, record, roots):
         host.migration_journal.save(record)
@@ -2337,19 +2341,23 @@ async def settle_absent(
         config = host.store.load()
         live = {source.id: source.credential_ref for source in config.sources}
         roots = {str(root) for root in await asyncio.to_thread(host.migration_project_roots)}
-        changed = False
+        # All keys of one project and assistant at once, or each would take the others for keys of his own.
+        places: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for copy in owed:
+            for project in copy["clean_in"]:
+                places.setdefault((project, copy["backend"]), []).append(copy)
+        changed = False
+        for (project, backend), copies in places.items():
             # He removed the project or the copy, or that assistant signs in for itself again: the file is his.
-            wanted = _retained_copy_live(copy, live) and config.agents[copy["backend"]].mode == "hub"
-            still = [
-                project for project in copy["clean_in"] if wanted and project in roots and not await run_owned_in_thread(
-                    _clean_project, host, config, Path(project), copy, mask_credential, validate_base_url,
-                )
-            ]
-            if still != copy["clean_in"]:
-                changed = True
-                copy["clean_in"] = still
-                if not still:
+            keys = {copy["key_fingerprint"] for copy in copies if _retained_copy_live(copy, live)}
+            if keys and project in roots and config.agents[backend].mode == "hub" and not await run_owned_in_thread(
+                _clean_project, host, config, Path(project), backend, keys, mask_credential, validate_base_url,
+            ):
+                continue
+            changed = True
+            for copy in copies:
+                copy["clean_in"] = [other for other in copy["clean_in"] if other != project]
+                if not copy["clean_in"]:
                     del copy["clean_in"]
         if changed:
             NativeTakeoverJournal(host.migration_journal.path.with_name("last-completed.json")).save(receipt)
@@ -2357,24 +2365,25 @@ async def settle_absent(
 
 
 def _clean_project(
-    host: MigrationHost, config: ModelHubConfig, project: Path, copy: Mapping[str, Any],
+    host: MigrationHost, config: ModelHubConfig, project: Path, backend: str, keys: Collection[str],
     mask_credential: Callable[[str], str], validate_base_url: Callable[[object], Optional[str]],
 ) -> bool:
     """Whether nothing is left to do there. Decided by what stands in the files now, not by what stood there."""
     if not _folder_is_there(project):
         return False
+    # No ``secret_backends``: he only plugged in a drive, and a look into the keychain can ask him on his screen.
     found = scan_native_configs(
         config, mask_credential=mask_credential, home=host.migration_home, validate_base_url=validate_base_url,
-        secret_backends=(copy["backend"],), project_roots=(project,),
+        project_roots=(project,),
     )
     if any(item.notes_key == _SILENT_NOTE for item in found):
         return False
-    here = [item for item in found if item.backend == copy["backend"] and item.secret and any(
+    here = [item for item in found if item.backend == backend and item.secret and any(
         Path(path).is_relative_to(project) for path in item.source_paths
     )]
-    copied = [item for item in here if _retained_key_fingerprint(item) == copy["key_fingerprint"]]
-    if not copied or len(copied) != len(here):
-        return True  # Gone, or he keeps another key there now: a find of its own, and his decision.
+    # A file in which he put another key meanwhile is left as it is.
+    his = {path for item in here if _retained_key_fingerprint(item) not in keys for path in item.source_paths}
+    copied = [item for item in here if not his & set(item.source_paths)]
     try:
         for edit in plan_native_cleanup(copied, home=host.migration_home, project_roots=(project,), _include_shell=False):
             if edit.before != edit.after and edit.path.is_relative_to(project):
@@ -2397,9 +2406,13 @@ async def _revert_takeover(host: MigrationHost, record: dict[str, Any]) -> None:
     if current.to_payload() == updated.to_payload():
         await host._save_config(previous)
         host._engine_synced = False
-    await run_owned_in_thread(_restore_files, record)
-    for edit in reversed(record.get("keychain", [])):
-        await asyncio.to_thread(apply_keychain_edit, edit, reverse=True)
+    if not record.get("restored"):
+        await run_owned_in_thread(_restore_files, record)
+        for edit in reversed(record.get("keychain", [])):
+            await asyncio.to_thread(apply_keychain_edit, edit, reverse=True)
+        # Everything stands where it stood. Only now the Hub's copies go, and from here there is no way forward.
+        record["restored"] = True
+        host.migration_journal.save(record)
     for credential in reversed(record["credentials"]):
         await host._rollback_credential(
             credential["source_id"],
