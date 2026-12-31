@@ -450,15 +450,6 @@ def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
     )
 
 
-def _became_question_marks(data: str | bytes) -> bool:
-    """Whether a shell has lost the words on their way here. Windows PowerShell 5.1 pipes ASCII to a program: a Chinese answer comes
-    as "?????" (OpenCode on a real Windows, 2026-12-31). What was written with a few of them by hand gets through."""
-    if os.name != "nt" or not isinstance(data, bytes) or not data.isascii():
-        return False
-    signs = data.split()
-    return b"????" in data or 5 * data.count(b"?") >= 2 * sum(map(len, signs)) > 0
-
-
 def _read_words(text_file: str | None) -> tuple[str, str | None]:
     """The words given on standard input or in a file, or why there are none."""
     try:
@@ -472,10 +463,10 @@ def _read_words(text_file: str | None) -> tuple[str, str | None]:
                 data = ""
         else:
             data = Path(text_file).read_bytes() if text_file else ""
-        from vibe.cli_text import closed, file_text
+        from vibe.cli_text import closed, file_text, lost_on_the_way
         typed = text_file in (None, "-", "/dev/stdin")
-        if typed and _became_question_marks(data):
-            return "", "this PowerShell turned your words into question marks. Send them again with `$OutputEncoding = [Text.UTF8Encoding]::new();` in front of the text."
+        if typed and (lost := lost_on_the_way(data)):
+            return "", lost
         text = file_text(data, "stdin" if typed else "--text-file")
         if typed:
             text, broken = closed(text)

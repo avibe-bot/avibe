@@ -2765,6 +2765,8 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
     data = getattr(sys.stdin, "buffer", sys.stdin).read()
     try:
         if human:
+            if lost := cli_text.lost_on_the_way(data):
+                raise OSError(lost)
             return cli_text.file_text(data, "stdin")
         return data.decode("utf-8") if isinstance(data, bytes) else data
     except UnicodeDecodeError as exc:

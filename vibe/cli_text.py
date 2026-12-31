@@ -1,6 +1,7 @@
 """Human text only, after parsing. Never walk argv, opaque payloads or command tails."""
 import codecs
 from contextvars import ContextVar
+import os
 import re
 import sys
 
@@ -36,6 +37,18 @@ def text(value: str, argument: str) -> str:
     if pending is not None and note not in pending:
         pending.append(note)
     return utf8(value).decode()
+
+
+def lost_on_the_way(data: str | bytes) -> str | None:
+    """Why a text on standard input cannot be taken: Windows PowerShell 5.1 pipes ASCII to a program, and a Chinese answer comes as
+    "?????" (Codex and OpenCode on a real Windows, 2026-12-31)."""
+    if os.name != "nt" or not isinstance(data, bytes) or not data.isascii() or b"?" not in data:
+        return None
+    if b"???" not in data and 5 * data.count(b"?") < 2 * len(b"".join(data.split())):
+        return None
+    return ("PowerShell turned your words into question marks on the way. Send them again with "
+            "`$OutputEncoding = [Text.UTF8Encoding]::new();` in front, in the same command. "
+            "If you did write question marks, give the text in a file.")
 
 
 #: What ends a text on standard input in every example an Agent reads.

@@ -7,6 +7,7 @@ prompt digest. When the mark is off, none of these texts are rendered.
 
 from __future__ import annotations
 
+import os
 import re
 
 #: Row 2 — for a partner with a room of a chat app bound to it, in whatever way it speaks to the user.
@@ -145,6 +146,11 @@ def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = F
 
 _HERE_DOCUMENT = re.compile(r"^(vibe [^\n`]*?) <<'MSG_END'\n(.*?)\nMSG_END$", re.M | re.S)
 _ITS_BEGINNING = re.compile(r"`(vibe [^`\n]*?) <<'MSG_END'`")
+
+
+def takes_here_documents(backend: str) -> bool:
+    """Claude Code brings Git Bash to Windows; Vibey, Codex and OpenCode run what a PowerShell takes there."""
+    return os.name != "nt" or backend == "claude"
 
 
 def for_powershell(text: str) -> str:

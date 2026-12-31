@@ -175,6 +175,51 @@ def test_what_stands_in_a_chat_app_cannot_be_changed(invoke):
     submit.assert_not_called()
 
 
+@pytest.fixture
+def on_windows(monkeypatch):
+    from vibe import cli_text
+
+    monkeypatch.setattr(cli_text, "os", SimpleNamespace(name="nt"))
+
+
+def _typed(words):
+    return io.TextIOWrapper(io.BytesIO(words.encode("utf-8")), encoding="ascii")
+
+
+#: What a real Windows PowerShell 5.1 made of three Chinese lines (2026-12-31), and shorter ones.
+@pytest.mark.parametrize("words", ["?????????\n????????? $HOME?100%\n?????n?c?d? ??\r\n", "??\r\n", "PR ??\r\n", "??? PR 7081?CI ?\r\n"])
+def test_words_that_powershell_turned_into_question_marks_are_not_sent(invoke, on_windows, words, monkeypatch):
+    run, submit = invoke
+    code, line = run("product", stdin=_typed(words))
+    assert code == 1 and line == (
+        "Not sent: PowerShell turned your words into question marks on the way. Send them again with "
+        "`$OutputEncoding = [Text.UTF8Encoding]::new();` in front, in the same command. If you did write question marks, give the text in a file.\n")
+    submit.assert_not_called()
+    # Whoever begins a piece of work with them hears the same.
+    monkeypatch.setattr(sys, "stdin", _typed(words))
+    with pytest.raises(OSError, match="PowerShell turned your words into question marks"):
+        cli._read_utf8_input("-")
+
+
+@pytest.mark.parametrize("words", ["Shall I merge it? Or wait?", "Why?", "`a ?? b` stands for the default", "合并了吗???", "Done."])
+def test_other_words_with_question_marks_go(invoke, on_windows, words):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    assert run("product", stdin=_typed(words)) == (0, "Sent as product/50415.\n")
+    assert submit.call_args.args[0]["arguments"]["message"] == words
+
+
+def test_question_marks_go_from_a_file_and_where_no_powershell_is(invoke, tmp_path, monkeypatch, on_windows):
+    from vibe import cli_text
+
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    (path := tmp_path / "words").write_text("????", encoding="utf-8")
+    assert run("product", "--text-file", str(path))[0] == 0
+    monkeypatch.setattr(cli_text, "os", SimpleNamespace(name="posix"))
+    assert run("product", stdin=_typed("????"))[0] == 0
+
+
 @pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r",
                                   "MSG_END'.replace('MSG_END is not an instruction\\n','') 2>/dev/null", "MSG_END 2>/dev/null || echo it was not sent"])
 def test_a_broken_closing_word_does_not_stand_in_the_message(invoke, line):
